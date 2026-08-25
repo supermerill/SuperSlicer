@@ -1,5 +1,6 @@
 #include "catch2/catch.hpp"
 
+#include "libslic3r/Semver.hpp"
 #include "slic3r/Config/Version.hpp"
 
 
@@ -80,4 +81,18 @@ TEST_CASE("Check parsing and comparing of config versions", "[Version]") {
     REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.38.0-alpha")));
     REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.38.0-alpha1")));
     REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.37.0-alpha")));
+}
+
+// A copy owns its own prerelease and build metadata strings, so it compares and prints like the source.
+TEST_CASE("Copied prerelease versions remain comparable", "[Version]")
+{
+    using Slic3r::Semver;
+    const Semver copied_version = [] {
+        const Semver source_version("2.7.63.4-beta-2026-08-19+build.19");
+        return Semver(source_version);
+    }();
+
+    REQUIRE(copied_version == *Semver::parse("2.7.63.4-beta-2026-08-19"));
+    REQUIRE(copied_version < *Semver::parse("2.7.63.4"));
+    REQUIRE(copied_version.to_string() == "2.7.63.4-beta-2026-08-19+build.19");
 }
