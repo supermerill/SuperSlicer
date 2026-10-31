@@ -16,6 +16,7 @@
 
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_bridge.h"
+#include "libslic3r/Api/plugin/cpp/FanPolicy.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/PrintingExtrusionScopeProperty.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
