@@ -71,7 +71,8 @@ Later copies do not repeat that switch.
     StartupTemperature::pipeline_run(): append startup events to the borrowed plan
         `-- startup_heating() -> TemperatureTargets::filament_target(): select startup targets
     LayerTemperature::prepare(): walk visits and save sequential decisions in the session
-        `-- visit_target() / TemperatureTargets::extrusion_target(): select source targets
+        |-- visit_target() / TemperatureTargets::extrusion_target(): select source targets
+        `-- edit_decisions(): let a derived provider adjust decisions before publication
     LayerTemperature::edit_group(): materialize only the cached layer decisions
         `-- append_heater_event(): move an event from task storage into the current layer
 */
@@ -80,7 +81,6 @@ namespace slic3r_api { namespace LayerExtrusionEdit { namespace DefaultTemperatu
 namespace {
 
 using ProcessParameterHelpers::ExtrusionSettingsContext;
-using TemperatureTargets::extrusion_target;
 using TemperatureTargets::filament_target;
 
 const char *const k_no_dependencies[] = {nullptr};
@@ -92,25 +92,6 @@ const int32_t k_wait_temperature_margin_celsius = 5;
 const char *const k_startup_plugin_id = "extrusion_edit.startup_temperature.default";
 // Exclusive group containing the startup-temperature providers.
 const char *const k_startup_group_id = "extrusion_edit.startup_temperature";
-
-enum class HeaterKind
-{
-    Tool,
-    Bed,
-    Chamber
-};
-
-struct HeaterRequest
-{
-    // Physical heater category receiving this operation.
-    HeaterKind heater = HeaterKind::Tool;
-    // Tool address, or the unknown marker for bed and chamber operations.
-    extruder_index_t tool = EXTRUDER_ID_UNKNOWN;
-    // Requested temperature in degrees Celsius, including zero for standby.
-    int16_t temperature = 0;
-    // Whether firmware must wait until the requested temperature is reached.
-    bool wait = false;
-};
 
 struct StartupToolTarget
 {
@@ -142,34 +123,6 @@ struct TrackedHeater
     std::optional<int16_t> target;
     // Last temperature known to have been reached by a waited request.
     std::optional<int16_t> known;
-};
-
-struct VisitTemperatureDecision
-{
-    // Requests appended before this visit, normally the incoming tool target.
-    std::vector<HeaterRequest> before;
-    // Requests appended after this visit, normally standby for its leaving tool.
-    std::vector<HeaterRequest> after;
-    // Root index and target for non-synthetic regional roots in visit order.
-    std::vector<std::pair<uint32_t, int16_t>> roots;
-};
-
-struct LayerTemperatureDecision
-{
-    // Requests appended after the layer's existing before events.
-    std::vector<HeaterRequest> before;
-    // Per-tool-visit requests and root edits for this layer.
-    std::vector<VisitTemperatureDecision> visits;
-};
-
-using LayerDecisions = std::vector<std::vector<LayerTemperatureDecision>>;
-
-// One Print's ordered heater decisions and progress in completed layers.
-struct TemperatureSession
-{
-    LayerDecisions decisions;
-    uint32_t total = 0;
-    LayerEditProgress progress;
 };
 
 struct PreviousVisit
@@ -260,41 +213,6 @@ private:
     // Compute startup requests and append owned heater events after start G-code.
     // Propagate cancellation or insertion failures.
     void pipeline_run(PluginCall call, run_ctx_extrusion_edition &payload, EmptySession &) const override;
-};
-
-class LayerTemperature final : public LayerExtrusionEditPlugin<TemperatureSession>
-{
-public:
-    // Return the singleton layer provider registered in the current orchestrator.
-    static LayerTemperature &instance(orchestrator_handle *orchestrator);
-
-    // Initialize the generic plugin facade without owning plan or print data.
-    explicit LayerTemperature(orchestrator_handle *orchestrator);
-
-private:
-    // Return the stable layer provider identifier.
-    const char *id_impl() const noexcept override;
-    // Return the layer provider display name.
-    const char *name_impl() const noexcept override;
-    // Describe sequential target tracking and layer event placement.
-    const char *description_impl() const noexcept override;
-    // Select the exclusive layer-temperature group.
-    const char *exclusive_group_impl() const noexcept override;
-    // Declare that layer temperature has no plugin dependency.
-    const char *const *dependencies_impl() const noexcept override;
-    // Run after the default fan provider and tool-change producer.
-    int32_t priority_impl() const noexcept override;
-    // Copy every configuration option read by layer temperature planning.
-    int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    // Layer temperature does not define a new user setting.
-    int32_t defined_config_keys(const char **keys) const noexcept override;
-    // Initialize without creating dynamic options.
-    void initialize_impl() const override;
-    // Read the Print in order and return a complete decision cache without editing the plan.
-    std::unique_ptr<TemperatureSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
-    // Move owned heater events into this layer and attach cached targets to its roots.
-    // An insertion failure stops the pass.
-    void edit_group(PluginCall call, LayerEditGroup group, TemperatureSession &session, storage_handle *scratch) const override;
 };
 
 // Validate a non-negative configuration temperature and return the ABI-sized value; negative values disable a request and oversized values fail.
@@ -430,7 +348,7 @@ std::optional<int16_t> visit_target(const Print &print,
             continue;
         ExtrusionSettingsContext context = ProcessParameterHelpers::settings_context(
             print, tool_group, extrusion);
-        return extrusion_target(context.print_config, context.region_config, tool, context.first_layer);
+        return extrusion_target(context, tool);
     }
     return filament_target(print.config(), tool, first_layer);
 }
@@ -596,6 +514,16 @@ void StartupTemperature::pipeline_run(PluginCall call, run_ctx_extrusion_edition
     for (const StartupToolTarget &target : heating.other_tools)
         append_heater_event(call.storage(), events,
                             HeaterRequest{HeaterKind::Tool, target.tool, target.temperature, false}, true);
+}
+
+} // namespace
+
+// Resolve the borrowed source layer's regional overrides before filament fallback using its first-layer status; return no target for disabled values, propagate conversion errors, and leave all state unchanged.
+std::optional<int16_t> extrusion_target(const ExtrusionSettingsContext &context,
+                                        const extruder_index_t tool)
+{
+    return TemperatureTargets::extrusion_target(context.print_config, context.region_config, tool,
+                                                context.first_layer);
 }
 
 // Return the process-local layer plugin singleton associated with the supplied orchestrator handle.
@@ -829,8 +757,7 @@ std::unique_ptr<TemperatureSession> LayerTemperature::prepare(PluginCall call, c
                     ExtrusionSettingsContext context = ProcessParameterHelpers::settings_context(
                         print, tool_group, extrusion);
                     last_source_first_layer = context.first_layer;
-                    const std::optional<int16_t> target = extrusion_target(
-                        context.print_config, context.region_config, tool, context.first_layer);
+                    const std::optional<int16_t> target = extrusion_target(context, tool);
                     if (!target || *target <= 0)
                         continue;
                     TrackedHeater &state = tracked_tool(tools, tool, semm);
@@ -844,6 +771,7 @@ std::unique_ptr<TemperatureSession> LayerTemperature::prepare(PluginCall call, c
             }
         }
     }
+    edit_decisions(call, batch, decisions);
     return session;
 }
 
@@ -869,8 +797,6 @@ void LayerTemperature::edit_group(PluginCall call, LayerEditGroup group, Tempera
     }
     session.progress.advance(call, session.total, "Resolving extrusion temperatures");
 }
-
-} // namespace
 
 // Register the plan-level startup and layer-level temperature providers in the supplied orchestrator without taking ownership,
 // then copy the description of each provider's selection setting; rejected descriptions or allocation failures throw.

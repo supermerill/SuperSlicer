@@ -28,6 +28,7 @@
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/PrintRegion.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/DefaultTemperature.hpp"
 #include "libslic3r/Steps/StepExtrusionEdition.hpp"
 #include "libslic3r/Steps/StepLayerExtrusionEdition.hpp"
 #include "libslic3r/Steps/StepLayerHeightGeneration.hpp"
@@ -48,7 +49,9 @@ creating a plan. A declared linear STL catalogue checks the real export pipeline
 
     SDK TEST_CASE -> TemperatureTargets: resolve borrowed configuration views
     provider TEST_CASE -> append_temperature_root(): acquire canonical source paths
-        `-- run_temperature_plugins(): plan events -> export_with_firmware()
+                       -> run_temperature_plugins(): plan and publish events
+                       -> export_with_firmware(): inspect firmware output
+    derived provider TEST_CASE -> layer edit step: publish a heater request added by the serial hook
     catalogue TEST_CASE -> linear_cases(): check setting coverage -> STL export
 */
 
@@ -59,6 +62,26 @@ using namespace Slic3r::Printing;
 using namespace Slic3r::Test::GCode;
 using namespace Slic3r::Test::PerimeterPluginTests;
 using Slic3r::Test::TransitionPipeline::ScopedActivePlugins;
+
+namespace Temperature = slic3r_api::LayerExtrusionEdit::DefaultTemperaturePlugin;
+
+// Add one bed request without replacing the base planner or publication code.
+class TemperatureDecisionProbe final : public Temperature::LayerTemperature
+{
+public:
+    using LayerTemperature::LayerTemperature;
+
+private:
+    // Return the stable test provider identifier.
+    const char *id_impl() const noexcept override { return "test.layer_temperature_decisions"; }
+
+    // Add a non-waiting bed request before the test plan's first layer.
+    void edit_decisions(slic3r_api::PluginCall, const slic3r_api::LayerExtrusionEdit::LayerEditBatch &,
+                        Temperature::LayerDecisions &decisions) const override
+    {
+        decisions.at(0).at(0).before.push_back({Temperature::HeaterKind::Bed, EXTRUDER_ID_UNKNOWN, 73, false});
+    }
+};
 
 // Restore every active plugin after one activation change; construction checks the requested state and destruction restores the captured set even when a test throws.
 class ScopedPluginActivation
@@ -715,6 +738,37 @@ TEST_CASE("Temperature plugins register and activate their two providers",
     REQUIRE(layer != nullptr);
     CHECK(Slic3r::Orchestrator::instance().is_plugin_active(startup));
     CHECK(Slic3r::Orchestrator::instance().is_plugin_active(layer));
+}
+
+TEST_CASE("A derived temperature provider publishes decisions added by its planning hook",
+          "[plugins][temperature][temperature-hook]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    const char *id = "test.layer_temperature_decisions";
+    static TemperatureDecisionProbe probe(reinterpret_cast<orchestrator_handle *>(&host));
+    if (host.get_plugin(id) == nullptr)
+        REQUIRE(host.register_plugin(probe.c_instance()));
+
+    PreparedPerimeterPrint prepared;
+    prepare_cube_print(prepared, perimeter_config({}));
+    Layer &source_layer = prepared.print.object(0).layer(0);
+    LayerRegionIsland source({&source_layer.region(0)}, 0);
+    PrintingLayerGroup &layer = append_temperature_layer(prepared.print, source_layer.scaled_print_z());
+    append_temperature_visit(layer, 0, source, 0.0, 1.0);
+    REQUIRE(count_heater_properties(layer.events.before()) == 0);
+
+    ScopedActivePlugins active({id});
+    Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, host, prepared.print);
+
+    const ExtrusionEntity &events = layer.events.before();
+    REQUIRE(count_heater_properties(events) == 1);
+    REQUIRE(events.child_count() == 1);
+    const ExtrusionPropertyHeater *heater = events.child(0).get_property<ExtrusionPropertyHeater>();
+    REQUIRE(heater != nullptr);
+    CHECK(heater->heater == C_EXTRUSION_HEATER_BED);
+    CHECK(heater->temperature_C == 73);
+    CHECK(heater->wait == 0);
 }
 
 TEST_CASE("Temperature startup and layer targets follow configured priorities",
