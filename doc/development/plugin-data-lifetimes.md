@@ -811,6 +811,8 @@ The pattern generation callback borrows the provided buffers, without allocating
 
 Support families declare style-specific automatic preferences only for sparse paths. Contact and interface roles fall back to group ranking; explicit per-object choices still win.
 
+The internal host C++ helper `Support::Toolpath::generate_paths()` accepts an optional `InterfaceFill`. Each worker invokes it synchronously, but multiple workers can invoke it in parallel, so it must be reentrant. It borrows the worker's `PluginCall` and scratch storage, along with the fused areas and recipe of a dense pass above the bed. The callback appends owned children to a temporary extrusion destination. It must not retain context views or the destination after returning. Base passes, bed flanges and contact loops remain in the shared pipeline. Modulation and publication follow the callback. Public C structures are unchanged.
+
 Sources: `src/libslic3r/Plugins/Infill/DefaultInfillGenerator.cpp:279`, `src/libslic3r/Api/plugin/c/steps/slic3r_step_infill.h:40`, `src/libslic3r/Steps/StepSupportDemand.hpp`.
 
 ### C++ computed views
