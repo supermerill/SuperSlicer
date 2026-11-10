@@ -110,7 +110,9 @@ public:
     
     GCodeReader() : m_verbose(false), m_extrusion_axis('E') { this->reset(); }
     void reset() { memset(m_position, 0, sizeof(m_position)); }
-    void apply_config(const GCodeConfig &config);
+    // Copy reader settings and use the explicit flavor to choose the extrusion axis.
+    void apply_config(const GCodeConfig &config, GCodeFlavor flavor);
+    // Apply dynamic reader settings and choose the extrusion axis from the configured firmware ID.
     void apply_config(const DynamicPrintConfig &config);
 
     template<typename Callback>

@@ -108,7 +108,7 @@ class FirmwareProbe(GCodeFirmwarePlugin):
 
     def __init__(self, api):
         """Register the provider as an alternative firmware."""
-        super().__init__(FIRMWARE, exclusive_group="gcode_firmware_plugin")
+        super().__init__(FIRMWARE, exclusive_group="gcode_flavor")
         self.api = api
 
     def create(self, call, print, scripts):

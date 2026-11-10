@@ -2404,7 +2404,7 @@ TEST_CASE("Firmware script replay observes its parent stop during the Reader cal
     Print print;
     Test::GCode::configure_standard_firmware(print);
     print.mutable_printing_plan().groups.emplace_back().layers.emplace_back().tool_groups.emplace_back().extruder_id = 0;
-    Plugin *provider = host.get_plugin("gcode.firmware.marlin2");
+    Plugin *provider = host.get_plugin("marlin2");
     REQUIRE(provider != nullptr);
     Orchestrator::RunContext run;
     PluginExecution parent(host, *provider, &print, GCODE_FIRMWARE, run, ServiceFailurePolicy::Local);
@@ -3857,7 +3857,7 @@ TEST_CASE("G-code reader execution rejects inactive and wrong-step providers",
     REQUIRE(orchestrator.set_plugin_active("gcode.reader.test.a", true));
 
     CHECK_THROWS_WITH(read_gcode(orchestrator, nullptr,
-        "gcode.firmware.marlin1", initial, "G1 X1\n"),
+        "marlin", initial, "G1 X1\n"),
         Catch::Matchers::Contains("is not a G-code reader"));
 }
 

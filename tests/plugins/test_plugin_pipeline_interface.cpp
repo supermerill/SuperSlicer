@@ -958,7 +958,7 @@ TEST_CASE("Perimeter preparation pipeline exports a small STL without an injecte
     demand.calls = 0;
     DynamicPrintConfig baseline = DynamicPrintConfig::full_print_config();
     baseline.set_deserialize_strict({{"step_gcode_plugin", "gcode.printing_plan_file_writer"},
-                                    {"gcode_firmware_plugin", "gcode.firmware.marlin2"}});
+                                    {"gcode_flavor", "marlin2"}});
     const std::vector<E2E::Case> cases = E2E::linear_cases(active.host, {"test.pipeline.pre_perimeter"}, baseline, {});
     REQUIRE(cases.size() == 1);
     Model model;

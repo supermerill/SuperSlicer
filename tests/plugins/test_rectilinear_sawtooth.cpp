@@ -497,7 +497,7 @@ TEST_CASE("Sawtooth exports G-code with raised teeth",
         {"fill_density", "20%"}, {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
         {"nozzle_diameter", "0.4"}, {"top_infill_extrusion_width", width},
         {"top_solid_layers", "1"}, {"bottom_solid_layers", "0"},
-        {"gcode_firmware_plugin", "gcode.firmware.marlin2"}, {"gcode_exporter_plugin", "gcode.exporter.simple"},
+        {"gcode_flavor", "marlin2"}, {"gcode_exporter_plugin", "gcode.exporter.simple"},
         {"binary_gcode", "0"}
     });
     Model model;

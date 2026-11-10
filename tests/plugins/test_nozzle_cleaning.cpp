@@ -207,7 +207,7 @@ TEST_CASE("Nozzle cleaning exports its command exactly once for two STL objects"
     config.set_deserialize_strict({
         {"print_plan_builder", "ordering.plan_builder.by_object"},
         {"complete_objects_step", "0"}, {"skirts", "0"}, {"brim_width", "0"},
-        {"binary_gcode", "0"}, {"gcode_firmware_plugin", "gcode.firmware.marlin2"},
+        {"binary_gcode", "0"}, {"gcode_flavor", "marlin2"},
         {"gcode_exporter_plugin", "gcode.exporter.simple"},
         {"nozzle_cleaning_gcode", command}, {"nozzle_cleaning_interval_layers", "1"},
         {"nozzle_cleaning_interval_volume", "0"}, {"nozzle_cleaning_interval_retractions", "0"},

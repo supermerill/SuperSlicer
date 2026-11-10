@@ -237,7 +237,7 @@ TEST_CASE("Support gap fill exports a complete linear STL catalogue", "[plugins]
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     DynamicPrintConfig baseline = configuration(true);
     baseline.set_deserialize_strict({{"step_gcode_plugin", "gcode.printing_plan_file_writer"},
-        {"gcode_firmware_plugin", "gcode.firmware.marlin2"},
+        {"gcode_flavor", "marlin2"},
         {"gcode_comments", "1"}, {"use_relative_e_distances", "0"},
         {"filament_diameter", "1.75,1.75"},
         {"output_filename_format", "support-gap-fill.gcode"}});

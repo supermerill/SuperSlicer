@@ -43,8 +43,8 @@ convention as `PreparedMove`, and is also used by the built-in Klipper firmware.
 In a `GCODE_FIRMWARE` provider's `create` operation, call
 `make_gcode_firmware_instance(std::move(session), call)` with the provider call
 you received. The instance owns the session and borrows that context for every
-operation, including destruction. Select the provider
-through `gcode_firmware_plugin`; no `gcode_flavor` compatibility is introduced here.
+operation, including destruction. Select the provider through `gcode_flavor`,
+whose values are the provider IDs.
 
 The default session is a reusable policy, not a restriction of the firmware ABI:
 a provider may implement `GCodeFirmwareSession` directly when its state policy is

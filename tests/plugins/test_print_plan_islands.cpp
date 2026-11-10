@@ -482,7 +482,7 @@ TEST_CASE("Object entry travels honor an absolute minimum height",
     print.apply(model, config);
     print.set_status_silent();
     print.process();
-    Test::GCode::select_printing_plan_firmware(print, "gcode.firmware.marlin2");
+    Test::GCode::select_printing_plan_firmware(print, "marlin2");
     const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
     Orchestrator::instance().export_gcode(print, output.string(), nullptr);
     const std::string text = Test::GCode::read_text_file(output);
@@ -600,7 +600,7 @@ TEST_CASE("Stepped copy group entries clear all preceding plan heights",
     print.apply(model, config);
     print.set_status_silent();
     print.process();
-    Test::GCode::select_printing_plan_firmware(print, "gcode.firmware.marlin2");
+    Test::GCode::select_printing_plan_firmware(print, "marlin2");
     const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
     Orchestrator::instance().export_gcode(print, output.string(), nullptr);
     const std::string text = Test::GCode::read_text_file(output);
@@ -754,7 +754,7 @@ TEST_CASE("Copy-set scripts and instance placeholders follow production groups",
     print.apply(model, config);
     print.set_status_silent();
     print.process();
-    Test::GCode::select_printing_plan_firmware(print, "gcode.firmware.marlin2");
+    Test::GCode::select_printing_plan_firmware(print, "marlin2");
     const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
     Orchestrator::instance().export_gcode(print, output.string(), nullptr);
     const std::string text = Test::GCode::read_text_file(output);
@@ -965,7 +965,7 @@ TEST_CASE("First-layer consumers follow each copy's source sequence",
     print.apply(model, config);
     print.set_status_silent();
     print.process();
-    Test::GCode::select_printing_plan_firmware(print, bambu ? "gcode.firmware.bambu" : "gcode.firmware.marlin2");
+    Test::GCode::select_printing_plan_firmware(print, bambu ? "bambu" : "marlin2");
     const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
     Orchestrator::instance().export_gcode(print, output.string(), nullptr);
     const std::string text = Test::GCode::read_text_file(output);
