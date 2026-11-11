@@ -726,11 +726,14 @@ travel.
 
 The implementation is internal to the host, under
 `src/libslic3r/Plugins/LayerExtrusionEdit/AvoidCrossing/`, not a third-party API.
-Each layer-group worker owns its copied inputs, routers and crossing caches;
-inputs outlive routers, and temporary geometry uses run-context plugin storage.
+`CompatibilityPlanner` holds the eligibility, routing and crossing logic shared by
+the provider and retraction planning. Each layer-group worker owns its copied
+inputs, routers and crossing caches. Inputs outlive routers. Temporary geometry
+uses the scratch storage lent to `edit_group()`; cancellation uses that call's
+token. The planner is destroyed before the call and scratch expire.
 
 ```text
-AvoidCrossingPerimetersTravel: choose a route for each eligible gap
+CompatibilityPlanner::path: choose a route for each eligible gap
 |-- LayerInputCache::get: retain target geometry, settings and spacing
 |   `-- build_input: copy public Print, Object and Layer views
 |-- PerimeterCrossing: prepare interiors and test the direct path

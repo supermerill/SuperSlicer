@@ -22,8 +22,8 @@ does not suppress explicit requests, tool changes or configured layer changes.
         `-- prepare_group() -> boundary_state() [copy the first and last scope facts]
     CreateRetraction::edit_group() [use the joined neighbour summaries and edit local phases]
         |-- decide_boundary() [preview the path and filter ordinary retractions]
-        |   |-- PerimeterTravelPlanner::path() / straight_path()
-        |   `-- PerimeterTravelPlanner::crosses()
+        |   |-- CompatibilityPlanner::path() / straight_path()
+        |   `-- CompatibilityPlanner::crosses()
         `-- write_outgoing_retraction() / write_incoming_retraction()
     CreateTerminalRetraction::pipeline_setup() [allocate an empty session]
     CreateTerminalRetraction::pipeline_run()
@@ -48,8 +48,8 @@ does not suppress explicit requests, tool changes or configured layer changes.
 #include <stdexcept>
 #include <vector>
 
+#include "AvoidCrossing/CompatibilityPlanner.hpp"
 #include "ExtrusionScopeHelpers.hpp"
-#include "PerimeterTravelPlanner.hpp"
 #include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
@@ -270,7 +270,7 @@ RetractionDecision decide_boundary(const Config &print_config,
                                    const BoundaryState &target,
                                    bool layer_change,
                                    bool actual_toolchange,
-                                   AvoidCrossingPerimetersTravelPlugin::PerimeterTravelPlanner &planner,
+                                   AvoidCrossing::CompatibilityPlanner &planner,
                                    bool known_travel_provider,
                                    bool perimeter_avoiding);
 
@@ -651,7 +651,7 @@ RetractionDecision decide_boundary(const Config &print_config,
                                    const BoundaryState &target,
                                    const bool layer_change,
                                    const bool actual_toolchange,
-                                   AvoidCrossingPerimetersTravelPlugin::PerimeterTravelPlanner &planner,
+                                   AvoidCrossing::CompatibilityPlanner &planner,
                                    const bool known_travel_provider,
                                    const bool perimeter_avoiding)
 {
@@ -841,7 +841,7 @@ int32_t CreateRetraction::used_config_keys(raw_used_config_key *keys) const noex
     if (keys != nullptr)
         std::copy(std::begin(used_keys), std::end(used_keys), keys);
     const int32_t count = int32_t(sizeof(used_keys) / sizeof(used_keys[0]));
-    return count + AvoidCrossingPerimetersTravelPlugin::PerimeterTravelPlanner::used_config_keys(
+    return count + AvoidCrossing::CompatibilityPlanner::used_config_keys(
         keys == nullptr ? nullptr : keys + count);
 }
 
@@ -952,7 +952,7 @@ void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, Retr
     const auto complete_scope = [&session, run_ctx]() {
         session.progress.advance(run_ctx, session.total.load(std::memory_order_relaxed), "Creating retractions");
     };
-    AvoidCrossingPerimetersTravelPlugin::PerimeterTravelPlanner planner(
+    AvoidCrossing::CompatibilityPlanner planner(
         group.print, group.plan, CancellationToken(run_ctx), scratch);
     const orchestrator_plugin_handle *travel_provider = orchestrator_select_plugin(
         m_orchestrator, print_config.handle(), STEP_LAYER_EXTRUSION_EDIT, "layer_extrusion_edit.travel");
