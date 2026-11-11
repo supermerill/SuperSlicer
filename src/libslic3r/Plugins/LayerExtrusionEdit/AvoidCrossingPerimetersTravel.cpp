@@ -50,7 +50,8 @@ worker callback, so their mutable caches are not shared between workers.
     prepare: allocate the session's connector and summary slots
     prepare_groups: join one ScopeTravelConnector::prepare per layer
     edit_group: own the planner for this task
-    `-- ScopeTravelConnector::connect: find gaps and insert the returned XY paths
+    |-- ScopeTravelConnector::collect: find gaps and snap nearby seams
+    `-- ScopeTravelConnector::apply: insert the returned XY paths and publish flags
         `-- LayerTravelPlanner::path: select straight travel or a detour
             |-- endpoint_enables_avoidance: check each endpoint's regional setting
             |-- input_for: obtain the target layer input
@@ -213,7 +214,8 @@ private:
     std::unique_ptr<ScopeTravelConnector> prepare(PluginCall, const LayerEditBatch &batch) const override;
     // Join all layer scans before any worker inserts travels.
     void prepare_groups(PluginCall call, const LayerEditBatch &batch, ScopeTravelConnector &connector) const override;
-    // Connect the current layer through a task-local planner; cancellation and failures propagate.
+    // Snap seams and fill travels on the current layer using a planner that borrows this task's scratch.
+    // Cancellation or invalid scopes can leave partial edits.
     void edit_group(PluginCall call, LayerEditGroup group, ScopeTravelConnector &connector, storage_handle *scratch) const override;
 
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
@@ -517,7 +519,8 @@ void AvoidCrossingPerimetersTravel::edit_group(PluginCall call, LayerEditGroup g
                                                const extruder_index_t extruder_id) {
         return planner.path(source, target, extruder_id);
     };
-    connector.connect(call, group.layer, group.index, route, "Connecting perimeter-avoiding travel paths");
+    const LayerTravelChronology chronology = connector.collect(group.layer, group.index, CancellationToken(call));
+    connector.apply(call, chronology, route, "Connecting perimeter-avoiding travel paths");
 }
 
 } // namespace

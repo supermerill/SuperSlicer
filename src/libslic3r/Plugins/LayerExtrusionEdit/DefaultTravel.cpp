@@ -14,7 +14,7 @@ and final materialization flags.
 
     prepare() allocates the session's connector and summary slots
     prepare_groups() joins one ScopeTravelConnector::prepare() per layer
-    edit_group() calls ScopeTravelConnector::connect() on the current layer
+    edit_group() collects gaps and applies straight paths on the current layer
     `-- straight_path() returns the exact source and target points
 */
 
@@ -58,7 +58,8 @@ private:
     // Join all layer scans before any travel is inserted.
     void prepare_groups(PluginCall call, const LayerEditBatch &batch, ScopeTravelConnector &connector) const override;
 
-    // Fill only the current layer's travel phases with direct paths.
+    // Snap seams, fill travels with direct paths and update flags on this layer only.
+    // Cancellation or invalid scopes can leave partial edits.
     void edit_group(PluginCall call, LayerEditGroup group, ScopeTravelConnector &connector, storage_handle *) const override;
 
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
@@ -121,7 +122,8 @@ void DefaultTravel::prepare_groups(PluginCall call, const LayerEditBatch &batch,
 
 void DefaultTravel::edit_group(PluginCall call, LayerEditGroup group, ScopeTravelConnector &connector, storage_handle *) const
 {
-    connector.connect(call, group.layer, group.index, straight_path, "Connecting ordered extrusion paths");
+    const LayerTravelChronology chronology = connector.collect(group.layer, group.index, CancellationToken(call));
+    connector.apply(call, chronology, straight_path, "Connecting ordered extrusion paths");
 }
 
 } // namespace

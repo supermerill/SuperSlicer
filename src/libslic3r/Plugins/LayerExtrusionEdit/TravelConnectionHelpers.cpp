@@ -8,8 +8,14 @@ Compact-scope travel connection implementation
 ==============================================
 
 CreateTransitionScope has already marked maximal printable scopes and reserved
-a travel phase before each real incoming transition. This module streams those
-roots, resolves their endpoints and fills only the reserved phase.
+a travel phase before each real incoming transition. collect() streams those
+roots and records real gaps without calling a planner. It snaps nearby seams
+immediately because a closed seam can also be the next pair's source. apply()
+plans the recorded paths, fills reserved phases and publishes materialized flags.
+The chronology owns vectors of plan views, not geometry, property pointers or
+traversal contexts. Use the same connector to apply it before structural plan
+mutation or layer destruction. apply() reads the connector's next-layer
+summaries. Leaf geometry edits do not change child lists.
 
 Layer workers remain independent. prepare() publishes a scalar prediction
 for the first scope. After the preparation tasks join, the preceding layer uses that fact
@@ -18,9 +24,15 @@ to update its own final outgoing flag without mutating the next layer.
     ScopeTravelConnector::prepare() predicts the first connection and counts scopes
     |-- scope_z_contexts() records the parent Z contributions for this layer
     `-- predict_first_materialized() checks where the first scope starts
-    ScopeTravelConnector::connect() edits the current layer and reports completed scopes
-    |-- next_nonempty_layer() reads the next prepared summary with a scope
-    `-- connect_to_scope() validates or fills a reserved travel phase
+    ScopeTravelConnector::collect() records the layer's gaps
+    |-- scope_z_contexts() records the parent Z contributions for this layer
+    `-- prepare_to_scope() validates pairs and snaps seams or records gaps
+        |-- source_geometry() and target_geometry() resolve endpoint leaves
+        `-- endpoint_from_leaf() copies position and regional provenance
+    ScopeTravelConnector::apply() writes paths and marks completed scopes
+    |-- planner chooses each planar path in pair order
+    |-- define_travel_leaf() validates endpoints and interpolates Z
+    `-- next_nonempty_layer() resolves the final outgoing flag
 */
 
 #include "TravelConnectionHelpers.hpp"
@@ -124,12 +136,16 @@ GeometricLeaf source_geometry(const ScopeEntity &source,
 GeometricLeaf target_geometry(const ScopeEntity &target,
     const ExtrusionScope::OrderedExtrusionScope &scope, coord_t inherited_z_offset);
 
-/* Connect one preceding scope or layer entry to a target scope. */
-bool connect_to_scope(ScopeEntity *source, ScopeEntity &target,
+/* Use the layer entry when source is null. Return true for a stored or marked
+   travel, or append a gap and its inherited target Z and return true.
+   Return false when no travel is needed, snapping nearby seams in place.
+   Invalid geometry, travel phases or transition flags throw. */
+bool prepare_to_scope(ScopeEntity *source, ScopeEntity &target,
     const PlannedPosition &layer_entry,
     const std::map<const extrusion_entity_handle *, coord_t> &z_contexts,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    const TravelPathPlanner &planner);
+    size_t pair_index, std::vector<PendingTravel> &travels,
+    std::vector<coord_t> &target_z_offsets);
 
 /* Predict the first scope's final materialized bit during preparation, before
    editing tasks start. */
@@ -432,11 +448,12 @@ GeometricLeaf target_geometry(const ScopeEntity &target,
     return result;
 }
 
-bool connect_to_scope(ScopeEntity *source, ScopeEntity &target,
+bool prepare_to_scope(ScopeEntity *source, ScopeEntity &target,
     const PlannedPosition &layer_entry,
     const std::map<const extrusion_entity_handle *, coord_t> &z_contexts,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    const TravelPathPlanner &planner)
+    const size_t pair_index, std::vector<PendingTravel> &travels,
+    std::vector<coord_t> &target_z_offsets)
 {
     ExtrusionScope::OrderedExtrusionScope target_scope(target.entity, key);
     const bool incoming = target_scope.has_incoming_transition();
@@ -477,10 +494,16 @@ bool connect_to_scope(ScopeEntity *source, ScopeEntity &target,
     }
     if (!incoming)
         throw std::runtime_error("Discontinuous scopes have no reserved travel phase.");
-    const std::vector<c_point> path = planner(
-        source_endpoint, target_endpoint, target.tool_group.extruder_id());
-    define_travel_leaf(target_scope.travel(), path, source_endpoint.position,
-                       target_endpoint.position, target.layer_group.print_z(), target_z);
+    PendingTravel pending;
+    pending.source = source_endpoint;
+    pending.target = target_endpoint;
+    pending.extruder_id = target.tool_group.extruder_id();
+    if (source != nullptr)
+        pending.source_extrusion = source->printing_extrusion;
+    pending.target_extrusion = target.printing_extrusion;
+    pending.pair_index = pair_index;
+    travels.push_back(pending);
+    target_z_offsets.push_back(target_z);
     return true;
 }
 
@@ -514,7 +537,6 @@ ScopeTravelConnector::ScopeTravelConnector(
     m_layers(count)
 {}
 
-/* Find the next prepared layer containing a scope. */
 const ScopeTravelConnector::LayerBoundarySummary *
 ScopeTravelConnector::next_nonempty_layer(const size_t flat_idx) const
 {
@@ -554,67 +576,101 @@ void ScopeTravelConnector::prepare(PrintingLayerGroup &layer, const uint32_t ind
     m_total.fetch_add(scope_count, std::memory_order_relaxed);
 }
 
-void ScopeTravelConnector::connect(PluginCall call, PrintingLayerGroup &layer, const uint32_t index,
-    const TravelPathPlanner &planner, const char *progress_message)
+LayerTravelChronology ScopeTravelConnector::collect(PrintingLayerGroup &layer,
+    const uint32_t index, CancellationToken cancel) const
 {
-    if (!planner)
-        throw std::invalid_argument("ScopeTravelConnector needs a path planner.");
     const LayerBoundarySummary &summary = m_layers[index];
     if (!summary.prepared)
-        throw std::runtime_error("Travel run has no prepared layer summary.");
+        throw std::runtime_error("Travel collection has no prepared layer summary.");
+    LayerTravelChronology chronology;
+    chronology.print_z = layer.print_z();
+    chronology.flat_idx = index;
     if (!summary.has_scope)
-        return;
+        return chronology;
 
     const PlannedPosition entry = layer_entry_position(layer, m_entry_position_property);
     const std::map<const extrusion_entity_handle *, coord_t> contexts =
         scope_z_contexts(layer, m_scope_property);
-    const LayerBoundarySummary *following = next_nonempty_layer(index);
-    const uint64_t total = m_total.load(std::memory_order_relaxed);
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,
-        [this, &entry, &contexts, &planner, call, progress_message, following, total]
+        [this, &entry, &contexts, &chronology, cancel]
         (ScopeEntity *previous, ScopeEntity *next) {
-            call.throw_if_cancelled();
+            cancel.throw_if_cancelled();
             if (next != nullptr) {
-                const bool materialized = connect_to_scope(
-                    previous, *next, entry, contexts, m_scope_property, planner);
-                PrintingExtrusionScopeProperty *target = next->entity.get_mutable(m_scope_property);
-                if (target == nullptr)
-                    throw std::runtime_error("A target scope lost its marker.");
-                printing_extrusion_scope_set_flag(*target,
-                    PRINTING_EXTRUSION_SCOPE_INCOMING_TRAVEL_MATERIALIZED, materialized);
-                if (previous != nullptr) {
-                    PrintingExtrusionScopeProperty *source =
-                        previous->entity.get_mutable(m_scope_property);
-                    if (source == nullptr)
-                        throw std::runtime_error("A source scope lost its marker.");
-                    printing_extrusion_scope_set_flag(*source,
-                        PRINTING_EXTRUSION_SCOPE_OUTGOING_TRAVEL_MATERIALIZED, materialized);
-                }
-                m_progress.advance(call, total, progress_message);
+                const bool materialized = prepare_to_scope(
+                    previous, *next, entry, contexts, m_scope_property,
+                    chronology.roots.size(), chronology.travels, chronology.target_z);
+                chronology.roots.push_back(next->entity);
+                chronology.materialized.push_back(materialized);
                 return;
             }
             if (previous != nullptr) {
-                const bool has_outgoing = printing_extrusion_scope_has_flag(
+                chronology.final_root = previous->entity;
+                chronology.final_has_outgoing = printing_extrusion_scope_has_flag(
                     *previous->property, PRINTING_EXTRUSION_SCOPE_OUTGOING_TRANSITION);
-                const bool materialized = following != nullptr ?
-                    following->first_travel_materialized_after_run : false;
-                if ((following != nullptr &&
-                     following->first_has_incoming_transition != has_outgoing) ||
-                    (following == nullptr && has_outgoing))
-                    throw std::runtime_error("Inter-layer scopes disagree about their transition.");
-                PrintingExtrusionScopeProperty *source =
-                    previous->entity.get_mutable(m_scope_property);
-                if (source == nullptr)
-                    throw std::runtime_error("A final scope lost its marker.");
-                printing_extrusion_scope_set_flag(*source,
-                    PRINTING_EXTRUSION_SCOPE_OUTGOING_TRAVEL_MATERIALIZED, materialized);
             }
         }, MatchingEntityDescendants::Skip);
     traversal.process(layer);
+    return chronology;
 }
 
-/* Return the direct path used by the simple provider and advanced fallbacks. */
+void ScopeTravelConnector::apply(PluginCall call, const LayerTravelChronology &chronology,
+    const TravelPathPlanner &planner, const char *progress_message)
+{
+    if (!planner)
+        throw std::invalid_argument("ScopeTravelConnector needs a path planner.");
+    if (chronology.roots.empty())
+        return;
+    const uint64_t total = m_total.load(std::memory_order_relaxed);
+    size_t travel_idx = 0;
+    for (size_t pair_idx = 0; pair_idx < chronology.roots.size(); ++pair_idx) {
+        call.throw_if_cancelled();
+        // Gaps are sparse, but every destination needs flags and a progress advance.
+        if (travel_idx < chronology.travels.size() &&
+            chronology.travels[travel_idx].pair_index == pair_idx) {
+            const PendingTravel &pending = chronology.travels[travel_idx];
+            const std::vector<c_point> path = planner(
+                pending.source, pending.target, pending.extruder_id);
+            const ExtrusionScope::OrderedExtrusionScope target_scope(
+                chronology.roots[pair_idx], m_scope_property);
+            define_travel_leaf(target_scope.travel(), path,
+                pending.source.position, pending.target.position,
+                chronology.print_z, chronology.target_z[travel_idx]);
+            ++travel_idx;
+        }
+        const bool materialized = chronology.materialized[pair_idx];
+        MutableExtrusionEntity target_root = chronology.roots[pair_idx];
+        PrintingExtrusionScopeProperty *target = target_root.get_mutable(m_scope_property);
+        if (target == nullptr)
+            throw std::runtime_error("A target scope lost its marker.");
+        printing_extrusion_scope_set_flag(*target,
+            PRINTING_EXTRUSION_SCOPE_INCOMING_TRAVEL_MATERIALIZED, materialized);
+        if (pair_idx > 0) {
+            MutableExtrusionEntity source_root = chronology.roots[pair_idx - 1];
+            PrintingExtrusionScopeProperty *source = source_root.get_mutable(m_scope_property);
+            if (source == nullptr)
+                throw std::runtime_error("A source scope lost its marker.");
+            printing_extrusion_scope_set_flag(*source,
+                PRINTING_EXTRUSION_SCOPE_OUTGOING_TRAVEL_MATERIALIZED, materialized);
+        }
+        m_progress.advance(call, total, progress_message);
+    }
+    // The following layer owns its first incoming flag; only read its summary.
+    call.throw_if_cancelled();
+    const LayerBoundarySummary *following = next_nonempty_layer(chronology.flat_idx);
+    if ((following != nullptr &&
+         following->first_has_incoming_transition != chronology.final_has_outgoing) ||
+        (following == nullptr && chronology.final_has_outgoing))
+        throw std::runtime_error("Inter-layer scopes disagree about their transition.");
+    MutableExtrusionEntity final_root = chronology.final_root;
+    PrintingExtrusionScopeProperty *source = final_root.get_mutable(m_scope_property);
+    if (source == nullptr)
+        throw std::runtime_error("A final scope lost its marker.");
+    printing_extrusion_scope_set_flag(*source,
+        PRINTING_EXTRUSION_SCOPE_OUTGOING_TRAVEL_MATERIALIZED,
+        following != nullptr ? following->first_travel_materialized_after_run : false);
+}
+
 std::vector<c_point> straight_path(const TravelEndpoint &source,
                                    const TravelEndpoint &target, extruder_index_t)
 {
