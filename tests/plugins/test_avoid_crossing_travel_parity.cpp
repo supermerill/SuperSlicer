@@ -220,7 +220,7 @@ TEST_CASE("Avoid-crossing keeps global adhesion travels direct",
             "layer_extrusion_edit.transition_scope.default", "layer_extrusion_edit.entry_state.default",
             "layer_extrusion_edit.travel.avoid_crossing_perimeters"});
         const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
-        Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
+        Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, orchestrator, print);
         REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
     }
     std::vector<Leaf> leaves;
@@ -521,7 +521,7 @@ TEST_CASE("Default travel with avoidance disabled equals explicit straight trave
             REQUIRE(selected->pipeline_interface() != nullptr);
             const uint64_t before = selected->get_run_count();
             const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
-            Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
+            Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, orchestrator, print);
             REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
             CHECK(selected->get_run_count() == before + 1);
         }
@@ -818,7 +818,7 @@ void check_scene(const Scene scenario)
                 "layer_extrusion_edit.travel", &print.config())->get_id() ==
                 "layer_extrusion_edit.travel.avoid_crossing_perimeters");
             const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
-            Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
+            Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, orchestrator, print);
             REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
         }
         REQUIRE(print.printing_plan() != nullptr);
@@ -1074,7 +1074,16 @@ Points oracle_path(const Leaf &source, const Leaf &target, const PrintingPlan &p
         entry->init_layer(layer);
     }
     AvoidCrossingPerimeters &router = *entry;
-    const std::vector<const Layer *> printed_layers{&layer};
+    // Support travels are tested against the object layer already printed below.
+    std::vector<const Layer *> printed_layers;
+    if (layer.get_property<LayerSupportProperty>() != nullptr) {
+        for (const Layer &candidate : layer.object()->layers()) {
+            if (candidate.scaled_print_z() >= layer.scaled_print_z() + SCALED_EPSILON)
+                break;
+            printed_layers = {&candidate};
+        }
+    } else
+        printed_layers = {&layer};
     router.prepare_crossing_test({layer, printed_layers, target.owner->printing_catalog_id,
         target.tool, std::max<coord_t>(1, scale_i(print.config().nozzle_diameter.get_at(target.tool) * 0.5)), []() {}});
     if (!router.can_cross_perimeter(Polyline(from, to), true))

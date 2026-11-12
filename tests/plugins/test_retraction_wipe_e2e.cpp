@@ -126,6 +126,7 @@ TEST_CASE("Wipe percentages reach production G-code", "[plugins][plugin-e2e][lay
     }
     const Plugin *crossing = host.get_plugin("layer_extrusion_edit.wipe.crossing");
     REQUIRE(crossing != nullptr);
+    REQUIRE(crossing->get_used_config_keys().size() == 9);
     for (const Plugin::UsedConfigKey &key : crossing->get_used_config_keys()) {
         INFO("crossing used setting: " << key.key);
         REQUIRE(domains.count(key.key) == 1);

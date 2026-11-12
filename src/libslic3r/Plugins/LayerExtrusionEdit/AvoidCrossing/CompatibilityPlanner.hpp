@@ -12,7 +12,7 @@ avoidance_enabled() checks both endpoints' regional activation and valid object
 instances, then the target's first-layer exclusion, without building geometry.
 The perimeter-avoiding travel provider asks path() for its route; retraction
 planning asks crosses() whether a route crosses a perimeter contour:
-    CompatibilityPlanner planner(print, plan, CancellationToken(call), scratch);
+    CompatibilityPlanner planner(print, plan, CancellationToken(call), scratch, group_idx, print_z);
     const std::vector<c_point> route = planner.path(source, target, extruder_id);
     bool retract = planner.crosses(source, target, extruder_id, route);
 */
@@ -35,7 +35,9 @@ class CompatibilityPlanner
 {
 public:
     // Copy the borrowed views and token and use non-null scratch for temporary geometry.
-    CompatibilityPlanner(Print print, ConstPrintingPlan plan, CancellationToken cancel, storage_handle *scratch);
+    // The group index and layer-group Z select the printed layers for platter queries.
+    CompatibilityPlanner(Print print, ConstPrintingPlan plan, CancellationToken cancel, storage_handle *scratch,
+                         uint32_t group_idx, coord_t print_z);
 
     // Report the avoidance settings shared by travel and retraction planning. Call with null to
     // get the count, then supply a caller-owned array of that size; copied entries borrow static key strings.
@@ -51,8 +53,9 @@ public:
     // Require a valid nonempty region island and a catalog entry naming an existing instance of that island's object.
     bool endpoint_has_object_instance(const TravelConnection::TravelEndpoint &endpoint) const;
 
-    // Return print-space routing for an eligible gap whose direct path crosses a perimeter, otherwise its
-    // direct segment; cancellation propagates.
+    // Return the direct print-space segment unless an eligible gap crosses prepared contours.
+    // Off-object targets with regional provenance use platter contours to test the direct segment;
+    // routing still uses the target owner's geometry. Cancellation and geometry failures propagate.
     std::vector<c_point> path(const TravelConnection::TravelEndpoint &source,
                               const TravelConnection::TravelEndpoint &target,
                               extruder_index_t extruder_id);
@@ -100,6 +103,8 @@ private:
     ConstPrintingPlan m_plan;
     CancellationToken m_cancel;
     storage_handle *m_scratch;
+    uint32_t m_group_idx;
+    coord_t m_print_z;
     LayerInputCache m_inputs;
     std::map<RouterKey, std::unique_ptr<RoutingState>> m_routers;
     // Retraction filtering keeps tops, so it uses its own crossing cache per layer and tool.

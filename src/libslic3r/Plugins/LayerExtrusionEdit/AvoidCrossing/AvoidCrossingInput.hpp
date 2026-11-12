@@ -14,7 +14,11 @@ stable, immutable LayerInput containing the target slices, the filled areas
 published by perimeter processing, and spacing averages in scaled coordinates.
 Each RegionInput retains raw slices, reconstructed fill areas, solid fill areas, top surfaces and
 regional settings, including regions with no slices. For support targets, Input
-also copies object-layer perimeter slices strictly below print Z + SCALED_EPSILON.
+also copies the owner's object-layer perimeter slices strictly below print Z +
+SCALED_EPSILON for routing. platter_blockers separately unions the last normal
+object slices below a supplied Z plus epsilon, translated by each real instance's
+shift, for the current and earlier printing groups. Synthetic entries such as
+wipe towers supply no blockers. These areas use platter coordinates.
 
 An external boundary is a routing ring built from object holes placed at their
 instance shifts in print coordinates, rather than from the target's local filled
@@ -27,6 +31,8 @@ layer_at_print_z finds an exact object-layer Z; first_layer_below_print_z finds
 the last object layer strictly below a supplied Z. Neither searches auxiliary
 layers. is_first_layer reports exact equality with normal layer zero's print Z,
 including auxiliary targets; it returns false when there are no normal layers.
+is_off_object_layer compares the layer handle with the normal layer at its Z;
+auxiliary layers, including the global auxiliary owner's layers, are off object.
 Geometry and settings are copied; no host handle is retained. Keep Input
 alive while consumers borrow its target. Workers own separate inputs and geometry.
 Allocation storage may be shared; the host synchronizes its allocation bookkeeping.
@@ -50,6 +56,7 @@ namespace slic3r_api {
 class Print;
 class Object;
 class Layer;
+class ConstPrintingPlan;
 namespace LayerExtrusionEdit { namespace AvoidCrossing {
 
 // Select the owner first (global auxiliary owner or indexed print object), then its layer collection.
@@ -117,7 +124,7 @@ struct ExternalObjectInput
     PluginCommon::work::Points instance_shifts;
 };
 
-// Own the immutable target and, for support, perimeter slices from strictly below Z + SCALED_EPSILON.
+// Own the target and local support routing slices.
 struct Input
 {
     std::unique_ptr<const LayerInput> target;
@@ -135,8 +142,13 @@ struct ExternalInput
 std::optional<uint32_t> layer_at_print_z(const Object &object, coord_t z);
 // Find the last object layer strictly below the supplied scaled Z; auxiliary layers are ignored.
 std::optional<uint32_t> first_layer_below_print_z(const Object &object, coord_t z);
-// Given an existing public layer identity, own its geometry/settings and the support's lower perimeter slices (empty if absent).
+// Copy geometry, settings and support routing slices.
 Input build_input(storage_handle *storage, const Print &print, LayerIdentity target);
+// Return whether the layer is absent from its owner's normal object layers.
+bool is_off_object_layer(const Layer &layer);
+// Union the last normal object slices below Z plus epsilon for real instances in groups through group_idx.
+PluginCommon::polygon_work::ExPolygons platter_blockers(storage_handle *storage,
+    ConstPrintingPlan plan, uint32_t group_idx, coord_t print_z);
 // Return whether this layer shares the first object layer's print Z, including auxiliary layers; false without object layers.
 bool is_first_layer(const Object &object, const Layer &layer);
 // Given an existing public layer identity, own ordered external holes/shifts and the global spacing at its Z.

@@ -36,11 +36,15 @@ objects; the external input is copied only when requested. The router may keep a
 direct path when its heuristic cannot find an acceptable detour or the extra
 length exceeds the configured limit; it does not guarantee a shortest or
 crossing-free path. The planner restores the instance shift and exact original
-endpoints before returning XY points.
+endpoints before returning XY points. For off-object targets with a region and a
+real instance, such as support and per-object brim, the direct path is tested in
+platter coordinates against the object areas below the layer-group Z, from real
+instances of the current and earlier groups; routing geometry remains the owner's
+local boundary.
 
-crosses() subtracts the target instance shift from the route and tests it the
-same way, keeping top surfaces as interior. Missing or different object
-provenance counts as a crossing.
+The retraction filter calls crosses(), which subtracts the target instance
+shift and tests the target layer's contours, keeping top surfaces as interior.
+Missing or different object provenance counts as a crossing.
 
 Each planner owns its copied inputs, one router per target layer and tool, and
 one crossing cache per target layer and tool. Inputs outlive the
@@ -55,7 +59,7 @@ caches are not shared between workers.
     |-- input_for: obtain the target layer input
     |   `-- LayerInputCache::get: retain copied geometry, settings and spacing
     |-- router_for: retain layer/tool state and defer external input
-    |-- PerimeterCrossing::prepare/can_cross_perimeter: test the direct path
+    |-- PerimeterCrossing::prepare/prepare_platter/can_cross_perimeter: test the direct path
     `-- TravelRouter::travel_to: choose a route within the detour budget
     crosses: classify a route for retraction planning
     |-- input_for: obtain the target layer input
@@ -96,12 +100,15 @@ int32_t CompatibilityPlanner::used_config_keys(raw_used_config_key *keys) noexce
 }
 
 CompatibilityPlanner::CompatibilityPlanner(Print print, ConstPrintingPlan plan,
-                                           CancellationToken cancel, storage_handle *scratch) :
+                                           CancellationToken cancel, storage_handle *scratch,
+                                           uint32_t group_idx, coord_t print_z) :
     m_print(print),
     m_print_config(print.config()),
     m_plan(plan),
     m_cancel(cancel),
-    m_scratch(scratch)
+    m_scratch(scratch),
+    m_group_idx(group_idx),
+    m_print_z(print_z)
 {}
 
 c_point CompatibilityPlanner::local_point(const c_point point, const TravelEndpoint &endpoint) const
@@ -222,12 +229,20 @@ std::vector<c_point> CompatibilityPlanner::path(const TravelEndpoint &source,
         m_print_config.vector_float_or_default("nozzle_diameter", extruder_id, 0.4);
     const coord_t nozzle_radius = std::max<coord_t>(1, scale_i(nozzle_diameter * 0.5));
     m_cancel.throw_if_cancelled();
-    state.crossing.prepare(m_scratch, *input.target, extruder_id, nozzle_radius,
-                           [this]() { m_cancel.throw_if_cancelled(); });
+    // Off-object targets are tested against the printed objects on the platter.
+    const bool off_object = AC::is_off_object_layer(target_layer_view);
+    if (off_object)
+        state.crossing.prepare_platter(m_scratch, m_plan, m_group_idx, m_print_z, nozzle_radius,
+                                       [this]() { m_cancel.throw_if_cancelled(); });
+    else
+        state.crossing.prepare(m_scratch, *input.target, extruder_id, nozzle_radius,
+                               [this]() { m_cancel.throw_if_cancelled(); });
     m_cancel.throw_if_cancelled();
 
     Work::Polyline direct;
-    direct.points = {local_source, local_target};
+    direct.points = off_object ?
+        Work::Points{{source.position.x, source.position.y}, {target.position.x, target.position.y}} :
+        Work::Points{local_source, local_target};
     m_cancel.throw_if_cancelled();
     if (!state.crossing.can_cross_perimeter(direct, true))
         return straight_path(source, target, extruder_id);

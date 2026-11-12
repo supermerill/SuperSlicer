@@ -6,6 +6,7 @@
 
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintHelpers.hpp"
+#include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Plugins/Common/ClipperHelpers.hpp"
 
@@ -30,8 +31,12 @@ layers at that exact height also qualify, while owners without normal layers do 
 Regional flow spacing and external width are averaged
 over regions with raw slices, with the nozzle average as fallback.
 
-For support targets build_input also copies the object-layer perimeter slices
-strictly below target Z + SCALED_EPSILON. build_external_input independently reads
+For support targets build_input also copies the owner's object-layer perimeter slices
+strictly below target Z + SCALED_EPSILON for routing. platter_blockers separately
+unions last normal object slices below a supplied Z plus epsilon, translated for
+real catalog instances in the current and earlier groups. Synthetic entries are
+ignored. is_off_object_layer compares a layer handle with the normal layer at its Z.
+build_external_input independently reads
 each object's exact-Z layer for holes and the global perimeter-spacing average.
 For support it appends holes from the last object layer strictly below target Z +
 SCALED_EPSILON, even when that layer is at the target Z and repeats the exact-Z
@@ -54,6 +59,9 @@ An owner without normal layers cannot mark a target as first_layer.
     |-- layer_at_print_z: find an exact-Z object-layer index
     |-- first_layer_below_print_z: find the last object-layer index below the supplied Z
     `-- default_spacing: supply the fallback when no exact-Z region has slices
+    platter_blockers: union translated object slices from eligible printing groups
+    `-- first_layer_below_print_z: select each object's last normal layer below Z plus epsilon
+    is_off_object_layer: compare the normal layer at Z with the supplied layer
     tool_mask: union regional perimeter, sparse and solid areas for one tool
 
 The caller supplies temporary API storage and keeps the print unchanged during
@@ -77,6 +85,12 @@ static LayerInput copy_layer(storage_handle *storage, const Print &print, LayerI
 static RegionInput copy_region(storage_handle *storage, const Layer &layer, const LayerRegion &region, bool support);
 // Average scaled nozzle diameters over collected printing tools; at least one tool must be collected.
 static coord_t default_spacing(const Print &print, const Object &object);
+// Compare the supplied layer with its owner's normal layer at the same Z; the print's global auxiliary owner has no normal layers.
+bool is_off_object_layer(const Layer &layer);
+// Copy and union translated normal slices for real instances in existing groups 0 through group_idx; geometry failures propagate.
+pw::ExPolygons platter_blockers(storage_handle *storage, ConstPrintingPlan plan, uint32_t group_idx, coord_t print_z);
+// Copy the target and the owner's lower perimeter slices for support routing into independent buffers.
+Input build_input(storage_handle *storage, const Print &print, LayerIdentity target);
 // Return role areas for a zero-based tool; split fill within raw slices only when infill tools differ.
 // Area can also be empty for a tool owning no region; callers decide clipping from multiple_extruders, not area emptiness.
 ToolMask tool_mask(storage_handle *storage, const LayerInput &layer, int extruder);
@@ -157,6 +171,42 @@ Input build_input(storage_handle *storage, const Print &print, LayerIdentity tar
         }
     }
     return input;
+}
+
+bool is_off_object_layer(const Layer &layer)
+{
+    const Object object = layer.object();
+    const std::optional<uint32_t> normal = layer_at_print_z(object, layer.print_z());
+    return !normal || object.layer(*normal).handle() != layer.handle();
+}
+
+pw::ExPolygons platter_blockers(storage_handle *storage, ConstPrintingPlan plan,
+                              uint32_t group_idx, coord_t print_z)
+{
+    pw::ExPolygons blockers;
+    for (uint32_t gi = 0; gi <= group_idx; ++gi) {
+        const ConstPrintingGroup group = plan.group(gi);
+        for (uint32_t ii = 0; ii < group.object_instance_count(); ++ii) {
+            const PrintingObjectInstance instance = plan.object_instance(group.printing_catalog_id(ii));
+            if (!instance.has_object())
+                continue;
+            const Object object = instance.object();
+            const std::optional<uint32_t> below = first_layer_below_print_z(object, print_z + SCALED_EPSILON);
+            if (!below)
+                continue;
+            pw::ExPolygons slices = clipper::from_expolygon_collection_view(object.layer(*below).slices());
+            const c_point shift = object.instance_shift(instance.object_instance_idx());
+            for (pw::ExPolygon &polygon : slices) {
+                for (pw::Point &point : polygon.contour.points)
+                    point += pw::Point(shift.x, shift.y);
+                for (pw::Polygon &hole : polygon.holes)
+                    for (pw::Point &point : hole.points)
+                        point += pw::Point(shift.x, shift.y);
+            }
+            blockers.insert(blockers.end(), slices.begin(), slices.end());
+        }
+    }
+    return clipper::union_ex(storage, blockers);
 }
 
 ExternalInput build_external_input(const Print &print, LayerIdentity target)

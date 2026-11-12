@@ -29,7 +29,7 @@ class LayerInputCache
 {
     std::map<const layer_handle *, Input> m_inputs;
 public:
-    // Get a copied input using task storage. Only misses scan the Print and can fail or observe cancellation.
+    // Return the copied input keyed by layer handle. Only misses scan the Print, use task storage and can fail or observe cancellation.
     const Input &get(const Print &print, const Layer &layer, storage_handle *storage, CancellationToken cancellation)
     {
         const auto found = m_inputs.find(layer.handle());

@@ -161,7 +161,8 @@ void AvoidCrossingPerimetersTravel::prepare_groups(PluginCall call, const LayerE
 void AvoidCrossingPerimetersTravel::edit_group(PluginCall call, LayerEditGroup group,
                                                ScopeTravelConnector &connector, storage_handle *scratch) const
 {
-    AC::CompatibilityPlanner planner(group.print, group.plan, CancellationToken(call), scratch);
+    AC::CompatibilityPlanner planner(group.print, group.plan, CancellationToken(call), scratch,
+                                     group.group_idx, group.layer.print_z());
     const TravelPathPlanner route = [&planner](const TravelEndpoint &source,
                                                const TravelEndpoint &target,
                                                const extruder_index_t extruder_id) {

@@ -953,7 +953,7 @@ void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, Retr
         session.progress.advance(run_ctx, session.total.load(std::memory_order_relaxed), "Creating retractions");
     };
     AvoidCrossing::CompatibilityPlanner planner(
-        group.print, group.plan, CancellationToken(run_ctx), scratch);
+        group.print, group.plan, CancellationToken(run_ctx), scratch, group.group_idx, group.layer.print_z());
     const orchestrator_plugin_handle *travel_provider = orchestrator_select_plugin(
         m_orchestrator, print_config.handle(), STEP_LAYER_EXTRUSION_EDIT, "layer_extrusion_edit.travel");
     const char *travel_id = orchestrator_plugin_id(travel_provider);
