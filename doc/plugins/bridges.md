@@ -115,6 +115,10 @@ not provide access to support requests, the finalizer otherwise warns and
 leaves the object unchanged. Cancellation and the host's checks of finalized
 bridge records can still stop slicing.
 
+An island whose preparation fails keeps its unprepared surfaces. Other islands
+can still be prepared, and one warning per object counts the islands that were
+skipped. Cancellation still stops preparation.
+
 ### Default: excess volume from surfaces
 
 For a current area `S`, layer height `h` and nominal recipe volume `R*S*h`, the
