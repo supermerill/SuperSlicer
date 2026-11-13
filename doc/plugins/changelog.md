@@ -55,6 +55,10 @@
   Standalone reads still need no Print. Python retains data views but
   cannot call or provide either service.
 
+- C++ `GCodeReaderService::read()` accepts an optional observer for validated
+  events. The observer borrows event data for each callback; an exception
+  fails only the read, not its parent. The C ABI is unchanged.
+
 - `GCODE_THUMBNAIL` now requires `slic3r.gcode_thumbnail`, the step header
   at 2.0 and the thumbnail header at 3.0. Native text and raw-image encodes
   each run with their own provider context and report failures without
