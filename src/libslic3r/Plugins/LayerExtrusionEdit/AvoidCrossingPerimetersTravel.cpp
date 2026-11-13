@@ -61,6 +61,7 @@ worker callback, so their mutable caches are not shared between workers.
 */
 
 #include "AvoidCrossingPerimetersTravel.hpp"
+#include "PerimeterTravelPlanner.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -90,6 +91,10 @@ namespace {
 using namespace TravelConnection;
 namespace AC = AvoidCrossing;
 namespace Work = PluginCommon::work;
+
+// Return the number of router settings; when keys is non-null, write that many
+// descriptors for route generation and retraction planning.
+int32_t perimeter_travel_config_keys(raw_used_config_key *keys) noexcept;
 
 const char *const k_dependencies[] = {
     "layer_extrusion_edit.transition_scope.default",
@@ -131,15 +136,23 @@ TravelRouter and PerimeterCrossing require no synchronization.
 class LayerTravelPlanner
 {
 public:
-    // Borrow the print, plan, call and scratch for this editing task.
+    // Borrow the print, plan, cancellation token and scratch for this editing task.
     LayerTravelPlanner(const Print &print,
                        const ConstPrintingPlan &plan,
-                       PluginCall call, storage_handle *scratch);
+                       CancellationToken cancel, storage_handle *scratch);
 
     // Return print-space routing for an eligible gap, otherwise its direct segment; cancellation propagates.
     std::vector<c_point> path(const TravelEndpoint &source,
                               const TravelEndpoint &target,
                               extruder_index_t extruder_id);
+
+    // Classify a print-space route against the perimeter contours of the target layer, keeping
+    // its tops. Missing or different object provenance counts as a crossing.
+    // Use worker scratch for cached contours; invalid instance indices and cancellation throw.
+    bool crosses(const TravelEndpoint &source,
+                 const TravelEndpoint &target,
+                 extruder_index_t extruder_id,
+                 const std::vector<c_point> &path);
 
 private:
     // Resolve regional activation only for valid object instances, probing inside on a boundary.
@@ -162,10 +175,12 @@ private:
     Print m_print;
     Config m_print_config;
     ConstPrintingPlan m_plan;
-    PluginCall m_call;
+    CancellationToken m_cancel;
     storage_handle *m_scratch;
     AC::LayerInputCache m_inputs;
     std::map<RouterKey, std::unique_ptr<RoutingState>> m_routers;
+    // Retraction filtering keeps tops, so it uses its own crossing cache per layer and tool.
+    std::map<RouterKey, AC::PerimeterCrossing> m_perimeter_crossings;
 };
 
 class AvoidCrossingPerimetersTravel : public LayerExtrusionEditPlugin<ScopeTravelConnector>
@@ -207,11 +222,11 @@ private:
 
 LayerTravelPlanner::LayerTravelPlanner(const Print &print,
                                        const ConstPrintingPlan &plan,
-                                       PluginCall call, storage_handle *scratch) :
+                                       CancellationToken cancel, storage_handle *scratch) :
     m_print(print),
     m_print_config(print.config()),
     m_plan(plan),
-    m_call(call),
+    m_cancel(cancel),
     m_scratch(scratch)
 {}
 
@@ -264,7 +279,7 @@ bool LayerTravelPlanner::endpoint_enables_avoidance(const TravelEndpoint &endpoi
 
 const AC::Input &LayerTravelPlanner::input_for(const Layer &layer)
 {
-    return m_inputs.get(m_print, layer, m_scratch, CancellationToken(m_call));
+    return m_inputs.get(m_print, layer, m_scratch, m_cancel);
 }
 
 RoutingState &LayerTravelPlanner::router_for(
@@ -279,9 +294,9 @@ RoutingState &LayerTravelPlanner::router_for(
     // Defer the all-object copy until the router needs an external boundary.
     state->router.init_layer(m_scratch, input,
         [this, identity]() {
-            m_call.throw_if_cancelled();
+            m_cancel.throw_if_cancelled();
             return AC::build_external_input(m_print, identity);
-        }, [this]() { m_call.throw_if_cancelled(); });
+        }, [this]() { m_cancel.throw_if_cancelled(); });
     return *m_routers.emplace(key, std::move(state)).first->second;
 }
 
@@ -296,7 +311,7 @@ std::vector<c_point> LayerTravelPlanner::path(const TravelEndpoint &source,
                                               const TravelEndpoint &target,
                                               const extruder_index_t extruder_id)
 {
-    m_call.throw_if_cancelled();
+    m_cancel.throw_if_cancelled();
     // Missing regional provenance is normal for support and print-level
     // auxiliary paths. Those gaps deliberately retain the direct travel.
     if (!source.region_island.valid() || source.region_island.region_count() == 0 ||
@@ -329,21 +344,21 @@ std::vector<c_point> LayerTravelPlanner::path(const TravelEndpoint &source,
     const double nozzle_diameter =
         m_print_config.vector_float_or_default("nozzle_diameter", extruder_id, 0.4);
     const coord_t nozzle_radius = std::max<coord_t>(1, scale_i(nozzle_diameter * 0.5));
-    m_call.throw_if_cancelled();
+    m_cancel.throw_if_cancelled();
     state.crossing.prepare(m_scratch, *input.target, extruder_id, nozzle_radius,
-                           [this]() { m_call.throw_if_cancelled(); });
-    m_call.throw_if_cancelled();
+                           [this]() { m_cancel.throw_if_cancelled(); });
+    m_cancel.throw_if_cancelled();
 
     Work::Polyline direct;
     direct.points = {local_source, local_target};
-    m_call.throw_if_cancelled();
+    m_cancel.throw_if_cancelled();
     if (!state.crossing.can_cross_perimeter(direct, true))
         return straight(source, target, extruder_id);
 
     const bool same_object_and_instance =
         source_object.handle() == target_object.handle() &&
         source.printing_catalog_id == target.printing_catalog_id;
-    m_call.throw_if_cancelled();
+    m_cancel.throw_if_cancelled();
     router.use_external_mp(!same_object_and_instance);
 
     const c_float_or_percent max_detour = m_print_config.float_or_percent_or_default(
@@ -355,21 +370,56 @@ std::vector<c_point> LayerTravelPlanner::path(const TravelEndpoint &source,
         max_detour.value,
         max_detour.percent != 0
     };
-    m_call.throw_if_cancelled();
+    m_cancel.throw_if_cancelled();
     const Work::Polyline routed = router.travel_to(travel_context, local_target);
-    m_call.throw_if_cancelled();
+    m_cancel.throw_if_cancelled();
     if (routed.size() < 2)
         return straight(source, target, extruder_id);
 
     std::vector<c_point> path;
     path.reserve(routed.size());
     for (const Work::Point &point : routed.points) {
-        m_call.throw_if_cancelled();
+        m_cancel.throw_if_cancelled();
         path.push_back(c_point{point.x() + target_shift.x, point.y() + target_shift.y});
     }
     path.front() = c_point{source.position.x, source.position.y};
     path.back() = c_point{target.position.x, target.position.y};
     return path;
+}
+
+bool LayerTravelPlanner::crosses(const TravelEndpoint &source,
+                                 const TravelEndpoint &target,
+                                 const extruder_index_t extruder_id,
+                                 const std::vector<c_point> &path)
+{
+    m_cancel.throw_if_cancelled();
+    if (!source.region_island.valid() || !target.region_island.valid() ||
+        source.region_island.region_count() == 0 || target.region_island.region_count() == 0 ||
+        source.printing_catalog_id == SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE ||
+        source.printing_catalog_id != target.printing_catalog_id || path.size() < 2)
+        return true;
+    const Layer source_layer = source.region_island.region(0).layer();
+    const Layer target_layer = target.region_island.region(0).layer();
+    const Object object = target_layer.object();
+    if (source_layer.object().handle() != object.handle())
+        return true;
+    if (target.printing_catalog_id >= m_plan.object_instance_count())
+        throw std::runtime_error("A retraction refers to an invalid object instance.");
+    const uint64_t instance = m_plan.object_instance(target.printing_catalog_id).object_instance_idx();
+    if (instance >= object.instance_count())
+        throw std::runtime_error("A retraction refers to an invalid object copy.");
+    const c_point shift = object.instance_shift(static_cast<size_t>(instance));
+    Work::Polyline local;
+    for (const c_point point : path)
+        local.points.push_back(Work::Point{point.x - shift.x, point.y - shift.y});
+
+    const AC::Input &input = input_for(target_layer);
+    const double nozzle_diameter = m_print_config.vector_float_or_default("nozzle_diameter", extruder_id, 0.4);
+    AC::PerimeterCrossing &crossing = m_perimeter_crossings[RouterKey{target_layer.handle(), extruder_id}];
+    crossing.prepare(m_scratch, *input.target, extruder_id,
+                     std::max<coord_t>(1, scale_i(nozzle_diameter * 0.5)),
+                     [this]() { m_cancel.throw_if_cancelled(); }, false);
+    return crossing.can_cross_perimeter(local, true);
 }
 
 AvoidCrossingPerimetersTravel &AvoidCrossingPerimetersTravel::instance(orchestrator_handle *orchestrator)
@@ -421,6 +471,11 @@ int32_t AvoidCrossingPerimetersTravel::exclusive_group_priority_impl() const noe
 
 int32_t AvoidCrossingPerimetersTravel::used_config_keys(raw_used_config_key *keys) const noexcept
 {
+    return perimeter_travel_config_keys(keys);
+}
+
+int32_t perimeter_travel_config_keys(raw_used_config_key *keys) noexcept
+{
     static const raw_used_config_key used_keys[] = {
         {"avoid_crossing_perimeters", RAW_CO_BOOL, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
         {"avoid_crossing_not_first_layer", RAW_CO_BOOL, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
@@ -456,7 +511,7 @@ void AvoidCrossingPerimetersTravel::prepare_groups(PluginCall call, const LayerE
 void AvoidCrossingPerimetersTravel::edit_group(PluginCall call, LayerEditGroup group,
                                                ScopeTravelConnector &connector, storage_handle *scratch) const
 {
-    LayerTravelPlanner planner(group.print, group.plan, call, scratch);
+    LayerTravelPlanner planner(group.print, group.plan, CancellationToken(call), scratch);
     const TravelPathPlanner route = [&planner](const TravelEndpoint &source,
                                                const TravelEndpoint &target,
                                                const extruder_index_t extruder_id) {
@@ -466,6 +521,37 @@ void AvoidCrossingPerimetersTravel::edit_group(PluginCall call, LayerEditGroup g
 }
 
 } // namespace
+
+// Keep the provider's planner private while sharing its worker caches.
+struct PerimeterTravelPlanner::Impl
+{
+    LayerTravelPlanner planner;
+    // Keep one cache for all queries from this worker; borrow its views and scratch.
+    Impl(const Print &print, const ConstPrintingPlan &plan, CancellationToken cancel, storage_handle *scratch)
+        : planner(print, plan, cancel, scratch) {}
+};
+
+PerimeterTravelPlanner::PerimeterTravelPlanner(const Print &print, const ConstPrintingPlan &plan,
+    CancellationToken cancel, storage_handle *scratch)
+    : m_impl(std::make_unique<Impl>(print, plan, cancel, scratch)) {}
+PerimeterTravelPlanner::~PerimeterTravelPlanner() = default;
+
+int32_t PerimeterTravelPlanner::used_config_keys(raw_used_config_key *keys) noexcept
+{
+    return perimeter_travel_config_keys(keys);
+}
+
+std::vector<c_point> PerimeterTravelPlanner::path(const TravelEndpoint &source,
+    const TravelEndpoint &target, extruder_index_t tool)
+{
+    return m_impl->planner.path(source, target, tool);
+}
+
+bool PerimeterTravelPlanner::crosses(const TravelEndpoint &source, const TravelEndpoint &target,
+    extruder_index_t tool, const std::vector<c_point> &path)
+{
+    return m_impl->planner.crosses(source, target, tool, path);
+}
 
 void register_avoid_crossing_perimeters_travel_plugin(orchestrator_handle *orchestrator)
 {
