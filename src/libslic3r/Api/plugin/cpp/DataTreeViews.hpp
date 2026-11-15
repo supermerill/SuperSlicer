@@ -98,6 +98,7 @@ Developer guides:
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/GeometryViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPropertyKey.hpp"
+#include "libslic3r/Api/plugin/cpp/PropertyDataViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/DataTreeProperties.hpp"
 
 namespace slic3r_api {
@@ -127,7 +128,9 @@ each orchestrator and retain the returned PluginPropertyKey in the plugin
 instance. Built-in and dynamic keys then expose the same has(), get(),
 get_mutable(), get_or_add() and remove() operations. The payload is copied as
 raw bytes by the host. Keep it a plain C-style struct: no std::string, no
-std::vector, no owning pointers.
+std::vector, no owning pointers. Store text, typed values and
+geometry in data owned by property_data_id fields; edit() and view() give
+access to it (PropertyDataViews.hpp).
 
 The writable view requires an explicit metadata editing capability. Data-tree
 properties() returns ConstPluginProperties; mutable_properties() requests a
@@ -225,6 +228,18 @@ public:
         return plugin_property_get_or_add_data_mutable(orchestrator, mutable_handle(), type);
     }
 
+    /* Return a mutable reference to the payload, adding a zero-filled one when absent; see PropertyDataViews.hpp. */
+    template<class PropertyType> PluginPropertyRef<PropertyType> edit(const PluginPropertyKey<PropertyType> &key) const
+    {
+        return PluginPropertyRef<PropertyType>(mutable_handle(), key.type(), &get_or_add(key));
+    }
+
+    /* Return a read-only reference to the payload, or an empty reference when the property is absent. */
+    template<class PropertyType> ConstPluginPropertyRef<PropertyType> view(const PluginPropertyKey<PropertyType> &key) const
+    {
+        return ConstPluginPropertyRef<PropertyType>(handle(), get(key));
+    }
+
 private:
     plugin_property_container_handle *m_handle = nullptr;
 };
@@ -268,6 +283,12 @@ public:
         const PluginPropertyKey<PropertyType> &key) const
     {
         return get<PropertyType>(key.type());
+    }
+
+    /* Return a read-only reference to the payload, or an empty reference when the property is absent. */
+    template<class PropertyType> ConstPluginPropertyRef<PropertyType> view(const PluginPropertyKey<PropertyType> &key) const
+    {
+        return ConstPluginPropertyRef<PropertyType>(handle(), get(key));
     }
 
 private:

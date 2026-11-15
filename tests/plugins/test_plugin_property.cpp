@@ -1599,6 +1599,100 @@ TEST_CASE("Data-tree properties own variable-size data through their id fields",
     CHECK(std::string(static_cast<const char *>(bytes(copied, copied_label->text_id))) == dense);
 }
 
+// PropertyRef stores and reads typed values, text and geometry in payload fields of data-tree and extrusion owners.
+TEST_CASE("Property references store typed values, text and geometry in payload fields",
+          "[plugins][properties][property-data]")
+{
+    struct Payload
+    {
+        property_data_id value_id;
+        property_data_id label_id;
+        property_data_id areas_id;
+        property_data_id contour_id;
+        property_data_id keyed_id;
+        uint32_t count;
+    };
+    struct Value { double ratio; uint32_t layers; };
+    const slic3r_api::PluginPropertyKey<Payload> key =
+        slic3r_api::PluginPropertyKey<Payload>::register_dynamic(test_orchestrator_handle(), "tests.property_ref.payload", 1);
+    PluginStorage storage_owner;
+    storage_handle *storage = reinterpret_cast<storage_handle *>(&storage_owner);
+    const ExPolygons left{rectangle_expolygon(0., 0., 5., 10.)};
+    const ExPolygons right{rectangle_expolygon(5., 0., 10., 10.)};
+    const slic3r_api::ExPolygonCollection left_view(reinterpret_cast<const expolygon_collection_handle *>(&left));
+    const slic3r_api::ExPolygonCollection right_view(reinterpret_cast<const expolygon_collection_handle *>(&right));
+
+    PluginPropertyContainer container;
+    slic3r_api::PluginProperties properties = property_view(container);
+    CHECK_FALSE(properties.view(key));
+
+    slic3r_api::PluginPropertyRef<Payload> ref = properties.edit(key);
+    ref->count = 3;
+    CHECK(ref.get<Value>(ref->value_id) == nullptr);
+    CHECK(ref.get_string(ref->label_id).empty());
+    CHECK_FALSE(ref.get_expolygons(ref->areas_id));
+    const property_data_id value_id = ref.set(ref->value_id, Value{0.5, 7});
+    CHECK(value_id == ref->value_id);
+    ref.set_string(ref->label_id, "overhang");
+    ref.set_expolygons(ref->areas_id, left_view);
+    ref.set_polygon(ref->contour_id, left_view.at(0).contour());
+    ref.set_expolygons_by_key(ref->keyed_id, {{4, right_view}, {2, left_view}});
+
+    // A field outside the payload is rejected with std::runtime_error.
+    property_data_id outside = PROPERTY_DATA_ID_INVALID;
+    CHECK_THROWS_AS(ref.set_string(outside, "lost"), std::runtime_error);
+    CHECK_THROWS_AS(ref.clear(outside), std::runtime_error);
+
+    slic3r_api::ConstPluginPropertyRef<Payload> stored = slic3r_api::ConstPluginProperties(property_view(container).handle()).view(key);
+    REQUIRE(stored);
+    CHECK(stored->count == 3);
+    const Value *value = stored.get<Value>(stored->value_id);
+    REQUIRE(value != nullptr);
+    CHECK(value->ratio == 0.5);
+    CHECK(value->layers == 7);
+    CHECK(stored.get<uint32_t>(stored->value_id) == nullptr);
+    CHECK(stored.get_string(stored->label_id) == "overhang");
+    CHECK(stored.data_kind(stored->areas_id) == RAW_PROPERTY_DATA_EXPOLYGONS);
+    const std::optional<slic3r_api::ExPolygonCollection> areas = stored.get_expolygons(stored->areas_id);
+    REQUIRE(areas);
+    CHECK(*reinterpret_cast<const ExPolygons *>(areas->handle()) == left);
+    CHECK_FALSE(stored.get_polygons(stored->areas_id));
+    const std::optional<slic3r_api::Polygon> contour = stored.get_polygon(stored->contour_id);
+    REQUIRE(contour);
+    CHECK(*reinterpret_cast<const Polygon *>(contour->handle()) == left.front().contour);
+    REQUIRE(stored.get_expolygon(stored->areas_id));
+    CHECK(stored.geometry_count(stored->keyed_id) == 2);
+    CHECK(stored.geometry_key_at(stored->keyed_id, 0) == 2);
+    REQUIRE(stored.get_expolygons(stored->keyed_id, 4));
+    CHECK(*reinterpret_cast<const ExPolygons *>(stored.get_expolygons(stored->keyed_id, 4)->handle()) == right);
+    CHECK_FALSE(stored.get_expolygons(stored->keyed_id, 0));
+
+    // An lvalue stored collection is copied; an rvalue one is moved and left empty.
+    slic3r_api::StoredExPolygonCollection owned(storage);
+    owned.copy_from(right_view);
+    ref.set_expolygons(ref->areas_id, owned);
+    CHECK(owned.size() == 1);
+    ref.set_expolygons(ref->areas_id, std::move(owned));
+    CHECK(owned.empty());
+    CHECK(*reinterpret_cast<const ExPolygons *>(stored.get_expolygons(stored->areas_id)->handle()) == right);
+
+    ref.clear(ref->label_id);
+    CHECK(ref->label_id == PROPERTY_DATA_ID_INVALID);
+    CHECK(stored.get_string(stored->label_id).empty());
+
+    // Extrusion entities give the same references through edit() and view().
+    ExtrusionPath path(ExtrusionAttributes{ExtrusionRole::Perimeter});
+    slic3r_api::MutableExtrusionEntity entity(reinterpret_cast<extrusion_entity_handle *>(&path));
+    slic3r_api::ExtrusionPropertyRef<Payload> extrusion_ref = entity.edit(key);
+    extrusion_ref.set_string(extrusion_ref->label_id, "extrusion");
+    extrusion_ref.set_expolygon(extrusion_ref->areas_id, right_view.at(0));
+    const slic3r_api::ConstExtrusionPropertyRef<Payload> extrusion_view = entity.view(key);
+    REQUIRE(extrusion_view);
+    CHECK(extrusion_view.get_string(extrusion_view->label_id) == "extrusion");
+    REQUIRE(extrusion_view.get_expolygons(extrusion_view->areas_id));
+    CHECK(*reinterpret_cast<const ExPolygons *>(extrusion_view.get_expolygons(extrusion_view->areas_id)->handle()) == right);
+}
+
 // Geometry maps are sorted by key, read without copying, shared across splits, compared by value, and moved only on success.
 TEST_CASE("Data-tree properties store geometry maps by key",
           "[plugins][properties][property-data]")

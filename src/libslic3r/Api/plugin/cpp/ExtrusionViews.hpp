@@ -39,6 +39,7 @@ flags, matching the core's role precedence. Unsupported roles assert in Debug.
 #include "libslic3r/Api/plugin/cpp/DeferredCallbackException.hpp"
 #include "libslic3r/Api/plugin/cpp/GeometryViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPropertyKey.hpp"
+#include "libslic3r/Api/plugin/cpp/PropertyDataViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/ExtrusionProperties.hpp"
 
 namespace slic3r_api {
@@ -229,7 +230,9 @@ payload. store_property_data(), store_property_string(), and
 store_property_value() store data owned by that field. Overwriting the field,
 calling clear_property_data(), or removing the property releases the old buffer
 automatically. Newly created payloads are zero-filled by the host. Because 0 is
-PROPERTY_DATA_ID_INVALID, their id fields start empty.
+PROPERTY_DATA_ID_INVALID, their id fields start empty. edit() and view() return
+ExtrusionPropertyRef and ConstExtrusionPropertyRef, which also store and read
+typed values, text and geometry (PropertyDataViews.hpp).
 */
 
 inline bool points_equal(c_point lhs, c_point rhs)
@@ -323,6 +326,11 @@ public:
         return payload != nullptr ? *payload : fallback;
     }
 
+    /* Return the direct payload with read access to the data its fields own, or an empty reference; see PropertyDataViews.hpp. */
+    template<class Payload> ConstExtrusionPropertyRef<Payload> view(const PluginPropertyKey<Payload> &key) const {
+        return ConstExtrusionPropertyRef<Payload>(self().handle(), get(key));
+    }
+
     /*
     Read the bytes referenced by a property_data_id field on a direct property.
 
@@ -407,6 +415,12 @@ public:
         if (payload == nullptr)
             throw std::runtime_error("The typed extrusion property could not be created.");
         return *payload;
+    }
+
+    /* Return a mutable reference to the direct payload, adding a zero-filled one when absent; see PropertyDataViews.hpp. */
+    template<class Payload> ExtrusionPropertyRef<Payload> edit(const PluginPropertyKey<Payload> &key) {
+        Payload &payload = get_or_add(key);
+        return ExtrusionPropertyRef<Payload>(self().mutable_handle(), key.type(), &payload);
     }
 
     bool remove_property(extrusion_property_type type) {

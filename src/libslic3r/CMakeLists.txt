@@ -180,6 +180,7 @@ set(SLIC3R_SOURCES
 	Api/plugin/cpp/GuiRuleHelpers.hpp
 	Api/plugin/cpp/PluginPropertyKey.hpp
 	Api/plugin/cpp/PolygonOps.hpp
+	Api/plugin/cpp/PropertyDataViews.hpp
 	Api/plugin/cpp/properties/BridgeProperties.hpp
 	Api/plugin/cpp/properties/DataTreeProperties.hpp
 	Api/plugin/cpp/properties/ExtrusionProperties.hpp
