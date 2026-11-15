@@ -549,6 +549,25 @@ class AbiPackagingTests(unittest.TestCase):
             for method in ("set_fill_surfaces", "support_flow", "region_flow", "support_flow_mm", "region_flow_mm", "set_type", "set_bridge_angle", "default_region_config", "default_object_config"):
                 self.assertIn("slic3r_data_tree.h", bindings.methods[method])
 
+    def test_property_reference_abi(self):
+        """Property references bind edit() and view() to their owner's header, not to the other owner's."""
+        data_tree = "slic3r_data_tree.h"
+        extrusion = "slic3r_extrusion_property.h"
+        with tempfile.TemporaryDirectory() as directory:
+            catalog, _catalog_path = self._write_catalog(Path(directory))
+            bindings = self.analyzer.build_binding_index(ROOT / "src/libslic3r/Api/plugin/python", catalog)
+            for owner, method, header, other in (
+                ("ConstPluginProperties", "view", data_tree, extrusion),
+                ("PluginProperties", "edit", data_tree, extrusion),
+                ("ExtrusionPropertyReadMixin", "view", extrusion, data_tree),
+                ("ExtrusionPropertyMutableMixin", "edit", extrusion, data_tree),
+            ):
+                with self.subTest(owner=owner, method=method):
+                    self.assertIn(header, bindings.class_methods[(owner, method)])
+                    self.assertNotIn(other, bindings.class_methods[(owner, method)])
+            self.assertIn(data_tree, bindings.symbols["_plugin_property_data_functions"])
+            self.assertIn(extrusion, bindings.symbols["_extrusion_property_data_functions"])
+
     def _write_catalog(self, root):
         catalog_path = root / "catalog.json"
         catalog_path.write_text(self.generator.generate_abi_catalog(), encoding="utf-8")

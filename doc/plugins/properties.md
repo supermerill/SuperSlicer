@@ -1,7 +1,8 @@
 # Using Plugin Properties
 
 > Base snapshot commit: `651e989d19`, with shared-contract version checks and
-> accessors. This guide also covers field-owned stored data (`property_data_id`).
+> accessors. This guide also covers property references for field-owned data
+> (`property_data_id`).
 >
 > Per-header ABI: `slic3r_extrusion_property.h` 5.1, `slic3r_def.h` 1.8, `slic3r_data_tree.h` 5.7.
 > Versioned registration: `slic3r_orchestrator.h` 4.0; contract export: `slic3r_plugin.h` 1.1.
@@ -78,7 +79,9 @@ Every property has:
 Property payloads are copied as raw bytes, and newly created payloads are
 zero-initialized. They must be trivially copyable and must not own memory. Do
 not put `std::string`, `std::vector`, smart pointers, virtual methods or other
-resource-owning C++ objects inside a payload.
+resource-owning C++ objects inside a payload. Text, other values and geometry
+go in data owned by `property_data_id` fields of the payload; see
+[Storing Variable-size Data](#storing-variable-size-data).
 
 There are two kinds of key:
 
@@ -121,7 +124,7 @@ using namespace slic3r_api;
 
 void annotate_support_layer(const Layer &layer)
 {
-    PluginProperties properties = layer.properties();
+    PluginProperties properties = layer.mutable_properties();
 
     LayerSupportProperty &support =
         properties.get_or_add(LayerSupportProperty::key);
@@ -458,84 +461,177 @@ A child property overrides a parent property of the same type for that subtree.
 The returned pointer is borrowed from whichever entity owns the winning
 property. Do not retain it after mutating the tree.
 
-## Storing Variable-size Extrusion Data
+## Storing Variable-size Data
 
-Property payloads stay small and fixed-size. An extrusion property that needs a
-string or larger binary value stores a `property_data_id` in its payload and
-keeps the bytes in the extrusion entity's stored data.
+Property payloads stay small and fixed-size. A property that needs text, a
+value of another type or geometry keeps a `property_data_id` field in its
+payload, and the object carrying the payload, a data-tree node, a plan scope
+or an extrusion entity, stores the data that field owns:
 
-Every stored buffer is owned by one `property_data_id` field of a property.
-`store_property_string()` and `store_property_value()` store data for a field;
-storing again replaces the previous buffer safely, `clear_property_data()`
-releases it, and removing the property releases the data of all its fields:
+- `PROPERTY_DATA_ID_INVALID` is 0, so the id fields of a newly created,
+  zero-filled payload own no data.
+- Storing into a field replaces its previous data, clearing the field releases
+  it, and removing the property releases the data of all its fields. A
+  rejected call changes neither the field nor its data.
+- Stored data never changes after it is stored. Copies and splits of the
+  owner share it under the same ids and keep it alive after the source is
+  destroyed. Surface merge checks compare the stored values, not the ids.
+- Ids are local to the owner. Read an id only through the owner whose payload
+  holds it: an inherited extrusion payload pointer does not identify the
+  parent entity that owns the data, and copying a payload alone, for example
+  into a traversal snapshot, copies its ids without their data.
+
+### C++ Property References
+
+`edit(key)` on a writable owner returns a `PropertyRef` over the existing or
+new payload; `view(key)` returns a `ConstPropertyRef`, empty when the property
+is absent. Payload fields are reached with `->`. Setters take the field by
+reference, so the host can check that it lies inside the payload, and return
+the new id; getters take the id value:
 
 ```cpp
-struct LabelProperty
+#include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
+
+struct OverhangInfo
 {
+    property_data_id areas_id;
     property_data_id label_id;
-    uint32_t category;
+    property_data_id stats_id;
+    uint32_t count;
 };
 
-LabelProperty &label = mutable_entity.get_or_add(m_label_key);
-if (mutable_entity.store_property_string(
-        m_label_key.type(), &label.label_id, text) ==
-    PROPERTY_DATA_ID_INVALID) {
-    throw std::runtime_error("The extrusion label could not be stored.");
+struct OverhangStats
+{
+    double max_angle;
+    uint32_t layers;
+};
+
+slic3r_api::PluginPropertyRef<OverhangInfo> info = layer.mutable_properties().edit(m_info_key);
+info.set_expolygons(info->areas_id, std::move(areas)); // a StoredExPolygonCollection is moved, a view copied
+info.set_string(info->label_id, "overhang");
+info.set(info->stats_id, OverhangStats{42.0, 3});
+info->count = 3;
+
+if (slic3r_api::ConstPluginPropertyRef<OverhangInfo> stored = layer.properties().view(m_info_key)) {
+    if (std::optional<slic3r_api::ExPolygonCollection> found = stored.get_expolygons(stored->areas_id))
+        use_areas(*found);
+    std::string_view label = stored.get_string(stored->label_id);
+    const OverhangStats *stats = stored.get<OverhangStats>(stored->stats_id);
 }
 ```
 
-`PROPERTY_DATA_ID_INVALID` is 0, so the id fields of a newly created, zeroed
-payload reference no data. Read the bytes with `stored_data()`,
-`stored_value<T>()` or `stored_string()`.
+| Data | Store | Read |
+| --- | --- | --- |
+| One trivially copyable value | `set<T>(field, value)` | `get<T>(id)`, `nullptr` unless the size is `sizeof(T)` |
+| Text | `set_string(field, text)` | `get_string(id)`, a borrowed `std::string_view` |
+| One collection under key 0 | `set_polygons()`, `set_expolygons()` | `get_polygons(id)`, `get_expolygons(id)` |
+| One element under key 0 | `set_polygon()`, `set_expolygon()` | `get_polygon(id)`, `get_expolygon(id)` |
+| Several keyed collections | `set_polygons_by_key()`, `set_expolygons_by_key()` | `geometry_count(id)`, `geometry_key_at(id, idx)`, `get_*(id, key)` |
+| Release or inspect | `clear(field)` | `data_kind(id)` |
 
-Stored data never changes after it is stored: copies of an entity share it, and
-the copy keeps it alive after the source is destroyed. Stored data belongs to
-the entity that stores it. An inherited payload pointer alone does not identify
-the parent entity that owns its referenced data.
+Setters throw `std::runtime_error` when the host rejects the call; geometry
+getters return an empty `std::optional`. Extrusion entities offer the same
+references for direct properties: `mutable_entity.edit(key)` returns an
+`ExtrusionPropertyRef`, `entity.view(key)` a `ConstExtrusionPropertyRef`. The
+lower-level extrusion helpers `store_property_string()`,
+`store_property_value()`, `clear_property_data()`, `stored_data()`,
+`stored_value<T>()` and `stored_string()` store and read the same field-owned
+bytes. See
+[`PropertyDataViews.hpp`](../../src/libslic3r/Api/plugin/cpp/PropertyDataViews.hpp).
 
-Generic data-tree and PrintingPlan properties follow the same model through the
-C functions `plugin_property_store_bytes()`, `plugin_property_bytes()` and
-`plugin_property_clear_data()`: the payload holds a `property_data_id` field and
-the container of the node holds the data. Copies and splits of the node share
-the data, and merge checks compare the stored data rather than the ids, which
-are local to each container. Use `PrintRecords` for variable, print-wide
-`DynamicConfig` data instead of putting an owning pointer in a property.
+### Geometry
 
-## Storing Geometry
+A geometry value is a map from `uint32_t` keys to `Polygons`, or to
+`ExPolygons`. A single collection is stored under key 0, so one map type
+covers one collection, one polygon (`[0]` of a Polygons map) and one ExPolygon
+(`[0][0]` of an ExPolygons map). Polygons are kept as they are, without contour
+and hole structure; use ExPolygons for areas with holes. Reading a value with
+the other kind returns nothing.
 
-An id field may also own geometry: a map from `uint32_t` keys to `Polygons`,
-or to `ExPolygons`. A single collection is stored under key 0, so one map
-type covers one collection, one polygon (`[0]` of a Polygons map) and one
-ExPolygon (`[0][0]` of an ExPolygons map). Polygons are kept as they are,
-without contour and hole structure; use ExPolygons for areas with holes.
+Copy a collection borrowed from the host, such as island slices. Move geometry
+the plugin has just computed in its own storage to avoid a copy: the source
+collection stays valid and empty. Keys are kept in increasing order. A repeated
+key, a null collection or a field outside the payload rejects the call, and a
+rejected move leaves its sources unchanged. Reads return borrowed read-only
+collections that copies of the owner share.
 
-The C functions exist for both owners, with the `plugin_property_` and
-`extrusion_property_` prefixes:
+### C Functions
+
+The C functions exist for both owners, with the `plugin_property_` prefix in
+`slic3r_data_tree.h` and the `extrusion_property_` prefix in
+`slic3r_extrusion_property.h`:
 
 | Operation | Functions |
 | --- | --- |
-| Store a copy | `*_store_polygons()`, `*_store_expolygons()` |
+| Store a copy of bytes | `*_store_bytes()` |
+| Store a copy of geometry | `*_store_polygons()`, `*_store_expolygons()` |
 | Store a copy of one element under key 0 | `*_store_polygon()`, `*_store_expolygon()` |
 | Store by moving the source collections, left empty | `*_store_polygons_move()`, `*_store_expolygons_move()` |
+| Release the data of a field | `*_clear_data()` |
 | Kind of a stored value | `*_data_kind()` |
+| Read bytes | `*_bytes()` |
 | Enumerate keys | `*_geometry_count()`, `*_geometry_key_at()` |
 | Read a collection | `*_polygons_at()`, `*_polygons_find()`, `*_expolygons_at()`, `*_expolygons_find()` |
 
 ```c
+typedef struct overhang_info {
+    property_data_id areas_id;
+    property_data_id label_id;
+    uint32_t count;
+} overhang_info;
+
+overhang_info *info = (overhang_info *)plugin_property_get_or_add_data_mutable(orchestrator, properties, type);
+plugin_property_store_bytes(properties, type, &info->label_id, "overhang", sizeof("overhang"), 1);
 const expolygon_collection_handle *areas_handle = areas;
 plugin_property_store_expolygons(properties, type, &info->areas_id, NULL, &areas_handle, 1);
 
+const char *label = (const char *)plugin_property_bytes(properties, info->label_id, NULL);
 const expolygon_collection_handle *stored =
     plugin_property_expolygons_find(properties, info->areas_id, 0);
 ```
 
-Keys passed with the values are stored in increasing order; `NULL` keys mean
-0 to count - 1. A repeated key, a null value or a field outside the payload
-rejects the call, and a rejected move leaves its sources unchanged. Copy a
-collection borrowed from the host, such as island slices; move geometry the
-plugin has just computed in its own storage to avoid a copy. Reads return
-borrowed read-only handles that copies of the owner share, so concurrent
-reads are safe.
+A store returns the new id, already written into the field, or
+`PROPERTY_DATA_ID_INVALID` when it is rejected. `NULL` keys mean 0 to
+count - 1. The bytes functions return `NULL` both for an absent value and for
+an empty buffer; `*_data_kind()` tells them apart.
+
+### Python Property References
+
+Python offers the same references through `edit()` and `view()`, from
+[`slic3r_property_data_views.py`](../../src/libslic3r/Api/plugin/python/slic3r_property_data_views.py).
+A field owning data is a `ctypes.c_uint32` named by its field name:
+
+```python
+class OverhangInfo(ctypes.Structure):
+    _fields_ = [
+        ("areas_id", ctypes.c_uint32),
+        ("label_id", ctypes.c_uint32),
+        ("count", ctypes.c_uint32),
+    ]
+
+OVERHANG_INFO_KEY = api.register_property_key("com.example.overhang_info", OverhangInfo, contract_version=1)
+
+info = layer.mutable_properties().edit(OVERHANG_INFO_KEY)
+info.set_expolygons("areas_id", owned_areas, move=True)
+info.set_string("label_id", "overhang")
+info.count = 3
+
+stored = layer.properties().view(OVERHANG_INFO_KEY)
+if stored is not None:
+    areas = stored.get_expolygons("areas_id")
+    label = stored.get_string("label_id")
+```
+
+`view()` returns `None` when the property is absent; otherwise it holds a copy
+of the payload and rejects attribute writes, so take a new view after a change.
+`set_value(field, ctypes_value)` and `get_value(field, ctypes_type)` replace
+`set<T>()` and `get<T>()`; `set_bytes()` and `get_bytes()` store raw bytes, and
+`get_bytes()` returns `b""` for an empty buffer and `None` for no data;
+`geometry_keys()` lists the keys of a geometry map. `move=True` moves mutable
+collections, such as Stored collections, instead of copying them. Setters raise
+`RuntimeError` when the host rejects the call. A payload field named like a
+method of the reference, such as `clear`, is read and written through
+`payload()`.
 
 ## Lifetime, Mutation And Threading
 
@@ -548,9 +644,14 @@ reads are safe.
   `properties()` when their step contract permits annotation. Finalized
   `ConstPrintingPlan` scopes expose `ConstPluginProperties` instead; mutation
   requires a mutable plan-scope view from an editing step.
+- Stored data and the views returned for it are borrowed too. They stay valid
+  while the field keeps its data: until the field is stored again or cleared,
+  its property is removed, or the owner is destroyed, copied over or moved
+  over.
 - Property containers are not synchronized. Parallel workers may modify
   distinct owners. Concurrent mutation of the same owner requires plugin-side
-  synchronization.
+  synchronization. Stored data never changes, so concurrent reads of it are
+  safe; storing or clearing a field is a mutation of its owner.
 - Copying or moving a host object follows that object's documented property
   behavior. Do not use a property pointer as an ownership or identity token.
 
@@ -560,9 +661,8 @@ reads are safe.
 | --- | --- |
 | Small fixed metadata attached to one data-tree object or plan scope | `PluginProperties` |
 | Small fixed process metadata attached to an extrusion subtree | Extrusion property |
-| Text or binary data owned by an extrusion property | `property_data_id` with `store_property_*()` |
-| Text or binary data owned by a data-tree or plan-scope property | `property_data_id` with `plugin_property_store_bytes()` |
-| Areas or polygons owned by a property | `property_data_id` with `*_store_expolygons()` or `*_store_polygons()` |
+| Text, a value or binary data owned by a property | `property_data_id` field with `set_string()` or `set<T>()` (C: `*_store_bytes()`) |
+| Areas or polygons owned by a property | `property_data_id` field with `set_expolygons()` or `set_polygons()` (C: `*_store_expolygons()`, `*_store_polygons()`) |
 | Typed option values, serialization or script arguments | `Config` / `DynamicConfig` |
 | Variable print-wide tables or shared records | `PrintRecords` |
 
@@ -573,19 +673,20 @@ copyable contract that follows the object carrying it.
 
 | Operation | C++ | C | Python |
 | --- | --- | --- | --- |
-| Register a dynamic property | `PluginPropertyKey<T>::register_dynamic()` | `orchestrator_register_property()` | Custom extrusion helper: `api.register_extrusion_property_type()` |
-| Read data-tree metadata | `properties.get(key)` | `plugin_property_data()` | `properties.get(PayloadClass)` |
-| Create data-tree metadata | `properties.get_or_add(key)` | `plugin_property_get_or_add_data_mutable()` | `properties.get_or_add(PayloadClass)` |
-| Read a direct extrusion property | `entity.get(key)` | `extrusion_property_data()` | `entity.property(PayloadClass)` |
-| Create an extrusion property | `entity.get_or_add(key)` | `extrusion_property_get_or_add_data_mutable()` | `entity.property(PayloadClass)` on a mutable view |
+| Register a dynamic property | `PluginPropertyKey<T>::register_dynamic()` | `orchestrator_register_property()` | `api.register_property_key(name, PayloadClass, contract_version=...)` |
+| Read data-tree metadata | `properties.get(key)` | `plugin_property_data()` | `properties.get(key)` |
+| Create data-tree metadata | `properties.get_or_add(key)` | `plugin_property_get_or_add_data_mutable()` | `properties.get_or_add(key)` |
+| Read a direct extrusion property | `entity.get(key)` | `extrusion_property_data()` | `entity.property(key)` |
+| Create an extrusion property | `entity.get_or_add(key)` | `extrusion_property_get_or_add_data_mutable()` | `entity.property(key)` on a mutable view |
+| Edit a payload and the data of its fields | `owner.edit(key)` | `*_get_or_add_data_mutable()`, then `*_store_*()` | `owner.edit(key)` |
+| Read a payload and the data of its fields | `owner.view(key)` | `*_data()`, then `*_bytes()` or `*_find()` | `owner.view(key)` |
 | Remove a property | `owner.remove(key)` | `plugin_property_remove()` / `extrusion_property_remove()` | `remove()` / `remove_property()` |
 
-Python identifies a property through the numeric `property_type` attached to a
-`ctypes` payload class; it does not currently expose the C++
-`PluginPropertyKey` object. Read-only extrusion views return payload copies,
-while mutable views return live `ctypes` views over host memory. The current
-high-level custom registration helper targets extrusion properties; generic
-data-tree registration may require the lower-level host call.
+Python identifies a property with a `PluginPropertyKey` from
+`slic3r_property_key`, made with `PluginPropertyKey.built_in()` or registered
+with `api.register_property_key()`, or with a `ctypes` payload class carrying a
+built-in `property_type`. Read-only views return payload copies, while mutable
+views return live `ctypes` views over host memory.
 
 ## Review Checklist
 
@@ -598,8 +699,11 @@ Before publishing a property contract, verify that:
 - direct versus inherited lookup is intentional;
 - borrowed pointers do not survive owner mutations;
 - parallel writers cannot reach the same owner unsynchronized;
-- variable data uses the appropriate auxiliary storage instead of an in-payload
-  pointer.
+- text, values and geometry live in data owned by `property_data_id` fields,
+  never behind an in-payload pointer;
+- every id is read through the owner whose payload holds it, and no payload
+  with owned data is copied alone to another owner;
+- geometry the plugin computed in its own storage is moved rather than copied.
 
 ## Instance-owned auxiliary layers
 

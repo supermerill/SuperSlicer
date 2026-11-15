@@ -32,6 +32,12 @@ Create an owned temporary entity:
         entity.set_points([make_point(0, 0), make_point(1000000, 0)])
         entity.property(CExtrusionPropertyAttributes).role = RAW_EXTRUSION_ROLE_PERIMETER
 
+Store and read text or geometry owned by a payload field (slic3r_property_data_views):
+
+    label = entity.edit(LABEL_KEY)
+    label.set_string("text_id", "bridge")
+    text = entity.view(LABEL_KEY).get_string("text_id")
+
 Build medial-axis extrusion from an ExPolygon:
 
     thin_wall = api.medial_axis_thin_wall(flow) \
@@ -129,6 +135,7 @@ from slic3r_geometry_views import (
     point_tuple,
 )
 from slic3r_abi import abi_requires_headers
+from slic3r_property_data_views import ConstPropertyRef, PropertyRef, _extrusion_property_data_functions
 from slic3r_property_key import PluginPropertyKey
 
 if TYPE_CHECKING:
@@ -381,6 +388,17 @@ class ExtrusionPropertyReadMixin:
         payload = self.property(payload_cls)
         return fallback if payload is None else payload
 
+    def view(self, payload_cls_or_key) -> ConstPropertyRef | None:
+        """
+        Return a ConstPropertyRef over a copy of the direct payload, or None
+        when the property is absent; see slic3r_property_data_views.
+        """
+        _validate_property_key(self, payload_cls_or_key)
+        payload = _payload_copy(_payload_class(payload_cls_or_key), self.property_data_address(payload_cls_or_key))
+        if payload is None:
+            return None
+        return ConstPropertyRef(self.api, _extrusion_property_data_functions(self.api.host), self.c_handle(), payload)
+
     def stored_data(self, data_id: int) -> bytes | None:
         """Return a bytes copy of the stored data for data_id, or None if absent or empty."""
         byte_size = ctypes.c_uint32(0)
@@ -427,6 +445,22 @@ class ExtrusionPropertyMutableMixin:
             payload_cls,
             self.get_or_add_property_data_mutable_address(payload_cls_or_key, orchestrator),
         )
+
+    def edit(self, payload_cls_or_key, orchestrator=None) -> PropertyRef:
+        """
+        Return a PropertyRef over the live payload, adding the payload when
+        absent. Raises RuntimeError when the host cannot create it; see
+        slic3r_property_data_views.
+        """
+        _validate_property_key(self, payload_cls_or_key)
+        payload = _payload_mutable(
+            _payload_class(payload_cls_or_key),
+            self.get_or_add_property_data_mutable_address(payload_cls_or_key, orchestrator),
+        )
+        if payload is None:
+            raise RuntimeError("the host could not create the extrusion property")
+        return PropertyRef(self.api, _extrusion_property_data_functions(self.api.host), self.mutable_c_handle(),
+                           _payload_type(payload_cls_or_key), payload)
 
     def remove_property(self, payload_cls_or_type) -> bool:
         _validate_property_key(self, payload_cls_or_type)

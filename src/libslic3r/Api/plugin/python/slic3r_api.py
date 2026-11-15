@@ -136,6 +136,7 @@ except ModuleNotFoundError as exc:
 from slic3r_abi import abi_requires_headers
 from slic3r_property_key import *
 from slic3r_geometry_views import *
+from slic3r_property_data_views import *
 from slic3r_extrusion_views import *
 from slic3r_surface_views import *
 from slic3r_datatree_views import *

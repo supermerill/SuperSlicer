@@ -147,6 +147,7 @@ from slic3r_surface_views import (
 )
 from slic3r_abi import abi_requires_headers
 from slic3r_run_context import PluginCancelled, _context_view, throw_if_cancelled
+from slic3r_property_data_views import ConstPropertyRef, PropertyRef, _plugin_property_data_functions
 from slic3r_property_key import PluginPropertyKey
 
 
@@ -408,6 +409,16 @@ class ConstPluginProperties:
             return None
         return _payload_copy(payload_cls, self.data_address(payload_cls_or_key))
 
+    def view(self, payload_cls_or_key) -> ConstPropertyRef | None:
+        """
+        Return a ConstPropertyRef over a payload copy, or None when the
+        property is absent; see slic3r_property_data_views.
+        """
+        payload = self.get(payload_cls_or_key)
+        if payload is None:
+            return None
+        return ConstPropertyRef(self.api, _plugin_property_data_functions(self.api.host), self.c_handle(), payload)
+
 @abi_requires_headers("slic3r_data_tree.h")
 class PluginProperties(ConstPluginProperties):
     """Borrow writable metadata through an explicit editing capability."""
@@ -436,6 +447,16 @@ class PluginProperties(ConstPluginProperties):
             raise RuntimeError("native property creation was refused")
         return _payload_mutable(payload_cls, _address(ptr))
 
+    def edit(self, payload_cls_or_key, orchestrator=None) -> PropertyRef:
+        """
+        Return a PropertyRef over the live payload, adding the payload when
+        absent. Raises RuntimeError when the host refuses the creation; see
+        slic3r_property_data_views.
+        """
+        payload = self.get_or_add(payload_cls_or_key, orchestrator)
+        return PropertyRef(self.api, _plugin_property_data_functions(self.api.host), self.c_handle(),
+                           _payload_type(payload_cls_or_key), payload)
+
     def remove(self, payload_cls_or_type) -> bool:
         _validate_property_key(self, payload_cls_or_type)
         return bool(self.api.host.plugin_property_remove(self.c_handle(), _payload_type(payload_cls_or_type)))
@@ -448,8 +469,8 @@ class PluginProperties(ConstPluginProperties):
         Replace this container's properties with independent copies of ``other``.
 
         Both views are borrowed and remain owned by their data-tree objects.
-        The payload bytes are copied by the host, so later changes to either
-        container do not affect the other. An invalid source is treated as a
+        The host copies the payloads and shares the immutable data their fields
+        own, so later changes to either container do not affect the other. An invalid source is treated as a
         no-op by the native API; this lets property-free ``c_surface`` snapshots
         serve as templates for newly appended Surfaces.
         """
