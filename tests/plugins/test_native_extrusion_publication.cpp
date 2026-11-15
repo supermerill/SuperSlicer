@@ -222,13 +222,13 @@ TEST_CASE("Publication swaps transfer owned property buffers and future resource
     const std::string destination_text(180, 'd');
     const std::string source_text(220, 's');
     destination.add_property(ExtrusionPropertyCustomGcodeText("replaced"));
-    const extrusion_data_id destination_id = destination.add_property(ExtrusionPropertyCustomGcodeText(destination_text)).text_id;
-    const extrusion_data_id source_id = source->add_property(ExtrusionPropertyCustomGcodeText(source_text)).text_id;
+    const property_data_id destination_id = destination.add_property(ExtrusionPropertyCustomGcodeText(destination_text)).text_id;
+    const property_data_id source_id = source->add_property(ExtrusionPropertyCustomGcodeText(source_text)).text_id;
     REQUIRE(destination_id != source_id);
     uint32_t destination_size = 0;
     uint32_t source_size = 0;
-    const void *destination_buffer = Access::stored_data(destination, destination_id, &destination_size);
-    const void *source_buffer = Access::stored_data(*source, source_id, &source_size);
+    const void *destination_buffer = Access::property_bytes(destination, destination_id, &destination_size);
+    const void *source_buffer = Access::property_bytes(*source, source_id, &source_size);
     REQUIRE(destination_buffer != nullptr);
     REQUIRE(source_buffer != nullptr);
     CHECK(destination_size == destination_text.size() + 1);
@@ -257,8 +257,8 @@ TEST_CASE("Publication swaps transfer owned property buffers and future resource
     CHECK(source_property->text_id == destination_id);
     CHECK(destination.custom_gcode_string(*destination_property) == source_text);
     CHECK(source->custom_gcode_string(*source_property) == destination_text);
-    CHECK(Access::stored_data(destination, source_id, &source_size) == source_buffer);
-    CHECK(Access::stored_data(*source, destination_id, &destination_size) == destination_buffer);
+    CHECK(Access::property_bytes(destination, source_id, &source_size) == source_buffer);
+    CHECK(Access::property_bytes(*source, destination_id, &destination_size) == destination_buffer);
     CHECK(source_size == source_text.size() + 1);
     CHECK(destination_size == destination_text.size() + 1);
 
@@ -379,7 +379,7 @@ void write_tree(const ExtrusionEntity &entity, Trace &trace)
         trace.out << 't' << text->kind << ',' << text->script_type << ',' << text->text_id << ',' << text->config_id
                   << ',' << int(text->processing_extruder_id) << ',' << std::quoted(entity.custom_gcode_string(*text)) << ';';
         uint32_t size = 0;
-        const void *buffer = Access::stored_data(entity, text->text_id, &size);
+        const void *buffer = Access::property_bytes(entity, text->text_id, &size);
         REQUIRE(buffer != nullptr);
         CHECK(size == entity.custom_gcode_string(*text).size() + 1);
         trace.out << 'r' << size << ';';

@@ -5,8 +5,8 @@
 #ifndef slic3r_extrusion_property_h_
 #define slic3r_extrusion_property_h_
 
-/* Major 4 separates fan requests from speed, keeping heater events and the DEPOSIT command. */
-#define SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR 4u
+/* Major 5: every stored buffer is owned by a payload's property_data_id field, with PROPERTY_DATA_ID_INVALID (0) meaning no data. */
+#define SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR 5u
 #define SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MINOR 0u
 
 #include <stdint.h>
@@ -29,10 +29,12 @@ documentation describes an entry event with different lifetime rules.
 
 Property payloads are plain C byte records. The built-in property structures
 below are stable ABI records. Custom properties registered by plugins follow the
-same rule: they must be trivially copyable raw data. If a property needs text or
-larger binary data, store that data on the extrusion entity with
-extrusion_property_store_data_aligned(), passing the address of the
-extrusion_data_id field that will reference the data.
+same rule: they must be trivially copyable raw data. For text or larger binary
+data, call extrusion_property_store_bytes() with the address of the
+property_data_id field that will reference it. That field owns the buffer:
+storing a new value replaces it, and removing the property releases it. Stored
+buffers never change, so copies of an entity share them without affecting each
+other when one copy replaces or releases a field.
 
 Payloads evolve append-only: a new field is only added at the end of a
 structure, which needs a MINOR version bump, while moving, resizing or removing
@@ -61,10 +63,6 @@ typedef slic3r_property_type extrusion_property_type;
 #define EXTRUSION_PROPERTY_TYPE_EXTRUSION_AXIS  ((extrusion_property_type)SLIC3R_PROPERTY_TYPE_EXTRUSION_AXIS)
 #define EXTRUSION_PROPERTY_TYPE_HEATER           ((extrusion_property_type)SLIC3R_PROPERTY_TYPE_EXTRUSION_HEATER)
 #define EXTRUSION_PROPERTY_TYPE_FAN              ((extrusion_property_type)SLIC3R_PROPERTY_TYPE_EXTRUSION_FAN)
-
-typedef uint32_t extrusion_data_id;
-
-#define EXTRUSION_DATA_ID_INVALID ((extrusion_data_id)UINT32_MAX)
 
 /*
 Register a plugin-defined property type on one orchestrator. orch must not be
@@ -124,18 +122,19 @@ SLIC3R_HOST_API extrusion_property_type extrusion_property_type_at(const extrusi
 SLIC3R_HOST_API int32_t extrusion_property_has(const extrusion_entity_handle *entity, extrusion_property_type type);
 
 /*
-Return a read-only pointer to one property payload.
+Return a read-only pointer to one property payload, or NULL if entity is NULL
+or has no property of this type.
 
 The type selects the property slot. Its byte size is
 extrusion_property_byte_count(orch, type) when the property type is known to
 the orchestrator. The pointer is owned by the extrusion entity. It remains valid
-until the property is removed, replaced, or the owning entity is modified by
-copy/move or destroyed. Store the data elsewhere if it needs to outlive the
-current callback.
+until the property is removed or replaced, or until the owning entity is copied
+over, moved over, or destroyed. Store the data elsewhere if it needs to outlive
+the current callback.
 
-This is different from extrusion_data(): property data is the small typed
-payload selected by extrusion_property_type; stored data is a larger auxiliary
-buffer selected by extrusion_data_id.
+Unlike extrusion_property_bytes(), this function returns the small typed
+payload selected by extrusion_property_type. Stored buffers are larger
+auxiliary data selected by property_data_id.
 */
 SLIC3R_HOST_API const void *extrusion_property_data(const extrusion_entity_handle *entity, extrusion_property_type type);
 
@@ -158,80 +157,71 @@ SLIC3R_HOST_API void *extrusion_property_get_or_add_data_mutable(orchestrator_ha
                                                                  extrusion_property_type type);
 
 /*
-Remove one property from this entity. Returns non-zero if a property was removed.
+Remove one property from this entity. Returns non-zero if a property was
+removed, or 0 if entity is NULL or has no property of this type.
 
-Stored data created with extrusion_property_store_data_aligned() for fields in
-this property type is released at the same time. Stored data created with
-extrusion_store_data_aligned() is independent and is not released here.
+Removing the property also releases all buffers stored with
+extrusion_property_store_bytes() for fields of this property type.
 */
 SLIC3R_HOST_API int32_t extrusion_property_remove(extrusion_entity_handle *entity, extrusion_property_type type);
 
 /*
-Store arbitrary byte data on this extrusion entity and return its id.
-
-The host copies byte_size bytes from data immediately. The caller may reuse,
-modify, or release its source buffer after this function returns. data must point
-to byte_size readable bytes unless byte_size is 0.
-
-The returned id can be placed inside a property payload, but it is not owned by
-that property. The host owns the stored memory, clones it with the extrusion
-entity, and releases it when the entity or data id is destroyed.
-
-alignment must be a power of two and at least 1. Passing sizeof(T) bytes with
-alignment alignof(T) allows the returned data pointer to be safely cast to T*.
-*/
-SLIC3R_HOST_API extrusion_data_id extrusion_store_data_aligned(extrusion_entity_handle *entity,
-                                                               const void *data,
-                                                               uint32_t byte_size,
-                                                               uint32_t alignment);
-
-/*
-Store arbitrary byte data owned by one extrusion_data_id field inside a property.
+Store byte data owned by one property_data_id field inside a property.
 
 Use this for text or binary data whose lifetime should follow a property field.
-The host copies the bytes immediately, releases the old data referenced by this
-same field, writes the new id into *field, and returns that id.
+The host copies byte_size bytes from data immediately, so the caller may reuse
+or release its buffer afterwards. data must point to byte_size readable bytes
+unless byte_size is 0. The host then releases any buffer previously referenced
+by *field, writes the new id into *field, and returns that id. On invalid
+arguments, it returns PROPERTY_DATA_ID_INVALID and changes nothing. Allocation
+failures are not caught at this C boundary.
 
-field must point inside the mutable payload of owner_type, usually obtained from
-extrusion_property_get_or_add_data_mutable(). This lets the host verify that the
-data id field really belongs to the selected property.
+field must point to an aligned property_data_id inside the mutable payload of
+owner_type, usually obtained from extrusion_property_get_or_add_data_mutable().
+This lets the host verify that field belongs to the selected property.
 
-When extrusion_property_remove() removes owner_type, or when owner_type is
-replaced, all data stored for fields in owner_type is released automatically.
+alignment must be a power of two and at least 1. Passing sizeof(T) bytes with
+alignment alignof(T) (or _Alignof(T) in C11) lets the pointer returned by
+extrusion_property_bytes() be safely cast to const T*.
+
+Removing or replacing owner_type automatically releases all buffers stored for
+its fields.
 */
-SLIC3R_HOST_API extrusion_data_id extrusion_property_store_data_aligned(extrusion_entity_handle *entity,
-                                                                        extrusion_property_type owner_type,
-                                                                        extrusion_data_id *field,
-                                                                        const void *data,
-                                                                        uint32_t byte_size,
-                                                                        uint32_t alignment);
+SLIC3R_HOST_API property_data_id extrusion_property_store_bytes(extrusion_entity_handle *entity,
+                                                                extrusion_property_type owner_type,
+                                                                property_data_id *field,
+                                                                const void *data,
+                                                                uint32_t byte_size,
+                                                                uint32_t alignment);
 
 /*
-Return a direct read-only pointer to one stored data buffer.
+Release the data owned by one field and set *field to PROPERTY_DATA_ID_INVALID.
+
+field must point to an aligned property_data_id inside the mutable payload of
+owner_type. Returns non-zero when entity and field satisfy that requirement,
+even if *field held no data. Returns 0 otherwise and changes nothing.
+*/
+SLIC3R_HOST_API int32_t extrusion_property_clear_data(extrusion_entity_handle *entity,
+                                                      extrusion_property_type owner_type,
+                                                      property_data_id *field);
+
+/*
+Return a read-only pointer to one stored buffer.
 
 The returned pointer is owned by the extrusion entity. The plugin must not free
-it or write through it. The pointer remains valid only while the owning entity is
-not destroyed, copied over, moved over, or modified in a way that removes or
-reallocates this data id. If the plugin needs the bytes after the current API
+it or write through it. The pointer remains valid while the entity holds
+data_id. It becomes invalid if the owning field is overwritten or cleared, if
+the owning property is removed or replaced, or if the entity is overwritten by
+copy/move or destroyed. If the plugin needs the bytes after the current API
 call, it must copy them into plugin-owned memory.
 
 byte_size_out may be NULL. If it is not NULL, it receives the exact buffer size
-in bytes. Returns NULL if entity is NULL or data_id is invalid. A valid stored
-buffer of size 0 may also return NULL; use byte_size_out to distinguish that
-case if zero-sized buffers are meaningful for the caller.
+in bytes. Returns NULL with a size of 0 if entity is NULL or data_id is not
+stored on this entity. A stored buffer of size 0 gives the same result.
 */
-SLIC3R_HOST_API const void *extrusion_data(const extrusion_entity_handle *entity,
-                                           extrusion_data_id data_id,
-                                           uint32_t *byte_size_out);
-
-/*
-Free one stored data buffer. Properties referencing this id are not modified.
-
-This is different from extrusion_property_remove(): removing a property removes
-the typed payload and the stored data owned by that property type; freeing
-stored data releases exactly one auxiliary buffer referenced by id.
-*/
-SLIC3R_HOST_API int32_t extrusion_free_data(extrusion_entity_handle *entity, extrusion_data_id data_id);
+SLIC3R_HOST_API const void *extrusion_property_bytes(const extrusion_entity_handle *entity,
+                                                     property_data_id data_id,
+                                                     uint32_t *byte_size_out);
 
 /* Built-in property payloads. */
 
@@ -313,9 +303,9 @@ typedef enum c_extrusion_custom_gcode_kind {
 typedef struct c_extrusion_property_custom_gcode {
     c_extrusion_custom_gcode_kind kind;
     gcode_script_type script_type;
-    extrusion_data_id text_id;
+    property_data_id text_id;
     /* Serialized Config snapshot containing immutable producer inputs. */
-    extrusion_data_id config_id;
+    property_data_id config_id;
     /* Extruder whose runtime E state is exposed, or EXTRUDER_ID_UNKNOWN for the current one. */
     extruder_index_t processing_extruder_id;
 } c_extrusion_property_custom_gcode;

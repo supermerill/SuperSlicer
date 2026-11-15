@@ -16,6 +16,11 @@ class ExtrusionPropertyContainer;
 
 namespace ApiInternal {
 
+/*
+Internal friend bridge exposing ExtrusionPropertyContainer's protected raw
+property operations to the C ABI adapter (slic3r_extrusion_property.cpp) and
+host tests. Implemented in ExtrusionProperty.cpp.
+*/
 struct ExtrusionPropertyAccess
 {
     static size_t property_count(const ExtrusionPropertyContainer &container);
@@ -32,20 +37,21 @@ struct ExtrusionPropertyAccess
                                                   size_t alignment);
     static bool remove_property(ExtrusionPropertyContainer &container, extrusion_property_type type);
 
-    static uint32_t store_data_aligned(ExtrusionPropertyContainer &container,
-                                       const void *data,
-                                       size_t byte_count,
-                                       size_t alignment);
-    static uint32_t store_property_data_aligned(ExtrusionPropertyContainer &container,
-                                                extrusion_property_type owner_type,
-                                                extrusion_data_id *field,
-                                                const void *data,
-                                                size_t byte_count,
-                                                size_t alignment);
-    static const void *stored_data(const ExtrusionPropertyContainer &container,
-                                   uint32_t data_id,
-                                   uint32_t *byte_size_out);
-    static bool free_data(ExtrusionPropertyContainer &container, uint32_t data_id);
+    /* Forward to ExtrusionPropertyContainer::store_property_bytes(); returns PROPERTY_DATA_ID_INVALID on failure. */
+    static property_data_id store_property_bytes(ExtrusionPropertyContainer &container,
+                                                 extrusion_property_type owner_type,
+                                                 property_data_id *field,
+                                                 const void *data,
+                                                 size_t byte_count,
+                                                 size_t alignment);
+    /* Forward to ExtrusionPropertyContainer::clear_property_data(); returns false if field is invalid. */
+    static bool clear_property_data(ExtrusionPropertyContainer &container,
+                                    extrusion_property_type owner_type,
+                                    property_data_id *field);
+    /* Forward to ExtrusionPropertyContainer::property_bytes(); returns a borrowed pointer or nullptr with size 0. */
+    static const void *property_bytes(const ExtrusionPropertyContainer &container,
+                                      property_data_id data_id,
+                                      uint32_t *byte_size_out);
 };
 
 } // namespace ApiInternal

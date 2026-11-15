@@ -579,7 +579,7 @@ Pointers returned by `effective_properties.get()` belong to that snapshot and
 must not outlive the callback context.
 
 Tracked payloads must be trivially copyable and self-contained. Do not track a
-property containing an `extrusion_data_id`: copying such a payload would copy
+property containing a `property_data_id`: copying such a payload would copy
 only the resource identifier, not the variable data owned by the extrusion.
 During a stateful traversal, callbacks must not modify tracked properties on a
 matching entity or its active ancestors because later snapshots reuse that

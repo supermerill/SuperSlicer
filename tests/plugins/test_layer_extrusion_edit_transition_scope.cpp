@@ -390,7 +390,7 @@ TEST_CASE("Phased scopes move direct properties and resources with content",
         Point(0, 0), Point(scale_i(1.), 0));
     slic3r_api::MutableExtrusionEntity view = entity_view(*root);
     slic3r_api::EPropertyCustomGcode &custom = view.custom_gcode("M117 kept with content");
-    const extrusion_data_id text_id = custom.text_id;
+    const property_data_id text_id = custom.text_id;
 
     OrderedExtrusionScope scope =
         slic3r_api::LayerExtrusionEdit::ExtrusionScope::ensure_scope(

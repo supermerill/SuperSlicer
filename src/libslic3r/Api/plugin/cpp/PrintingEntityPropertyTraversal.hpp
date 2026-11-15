@@ -49,9 +49,10 @@ the rule used later to combine direct values along a root-to-match path. Keep
 the definition local to the traversal which consumes it: dynamic property ids
 belong to the orchestrator which created their PluginPropertyKey.
 
-Only autonomous, trivially copyable payloads may be tracked. In particular, a
-payload containing an extrusion_data_id is not autonomous because the copied
-id still refers to storage owned by an extrusion tree.
+Track only self-contained, trivially copyable payloads. In particular, do not
+track a payload containing a property_data_id: its copied id would still refer
+to storage owned by an extrusion tree (only EPropertyCustomGcode is rejected
+at compile time).
 */
 class ExtrusionPropertyStateDefinition
 {
@@ -206,7 +207,7 @@ void ExtrusionPropertyStateDefinition::add_rule(
     static_assert(std::is_trivially_copyable<Property>::value,
                   "Inherited extrusion property snapshots require trivial payloads.");
     static_assert(!std::is_same<Property, EPropertyCustomGcode>::value,
-                  "Properties owning extrusion_data_id resources cannot be snapshotted.");
+                  "Properties owning property_data_id resources cannot be snapshotted.");
     if (key.type() == SLIC3R_PROPERTY_TYPE_INVALID)
         throw std::invalid_argument(
             "An extrusion property state cannot track an invalid key.");

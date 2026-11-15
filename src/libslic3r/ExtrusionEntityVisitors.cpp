@@ -249,7 +249,7 @@ bool ExtrusionPrinter::print_properties(const ExtrusionEntity &entity, const cha
         this->begin_property_field(first_field, "text_id");
         ss << property->text_id;
         this->begin_property_field(first_field, "config_id");
-        if (property->config_id == EXTRUSION_DATA_ID_INVALID)
+        if (property->config_id == PROPERTY_DATA_ID_INVALID)
             ss << "none";
         else
             ss << property->config_id;
@@ -259,13 +259,13 @@ bool ExtrusionPrinter::print_properties(const ExtrusionEntity &entity, const cha
         else
             ss << property->processing_extruder_id;
         this->begin_property_field(first_field, "config_key_count");
-        if (property->config_id == EXTRUSION_DATA_ID_INVALID) {
+        if (property->config_id == PROPERTY_DATA_ID_INVALID) {
             ss << 0;
         } else {
             // Diagnostics decode the same snapshot consumed by the firmware so
             // a corrupt event is visible without exposing a second public API.
             uint32_t byte_size = 0;
-            const char *serialized = static_cast<const char *>(extrusion_data(
+            const char *serialized = static_cast<const char *>(extrusion_property_bytes(
                 reinterpret_cast<const extrusion_entity_handle *>(&entity),
                 property->config_id,
                 &byte_size));

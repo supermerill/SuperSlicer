@@ -7298,9 +7298,7 @@ std::string GCodeGenerator::extrude_entity(const ExtrusionEntityReference &entit
 
 static void copy_gcode_properties(const ExtrusionEntity &src, ExtrusionEntity &dst)
 {
-    ExtrusionPropertyUPtrs properties = src.clone_properties();
-    for (ExtrusionPropertyUPtr &property : properties)
-        dst.add_property(std::move(property));
+    dst.add_properties_from(src);
 }
 
 static ExtrusionPath make_gcode_path(const ExtrusionEntity &entity, const ExtrusionAttributes *default_attributes = nullptr)

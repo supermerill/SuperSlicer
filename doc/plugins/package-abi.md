@@ -108,6 +108,15 @@ Def 1.5 allocates Fan at property ID 21. Existing LayerInstance 16 and the
 bridge/support payload IDs 17–20 remain unchanged. The fan runtime-ID typedef
 moves to the common header without changing its representation.
 
+Extrusion property 5.0 makes every stored data buffer owned by a payload field.
+It removes the standalone `extrusion_store_data_aligned()` and
+`extrusion_free_data()`, renames the field store and read functions to
+`extrusion_property_store_bytes()` and `extrusion_property_bytes()`, and adds
+`extrusion_property_clear_data()`. Payload ids use the common
+`property_data_id` from Def 1.7, whose invalid value is 0 instead of the former
+`UINT32_MAX`, so a zeroed payload references no data. Packages requiring
+property 4.x must be rebuilt.
+
 The G-code exporter step is at 4.2: QUERY requires a borrowed Print in its
 payload, while the generic execution-context Print remains null. Exporter 3.x
 packages are incompatible. QUERY reads settings from its configuration argument

@@ -292,7 +292,7 @@ TEST_CASE("Feature G-code follows explicit role transitions without duplicating 
         travel_root.get_property<ExtrusionPropertyCustomGcode>();
     REQUIRE(cleaned_travel_property != nullptr);
     CHECK(cleaned_travel_property->script_type == GCODE_SCRIPT_TYPE_INVALID);
-    CHECK(cleaned_travel_property->config_id == EXTRUSION_DATA_ID_INVALID);
+    CHECK(cleaned_travel_property->config_id == PROPERTY_DATA_ID_INVALID);
     CHECK(infill_root.get_property<ExtrusionPropertyCustomGcode>() == nullptr);
 }
 TEST_CASE("Feature G-code validates and normalizes rich extrusion roles",

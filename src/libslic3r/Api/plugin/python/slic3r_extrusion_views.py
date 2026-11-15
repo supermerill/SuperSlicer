@@ -78,7 +78,6 @@ from slic3r_api_generated import (
     CPoint,
     C_EXTRUSION_CUSTOM_GCODE_GCODE,
     C_EXTRUSION_CUSTOM_GCODE_SCRIPT,
-    EXTRUSION_DATA_ID_INVALID,
     EXTRUSION_INDEX_INVALID,
     EXTRUDER_ID_UNKNOWN,
     GCODE_SCRIPT_TYPE_EXTRUSION_CUSTOM,
@@ -105,6 +104,7 @@ from slic3r_api_generated import (
     MEDIAL_AXIS_EXTRUSION_CONSTANT_WIDTH,
     MEDIAL_AXIS_EXTRUSION_KEEP_EMPTY_ROOT,
     MEDIAL_AXIS_EXTRUSION_TRIM_THIN_ENDPOINTS,
+    PROPERTY_DATA_ID_INVALID,
     RAW_EXTRUSION_FLAG_REVERSIBLE,
     RAW_EXTRUSION_FLAG_SORTABLE,
     RAW_EXTRUSION_EXISTING_PROPERTIES_KEEP_ON_PARENT,
@@ -382,8 +382,9 @@ class ExtrusionPropertyReadMixin:
         return fallback if payload is None else payload
 
     def stored_data(self, data_id: int) -> bytes | None:
+        """Return a bytes copy of the stored data for data_id, or None if absent or empty."""
         byte_size = ctypes.c_uint32(0)
-        ptr = self.api.host.extrusion_data(self.c_handle(), int(data_id), ctypes.byref(byte_size))
+        ptr = self.api.host.extrusion_property_bytes(self.c_handle(), int(data_id), ctypes.byref(byte_size))
         if not ptr and byte_size.value == 0:
             return None
         return ctypes.string_at(ptr, byte_size.value)
@@ -431,47 +432,56 @@ class ExtrusionPropertyMutableMixin:
         _validate_property_key(self, payload_cls_or_type)
         return bool(self.api.host.extrusion_property_remove(self.mutable_c_handle(), _payload_type(payload_cls_or_type)))
 
-    def store_data_aligned(self, data, alignment: int = 1) -> int:
-        keepalive, ptr, byte_size = _data_buffer(data)
-        if byte_size == 0:
-            return int(self.api.host.extrusion_store_data_aligned(self.mutable_c_handle(), None, 0, int(alignment)))
-        return int(self.api.host.extrusion_store_data_aligned(self.mutable_c_handle(), ptr, byte_size, int(alignment)))
-
     def store_property_data_aligned(self, owner_payload_cls_or_type, payload, field_name: str, data, alignment: int = 1) -> int:
+        """Copy bytes into storage owned by one property_data_id field of a live payload.
+
+        payload must be a mutable payload owned by this entity for owner_payload_cls_or_type.
+        On success, replaces any previous data for field_name, writes the new id into the
+        field, and returns it. alignment must be a power of two (at least 1). Returns
+        PROPERTY_DATA_ID_INVALID (0) on invalid host arguments, and raises ValueError or
+        TypeError on an invalid key or unsupported data buffer.
+        """
         _validate_property_key(self, owner_payload_cls_or_type)
         field = _field_pointer(payload, field_name)
         keepalive, ptr, byte_size = _data_buffer(data)
         if byte_size == 0:
-            return int(self.api.host.extrusion_property_store_data_aligned(
+            return int(self.api.host.extrusion_property_store_bytes(
                 self.mutable_c_handle(), _payload_type(owner_payload_cls_or_type), field, None, 0, int(alignment)
             ))
-        return int(self.api.host.extrusion_property_store_data_aligned(
+        return int(self.api.host.extrusion_property_store_bytes(
             self.mutable_c_handle(), _payload_type(owner_payload_cls_or_type), field, ptr, byte_size, int(alignment)
         ))
-
-    def store_string(self, text: str) -> int:
-        return self.store_data_aligned(text, ctypes.alignment(ctypes.c_char))
 
     def store_property_string(self, owner_payload_cls_or_type, payload, field_name: str, text: str) -> int:
         return self.store_property_data_aligned(owner_payload_cls_or_type, payload, field_name, text, ctypes.alignment(ctypes.c_char))
 
-    def free_data(self, data_id: int) -> bool:
-        return bool(self.api.host.extrusion_free_data(self.mutable_c_handle(), int(data_id)))
+    def clear_property_data(self, owner_payload_cls_or_type, payload, field_name: str) -> bool:
+        """Release the data owned by one field of a live payload and set the field to 0.
+
+        Returns True when the field lies inside this entity's mutable payload for
+        owner_payload_cls_or_type, even if it held no data, and False otherwise.
+        """
+        _validate_property_key(self, owner_payload_cls_or_type)
+        return bool(self.api.host.extrusion_property_clear_data(
+            self.mutable_c_handle(), _payload_type(owner_payload_cls_or_type), _field_pointer(payload, field_name)
+        ))
 
     def custom_gcode(self, text: str, kind: int = C_EXTRUSION_CUSTOM_GCODE_GCODE):
+        """Set the custom G-code property text, clearing any previous config_id.
+
+        Removes the property and raises RuntimeError if the text cannot be stored.
+        """
         payload = self.property(CExtrusionPropertyCustomGcode)
-        if payload.config_id != EXTRUSION_DATA_ID_INVALID:
-            self.free_data(payload.config_id)
+        self.clear_property_data(CExtrusionPropertyCustomGcode, payload, "config_id")
         payload.kind = int(kind)
         payload.script_type = int(
             GCODE_SCRIPT_TYPE_EXTRUSION_CUSTOM
             if kind == C_EXTRUSION_CUSTOM_GCODE_SCRIPT
             else GCODE_SCRIPT_TYPE_INVALID
         )
-        payload.config_id = EXTRUSION_DATA_ID_INVALID
         payload.processing_extruder_id = EXTRUDER_ID_UNKNOWN
         text_id = self.store_property_string(CExtrusionPropertyCustomGcode, payload, "text_id", text)
-        if text_id == EXTRUSION_DATA_ID_INVALID:
+        if text_id == PROPERTY_DATA_ID_INVALID:
             self.remove_property(CExtrusionPropertyCustomGcode)
             raise RuntimeError("The custom G-code text could not be stored")
         return payload
@@ -502,7 +512,7 @@ class ExtrusionPropertyMutableMixin:
         if serialized_config is not None:
             config_id = self.store_property_string(
                 CExtrusionPropertyCustomGcode, payload, "config_id", serialized_config)
-            if config_id == EXTRUSION_DATA_ID_INVALID:
+            if config_id == PROPERTY_DATA_ID_INVALID:
                 self.remove_property(CExtrusionPropertyCustomGcode)
                 raise RuntimeError("The G-code script configuration could not be stored")
         return payload
@@ -1017,8 +1027,8 @@ class ExtrusionTreeVisitorBase:
     running. ``current_property()`` searches that path from the current entity
     toward the root and returns a Python copy of the nearest direct payload.
     The copy is not mutable host memory and needs no release. Payload fields
-    containing an ``extrusion_data_id`` still refer to bytes owned by the
-    extrusion tree, so resolve those bytes before changing or destroying it.
+    containing a ``property_data_id`` still refer to bytes owned by the
+    extrusion tree. Resolve those bytes before changing or destroying the tree.
 
     Subclasses override ``enter_node()``, ``visit_leaf()`` and ``leave_node()``.
     With ``leaf_is_node=True``, leaves receive all three callbacks; otherwise
@@ -1389,7 +1399,6 @@ __all__ = [
     "FAN_REQUEST_MODE_OVERRIDE",
     "FAN_REQUEST_MODE_ID_TYPE",
     "EPropertyZOffset",
-    "EXTRUSION_DATA_ID_INVALID",
     "EXTRUSION_INDEX_INVALID",
     "EXTRUSION_PROPERTY_TYPE_ATTRIBUTES",
     "EXTRUSION_PROPERTY_TYPE_CUSTOM_GCODE",
@@ -1415,6 +1424,7 @@ __all__ = [
     "MEDIAL_AXIS_EXTRUSION_TRIM_THIN_ENDPOINTS",
     "MedialAxisExtrusionFactory",
     "MutableExtrusionEntity",
+    "PROPERTY_DATA_ID_INVALID",
     "RAW_EXTRUSION_FLAG_REVERSIBLE",
     "RAW_EXTRUSION_FLAG_SORTABLE",
     "RAW_EXTRUSION_EXISTING_PROPERTIES_KEEP_ON_PARENT",

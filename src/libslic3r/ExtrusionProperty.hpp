@@ -51,10 +51,8 @@ class ExtrusionPropertyHeater;
 namespace ApiInternal { struct ExtrusionPropertyAccess; }
 
 using ExtrusionPropertyUPtr = std::unique_ptr<PropertySlot>;
-using ExtrusionPropertyUPtrs = std::vector<ExtrusionPropertyUPtr>;
 
 using extrusion_property_type = ::extrusion_property_type;
-using extrusion_data_id = ::extrusion_data_id;
 
 enum : extrusion_property_type {
     extrusion_property_type_invalid         = EXTRUSION_PROPERTY_TYPE_INVALID,
@@ -183,8 +181,10 @@ public:
     };
 
     ExtrusionPropertyCustomGcode();
+    // Build a custom G-code payload referencing text_id (config_id stays invalid).
+    // For Code::SCRIPT, GCODE_SCRIPT_TYPE_INVALID defaults to GCODE_SCRIPT_TYPE_EXTRUSION_CUSTOM.
     ExtrusionPropertyCustomGcode(Code c,
-                                 extrusion_data_id text_id,
+                                 property_data_id text_id,
                                  gcode_script_type script_type = GCODE_SCRIPT_TYPE_INVALID);
 
     Code code() const { return Code(this->kind); }
@@ -427,10 +427,13 @@ inline ExtrusionPropertyUPtr ExtrusionPropertyInfill::clone() const { return clo
 inline ExtrusionPropertyUPtr ExtrusionPropertyExtrusionAxis::clone() const { return clone_property_to_slot(*this); }
 inline ExtrusionPropertyUPtr ExtrusionPropertyHeater::clone() const { return clone_property_to_slot(*this); }
 
-// Small typed property bag for extrusion interpretation modifiers.
-// Most entities have no property, and the few that do usually carry one or two;
-// the vector keeps storage compact while PropertySlot makes the "one property per
-// type" rule explicit and avoids dynamic casts on typed lookups.
+// Small typed property bag describing how an extrusion is interpreted.
+// Most entities have no property, and the rest usually carry one or two.
+// Storing PropertySlot entries in a vector keeps storage compact, enforces
+// one property per type, and avoids dynamic casts on typed lookups.
+// Variable-size data owned by payload fields lives in a resource table.
+// The table is created on the first store or resource copy and kept
+// afterwards, so its id counter never restarts.
 class ExtrusionPropertyContainer
 {
     friend struct ApiInternal::ExtrusionPropertyAccess;
@@ -438,9 +441,12 @@ class ExtrusionPropertyContainer
 public:
     ExtrusionPropertyContainer() = default;
     explicit ExtrusionPropertyContainer(ExtrusionPropertyUPtr &&property);
-    explicit ExtrusionPropertyContainer(ExtrusionPropertyUPtrs &&properties);
+    // Copy the fixed-size payloads and their data ids. The immutable stored
+    // buffers are shared with rhs instead of duplicated.
     ExtrusionPropertyContainer(const ExtrusionPropertyContainer &rhs);
     ExtrusionPropertyContainer(ExtrusionPropertyContainer &&rhs) noexcept = default;
+    // Copy-and-swap assignment: shares stored data with rhs and leaves this
+    // container unchanged if allocation throws.
     ExtrusionPropertyContainer& operator=(const ExtrusionPropertyContainer &rhs);
     ExtrusionPropertyContainer& operator=(ExtrusionPropertyContainer &&rhs) noexcept = default;
 
@@ -448,7 +454,15 @@ public:
     void clear_properties();
     // Exchange payloads and their owned resources without allocation.
     void swap_properties(ExtrusionPropertyContainer &other) noexcept;
-    ExtrusionPropertyUPtrs clone_properties() const;
+    // Return a copy of this container's properties and shared stored data
+    // (without copying any derived entity's geometry), e.g. for add_properties_from().
+    ExtrusionPropertyContainer clone_properties() const;
+    // Copy every property from src into this container, replacing any existing
+    // property of the same type and releasing its old stored data. Stored data
+    // values from src are shared under fresh ids in this container, and the
+    // copied fields are updated with those ids. src must be a different
+    // container. Not atomic if an allocation throws.
+    void add_properties_from(const ExtrusionPropertyContainer &src);
 
     template<typename PropertyType> PropertyType& add_property(const PropertyType &property)
     {
@@ -515,33 +529,29 @@ protected:
     void* get_or_add_property_data_mutable(extrusion_property_type type, size_t byte_count, size_t alignment);
     bool remove_property(extrusion_property_type type);
 
-    uint32_t store_data_aligned(const void *data, size_t byte_count, size_t alignment);
-    uint32_t store_property_data_aligned(extrusion_property_type owner_type, extrusion_data_id *field, const void *data, size_t byte_count, size_t alignment);
-    const void* stored_data(uint32_t data_id, uint32_t *byte_size_out) const;
-    bool free_data(uint32_t data_id);
+    // Copy byte_count bytes from data (aligned to alignment) into storage owned
+    // by *field inside the owner_type payload. Replaces any previous data for
+    // *field, writes the new id into *field, and returns it. Returns
+    // PROPERTY_DATA_ID_INVALID and changes nothing if owner_type is absent,
+    // alignment is 0, data is null with byte_count > 0, or field does not lie
+    // inside the payload.
+    property_data_id store_property_bytes(extrusion_property_type owner_type, property_data_id *field,
+                                          const void *data, size_t byte_count, size_t alignment);
+    // Release any data owned by *field and set *field to PROPERTY_DATA_ID_INVALID.
+    // Returns true if field lies inside the owner_type payload, or false without
+    // changing anything otherwise.
+    bool clear_property_data(extrusion_property_type owner_type, property_data_id *field);
+    // Return a borrowed pointer to the bytes stored under data_id, or nullptr
+    // if absent. When byte_size_out is not null, writes the byte count (or 0).
+    const void* property_bytes(property_data_id data_id, uint32_t *byte_size_out) const;
     void release_property_resources(extrusion_property_type owner_type);
-    void release_property_field_resources(extrusion_property_type owner_type, uint32_t owner_field_offset);
 
     PropertySlot* find_slot(extrusion_property_type type);
     const PropertySlot* find_slot(extrusion_property_type type) const;
 
-    struct DataResource
-    {
-        uint32_t id = 0;
-        extrusion_property_type owner_type = extrusion_property_type_invalid;
-        uint32_t owner_field_offset = uint32_t(-1);
-        PropertyRawBuffer data;
-
-        DataResource() = default;
-        DataResource(const DataResource &rhs);
-        DataResource(DataResource &&rhs) noexcept = default;
-        DataResource& operator=(const DataResource &rhs);
-        DataResource& operator=(DataResource &&rhs) noexcept = default;
-    };
-
     std::vector<PropertySlot> m_properties;
-    std::vector<DataResource> m_data_resources;
-    uint32_t m_next_data_resource_id = 1;
+    // Null until this container stores or copies field-owned data.
+    std::unique_ptr<PropertyResourceTable> m_resources;
 };
 
 template<typename PropertyType>

@@ -7,9 +7,12 @@
 
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "Api/plugin/c/slic3r_def.h"
 
@@ -18,20 +21,32 @@ namespace Slic3r {
 /*
 Shared storage backend for small typed property payloads.
 
-Several parts of the slicer need to attach plugin or host metadata to objects:
-extrusions, surfaces, layers, islands, and later probably more data-tree nodes.
-Those containers have different public semantics, but they all need the same
-low-level machinery:
+Several parts of the slicer attach plugin or host metadata to objects such as
+extrusions, surfaces, layers, and islands. Those containers have different
+public semantics, but they all need the same low-level machinery:
 
 - own a byte buffer aligned for one C payload struct;
 - copy that buffer when the owning object is copied;
 - keep the numeric property id next to the bytes;
-- compare payloads when two objects may be merged.
+- compare payloads when two objects may be merged;
+- keep the variable-size values that payload fields reference by
+  property_data_id (PropertyResourceTable).
 
 This file provides only that mechanical storage layer. It intentionally does
 not know whether a property means "overhang data", "dense infill priority" or
 anything else. The caller must validate the property id through the orchestrator
-before creating a slot, then pass the registered byte_count and alignment here.
+before creating a slot. It then passes the registered byte_count and alignment
+here.
+
+A container that supports variable-size values keeps one PropertyResourceTable
+next to its slots. It validates each id field against its slot:
+
+    PropertyResourceTable resources;
+    const property_data_id id = resources.store(owner_type, field_offset,
+        std::make_shared<const PropertyResource>(text, text_size, alignof(char)));
+    if (const PropertyResource *value = resources.find(id))
+        read(value->data(), value->byte_count());
+    resources.release_owner(owner_type); // when the property is removed
 */
 
 /*
@@ -183,6 +198,95 @@ public:
 private:
     PropertyRawBuffer m_buffer;
     slic3r_property_type m_type = SLIC3R_PROPERTY_TYPE_INVALID;
+};
+
+/*
+One variable-size value referenced by an id field of a property payload.
+
+A resource never changes after construction. Storing a new value into a field
+creates a new resource. Copies of a container therefore share their resources,
+and any number of threads may read one resource concurrently.
+*/
+class PropertyResource
+{
+public:
+    /*
+    Copy byte_count bytes from data into a buffer aligned to at least alignment
+    bytes (at least alignof(std::max_align_t)). Zero-fills the buffer when data
+    is null.
+    */
+    PropertyResource(const void *data, size_t byte_count, size_t alignment) :
+        m_bytes(data, byte_count, alignment) {}
+
+    const void *data() const { return m_bytes.data(); }
+    size_t byte_count() const { return m_bytes.byte_count(); }
+
+private:
+    PropertyRawBuffer m_bytes;
+};
+
+/*
+Resources owned by one container's payload id fields.
+
+Each entry records the owning property type and the field's byte offset in that
+payload. Storing into a field replaces its previous resource, and removing a
+property releases its resources. Ids are local to one table. They start at 1
+and increment on each store, skipping PROPERTY_DATA_ID_INVALID on 32-bit wrap,
+so a released id is not reused before the counter wraps.
+
+Copying a table preserves its ids and id counter, and shares the resources. The
+table is not synchronized. Concurrent reads are safe, but any modification
+requires exclusive access to the owning container.
+*/
+class PropertyResourceTable
+{
+public:
+    bool empty() const { return m_entries.empty(); }
+    /* Return whether a field of owner_type owns a resource. */
+    bool has_owner(slic3r_property_type owner_type) const;
+
+    /*
+    Store value for the field at field_offset in owner_type's payload and
+    return the new id. Inserts the new entry before releasing the field's
+    previous resource, so an allocation failure leaves the table unchanged
+    (though value may have been moved from).
+    */
+    property_data_id store(slic3r_property_type owner_type,
+                           uint32_t field_offset,
+                           std::shared_ptr<const PropertyResource> value);
+
+    /*
+    Return a borrowed pointer to the resource stored under id, or nullptr.
+    Valid until that resource is released or the table is destroyed.
+    */
+    const PropertyResource *find(property_data_id id) const;
+
+    /* Release the resource owned by one field. Return whether there was one. */
+    bool release_field(slic3r_property_type owner_type, uint32_t field_offset);
+
+    /* Release every resource owned by a field of owner_type. */
+    void release_owner(slic3r_property_type owner_type);
+
+    /*
+    Share in this table, under fresh ids, the resources that src holds for
+    owner_type. Writes each new id into payload at the entry's field_offset.
+    src must be a different table. payload must be a writable buffer with the
+    same layout as the src payload owning these resources. Not atomic if an
+    allocation throws.
+    */
+    void copy_owner_from(const PropertyResourceTable &src, slic3r_property_type owner_type, void *payload);
+
+private:
+    struct Entry
+    {
+        property_data_id id = PROPERTY_DATA_ID_INVALID;
+        slic3r_property_type owner_type = SLIC3R_PROPERTY_TYPE_INVALID;
+        uint32_t field_offset = 0;
+        std::shared_ptr<const PropertyResource> value;
+    };
+
+    std::vector<Entry> m_entries;
+    property_data_id m_next_id = 1;
 };
 
 } // namespace Slic3r

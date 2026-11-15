@@ -19,7 +19,7 @@ with the content; ordered command boundaries forbid rotation of their wrapper.
         |-- copy/move/swap_content(): retain permissions and owned data
         |-- split or insert ordered leaves: keep geometry and execution boundaries
         |-- check_canonical_copy(): compare owned copies recursively by content
-        `-- check_ordinary_copy(): retain native descendants and independent resources
+        `-- check_ordinary_copy(): retain native descendants and shared immutable resources
 
 Canonical-copy tests compare stored geometry and properties recursively, without
 requiring the virtual behavior of legacy path and collection views.
@@ -306,8 +306,13 @@ TEST_CASE("Fresh canonical acquisitions preserve command properties resources an
             source->add_property(ExtrusionPropertyCustomGcodeText("M117 owned transfer"));
             source->add_property(ExtrusionAttributes{ExtrusionRole::SupportMaterial});
             const std::array<uint64_t, 4> resource{{11, 22, 33, 44}};
-            const uint32_t detached = Access::store_data_aligned(*source, resource.data(), sizeof(resource), 64);
-            REQUIRE(detached != EXTRUSION_DATA_ID_INVALID);
+            const extrusion_property_type owner_type = SLIC3R_PROPERTY_TYPE_CUSTOM_BEGIN + 932;
+            property_data_id *owner_field = static_cast<property_data_id *>(
+                Access::get_or_add_property_data_mutable(*source, owner_type, sizeof(property_data_id), alignof(property_data_id)));
+            REQUIRE(owner_field != nullptr);
+            const property_data_id detached = Access::store_property_bytes(
+                *source, owner_type, owner_field, resource.data(), sizeof(resource), 64);
+            REQUIRE(detached != PROPERTY_DATA_ID_INVALID);
             const ExtrusionEntityUPtr before = source->clone_canonical();
             ExtrusionEntityUPtr acquired = CanonicalExtrusion::acquire(*source);
             REQUIRE(acquired != nullptr);
@@ -316,12 +321,12 @@ TEST_CASE("Fresh canonical acquisitions preserve command properties resources an
             CHECK((&acquired->child(0) == child_handle) == (!legacy_child && !nop_root));
             CHECK(source->ExtrusionEntity::empty());
             CHECK_FALSE(source->has_properties());
-            CHECK(Access::stored_data(*source, detached, nullptr) == nullptr);
+            CHECK(Access::property_bytes(*source, detached, nullptr) == nullptr);
             REQUIRE(typeid(*acquired) == typeid(ExtrusionEntity));
             REQUIRE(acquired->get_property<ExtrusionAttributes>() != nullptr);
             CHECK(acquired->get_property<ExtrusionAttributes>()->extrusion_role() == ExtrusionRole::SupportMaterial);
             uint32_t size = 0;
-            const void *data = Access::stored_data(*acquired, detached, &size);
+            const void *data = Access::property_bytes(*acquired, detached, &size);
             REQUIRE(data != nullptr);
             CHECK(size == sizeof(resource));
             CHECK(reinterpret_cast<uintptr_t>(data) % 64 == 0);
@@ -1145,19 +1150,21 @@ TEST_CASE("Canonical extrusion copies remove legacy views at every depth",
     CHECK(typeid(legacy->child(3)) == typeid(ExtrusionPath));
 }
 
-// Owned property buffers, their IDs and their alignment survive source destruction independently of the copied arc geometry.
+// Owned property buffers, ids, id counter, and alignment survive source
+// destruction independently of the copied arc geometry. The copy shares the
+// immutable buffers instead of duplicating them.
 TEST_CASE("Canonical extrusion copies own unknown properties scripts and aligned buffers",
           "[plugins][extrusion][canonical-copy]")
 {
     using namespace Slic3r;
     using Access = ApiInternal::ExtrusionPropertyAccess;
-    struct alignas(64) Payload { extrusion_data_id data_id; uint64_t marker; };
+    struct alignas(64) Payload { property_data_id data_id; uint64_t marker; };
     const extrusion_property_type custom_type = SLIC3R_PROPERTY_TYPE_CUSTOM_BEGIN + 931;
     const std::array<uint64_t, 16> expected{{1, 23, 456, 7890}};
     const std::string text = "M117 {layer_num}";
     const std::string config = "layer_num = 7\n";
     ExtrusionEntityUPtr copy;
-    extrusion_data_id next_id = EXTRUSION_DATA_ID_INVALID;
+    property_data_id next_id = PROPERTY_DATA_ID_INVALID;
     {
         ExtrusionPath source(ExtrusionAttributes{ExtrusionRole::Perimeter});
         ArcPolyline polyline;
@@ -1169,24 +1176,28 @@ TEST_CASE("Canonical extrusion copies own unknown properties scripts and aligned
         source.set_can_rotate(false);
         ExtrusionPropertyCustomGcode &script = source.add_property(ExtrusionPropertyCustomGcodeText(
             ExtrusionPropertyCustomGcode::Code::SCRIPT, text, GCODE_SCRIPT_TYPE_EXTRUSION_CUSTOM));
-        REQUIRE(Access::store_property_data_aligned(source, ExtrusionPropertyCustomGcode::property_type,
-            &script.config_id, config.c_str(), config.size() + 1, 1) != EXTRUSION_DATA_ID_INVALID);
+        REQUIRE(Access::store_property_bytes(source, ExtrusionPropertyCustomGcode::property_type,
+            &script.config_id, config.c_str(), config.size() + 1, 1) != PROPERTY_DATA_ID_INVALID);
         Payload *payload = static_cast<Payload *>(Access::get_or_add_property_data_mutable(source, custom_type, sizeof(Payload), alignof(Payload)));
         REQUIRE(payload != nullptr);
         payload->marker = 123456789;
-        REQUIRE(Access::store_property_data_aligned(source, custom_type, &payload->data_id,
-            expected.data(), sizeof(expected), 64) != EXTRUSION_DATA_ID_INVALID);
-        const uint32_t discarded = Access::store_data_aligned(source, expected.data(), sizeof(expected), 64);
-        REQUIRE(discarded != EXTRUSION_DATA_ID_INVALID);
-        REQUIRE(Access::free_data(source, discarded));
-        next_id = discarded + 1;
+        const property_data_id discarded = Access::store_property_bytes(source, custom_type, &payload->data_id,
+            config.c_str(), config.size() + 1, 1);
+        REQUIRE(discarded != PROPERTY_DATA_ID_INVALID);
+        // Storing again into the same field releases the first buffer and takes the next id.
+        const property_data_id kept = Access::store_property_bytes(source, custom_type, &payload->data_id,
+            expected.data(), sizeof(expected), 64);
+        REQUIRE(kept == discarded + 1);
+        CHECK(Access::property_bytes(source, discarded, nullptr) == nullptr);
+        next_id = kept + 1;
         copy = source.clone_canonical();
         check_canonical_copy(source, *copy);
         const Payload *copied_payload = static_cast<const Payload *>(Access::property_data(*copy, custom_type));
         REQUIRE(copied_payload != nullptr);
         CHECK(copied_payload != payload);
+        CHECK(copied_payload->data_id == kept);
         uint32_t size = 0;
-        CHECK(Access::stored_data(*copy, copied_payload->data_id, &size) != Access::stored_data(source, payload->data_id, nullptr));
+        CHECK(Access::property_bytes(*copy, copied_payload->data_id, &size) == Access::property_bytes(source, payload->data_id, nullptr));
         payload->marker = 42;
         CHECK(copied_payload->marker == 123456789);
     }
@@ -1195,7 +1206,7 @@ TEST_CASE("Canonical extrusion copies own unknown properties scripts and aligned
     CHECK(reinterpret_cast<uintptr_t>(payload) % 64 == 0);
     CHECK(payload->marker == 123456789);
     uint32_t size = 0;
-    const void *buffer = Access::stored_data(*copy, payload->data_id, &size);
+    const void *buffer = Access::property_bytes(*copy, payload->data_id, &size);
     REQUIRE(buffer != nullptr);
     CHECK(size == sizeof(expected));
     CHECK(reinterpret_cast<uintptr_t>(buffer) % 64 == 0);
@@ -1205,7 +1216,7 @@ TEST_CASE("Canonical extrusion copies own unknown properties scripts and aligned
     CHECK(script->code() == ExtrusionPropertyCustomGcode::Code::SCRIPT);
     CHECK(script->script_type == GCODE_SCRIPT_TYPE_EXTRUSION_CUSTOM);
     CHECK(copy->custom_gcode_string(*script) == text);
-    const char *arguments = static_cast<const char *>(Access::stored_data(*copy, script->config_id, &size));
+    const char *arguments = static_cast<const char *>(Access::property_bytes(*copy, script->config_id, &size));
     REQUIRE(arguments != nullptr);
     CHECK(std::string(arguments) == config);
     CHECK(copy->polyline_ref().get_point(0) == Point(1000, 0));
@@ -1214,7 +1225,121 @@ TEST_CASE("Canonical extrusion copies own unknown properties scripts and aligned
     CHECK(copy->polyline_ref().z_offset(1) == 900);
     CHECK(copy->polyline_ref().get_arc().back().radius == 1000.f);
     CHECK_FALSE(copy->can_rotate());
-    CHECK(Access::store_data_aligned(*copy, expected.data(), sizeof(expected), 64) == next_id);
+    Payload *copied_payload = static_cast<Payload *>(Access::property_data_mutable(*copy, custom_type));
+    REQUIRE(copied_payload != nullptr);
+    CHECK(Access::store_property_bytes(*copy, custom_type, &copied_payload->data_id,
+        expected.data(), sizeof(expected), 64) == next_id);
+}
+
+// A zeroed payload references no data. Copies share a value until one side stores or clears its field.
+TEST_CASE("Field-owned extrusion data starts empty, is shared by copies and released with its field",
+          "[plugins][extrusion][property-data]")
+{
+    using namespace Slic3r;
+    using Access = ApiInternal::ExtrusionPropertyAccess;
+    struct Payload { property_data_id data_id; uint32_t marker; };
+    const extrusion_property_type custom_type = SLIC3R_PROPERTY_TYPE_CUSTOM_BEGIN + 934;
+    const std::string first = "first value";
+    const std::string second = "second value";
+
+    ExtrusionPath source(ExtrusionAttributes{ExtrusionRole::Perimeter});
+    Payload *payload = static_cast<Payload *>(
+        Access::get_or_add_property_data_mutable(source, custom_type, sizeof(Payload), alignof(Payload)));
+    REQUIRE(payload != nullptr);
+    CHECK(payload->data_id == PROPERTY_DATA_ID_INVALID);
+    uint32_t size = 7;
+    CHECK(Access::property_bytes(source, payload->data_id, &size) == nullptr);
+    CHECK(size == 0);
+
+    // A field outside the owner payload is rejected by both store and clear.
+    property_data_id outside = PROPERTY_DATA_ID_INVALID;
+    CHECK(Access::store_property_bytes(source, custom_type, &outside, first.c_str(), first.size() + 1, 1) ==
+          PROPERTY_DATA_ID_INVALID);
+    CHECK_FALSE(Access::clear_property_data(source, custom_type, &outside));
+
+    const property_data_id first_id =
+        Access::store_property_bytes(source, custom_type, &payload->data_id, first.c_str(), first.size() + 1, 1);
+    REQUIRE(first_id != PROPERTY_DATA_ID_INVALID);
+    CHECK(payload->data_id == first_id);
+    const void *first_buffer = Access::property_bytes(source, first_id, &size);
+    REQUIRE(first_buffer != nullptr);
+    CHECK(size == first.size() + 1);
+
+    ExtrusionPath copy(source);
+    Payload *copied = static_cast<Payload *>(Access::property_data_mutable(copy, custom_type));
+    REQUIRE(copied != nullptr);
+    CHECK(copied->data_id == first_id);
+    CHECK(Access::property_bytes(copy, first_id, nullptr) == first_buffer);
+
+    // Storing into the source field replaces only the source value.
+    const property_data_id second_id =
+        Access::store_property_bytes(source, custom_type, &payload->data_id, second.c_str(), second.size() + 1, 1);
+    REQUIRE(second_id != PROPERTY_DATA_ID_INVALID);
+    CHECK(second_id != first_id);
+    CHECK(Access::property_bytes(source, first_id, nullptr) == nullptr);
+    CHECK(std::string(static_cast<const char *>(Access::property_bytes(source, second_id, nullptr))) == second);
+    CHECK(Access::property_bytes(copy, first_id, nullptr) == first_buffer);
+    CHECK(std::string(static_cast<const char *>(first_buffer)) == first);
+
+    // Clearing the copy's field leaves the source untouched.
+    CHECK(Access::clear_property_data(copy, custom_type, &copied->data_id));
+    CHECK(copied->data_id == PROPERTY_DATA_ID_INVALID);
+    CHECK(Access::property_bytes(copy, first_id, nullptr) == nullptr);
+    CHECK(Access::property_bytes(source, second_id, nullptr) != nullptr);
+
+    // Removing the owner property releases the data of its fields.
+    CHECK(Access::remove_property(source, custom_type));
+    CHECK(Access::property_bytes(source, second_id, nullptr) == nullptr);
+}
+
+// Copying properties into another extrusion shares their data under fresh ids in that extrusion.
+TEST_CASE("Properties copied into another extrusion keep their stored data under new ids",
+          "[plugins][extrusion][property-data]")
+{
+    using namespace Slic3r;
+    using Access = ApiInternal::ExtrusionPropertyAccess;
+    const std::string text = "M117 {layer_num}";
+    const std::string config = "layer_num = 7\n";
+
+    ExtrusionPath source(ArcPolyline(Points{{0, 0}, {10000, 0}}), ExtrusionAttributes{ExtrusionRole::Perimeter},
+                         ExtrusionPropertyUPtr{});
+    ExtrusionPropertyCustomGcode &script = source.add_property(ExtrusionPropertyCustomGcodeText(
+        ExtrusionPropertyCustomGcode::Code::SCRIPT, text, GCODE_SCRIPT_TYPE_EXTRUSION_CUSTOM));
+    REQUIRE(Access::store_property_bytes(source, ExtrusionPropertyCustomGcode::property_type, &script.config_id,
+                                         config.c_str(), config.size() + 1, 1) != PROPERTY_DATA_ID_INVALID);
+
+    // A path built from cloned properties keeps the text and the script arguments.
+    const ExtrusionPath split(ArcPolyline(Points{{0, 0}, {5000, 0}}), source.attributes(), source.clone_properties());
+    const ExtrusionPropertyCustomGcode *split_script = split.get_property<ExtrusionPropertyCustomGcode>();
+    REQUIRE(split_script != nullptr);
+    CHECK(split.custom_gcode_string(*split_script) == text);
+    const char *split_config = static_cast<const char *>(Access::property_bytes(split, split_script->config_id, nullptr));
+    REQUIRE(split_config != nullptr);
+    CHECK(std::string(split_config) == config);
+
+    // The destination already owns data. Copied fields receive fresh ids that do not collide with the existing id.
+    struct Payload { property_data_id data_id; };
+    const extrusion_property_type custom_type = SLIC3R_PROPERTY_TYPE_CUSTOM_BEGIN + 935;
+    const std::string kept = "destination value";
+    ExtrusionPath destination(ExtrusionAttributes{ExtrusionRole::Travel});
+    Payload *payload = static_cast<Payload *>(
+        Access::get_or_add_property_data_mutable(destination, custom_type, sizeof(Payload), alignof(Payload)));
+    REQUIRE(payload != nullptr);
+    const property_data_id kept_id = Access::store_property_bytes(
+        destination, custom_type, &payload->data_id, kept.c_str(), kept.size() + 1, 1);
+    REQUIRE(kept_id != PROPERTY_DATA_ID_INVALID);
+
+    destination.add_properties_from(source);
+    const ExtrusionPropertyCustomGcode *copied = destination.get_property<ExtrusionPropertyCustomGcode>();
+    REQUIRE(copied != nullptr);
+    CHECK(copied->text_id != kept_id);
+    CHECK(copied->config_id != kept_id);
+    CHECK(destination.custom_gcode_string(*copied) == text);
+    const char *copied_config = static_cast<const char *>(Access::property_bytes(destination, copied->config_id, nullptr));
+    REQUIRE(copied_config != nullptr);
+    CHECK(std::string(copied_config) == config);
+    CHECK(destination.get_property<ExtrusionAttributes>()->extrusion_role() == ExtrusionRole::Perimeter);
+    CHECK(std::string(static_cast<const char *>(Access::property_bytes(destination, kept_id, nullptr))) == kept);
 }
 
 // Legacy C++ copies remain outside the canonical model; SDK command copies use properties only.
@@ -1261,7 +1386,8 @@ TEST_CASE("Ordinary Collection and base copies own identical stored trees and re
     using namespace Slic3r;
     using Access = ApiInternal::ExtrusionPropertyAccess;
     const std::array<uint64_t, 8> expected{{1, 23, 456, 7890, 12345, 67890, 123456, 789012}};
-    std::array<extrusion_data_id, 4> data_ids{};
+    const extrusion_property_type owner_type = SLIC3R_PROPERTY_TYPE_CUSTOM_BEGIN + 933;
+    std::array<property_data_id, 4> data_ids{};
     std::array<uint64_t, 4> node_ids{};
     std::array<std::string, 4> texts;
     std::unique_ptr<ExtrusionEntityCollection> native_copy;
@@ -1293,8 +1419,11 @@ TEST_CASE("Ordinary Collection and base copies own identical stored trees and re
             nodes[index]->add_property(ExtrusionPropertyCustomGcodeText(texts[index]));
             nodes[index]->add_property(ExtrusionAttributes{ExtrusionRole::Perimeter,
                 ExtrusionFlow(0.125 * (index + 1), 0.5f, index % 2 == 0 ? 0.25f : -2.f)});
-            data_ids[index] = Access::store_data_aligned(*nodes[index], expected.data(), sizeof(expected), 64);
-            REQUIRE(data_ids[index] != EXTRUSION_DATA_ID_INVALID);
+            property_data_id *field = static_cast<property_data_id *>(Access::get_or_add_property_data_mutable(
+                *nodes[index], owner_type, sizeof(property_data_id), alignof(property_data_id)));
+            REQUIRE(field != nullptr);
+            data_ids[index] = Access::store_property_bytes(*nodes[index], owner_type, field, expected.data(), sizeof(expected), 64);
+            REQUIRE(data_ids[index] != PROPERTY_DATA_ID_INVALID);
             node_ids[index] = nodes[index]->get_id();
         }
         native_copy = std::make_unique<ExtrusionEntityCollection>(source);
@@ -1304,9 +1433,10 @@ TEST_CASE("Ordinary Collection and base copies own identical stored trees and re
         check_ordinary_copy(*native_copy, *base_copy);
         const std::array<const ExtrusionEntity *, 4> copied{{base_copy.get(), &base_copy->child(0),
             &base_copy->child(0).child(0), &base_copy->child(0).child(1)}};
+        // Copies share the immutable buffers. Each copy keeps them alive after the source is destroyed.
         for (size_t index = 0; index < nodes.size(); ++index)
-            CHECK(Access::stored_data(*copied[index], data_ids[index], nullptr) !=
-                  Access::stored_data(*nodes[index], data_ids[index], nullptr));
+            CHECK(Access::property_bytes(*copied[index], data_ids[index], nullptr) ==
+                  Access::property_bytes(*nodes[index], data_ids[index], nullptr));
     }
     REQUIRE(typeid(*native_copy) == typeid(ExtrusionEntityCollection));
     REQUIRE(typeid(*base_copy) == typeid(ExtrusionEntity));
@@ -1331,7 +1461,7 @@ TEST_CASE("Ordinary Collection and base copies own identical stored trees and re
             REQUIRE(text != nullptr);
             CHECK(nodes[index]->custom_gcode_string(*text) == texts[index]);
             uint32_t size = 0;
-            const void *buffer = Access::stored_data(*nodes[index], data_ids[index], &size);
+            const void *buffer = Access::property_bytes(*nodes[index], data_ids[index], &size);
             REQUIRE(buffer != nullptr);
             REQUIRE(size == sizeof(expected));
             CHECK(reinterpret_cast<uintptr_t>(buffer) % 64 == 0);
@@ -2317,12 +2447,13 @@ void check_ordinary_copy(const Slic3r::ExtrusionEntity &source, const Slic3r::Ex
         CHECK(copy.custom_gcode_string(*copied) == source.custom_gcode_string(*text));
         uint32_t original_size = 0;
         uint32_t copied_size = 0;
-        const void *original = Access::stored_data(source, text->text_id, &original_size);
-        const void *buffer = Access::stored_data(copy, copied->text_id, &copied_size);
+        const void *original = Access::property_bytes(source, text->text_id, &original_size);
+        const void *buffer = Access::property_bytes(copy, copied->text_id, &copied_size);
         REQUIRE(original != nullptr);
         REQUIRE(buffer != nullptr);
         REQUIRE(original_size == copied_size);
-        CHECK(buffer != original);
+        // Stored data is immutable, so an ordinary copy shares the source buffer.
+        CHECK(buffer == original);
         CHECK(std::memcmp(original, buffer, original_size) == 0);
     }
     REQUIRE(copy.child_count() == source.child_count());

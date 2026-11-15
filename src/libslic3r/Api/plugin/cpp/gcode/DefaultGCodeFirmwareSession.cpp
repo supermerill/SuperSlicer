@@ -1863,7 +1863,7 @@ std::string DefaultGCodeFirmwareSession::write_custom_gcode(
             throw std::invalid_argument("A custom G-code script has no script type.");
 
         const Config *producer_config = nullptr;
-        if (custom_gcode.config_id != EXTRUSION_DATA_ID_INVALID) {
+        if (custom_gcode.config_id != PROPERTY_DATA_ID_INVALID) {
             if (!m_script_config)
                 throw std::logic_error(
                     "The firmware session has no storage for a scripted G-code Config.");
@@ -1898,7 +1898,7 @@ std::string DefaultGCodeFirmwareSession::write_custom_gcode(
         return output;
     }
     if (custom_gcode.script_type != GCODE_SCRIPT_TYPE_INVALID ||
-        custom_gcode.config_id != EXTRUSION_DATA_ID_INVALID ||
+        custom_gcode.config_id != PROPERTY_DATA_ID_INVALID ||
         custom_gcode.processing_extruder_id != EXTRUDER_ID_UNKNOWN)
         throw std::invalid_argument("Raw G-code and comments cannot carry script metadata.");
     const std::string output = encode_custom_gcode(custom_gcode.kind, text);

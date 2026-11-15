@@ -16,15 +16,16 @@
 #include "Orchestrator.hpp"
 
 /* Expose native extrusion properties through the C API. Built-in payloads have
-   fixed names, sizes and alignments in builtin_property_infos(); custom payload
-   definitions belong to the supplied Orchestrator. The bridge flow/strand entries
-   are fixed-size payload descriptions, not executions of bridge correction.
+   fixed names, sizes, and alignments in builtin_property_infos(). Custom payload
+   definitions belong to the supplied Orchestrator. The bridge flow and strand
+   entries only describe fixed-size payloads; they do not run bridge correction.
 
-   Queries borrow entity/orchestrator handles. Existing payload pointers remain
-   owned by the extrusion; new payloads and auxiliary byte resources are allocated
-   in that owner's property container. Reacquire pointers after changes to their
-   storage. Allocation failures are not caught by this adapter itself; the public
-   declarations in slic3r_extrusion_property.h define each operation's contract.
+   Queries borrow entity and orchestrator handles without transferring ownership.
+   The extrusion owns existing payload pointers. Its property container allocates
+   new payloads and the byte buffers owned by payload fields. Reacquire payload
+   and data pointers after mutations that replace or remove their storage. This
+   adapter does not catch allocation failures; the public declarations in
+   slic3r_extrusion_property.h define each operation's contract.
 
        extrusion_property_get_or_add_data_mutable()
            |-- property_byte_count()
@@ -33,7 +34,17 @@
            |-- property_alignment()
            `-- ApiInternal::ExtrusionPropertyAccess::get_or_add_property_data_mutable()
 
-   Registration describes payload layouts; property access edits an extrusion.
+       extrusion_property_store_bytes()
+           |-- validate handle, owner_type, field, alignment, and data
+           `-- ApiInternal::ExtrusionPropertyAccess::store_property_bytes()
+
+       extrusion_property_clear_data()
+           `-- ApiInternal::ExtrusionPropertyAccess::clear_property_data()
+
+       extrusion_property_bytes()
+           `-- ApiInternal::ExtrusionPropertyAccess::property_bytes()
+
+   Registration describes payload layouts. Property access edits an extrusion.
    Neither operation transfers the owning host or extrusion to the caller.
 */
 
@@ -237,47 +248,39 @@ int32_t extrusion_property_remove(extrusion_entity_handle *entity, extrusion_pro
         Slic3r::ApiInternal::ExtrusionPropertyAccess::remove_property(*Slic3r::to_extrusion(entity), type);
 }
 
-extrusion_data_id extrusion_store_data_aligned(extrusion_entity_handle *entity,
-                                               const void *data,
-                                               uint32_t byte_size,
-                                               uint32_t alignment)
-{
-    if (entity == nullptr || !Slic3r::is_power_of_two(alignment) || (byte_size > 0 && data == nullptr))
-        return EXTRUSION_DATA_ID_INVALID;
-    return Slic3r::ApiInternal::ExtrusionPropertyAccess::store_data_aligned(
-        *Slic3r::to_extrusion(entity), data, byte_size, alignment);
-}
-
-extrusion_data_id extrusion_property_store_data_aligned(extrusion_entity_handle *entity,
-                                                        extrusion_property_type owner_type,
-                                                        extrusion_data_id *field,
-                                                        const void *data,
-                                                        uint32_t byte_size,
-                                                        uint32_t alignment)
+property_data_id extrusion_property_store_bytes(extrusion_entity_handle *entity,
+                                                extrusion_property_type owner_type,
+                                                property_data_id *field,
+                                                const void *data,
+                                                uint32_t byte_size,
+                                                uint32_t alignment)
 {
     if (entity == nullptr || owner_type == EXTRUSION_PROPERTY_TYPE_INVALID ||
         field == nullptr || !Slic3r::is_power_of_two(alignment) || (byte_size > 0 && data == nullptr))
-        return EXTRUSION_DATA_ID_INVALID;
-    return Slic3r::ApiInternal::ExtrusionPropertyAccess::store_property_data_aligned(
+        return PROPERTY_DATA_ID_INVALID;
+    return Slic3r::ApiInternal::ExtrusionPropertyAccess::store_property_bytes(
         *Slic3r::to_extrusion(entity), owner_type, field, data, byte_size, alignment);
 }
 
-const void *extrusion_data(const extrusion_entity_handle *entity,
-                           extrusion_data_id data_id,
-                           uint32_t *byte_size_out)
+int32_t extrusion_property_clear_data(extrusion_entity_handle *entity,
+                                      extrusion_property_type owner_type,
+                                      property_data_id *field)
+{
+    return entity != nullptr && field != nullptr &&
+        Slic3r::ApiInternal::ExtrusionPropertyAccess::clear_property_data(
+            *Slic3r::to_extrusion(entity), owner_type, field);
+}
+
+const void *extrusion_property_bytes(const extrusion_entity_handle *entity,
+                                     property_data_id data_id,
+                                     uint32_t *byte_size_out)
 {
     if (byte_size_out != nullptr)
         *byte_size_out = 0;
-    if (entity == nullptr || data_id == EXTRUSION_DATA_ID_INVALID)
+    if (entity == nullptr)
         return nullptr;
-    return Slic3r::ApiInternal::ExtrusionPropertyAccess::stored_data(
+    return Slic3r::ApiInternal::ExtrusionPropertyAccess::property_bytes(
         *Slic3r::to_extrusion(entity), data_id, byte_size_out);
-}
-
-int32_t extrusion_free_data(extrusion_entity_handle *entity, extrusion_data_id data_id)
-{
-    return entity != nullptr && data_id != EXTRUSION_DATA_ID_INVALID &&
-        Slic3r::ApiInternal::ExtrusionPropertyAccess::free_data(*Slic3r::to_extrusion(entity), data_id);
 }
 
 } // extern "C"

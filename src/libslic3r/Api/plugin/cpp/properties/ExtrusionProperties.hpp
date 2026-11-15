@@ -95,7 +95,7 @@ struct EPropertyCustomGcode :
         script_type = value;
         return *this;
     }
-    EPropertyCustomGcode &text(extrusion_data_id value) { text_id = value; return *this; }
+    EPropertyCustomGcode &text(property_data_id value) { text_id = value; return *this; }
     EPropertyCustomGcode &processing_extruder(int64_t value) {
         if (value < EXTRUDER_ID_UNKNOWN ||
             value > (std::numeric_limits<extruder_index_t>::max)())

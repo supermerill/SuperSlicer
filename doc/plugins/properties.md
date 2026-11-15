@@ -1,9 +1,12 @@
 # Using Plugin Properties
 
-> Base snapshot commit: `3342bf6482`, with shared-contract version checks and accessors described below.
+> Base snapshot commit: `651e989d19`, with shared-contract version checks and
+> accessors. This guide also covers field-owned stored data (`property_data_id`).
 >
-> Per-header ABI: `slic3r_extrusion_property.h` 4.0, `slic3r_def.h` 1.6.
+> Per-header ABI: `slic3r_extrusion_property.h` 5.0, `slic3r_def.h` 1.7.
 > Versioned registration: `slic3r_orchestrator.h` 4.0; contract export: `slic3r_plugin.h` 1.1.
+> Public policy records: `slic3r_fan_policy.h` 2.0,
+> `slic3r_printing_layer_time.h` 1.0; append-only API IDs in `slic3r_plugin_types.h` 4.2.
 
 The commit above identifies the source-tree state against which this guide and
 its examples were checked. It is not the commit that adds this document: a
@@ -458,39 +461,37 @@ property. Do not retain it after mutating the tree.
 ## Storing Variable-size Extrusion Data
 
 Property payloads stay small and fixed-size. An extrusion property that needs a
-string or larger binary value stores an `extrusion_data_id` in its payload and
-keeps the bytes in the extrusion entity's auxiliary storage.
+string or larger binary value stores a `property_data_id` in its payload and
+keeps the bytes in the extrusion entity's stored data.
 
-Use `store_property_string()` or `store_property_value()` when the data is owned
-by a field in a property. The host then replaces the previous buffer safely and
-releases it when the property is removed:
+Every stored buffer is owned by one `property_data_id` field of a property.
+`store_property_string()` and `store_property_value()` store data for a field;
+storing again replaces the previous buffer safely, `clear_property_data()`
+releases it, and removing the property releases the data of all its fields:
 
 ```cpp
 struct LabelProperty
 {
-    extrusion_data_id label_id;
+    property_data_id label_id;
     uint32_t category;
 };
 
-const bool already_present = mutable_entity.has(m_label_key);
 LabelProperty &label = mutable_entity.get_or_add(m_label_key);
-if (!already_present)
-    label.label_id = EXTRUSION_DATA_ID_INVALID;
-
 if (mutable_entity.store_property_string(
         m_label_key.type(), &label.label_id, text) ==
-    EXTRUSION_DATA_ID_INVALID) {
+    PROPERTY_DATA_ID_INVALID) {
     throw std::runtime_error("The extrusion label could not be stored.");
 }
 ```
 
-The initialization to `EXTRUSION_DATA_ID_INVALID` matters because a newly
-created payload is zeroed, while the invalid data ID is not zero.
+`PROPERTY_DATA_ID_INVALID` is 0, so the id fields of a newly created, zeroed
+payload reference no data. Read the bytes with `stored_data()`,
+`stored_value<T>()` or `stored_string()`.
 
-Use `store_string()` or `store_value()` only for standalone data whose lifetime
-is managed separately with `free_data()`. Auxiliary data belongs to the same
-entity that stores it. An inherited payload pointer alone does not identify the
-parent entity that owns its referenced data.
+Stored data never changes after it is stored: copies of an entity share it, and
+the copy keeps it alive after the source is destroyed. Stored data belongs to
+the entity that stores it. An inherited payload pointer alone does not identify
+the parent entity that owns its referenced data.
 
 Generic data-tree and PrintingPlan properties do not have property-owned
 variable buffers. Use `PrintRecords` for variable, print-wide `DynamicConfig`
@@ -519,7 +520,7 @@ data instead of putting an owning pointer in a property.
 | --- | --- |
 | Small fixed metadata attached to one data-tree object or plan scope | `PluginProperties` |
 | Small fixed process metadata attached to an extrusion subtree | Extrusion property |
-| Text or binary data owned by an extrusion property | `extrusion_data_id` with `store_property_*()` |
+| Text or binary data owned by an extrusion property | `property_data_id` with `store_property_*()` |
 | Typed option values, serialization or script arguments | `Config` / `DynamicConfig` |
 | Variable print-wide tables or shared records | `PrintRecords` |
 

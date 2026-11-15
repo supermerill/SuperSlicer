@@ -115,8 +115,6 @@ public:
         : m_id(++id_generator), m_can_reverse(can_reverse), m_content(std::move(children)), m_can_sort(can_sort) { (void) continuous; }
     ExtrusionEntity(ExtrusionPropertyUPtr &&eprop, bool can_reverse)
         : ExtrusionPropertyContainer(std::move(eprop)), m_id(++id_generator), m_can_reverse(can_reverse) {}
-    ExtrusionEntity(ExtrusionPropertyUPtrs &&eprops, bool can_reverse)
-        : ExtrusionPropertyContainer(std::move(eprops)), m_id(++id_generator), m_can_reverse(can_reverse) {}
     // Deep-copy content and properties while preserving identity and all ordering permissions.
     ExtrusionEntity(const ExtrusionEntity &rhs)
         : ExtrusionPropertyContainer(rhs)
@@ -389,10 +387,12 @@ public:
                   ExtrusionPropertyUPtr &&eprop,
                   bool can_reverse = true)
         : ExtrusionEntity(can_reverse, ArcPolyline()) { this->set_attributes(attributes); if (eprop) this->add_property(std::move(eprop)); }
+    // Set attributes, then copy every property and its stored data from eprops.
+    // Any property in eprops overwrites one of the same type, including attributes.
     ExtrusionPath(const ExtrusionAttributes &attributes,
-                  ExtrusionPropertyUPtrs &&eprops,
+                  const ExtrusionPropertyContainer &eprops,
                   bool can_reverse = true)
-        : ExtrusionEntity(can_reverse, ArcPolyline()) { this->set_attributes(attributes); for (ExtrusionPropertyUPtr &property : eprops) this->add_property(std::move(property)); }
+        : ExtrusionEntity(can_reverse, ArcPolyline()) { this->set_attributes(attributes); this->add_properties_from(eprops); }
     ExtrusionPath(const ExtrusionAttributes &attributes,
                   bool can_reverse = true)
         : ExtrusionEntity(can_reverse, ArcPolyline()) { this->set_attributes(attributes); }
@@ -407,21 +407,23 @@ public:
                   ExtrusionPropertyUPtr &&eprop,
                   bool can_reverse = true)
         : ExtrusionEntity(can_reverse, polyline) { this->set_attributes(attribs); if (eprop) this->add_property(std::move(eprop)); }
+    // Set attribs, then copy every property and its stored data from eprops (overwriting attribs if present).
     ExtrusionPath(const ArcPolyline &polyline,
                   const ExtrusionAttributes &attribs,
-                  ExtrusionPropertyUPtrs &&eprops,
+                  const ExtrusionPropertyContainer &eprops,
                   bool can_reverse = true)
-        : ExtrusionEntity(can_reverse, polyline) { this->set_attributes(attribs); for (ExtrusionPropertyUPtr &property : eprops) this->add_property(std::move(property)); }
+        : ExtrusionEntity(can_reverse, polyline) { this->set_attributes(attribs); this->add_properties_from(eprops); }
     ExtrusionPath(ArcPolyline &&polyline,
                   const ExtrusionAttributes &attribs,
                   ExtrusionPropertyUPtr &&eprop,
                   bool can_reverse = true)
         : ExtrusionEntity(can_reverse, std::move(polyline)) { this->set_attributes(attribs); if (eprop) this->add_property(std::move(eprop)); }
+    // Set attribs, then copy every property and its stored data from eprops (overwriting attribs if present).
     ExtrusionPath(ArcPolyline &&polyline,
                   const ExtrusionAttributes &attribs,
-                  ExtrusionPropertyUPtrs &&eprops,
+                  const ExtrusionPropertyContainer &eprops,
                   bool can_reverse = true)
-        : ExtrusionEntity(can_reverse, std::move(polyline)) { this->set_attributes(attribs); for (ExtrusionPropertyUPtr &property : eprops) this->add_property(std::move(property)); }
+        : ExtrusionEntity(can_reverse, std::move(polyline)) { this->set_attributes(attribs); this->add_properties_from(eprops); }
 
     ExtrusionPath &operator=(const ExtrusionPath &rhs) {
         ExtrusionEntity::operator=(rhs);

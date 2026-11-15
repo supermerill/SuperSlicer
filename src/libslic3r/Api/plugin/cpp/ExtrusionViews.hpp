@@ -224,11 +224,12 @@ used for reading, creation and removal without passing a separate numeric id.
 Large data model
 ----------------
 Property payloads must stay small and trivially copyable. Text or binary blobs
-are stored separately with an extrusion_data_id. Use store_property_string() or
-store_property_value() when a field inside a property owns that data: replacing
-or removing the property will then release the old buffer automatically. Use
-store_string() or store_value() only for standalone data whose lifetime is not
-tied to one property field.
+are stored separately and referenced by a property_data_id field in the
+payload. store_property_data(), store_property_string(), and
+store_property_value() store data owned by that field. Overwriting the field,
+calling clear_property_data(), or removing the property releases the old buffer
+automatically. Newly created payloads are zero-filled by the host. Because 0 is
+PROPERTY_DATA_ID_INVALID, their id fields start empty.
 */
 
 inline bool points_equal(c_point lhs, c_point rhs)
@@ -323,17 +324,19 @@ public:
     }
 
     /*
-    Read auxiliary data referenced by an extrusion_data_id.
+    Read the bytes referenced by a property_data_id field on a direct property.
 
-    This is independent from property payloads. The returned pointer is borrowed
-    from the entity and follows the same short lifetime rules as property_data().
+    The returned pointer is borrowed from the entity and stays valid while the
+    entity holds id (see extrusion_property_bytes() in slic3r_extrusion_property.h).
+    If byte_size_out is not null, it receives the buffer size in bytes. Returns
+    nullptr with a size of 0 when id is not stored on this entity.
     */
-    const void *stored_data(extrusion_data_id id, uint32_t *byte_size_out = nullptr) const {
-        return extrusion_data(self().handle(), id, byte_size_out);
+    const void *stored_data(property_data_id id, uint32_t *byte_size_out = nullptr) const {
+        return extrusion_property_bytes(self().handle(), id, byte_size_out);
     }
 
     /* Return a typed stored POD only when the buffer has its exact size. */
-    template<class Payload> const Payload *stored_value(extrusion_data_id id) const {
+    template<class Payload> const Payload *stored_value(property_data_id id) const {
         static_assert(std::is_trivially_copyable<Payload>::value, "Stored data payloads must be trivially copyable");
         uint32_t byte_size = 0;
         const void *data = stored_data(id, &byte_size);
@@ -348,7 +351,7 @@ public:
     copy returned here removes that terminator so normal C++ string operations
     see only the user text.
     */
-    std::string stored_string(extrusion_data_id id) const {
+    std::string stored_string(property_data_id id) const {
         uint32_t byte_size = 0;
         const char *data = static_cast<const char *>(stored_data(id, &byte_size));
         if (data == nullptr || byte_size == 0)
@@ -415,58 +418,46 @@ public:
     }
 
     /*
-    Store standalone bytes on the entity.
+    Copy byte_size bytes from data into storage owned by *field, aligned to
+    alignment (a power of two, at least 1).
 
-    The returned id is not owned by any property field. Free it explicitly with
-    free_data() if it should disappear before the whole entity is destroyed.
+    field must point to a property_data_id inside the mutable payload of
+    owner_type. On success, the host releases any previous buffer for *field,
+    writes the new id into *field, and returns it; removing owner_type releases
+    the buffer automatically. On invalid arguments, returns
+    PROPERTY_DATA_ID_INVALID and changes nothing.
     */
-    extrusion_data_id store_data(const void *data, uint32_t byte_size, uint32_t alignment) {
-        return extrusion_store_data_aligned(self().mutable_handle(), data, byte_size, alignment);
+    property_data_id store_property_data(extrusion_property_type owner_type,
+                                         property_data_id *field,
+                                         const void *data,
+                                         uint32_t byte_size,
+                                         uint32_t alignment) {
+        return extrusion_property_store_bytes(self().mutable_handle(), owner_type, field, data, byte_size, alignment);
     }
 
-    /*
-    Store bytes owned by one extrusion_data_id field inside a property payload.
-
-    The host replaces the previous id in *field, frees the old buffer for this
-    field, writes the new id, and later frees it automatically when owner_type is
-    removed. field must point inside the mutable payload of owner_type.
-    */
-    extrusion_data_id store_property_data(extrusion_property_type owner_type,
-                                          extrusion_data_id *field,
-                                          const void *data,
-                                          uint32_t byte_size,
-                                          uint32_t alignment) {
-        return extrusion_property_store_data_aligned(self().mutable_handle(), owner_type, field, data, byte_size, alignment);
-    }
-
-    template<class Payload> extrusion_data_id store_value(const Payload &payload) {
-        static_assert(std::is_trivially_copyable<Payload>::value, "Stored data payloads must be trivially copyable");
-        return store_data(&payload, sizeof(Payload), alignof(Payload));
-    }
-
-    template<class Payload> extrusion_data_id store_property_value(extrusion_property_type owner_type,
-                                                                   extrusion_data_id *field,
-                                                                   const Payload &payload) {
+    /* Copy a trivially copyable value into storage owned by *field; returns PROPERTY_DATA_ID_INVALID on failure. */
+    template<class Payload> property_data_id store_property_value(extrusion_property_type owner_type,
+                                                                  property_data_id *field,
+                                                                  const Payload &payload) {
         static_assert(std::is_trivially_copyable<Payload>::value, "Stored data payloads must be trivially copyable");
         return store_property_data(owner_type, field, &payload, sizeof(Payload), alignof(Payload));
     }
 
-    /* Store a standalone null-terminated string and return its data id. */
-    extrusion_data_id store_string(std::string_view text) {
-        const std::string text_copy(text);
-        return store_data(text_copy.c_str(), static_cast<uint32_t>(text_copy.size() + 1), alignof(char));
-    }
-
     /* Store a null-terminated string owned by a property field. */
-    extrusion_data_id store_property_string(extrusion_property_type owner_type,
-                                            extrusion_data_id *field,
-                                            std::string_view text) {
+    property_data_id store_property_string(extrusion_property_type owner_type,
+                                           property_data_id *field,
+                                           std::string_view text) {
         const std::string text_copy(text);
         return store_property_data(owner_type, field, text_copy.c_str(), static_cast<uint32_t>(text_copy.size() + 1), alignof(char));
     }
 
-    bool free_data(extrusion_data_id id) {
-        return extrusion_free_data(self().mutable_handle(), id) != 0;
+    /*
+    Release the data owned by *field and set *field to PROPERTY_DATA_ID_INVALID.
+    Returns true when field lies inside the mutable payload of owner_type, even
+    if *field held no data, and false without modifying anything otherwise.
+    */
+    bool clear_property_data(extrusion_property_type owner_type, property_data_id *field) {
+        return extrusion_property_clear_data(self().mutable_handle(), owner_type, field) != 0;
     }
 
     /*
@@ -482,13 +473,11 @@ public:
         payload.set_kind(kind);
         payload.processing_extruder_id = EXTRUDER_ID_UNKNOWN;
         if (store_property_string(EPropertyCustomGcode::property_type, &payload.text_id, text) ==
-            EXTRUSION_DATA_ID_INVALID) {
+            PROPERTY_DATA_ID_INVALID) {
             remove(EPropertyCustomGcode::key);
             throw std::runtime_error("The custom G-code text could not be stored.");
         }
-        if (payload.config_id != EXTRUSION_DATA_ID_INVALID)
-            free_data(payload.config_id);
-        payload.config_id = EXTRUSION_DATA_ID_INVALID;
+        clear_property_data(EPropertyCustomGcode::property_type, &payload.config_id);
         return payload;
     }
 
@@ -518,7 +507,7 @@ public:
         EPropertyCustomGcode &payload = script_gcode(text, script_type, processing_extruder_id);
         if (store_property_string(EPropertyCustomGcode::property_type,
                                   &payload.config_id,
-                                  serialized_config) == EXTRUSION_DATA_ID_INVALID) {
+                                  serialized_config) == PROPERTY_DATA_ID_INVALID) {
             remove(EPropertyCustomGcode::key);
             throw std::runtime_error("The G-code script Config could not be stored.");
         }

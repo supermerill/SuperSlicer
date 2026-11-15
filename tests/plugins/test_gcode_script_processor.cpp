@@ -905,7 +905,7 @@ TEST_CASE("G-code script processing tool survives stored entity copies moves and
         source.script_gcode(
             "M117 stored", GCODE_SCRIPT_TYPE_END_FILAMENT_GCODE, arguments, uint16_t(2));
     CHECK(source_property.processing_extruder_id == 2);
-    REQUIRE(source_property.config_id != EXTRUSION_DATA_ID_INVALID);
+    REQUIRE(source_property.config_id != PROPERTY_DATA_ID_INVALID);
     slic3r_api::StoredConfig source_config(storage);
     source_config.deserialize_all(source.stored_string(source_property.config_id));
     CHECK(source_config.keys().size() == 2);
@@ -915,7 +915,7 @@ TEST_CASE("G-code script processing tool survives stored entity copies moves and
         copied.get(slic3r_api::EPropertyCustomGcode::key);
     REQUIRE(copied_property != nullptr);
     CHECK(copied_property->processing_extruder_id == 2);
-    REQUIRE(copied_property->config_id != EXTRUSION_DATA_ID_INVALID);
+    REQUIRE(copied_property->config_id != PROPERTY_DATA_ID_INVALID);
     slic3r_api::StoredConfig copied_config(storage);
     copied_config.deserialize_all(copied.stored_string(copied_property->config_id));
     CHECK(copied_config.get("producer_note").get_string() == "owned with event");
@@ -923,14 +923,14 @@ TEST_CASE("G-code script processing tool survives stored entity copies moves and
     copied_property = copied.get(slic3r_api::EPropertyCustomGcode::key);
     REQUIRE(copied_property != nullptr);
     CHECK(copied_property->processing_extruder_id == EXTRUDER_ID_UNKNOWN);
-    CHECK(copied_property->config_id == EXTRUSION_DATA_ID_INVALID);
+    CHECK(copied_property->config_id == PROPERTY_DATA_ID_INVALID);
 
     slic3r_api::StoredExtrusionEntity moved(std::move(source));
     const slic3r_api::EPropertyCustomGcode *moved_property =
         moved.get(slic3r_api::EPropertyCustomGcode::key);
     REQUIRE(moved_property != nullptr);
     CHECK(moved_property->processing_extruder_id == 2);
-    REQUIRE(moved_property->config_id != EXTRUSION_DATA_ID_INVALID);
+    REQUIRE(moved_property->config_id != PROPERTY_DATA_ID_INVALID);
     slic3r_api::StoredConfig moved_config(storage);
     moved_config.deserialize_all(moved.stored_string(moved_property->config_id));
     CHECK(moved_config.get("filament_extruder_id").get_int() == 2);
@@ -953,8 +953,8 @@ TEST_CASE("G-code script Config snapshots replace and clear their owned data",
     initial_config.get_or_add("layer_num", SLIC3R_CONFIG_OPTION_INT).set_int(7);
     const slic3r_api::EPropertyCustomGcode &property = event.script_gcode(
         "M117 [layer_num]", GCODE_SCRIPT_TYPE_LAYER_GCODE, initial_config);
-    const extrusion_data_id initial_id = property.config_id;
-    REQUIRE(initial_id != EXTRUSION_DATA_ID_INVALID);
+    const property_data_id initial_id = property.config_id;
+    REQUIRE(initial_id != PROPERTY_DATA_ID_INVALID);
 
     slic3r_api::StoredConfig replacement_config(storage);
     replacement_config.get_or_add("layer_num", SLIC3R_CONFIG_OPTION_INT).set_int(9);
@@ -967,7 +967,7 @@ TEST_CASE("G-code script Config snapshots replace and clear their owned data",
     const slic3r_api::EPropertyCustomGcode *replaced =
         event.get(slic3r_api::EPropertyCustomGcode::key);
     REQUIRE(replaced != nullptr);
-    CHECK(replaced->config_id != EXTRUSION_DATA_ID_INVALID);
+    CHECK(replaced->config_id != PROPERTY_DATA_ID_INVALID);
     CHECK(event.stored_data(initial_id) == nullptr);
     slic3r_api::StoredConfig decoded_replacement(storage);
     decoded_replacement.deserialize_all(event.stored_string(replaced->config_id));
@@ -978,7 +978,7 @@ TEST_CASE("G-code script Config snapshots replace and clear their owned data",
     event.script_gcode("M117 empty", GCODE_SCRIPT_TYPE_LAYER_GCODE, empty_config);
     replaced = event.get(slic3r_api::EPropertyCustomGcode::key);
     REQUIRE(replaced != nullptr);
-    REQUIRE(replaced->config_id != EXTRUSION_DATA_ID_INVALID);
+    REQUIRE(replaced->config_id != PROPERTY_DATA_ID_INVALID);
     slic3r_api::StoredConfig decoded_empty(storage);
     decoded_empty.deserialize_all(event.stored_string(replaced->config_id));
     CHECK(decoded_empty.keys().empty());
@@ -986,7 +986,7 @@ TEST_CASE("G-code script Config snapshots replace and clear their owned data",
     event.script_gcode("M117 plain", GCODE_SCRIPT_TYPE_LAYER_GCODE);
     replaced = event.get(slic3r_api::EPropertyCustomGcode::key);
     REQUIRE(replaced != nullptr);
-    CHECK(replaced->config_id == EXTRUSION_DATA_ID_INVALID);
+    CHECK(replaced->config_id == PROPERTY_DATA_ID_INVALID);
 }
 TEST_CASE("Firmware rejects invalid script Config snapshots and clears its scratch Config",
           "[plugins][gcode][firmware][custom-gcode][config]")
@@ -1008,7 +1008,7 @@ TEST_CASE("Firmware rejects invalid script Config snapshots and clears its scrat
     slic3r_api::StoredExtrusionEntity invalid_id_event(storage);
     slic3r_api::EPropertyCustomGcode &invalid_id_property = invalid_id_event.script_gcode(
         "M117 invalid", GCODE_SCRIPT_TYPE_EXTRUSION_CUSTOM, uint16_t(0));
-    invalid_id_property.config_id = extrusion_data_id(0x7fffffffu);
+    invalid_id_property.config_id = property_data_id(0x7fffffffu);
     CHECK_THROWS_AS(firmware.write_event(invalid_id_event.readonly()), std::invalid_argument);
 
     slic3r_api::StoredExtrusionEntity corrupt_event(storage);
@@ -1017,7 +1017,7 @@ TEST_CASE("Firmware rejects invalid script Config snapshots and clears its scrat
     REQUIRE(corrupt_event.store_property_string(
                 slic3r_api::EPropertyCustomGcode::property_type,
                 &corrupt_property.config_id,
-                "SCFG9\n0\n") != EXTRUSION_DATA_ID_INVALID);
+                "SCFG9\n0\n") != PROPERTY_DATA_ID_INVALID);
     CHECK_THROWS(firmware.write_event(corrupt_event.readonly()));
 
     slic3r_api::StoredConfig first_config(storage);

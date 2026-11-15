@@ -342,6 +342,9 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
             lambda: foreign_entity.store_property_data_aligned(
                 key, other_api.host.payloads[1][700], "value", b"x"
             ),
+            lambda: foreign_entity.clear_property_data(
+                key, other_api.host.payloads[1][700], "value"
+            ),
         ):
             with self.subTest(access=access):
                 with self.assertRaises(ValueError):
@@ -372,6 +375,43 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
                     access()
         self.assertIn(700, other_api.host.generic_payloads[80])
         self.assertTrue(foreign_properties.remove(700))
+
+    def test_custom_gcode_releases_the_owned_config_field_before_storing_text(self):
+        generated = self.generated
+        self.assertEqual(generated.PROPERTY_DATA_ID_INVALID, 0)
+        self.assertEqual(self.extrusions.PROPERTY_DATA_ID_INVALID, 0)
+        api = self.make_api()
+        payload = generated.CExtrusionPropertyCustomGcode()
+        payload.config_id = 5
+        payload.text_id = 4
+        custom_type = int(generated.EXTRUSION_PROPERTY_TYPE_CUSTOM_GCODE)
+        api.host.payloads[2] = {custom_type: payload}
+        calls = []
+
+        def clear_data(entity, owner_type, field):
+            calls.append(("clear", address(entity), int(owner_type), ctypes.addressof(field.contents)))
+            field[0] = generated.PROPERTY_DATA_ID_INVALID
+            return 1
+
+        def store_bytes(entity, owner_type, field, data, byte_size, alignment):
+            calls.append(("store", address(entity), int(owner_type), ctypes.addressof(field.contents),
+                          ctypes.string_at(data, byte_size)))
+            field[0] = 9
+            return 9
+
+        api.host.extrusion_property_clear_data = clear_data
+        api.host.extrusion_property_store_bytes = store_bytes
+        entity = self.extrusions.MutableExtrusionEntity(api, 2)
+        result = entity.custom_gcode("M117 test")
+
+        config_address = ctypes.addressof(payload) + type(payload).config_id.offset
+        text_address = ctypes.addressof(payload) + type(payload).text_id.offset
+        self.assertEqual(calls, [
+            ("clear", 2, custom_type, config_address),
+            ("store", 2, custom_type, text_address, b"M117 test\0"),
+        ])
+        self.assertEqual(result.config_id, generated.PROPERTY_DATA_ID_INVALID)
+        self.assertEqual(result.text_id, 9)
 
     def test_public_visitor_tracks_depth_and_inherited_typed_property(self):
         api = self.make_api()

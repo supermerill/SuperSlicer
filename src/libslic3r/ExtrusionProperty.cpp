@@ -11,35 +11,65 @@
 
 /* Implement physical extrusion attributes and their native property storage.
    Typed constructors adapt Flow values and command metadata to the C payloads.
-   ExtrusionPropertyContainer owns payload slots and aligned auxiliary resources,
-   including the text/configuration data referred to by custom-G-code properties.
+   ExtrusionPropertyContainer owns payload slots and a PropertyResourceTable.
+   The table holds aligned data for payload fields, such as custom G-code text
+   and configuration. It is created on the first store or resource copy and kept
+   afterwards, so its id counter never restarts.
 
-   Copying duplicates owned resources. Removing a property releases its associated
-   resources; clearing walks every stored property. swap_properties() exchanges
-   slots, resources and the next resource id together, so payload ids continue to
-   identify the data that travelled with them. It performs no allocation.
+   Stored data is immutable. Copying a container copies the table, shares the
+   data, and keeps the same ids. Removing a property releases the data of its
+   fields. Clearing walks every stored property. swap_properties() exchanges
+   slots and table together without allocating, so payload ids keep matching
+   their data. add_properties_from() copies properties into another container
+   and shares their stored data under new ids in that container.
 
-       ExtrusionPropertyContainer::clear_properties()
+       ExtrusionPropertyContainer::store_property_bytes()
+           |-- field_offset() [field must lie inside the owner payload]
+           `-- PropertyResourceTable::store()
+
+       ExtrusionPropertyContainer::clear_property_data()
+           |-- field_offset() [field must lie inside the owner payload]
+           `-- PropertyResourceTable::release_field()
+
+       ExtrusionPropertyContainer::add_properties_from()
+           |-- release_property_resources() [replaced properties]
+           `-- PropertyResourceTable::copy_owner_from()
+
+       ExtrusionPropertyContainer::remove_property()
            `-- release_property_resources()
 
-       ExtrusionPropertyContainer::swap_properties()
-           |-- m_properties.swap()
-           |-- m_data_resources.swap()
-           `-- std::swap() [next resource id]
-
-   Returned payload/data pointers are borrowed from the container; reacquire them
-   after replacing their storage. Callers own synchronization for shared mutation.
+   Returned payload and data pointers are borrowed from the container.
+   Reacquire them after replacing their storage. Callers own synchronization
+   for shared mutation.
 */
 
 namespace Slic3r {
 
+namespace {
+
+// Write the byte offset of field within slot's payload to offset and return true.
+// Return false without modifying offset if field does not lie inside the payload.
+bool field_offset(const PropertySlot &slot, const property_data_id *field, uint32_t &offset);
+
+bool field_offset(const PropertySlot &slot, const property_data_id *field, uint32_t &offset)
+{
+    const uintptr_t slot_begin = reinterpret_cast<uintptr_t>(slot.data());
+    const uintptr_t slot_end = slot_begin + slot.byte_count();
+    const uintptr_t field_begin = reinterpret_cast<uintptr_t>(field);
+    if (slot.data() == nullptr || field == nullptr || field_begin < slot_begin ||
+        field_begin + sizeof(property_data_id) > slot_end)
+        return false;
+    offset = uint32_t(field_begin - slot_begin);
+    return true;
+}
+
+} // namespace
+
 void ExtrusionPropertyContainer::swap_properties(ExtrusionPropertyContainer &other) noexcept
 {
     static_assert(noexcept(m_properties.swap(other.m_properties)));
-    static_assert(noexcept(m_data_resources.swap(other.m_data_resources)));
     m_properties.swap(other.m_properties);
-    m_data_resources.swap(other.m_data_resources);
-    std::swap(m_next_data_resource_id, other.m_next_data_resource_id);
+    m_resources.swap(other.m_resources);
 }
 
 ExtrusionFlow::ExtrusionFlow(const Flow &flow)
@@ -76,18 +106,18 @@ ExtrusionPropertyModifier::ExtrusionPropertyModifier()
 
 ExtrusionPropertyCustomGcode::ExtrusionPropertyCustomGcode()
     : c_extrusion_property_custom_gcode{C_EXTRUSION_CUSTOM_GCODE_GCODE, GCODE_SCRIPT_TYPE_INVALID,
-                                        EXTRUSION_DATA_ID_INVALID, EXTRUSION_DATA_ID_INVALID,
+                                        PROPERTY_DATA_ID_INVALID, PROPERTY_DATA_ID_INVALID,
                                         EXTRUDER_ID_UNKNOWN} {}
 
 ExtrusionPropertyCustomGcode::ExtrusionPropertyCustomGcode(Code c,
-                                                           extrusion_data_id text_id,
+                                                           property_data_id text_id,
                                                            gcode_script_type script_type)
     : c_extrusion_property_custom_gcode{c_extrusion_custom_gcode_kind(c),
                                         c == Code::SCRIPT && script_type == GCODE_SCRIPT_TYPE_INVALID ?
                                             GCODE_SCRIPT_TYPE_EXTRUSION_CUSTOM :
                                             script_type,
                                         text_id,
-                                        EXTRUSION_DATA_ID_INVALID,
+                                        PROPERTY_DATA_ID_INVALID,
                                         EXTRUDER_ID_UNKNOWN} {}
 
 ExtrusionPropertyCustomGcodeText::ExtrusionPropertyCustomGcodeText(const std::string &str)
@@ -132,39 +162,42 @@ ExtrusionPropertyContainer::ExtrusionPropertyContainer(ExtrusionPropertyUPtr &&p
         m_properties.emplace_back(std::move(*property));
 }
 
-ExtrusionPropertyContainer::ExtrusionPropertyContainer(ExtrusionPropertyUPtrs &&properties)
-{
-    m_properties.reserve(properties.size());
-    for (ExtrusionPropertyUPtr &property : properties) {
-        if (property)
-            m_properties.emplace_back(std::move(*property));
-    }
-}
-
 ExtrusionPropertyContainer::ExtrusionPropertyContainer(const ExtrusionPropertyContainer &rhs)
     : m_properties(rhs.m_properties)
-    , m_data_resources(rhs.m_data_resources)
-    , m_next_data_resource_id(rhs.m_next_data_resource_id)
+    , m_resources(rhs.m_resources ? std::make_unique<PropertyResourceTable>(*rhs.m_resources) : nullptr)
 {
 }
 
 ExtrusionPropertyContainer& ExtrusionPropertyContainer::operator=(const ExtrusionPropertyContainer &rhs)
 {
     if (this != &rhs) {
-        m_properties = rhs.m_properties;
-        m_data_resources = rhs.m_data_resources;
-        m_next_data_resource_id = rhs.m_next_data_resource_id;
+        ExtrusionPropertyContainer copy(rhs);
+        this->swap_properties(copy);
     }
     return *this;
 }
 
-ExtrusionPropertyUPtrs ExtrusionPropertyContainer::clone_properties() const
+ExtrusionPropertyContainer ExtrusionPropertyContainer::clone_properties() const
 {
-    ExtrusionPropertyUPtrs out;
-    out.reserve(m_properties.size());
-    for (const PropertySlot &property : m_properties)
-        out.emplace_back(std::make_unique<PropertySlot>(property));
-    return out;
+    return ExtrusionPropertyContainer(*this);
+}
+
+void ExtrusionPropertyContainer::add_properties_from(const ExtrusionPropertyContainer &src)
+{
+    assert(&src != this);
+    for (const PropertySlot &slot : src.m_properties) {
+        this->release_property_resources(slot.type());
+        PropertySlot *stored = this->find_slot(slot.type());
+        if (stored != nullptr)
+            *stored = slot;
+        else
+            stored = &m_properties.emplace_back(slot);
+        if (src.m_resources && src.m_resources->has_owner(slot.type())) {
+            if (!m_resources)
+                m_resources = std::make_unique<PropertyResourceTable>();
+            m_resources->copy_owner_from(*src.m_resources, slot.type(), stored->data_mutable());
+        }
+    }
 }
 
 void ExtrusionPropertyContainer::clear_properties()
@@ -193,13 +226,13 @@ ExtrusionPropertyContainer::add_property(const ExtrusionPropertyCustomGcodeText 
     ExtrusionPropertyCustomGcode &out = this->get_or_add_property<ExtrusionPropertyCustomGcode>();
     // The text-only core helper deliberately replaces any plugin-provided
     // script context instead of leaving an unrelated snapshot attached.
-    if (out.config_id != EXTRUSION_DATA_ID_INVALID)
-        this->free_data(out.config_id);
+    this->release_property_resources(ExtrusionPropertyCustomGcode::property_type);
     out.kind = c_extrusion_custom_gcode_kind(property.code);
     out.script_type = property.script_type;
-    out.config_id = EXTRUSION_DATA_ID_INVALID;
+    out.text_id = PROPERTY_DATA_ID_INVALID;
+    out.config_id = PROPERTY_DATA_ID_INVALID;
     out.processing_extruder_id = EXTRUDER_ID_UNKNOWN;
-    this->store_property_data_aligned(
+    this->store_property_bytes(
         ExtrusionPropertyCustomGcode::property_type, &out.text_id,
         property.gcode.c_str(), property.gcode.size() + 1, alignof(char));
     return out;
@@ -208,7 +241,7 @@ ExtrusionPropertyContainer::add_property(const ExtrusionPropertyCustomGcodeText 
 std::string ExtrusionPropertyContainer::custom_gcode_string(const ExtrusionPropertyCustomGcode &property) const
 {
     uint32_t byte_size = 0;
-    const char *data = static_cast<const char*>(this->stored_data(property.text_id, &byte_size));
+    const char *data = static_cast<const char*>(this->property_bytes(property.text_id, &byte_size));
     if (data == nullptr || byte_size == 0)
         return {};
     if (data[byte_size - 1] == '\0')
@@ -230,26 +263,6 @@ const PropertySlot* ExtrusionPropertyContainer::find_slot(extrusion_property_typ
         if (slot.type() == type)
             return &slot;
     return nullptr;
-}
-
-ExtrusionPropertyContainer::DataResource::DataResource(const DataResource &rhs)
-    : id(rhs.id)
-    , owner_type(rhs.owner_type)
-    , owner_field_offset(rhs.owner_field_offset)
-{
-    data.assign_copy(rhs.data.data(), rhs.data.byte_count(), rhs.data.alignment());
-}
-
-ExtrusionPropertyContainer::DataResource&
-ExtrusionPropertyContainer::DataResource::operator=(const DataResource &rhs)
-{
-    if (this != &rhs) {
-        id = rhs.id;
-        owner_type = rhs.owner_type;
-        owner_field_offset = rhs.owner_field_offset;
-        data.assign_copy(rhs.data.data(), rhs.data.byte_count(), rhs.data.alignment());
-    }
-    return *this;
 }
 
 extrusion_property_type ExtrusionPropertyContainer::property_type_at(size_t idx) const
@@ -321,105 +334,52 @@ bool ExtrusionPropertyContainer::remove_property(extrusion_property_type type)
     return false;
 }
 
-uint32_t ExtrusionPropertyContainer::store_data_aligned(const void *data, size_t byte_count, size_t alignment)
+property_data_id ExtrusionPropertyContainer::store_property_bytes(
+    extrusion_property_type owner_type, property_data_id *field, const void *data, size_t byte_count, size_t alignment)
 {
-    if (alignment == 0 || (byte_count > 0 && data == nullptr))
-        return uint32_t(-1);
+    if (owner_type == extrusion_property_type_invalid || alignment == 0 || (byte_count > 0 && data == nullptr))
+        return PROPERTY_DATA_ID_INVALID;
+    const PropertySlot *slot = this->find_slot(owner_type);
+    uint32_t offset = 0;
+    if (slot == nullptr || !field_offset(*slot, field, offset))
+        return PROPERTY_DATA_ID_INVALID;
 
-    DataResource resource;
-    resource.id = m_next_data_resource_id++;
-    if (resource.id == uint32_t(-1))
-        resource.id = m_next_data_resource_id++;
-    resource.data.assign_copy(data, byte_count, alignment);
-    m_data_resources.emplace_back(std::move(resource));
-    return m_data_resources.back().id;
+    std::shared_ptr<const PropertyResource> value = std::make_shared<const PropertyResource>(data, byte_count, alignment);
+    if (!m_resources)
+        m_resources = std::make_unique<PropertyResourceTable>();
+    *field = m_resources->store(owner_type, offset, std::move(value));
+    return *field;
 }
 
-uint32_t ExtrusionPropertyContainer::store_property_data_aligned(
-    extrusion_property_type owner_type, extrusion_data_id *field, const void *data, size_t byte_count, size_t alignment)
+bool ExtrusionPropertyContainer::clear_property_data(extrusion_property_type owner_type, property_data_id *field)
 {
-    if (owner_type == extrusion_property_type_invalid || field == nullptr ||
-        alignment == 0 || (byte_count > 0 && data == nullptr))
-        return uint32_t(-1);
-
-    PropertySlot *slot = this->find_slot(owner_type);
-    if (slot == nullptr)
-        return uint32_t(-1);
-
-    const uintptr_t slot_begin = reinterpret_cast<uintptr_t>(slot->data());
-    const uintptr_t slot_end = slot_begin + slot->byte_count();
-    const uintptr_t field_begin = reinterpret_cast<uintptr_t>(field);
-    const uintptr_t field_end = field_begin + sizeof(extrusion_data_id);
-    if (slot->data() == nullptr || field_begin < slot_begin || field_end > slot_end)
-        return uint32_t(-1);
-
-    const uint32_t owner_field_offset = uint32_t(field_begin - slot_begin);
-
-    DataResource resource;
-    resource.id = m_next_data_resource_id++;
-    if (resource.id == uint32_t(-1))
-        resource.id = m_next_data_resource_id++;
-    resource.owner_type = owner_type;
-    resource.owner_field_offset = owner_field_offset;
-    resource.data.assign_copy(data, byte_count, alignment);
-
-    // Reserve and publish the complete replacement before dropping the old
-    // resource. Any allocation failure therefore leaves both the field and
-    // its currently referenced bytes untouched.
-    m_data_resources.reserve(m_data_resources.size() + 1);
-    m_data_resources.emplace_back(std::move(resource));
-    const uint32_t replacement_id = m_data_resources.back().id;
-    m_data_resources.erase(std::remove_if(m_data_resources.begin(), m_data_resources.end(),
-        [owner_type, owner_field_offset, replacement_id](const DataResource &stored) {
-            return stored.id != replacement_id && stored.owner_type == owner_type &&
-                   stored.owner_field_offset == owner_field_offset;
-        }), m_data_resources.end());
-    *field = replacement_id;
-    return replacement_id;
+    const PropertySlot *slot = this->find_slot(owner_type);
+    uint32_t offset = 0;
+    if (slot == nullptr || !field_offset(*slot, field, offset))
+        return false;
+    if (m_resources)
+        m_resources->release_field(owner_type, offset);
+    *field = PROPERTY_DATA_ID_INVALID;
+    return true;
 }
 
-const void* ExtrusionPropertyContainer::stored_data(uint32_t data_id, uint32_t *byte_size_out) const
+const void* ExtrusionPropertyContainer::property_bytes(property_data_id data_id, uint32_t *byte_size_out) const
 {
     if (byte_size_out != nullptr)
         *byte_size_out = 0;
-    for (const DataResource &resource : m_data_resources)
-        if (resource.id == data_id) {
-            if (byte_size_out != nullptr)
-                *byte_size_out = uint32_t(resource.data.byte_count());
-            return resource.data.data();
-        }
-    return nullptr;
-}
-
-bool ExtrusionPropertyContainer::free_data(uint32_t data_id)
-{
-    for (std::vector<DataResource>::iterator it = m_data_resources.begin(); it != m_data_resources.end(); ++it)
-        if (it->id == data_id) {
-            m_data_resources.erase(it);
-            return true;
-        }
-    return false;
+    const PropertyResource *value = m_resources ? m_resources->find(data_id) : nullptr;
+    if (value == nullptr)
+        return nullptr;
+    if (byte_size_out != nullptr)
+        *byte_size_out = uint32_t(value->byte_count());
+    return value->data();
 }
 
 void ExtrusionPropertyContainer::release_property_resources(extrusion_property_type owner_type)
 {
-    if (owner_type == extrusion_property_type_invalid)
+    if (owner_type == extrusion_property_type_invalid || !m_resources)
         return;
-    m_data_resources.erase(std::remove_if(m_data_resources.begin(), m_data_resources.end(),
-        [owner_type](const DataResource &resource) {
-            return resource.owner_type == owner_type;
-        }), m_data_resources.end());
-}
-
-void ExtrusionPropertyContainer::release_property_field_resources(
-    extrusion_property_type owner_type, uint32_t owner_field_offset)
-{
-    if (owner_type == extrusion_property_type_invalid || owner_field_offset == uint32_t(-1))
-        return;
-    m_data_resources.erase(std::remove_if(m_data_resources.begin(), m_data_resources.end(),
-        [owner_type, owner_field_offset](const DataResource &resource) {
-            return resource.owner_type == owner_type && resource.owner_field_offset == owner_field_offset;
-        }), m_data_resources.end());
+    m_resources->release_owner(owner_type);
 }
 
 namespace ApiInternal {
@@ -474,34 +434,28 @@ bool ExtrusionPropertyAccess::remove_property(ExtrusionPropertyContainer &contai
     return container.remove_property(type);
 }
 
-uint32_t ExtrusionPropertyAccess::store_data_aligned(ExtrusionPropertyContainer &container,
-                                                     const void *data,
-                                                     size_t byte_count,
-                                                     size_t alignment)
+property_data_id ExtrusionPropertyAccess::store_property_bytes(ExtrusionPropertyContainer &container,
+                                                               extrusion_property_type owner_type,
+                                                               property_data_id *field,
+                                                               const void *data,
+                                                               size_t byte_count,
+                                                               size_t alignment)
 {
-    return container.store_data_aligned(data, byte_count, alignment);
+    return container.store_property_bytes(owner_type, field, data, byte_count, alignment);
 }
 
-uint32_t ExtrusionPropertyAccess::store_property_data_aligned(ExtrusionPropertyContainer &container,
-                                                              extrusion_property_type owner_type,
-                                                              extrusion_data_id *field,
-                                                              const void *data,
-                                                              size_t byte_count,
-                                                              size_t alignment)
+bool ExtrusionPropertyAccess::clear_property_data(ExtrusionPropertyContainer &container,
+                                                  extrusion_property_type owner_type,
+                                                  property_data_id *field)
 {
-    return container.store_property_data_aligned(owner_type, field, data, byte_count, alignment);
+    return container.clear_property_data(owner_type, field);
 }
 
-const void *ExtrusionPropertyAccess::stored_data(const ExtrusionPropertyContainer &container,
-                                                 uint32_t data_id,
-                                                 uint32_t *byte_size_out)
+const void *ExtrusionPropertyAccess::property_bytes(const ExtrusionPropertyContainer &container,
+                                                    property_data_id data_id,
+                                                    uint32_t *byte_size_out)
 {
-    return container.stored_data(data_id, byte_size_out);
-}
-
-bool ExtrusionPropertyAccess::free_data(ExtrusionPropertyContainer &container, uint32_t data_id)
-{
-    return container.free_data(data_id);
+    return container.property_bytes(data_id, byte_size_out);
 }
 
 } // namespace ApiInternal

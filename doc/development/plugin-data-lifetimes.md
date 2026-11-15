@@ -486,16 +486,15 @@ Sources: `src/libslic3r/Polyline.hpp:234`, `src/libslic3r/Geometry/ArcWelder.hpp
 | Member | Ownership / mutation | Validity |
 |---|---|---|
 | `ExtrusionPropertyContainer::m_properties` | Direct slots, one payload per type | Removal/replacement/clear/copy-over invalidate the affected payloads |
-| `m_data_resources` | Auxiliary buffers owned by the entity | Explicit release or via owner property/field; replacement/destruction of the entity |
-| `m_next_data_resource_id` | Counter local to the container | Copied with the container; no global identity |
-| `DataResource::id` | Local ID | To be interpreted with its owner entity |
-| `DataResource::owner_type` | Owner type, or invalid for independent storage | Internal association, not an ownership pointer |
-| `DataResource::owner_field_offset` | Offset of the owner ID field, or sentinel | Used to replace a field's resources |
-| `DataResource::data` | Owned PropertyRawBuffer | Borrowed, constant data getter |
+| `m_resources` | `PropertyResourceTable`, created at the first store into a field and then kept | Replacement/destruction of the entity |
+| Table id counter | Local to the container, starts at 1; `PROPERTY_DATA_ID_INVALID` is 0 | Copied with the container; no global identity |
+| Table entry id | Local `property_data_id` | To be interpreted with its owner entity |
+| Table entry owner type and field offset | The property type and payload field that own the data | Storing into the field replaces the entry; removing the property releases it |
+| Table entry value | Immutable `PropertyResource`, shared by copies | Borrowed, constant data getter, valid while the entity holds the id |
 
-A full container copy copies slots **and** resources. `clone_properties()` alone only copies the slots. Copying a `text_id` ID into another entity does not copy its text. `clear_properties()` releases resources attached to the removed properties, but not necessarily independent resources. `extrusion_free_data()` does not fix up fields still holding the released ID.
+A full container copy copies slots **and** the table: the copy keeps the ids and shares the immutable data. `clone_properties()` returns such a copy, and `add_properties_from()` copies properties into another entity, giving their data new ids written into the copied fields. Copying only a payload, for instance a `text_id` value, into another entity does not copy its text. Every stored data buffer is owned by a payload field: `clear_properties()` and property removal release them all.
 
-Sources: `src/libslic3r/ExtrusionProperty.hpp:371`, `src/libslic3r/ExtrusionProperty.hpp:463`, `src/libslic3r/ExtrusionProperty.cpp:113`, `src/libslic3r/ExtrusionProperty.cpp:288`.
+Sources: `src/libslic3r/PropertyStorage.hpp`, `src/libslic3r/ExtrusionProperty.hpp`, `src/libslic3r/ExtrusionProperty.cpp`.
 
 ### Built-in payload fields
 

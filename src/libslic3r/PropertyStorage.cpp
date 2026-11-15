@@ -8,6 +8,32 @@
 #include <cstring>
 #include <new>
 
+/*
+Implement the byte storage shared by every property container.
+
+PropertyRawBuffer owns one aligned allocation and copies the bytes passed to it.
+PropertyStorageSlot pairs a buffer with its property type. Containers built on
+these classes (extrusion and data-tree properties) define the valid types. They
+also validate sizes before creating a slot.
+
+PropertyResourceTable stores variable-size values referenced by id from payload
+fields. Values are immutable and shared across table copies via shared_ptr.
+Each entry records which field owns the value. find(), has_owner(),
+release_field(), and release_owner() scan the entry vector directly. Updating a
+field appends the new entry before erasing the old one, so an allocation
+exception leaves the previous value intact. The table itself is not
+synchronized.
+
+    PropertyResourceTable::store()
+        |-- append the new entry with the current next id
+        |-- advance the id counter, skipping PROPERTY_DATA_ID_INVALID
+        `-- erase the field's previous entry
+
+    PropertyResourceTable::copy_owner_from()
+        `-- store() for each source entry of owner_type
+            `-- write the new id into the target payload at field_offset
+*/
+
 namespace Slic3r {
 
 size_t PropertyRawBuffer::normalized_alignment(size_t alignment)
@@ -160,6 +186,64 @@ void PropertyStorageSlot::emplace_zeroed(slic3r_property_type type,
 {
     m_buffer.assign_zeroed(byte_count, alignment);
     m_type = type;
+}
+
+property_data_id PropertyResourceTable::store(slic3r_property_type owner_type,
+                                              uint32_t field_offset,
+                                              std::shared_ptr<const PropertyResource> value)
+{
+    const property_data_id id = m_next_id;
+    m_entries.push_back(Entry{id, owner_type, field_offset, std::move(value)});
+    m_next_id = m_next_id + 1 == PROPERTY_DATA_ID_INVALID ? m_next_id + 2 : m_next_id + 1;
+    m_entries.erase(std::remove_if(m_entries.begin(), m_entries.end(),
+        [id, owner_type, field_offset](const Entry &entry) {
+            return entry.id != id && entry.owner_type == owner_type && entry.field_offset == field_offset;
+        }), m_entries.end());
+    return id;
+}
+
+const PropertyResource *PropertyResourceTable::find(property_data_id id) const
+{
+    if (id == PROPERTY_DATA_ID_INVALID)
+        return nullptr;
+    for (const Entry &entry : m_entries)
+        if (entry.id == id)
+            return entry.value.get();
+    return nullptr;
+}
+
+bool PropertyResourceTable::has_owner(slic3r_property_type owner_type) const
+{
+    return std::any_of(m_entries.begin(), m_entries.end(),
+        [owner_type](const Entry &entry) { return entry.owner_type == owner_type; });
+}
+
+bool PropertyResourceTable::release_field(slic3r_property_type owner_type, uint32_t field_offset)
+{
+    const size_t count = m_entries.size();
+    m_entries.erase(std::remove_if(m_entries.begin(), m_entries.end(),
+        [owner_type, field_offset](const Entry &entry) {
+            return entry.owner_type == owner_type && entry.field_offset == field_offset;
+        }), m_entries.end());
+    return m_entries.size() != count;
+}
+
+void PropertyResourceTable::release_owner(slic3r_property_type owner_type)
+{
+    m_entries.erase(std::remove_if(m_entries.begin(), m_entries.end(),
+        [owner_type](const Entry &entry) { return entry.owner_type == owner_type; }), m_entries.end());
+}
+
+void PropertyResourceTable::copy_owner_from(const PropertyResourceTable &src,
+                                            slic3r_property_type owner_type,
+                                            void *payload)
+{
+    assert(&src != this);
+    for (const Entry &entry : src.m_entries)
+        if (entry.owner_type == owner_type) {
+            const property_data_id id = this->store(owner_type, entry.field_offset, entry.value);
+            std::memcpy(static_cast<unsigned char *>(payload) + entry.field_offset, &id, sizeof(id));
+        }
 }
 
 } // namespace Slic3r

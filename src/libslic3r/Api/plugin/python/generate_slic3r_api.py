@@ -95,7 +95,7 @@ TYPE_ALIASES = {
     "slic3r_property_type": "uint32_t",
     "plugin_property_type": "uint32_t",
     "extrusion_property_type": "uint32_t",
-    "extrusion_data_id": "uint32_t",
+    "property_data_id": "uint32_t",
     "print_record_id": "uint32_t",
     "gcode_script_type": "uint32_t",
     "orchestrator_runtime_id": "uint32_t",

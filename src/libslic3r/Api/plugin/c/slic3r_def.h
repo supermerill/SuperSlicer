@@ -6,7 +6,7 @@
 #define slic3r_def_h_
 
 #define SLIC3R_PLUGIN_API_DEF_MAJOR 1u
-#define SLIC3R_PLUGIN_API_DEF_MINOR 6u
+#define SLIC3R_PLUGIN_API_DEF_MINOR 7u
 
 #include <assert.h>
 #include <stdint.h>
@@ -69,6 +69,17 @@ typedef uint32_t slic3r_property_type;
 #define SLIC3R_PROPERTY_TYPE_BRIDGE_STRAND             ((slic3r_property_type)19u)
 #define SLIC3R_PROPERTY_TYPE_SUPPORT_PIPELINE          ((slic3r_property_type)20u)
 #define SLIC3R_PROPERTY_TYPE_EXTRUSION_FAN              ((slic3r_property_type)21u)
+
+/*
+Id of a variable-size value stored next to a property payload. One field of
+that payload owns the value: overwriting or clearing the field, or removing
+the property, releases the value. The payload stores the id, and the
+container holding the payload stores the value. Ids are valid only inside
+that container. 0 means "no value". A newly created payload is zero-filled,
+so its id fields reference no value.
+*/
+typedef uint32_t property_data_id;
+#define PROPERTY_DATA_ID_INVALID ((property_data_id)0u)
 
 #ifdef __cplusplus
 #define SLIC3R_CONSTEXPR_INLINE constexpr inline

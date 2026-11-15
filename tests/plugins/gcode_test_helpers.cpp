@@ -295,7 +295,7 @@ gcode_script_type registered_script_type(Orchestrator &orchestrator, const std::
 DynamicConfig stored_script_config(const ExtrusionEntity &entity,
                                    const ExtrusionPropertyCustomGcode &property)
 {
-    if (property.config_id == EXTRUSION_DATA_ID_INVALID)
+    if (property.config_id == PROPERTY_DATA_ID_INVALID)
         throw std::runtime_error("The scripted event has no stored Config snapshot.");
 
     const slic3r_api::ExtrusionEntity view(
