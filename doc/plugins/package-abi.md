@@ -117,6 +117,12 @@ It removes the standalone `extrusion_store_data_aligned()` and
 `UINT32_MAX`, so a zeroed payload references no data. Packages requiring
 property 4.x must be rebuilt.
 
+Data-tree 5.6 gives data-tree and plan-scope properties the same field-owned
+data: `plugin_property_store_bytes()`, `plugin_property_bytes()` and
+`plugin_property_clear_data()`. Existing 5.x packages remain compatible: no
+structure or existing signature changes, and merge checks still compare
+payload bytes for properties without stored data.
+
 The G-code exporter step is at 4.2: QUERY requires a borrowed Print in its
 payload, while the generic execution-context Print remains null. Exporter 3.x
 packages are incompatible. QUERY reads settings from its configuration argument

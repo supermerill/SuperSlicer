@@ -32,6 +32,12 @@ synchronized.
     PropertyResourceTable::copy_owner_from()
         `-- store() for each source entry of owner_type
             `-- write the new id into the target payload at field_offset
+
+    PropertyResourceTable::same_payload()
+        |-- reject mismatched type, size, or alignment
+        |-- collect the id fields that own a resource in either table
+        |-- memcmp() the bytes before and between those fields (and the tail)
+        `-- PropertyResource::same_value() for each owned field
 */
 
 namespace Slic3r {
@@ -165,6 +171,17 @@ bool PropertyStorageSlot::same_payload(const PropertyStorageSlot &rhs) const
     return std::memcmp(data(), rhs.data(), byte_count()) == 0;
 }
 
+bool PropertyStorageSlot::field_offset(const property_data_id *field, uint32_t &offset) const
+{
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(data());
+    const uintptr_t field_begin = reinterpret_cast<uintptr_t>(field);
+    if (data() == nullptr || field == nullptr || field_begin < begin ||
+        field_begin + sizeof(property_data_id) > begin + byte_count())
+        return false;
+    offset = uint32_t(field_begin - begin);
+    return true;
+}
+
 void PropertyStorageSlot::reset()
 {
     m_buffer.reset();
@@ -188,6 +205,12 @@ void PropertyStorageSlot::emplace_zeroed(slic3r_property_type type,
     m_type = type;
 }
 
+bool PropertyResource::same_value(const PropertyResource &rhs) const
+{
+    return byte_count() == rhs.byte_count() &&
+           (byte_count() == 0 || std::memcmp(data(), rhs.data(), byte_count()) == 0);
+}
+
 property_data_id PropertyResourceTable::store(slic3r_property_type owner_type,
                                               uint32_t field_offset,
                                               std::shared_ptr<const PropertyResource> value)
@@ -208,6 +231,14 @@ const PropertyResource *PropertyResourceTable::find(property_data_id id) const
         return nullptr;
     for (const Entry &entry : m_entries)
         if (entry.id == id)
+            return entry.value.get();
+    return nullptr;
+}
+
+const PropertyResource *PropertyResourceTable::find_field(slic3r_property_type owner_type, uint32_t field_offset) const
+{
+    for (const Entry &entry : m_entries)
+        if (entry.owner_type == owner_type && entry.field_offset == field_offset)
             return entry.value.get();
     return nullptr;
 }
@@ -244,6 +275,41 @@ void PropertyResourceTable::copy_owner_from(const PropertyResourceTable &src,
             const property_data_id id = this->store(owner_type, entry.field_offset, entry.value);
             std::memcpy(static_cast<unsigned char *>(payload) + entry.field_offset, &id, sizeof(id));
         }
+}
+
+bool PropertyResourceTable::same_payload(const PropertyStorageSlot &lhs, const PropertyResourceTable *lhs_resources,
+                                         const PropertyStorageSlot &rhs, const PropertyResourceTable *rhs_resources)
+{
+    if (lhs.type() != rhs.type() || lhs.byte_count() != rhs.byte_count() || lhs.alignment() != rhs.alignment())
+        return false;
+
+    std::vector<uint32_t> owned_offsets;
+    for (const PropertyResourceTable *resources : {lhs_resources, rhs_resources})
+        if (resources != nullptr)
+            for (const Entry &entry : resources->m_entries)
+                if (entry.owner_type == lhs.type())
+                    owned_offsets.push_back(entry.field_offset);
+    if (owned_offsets.empty())
+        return lhs.same_payload(rhs);
+    std::sort(owned_offsets.begin(), owned_offsets.end());
+    owned_offsets.erase(std::unique(owned_offsets.begin(), owned_offsets.end()), owned_offsets.end());
+
+    // Owned id fields hold table-local ids, so compare the surrounding bytes directly and those fields by value.
+    const unsigned char *lhs_bytes = static_cast<const unsigned char *>(lhs.data());
+    const unsigned char *rhs_bytes = static_cast<const unsigned char *>(rhs.data());
+    size_t begin = 0;
+    for (const uint32_t offset : owned_offsets) {
+        if (std::memcmp(lhs_bytes + begin, rhs_bytes + begin, offset - begin) != 0)
+            return false;
+        begin = offset + sizeof(property_data_id);
+        const PropertyResource *lhs_value = lhs_resources != nullptr ? lhs_resources->find_field(lhs.type(), offset) : nullptr;
+        const PropertyResource *rhs_value = rhs_resources != nullptr ? rhs_resources->find_field(rhs.type(), offset) : nullptr;
+        if (lhs_value == nullptr || rhs_value == nullptr)
+            return false;
+        if (lhs_value != rhs_value && !lhs_value->same_value(*rhs_value))
+            return false;
+    }
+    return std::memcmp(lhs_bytes + begin, rhs_bytes + begin, lhs.byte_count() - begin) == 0;
 }
 
 } // namespace Slic3r

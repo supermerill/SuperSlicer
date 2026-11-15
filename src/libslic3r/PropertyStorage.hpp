@@ -148,6 +148,13 @@ public:
     bool same_payload(const PropertyStorageSlot &rhs) const;
 
     /*
+    Write the byte offset of field within this payload to offset and return
+    true. Return false without modifying offset if field is null or does not
+    lie entirely inside this payload.
+    */
+    bool field_offset(const property_data_id *field, uint32_t &offset) const;
+
+    /*
     Construct a C++ wrapper payload directly in the raw storage.
 
     This helper is mainly for host-side built-ins such as extrusion properties.
@@ -220,6 +227,8 @@ public:
 
     const void *data() const { return m_bytes.data(); }
     size_t byte_count() const { return m_bytes.byte_count(); }
+    /* Return true when both resources have the same byte count and bytes, ignoring alignment. */
+    bool same_value(const PropertyResource &rhs) const;
 
 private:
     PropertyRawBuffer m_bytes;
@@ -260,6 +269,12 @@ public:
     Valid until that resource is released or the table is destroyed.
     */
     const PropertyResource *find(property_data_id id) const;
+    /*
+    Return a borrowed pointer to the resource owned by the field at
+    field_offset in owner_type's payload, or nullptr. Valid until that
+    resource is released or the table is destroyed.
+    */
+    const PropertyResource *find_field(slic3r_property_type owner_type, uint32_t field_offset) const;
 
     /* Release the resource owned by one field. Return whether there was one. */
     bool release_field(slic3r_property_type owner_type, uint32_t field_offset);
@@ -275,6 +290,17 @@ public:
     allocation throws.
     */
     void copy_owner_from(const PropertyResourceTable &src, slic3r_property_type owner_type, void *payload);
+
+    /*
+    Return true when two payloads of the same type, size, and alignment match
+    together with the resources their fields own. Resource ids are local to
+    each table. If an id field owns a resource in either table, both sides must
+    own equal values at that field; all other bytes are compared directly. A
+    null table owns nothing. Every table entry for lhs.type() must reference a
+    non-overlapping property_data_id field inside the payload.
+    */
+    static bool same_payload(const PropertyStorageSlot &lhs, const PropertyResourceTable *lhs_resources,
+                             const PropertyStorageSlot &rhs, const PropertyResourceTable *rhs_resources);
 
 private:
     struct Entry

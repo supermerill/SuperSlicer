@@ -24,11 +24,11 @@
    and shares their stored data under new ids in that container.
 
        ExtrusionPropertyContainer::store_property_bytes()
-           |-- field_offset() [field must lie inside the owner payload]
+           |-- PropertyStorageSlot::field_offset() [field must lie inside the owner payload]
            `-- PropertyResourceTable::store()
 
        ExtrusionPropertyContainer::clear_property_data()
-           |-- field_offset() [field must lie inside the owner payload]
+           |-- PropertyStorageSlot::field_offset() [field must lie inside the owner payload]
            `-- PropertyResourceTable::release_field()
 
        ExtrusionPropertyContainer::add_properties_from()
@@ -38,32 +38,16 @@
        ExtrusionPropertyContainer::remove_property()
            `-- release_property_resources()
 
+       ExtrusionPropertyAccess::same_property_payload()
+           |-- find_slot()
+           `-- PropertyResourceTable::same_payload()
+
    Returned payload and data pointers are borrowed from the container.
    Reacquire them after replacing their storage. Callers own synchronization
    for shared mutation.
 */
 
 namespace Slic3r {
-
-namespace {
-
-// Write the byte offset of field within slot's payload to offset and return true.
-// Return false without modifying offset if field does not lie inside the payload.
-bool field_offset(const PropertySlot &slot, const property_data_id *field, uint32_t &offset);
-
-bool field_offset(const PropertySlot &slot, const property_data_id *field, uint32_t &offset)
-{
-    const uintptr_t slot_begin = reinterpret_cast<uintptr_t>(slot.data());
-    const uintptr_t slot_end = slot_begin + slot.byte_count();
-    const uintptr_t field_begin = reinterpret_cast<uintptr_t>(field);
-    if (slot.data() == nullptr || field == nullptr || field_begin < slot_begin ||
-        field_begin + sizeof(property_data_id) > slot_end)
-        return false;
-    offset = uint32_t(field_begin - slot_begin);
-    return true;
-}
-
-} // namespace
 
 void ExtrusionPropertyContainer::swap_properties(ExtrusionPropertyContainer &other) noexcept
 {
@@ -341,7 +325,7 @@ property_data_id ExtrusionPropertyContainer::store_property_bytes(
         return PROPERTY_DATA_ID_INVALID;
     const PropertySlot *slot = this->find_slot(owner_type);
     uint32_t offset = 0;
-    if (slot == nullptr || !field_offset(*slot, field, offset))
+    if (slot == nullptr || !slot->field_offset(field, offset))
         return PROPERTY_DATA_ID_INVALID;
 
     std::shared_ptr<const PropertyResource> value = std::make_shared<const PropertyResource>(data, byte_count, alignment);
@@ -355,7 +339,7 @@ bool ExtrusionPropertyContainer::clear_property_data(extrusion_property_type own
 {
     const PropertySlot *slot = this->find_slot(owner_type);
     uint32_t offset = 0;
-    if (slot == nullptr || !field_offset(*slot, field, offset))
+    if (slot == nullptr || !slot->field_offset(field, offset))
         return false;
     if (m_resources)
         m_resources->release_field(owner_type, offset);
@@ -406,7 +390,8 @@ bool ExtrusionPropertyAccess::same_property_payload(const ExtrusionPropertyConta
 {
     const PropertySlot *lhs_slot = lhs.find_slot(type);
     const PropertySlot *rhs_slot = rhs.find_slot(type);
-    return lhs_slot != nullptr && rhs_slot != nullptr && lhs_slot->same_payload(*rhs_slot);
+    return lhs_slot != nullptr && rhs_slot != nullptr &&
+        PropertyResourceTable::same_payload(*lhs_slot, lhs.m_resources.get(), *rhs_slot, rhs.m_resources.get());
 }
 
 const void *ExtrusionPropertyAccess::property_data(const ExtrusionPropertyContainer &container,

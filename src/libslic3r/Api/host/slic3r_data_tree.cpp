@@ -85,6 +85,16 @@ Representative direct calls (branches are not a timeline):
         |-- layer->object()
         |-- object->auxiliary_layers()
         `-- Slic3r::data_tree_editable()
+
+    plugin_property_store_bytes()
+        |-- validate handle, field, power-of-two alignment, and data
+        `-- PluginPropertyContainer::store_property_bytes()
+
+    plugin_property_clear_data()
+        `-- PluginPropertyContainer::clear_property_data()
+
+    plugin_property_bytes()
+        `-- PluginPropertyContainer::property_bytes()
 */
 
 // Borrow the island-owned perimeter collection without copying; null input returns null, without mutation or exceptions.
@@ -435,6 +445,36 @@ void plugin_property_clear(plugin_property_container_handle *me)
 {
     if (me != nullptr)
         Slic3r::to_plugin_properties(me)->clear_properties();
+}
+
+property_data_id plugin_property_store_bytes(plugin_property_container_handle *me,
+                                             plugin_property_type owner_type,
+                                             property_data_id *field,
+                                             const void *data,
+                                             uint32_t byte_size,
+                                             uint32_t alignment)
+{
+    const bool power_of_two = alignment != 0 && (alignment & (alignment - 1)) == 0;
+    if (me == nullptr || field == nullptr || !power_of_two || (byte_size > 0 && data == nullptr))
+        return PROPERTY_DATA_ID_INVALID;
+    return Slic3r::to_plugin_properties(me)->store_property_bytes(owner_type, field, data, byte_size, alignment);
+}
+
+int32_t plugin_property_clear_data(plugin_property_container_handle *me,
+                                   plugin_property_type owner_type,
+                                   property_data_id *field)
+{
+    return me != nullptr && field != nullptr &&
+        Slic3r::to_plugin_properties(me)->clear_property_data(owner_type, field);
+}
+
+const void *plugin_property_bytes(const plugin_property_container_handle *me,
+                                  property_data_id data_id,
+                                  uint32_t *byte_size_out)
+{
+    if (byte_size_out != nullptr)
+        *byte_size_out = 0;
+    return me == nullptr ? nullptr : Slic3r::to_plugin_properties(me)->property_bytes(data_id, byte_size_out);
 }
 
 void plugin_property_copy_all(plugin_property_container_handle *dst, const plugin_property_container_handle *src)

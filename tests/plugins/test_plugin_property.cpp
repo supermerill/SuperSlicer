@@ -1511,6 +1511,94 @@ TEST_CASE("Surface plugin properties survive splits and protect merge checks",
     CHECK_FALSE(surfaces_could_merge(split_piece, same_metadata));
 }
 
+// Variable-size data follows its payload field through splits and copies. Merge checks compare the stored values, not the ids.
+TEST_CASE("Data-tree properties own variable-size data through their id fields",
+          "[plugins][properties][property-data]")
+{
+    struct LabelPayload { property_data_id text_id; uint32_t category; };
+    const slic3r_property_type type = SLIC3R_PROPERTY_TYPE_CUSTOM_BEGIN + 941;
+    const std::string dense = "dense";
+    const std::string sparse = "sparse";
+    const auto add_label = [type](Surface &surface) {
+        return static_cast<LabelPayload *>(
+            surface.get_or_add_property_data_mutable(type, sizeof(LabelPayload), alignof(LabelPayload)));
+    };
+    const auto store = [type](Surface &surface, property_data_id *field, const std::string &text) {
+        return plugin_property_store_bytes(property_view(surface).mutable_handle(), type, field,
+                                           text.c_str(), uint32_t(text.size() + 1), 1);
+    };
+    const auto bytes = [](Surface &surface, property_data_id id) {
+        return plugin_property_bytes(property_view(surface).handle(), id, nullptr);
+    };
+
+    Surface source(stPosInternal | stDensSparse, rectangle_expolygon(0., 0., 10., 10.));
+    LabelPayload *label = add_label(source);
+    REQUIRE(label != nullptr);
+    CHECK(label->text_id == PROPERTY_DATA_ID_INVALID);
+    uint32_t size = 7;
+    CHECK(plugin_property_bytes(property_view(source).handle(), label->text_id, &size) == nullptr);
+    CHECK(size == 0);
+
+    const property_data_id id = store(source, &label->text_id, dense);
+    REQUIRE(id != PROPERTY_DATA_ID_INVALID);
+    CHECK(label->text_id == id);
+    CHECK(std::string(static_cast<const char *>(bytes(source, id))) == dense);
+
+    // Out-of-payload fields are rejected, and an invalid alignment fails without changing label->text_id.
+    property_data_id outside = PROPERTY_DATA_ID_INVALID;
+    CHECK(store(source, &outside, dense) == PROPERTY_DATA_ID_INVALID);
+    CHECK(plugin_property_store_bytes(property_view(source).mutable_handle(), type, &label->text_id,
+                                      dense.c_str(), uint32_t(dense.size() + 1), 3) == PROPERTY_DATA_ID_INVALID);
+    CHECK(label->text_id == id);
+    CHECK_FALSE(plugin_property_clear_data(property_view(source).mutable_handle(), type, &outside));
+
+    // A split piece shares the stored data under the same id.
+    Surface split(source, rectangle_expolygon(0., 0., 5., 10.));
+    const LabelPayload *split_label = static_cast<const LabelPayload *>(split.property_data(type));
+    REQUIRE(split_label != nullptr);
+    CHECK(split_label->text_id == id);
+    CHECK(bytes(split, id) == bytes(source, id));
+
+    // Equal text stored under another id still allows a merge.
+    Surface other(stPosInternal | stDensSparse, rectangle_expolygon(5., 0., 10., 10.));
+    LabelPayload *other_label = add_label(other);
+    REQUIRE(other_label != nullptr);
+    REQUIRE(store(other, &other_label->text_id, sparse) != PROPERTY_DATA_ID_INVALID);
+    REQUIRE(store(other, &other_label->text_id, dense) != PROPERTY_DATA_ID_INVALID);
+    CHECK(other_label->text_id != split_label->text_id);
+    CHECK(surfaces_could_merge(split, other));
+
+    // Different text under the same id prevents a merge.
+    Surface third(stPosInternal | stDensSparse, rectangle_expolygon(5., 0., 10., 10.));
+    LabelPayload *third_label = add_label(third);
+    REQUIRE(third_label != nullptr);
+    REQUIRE(store(third, &third_label->text_id, sparse) != PROPERTY_DATA_ID_INVALID);
+    CHECK(third_label->text_id == split_label->text_id);
+    CHECK_FALSE(surfaces_could_merge(split, third));
+
+    // An empty field differs from a field owning data.
+    REQUIRE(plugin_property_clear_data(property_view(third).mutable_handle(), type, &third_label->text_id));
+    CHECK(third_label->text_id == PROPERTY_DATA_ID_INVALID);
+    CHECK_FALSE(surfaces_could_merge(split, third));
+
+    // Clearing the source field leaves the split piece untouched. Removing the source property releases its data.
+    REQUIRE(plugin_property_clear_data(property_view(source).mutable_handle(), type, &label->text_id));
+    CHECK(label->text_id == PROPERTY_DATA_ID_INVALID);
+    CHECK(bytes(source, id) == nullptr);
+    CHECK(std::string(static_cast<const char *>(bytes(split, id))) == dense);
+    const property_data_id stored_again = store(source, &label->text_id, sparse);
+    REQUIRE(stored_again != PROPERTY_DATA_ID_INVALID);
+    CHECK(plugin_property_remove(property_view(source).mutable_handle(), type));
+    CHECK(bytes(source, stored_again) == nullptr);
+
+    // copy_all copies the stored data along with the payloads.
+    Surface copied(stPosInternal | stDensSparse, rectangle_expolygon(0., 0., 1., 1.));
+    plugin_property_copy_all(property_view(copied).mutable_handle(), property_view(split).handle());
+    const LabelPayload *copied_label = static_cast<const LabelPayload *>(copied.property_data(type));
+    REQUIRE(copied_label != nullptr);
+    CHECK(std::string(static_cast<const char *>(bytes(copied, copied_label->text_id))) == dense);
+}
+
 TEST_CASE("Surface runtime ids track logical ownership across copy and move",
           "[plugins][properties][surface-id]")
 {

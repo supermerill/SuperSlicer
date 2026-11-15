@@ -106,13 +106,15 @@ Typical use:
 
 This container is intentionally simpler than ExtrusionPropertyContainer:
 - it stores small plain-data payloads directly next to the object;
-- it does not own secondary string/buffer resources;
 - it has no inheritance rules like extrusion properties have;
 - it is copied when the host copies or splits the object.
 
 Property payloads must be stable C-layout values. Do not store owning pointers,
 std::string, std::vector, or references here: the container only copies bytes,
 so such objects would be copied without running their own copy constructors.
+Store variable-size data with store_property_bytes(). The payload keeps a
+property_data_id field, and the container stores the immutable data and shares
+it across copies.
 */
 class PluginPropertyContainer
 {
@@ -145,8 +147,31 @@ public:
     void *get_or_add_property_data_mutable(slic3r_property_type type, size_t byte_count, size_t alignment);
     bool remove_property(slic3r_property_type type);
     void clear_properties();
+    // Replace all properties in this container with copies of rhs's payloads.
+    // Shares rhs's immutable stored data under the same ids; clears this
+    // container if rhs has no properties.
     void copy_properties_from(const PluginPropertyContainer &rhs);
+    // Return true when both containers have the same property types and equal
+    // payloads, comparing field-owned stored data by byte content rather than id.
     bool properties_equal(const PluginPropertyContainer &rhs) const;
+
+    /*
+    Copy byte_count bytes from data (aligned to alignment) into storage owned
+    by *field inside the owner_type payload. Releases any previous data for
+    *field, writes the new id into *field, and returns it. Returns
+    PROPERTY_DATA_ID_INVALID and changes nothing if owner_type is absent,
+    alignment is 0, data is null with byte_count > 0, or field does not lie
+    inside the payload. Removing the property releases the data of its fields.
+    */
+    property_data_id store_property_bytes(slic3r_property_type owner_type, property_data_id *field,
+                                          const void *data, size_t byte_count, size_t alignment);
+    // Release any data owned by *field and set *field to PROPERTY_DATA_ID_INVALID.
+    // Returns true if field lies inside the owner_type payload, or false without
+    // changing anything otherwise.
+    bool clear_property_data(slic3r_property_type owner_type, property_data_id *field);
+    // Return a borrowed pointer to the bytes stored under data_id, or nullptr
+    // if absent. When byte_size_out is not null, writes the byte count (or 0).
+    const void *property_bytes(property_data_id data_id, uint32_t *byte_size_out) const;
 
     template<class PropertyType> const PropertyType *get_property() const
     {
@@ -192,16 +217,24 @@ public:
     }
 
 private:
+    // Payload slots and the data owned by their id fields.
+    struct Storage
+    {
+        std::vector<PropertyStorageSlot> slots;
+        PropertyResourceTable resources;
+    };
+
     PropertyStorageSlot *find_slot(slic3r_property_type type);
     const PropertyStorageSlot *find_slot(slic3r_property_type type) const;
-    std::vector<PropertyStorageSlot> &mutable_properties();
+    Storage &mutable_storage();
 
     /*
-    Most data-tree objects never receive plugin properties. Keeping the vector
-    behind a unique_ptr makes the empty case one pointer instead of a full
-    vector object in every Surface or LayerIsland.
+    Most data-tree objects never receive plugin properties. Keeping the slots
+    and their resource table behind a unique_ptr limits the empty case to one
+    pointer per Surface or LayerIsland. Removing the last property drops this
+    storage, releasing this container's references to any stored data.
     */
-    std::unique_ptr<std::vector<PropertyStorageSlot>> m_properties;
+    std::unique_ptr<Storage> m_storage;
 };
 
 } // namespace Slic3r

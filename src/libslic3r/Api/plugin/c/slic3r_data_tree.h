@@ -6,7 +6,7 @@
 #define slic3r_data_tree_h_
 
 #define SLIC3R_PLUGIN_API_DATA_TREE_MAJOR 5u
-#define SLIC3R_PLUGIN_API_DATA_TREE_MINOR 5u
+#define SLIC3R_PLUGIN_API_DATA_TREE_MINOR 6u
 
 /*
 Data-tree access for a sliced Print.
@@ -254,9 +254,30 @@ steps usually assign one layer or island to one worker, which is safe. If a
 plugin deliberately lets several workers write properties on the same object at
 the same time, that plugin must add its own synchronization.
 
+The container stores variable-size data such as text or arrays next to the
+payload. A property_data_id field in the payload references it:
+
+    typedef struct my_label_info {
+        property_data_id text_id;
+        uint32_t category;
+    } my_label_info;
+
+    my_label_info *info = (my_label_info *)plugin_property_get_or_add_data_mutable(orch, properties, type);
+    plugin_property_store_bytes(properties, type, &info->text_id, text, text_size, 1);
+    const char *stored = (const char *)plugin_property_bytes(properties, info->text_id, NULL);
+
+The field owns its data. Storing a new value replaces the old buffer, and
+plugin_property_clear_data() releases it. Removing the property releases the
+data of all its fields. PROPERTY_DATA_ID_INVALID is 0, so the fields of a new
+zero-filled payload reference no data. Stored buffers never change, so copies
+of a container share them under the same ids without affecting each other on
+later edits. Ids are local to one container and must be read through the
+container whose payload holds them.
+
 Important rules:
 - store plain C-layout data only;
-- do not store owning pointers or strings inside the payload;
+- do not store owning pointers or strings inside the payload; store their
+  content with plugin_property_store_bytes();
 - use the same orchestrator that registered the property when creating it;
 - if get_or_add returns NULL, the type is unknown to the orchestrator or the
   existing payload layout does not match the registered one;
@@ -280,10 +301,66 @@ SLIC3R_HOST_API int32_t plugin_property_remove(plugin_property_container_handle 
 SLIC3R_HOST_API void plugin_property_clear(plugin_property_container_handle *me);
 
 /*
-Replace every property in dst with an independent byte-for-byte copy of src.
-Both containers remain owned by their data-tree entities; this function neither
-transfers nor frees either handle. A null dst or src is ignored. Copying an
-empty source clears dst, and later mutations of either container are independent.
+Store byte data owned by one property_data_id field of a payload in me.
+
+The host copies byte_size bytes from data immediately. data must point to
+byte_size readable bytes unless byte_size is 0 (a zero-sized store succeeds
+with a valid id). The host then releases any buffer previously owned by
+*field, writes the new id into *field, and returns that id.
+
+field must point to an aligned property_data_id inside the mutable payload of
+owner_type in me, usually obtained from
+plugin_property_get_or_add_data_mutable(). alignment must be a power of two
+and at least 1. Passing sizeof(T) bytes with alignment alignof(T) (or
+_Alignof(T) in C11) lets the pointer returned by plugin_property_bytes() be
+safely cast to const T*.
+
+Returns PROPERTY_DATA_ID_INVALID and changes nothing if me, owner_type, field,
+alignment, or data is invalid. Allocation failures are not caught at this C
+boundary.
+*/
+SLIC3R_HOST_API property_data_id plugin_property_store_bytes(plugin_property_container_handle *me,
+                                                             plugin_property_type owner_type,
+                                                             property_data_id *field,
+                                                             const void *data,
+                                                             uint32_t byte_size,
+                                                             uint32_t alignment);
+
+/*
+Release the data owned by one field and set *field to PROPERTY_DATA_ID_INVALID.
+
+field must point to an aligned property_data_id inside the mutable payload of
+owner_type in me. Returns non-zero when me and field satisfy that requirement,
+even if *field held no data. Returns 0 otherwise and changes nothing.
+*/
+SLIC3R_HOST_API int32_t plugin_property_clear_data(plugin_property_container_handle *me,
+                                                   plugin_property_type owner_type,
+                                                   property_data_id *field);
+
+/*
+Return a read-only pointer to the bytes stored under data_id in me.
+
+The pointer is borrowed from the container and must not be freed or written
+to. It stays valid while me holds data_id. It becomes invalid if the owning
+field is overwritten or cleared, if its property is removed, or if the
+container is cleared, copied over, or destroyed.
+
+byte_size_out may be NULL. Otherwise it receives the exact buffer size in
+bytes. Returns NULL with a size of 0 when me is NULL or data_id is not stored
+in me. A stored buffer of size 0 gives the same result.
+*/
+SLIC3R_HOST_API const void *plugin_property_bytes(const plugin_property_container_handle *me,
+                                                  property_data_id data_id,
+                                                  uint32_t *byte_size_out);
+
+/*
+Replace all properties in dst with copies of the payloads in src. The copied
+container keeps the same property_data_id values and shares src's immutable
+stored buffers, so later mutations of either container remain independent.
+
+Both containers remain owned by their data-tree entities. This function
+neither transfers nor frees either handle. Does nothing if dst or src is NULL.
+Copying an empty src clears dst.
 */
 SLIC3R_HOST_API void plugin_property_copy_all(plugin_property_container_handle *dst,
                                               const plugin_property_container_handle *src);

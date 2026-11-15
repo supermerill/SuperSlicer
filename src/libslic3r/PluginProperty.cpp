@@ -10,6 +10,40 @@
 #include <cassert>
 #include <limits>
 
+/*
+Implement the plugin property container attached to data-tree nodes and
+printing-plan scopes, together with typed queries for built-in layer markers.
+
+A container stores its payload slots and a PropertyResourceTable in one
+heap-allocated Storage, created when the first property is added and dropped
+when the last property is removed or the container is cleared. The table holds
+the immutable data owned by property_data_id fields via shared_ptr. Copying a
+container copies the slots and the table, sharing the stored data under the
+same ids. Because ids are local to each container, equality compares non-id
+payload bytes directly and owned id fields by their stored byte values.
+
+    PluginPropertyContainer::store_property_bytes()
+        |-- find_slot()
+        |-- PropertyStorageSlot::field_offset() [field must lie inside the owner payload]
+        `-- PropertyResourceTable::store()
+
+    PluginPropertyContainer::clear_property_data()
+        |-- find_slot()
+        |-- PropertyStorageSlot::field_offset() [field must lie inside the owner payload]
+        `-- PropertyResourceTable::release_field()
+
+    PluginPropertyContainer::remove_property()
+        |-- PropertyResourceTable::release_owner()
+        `-- drop Storage if the last slot was erased
+
+    PluginPropertyContainer::properties_equal()
+        |-- find_slot() for each slot
+        `-- PropertyResourceTable::same_payload()
+
+The container is not synchronized: concurrent reads are safe, but callers must
+synchronize any shared mutation.
+*/
+
 namespace Slic3r {
 
 const LayerAdhesionProperty *LayerAdhesionProperty::get(const Layer &layer)
@@ -63,19 +97,19 @@ PluginPropertyContainer &PluginPropertyContainer::operator=(const PluginProperty
 
 bool PluginPropertyContainer::has_properties() const
 {
-    return m_properties != nullptr && !m_properties->empty();
+    return m_storage != nullptr && !m_storage->slots.empty();
 }
 
 size_t PluginPropertyContainer::property_count() const
 {
-    return m_properties == nullptr ? 0 : m_properties->size();
+    return m_storage == nullptr ? 0 : m_storage->slots.size();
 }
 
 slic3r_property_type PluginPropertyContainer::property_type_at(size_t idx) const
 {
-    if (m_properties == nullptr || idx >= m_properties->size())
+    if (m_storage == nullptr || idx >= m_storage->slots.size())
         return SLIC3R_PROPERTY_TYPE_INVALID;
-    return (*m_properties)[idx].type();
+    return m_storage->slots[idx].type();
 }
 
 bool PluginPropertyContainer::has_property(slic3r_property_type type) const
@@ -124,40 +158,42 @@ void *PluginPropertyContainer::get_or_add_property_data_mutable(slic3r_property_
         return slot->data_mutable();
     }
 
-    std::vector<PropertyStorageSlot> &properties = mutable_properties();
-    properties.emplace_back(type, byte_count, alignment);
-    return properties.back().data_mutable();
+    std::vector<PropertyStorageSlot> &slots = mutable_storage().slots;
+    slots.emplace_back(type, byte_count, alignment);
+    return slots.back().data_mutable();
 }
 
 bool PluginPropertyContainer::remove_property(slic3r_property_type type)
 {
-    if (m_properties == nullptr || type == SLIC3R_PROPERTY_TYPE_INVALID)
+    if (m_storage == nullptr || type == SLIC3R_PROPERTY_TYPE_INVALID)
         return false;
 
+    std::vector<PropertyStorageSlot> &slots = m_storage->slots;
     std::vector<PropertyStorageSlot>::iterator it =
-        std::find_if(m_properties->begin(), m_properties->end(),
+        std::find_if(slots.begin(), slots.end(),
                      [type](const PropertyStorageSlot &slot) { return slot.type() == type; });
-    if (it == m_properties->end())
+    if (it == slots.end())
         return false;
 
-    m_properties->erase(it);
-    if (m_properties->empty())
-        m_properties.reset();
+    m_storage->resources.release_owner(type);
+    slots.erase(it);
+    if (slots.empty())
+        m_storage.reset();
     return true;
 }
 
 void PluginPropertyContainer::clear_properties()
 {
-    m_properties.reset();
+    m_storage.reset();
 }
 
 void PluginPropertyContainer::copy_properties_from(const PluginPropertyContainer &rhs)
 {
     if (!rhs.has_properties()) {
-        m_properties.reset();
+        m_storage.reset();
         return;
     }
-    m_properties = std::make_unique<std::vector<PropertyStorageSlot>>(*rhs.m_properties);
+    m_storage = std::make_unique<Storage>(*rhs.m_storage);
 }
 
 bool PluginPropertyContainer::properties_equal(const PluginPropertyContainer &rhs) const
@@ -167,41 +203,84 @@ bool PluginPropertyContainer::properties_equal(const PluginPropertyContainer &rh
     if (!has_properties())
         return true;
 
-    for (const PropertyStorageSlot &slot : *m_properties) {
+    for (const PropertyStorageSlot &slot : m_storage->slots) {
         const PropertyStorageSlot *rhs_slot = rhs.find_slot(slot.type());
-        if (rhs_slot == nullptr || !slot.same_payload(*rhs_slot))
+        if (rhs_slot == nullptr ||
+            !PropertyResourceTable::same_payload(slot, &m_storage->resources, *rhs_slot, &rhs.m_storage->resources))
             return false;
     }
     return true;
 }
 
+property_data_id PluginPropertyContainer::store_property_bytes(slic3r_property_type owner_type,
+                                                               property_data_id *field,
+                                                               const void *data,
+                                                               size_t byte_count,
+                                                               size_t alignment)
+{
+    if (alignment == 0 || (byte_count > 0 && data == nullptr))
+        return PROPERTY_DATA_ID_INVALID;
+    const PropertyStorageSlot *slot = find_slot(owner_type);
+    uint32_t offset = 0;
+    if (slot == nullptr || !slot->field_offset(field, offset))
+        return PROPERTY_DATA_ID_INVALID;
+    *field = m_storage->resources.store(owner_type, offset,
+                                        std::make_shared<const PropertyResource>(data, byte_count, alignment));
+    return *field;
+}
+
+bool PluginPropertyContainer::clear_property_data(slic3r_property_type owner_type, property_data_id *field)
+{
+    const PropertyStorageSlot *slot = find_slot(owner_type);
+    uint32_t offset = 0;
+    if (slot == nullptr || !slot->field_offset(field, offset))
+        return false;
+    m_storage->resources.release_field(owner_type, offset);
+    *field = PROPERTY_DATA_ID_INVALID;
+    return true;
+}
+
+const void *PluginPropertyContainer::property_bytes(property_data_id data_id, uint32_t *byte_size_out) const
+{
+    if (byte_size_out != nullptr)
+        *byte_size_out = 0;
+    const PropertyResource *value = m_storage != nullptr ? m_storage->resources.find(data_id) : nullptr;
+    if (value == nullptr)
+        return nullptr;
+    if (byte_size_out != nullptr)
+        *byte_size_out = uint32_t(value->byte_count());
+    return value->data();
+}
+
 PropertyStorageSlot *PluginPropertyContainer::find_slot(slic3r_property_type type)
 {
-    if (m_properties == nullptr || type == SLIC3R_PROPERTY_TYPE_INVALID)
+    if (m_storage == nullptr || type == SLIC3R_PROPERTY_TYPE_INVALID)
         return nullptr;
 
+    std::vector<PropertyStorageSlot> &slots = m_storage->slots;
     std::vector<PropertyStorageSlot>::iterator it =
-        std::find_if(m_properties->begin(), m_properties->end(),
+        std::find_if(slots.begin(), slots.end(),
                      [type](const PropertyStorageSlot &slot) { return slot.type() == type; });
-    return it == m_properties->end() ? nullptr : &*it;
+    return it == slots.end() ? nullptr : &*it;
 }
 
 const PropertyStorageSlot *PluginPropertyContainer::find_slot(slic3r_property_type type) const
 {
-    if (m_properties == nullptr || type == SLIC3R_PROPERTY_TYPE_INVALID)
+    if (m_storage == nullptr || type == SLIC3R_PROPERTY_TYPE_INVALID)
         return nullptr;
 
+    const std::vector<PropertyStorageSlot> &slots = m_storage->slots;
     std::vector<PropertyStorageSlot>::const_iterator it =
-        std::find_if(m_properties->begin(), m_properties->end(),
+        std::find_if(slots.begin(), slots.end(),
                      [type](const PropertyStorageSlot &slot) { return slot.type() == type; });
-    return it == m_properties->end() ? nullptr : &*it;
+    return it == slots.end() ? nullptr : &*it;
 }
 
-std::vector<PropertyStorageSlot> &PluginPropertyContainer::mutable_properties()
+PluginPropertyContainer::Storage &PluginPropertyContainer::mutable_storage()
 {
-    if (m_properties == nullptr)
-        m_properties = std::make_unique<std::vector<PropertyStorageSlot>>();
-    return *m_properties;
+    if (m_storage == nullptr)
+        m_storage = std::make_unique<Storage>();
+    return *m_storage;
 }
 
 } // namespace Slic3r

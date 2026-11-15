@@ -3,7 +3,7 @@
 > Base snapshot commit: `651e989d19`, with shared-contract version checks and
 > accessors. This guide also covers field-owned stored data (`property_data_id`).
 >
-> Per-header ABI: `slic3r_extrusion_property.h` 5.0, `slic3r_def.h` 1.7.
+> Per-header ABI: `slic3r_extrusion_property.h` 5.0, `slic3r_def.h` 1.7, `slic3r_data_tree.h` 5.6.
 > Versioned registration: `slic3r_orchestrator.h` 4.0; contract export: `slic3r_plugin.h` 1.1.
 > Public policy records: `slic3r_fan_policy.h` 2.0,
 > `slic3r_printing_layer_time.h` 1.0; append-only API IDs in `slic3r_plugin_types.h` 4.2.
@@ -493,9 +493,13 @@ the copy keeps it alive after the source is destroyed. Stored data belongs to
 the entity that stores it. An inherited payload pointer alone does not identify
 the parent entity that owns its referenced data.
 
-Generic data-tree and PrintingPlan properties do not have property-owned
-variable buffers. Use `PrintRecords` for variable, print-wide `DynamicConfig`
-data instead of putting an owning pointer in a property.
+Generic data-tree and PrintingPlan properties follow the same model through the
+C functions `plugin_property_store_bytes()`, `plugin_property_bytes()` and
+`plugin_property_clear_data()`: the payload holds a `property_data_id` field and
+the container of the node holds the data. Copies and splits of the node share
+the data, and merge checks compare the stored data rather than the ids, which
+are local to each container. Use `PrintRecords` for variable, print-wide
+`DynamicConfig` data instead of putting an owning pointer in a property.
 
 ## Lifetime, Mutation And Threading
 
@@ -521,6 +525,7 @@ data instead of putting an owning pointer in a property.
 | Small fixed metadata attached to one data-tree object or plan scope | `PluginProperties` |
 | Small fixed process metadata attached to an extrusion subtree | Extrusion property |
 | Text or binary data owned by an extrusion property | `property_data_id` with `store_property_*()` |
+| Text or binary data owned by a data-tree or plan-scope property | `property_data_id` with `plugin_property_store_bytes()` |
 | Typed option values, serialization or script arguments | `Config` / `DynamicConfig` |
 | Variable print-wide tables or shared records | `PrintRecords` |
 
