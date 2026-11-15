@@ -165,13 +165,26 @@ public:
     */
     property_data_id store_property_bytes(slic3r_property_type owner_type, property_data_id *field,
                                           const void *data, size_t byte_count, size_t alignment);
+    // Store an immutable PropertyResource for *field inside the owner_type
+    // payload, sharing it instead of copying, and return the new id. Returns
+    // PROPERTY_DATA_ID_INVALID and changes nothing if value is null, owner_type
+    // is absent, or field does not lie inside the payload.
+    property_data_id store_property_value(slic3r_property_type owner_type, property_data_id *field,
+                                          std::shared_ptr<const PropertyResource> value);
+    // Return true if field lies inside owner_type's payload and can store a value.
+    bool valid_property_field(slic3r_property_type owner_type, const property_data_id *field) const;
     // Release any data owned by *field and set *field to PROPERTY_DATA_ID_INVALID.
     // Returns true if field lies inside the owner_type payload, or false without
     // changing anything otherwise.
     bool clear_property_data(slic3r_property_type owner_type, property_data_id *field);
     // Return a borrowed pointer to the bytes stored under data_id, or nullptr
-    // if absent. When byte_size_out is not null, writes the byte count (or 0).
+    // if absent or if the resource is not raw bytes. When byte_size_out is not
+    // null, writes the byte count (or 0).
     const void *property_bytes(property_data_id data_id, uint32_t *byte_size_out) const;
+    // Return a borrowed pointer to the resource stored under data_id, or nullptr
+    // if absent. Valid until the resource is replaced/released or the container
+    // is cleared, overwritten, or destroyed.
+    const PropertyResource *property_value(property_data_id data_id) const;
 
     template<class PropertyType> const PropertyType *get_property() const
     {

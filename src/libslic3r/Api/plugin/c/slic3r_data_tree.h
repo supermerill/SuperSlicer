@@ -6,7 +6,7 @@
 #define slic3r_data_tree_h_
 
 #define SLIC3R_PLUGIN_API_DATA_TREE_MAJOR 5u
-#define SLIC3R_PLUGIN_API_DATA_TREE_MINOR 6u
+#define SLIC3R_PLUGIN_API_DATA_TREE_MINOR 7u
 
 /*
 Data-tree access for a sliced Print.
@@ -266,11 +266,19 @@ payload. A property_data_id field in the payload references it:
     plugin_property_store_bytes(properties, type, &info->text_id, text, text_size, 1);
     const char *stored = (const char *)plugin_property_bytes(properties, info->text_id, NULL);
 
-The field owns its data. Storing a new value replaces the old buffer, and
+A field may also own geometry as a map from uint32_t keys to Polygons or
+ExPolygons. Store maps with plugin_property_store_polygons() or
+plugin_property_store_expolygons(), and read them as borrowed collections:
+
+    plugin_property_store_expolygons(properties, type, &info->area_id, NULL, &areas, 1);
+    const expolygon_collection_handle *stored_areas =
+        plugin_property_expolygons_find(properties, info->area_id, 0);
+
+The field owns its data. Storing a new value replaces the old data, and
 plugin_property_clear_data() releases it. Removing the property releases the
 data of all its fields. PROPERTY_DATA_ID_INVALID is 0, so the fields of a new
-zero-filled payload reference no data. Stored buffers never change, so copies
-of a container share them under the same ids without affecting each other on
+zero-filled payload reference no data. Stored data never changes, so copies
+of a container share it under the same ids without affecting each other on
 later edits. Ids are local to one container and must be read through the
 container whose payload holds them.
 
@@ -346,17 +354,106 @@ field is overwritten or cleared, if its property is removed, or if the
 container is cleared, copied over, or destroyed.
 
 byte_size_out may be NULL. Otherwise it receives the exact buffer size in
-bytes. Returns NULL with a size of 0 when me is NULL or data_id is not stored
-in me. A stored buffer of size 0 gives the same result.
+bytes. Returns NULL with a size of 0 when me is NULL, when data_id is not stored
+in me, or when data_id holds a geometry map instead of bytes. A stored buffer
+of size 0 gives the same result.
 */
 SLIC3R_HOST_API const void *plugin_property_bytes(const plugin_property_container_handle *me,
                                                   property_data_id data_id,
                                                   uint32_t *byte_size_out);
 
 /*
+Store a geometry map owned by one property_data_id field of a payload in me,
+write the new id into *field, and return that id.
+
+The map holds count collections: values[i] under keys[i], or under keys 0 to
+count - 1 when keys is NULL (count == 0 stores an empty map). To store a
+single collection under key 0, pass NULL for keys and 1 for count. The copy
+functions copy every collection. The _move functions move them instead,
+leaving each source collection empty but valid on success. Nothing is moved
+when validation rejects the call.
+
+On invalid arguments, a NULL values array (when count > 0), a NULL values[i],
+or a duplicate key, these functions return PROPERTY_DATA_ID_INVALID and
+change nothing. Field alignment, ownership, replacement, release, and
+allocation-failure rules follow plugin_property_store_bytes().
+*/
+SLIC3R_HOST_API property_data_id plugin_property_store_polygons(plugin_property_container_handle *me,
+                                                                plugin_property_type owner_type,
+                                                                property_data_id *field,
+                                                                const uint32_t *keys,
+                                                                const polygon_collection_handle *const *values,
+                                                                uint32_t count);
+SLIC3R_HOST_API property_data_id plugin_property_store_polygons_move(plugin_property_container_handle *me,
+                                                                     plugin_property_type owner_type,
+                                                                     property_data_id *field,
+                                                                     const uint32_t *keys,
+                                                                     polygon_collection_handle *const *values,
+                                                                     uint32_t count);
+SLIC3R_HOST_API property_data_id plugin_property_store_expolygons(plugin_property_container_handle *me,
+                                                                  plugin_property_type owner_type,
+                                                                  property_data_id *field,
+                                                                  const uint32_t *keys,
+                                                                  const expolygon_collection_handle *const *values,
+                                                                  uint32_t count);
+SLIC3R_HOST_API property_data_id plugin_property_store_expolygons_move(plugin_property_container_handle *me,
+                                                                       plugin_property_type owner_type,
+                                                                       property_data_id *field,
+                                                                       const uint32_t *keys,
+                                                                       expolygon_collection_handle *const *values,
+                                                                       uint32_t count);
+/*
+Store a copy of one polygon or ExPolygon as a single-element collection under
+key 0, write the new id into *field, and return it. Returns
+PROPERTY_DATA_ID_INVALID and changes nothing if value is NULL or the field is
+invalid. Ownership and allocation-failure rules follow
+plugin_property_store_bytes().
+*/
+SLIC3R_HOST_API property_data_id plugin_property_store_polygon(plugin_property_container_handle *me,
+                                                               plugin_property_type owner_type,
+                                                               property_data_id *field,
+                                                               const polygon_handle *value);
+SLIC3R_HOST_API property_data_id plugin_property_store_expolygon(plugin_property_container_handle *me,
+                                                                 plugin_property_type owner_type,
+                                                                 property_data_id *field,
+                                                                 const expolygon_handle *value);
+
+/*
+Inspect or read the value stored under data_id in me.
+
+data_kind returns RAW_PROPERTY_DATA_NONE when me is NULL or data_id is not
+stored in me. For a geometry map, geometry_count and geometry_key_at
+enumerate the keys in increasing order. geometry_key_at returns 0 when idx is
+out of range; because 0 is also a valid key, check idx against geometry_count
+first. The _at and _find functions return the collection at an index or under
+a key, or NULL when absent or when the stored value has a different kind.
+Returned handles are borrowed and read-only, with the lifetime described for
+plugin_property_bytes(). Copies of the container share the same collections.
+*/
+SLIC3R_HOST_API raw_property_data_kind plugin_property_data_kind(const plugin_property_container_handle *me,
+                                                                 property_data_id data_id);
+SLIC3R_HOST_API uint32_t plugin_property_geometry_count(const plugin_property_container_handle *me,
+                                                        property_data_id data_id);
+SLIC3R_HOST_API uint32_t plugin_property_geometry_key_at(const plugin_property_container_handle *me,
+                                                         property_data_id data_id,
+                                                         uint32_t idx);
+SLIC3R_HOST_API const polygon_collection_handle *plugin_property_polygons_at(const plugin_property_container_handle *me,
+                                                                             property_data_id data_id,
+                                                                             uint32_t idx);
+SLIC3R_HOST_API const polygon_collection_handle *plugin_property_polygons_find(const plugin_property_container_handle *me,
+                                                                               property_data_id data_id,
+                                                                               uint32_t key);
+SLIC3R_HOST_API const expolygon_collection_handle *plugin_property_expolygons_at(const plugin_property_container_handle *me,
+                                                                                 property_data_id data_id,
+                                                                                 uint32_t idx);
+SLIC3R_HOST_API const expolygon_collection_handle *plugin_property_expolygons_find(const plugin_property_container_handle *me,
+                                                                                   property_data_id data_id,
+                                                                                   uint32_t key);
+
+/*
 Replace all properties in dst with copies of the payloads in src. The copied
 container keeps the same property_data_id values and shares src's immutable
-stored buffers, so later mutations of either container remain independent.
+stored data, so later mutations of either container remain independent.
 
 Both containers remain owned by their data-tree entities. This function
 neither transfers nor frees either handle. Does nothing if dst or src is NULL.

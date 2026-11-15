@@ -16,13 +16,21 @@ PropertyStorageSlot pairs a buffer with its property type. Containers built on
 these classes (extrusion and data-tree properties) define the valid types. They
 also validate sizes before creating a slot.
 
-PropertyResourceTable stores variable-size values referenced by id from payload
-fields. Values are immutable and shared across table copies via shared_ptr.
-Each entry records which field owns the value. find(), has_owner(),
-release_field(), and release_owner() scan the entry vector directly. Updating a
-field appends the new entry before erasing the old one, so an allocation
-exception leaves the previous value intact. The table itself is not
-synchronized.
+PropertyResource holds one immutable value: a byte buffer, or a map from keys
+to Polygons or ExPolygons. Maps stay sorted by key so lookups can use binary
+search. The geometry factories validate every value and key before copying or
+moving anything. PropertyResourceTable stores variable-size values referenced
+by id from payload fields. Values are immutable and shared across table copies
+via shared_ptr. Each entry records which field owns the value. find(),
+has_owner(), release_field(), and release_owner() scan the entry vector
+directly. Updating a field appends the new entry before erasing the old one, so
+an allocation exception leaves the previous value intact. The table itself is
+not synchronized.
+
+    PropertyResource::copy_polygons() / move_polygons() / copy_expolygons() / move_expolygons()
+        `-- make_geometry_map()
+            |-- pair values with keys, sort, and reject null values or duplicate keys
+            `-- copy or move each collection into the map
 
     PropertyResourceTable::store()
         |-- append the new entry with the current next id
@@ -205,8 +213,163 @@ void PropertyStorageSlot::emplace_zeroed(slic3r_property_type type,
     m_type = type;
 }
 
+namespace {
+
+// Validate count source pointers and keys, sort by key, and build a geometry map.
+// Returns nullptr without modifying sources if values is null (with count > 0), any
+// value is null, or a key repeats; otherwise copies or moves each collection per move.
+template<class Geometry, class Source>
+std::shared_ptr<const PropertyResource> make_geometry_map(const uint32_t *keys, Source *const *values,
+                                                          uint32_t count, bool move);
+
+template<class Geometry, class Source>
+std::shared_ptr<const PropertyResource> make_geometry_map(const uint32_t *keys, Source *const *values,
+                                                          uint32_t count, bool move)
+{
+    if (count > 0 && values == nullptr)
+        return nullptr;
+    std::vector<std::pair<uint32_t, Source *>> sources;
+    sources.reserve(count);
+    for (uint32_t idx = 0; idx < count; ++idx) {
+        if (values[idx] == nullptr)
+            return nullptr;
+        sources.emplace_back(keys != nullptr ? keys[idx] : idx, values[idx]);
+    }
+    std::sort(sources.begin(), sources.end(),
+        [](const std::pair<uint32_t, Source *> &lhs, const std::pair<uint32_t, Source *> &rhs) { return lhs.first < rhs.first; });
+    if (std::adjacent_find(sources.begin(), sources.end(),
+            [](const std::pair<uint32_t, Source *> &lhs, const std::pair<uint32_t, Source *> &rhs) {
+                return lhs.first == rhs.first; }) != sources.end())
+        return nullptr;
+
+    std::vector<std::pair<uint32_t, Geometry>> map;
+    map.reserve(count);
+    for (const std::pair<uint32_t, Source *> &source : sources) {
+        if constexpr (std::is_const_v<Source>)
+            map.emplace_back(source.first, *source.second);
+        else if (move)
+            map.emplace_back(source.first, std::move(*source.second));
+        else
+            map.emplace_back(source.first, *source.second);
+    }
+    return std::make_shared<const PropertyResource>(std::move(map));
+}
+
+} // namespace
+
+std::shared_ptr<const PropertyResource> PropertyResource::copy_polygons(const uint32_t *keys,
+                                                                        const Polygons *const *values,
+                                                                        uint32_t count)
+{
+    return make_geometry_map<Polygons>(keys, values, count, false);
+}
+
+std::shared_ptr<const PropertyResource> PropertyResource::move_polygons(const uint32_t *keys,
+                                                                        Polygons *const *values,
+                                                                        uint32_t count)
+{
+    return make_geometry_map<Polygons>(keys, values, count, true);
+}
+
+std::shared_ptr<const PropertyResource> PropertyResource::copy_expolygons(const uint32_t *keys,
+                                                                          const ExPolygons *const *values,
+                                                                          uint32_t count)
+{
+    return make_geometry_map<ExPolygons>(keys, values, count, false);
+}
+
+std::shared_ptr<const PropertyResource> PropertyResource::move_expolygons(const uint32_t *keys,
+                                                                          ExPolygons *const *values,
+                                                                          uint32_t count)
+{
+    return make_geometry_map<ExPolygons>(keys, values, count, true);
+}
+
+std::shared_ptr<const PropertyResource> PropertyResource::copy_polygon(const Polygon *value)
+{
+    if (value == nullptr)
+        return nullptr;
+    PolygonsById map;
+    map.emplace_back(0, Polygons{*value});
+    return std::make_shared<const PropertyResource>(std::move(map));
+}
+
+std::shared_ptr<const PropertyResource> PropertyResource::copy_expolygon(const ExPolygon *value)
+{
+    if (value == nullptr)
+        return nullptr;
+    ExPolygonsById map;
+    map.emplace_back(0, ExPolygons{*value});
+    return std::make_shared<const PropertyResource>(std::move(map));
+}
+
+raw_property_data_kind PropertyResource::kind() const
+{
+    if (std::holds_alternative<PolygonsById>(m_value))
+        return RAW_PROPERTY_DATA_POLYGONS;
+    if (std::holds_alternative<ExPolygonsById>(m_value))
+        return RAW_PROPERTY_DATA_EXPOLYGONS;
+    return RAW_PROPERTY_DATA_BYTES;
+}
+
+const void *PropertyResource::data() const
+{
+    const PropertyRawBuffer *bytes = std::get_if<PropertyRawBuffer>(&m_value);
+    return bytes != nullptr ? bytes->data() : nullptr;
+}
+
+size_t PropertyResource::byte_count() const
+{
+    const PropertyRawBuffer *bytes = std::get_if<PropertyRawBuffer>(&m_value);
+    return bytes != nullptr ? bytes->byte_count() : 0;
+}
+
+uint32_t PropertyResource::geometry_count() const
+{
+    if (const PolygonsById *map = polygons())
+        return uint32_t(map->size());
+    if (const ExPolygonsById *map = expolygons())
+        return uint32_t(map->size());
+    return 0;
+}
+
+uint32_t PropertyResource::geometry_key_at(uint32_t idx) const
+{
+    if (const PolygonsById *map = polygons())
+        return idx < map->size() ? (*map)[idx].first : 0;
+    if (const ExPolygonsById *map = expolygons())
+        return idx < map->size() ? (*map)[idx].first : 0;
+    return 0;
+}
+
+const Polygons *PropertyResource::find_polygons(uint32_t key) const
+{
+    const PolygonsById *map = polygons();
+    if (map == nullptr)
+        return nullptr;
+    PolygonsById::const_iterator it = std::lower_bound(map->begin(), map->end(), key,
+        [](const std::pair<uint32_t, Polygons> &entry, uint32_t value) { return entry.first < value; });
+    return it != map->end() && it->first == key ? &it->second : nullptr;
+}
+
+const ExPolygons *PropertyResource::find_expolygons(uint32_t key) const
+{
+    const ExPolygonsById *map = expolygons();
+    if (map == nullptr)
+        return nullptr;
+    ExPolygonsById::const_iterator it = std::lower_bound(map->begin(), map->end(), key,
+        [](const std::pair<uint32_t, ExPolygons> &entry, uint32_t value) { return entry.first < value; });
+    return it != map->end() && it->first == key ? &it->second : nullptr;
+}
+
 bool PropertyResource::same_value(const PropertyResource &rhs) const
 {
+    if (kind() != rhs.kind())
+        return false;
+    if (const PolygonsById *map = polygons())
+        return *map == *rhs.polygons();
+    if (const ExPolygonsById *map = expolygons())
+        return *map == *rhs.expolygons();
     return byte_count() == rhs.byte_count() &&
            (byte_count() == 0 || std::memcmp(data(), rhs.data(), byte_count()) == 0);
 }

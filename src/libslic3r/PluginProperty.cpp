@@ -23,9 +23,10 @@ same ids. Because ids are local to each container, equality compares non-id
 payload bytes directly and owned id fields by their stored byte values.
 
     PluginPropertyContainer::store_property_bytes()
-        |-- find_slot()
-        |-- PropertyStorageSlot::field_offset() [field must lie inside the owner payload]
-        `-- PropertyResourceTable::store()
+        `-- store_property_value()
+            |-- find_slot()
+            |-- PropertyStorageSlot::field_offset() [field must lie inside the owner payload]
+            `-- PropertyResourceTable::store()
 
     PluginPropertyContainer::clear_property_data()
         |-- find_slot()
@@ -220,13 +221,31 @@ property_data_id PluginPropertyContainer::store_property_bytes(slic3r_property_t
 {
     if (alignment == 0 || (byte_count > 0 && data == nullptr))
         return PROPERTY_DATA_ID_INVALID;
+    return store_property_value(owner_type, field, std::make_shared<const PropertyResource>(data, byte_count, alignment));
+}
+
+property_data_id PluginPropertyContainer::store_property_value(slic3r_property_type owner_type,
+                                                               property_data_id *field,
+                                                               std::shared_ptr<const PropertyResource> value)
+{
     const PropertyStorageSlot *slot = find_slot(owner_type);
     uint32_t offset = 0;
-    if (slot == nullptr || !slot->field_offset(field, offset))
+    if (value == nullptr || slot == nullptr || !slot->field_offset(field, offset))
         return PROPERTY_DATA_ID_INVALID;
-    *field = m_storage->resources.store(owner_type, offset,
-                                        std::make_shared<const PropertyResource>(data, byte_count, alignment));
+    *field = m_storage->resources.store(owner_type, offset, std::move(value));
     return *field;
+}
+
+bool PluginPropertyContainer::valid_property_field(slic3r_property_type owner_type, const property_data_id *field) const
+{
+    const PropertyStorageSlot *slot = find_slot(owner_type);
+    uint32_t offset = 0;
+    return slot != nullptr && slot->field_offset(field, offset);
+}
+
+const PropertyResource *PluginPropertyContainer::property_value(property_data_id data_id) const
+{
+    return m_storage != nullptr ? m_storage->resources.find(data_id) : nullptr;
 }
 
 bool PluginPropertyContainer::clear_property_data(slic3r_property_type owner_type, property_data_id *field)
@@ -244,8 +263,8 @@ const void *PluginPropertyContainer::property_bytes(property_data_id data_id, ui
 {
     if (byte_size_out != nullptr)
         *byte_size_out = 0;
-    const PropertyResource *value = m_storage != nullptr ? m_storage->resources.find(data_id) : nullptr;
-    if (value == nullptr)
+    const PropertyResource *value = property_value(data_id);
+    if (value == nullptr || value->kind() != RAW_PROPERTY_DATA_BYTES)
         return nullptr;
     if (byte_size_out != nullptr)
         *byte_size_out = uint32_t(value->byte_count());

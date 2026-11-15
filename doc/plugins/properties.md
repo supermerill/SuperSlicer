@@ -3,7 +3,7 @@
 > Base snapshot commit: `651e989d19`, with shared-contract version checks and
 > accessors. This guide also covers field-owned stored data (`property_data_id`).
 >
-> Per-header ABI: `slic3r_extrusion_property.h` 5.0, `slic3r_def.h` 1.7, `slic3r_data_tree.h` 5.6.
+> Per-header ABI: `slic3r_extrusion_property.h` 5.1, `slic3r_def.h` 1.8, `slic3r_data_tree.h` 5.7.
 > Versioned registration: `slic3r_orchestrator.h` 4.0; contract export: `slic3r_plugin.h` 1.1.
 > Public policy records: `slic3r_fan_policy.h` 2.0,
 > `slic3r_printing_layer_time.h` 1.0; append-only API IDs in `slic3r_plugin_types.h` 4.2.
@@ -501,6 +501,42 @@ the data, and merge checks compare the stored data rather than the ids, which
 are local to each container. Use `PrintRecords` for variable, print-wide
 `DynamicConfig` data instead of putting an owning pointer in a property.
 
+## Storing Geometry
+
+An id field may also own geometry: a map from `uint32_t` keys to `Polygons`,
+or to `ExPolygons`. A single collection is stored under key 0, so one map
+type covers one collection, one polygon (`[0]` of a Polygons map) and one
+ExPolygon (`[0][0]` of an ExPolygons map). Polygons are kept as they are,
+without contour and hole structure; use ExPolygons for areas with holes.
+
+The C functions exist for both owners, with the `plugin_property_` and
+`extrusion_property_` prefixes:
+
+| Operation | Functions |
+| --- | --- |
+| Store a copy | `*_store_polygons()`, `*_store_expolygons()` |
+| Store a copy of one element under key 0 | `*_store_polygon()`, `*_store_expolygon()` |
+| Store by moving the source collections, left empty | `*_store_polygons_move()`, `*_store_expolygons_move()` |
+| Kind of a stored value | `*_data_kind()` |
+| Enumerate keys | `*_geometry_count()`, `*_geometry_key_at()` |
+| Read a collection | `*_polygons_at()`, `*_polygons_find()`, `*_expolygons_at()`, `*_expolygons_find()` |
+
+```c
+const expolygon_collection_handle *areas_handle = areas;
+plugin_property_store_expolygons(properties, type, &info->areas_id, NULL, &areas_handle, 1);
+
+const expolygon_collection_handle *stored =
+    plugin_property_expolygons_find(properties, info->areas_id, 0);
+```
+
+Keys passed with the values are stored in increasing order; `NULL` keys mean
+0 to count - 1. A repeated key, a null value or a field outside the payload
+rejects the call, and a rejected move leaves its sources unchanged. Copy a
+collection borrowed from the host, such as island slices; move geometry the
+plugin has just computed in its own storage to avoid a copy. Reads return
+borrowed read-only handles that copies of the owner share, so concurrent
+reads are safe.
+
 ## Lifetime, Mutation And Threading
 
 - `PluginPropertyKey` is a small non-owning value. A dynamic key borrows its
@@ -526,6 +562,7 @@ are local to each container. Use `PrintRecords` for variable, print-wide
 | Small fixed process metadata attached to an extrusion subtree | Extrusion property |
 | Text or binary data owned by an extrusion property | `property_data_id` with `store_property_*()` |
 | Text or binary data owned by a data-tree or plan-scope property | `property_data_id` with `plugin_property_store_bytes()` |
+| Areas or polygons owned by a property | `property_data_id` with `*_store_expolygons()` or `*_store_polygons()` |
 | Typed option values, serialization or script arguments | `Config` / `DynamicConfig` |
 | Variable print-wide tables or shared records | `PrintRecords` |
 

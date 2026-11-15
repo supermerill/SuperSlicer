@@ -6,7 +6,7 @@
 #define slic3r_def_h_
 
 #define SLIC3R_PLUGIN_API_DEF_MAJOR 1u
-#define SLIC3R_PLUGIN_API_DEF_MINOR 7u
+#define SLIC3R_PLUGIN_API_DEF_MINOR 8u
 
 #include <assert.h>
 #include <stdint.h>
@@ -80,6 +80,20 @@ so its id fields reference no value.
 */
 typedef uint32_t property_data_id;
 #define PROPERTY_DATA_ID_INVALID ((property_data_id)0u)
+
+/*
+Kind of value stored under a property_data_id. RAW_PROPERTY_DATA_NONE means
+no value is stored. RAW_PROPERTY_DATA_BYTES holds an opaque byte buffer. The
+two geometry kinds map uint32_t keys to one collection each: Polygons stores
+flat polygons without contour/hole structure, while ExPolygons stores
+contours with their holes. A single collection is stored under key 0.
+*/
+typedef enum raw_property_data_kind {
+    RAW_PROPERTY_DATA_NONE = 0,
+    RAW_PROPERTY_DATA_BYTES = 1,
+    RAW_PROPERTY_DATA_POLYGONS = 2,
+    RAW_PROPERTY_DATA_EXPOLYGONS = 3
+} raw_property_data_kind;
 
 #ifdef __cplusplus
 #define SLIC3R_CONSTEXPR_INLINE constexpr inline

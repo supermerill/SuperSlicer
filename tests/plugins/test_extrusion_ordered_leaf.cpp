@@ -1342,6 +1342,43 @@ TEST_CASE("Properties copied into another extrusion keep their stored data under
     CHECK(std::string(static_cast<const char *>(Access::property_bytes(destination, kept_id, nullptr))) == kept);
 }
 
+// Extrusion properties may own geometry maps. Extrusion copies share those collections, and add_properties_from() keeps them under destination ids.
+TEST_CASE("Extrusion property geometry is shared by copies and kept by property copies",
+          "[plugins][extrusion][property-data]")
+{
+    using namespace Slic3r;
+    using Access = ApiInternal::ExtrusionPropertyAccess;
+    struct Payload { property_data_id areas_id; };
+    const extrusion_property_type custom_type = SLIC3R_PROPERTY_TYPE_CUSTOM_BEGIN + 936;
+    const ExPolygons areas{ExPolygon(Polygon(Points{{0, 0}, {10000, 0}, {10000, 10000}, {0, 10000}}))};
+
+    ExtrusionPath source(ExtrusionAttributes{ExtrusionRole::Perimeter});
+    extrusion_entity_handle *source_handle = reinterpret_cast<extrusion_entity_handle *>(&source);
+    Payload *payload = static_cast<Payload *>(
+        Access::get_or_add_property_data_mutable(source, custom_type, sizeof(Payload), alignof(Payload)));
+    REQUIRE(payload != nullptr);
+    const expolygon_collection_handle *single = reinterpret_cast<const expolygon_collection_handle *>(&areas);
+    const property_data_id id = extrusion_property_store_expolygons(source_handle, custom_type, &payload->areas_id, nullptr, &single, 1);
+    REQUIRE(id != PROPERTY_DATA_ID_INVALID);
+    CHECK(extrusion_property_data_kind(source_handle, id) == RAW_PROPERTY_DATA_EXPOLYGONS);
+    const expolygon_collection_handle *stored = extrusion_property_expolygons_find(source_handle, id, 0);
+    REQUIRE(stored != nullptr);
+    CHECK(*reinterpret_cast<const ExPolygons *>(stored) == areas);
+    CHECK(extrusion_property_polygons_find(source_handle, id, 0) == nullptr);
+
+    const ExtrusionPath copy(source);
+    CHECK(extrusion_property_expolygons_find(reinterpret_cast<const extrusion_entity_handle *>(&copy), id, 0) == stored);
+
+    ExtrusionPath destination(ExtrusionAttributes{ExtrusionRole::Travel});
+    destination.add_property(ExtrusionPropertyCustomGcodeText("M117 destination"));
+    destination.add_properties_from(source);
+    const Payload *copied = static_cast<const Payload *>(Access::property_data(destination, custom_type));
+    REQUIRE(copied != nullptr);
+    CHECK(copied->areas_id != destination.get_property<ExtrusionPropertyCustomGcode>()->text_id);
+    CHECK(extrusion_property_expolygons_find(reinterpret_cast<const extrusion_entity_handle *>(&destination),
+                                             copied->areas_id, 0) == stored);
+}
+
 // Legacy C++ copies remain outside the canonical model; SDK command copies use properties only.
 TEST_CASE("Legacy Nop copies keep private state without reintroducing it into canonical commands",
           "[plugins][extrusion][canonical-copy]")

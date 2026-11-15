@@ -7,7 +7,7 @@
 
 /* Major 5: every stored buffer is owned by a payload's property_data_id field, with PROPERTY_DATA_ID_INVALID (0) meaning no data. */
 #define SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR 5u
-#define SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MINOR 0u
+#define SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MINOR 1u
 
 #include <stdint.h>
 
@@ -31,10 +31,12 @@ Property payloads are plain C byte records. The built-in property structures
 below are stable ABI records. Custom properties registered by plugins follow the
 same rule: they must be trivially copyable raw data. For text or larger binary
 data, call extrusion_property_store_bytes() with the address of the
-property_data_id field that will reference it. That field owns the buffer:
-storing a new value replaces it, and removing the property releases it. Stored
-buffers never change, so copies of an entity share them without affecting each
-other when one copy replaces or releases a field.
+property_data_id field that will reference it. A field may also own a geometry
+map stored with extrusion_property_store_polygons() or
+extrusion_property_store_expolygons(). Storing a new value replaces the old
+one, and removing the property releases it. Stored data never changes, so
+copies of an entity share it. Replacing or releasing a field on one copy does
+not affect the others.
 
 Payloads evolve append-only: a new field is only added at the end of a
 structure, which needs a MINOR version bump, while moving, resizing or removing
@@ -47,6 +49,11 @@ Entity guide: [Using Unified Extrusion Entities](/doc/plugins/extrusions.md)
 
 typedef struct extrusion_entity_handle extrusion_entity_handle;
 typedef struct orchestrator_handle orchestrator_handle;
+/* Opaque geometry handles defined in slic3r_geometry.h, used by stored geometry maps. */
+typedef struct polygon_handle polygon_handle;
+typedef struct expolygon_handle expolygon_handle;
+typedef struct polygon_collection_handle polygon_collection_handle;
+typedef struct expolygon_collection_handle expolygon_collection_handle;
 
 typedef slic3r_property_type extrusion_property_type;
 
@@ -216,12 +223,102 @@ copy/move or destroyed. If the plugin needs the bytes after the current API
 call, it must copy them into plugin-owned memory.
 
 byte_size_out may be NULL. If it is not NULL, it receives the exact buffer size
-in bytes. Returns NULL with a size of 0 if entity is NULL or data_id is not
-stored on this entity. A stored buffer of size 0 gives the same result.
+in bytes. Returns NULL with a size of 0 if entity is NULL, if data_id is not
+stored on this entity, or if data_id holds a geometry map instead of bytes. A
+stored buffer of size 0 gives the same result.
 */
 SLIC3R_HOST_API const void *extrusion_property_bytes(const extrusion_entity_handle *entity,
                                                      property_data_id data_id,
                                                      uint32_t *byte_size_out);
+
+/*
+Store a geometry map owned by one property_data_id field of a property on
+entity, write the new id into *field, and return that id.
+
+The map holds count collections: values[i] under keys[i], or under keys 0 to
+count - 1 when keys is NULL (count == 0 stores an empty map). To store a
+single collection under key 0, pass NULL for keys and 1 for count. The copy
+functions copy every collection. The _move functions move them instead,
+leaving each source collection empty but valid on success. Nothing is moved
+when validation rejects the call.
+
+On invalid arguments, a NULL values array (when count > 0), a NULL values[i],
+or a duplicate key, these functions return PROPERTY_DATA_ID_INVALID and
+change nothing. Field alignment, ownership, replacement, release, and
+allocation-failure rules follow extrusion_property_store_bytes(). Callers must
+synchronize concurrent mutations of the same entity.
+*/
+SLIC3R_HOST_API property_data_id extrusion_property_store_polygons(extrusion_entity_handle *entity,
+                                                                   extrusion_property_type owner_type,
+                                                                   property_data_id *field,
+                                                                   const uint32_t *keys,
+                                                                   const polygon_collection_handle *const *values,
+                                                                   uint32_t count);
+SLIC3R_HOST_API property_data_id extrusion_property_store_polygons_move(extrusion_entity_handle *entity,
+                                                                        extrusion_property_type owner_type,
+                                                                        property_data_id *field,
+                                                                        const uint32_t *keys,
+                                                                        polygon_collection_handle *const *values,
+                                                                        uint32_t count);
+SLIC3R_HOST_API property_data_id extrusion_property_store_expolygons(extrusion_entity_handle *entity,
+                                                                     extrusion_property_type owner_type,
+                                                                     property_data_id *field,
+                                                                     const uint32_t *keys,
+                                                                     const expolygon_collection_handle *const *values,
+                                                                     uint32_t count);
+SLIC3R_HOST_API property_data_id extrusion_property_store_expolygons_move(extrusion_entity_handle *entity,
+                                                                          extrusion_property_type owner_type,
+                                                                          property_data_id *field,
+                                                                          const uint32_t *keys,
+                                                                          expolygon_collection_handle *const *values,
+                                                                          uint32_t count);
+/*
+Store a copy of one polygon or ExPolygon as a single-element collection under
+key 0, write the new id into *field, and return it. Returns
+PROPERTY_DATA_ID_INVALID and changes nothing if value is NULL or the field is
+invalid. Ownership and allocation-failure rules follow
+extrusion_property_store_bytes().
+*/
+SLIC3R_HOST_API property_data_id extrusion_property_store_polygon(extrusion_entity_handle *entity,
+                                                                  extrusion_property_type owner_type,
+                                                                  property_data_id *field,
+                                                                  const polygon_handle *value);
+SLIC3R_HOST_API property_data_id extrusion_property_store_expolygon(extrusion_entity_handle *entity,
+                                                                    extrusion_property_type owner_type,
+                                                                    property_data_id *field,
+                                                                    const expolygon_handle *value);
+
+/*
+Inspect or read the value stored under data_id on this entity.
+
+data_kind returns RAW_PROPERTY_DATA_NONE when entity is NULL or data_id is not
+stored on it. For a geometry map, geometry_count and geometry_key_at enumerate
+the keys in increasing order. geometry_key_at returns 0 when idx is out of
+range; because 0 is also a valid key, check idx against geometry_count first.
+The _at and _find functions return the collection at an index or under a key,
+or NULL when absent or when the stored value has a different kind. Returned
+handles are borrowed and read-only, with the lifetime described for
+extrusion_property_bytes(). Copies of the entity share the same collections.
+*/
+SLIC3R_HOST_API raw_property_data_kind extrusion_property_data_kind(const extrusion_entity_handle *entity,
+                                                                    property_data_id data_id);
+SLIC3R_HOST_API uint32_t extrusion_property_geometry_count(const extrusion_entity_handle *entity,
+                                                           property_data_id data_id);
+SLIC3R_HOST_API uint32_t extrusion_property_geometry_key_at(const extrusion_entity_handle *entity,
+                                                            property_data_id data_id,
+                                                            uint32_t idx);
+SLIC3R_HOST_API const polygon_collection_handle *extrusion_property_polygons_at(const extrusion_entity_handle *entity,
+                                                                                property_data_id data_id,
+                                                                                uint32_t idx);
+SLIC3R_HOST_API const polygon_collection_handle *extrusion_property_polygons_find(const extrusion_entity_handle *entity,
+                                                                                  property_data_id data_id,
+                                                                                  uint32_t key);
+SLIC3R_HOST_API const expolygon_collection_handle *extrusion_property_expolygons_at(const extrusion_entity_handle *entity,
+                                                                                    property_data_id data_id,
+                                                                                    uint32_t idx);
+SLIC3R_HOST_API const expolygon_collection_handle *extrusion_property_expolygons_find(const extrusion_entity_handle *entity,
+                                                                                      property_data_id data_id,
+                                                                                      uint32_t key);
 
 /* Built-in property payloads. */
 

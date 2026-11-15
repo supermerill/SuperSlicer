@@ -123,6 +123,13 @@ data: `plugin_property_store_bytes()`, `plugin_property_bytes()` and
 structure or existing signature changes, and merge checks still compare
 payload bytes for properties without stored data.
 
+Def 1.8 adds `raw_property_data_kind`. Data-tree 5.7 and extrusion property
+5.1 add geometry maps owned by property fields: `*_store_polygons()`,
+`*_store_expolygons()`, their `_move` variants, the one-element
+`*_store_polygon()` and `*_store_expolygon()`, `*_data_kind()`,
+`*_geometry_count()`, `*_geometry_key_at()` and the `_at`/`_find` readers.
+These are additions only.
+
 The G-code exporter step is at 4.2: QUERY requires a borrowed Print in its
 payload, while the generic execution-context Print remains null. Exporter 3.x
 packages are incompatible. QUERY reads settings from its configuration argument

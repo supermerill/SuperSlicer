@@ -22,10 +22,10 @@
 
    Queries borrow entity and orchestrator handles without transferring ownership.
    The extrusion owns existing payload pointers. Its property container allocates
-   new payloads and the byte buffers owned by payload fields. Reacquire payload
-   and data pointers after mutations that replace or remove their storage. This
-   adapter does not catch allocation failures; the public declarations in
-   slic3r_extrusion_property.h define each operation's contract.
+   new payloads and the byte buffers or geometry maps owned by payload fields.
+   Reacquire payload and data pointers after mutations that replace or remove
+   their storage. This adapter does not catch allocation failures; the public
+   declarations in slic3r_extrusion_property.h define each operation's contract.
 
        extrusion_property_get_or_add_data_mutable()
            |-- property_byte_count()
@@ -43,6 +43,14 @@
 
        extrusion_property_bytes()
            `-- ApiInternal::ExtrusionPropertyAccess::property_bytes()
+
+       extrusion_property_store_polygons() / *_move() / *_expolygons() / *_move()
+           |-- ApiInternal::ExtrusionPropertyAccess::valid_property_field() [before any move]
+           |-- PropertyResource::copy_*() / move_*()
+           `-- ApiInternal::ExtrusionPropertyAccess::store_property_value()
+
+       extrusion_property_data_kind() / *_geometry_*() / *_polygons_*() / *_expolygons_*()
+           `-- ApiInternal::ExtrusionPropertyAccess::property_value()
 
    Registration describes payload layouts. Property access edits an extrusion.
    Neither operation transfers the owning host or extrusion to the caller.
@@ -281,6 +289,144 @@ const void *extrusion_property_bytes(const extrusion_entity_handle *entity,
         return nullptr;
     return Slic3r::ApiInternal::ExtrusionPropertyAccess::property_bytes(
         *Slic3r::to_extrusion(entity), data_id, byte_size_out);
+}
+
+property_data_id extrusion_property_store_polygons(extrusion_entity_handle *entity,
+                                                   extrusion_property_type owner_type,
+                                                   property_data_id *field,
+                                                   const uint32_t *keys,
+                                                   const polygon_collection_handle *const *values,
+                                                   uint32_t count)
+{
+    using Access = Slic3r::ApiInternal::ExtrusionPropertyAccess;
+    if (entity == nullptr || !Access::valid_property_field(*Slic3r::to_extrusion(entity), owner_type, field))
+        return PROPERTY_DATA_ID_INVALID;
+    return Access::store_property_value(*Slic3r::to_extrusion(entity), owner_type, field,
+        Slic3r::PropertyResource::copy_polygons(keys, reinterpret_cast<const Slic3r::Polygons *const *>(values), count));
+}
+
+property_data_id extrusion_property_store_polygons_move(extrusion_entity_handle *entity,
+                                                        extrusion_property_type owner_type,
+                                                        property_data_id *field,
+                                                        const uint32_t *keys,
+                                                        polygon_collection_handle *const *values,
+                                                        uint32_t count)
+{
+    using Access = Slic3r::ApiInternal::ExtrusionPropertyAccess;
+    // The field is checked before the sources are moved, so a rejected call moves nothing.
+    if (entity == nullptr || !Access::valid_property_field(*Slic3r::to_extrusion(entity), owner_type, field))
+        return PROPERTY_DATA_ID_INVALID;
+    return Access::store_property_value(*Slic3r::to_extrusion(entity), owner_type, field,
+        Slic3r::PropertyResource::move_polygons(keys, reinterpret_cast<Slic3r::Polygons *const *>(values), count));
+}
+
+property_data_id extrusion_property_store_expolygons(extrusion_entity_handle *entity,
+                                                     extrusion_property_type owner_type,
+                                                     property_data_id *field,
+                                                     const uint32_t *keys,
+                                                     const expolygon_collection_handle *const *values,
+                                                     uint32_t count)
+{
+    using Access = Slic3r::ApiInternal::ExtrusionPropertyAccess;
+    if (entity == nullptr || !Access::valid_property_field(*Slic3r::to_extrusion(entity), owner_type, field))
+        return PROPERTY_DATA_ID_INVALID;
+    return Access::store_property_value(*Slic3r::to_extrusion(entity), owner_type, field,
+        Slic3r::PropertyResource::copy_expolygons(keys, reinterpret_cast<const Slic3r::ExPolygons *const *>(values), count));
+}
+
+property_data_id extrusion_property_store_expolygons_move(extrusion_entity_handle *entity,
+                                                          extrusion_property_type owner_type,
+                                                          property_data_id *field,
+                                                          const uint32_t *keys,
+                                                          expolygon_collection_handle *const *values,
+                                                          uint32_t count)
+{
+    using Access = Slic3r::ApiInternal::ExtrusionPropertyAccess;
+    if (entity == nullptr || !Access::valid_property_field(*Slic3r::to_extrusion(entity), owner_type, field))
+        return PROPERTY_DATA_ID_INVALID;
+    return Access::store_property_value(*Slic3r::to_extrusion(entity), owner_type, field,
+        Slic3r::PropertyResource::move_expolygons(keys, reinterpret_cast<Slic3r::ExPolygons *const *>(values), count));
+}
+
+property_data_id extrusion_property_store_polygon(extrusion_entity_handle *entity,
+                                                  extrusion_property_type owner_type,
+                                                  property_data_id *field,
+                                                  const polygon_handle *value)
+{
+    return entity == nullptr ? PROPERTY_DATA_ID_INVALID :
+        Slic3r::ApiInternal::ExtrusionPropertyAccess::store_property_value(*Slic3r::to_extrusion(entity), owner_type, field,
+            Slic3r::PropertyResource::copy_polygon(reinterpret_cast<const Slic3r::Polygon *>(value)));
+}
+
+property_data_id extrusion_property_store_expolygon(extrusion_entity_handle *entity,
+                                                    extrusion_property_type owner_type,
+                                                    property_data_id *field,
+                                                    const expolygon_handle *value)
+{
+    return entity == nullptr ? PROPERTY_DATA_ID_INVALID :
+        Slic3r::ApiInternal::ExtrusionPropertyAccess::store_property_value(*Slic3r::to_extrusion(entity), owner_type, field,
+            Slic3r::PropertyResource::copy_expolygon(reinterpret_cast<const Slic3r::ExPolygon *>(value)));
+}
+
+raw_property_data_kind extrusion_property_data_kind(const extrusion_entity_handle *entity, property_data_id data_id)
+{
+    const Slic3r::PropertyResource *value = entity == nullptr ? nullptr :
+        Slic3r::ApiInternal::ExtrusionPropertyAccess::property_value(*Slic3r::to_extrusion(entity), data_id);
+    return value == nullptr ? RAW_PROPERTY_DATA_NONE : value->kind();
+}
+
+uint32_t extrusion_property_geometry_count(const extrusion_entity_handle *entity, property_data_id data_id)
+{
+    const Slic3r::PropertyResource *value = entity == nullptr ? nullptr :
+        Slic3r::ApiInternal::ExtrusionPropertyAccess::property_value(*Slic3r::to_extrusion(entity), data_id);
+    return value == nullptr ? 0 : value->geometry_count();
+}
+
+uint32_t extrusion_property_geometry_key_at(const extrusion_entity_handle *entity, property_data_id data_id, uint32_t idx)
+{
+    const Slic3r::PropertyResource *value = entity == nullptr ? nullptr :
+        Slic3r::ApiInternal::ExtrusionPropertyAccess::property_value(*Slic3r::to_extrusion(entity), data_id);
+    return value == nullptr ? 0 : value->geometry_key_at(idx);
+}
+
+const polygon_collection_handle *extrusion_property_polygons_at(const extrusion_entity_handle *entity,
+                                                                property_data_id data_id,
+                                                                uint32_t idx)
+{
+    const Slic3r::PropertyResource *value = entity == nullptr ? nullptr :
+        Slic3r::ApiInternal::ExtrusionPropertyAccess::property_value(*Slic3r::to_extrusion(entity), data_id);
+    const Slic3r::PropertyResource::PolygonsById *map = value == nullptr ? nullptr : value->polygons();
+    return map == nullptr || idx >= map->size() ? nullptr :
+        reinterpret_cast<const polygon_collection_handle *>(&(*map)[idx].second);
+}
+
+const polygon_collection_handle *extrusion_property_polygons_find(const extrusion_entity_handle *entity,
+                                                                  property_data_id data_id,
+                                                                  uint32_t key)
+{
+    const Slic3r::PropertyResource *value = entity == nullptr ? nullptr :
+        Slic3r::ApiInternal::ExtrusionPropertyAccess::property_value(*Slic3r::to_extrusion(entity), data_id);
+    return value == nullptr ? nullptr : reinterpret_cast<const polygon_collection_handle *>(value->find_polygons(key));
+}
+
+const expolygon_collection_handle *extrusion_property_expolygons_at(const extrusion_entity_handle *entity,
+                                                                    property_data_id data_id,
+                                                                    uint32_t idx)
+{
+    const Slic3r::PropertyResource *value = entity == nullptr ? nullptr :
+        Slic3r::ApiInternal::ExtrusionPropertyAccess::property_value(*Slic3r::to_extrusion(entity), data_id);
+    const Slic3r::PropertyResource::ExPolygonsById *map = value == nullptr ? nullptr : value->expolygons();
+    return map == nullptr || idx >= map->size() ? nullptr :
+        reinterpret_cast<const expolygon_collection_handle *>(&(*map)[idx].second);
+}
+
+const expolygon_collection_handle *extrusion_property_expolygons_find(const extrusion_entity_handle *entity,
+                                                                      property_data_id data_id,
+                                                                      uint32_t key)
+{
+    const Slic3r::PropertyResource *value = entity == nullptr ? nullptr :
+        Slic3r::ApiInternal::ExtrusionPropertyAccess::property_value(*Slic3r::to_extrusion(entity), data_id);
+    return value == nullptr ? nullptr : reinterpret_cast<const expolygon_collection_handle *>(value->find_expolygons(key));
 }
 
 } // extern "C"

@@ -95,6 +95,14 @@ Representative direct calls (branches are not a timeline):
 
     plugin_property_bytes()
         `-- PluginPropertyContainer::property_bytes()
+
+    plugin_property_store_polygons() / *_move() / *_expolygons() / *_move()
+        |-- PluginPropertyContainer::valid_property_field() [before any move]
+        |-- PropertyResource::copy_*() / move_*()
+        `-- PluginPropertyContainer::store_property_value()
+
+    plugin_property_data_kind() / *_geometry_*() / *_polygons_*() / *_expolygons_*()
+        `-- PluginPropertyContainer::property_value()
 */
 
 // Borrow the island-owned perimeter collection without copying; null input returns null, without mutation or exceptions.
@@ -475,6 +483,131 @@ const void *plugin_property_bytes(const plugin_property_container_handle *me,
     if (byte_size_out != nullptr)
         *byte_size_out = 0;
     return me == nullptr ? nullptr : Slic3r::to_plugin_properties(me)->property_bytes(data_id, byte_size_out);
+}
+
+property_data_id plugin_property_store_polygons(plugin_property_container_handle *me,
+                                                plugin_property_type owner_type,
+                                                property_data_id *field,
+                                                const uint32_t *keys,
+                                                const polygon_collection_handle *const *values,
+                                                uint32_t count)
+{
+    if (me == nullptr || !Slic3r::to_plugin_properties(me)->valid_property_field(owner_type, field))
+        return PROPERTY_DATA_ID_INVALID;
+    return Slic3r::to_plugin_properties(me)->store_property_value(owner_type, field,
+        Slic3r::PropertyResource::copy_polygons(keys, reinterpret_cast<const Slic3r::Polygons *const *>(values), count));
+}
+
+property_data_id plugin_property_store_polygons_move(plugin_property_container_handle *me,
+                                                     plugin_property_type owner_type,
+                                                     property_data_id *field,
+                                                     const uint32_t *keys,
+                                                     polygon_collection_handle *const *values,
+                                                     uint32_t count)
+{
+    // The field is checked before the sources are moved, so a rejected call moves nothing.
+    if (me == nullptr || !Slic3r::to_plugin_properties(me)->valid_property_field(owner_type, field))
+        return PROPERTY_DATA_ID_INVALID;
+    return Slic3r::to_plugin_properties(me)->store_property_value(owner_type, field,
+        Slic3r::PropertyResource::move_polygons(keys, reinterpret_cast<Slic3r::Polygons *const *>(values), count));
+}
+
+property_data_id plugin_property_store_expolygons(plugin_property_container_handle *me,
+                                                  plugin_property_type owner_type,
+                                                  property_data_id *field,
+                                                  const uint32_t *keys,
+                                                  const expolygon_collection_handle *const *values,
+                                                  uint32_t count)
+{
+    if (me == nullptr || !Slic3r::to_plugin_properties(me)->valid_property_field(owner_type, field))
+        return PROPERTY_DATA_ID_INVALID;
+    return Slic3r::to_plugin_properties(me)->store_property_value(owner_type, field,
+        Slic3r::PropertyResource::copy_expolygons(keys, reinterpret_cast<const Slic3r::ExPolygons *const *>(values), count));
+}
+
+property_data_id plugin_property_store_expolygons_move(plugin_property_container_handle *me,
+                                                       plugin_property_type owner_type,
+                                                       property_data_id *field,
+                                                       const uint32_t *keys,
+                                                       expolygon_collection_handle *const *values,
+                                                       uint32_t count)
+{
+    if (me == nullptr || !Slic3r::to_plugin_properties(me)->valid_property_field(owner_type, field))
+        return PROPERTY_DATA_ID_INVALID;
+    return Slic3r::to_plugin_properties(me)->store_property_value(owner_type, field,
+        Slic3r::PropertyResource::move_expolygons(keys, reinterpret_cast<Slic3r::ExPolygons *const *>(values), count));
+}
+
+property_data_id plugin_property_store_polygon(plugin_property_container_handle *me,
+                                               plugin_property_type owner_type,
+                                               property_data_id *field,
+                                               const polygon_handle *value)
+{
+    return me == nullptr ? PROPERTY_DATA_ID_INVALID : Slic3r::to_plugin_properties(me)->store_property_value(owner_type, field,
+        Slic3r::PropertyResource::copy_polygon(reinterpret_cast<const Slic3r::Polygon *>(value)));
+}
+
+property_data_id plugin_property_store_expolygon(plugin_property_container_handle *me,
+                                                 plugin_property_type owner_type,
+                                                 property_data_id *field,
+                                                 const expolygon_handle *value)
+{
+    return me == nullptr ? PROPERTY_DATA_ID_INVALID : Slic3r::to_plugin_properties(me)->store_property_value(owner_type, field,
+        Slic3r::PropertyResource::copy_expolygon(reinterpret_cast<const Slic3r::ExPolygon *>(value)));
+}
+
+raw_property_data_kind plugin_property_data_kind(const plugin_property_container_handle *me, property_data_id data_id)
+{
+    const Slic3r::PropertyResource *value = me == nullptr ? nullptr : Slic3r::to_plugin_properties(me)->property_value(data_id);
+    return value == nullptr ? RAW_PROPERTY_DATA_NONE : value->kind();
+}
+
+uint32_t plugin_property_geometry_count(const plugin_property_container_handle *me, property_data_id data_id)
+{
+    const Slic3r::PropertyResource *value = me == nullptr ? nullptr : Slic3r::to_plugin_properties(me)->property_value(data_id);
+    return value == nullptr ? 0 : value->geometry_count();
+}
+
+uint32_t plugin_property_geometry_key_at(const plugin_property_container_handle *me, property_data_id data_id, uint32_t idx)
+{
+    const Slic3r::PropertyResource *value = me == nullptr ? nullptr : Slic3r::to_plugin_properties(me)->property_value(data_id);
+    return value == nullptr ? 0 : value->geometry_key_at(idx);
+}
+
+const polygon_collection_handle *plugin_property_polygons_at(const plugin_property_container_handle *me,
+                                                             property_data_id data_id,
+                                                             uint32_t idx)
+{
+    const Slic3r::PropertyResource *value = me == nullptr ? nullptr : Slic3r::to_plugin_properties(me)->property_value(data_id);
+    const Slic3r::PropertyResource::PolygonsById *map = value == nullptr ? nullptr : value->polygons();
+    return map == nullptr || idx >= map->size() ? nullptr :
+        reinterpret_cast<const polygon_collection_handle *>(&(*map)[idx].second);
+}
+
+const polygon_collection_handle *plugin_property_polygons_find(const plugin_property_container_handle *me,
+                                                               property_data_id data_id,
+                                                               uint32_t key)
+{
+    const Slic3r::PropertyResource *value = me == nullptr ? nullptr : Slic3r::to_plugin_properties(me)->property_value(data_id);
+    return value == nullptr ? nullptr : reinterpret_cast<const polygon_collection_handle *>(value->find_polygons(key));
+}
+
+const expolygon_collection_handle *plugin_property_expolygons_at(const plugin_property_container_handle *me,
+                                                                 property_data_id data_id,
+                                                                 uint32_t idx)
+{
+    const Slic3r::PropertyResource *value = me == nullptr ? nullptr : Slic3r::to_plugin_properties(me)->property_value(data_id);
+    const Slic3r::PropertyResource::ExPolygonsById *map = value == nullptr ? nullptr : value->expolygons();
+    return map == nullptr || idx >= map->size() ? nullptr :
+        reinterpret_cast<const expolygon_collection_handle *>(&(*map)[idx].second);
+}
+
+const expolygon_collection_handle *plugin_property_expolygons_find(const plugin_property_container_handle *me,
+                                                                   property_data_id data_id,
+                                                                   uint32_t key)
+{
+    const Slic3r::PropertyResource *value = me == nullptr ? nullptr : Slic3r::to_plugin_properties(me)->property_value(data_id);
+    return value == nullptr ? nullptr : reinterpret_cast<const expolygon_collection_handle *>(value->find_expolygons(key));
 }
 
 void plugin_property_copy_all(plugin_property_container_handle *dst, const plugin_property_container_handle *src)

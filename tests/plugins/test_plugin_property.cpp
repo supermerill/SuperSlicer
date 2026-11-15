@@ -1599,6 +1599,106 @@ TEST_CASE("Data-tree properties own variable-size data through their id fields",
     CHECK(std::string(static_cast<const char *>(bytes(copied, copied_label->text_id))) == dense);
 }
 
+// Geometry maps are sorted by key, read without copying, shared across splits, compared by value, and moved only on success.
+TEST_CASE("Data-tree properties store geometry maps by key",
+          "[plugins][properties][property-data]")
+{
+    struct AreaPayload { property_data_id areas_id; property_data_id contours_id; };
+    const slic3r_property_type type = SLIC3R_PROPERTY_TYPE_CUSTOM_BEGIN + 942;
+    const auto as_handle = [](const ExPolygons &value) { return reinterpret_cast<const expolygon_collection_handle *>(&value); };
+    const auto as_polygons_handle = [](const Polygons &value) { return reinterpret_cast<const polygon_collection_handle *>(&value); };
+    const ExPolygons left{rectangle_expolygon(0., 0., 5., 10.)};
+    const ExPolygons right{rectangle_expolygon(5., 0., 10., 10.)};
+    const Polygons contours{rectangle_expolygon(0., 0., 1., 1.).contour, rectangle_expolygon(2., 0., 3., 1.).contour};
+
+    Surface source(stPosInternal | stDensSparse, rectangle_expolygon(0., 0., 10., 10.));
+    plugin_property_container_handle *handle = property_view(source).mutable_handle();
+    AreaPayload *payload = static_cast<AreaPayload *>(
+        source.get_or_add_property_data_mutable(type, sizeof(AreaPayload), alignof(AreaPayload)));
+    REQUIRE(payload != nullptr);
+
+    // A collection without keys is stored under key 0 and read back without copying.
+    const expolygon_collection_handle *single = as_handle(left);
+    const property_data_id areas_id = plugin_property_store_expolygons(handle, type, &payload->areas_id, nullptr, &single, 1);
+    REQUIRE(areas_id != PROPERTY_DATA_ID_INVALID);
+    CHECK(plugin_property_data_kind(handle, areas_id) == RAW_PROPERTY_DATA_EXPOLYGONS);
+    CHECK(plugin_property_geometry_count(handle, areas_id) == 1);
+    CHECK(plugin_property_geometry_key_at(handle, areas_id, 0) == 0);
+    const expolygon_collection_handle *stored = plugin_property_expolygons_find(handle, areas_id, 0);
+    REQUIRE(stored != nullptr);
+    CHECK(stored != single);
+    CHECK(*reinterpret_cast<const ExPolygons *>(stored) == left);
+    CHECK(plugin_property_expolygons_at(handle, areas_id, 0) == stored);
+    CHECK(plugin_property_expolygons_find(handle, areas_id, 1) == nullptr);
+    CHECK(plugin_property_polygons_find(handle, areas_id, 0) == nullptr);
+    CHECK(plugin_property_bytes(handle, areas_id, nullptr) == nullptr);
+
+    // Keyed polygons are sorted by key. Duplicate keys and null values are rejected without changing the field.
+    const uint32_t keys[] = {7, 3};
+    const Polygons first_contour{contours.front()};
+    const polygon_collection_handle *pair[] = {as_polygons_handle(contours), as_polygons_handle(first_contour)};
+    const property_data_id contours_id = plugin_property_store_polygons(handle, type, &payload->contours_id, keys, pair, 2);
+    REQUIRE(contours_id != PROPERTY_DATA_ID_INVALID);
+    CHECK(plugin_property_data_kind(handle, contours_id) == RAW_PROPERTY_DATA_POLYGONS);
+    CHECK(plugin_property_geometry_key_at(handle, contours_id, 0) == 3);
+    CHECK(plugin_property_geometry_key_at(handle, contours_id, 1) == 7);
+    CHECK(plugin_property_geometry_key_at(handle, contours_id, 2) == 0);
+    CHECK(reinterpret_cast<const Polygons *>(plugin_property_polygons_find(handle, contours_id, 7))->size() == 2);
+    CHECK(reinterpret_cast<const Polygons *>(plugin_property_polygons_at(handle, contours_id, 0))->size() == 1);
+    const uint32_t repeated[] = {1, 1};
+    CHECK(plugin_property_store_polygons(handle, type, &payload->contours_id, repeated, pair, 2) == PROPERTY_DATA_ID_INVALID);
+    const polygon_collection_handle *missing[] = {nullptr};
+    CHECK(plugin_property_store_polygons(handle, type, &payload->contours_id, nullptr, missing, 1) == PROPERTY_DATA_ID_INVALID);
+    CHECK(payload->contours_id == contours_id);
+
+    // A split piece shares the collections. Equal geometry under different data ids merges, while different geometry does not.
+    Surface split(source, rectangle_expolygon(0., 0., 5., 10.));
+    plugin_property_container_handle *split_handle = property_view(split).mutable_handle();
+    CHECK(plugin_property_expolygons_find(split_handle, areas_id, 0) == stored);
+    Surface twin(stPosInternal | stDensSparse, rectangle_expolygon(5., 0., 10., 10.));
+    plugin_property_container_handle *twin_handle = property_view(twin).mutable_handle();
+    AreaPayload *twin_payload = static_cast<AreaPayload *>(
+        twin.get_or_add_property_data_mutable(type, sizeof(AreaPayload), alignof(AreaPayload)));
+    REQUIRE(twin_payload != nullptr);
+    REQUIRE(plugin_property_store_polygons(twin_handle, type, &twin_payload->contours_id, keys, pair, 2) != PROPERTY_DATA_ID_INVALID);
+    REQUIRE(plugin_property_store_expolygons(twin_handle, type, &twin_payload->areas_id, nullptr, &single, 1) != PROPERTY_DATA_ID_INVALID);
+    CHECK(twin_payload->areas_id != payload->areas_id);
+    CHECK(surfaces_could_merge(split, twin));
+    const expolygon_collection_handle *other = as_handle(right);
+    REQUIRE(plugin_property_store_expolygons(twin_handle, type, &twin_payload->areas_id, nullptr, &other, 1) != PROPERTY_DATA_ID_INVALID);
+    CHECK_FALSE(surfaces_could_merge(split, twin));
+
+    // A move empties its sources only when the call succeeds.
+    ExPolygons movable{rectangle_expolygon(0., 0., 2., 2.), rectangle_expolygon(3., 0., 4., 2.)};
+    expolygon_collection_handle *moved = reinterpret_cast<expolygon_collection_handle *>(&movable);
+    property_data_id outside = PROPERTY_DATA_ID_INVALID;
+    CHECK(plugin_property_store_expolygons_move(handle, type, &outside, nullptr, &moved, 1) == PROPERTY_DATA_ID_INVALID);
+    CHECK(movable.size() == 2);
+    const property_data_id moved_id = plugin_property_store_expolygons_move(handle, type, &payload->areas_id, nullptr, &moved, 1);
+    REQUIRE(moved_id != PROPERTY_DATA_ID_INVALID);
+    CHECK(movable.empty());
+    CHECK(reinterpret_cast<const ExPolygons *>(plugin_property_expolygons_find(handle, moved_id, 0))->size() == 2);
+    CHECK(plugin_property_expolygons_find(split_handle, areas_id, 0) == stored);
+
+    // A single element is stored as a one-element collection under key 0.
+    const property_data_id polygon_id = plugin_property_store_polygon(handle, type, &payload->contours_id,
+        reinterpret_cast<const polygon_handle *>(&contours.back()));
+    REQUIRE(polygon_id != PROPERTY_DATA_ID_INVALID);
+    const Polygons *one_polygon = reinterpret_cast<const Polygons *>(plugin_property_polygons_find(handle, polygon_id, 0));
+    REQUIRE(one_polygon != nullptr);
+    CHECK(*one_polygon == Polygons{contours.back()});
+    const property_data_id expolygon_id = plugin_property_store_expolygon(handle, type, &payload->areas_id,
+        reinterpret_cast<const expolygon_handle *>(&right.front()));
+    REQUIRE(expolygon_id != PROPERTY_DATA_ID_INVALID);
+    CHECK(*reinterpret_cast<const ExPolygons *>(plugin_property_expolygons_find(handle, expolygon_id, 0)) == right);
+    CHECK(plugin_property_store_expolygon(handle, type, &payload->areas_id, nullptr) == PROPERTY_DATA_ID_INVALID);
+    CHECK(payload->areas_id == expolygon_id);
+
+    REQUIRE(plugin_property_clear_data(handle, type, &payload->areas_id));
+    CHECK(plugin_property_data_kind(handle, expolygon_id) == RAW_PROPERTY_DATA_NONE);
+    CHECK(plugin_property_geometry_count(handle, expolygon_id) == 0);
+}
+
 TEST_CASE("Surface runtime ids track logical ownership across copy and move",
           "[plugins][properties][surface-id]")
 {

@@ -139,7 +139,7 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME"], 61)
         self.assertEqual(catalog["headers"]["slic3r_config_def.h"]["version"], [1, 7])
         self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [4, 0])
-        self.assertEqual(catalog["headers"]["slic3r_def.h"]["version"], [1, 6])
+        self.assertEqual(catalog["headers"]["slic3r_def.h"]["version"], [1, 8])
         self.assertEqual(namespace["PLUGIN_INITIALIZE"]._restype_, ctypes.c_int32)
         self.assertEqual(self.generator.ctype_expr("raw_plugin_log_level", set(), {}), "ctypes.c_int")
         self.assertIn("RawExclusiveGroupDef", namespace)
@@ -537,7 +537,7 @@ class AbiPackagingTests(unittest.TestCase):
         """Surface writes and object flow bindings declare the current data-tree API."""
         with tempfile.TemporaryDirectory() as directory:
             catalog, _catalog_path = self._write_catalog(Path(directory))
-            self.assertEqual(catalog.headers["slic3r_data_tree.h"]["version"], [5, 6])
+            self.assertEqual(catalog.headers["slic3r_data_tree.h"]["version"], [5, 7])
             self.assertIn("slic3r_data_tree.h", catalog.c_functions["layer_region_island_set_fill_surfaces"])
             for function in ("object_get_support_flow", "object_get_region_flow",
                               "object_get_support_flow_mm", "object_get_region_flow_mm",

@@ -12,9 +12,9 @@
 /* Implement physical extrusion attributes and their native property storage.
    Typed constructors adapt Flow values and command metadata to the C payloads.
    ExtrusionPropertyContainer owns payload slots and a PropertyResourceTable.
-   The table holds aligned data for payload fields, such as custom G-code text
-   and configuration. It is created on the first store or resource copy and kept
-   afterwards, so its id counter never restarts.
+   The table holds aligned byte buffers and geometry maps for payload fields,
+   such as custom G-code text and configuration. It is created on the first
+   store or resource copy and kept afterwards, so its id counter never restarts.
 
    Stored data is immutable. Copying a container copies the table, shares the
    data, and keeps the same ids. Removing a property releases the data of its
@@ -24,8 +24,9 @@
    and shares their stored data under new ids in that container.
 
        ExtrusionPropertyContainer::store_property_bytes()
-           |-- PropertyStorageSlot::field_offset() [field must lie inside the owner payload]
-           `-- PropertyResourceTable::store()
+           `-- store_property_value()
+               |-- PropertyStorageSlot::field_offset() [field must lie inside the owner payload]
+               `-- PropertyResourceTable::store()
 
        ExtrusionPropertyContainer::clear_property_data()
            |-- PropertyStorageSlot::field_offset() [field must lie inside the owner payload]
@@ -42,7 +43,7 @@
            |-- find_slot()
            `-- PropertyResourceTable::same_payload()
 
-   Returned payload and data pointers are borrowed from the container.
+   Returned payload, data, and resource pointers are borrowed from the container.
    Reacquire them after replacing their storage. Callers own synchronization
    for shared mutation.
 */
@@ -321,18 +322,36 @@ bool ExtrusionPropertyContainer::remove_property(extrusion_property_type type)
 property_data_id ExtrusionPropertyContainer::store_property_bytes(
     extrusion_property_type owner_type, property_data_id *field, const void *data, size_t byte_count, size_t alignment)
 {
-    if (owner_type == extrusion_property_type_invalid || alignment == 0 || (byte_count > 0 && data == nullptr))
+    if (alignment == 0 || (byte_count > 0 && data == nullptr))
         return PROPERTY_DATA_ID_INVALID;
+    return this->store_property_value(owner_type, field,
+                                      std::make_shared<const PropertyResource>(data, byte_count, alignment));
+}
+
+property_data_id ExtrusionPropertyContainer::store_property_value(
+    extrusion_property_type owner_type, property_data_id *field, std::shared_ptr<const PropertyResource> value)
+{
     const PropertySlot *slot = this->find_slot(owner_type);
     uint32_t offset = 0;
-    if (slot == nullptr || !slot->field_offset(field, offset))
+    if (value == nullptr || slot == nullptr || !slot->field_offset(field, offset))
         return PROPERTY_DATA_ID_INVALID;
-
-    std::shared_ptr<const PropertyResource> value = std::make_shared<const PropertyResource>(data, byte_count, alignment);
     if (!m_resources)
         m_resources = std::make_unique<PropertyResourceTable>();
     *field = m_resources->store(owner_type, offset, std::move(value));
     return *field;
+}
+
+bool ExtrusionPropertyContainer::valid_property_field(extrusion_property_type owner_type,
+                                                      const property_data_id *field) const
+{
+    const PropertySlot *slot = this->find_slot(owner_type);
+    uint32_t offset = 0;
+    return slot != nullptr && slot->field_offset(field, offset);
+}
+
+const PropertyResource *ExtrusionPropertyContainer::property_value(property_data_id data_id) const
+{
+    return m_resources ? m_resources->find(data_id) : nullptr;
 }
 
 bool ExtrusionPropertyContainer::clear_property_data(extrusion_property_type owner_type, property_data_id *field)
@@ -351,8 +370,8 @@ const void* ExtrusionPropertyContainer::property_bytes(property_data_id data_id,
 {
     if (byte_size_out != nullptr)
         *byte_size_out = 0;
-    const PropertyResource *value = m_resources ? m_resources->find(data_id) : nullptr;
-    if (value == nullptr)
+    const PropertyResource *value = this->property_value(data_id);
+    if (value == nullptr || value->kind() != RAW_PROPERTY_DATA_BYTES)
         return nullptr;
     if (byte_size_out != nullptr)
         *byte_size_out = uint32_t(value->byte_count());
@@ -441,6 +460,27 @@ const void *ExtrusionPropertyAccess::property_bytes(const ExtrusionPropertyConta
                                                     uint32_t *byte_size_out)
 {
     return container.property_bytes(data_id, byte_size_out);
+}
+
+property_data_id ExtrusionPropertyAccess::store_property_value(ExtrusionPropertyContainer &container,
+                                                               extrusion_property_type owner_type,
+                                                               property_data_id *field,
+                                                               std::shared_ptr<const PropertyResource> value)
+{
+    return container.store_property_value(owner_type, field, std::move(value));
+}
+
+const PropertyResource *ExtrusionPropertyAccess::property_value(const ExtrusionPropertyContainer &container,
+                                                                property_data_id data_id)
+{
+    return container.property_value(data_id);
+}
+
+bool ExtrusionPropertyAccess::valid_property_field(const ExtrusionPropertyContainer &container,
+                                                   extrusion_property_type owner_type,
+                                                   const property_data_id *field)
+{
+    return container.valid_property_field(owner_type, field);
 }
 
 } // namespace ApiInternal

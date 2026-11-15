@@ -12,9 +12,12 @@
 #include <new>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "Api/plugin/c/slic3r_def.h"
+#include "ExPolygon.hpp"
+#include "Polygon.hpp"
 
 namespace Slic3r {
 
@@ -29,8 +32,8 @@ public semantics, but they all need the same low-level machinery:
 - copy that buffer when the owning object is copied;
 - keep the numeric property id next to the bytes;
 - compare payloads when two objects may be merged;
-- keep the variable-size values that payload fields reference by
-  property_data_id (PropertyResourceTable).
+- store variable-size values (byte buffers or geometry maps) referenced by
+  payload fields via property_data_id (PropertyResourceTable).
 
 This file provides only that mechanical storage layer. It intentionally does
 not know whether a property means "overhang data", "dense infill priority" or
@@ -208,7 +211,8 @@ private:
 };
 
 /*
-One variable-size value referenced by an id field of a property payload.
+A variable-size value referenced by an id field in a property payload: a byte
+buffer, or a map from uint32_t keys to Polygons or ExPolygons.
 
 A resource never changes after construction. Storing a new value into a field
 creates a new resource. Copies of a container therefore share their resources,
@@ -217,21 +221,58 @@ and any number of threads may read one resource concurrently.
 class PropertyResource
 {
 public:
+    // Sorted by key, with unique keys.
+    using PolygonsById = std::vector<std::pair<uint32_t, Polygons>>;
+    using ExPolygonsById = std::vector<std::pair<uint32_t, ExPolygons>>;
+
     /*
     Copy byte_count bytes from data into a buffer aligned to at least alignment
     bytes (at least alignof(std::max_align_t)). Zero-fills the buffer when data
     is null.
     */
     PropertyResource(const void *data, size_t byte_count, size_t alignment) :
-        m_bytes(data, byte_count, alignment) {}
+        m_value(std::in_place_type<PropertyRawBuffer>, data, byte_count, alignment) {}
 
-    const void *data() const { return m_bytes.data(); }
-    size_t byte_count() const { return m_bytes.byte_count(); }
-    /* Return true when both resources have the same byte count and bytes, ignoring alignment. */
+    /*
+    Build a geometry map from count collections, keyed by keys (or 0 to
+    count - 1 when keys is null). Return nullptr without copying or moving
+    anything if values is null with count > 0, any values[i] is null, or a key
+    is duplicated. Copy variants copy each collection. Move variants move them
+    after validation, leaving every source empty on success (an allocation
+    exception during construction may leave some sources already moved).
+    */
+    static std::shared_ptr<const PropertyResource> copy_polygons(const uint32_t *keys, const Polygons *const *values, uint32_t count);
+    static std::shared_ptr<const PropertyResource> move_polygons(const uint32_t *keys, Polygons *const *values, uint32_t count);
+    static std::shared_ptr<const PropertyResource> copy_expolygons(const uint32_t *keys, const ExPolygons *const *values, uint32_t count);
+    static std::shared_ptr<const PropertyResource> move_expolygons(const uint32_t *keys, ExPolygons *const *values, uint32_t count);
+    /* Build a geometry map with one copied element under key 0, or return nullptr if value is null. */
+    static std::shared_ptr<const PropertyResource> copy_polygon(const Polygon *value);
+    static std::shared_ptr<const PropertyResource> copy_expolygon(const ExPolygon *value);
+
+    /* Move a pre-sorted map with unique keys into an immutable resource. */
+    explicit PropertyResource(PolygonsById polygons) : m_value(std::move(polygons)) {}
+    explicit PropertyResource(ExPolygonsById expolygons) : m_value(std::move(expolygons)) {}
+
+    /* Return RAW_PROPERTY_DATA_BYTES, RAW_PROPERTY_DATA_POLYGONS, or RAW_PROPERTY_DATA_EXPOLYGONS. */
+    raw_property_data_kind kind() const;
+    /* Bytes of a byte buffer; nullptr and 0 for a geometry map. */
+    const void *data() const;
+    size_t byte_count() const;
+    /* Return a borrowed pointer to the matching geometry map (valid for this resource's lifetime), or nullptr for another kind. */
+    const PolygonsById *polygons() const { return std::get_if<PolygonsById>(&m_value); }
+    const ExPolygonsById *expolygons() const { return std::get_if<ExPolygonsById>(&m_value); }
+    /* Number of collections in a geometry map, or 0 for a byte buffer. */
+    uint32_t geometry_count() const;
+    /* Key of the collection at idx in a geometry map, or 0 if idx >= geometry_count() (check geometry_count() first, as 0 is also a valid key). */
+    uint32_t geometry_key_at(uint32_t idx) const;
+    /* Return a borrowed pointer to the collection for key (valid for this resource's lifetime), or nullptr if absent or of another kind. */
+    const Polygons *find_polygons(uint32_t key) const;
+    const ExPolygons *find_expolygons(uint32_t key) const;
+    /* Return true when both resources have the same kind and equal contents (byte buffers ignore memory alignment). */
     bool same_value(const PropertyResource &rhs) const;
 
 private:
-    PropertyRawBuffer m_bytes;
+    std::variant<PropertyRawBuffer, PolygonsById, ExPolygonsById> m_value;
 };
 
 /*
