@@ -10,6 +10,9 @@
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPropertyKey.hpp"
+
+namespace slic3r_api { namespace BridgePreparation { struct PreparedRows; } }
 
 namespace slic3r_api { namespace Infill { namespace DefaultInfillGeneratorPlugin {
 
@@ -34,8 +37,9 @@ public:
     static DefaultInfillGenerator &instance(orchestrator_handle *orch);
 
 private:
-    // Register one immutable provider that creates a session for each Print.
+    // Bind the provider to the host and register the bridge row property used in discovery.
     DefaultInfillGenerator(orchestrator_handle *orch);
+    const PluginPropertyKey<BridgePreparation::PreparedRows> m_bridge_rows;
 
     const char *id_impl() const noexcept override;
     const char *name_impl() const noexcept override;

@@ -12,6 +12,9 @@
    can add peripheral rows outside the unsupported area. The experimental volume provider checks
    their actual lower contacts when selected. Preparation does not generate supports or change flow.
 
+   The rows of each prepared bridge are fitted here, within bridge_overlap and bridge_overlap_min
+   (BridgeRows.hpp), and stored on its surfaces as PreparedRows with their direction.
+
    The resulting surfaces carry BridgeSurfaceInfo and are called prepared bridges.
    The recipe pass tells infill generation to print them as separate parallel rows.
    A recipe is the set of pattern, flow and connection parameters passed to an
@@ -33,18 +36,19 @@
            |   |-- direction() [external bridges]
            |   |-- make_groups() [compatible external bridges]
            |   |-- expand_bridge() [uniform growth, then axial ends]
-           |   |-- append_prepared() [external geometry and metadata]
+           |   |-- fit_components() [rows of each component]
+           |   |-- append_prepared() [external geometry, metadata and rows]
            |   `-- prepare_internal()
            |       |-- direction() [detection, or perpendicular sparse fallback]
            |       |-- expand_bridge() [internal end expansion only]
-           |       `-- append_prepared() [internal classification and metadata]
+           |       |-- fit_components()
+           |       `-- append_prepared() [internal classification, metadata and rows]
            `-- set_region_island_fill_surfaces() [host callback, one collection at a time]
 
    The infill generator invokes the recipe modifier separately from the surface pass:
-       Recipe::modify() [set the direction and request separate rows]
-       |-- BridgeRows::pitch_range() [bound row spacing by overlap settings and nozzle size]
-       `-- BridgeRows::fit() [choose the row spacing and first-row position for the area]
-       validate_recipe() [after all modifiers, check direction, parallel rows and spacing]
+   Recipe::modify() [set the direction and request separate rows]
+   `-- BridgeRows::anchored() [carry stored row positions to the current outline]
+   validate_recipe() [after all modifiers, check the stored direction and row positions]
 
    Input surfaces stay unchanged while each worker builds output collections in
    its scratch storage. A failed island drops its private outputs and keeps its
@@ -88,6 +92,8 @@ const raw_used_config_key used_keys[]={
     {"bridge_precision",RAW_CO_FLOAT_OR_PERCENT,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE},
     {"bridge_type",RAW_CO_ENUM,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE},
     {"bridge_flow_ratio",RAW_CO_PERCENT,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE},
+    {"bridge_overlap",RAW_CO_PERCENT,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE},
+    {"bridge_overlap_min",RAW_CO_PERCENT,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE},
     {"internal_bridge_min_width",RAW_CO_FLOAT_OR_PERCENT,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE},
     {"internal_bridge_expansion",RAW_CO_BOOL,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE},
     {"fill_angle",RAW_CO_FLOAT,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE},
@@ -122,6 +128,11 @@ struct Candidate {
     StoredExPolygonCollection core;
 };
 struct InternalCandidate { size_t piece; StoredExPolygonCollection core; };
+// The bridge flow spacing of a region and the pitch range of its rows, as the recipe pass gives them to the pattern.
+// A spacing that is not positive leaves the rows unfitted.
+struct RowsInputs { double spacing; BridgeRows::PitchRange range; };
+// One component of a prepared bridge and the rows fitted to it, if found.
+struct PreparedComponent { StoredExPolygonCollection area; BridgeRows::Fit fit; PreparedRows rows; };
 // Stop debug builds on a broken invariant of this plugin, then refuse the island
 // like any other failed check so that it keeps its input surfaces.
 [[noreturn]] void internal_error(const char *message)
@@ -134,7 +145,7 @@ struct InternalCandidate { size_t piece; StoredExPolygonCollection core; };
 // the caller then drops the island's private outputs, so it keeps its input surfaces.
 void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation &ctx, storage_handle *storage,
     const LayerIsland &island, uint32_t layer_idx, uint32_t island_idx,
-    std::vector<Destination> &outputs, PluginCall run_ctx);
+    std::vector<Destination> &outputs, PluginCall run_ctx, const PluginPropertyKey<PreparedRows> &rows_key);
 // Return a printing direction in [0, PI) radians and report whether bridge_angle
 // supplied an enabled user override. Otherwise detect it from scaled core/lower
 // geometry. If detection fails, external bridges follow their layer's fill
@@ -145,15 +156,22 @@ double direction(orchestrator_handle *orch, const Config &print_config, const La
     const ExPolygonCollection &core, const ExPolygonCollection &lower, uint32_t layer_idx, bool &from_user,
     const Config &fallback, uint32_t fallback_layer, PluginCall run_ctx, bool external);
 // Copy the source surface's data onto the extended area, store its chosen angle
-// and mark it with BridgeSurfaceInfo. Borrow the worker call for the metadata
-// copy. A failed angle or type write throws before the bridge info is stored.
+// and mark it with BridgeSurfaceInfo, and with the component's rows when they were found.
+// Borrow the worker call for the copy. A failed angle or type write throws before publication.
 void append_prepared(const run_ctx_surface_generation &ctx, Destination &destination, const Piece &source,
-    const ExPolygonCollection &areas, double angle, const BridgeSurfaceInfo &info, PluginCall run_ctx);
+    const PreparedComponent &component, double angle, const BridgeSurfaceInfo &info, const PluginPropertyKey<PreparedRows> &rows_key,
+    PluginCall run_ctx);
 // Group nearby bridges before they take area from the surrounding infill. Each
 // member must match the group's representative, not just its immediate neighbor.
 std::vector<std::vector<size_t>> make_groups(storage_handle *storage,const std::vector<Candidate> &candidates,
     const std::vector<Piece> &pieces,const ExPolygonCollection &lower,const ExPolygonCollection &internal_cores,
     PluginCall run_ctx);
+// The bridge flow spacing and row pitch range of region.
+RowsInputs rows_inputs(const LayerRegion &region);
+// Copy each component into worker storage and fit its rows along angle.
+// Check cancellation before starting each component.
+std::vector<PreparedComponent> fit_components(storage_handle *storage, const RowsInputs &inputs, const ExPolygonCollection &areas,
+    double angle, CancellationToken stop);
 // Find wide enough first solid covers before either bridge family claims anchors.
 // Their cores must not become receivers for neighboring external bridges.
 std::vector<InternalCandidate> internal_candidates(storage_handle *storage,const std::vector<Piece> &pieces,const ExPolygonCollection &sparse);
@@ -166,13 +184,14 @@ void prepare_internal(orchestrator_handle *orch,const run_ctx_surface_generation
     const LayerIsland &island,uint32_t layer_idx,uint32_t island_idx,const std::vector<Piece> &pieces,
     const std::vector<InternalCandidate> &candidates,const ExPolygonCollection &sparse,const ExPolygonCollection &lower,size_t first_destination,
     std::vector<Destination> &outputs,std::map<const layer_region_handle *,StoredExPolygonCollection> &claimed,
-    PluginCall run_ctx);
+    PluginCall run_ctx, const PluginPropertyKey<PreparedRows> &rows_key);
 
 class Preparation final : public PluginPipeline<pipeline_surface_generation_payload, EmptySession> {
 public:
-    // Bind this process-held provider to the loader's long-lived host.
-    explicit Preparation(orchestrator_handle *orch) : PluginPipeline(orch) {}
+    // Bind to the loader's long-lived host and register the row property before workers run.
+    explicit Preparation(orchestrator_handle *orch) : PluginPipeline(orch), m_rows(prepared_rows_key(orch)) {}
 private:
+    const PluginPropertyKey<PreparedRows> m_rows;
     // Give activation and diagnostics a stable surface-provider id.
     const char *id_impl() const noexcept override { return "surface.bridge_preparation"; }
     // Name the bridge-area pass in the plugin UI.
@@ -210,8 +229,8 @@ private:
 
 class Recipe final : public InfillRecipeModifier {
 public:
-    // Bind the recipe provider to the same long-lived host as preparation.
-    explicit Recipe(orchestrator_handle *orch) : InfillRecipeModifier(orch) {}
+    // Bind to the same host as preparation and obtain its row property key.
+    explicit Recipe(orchestrator_handle *orch) : InfillRecipeModifier(orch), m_rows(prepared_rows_key(orch)) {}
 private:
     // Identify the recipe member of the shared activation group.
     const char *id_impl() const noexcept override { return "infill.recipe.bridge_preparation"; }
@@ -223,18 +242,12 @@ private:
     const char *const *dependencies_impl() const noexcept override { return recipe_dependencies; }
     // Place the modifier in the normal recipe chain; final validation follows all modifiers.
     int32_t priority_impl() const noexcept override { return 20; }
-    // Return the key count, or also fill a caller-sized buffer with the overlap settings that bound the row pitch.
-    int32_t used_config_keys(raw_used_config_key *keys) const noexcept override {
-        if (keys!=nullptr) {
-            keys[0]={"bridge_overlap",RAW_CO_PERCENT,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE};
-            keys[1]={"bridge_overlap_min",RAW_CO_PERCENT,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE};
-        }
-        return 2;
-    }
-    // Set the angle and disconnect the rows of a marked bridge. Fit their pitch
-    // and phase when possible, using temporary geometry in the call's storage.
+    // Disconnect the rows of a marked bridge and use their stored pitch and positions if present.
     // Leave unmarked surfaces unchanged and return nonzero to continue.
-    int32_t modify(PluginCall call, const run_ctx_infill_surface_recipe_modifier &recipe) const override;
+    int32_t modify(PluginCall, const run_ctx_infill_surface_recipe_modifier &recipe) const override;
+
+    // The rows that preparation stores on the surfaces.
+    const PluginPropertyKey<PreparedRows> m_rows;
 };
 
 void Preparation::initialize_impl() const
@@ -290,7 +303,7 @@ void Preparation::prepare_object(PluginCall run_ctx, const run_ctx_surface_gener
             run_ctx.throw_if_cancelled();
             const size_t first_output=outputs.size();
             try {
-                prepare_island(m_orchestrator,*ctx,scratch,layer.island(island_idx),layer_idx,island_idx,outputs,run_ctx);
+                prepare_island(m_orchestrator,*ctx,scratch,layer.island(island_idx),layer_idx,island_idx,outputs,run_ctx,m_rows);
             } catch (const PluginCancelled &) {
                 throw;
             } catch (const std::exception &error) {
@@ -315,7 +328,7 @@ void Preparation::prepare_object(PluginCall run_ctx, const run_ctx_surface_gener
 
 void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation &ctx, storage_handle *storage,
     const LayerIsland &island, uint32_t layer_idx, uint32_t island_idx,
-    std::vector<Destination> &outputs, PluginCall run_ctx)
+    std::vector<Destination> &outputs, PluginCall run_ctx, const PluginPropertyKey<PreparedRows> &rows_key)
 {
     bool has_bridges=false;
     for (uint32_t idx=0; idx<island.region_island_count(); ++idx)
@@ -417,6 +430,7 @@ void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation 
         domain=unite(storage,domain.readonly());
         StoredExPolygonCollection expanded=expand_bridge(storage,core.readonly(),domain.readonly(),candidate.angle,
             candidate.margins.axial,candidate.margins.uniform,CancellationToken(run_ctx));
+        const std::vector<PreparedComponent> components=fit_components(storage,rows_inputs(source.region),expanded.readonly(),candidate.angle,CancellationToken(run_ctx));
         StoredExPolygonCollection added=subtract(storage,expanded.readonly(),core.readonly());
         // Do not store a second polygon in the bridge property. Added anchors must
         // lie above lower slices, so subtracting those slices recovers the original area.
@@ -453,10 +467,11 @@ void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation 
         info.policy_signature=(1469598103934665603ull^uint64_t(candidate.margins.axial))*1099511628211ull;
         info.policy_signature=(info.policy_signature^uint64_t(candidate.margins.uniform))*1099511628211ull;
         info.angle_from_user=candidate.from_user; info.extension_requested=candidate.margins.axial>0 || candidate.margins.uniform>0;
-        append_prepared(ctx,outputs[destination],source,expanded.readonly(),candidate.angle,info,run_ctx);
+        for (const PreparedComponent &component : components)
+            append_prepared(ctx,outputs[destination],source,component,candidate.angle,info,rows_key,run_ctx);
     }
     prepare_internal(orch,ctx,storage,island,layer_idx,island_idx,pieces,internals,sparse.readonly(),lower.readonly(),
-        first_destination,outputs,claimed,run_ctx);
+        first_destination,outputs,claimed,run_ctx,rows_key);
     for (const Piece &piece : pieces) {
         if (piece.source.type()==bridge_type) continue;
         StoredExPolygonCollection remaining=piece.area.readonly().clone(storage);
@@ -620,16 +635,46 @@ double direction(orchestrator_handle *orch, const Config &print_config, const La
 }
 
 void append_prepared(const run_ctx_surface_generation &ctx, Destination &destination, const Piece &source,
-    const ExPolygonCollection &areas, double angle, const BridgeSurfaceInfo &info, PluginCall run_ctx)
+    const PreparedComponent &component, double angle, const BridgeSurfaceInfo &info, const PluginPropertyKey<PreparedRows> &rows_key,
+    PluginCall run_ctx)
 {
     const uint32_t start=destination.output.size();
-    ctx.append_surface_like(run_ctx.context(), destination.output.mutable_handle(),source.source.handle(),areas.handle());
+    ctx.append_surface_like(run_ctx.context(),destination.output.mutable_handle(),source.source.handle(),component.area.readonly().handle());
     for (uint32_t idx=start; idx<destination.output.size(); ++idx) {
         if (info.core_rule==2 && !destination.output.set_type(idx,source.source.type()|RAW_SURFACE_TYPE_MOD_BRIDGE))
             internal_error("The internal bridge classification could not be stored.");
         if (!destination.output.set_bridge_angle(idx,angle)) internal_error("The prepared bridge angle could not be stored.");
         destination.output.mutable_at(idx).get_or_add(BridgeSurfaceInfo::key)=info;
+        if (component.fit.found()) destination.output.mutable_at(idx).get_or_add(rows_key)=component.rows;
     }
+}
+
+RowsInputs rows_inputs(const LayerRegion &region)
+{
+    // What the recipe pass gives the pattern: the infill bridge flow of this region, and the overlap range of its rows.
+    RowsInputs inputs{layer_region_get_infill_bridge_flow_mm(region.handle(),RAW_EXTRUSION_ROLE_SOLID_INFILL).spacing,{}};
+    if (!(inputs.spacing>0.) || !std::isfinite(inputs.spacing)) {
+        inputs.spacing=0.;
+        return inputs;
+    }
+    const c_flow flow=layer_region_get_infill_bridge_flow(region.handle(),RAW_EXTRUSION_ROLE_SOLID_INFILL);
+    inputs.range=BridgeRows::pitch_range(region.print_region().config(),inputs.spacing,unscaled(flow.nozzle_diameter));
+    return inputs;
+}
+
+std::vector<PreparedComponent> fit_components(storage_handle *storage, const RowsInputs &inputs, const ExPolygonCollection &areas,
+    double angle, CancellationToken stop)
+{
+    std::vector<PreparedComponent> components;
+    for (const ExPolygon area : areas) {
+        stop.throw_if_cancelled();
+        PreparedComponent component{StoredExPolygonCollection(storage),BridgeRows::Fit{},PreparedRows{}};
+        component.area.push_back(area);
+        if (inputs.spacing>0.) component.fit=BridgeRows::fit(storage,area,angle,inputs.spacing,inputs.range);
+        if (component.fit.found()) component.rows={angle,component.fit.pitch,int64_t(BridgeRows::anchor(area,angle,component.fit))};
+        components.push_back(std::move(component));
+    }
+    return components;
 }
 
 StoredExPolygonCollection lower_sparse(storage_handle *storage,const LayerIsland &island,const std::vector<Destination> &outputs)
@@ -691,7 +736,7 @@ void prepare_internal(orchestrator_handle *orch,const run_ctx_surface_generation
     const LayerIsland &island,uint32_t layer_idx,uint32_t island_idx,const std::vector<Piece> &pieces,
     const std::vector<InternalCandidate> &candidates,const ExPolygonCollection &sparse,const ExPolygonCollection &lower,size_t first_destination,
     std::vector<Destination> &outputs,std::map<const layer_region_handle *,StoredExPolygonCollection> &claimed,
-    PluginCall run_ctx)
+    PluginCall run_ctx, const PluginPropertyKey<PreparedRows> &rows_key)
 {
     StoredExPolygonCollection full=subtract(storage,lower,sparse);
     for (const InternalCandidate &candidate : candidates) {
@@ -747,29 +792,34 @@ void prepare_internal(orchestrator_handle *orch,const run_ctx_surface_generation
             info.logical_key=(info.logical_key^value)*1099511628211ull;
         info.policy_signature=(uint64_t(extension)^uint64_t(scale_i(reach)))*1099511628211ull;
         info.angle_from_user=from_user;info.extension_requested=extension;
-        append_prepared(ctx,outputs[destination],piece,expanded.readonly(),angle,info,run_ctx);
+        for (const PreparedComponent &component : fit_components(storage,rows_inputs(piece.region),expanded.readonly(),angle,CancellationToken(run_ctx)))
+            append_prepared(ctx,outputs[destination],piece,component,angle,info,rows_key,run_ctx);
     }
 }
 
-int32_t Recipe::modify(PluginCall call, const run_ctx_infill_surface_recipe_modifier &recipe) const
+int32_t Recipe::modify(PluginCall, const run_ctx_infill_surface_recipe_modifier &recipe) const
 {
     if (recipe.surface==nullptr || Surface(recipe.surface).get(BridgeSurfaceInfo::key)==nullptr) return 1;
     raw_infill_pattern_params &params=*recipe.params;
-    params.bridge_angle=surface_get_bridge_angle(recipe.surface);
+    const PreparedRows *rows=Surface(recipe.surface).get(m_rows);
+    params.bridge_angle=rows!=nullptr ? rows->angle : surface_get_bridge_angle(recipe.surface);
     params.connection=C_INFILL_CONNECTION_NOT_CONNECTED;
     params.anchor_length=0.; params.anchor_length_max=0.; params.link_max_length=0;
     params.infill_flags &= ~C_INFILL_FLAG_CAN_ANGLE_CROSS;
     // Keep the nominal pitch and let the pattern choose the phase if no row fits.
-    if (recipe.primary_region==nullptr || !(params.spacing>0.)) return 1;
-    const BridgeRows::PitchRange range=BridgeRows::pitch_range(LayerRegion(recipe.primary_region).print_region().config(),
-        params.spacing,unscaled(params.flow.nozzle_diameter));
-    const BridgeRows::Fit fit=BridgeRows::fit(call.storage(),Surface(recipe.surface).expolygon(),params.bridge_angle,params.spacing,range);
+    if (rows==nullptr) return 1;
+    const BridgeRows::Fit fit=BridgeRows::anchored(Surface(recipe.surface).expolygon(),rows->angle,params.spacing,rows->pitch,rows->anchor);
     if (!fit.found()) return 1;
     params.density=float(params.spacing/fit.pitch);
     params.bridge_offset=fit.phase;
     params.infill_flags |= C_INFILL_FLAG_DONT_ADJUST;
     return 1;
 }
+}
+
+PluginPropertyKey<PreparedRows> prepared_rows_key(orchestrator_handle *orch)
+{
+    return PluginPropertyKey<PreparedRows>::register_dynamic(orch,"surface.bridge_preparation.rows",PREPARED_ROWS_PROPERTY_VERSION);
 }
 
 ExpansionMargins expansion_margins(const layer_region_handle *handle)
@@ -790,11 +840,13 @@ ExpansionMargins expansion_margins(const layer_region_handle *handle)
     return margins;
 }
 
-void validate_recipe(const surface_handle *surface, const raw_infill_pattern_params &params,
+void validate_recipe(const PluginPropertyKey<PreparedRows> &rows_key, const surface_handle *surface, const raw_infill_pattern_params &params,
     const char *pattern_id, const layer_region_handle *region)
 {
     if (surface==nullptr || Surface(surface).get(BridgeSurfaceInfo::key)==nullptr) return;
-    const double angle=surface_get_bridge_angle(surface);
+    // Stored rows fix the direction; otherwise it is the one preparation gave the surface.
+    const PreparedRows *rows=rows_key.get(Surface(surface));
+    const double angle=rows!=nullptr ? rows->angle : surface_get_bridge_angle(surface);
     if (pattern_id==nullptr || (std::strcmp(pattern_id,"rectilinear")!=0 && std::strcmp(pattern_id,"monotonic")!=0) ||
         !std::isfinite(params.bridge_angle) || angle<0. || std::abs(std::remainder(params.bridge_angle-angle,PI))>1e-9 ||
         params.connection!=C_INFILL_CONNECTION_NOT_CONNECTED || params.anchor_length!=0. || params.anchor_length_max!=0. ||
@@ -819,6 +871,12 @@ void validate_recipe(const surface_handle *surface, const raw_infill_pattern_par
         params.flow.nozzle_diameter!=transport.nozzle_diameter ||
         params.flow.mm3_per_mm!=transport.mm3_per_mm || params.flow.spacing_ratio!=transport.spacing_ratio)
         throw std::runtime_error("A final bridge recipe changed the prepared reference flow or spacing.");
+    if (rows==nullptr) return;
+    // The stored rows are printed as they are: a later modifier cannot respace or move them.
+    const BridgeRows::Fit fit=BridgeRows::anchored(Surface(surface).expolygon(),rows->angle,params.spacing,rows->pitch,rows->anchor);
+    if (!fit.found() || params.density!=float(params.spacing/fit.pitch) || params.bridge_offset!=fit.phase ||
+        (params.infill_flags&C_INFILL_FLAG_DONT_ADJUST)==0)
+        throw std::runtime_error("A final bridge recipe no longer places the rows stored by preparation.");
 }
 
 void register_surface(orchestrator_handle *orch)

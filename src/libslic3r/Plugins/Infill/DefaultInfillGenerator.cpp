@@ -491,7 +491,8 @@ Slic3r::ExPolygons make_no_overlap_areas(const Slic3r::LayerSliceIsland &island,
     return result;
 }
 
-SurfaceInfillRecipe make_surface_recipe(const run_ctx_generate_infill &ctx,
+SurfaceInfillRecipe make_surface_recipe(const PluginPropertyKey<BridgePreparation::PreparedRows> &bridge_rows,
+                                        const run_ctx_generate_infill &ctx,
                                         const Slic3r::Print &print,
                                         const Slic3r::PrintObject &object,
                                         const Slic3r::Layer &layer,
@@ -618,8 +619,8 @@ SurfaceInfillRecipe make_surface_recipe(const run_ctx_generate_infill &ctx,
         call.throw_if_cancelled();
     }
 
-    // A late modifier cannot silently replace the prepared bridge's directional contract.
-    BridgePreparation::validate_recipe(reinterpret_cast<const surface_handle *>(&surface),recipe.raw,
+    // Reject edits that would move stored rows or change how the prepared bridge is printed.
+    BridgePreparation::validate_recipe(bridge_rows,reinterpret_cast<const surface_handle *>(&surface),recipe.raw,
         ctx.pattern_plugin_id==nullptr ? nullptr : ctx.pattern_plugin_id(&ctx,recipe.raw.pattern_id),
         reinterpret_cast<const layer_region_handle *>(&region));
 
@@ -816,13 +817,16 @@ void DefaultInfillGenerator::initialize_impl() const
     register_infill_pattern_rules(m_orchestrator);
 }
 
-DefaultInfillGenerator::DefaultInfillGenerator(orchestrator_handle *orch) : PluginPipeline(orch) {}
+DefaultInfillGenerator::DefaultInfillGenerator(orchestrator_handle *orch)
+    : PluginPipeline(orch), m_bridge_rows(BridgePreparation::prepared_rows_key(orch)) {}
 
 // Discover one object's groups and report their borrowed assignments before setup returns.
-static void discover_object(PluginCall call, const run_ctx_generate_infill &record,
+static void discover_object(const PluginPropertyKey<BridgePreparation::PreparedRows> &bridge_rows,
+                            PluginCall call, const run_ctx_generate_infill &record,
                             DefaultInfillObjectWork &cache, PluginCallProgress &progress);
 
-static void discover_object(PluginCall call, const run_ctx_generate_infill &record,
+static void discover_object(const PluginPropertyKey<BridgePreparation::PreparedRows> &bridge_rows,
+                            PluginCall call, const run_ctx_generate_infill &record,
                             DefaultInfillObjectWork &work_cache, PluginCallProgress &progress)
 {
     call.throw_if_cancelled();
@@ -853,7 +857,7 @@ static void discover_object(PluginCall call, const run_ctx_generate_infill &reco
                         continue;
 
                     SurfaceInfillRecipe recipe =
-                        make_surface_recipe(*ctx, print, object, layer, island, region_island, *region, surface, call);
+                        make_surface_recipe(bridge_rows, *ctx, print, object, layer, island, region_island, *region, surface, call);
                     if (recipe.raw.pattern_id == INFILL_PATTERN_RUNTIME_ID_INVALID || recipe.raw.density <= 0.f)
                         continue;
 
@@ -928,7 +932,7 @@ std::unique_ptr<DefaultInfillSession> DefaultInfillGenerator::pipeline_setup(
     session->progress.set_phase_format(PluginCallProgress::DefaultPhase, "Generating infill: %u / %u surfaces");
     session->objects.resize(payload.count);
     for (uint32_t index = 0; index < payload.count; ++index)
-        discover_object(call, payload.objects[index], session->objects[index], session->progress);
+        discover_object(m_bridge_rows, call, payload.objects[index], session->objects[index], session->progress);
     return session;
 }
 
