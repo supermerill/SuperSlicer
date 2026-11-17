@@ -40,10 +40,11 @@
            |       `-- append_prepared() [internal classification and metadata]
            `-- set_region_island_fill_surfaces() [host callback, one collection at a time]
 
-   Recipe::modify() sets the direction and requests separate rows. It runs as
-   an infill-recipe modifier, not as a call from the surface pass. The infill
-   generator calls validate_recipe() after every modifier has run, so a later
-   modifier cannot silently replace the prepared direction or parallel rows.
+   The infill generator invokes the recipe modifier separately from the surface pass:
+       Recipe::modify() [set the direction and request separate rows]
+       |-- BridgeRows::pitch_range() [bound row spacing by overlap settings and nozzle size]
+       `-- BridgeRows::fit() [choose the row spacing and first-row position for the area]
+       validate_recipe() [after all modifiers, check direction, parallel rows and spacing]
 
    Input surfaces stay unchanged while each worker builds output collections in
    its scratch storage. A failed island drops its private outputs and keeps its
@@ -56,6 +57,7 @@
 #include "BridgePreparation.hpp"
 #include "libslic3r/Api/plugin/cpp/InfillRecipeModifier.hpp"
 #include "BridgeGeometry.hpp"
+#include "BridgeRows.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -221,7 +223,17 @@ private:
     const char *const *dependencies_impl() const noexcept override { return recipe_dependencies; }
     // Place the modifier in the normal recipe chain; final validation follows all modifiers.
     int32_t priority_impl() const noexcept override { return 20; }
-    // Use the chosen angle and disconnected rows for a marked bridge.
+    // Return the key count, or also fill a caller-sized buffer with the overlap settings that bound the row pitch.
+    int32_t used_config_keys(raw_used_config_key *keys) const noexcept override {
+        if (keys!=nullptr) {
+            keys[0]={"bridge_overlap",RAW_CO_PERCENT,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE};
+            keys[1]={"bridge_overlap_min",RAW_CO_PERCENT,RAW_CONTAINER_TYPE_NONE,RAW_PRESET_TYPE_NONE};
+        }
+        return 2;
+    }
+    // Set the angle and disconnect the rows of a marked bridge. Fit their pitch
+    // and phase when possible, using temporary geometry in the call's storage.
+    // Leave unmarked surfaces unchanged and return nonzero to continue.
     int32_t modify(PluginCall call, const run_ctx_infill_surface_recipe_modifier &recipe) const override;
 };
 
@@ -739,7 +751,7 @@ void prepare_internal(orchestrator_handle *orch,const run_ctx_surface_generation
     }
 }
 
-int32_t Recipe::modify(PluginCall, const run_ctx_infill_surface_recipe_modifier &recipe) const
+int32_t Recipe::modify(PluginCall call, const run_ctx_infill_surface_recipe_modifier &recipe) const
 {
     if (recipe.surface==nullptr || Surface(recipe.surface).get(BridgeSurfaceInfo::key)==nullptr) return 1;
     raw_infill_pattern_params &params=*recipe.params;
@@ -747,6 +759,15 @@ int32_t Recipe::modify(PluginCall, const run_ctx_infill_surface_recipe_modifier 
     params.connection=C_INFILL_CONNECTION_NOT_CONNECTED;
     params.anchor_length=0.; params.anchor_length_max=0.; params.link_max_length=0;
     params.infill_flags &= ~C_INFILL_FLAG_CAN_ANGLE_CROSS;
+    // Keep the nominal pitch and let the pattern choose the phase if no row fits.
+    if (recipe.primary_region==nullptr || !(params.spacing>0.)) return 1;
+    const BridgeRows::PitchRange range=BridgeRows::pitch_range(LayerRegion(recipe.primary_region).print_region().config(),
+        params.spacing,unscaled(params.flow.nozzle_diameter));
+    const BridgeRows::Fit fit=BridgeRows::fit(call.storage(),Surface(recipe.surface).expolygon(),params.bridge_angle,params.spacing,range);
+    if (!fit.found()) return 1;
+    params.density=float(params.spacing/fit.pitch);
+    params.bridge_offset=fit.phase;
+    params.infill_flags |= C_INFILL_FLAG_DONT_ADJUST;
     return 1;
 }
 }
@@ -784,7 +805,13 @@ void validate_recipe(const surface_handle *surface, const raw_infill_pattern_par
     const c_flow transport=layer_region_get_infill_bridge_flow(region,RAW_EXTRUSION_ROLE_SOLID_INFILL);
     const extruder_index_t tool=layer_region_get_role_extruder(region,RAW_EXTRUSION_ROLE_SOLID_INFILL);
     const bool internal=Surface(surface).get(BridgeSurfaceInfo::key)->core_rule==2;
-    if (!params.flow.is_bridge || params.flow_mult!=1.f || params.density!=1.f ||
+    // The recipe pass may space the rows within the overlap settings and place them with bridge_offset.
+    const BridgeRows::PitchRange range=BridgeRows::pitch_range(LayerRegion(region).print_region().config(),reference.spacing,
+        unscaled(transport.nozzle_diameter));
+    const double pitch=params.density>0.f ? params.spacing/double(params.density) : 0.;
+    const bool spaced=params.density==1.f ||
+        (pitch>=range.minimum*(1.-1e-6) && pitch<=range.maximum*(1.+1e-6) && params.bridge_offset>=0);
+    if (!params.flow.is_bridge || params.flow_mult!=1.f || !spaced ||
         params.extrusion_role!=(internal ? RAW_EXTRUSION_ROLE_INTERNAL_BRIDGE_INFILL : RAW_EXTRUSION_ROLE_BRIDGE_INFILL) || params.surface_type!=surface_get_type(surface) ||
         tool==EXTRUDER_ID_UNKNOWN || params.extruder!=uint16_t(tool+1) ||
         params.flow.spacing!=scale_i(reference.spacing) || std::abs(params.spacing-reference.spacing)>1e-7 ||

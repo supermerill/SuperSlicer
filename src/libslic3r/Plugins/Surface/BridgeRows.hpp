@@ -1,0 +1,43 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Remi @supermerill
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+#ifndef slic3r_BridgeRows_hpp_
+#define slic3r_BridgeRows_hpp_
+/* Choose the pitch and the phase of the rows of a full-density bridge so that they cover its area best.
+   BridgePreparation.cpp calls it from its recipe modifier; the rectilinear patterns then place the rows.
+
+   A row is one straight bridge thread. The pitch is the distance between two rows; bridge_overlap and
+   bridge_overlap_min give its range as a density of the bridge flow spacing, and the nozzle diameter bounds it.
+   The phase is the distance from the side of the rotated bounding box of the area to the first row, the
+   recipe's bridge_offset. fit() reproduces how FillRectilinear keeps and extends rows, scores a row by the
+   area it covers, a band one pitch wide, and searches the pitch and phase in two passes.
+
+       const PitchRange range = pitch_range(config, recipe.spacing, unscaled(recipe.flow.nozzle_diameter));
+       const Fit best = fit(storage, area, recipe.bridge_angle, recipe.spacing, range);
+       if (best.found()) { recipe.density = float(recipe.spacing / best.pitch); recipe.bridge_offset = best.phase; }
+
+   Distances are in millimeters except the scaled phase; angles are in radians. Inputs stay unchanged and
+   temporary geometry belongs to the caller's storage. */
+#include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
+#include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
+namespace slic3r_api { namespace BridgeRows {
+// Allowed row pitches in millimeters, minimum <= maximum.
+struct PitchRange { double minimum = 0., maximum = 0.; };
+// The chosen rows: pitch in millimeters, scaled phase (-1 when no row fits), covered and overflowing area
+// in fractions of the bridge area.
+struct Fit {
+    double pitch = 0.;
+    coord_t phase = -1;
+    double coverage = 0., overflow = 0.;
+    // Report whether a valid row phase is available.
+    bool found() const { return phase >= 0; }
+};
+// Pitch range of a bridge flow spacing from the region's bridge_overlap (densest rows) and bridge_overlap_min
+// (sparsest rows); a minimum at or above the maximum density keeps the single bridge_overlap pitch. The pitch
+// stays between half and twice the nozzle diameter.
+PitchRange pitch_range(const Config &region_config, double spacing, double nozzle_diameter);
+// Search the pitch and phase of the rows along angle that cover area best: ten pitches by ten phases, then
+// five by five around the best with steps ten times finer. Equal coverages prefer less overflow, then the
+// densest pitch, then the smallest phase. No row reaching the area returns a Fit that is not found().
+Fit fit(storage_handle *storage, const ExPolygon &area, double angle, double spacing, const PitchRange &range);
+}}
+#endif
