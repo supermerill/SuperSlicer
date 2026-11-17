@@ -140,6 +140,7 @@ test_support_tree_family.cpp
     test_support_publication.cpp
     test_support_slab_placement.cpp
     test_support_contact_cones.cpp
+    test_support_contact_xy.cpp
     test_support_volume_constraints.cpp
     test_flat_area_layer_height.cpp
     test_nozzle_cleaning.cpp
