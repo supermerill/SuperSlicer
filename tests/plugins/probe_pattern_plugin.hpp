@@ -7,6 +7,8 @@
    recipe, in a sortable child group of the output. The tests drive it through the inline state below, which they must
    reset themselves when they start and finish:
    - pattern_setup_count counts the setup() calls; pattern_fail_setup makes setup() throw;
+   - pattern_observe_prepare and pattern_observe_fill borrow typed inputs for one callback;
+     install and clear them outside the step and synchronize observations of parallel fills;
    - pattern_fail_run makes run() throw after a partial write: 1 writes a group in a child of the output first, 2 writes
      a path directly on the output (which turns it into a leaf) first; pattern_wrote_before_failure tells that the
      partial write happened;
@@ -20,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -37,6 +40,8 @@ inline constexpr const char *probe_pattern_id = "test.pattern.probe";
 
 // State of the probe pattern, set by the tests.
 inline std::atomic<int> pattern_setup_count { 0 };
+inline std::function<void(const run_ctx_infill_pattern_init &)> pattern_observe_prepare;
+inline std::function<void(const run_ctx_infill_pattern &)> pattern_observe_fill;
 inline std::atomic<int> pattern_empty_batch_count { 0 };
 inline std::atomic<int> pattern_finish_count { 0 };
 inline std::atomic_bool pattern_fail_finish { false };
@@ -78,10 +83,12 @@ private:
     // Last of the patterns, so that it is never the fallback of an unknown id.
     int32_t priority_impl() const noexcept override { return 10000; }
 
-    // Count the call and throw when pattern_fail_setup is set.
+    // Count and observe the borrowed batch. Throw when pattern_fail_setup is set.
     void *prepare_pattern(slic3r_api::PluginCall, const run_ctx_infill_pattern_init &batch) const override
     {
         ++pattern_setup_count;
+        if (pattern_observe_prepare)
+            pattern_observe_prepare(batch);
         if (batch.print != nullptr && batch.objects == nullptr && batch.object_count == 0)
             ++pattern_empty_batch_count;
         if (pattern_fail_setup) {
@@ -114,10 +121,12 @@ private:
         --pattern_active_runs;
     }
 
-    // Write three lines into the output (after the rendezvous when asked), or cancel the print, or fail after
+    // Observe the borrowed input, then write three lines (after the rendezvous when asked), cancel, or fail after
     // a partial write as pattern_fail_run says.
     void fill(slic3r_api::PluginCall call, const run_ctx_infill_pattern &surface, const void *) const override
     {
+        if (pattern_observe_fill)
+            pattern_observe_fill(surface);
         storage_handle *storage = call.storage();
         if (surface.params == nullptr || surface.output == nullptr || storage == nullptr)
             return;
