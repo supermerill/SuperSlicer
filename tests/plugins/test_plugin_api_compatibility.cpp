@@ -335,7 +335,7 @@ TEST_CASE("Clipper 2.2 rejects 1.x and future minors", "[plugins][abi][clipper]"
     }
 }
 
-TEST_CASE("Volume API requires the typed-call major", "[plugins][abi][volume]")
+TEST_CASE("Volume API 3.0 includes NoTravel and rejects older majors and future minors", "[plugins][abi][volume]")
 {
     const std::vector<PluginApiRequirement> &host = host_plugin_api_contracts();
     const std::vector<PluginApiRequirement>::const_iterator volume = std::find_if(host.begin(), host.end(),
@@ -344,7 +344,7 @@ TEST_CASE("Volume API requires the typed-call major", "[plugins][abi][volume]")
     CHECK(volume->version.major == 3);
     CHECK(volume->version.minor == 0);
 
-    for (const char *version : {"1.0", "1.2", "1.65535", "2.0", "2.1", "2.2"}) {
+    for (const char *version : {"1.0", "1.2", "1.65535", "2.0", "2.1", "2.2", "2.3"}) {
         PluginPackageMetadata metadata;
         std::string error;
         parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
@@ -352,7 +352,7 @@ TEST_CASE("Volume API requires the typed-call major", "[plugins][abi][volume]")
         CHECK(metadata.compatibility.status == PluginApiCompatibilityStatus::Incompatible);
         CHECK(metadata.compatibility.message().find("slic3r_volume.h") != std::string::npos);
     }
-    // Admit the published major and minor, not a future minor.
+    // Admit the current major and minor, not a future minor.
     for (const char *version : {"3.0", "3.1"}) {
         PluginPackageMetadata current;
         std::string error;
