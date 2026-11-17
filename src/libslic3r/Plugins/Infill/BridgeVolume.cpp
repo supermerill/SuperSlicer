@@ -7,7 +7,8 @@
    Both providers consume surfaces marked with BridgeSurfaceInfo. An external
    bridge's original unsupported core is reconstructed by subtracting linked
    lower slices. An internal bridge uses its complete prepared area as its
-   working core. The chosen direction and source-surface identity connect each
+   working core. The direction stored with the prepared rows (PreparedRows), or the
+   surface's direction when none were stored, and the source-surface identity connect each
    generated row to this geometry and to its owning region's settings.
 
    The default surface model asks BridgeSurfaceVolume::Index for a mean volume
@@ -123,6 +124,7 @@ const char *dependencies[]={"surface.bridge_preparation","infill.recipe.bridge_p
 // External core is recovered by subtracting lower slices; an internal bridge
 // uses its whole prepared area because its void is inside the lower model.
 // uniform_core is its clipped uniform expansion before the additional end margin.
+// angle is the direction the recipe printed the rows in.
 struct SurfaceWork {
     Surface surface;
     LayerIsland island;
@@ -135,6 +137,7 @@ struct SurfaceWork {
     bool peripheral_rows;
     double layer_height;
     double bottom_z;
+    double angle;
 };
 // A bucket is an extrusion tree for one region-island and role. Keep its original
 // root beside the corrected copy; after replacement, output owns the old contents.
@@ -226,13 +229,15 @@ private:
 };
 class Finalizer final : public PluginPipeline<pipeline_finalize_slicing_payload, EmptySession> {
 public:
-    // Bind the process-held finalizer to the loader's long-lived host.
-    explicit Finalizer(orchestrator_handle *orch,bool surface) : PluginPipeline(orch),m_surface(surface) {}
+    // Bind to the loader's long-lived host and register the row key before finalization.
+    explicit Finalizer(orchestrator_handle *orch,bool surface)
+        : PluginPipeline(orch),m_surface(surface),m_rows(BridgePreparation::prepared_rows_key(orch)) {}
     // Describe the native model selector after registering this member. The host
     // owns its active choices, default, UI and dispatch; no model enum is defined here.
     void register_group() const;
 private:
     bool m_surface;
+    const PluginPropertyKey<BridgePreparation::PreparedRows> m_rows;
     // Keep each model independently activatable under its stable provider id.
     const char *id_impl() const noexcept override { return m_surface ? "bridge.finalize_surface_volume" : "bridge.finalize_volume"; }
     // Name the plugin's flow correction and end-contact checks in the UI.
@@ -435,7 +440,7 @@ void correct_leaf(MutableExtrusionEntity leaf,const EPropertyAttributes &attribu
     const double length=unscaled(norm(finish-start));
     if (length<=0.) throw std::runtime_error("A prepared bridge strand has zero length.");
     const double ux=(finish.x-start.x)/scale_d(length),uy=(finish.y-start.y)/scale_d(length);
-    const double angle=work.surface.bridge_angle();
+    const double angle=work.angle;
     if (!std::isfinite(angle) || angle<0.) throw std::runtime_error("A prepared bridge lost its canonical direction.");
     const coord_t fill_resolution=std::min(scale_i(width)/16,
         std::max(SCALED_EPSILON,scale_i(print_config.get("resolution_internal").get_float())));
@@ -772,7 +777,9 @@ void Finalizer::finalize_object(PluginCall run_ctx, const run_ctx_finalize_slici
                         input=mix(input,ctx->support_demand_computed);
                         if (ctx->support_demand_computed)
                             input=mix(input,geometry_key(ExPolygonCollection(ctx->get_requested_support_areas(island.handle()))));
-                        const double angle=surface.bridge_angle();
+                        // The recipe prints the stored rows in their own direction.
+                        const BridgePreparation::PreparedRows *rows=m_rows.get(surface);
+                        const double angle=rows!=nullptr ? rows->angle : surface.bridge_angle();
                         uint64_t bits=0;std::memcpy(&bits,&angle,sizeof(bits));input=mix(input,bits);
                         for (const char *key : {"min_layer_height","resolution_internal","bridge_volume_compensation_enabled","bridged_infill_uniform_margin"}) {
                             const bool regional=std::strcmp(key,"bridge_volume_compensation_enabled")==0 || std::strcmp(key,"bridged_infill_uniform_margin")==0;
@@ -791,7 +798,7 @@ void Finalizer::finalize_object(PluginCall run_ctx, const run_ctx_finalize_slici
                         input=mix(mix(input,uint64_t(margins.axial)),uint64_t(margins.uniform));
                         StoredExPolygonCollection uniform_core=expand_bridge(run_ctx.storage(),core.readonly(),prepared.readonly(),angle,0,margins.uniform,CancellationToken(run_ctx));
                         surfaces.emplace(surface.id(),SurfaceWork{surface,island,owner,std::move(core),std::move(uniform_core),input,floor,enabled,margins.uniform>0,
-                            layer_height,unscaled(layer.print_z()-layer.height())});affected=true;
+                            layer_height,unscaled(layer.print_z()-layer.height()),angle});affected=true;
                     } catch (const PluginCancelled &) {
                         throw;
                     } catch (const std::exception &error) {
