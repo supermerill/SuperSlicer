@@ -306,9 +306,9 @@ TEST_CASE("Package ABI rejects missing invalid and conflicting requirements", "[
     CHECK_FALSE(metadata.compatibility.message().empty());
 }
 
-TEST_CASE("Clipper 2.2 rejects 1.x packages and accepts earlier 2.x minors", "[plugins][abi][clipper]")
+TEST_CASE("Clipper 2.2 rejects 1.x and future minors", "[plugins][abi][clipper]")
 {
-    // The 2.x union takes a fill-rule argument; 2.1 adds configurable inward offsets and 2.2 adds native polygon operations.
+    // The 2.x union takes a fill rule. Version 2.2 includes native polygon operations and ring detours.
     const std::vector<PluginApiRequirement> &host = host_plugin_api_contracts();
     const std::vector<PluginApiRequirement>::const_iterator clipper = std::find_if(host.begin(), host.end(),
         [](const PluginApiRequirement &contract) { return contract.header == "slic3r_clipper.h"; });
@@ -324,13 +324,14 @@ TEST_CASE("Clipper 2.2 rejects 1.x packages and accepts earlier 2.x minors", "[p
         CHECK(metadata.compatibility.status == PluginApiCompatibilityStatus::Incompatible);
         CHECK(metadata.compatibility.message().find("slic3r_clipper.h") != std::string::npos);
     }
-    // Both the existing layout and the additive function extension are compatible.
-    for (const char *version : {"2.0", "2.1", "2.2", "2.3"}) {
+    // Earlier minors remain compatible; packages requiring new functions from future minors do not.
+    for (const char *version : {"2.0", "2.1", "2.2", "2.3", "2.4"}) {
         PluginPackageMetadata current;
         std::string error;
         REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
             plugin_types_abi + "slic3r_clipper.h=" + version + "\n", current, error));
-        CHECK(current.compatibility.compatible() == (std::string(version) != "2.3"));
+        const std::string required_version(version);
+        CHECK(current.compatibility.compatible() == (required_version != "2.3" && required_version != "2.4"));
     }
 }
 

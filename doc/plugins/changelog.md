@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Clipper 2.2 adds `clipper_detour_polyline_expolygons()` in C, C++ and
+  Python. It replaces stretches between crossings of a closed ring with
+  arcs along that ring, preserving the polyline endpoints.
+
 - Plugin types 7.0 and Orchestrator 6.0 require typed execution interfaces.
   The plugin vtable ends at `get_interface`; initialization no longer receives
   storage. Use C++ `initialize_impl()` or Python `initialize(self)` to register
