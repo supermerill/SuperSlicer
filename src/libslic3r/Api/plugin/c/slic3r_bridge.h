@@ -21,6 +21,9 @@
    Its flags distinguish an unfinished calculation from one that completed with
    an empty result. A support request alone is not evidence of printed material.
    These payload definitions do not themselves run any of those calculations.
+   Including this header declares the surface, volume and support-state contracts
+   through the function-like macros beside their protected declarations; keep it before
+   the package export header. The three payload sections evolve independently.
 
    The structs own no pointers or geometry and can be copied as fixed-size values.
    Initialize reserved fields to zero. Field names ending in _mm or _mm2 use
@@ -29,28 +32,16 @@
 */
 #include "slic3r_extrusion_property.h"
 
-/* Correction was calculated for this piece; its flow may already fit unchanged. */
-#define BRIDGE_CORRECTION_APPLIED 1u
-/* No reliable correction could be calculated; keep the incoming flow and dimensions. */
-#define BRIDGE_CORRECTION_KEPT_NOMINAL_UNKNOWN 2u
-/* The chosen cross section fits the measured gap within geometry/flow precision. */
-#define BRIDGE_CONFIDENCE_CERTIFIED 1u
-/* Even the minimum printable thread height exceeds the gap; overlap remains. */
-#define BRIDGE_CONFIDENCE_FLOOR_LIMITED 2u
-/* A fit cannot be guaranteed; keep the original flow without claiming that it fits. */
-#define BRIDGE_CONFIDENCE_UNKNOWN 3u
-/* Fits a mean volume budget inferred from surfaces and infill densities, not a
-   measured local gap. available_height_mm is the equivalent total free height. */
-#define BRIDGE_CONFIDENCE_DENSITY_ESTIMATE 4u
-/* The printable height floor exceeds that estimated volume budget. */
-#define BRIDGE_CONFIDENCE_DENSITY_FLOOR_LIMITED 5u
-
 /* Describe a surface with a chosen bridge direction and prepared fill area.
    core_rule 1 identifies an external bridge: subtract the linked lower-island
    slices from the prepared area to reconstruct its original unsupported core.
    With core_rule 2, the entire prepared internal bridge, including extensions,
    is the working core; sparse/void support lies inside the lower model slice.
    Read the printing direction with surface_get_bridge_angle(). */
+/* This version protects c_bridge_surface_property: its size, field order,
+   reserved bytes and field meanings, including schema_version, core_rule values
+   and the boolean flags. Any change to these requires a surface contract bump. */
+#define SLIC3R_PLUGIN_CONTRACT_BRIDGE_PREPARATION_SURFACE(F) F("bridge_preparation.surface", 1)
 typedef struct c_bridge_surface_property {
     /* Payload schema; the supported value is 1. */
     uint32_t schema_version;
@@ -67,6 +58,31 @@ typedef struct c_bridge_surface_property {
     uint8_t extension_requested;
     uint8_t reserved[6];
 } c_bridge_surface_property;
+
+/* This version protects c_bridge_volume_property and c_bridge_strand_property:
+   their sizes, field order, reserved bytes and field meanings. It owns the
+   BRIDGE_CORRECTION_* and BRIDGE_CONFIDENCE_* values and meanings below, not the
+   surface contract. The embedded c_extrusion_property_attributes layout belongs
+   to slic3r_extrusion_property.h; its interpretation here belongs to this volume
+   contract. Any change to the protected layouts or meanings requires a volume
+   contract bump. */
+#define SLIC3R_PLUGIN_CONTRACT_BRIDGE_PREPARATION_VOLUME(F) F("bridge_preparation.volume", 1)
+
+/* Correction was calculated for this piece; its flow may already fit unchanged. */
+#define BRIDGE_CORRECTION_APPLIED 1u
+/* No reliable correction could be calculated; keep the incoming flow and dimensions. */
+#define BRIDGE_CORRECTION_KEPT_NOMINAL_UNKNOWN 2u
+/* The chosen cross section fits the measured gap within geometry/flow precision. */
+#define BRIDGE_CONFIDENCE_CERTIFIED 1u
+/* Even the minimum printable thread height exceeds the gap; overlap remains. */
+#define BRIDGE_CONFIDENCE_FLOOR_LIMITED 2u
+/* A fit cannot be guaranteed; keep the original flow without claiming that it fits. */
+#define BRIDGE_CONFIDENCE_UNKNOWN 3u
+/* Fits a mean volume budget inferred from surfaces and infill densities, not a
+   measured local gap. available_height_mm is the equivalent total free height. */
+#define BRIDGE_CONFIDENCE_DENSITY_ESTIMATE 4u
+/* The printable height floor exceeds that estimated volume budget. */
+#define BRIDGE_CONFIDENCE_DENSITY_FLOOR_LIMITED 5u
 
 /* Record the result of volume correction on each extrusion piece. nominal holds
    the incoming flow, before correction. A strand is one continuous bridge path;
@@ -109,6 +125,10 @@ typedef struct c_bridge_strand_property {
 /* Stored on the print object and maintained by the host support steps. Each flag
    is 0 or 1; completion may describe an empty result. Clearing the relevant step
    resets its completion state. A requested area is never proof of printed support. */
+/* This version protects c_support_pipeline_property: its size, field order,
+   reserved space and the meaning of each completion flag's 0/1 values. Any
+   change to these requires a support pipeline-state contract bump. */
+#define SLIC3R_PLUGIN_CONTRACT_SUPPORT_PIPELINE_STATE(F) F("support.pipeline_state", 1)
 typedef struct c_support_pipeline_property {
     /* The areas requiring support were calculated, even if no area needs support. */
     uint32_t demand_computed;

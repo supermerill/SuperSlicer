@@ -16,6 +16,8 @@ before-content and after-content phases without relying on child indexes.
 The payload contains no pointers and is registered by name for each
 orchestrator. Consumers must retain the returned typed key only for that
 orchestrator's lifetime.
+Include this payload header before the package export header to declare the
+version used by printing_extrusion_scope_property_key().
 */
 
 #include <cstdint>
@@ -23,9 +25,15 @@ orchestrator's lifetime.
 #include "libslic3r/Api/plugin/cpp/PluginPropertyKey.hpp"
 
 #define PRINTING_EXTRUSION_SCOPE_PROPERTY_NAME \
-    "slic3r.printing_plan.extrusion_scope"
+    SLIC3R_CONTRACT_NAME(SLIC3R_PRINTING_PLAN_EXTRUSION_SCOPE)
 
 namespace slic3r_api {
+
+/* This version protects PrintingExtrusionScopeProperty's size, field order,
+   reserved bytes and flag meanings, plus PrintingExtrusionScopeFlag's bit values
+   and meanings. Any change to these requires an extrusion-scope contract bump;
+   the helpers below use this payload contract. */
+#define SLIC3R_PLUGIN_CONTRACT_SLIC3R_PRINTING_PLAN_EXTRUSION_SCOPE(F) F("slic3r.printing_plan.extrusion_scope", 1)
 
 enum PrintingExtrusionScopeFlag : uint8_t
 {
@@ -66,7 +74,8 @@ inline PluginPropertyKey<PrintingExtrusionScopeProperty>
 printing_extrusion_scope_property_key(orchestrator_handle *orchestrator)
 {
     return PluginPropertyKey<PrintingExtrusionScopeProperty>::register_dynamic(
-        orchestrator, PRINTING_EXTRUSION_SCOPE_PROPERTY_NAME);
+        orchestrator, SLIC3R_CONTRACT_NAME(SLIC3R_PRINTING_PLAN_EXTRUSION_SCOPE),
+        SLIC3R_CONTRACT_VERSION(SLIC3R_PRINTING_PLAN_EXTRUSION_SCOPE));
 }
 
 } // namespace slic3r_api

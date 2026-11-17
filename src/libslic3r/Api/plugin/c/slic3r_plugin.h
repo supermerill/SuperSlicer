@@ -6,7 +6,7 @@
 #define slic3r_plugin_h_
 
 #define SLIC3R_PLUGIN_API_PLUGIN_MAJOR 1u
-#define SLIC3R_PLUGIN_API_PLUGIN_MINOR 0u
+#define SLIC3R_PLUGIN_API_PLUGIN_MINOR 1u
 
 #include <stdint.h>
 
@@ -56,6 +56,18 @@ platforms, but calling that old signature is not language-level ABI safe.
 */
 SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(
     slic3r_major_minor_version *versions);
+
+/* One shared-header requirement. Strings are borrowed from the package for its
+   loaded lifetime. Versions are positive integers and require exact equality. */
+typedef struct slic3r_contract_version {
+    const char *name;
+    uint32_t version;
+} slic3r_contract_version;
+
+/* Query the count with NULL, then fill caller-owned storage of that count.
+   Include slic3r_plugin_register_version.h after all used public headers to
+   define this export automatically. An absent export declares no contracts. */
+SLIC3R_PLUGIN_API int32_t slic3r_plugin_contract_versions(slic3r_contract_version *versions);
 
 #ifdef __cplusplus
 }

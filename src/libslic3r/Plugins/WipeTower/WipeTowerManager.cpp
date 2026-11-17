@@ -77,6 +77,8 @@ const raw_used_config_key k_used_keys[] = {
 };
 
 struct ForcedVisit { uint32_t present; };
+// A layout or meaning change requires a version bump.
+constexpr uint32_t FORCED_VISIT_PROPERTY_VERSION = 1;
 struct Tower {
     Slic3r::WipeTowerFootprint footprint;
     const Slic3r::PrintObjectConfig *config;
@@ -173,7 +175,7 @@ void transform_root(MutableExtrusionEntity root, double angle, c_point origin);
 
 // Initialize borrowed plugin metadata and a movable tool marker; registration/layout failures propagate.
 WipeTowerManager::WipeTowerManager(orchestrator_handle *orchestrator) : PluginBase(orchestrator),
-    m_forced_visit(PluginPropertyKey<ForcedVisit>::register_dynamic(orchestrator, "wipe_tower.manager.forced_visit")) {}
+    m_forced_visit(PluginPropertyKey<ForcedVisit>::register_dynamic(orchestrator, "wipe_tower.manager.forced_visit", FORCED_VISIT_PROPERTY_VERSION)) {}
 // Return constant module-owned metadata without allocation or failure.
 const char *WipeTowerManager::id_impl() const noexcept { return "wipe_tower.manager.default"; }
 // Return a constant module-owned display name without failure.

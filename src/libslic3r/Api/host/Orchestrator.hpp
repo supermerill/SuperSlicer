@@ -29,6 +29,7 @@
 #include "libslic3r/GCode/ThumbnailData.hpp"
 #include "libslic3r/MultiPoint.hpp"
 #include "libslic3r/Polygon.hpp"
+#include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 
 #include "libslic3r/Config/GuiRuleRegistry.hpp"
 #include "ExportInputs.hpp"
@@ -38,12 +39,16 @@
 
 /*
 This header exposes plugin registration, selection settings and job execution.
+User intent is retained separately from executable plugins. plugin_contracts()
+exposes resolved versions and sources. See doc/plugins/package-abi.md for
+resolution and doc/plugins/properties.md for registry rules.
 The host is the slicer application. Orchestrator is its process-wide manager
 of plugins, components that perform jobs at processing stages called steps.
 
 Use instance(), plugin_registration_scope() and register_plugin() to introduce
 instances under an installed package directory. PluginRegistrationScope ends
-that association when destroyed. Registration does not enable an instance.
+that association when destroyed and retains observed built-in property use.
+Registration does not enable an instance.
 
 An exclusive group holds alternative plugins for one step. Its selector is
 a setting naming a member. ExclusiveGroupDefinition combines text and package
@@ -323,6 +328,10 @@ public:
         std::string name;
         uint32_t byte_count;
         uint32_t alignment;
+        uint32_t version = 1;
+        ContractSource source;
+        std::set<std::string> builtin_holders;
+        bool package_owned = false;
     };
 
     using PropertyInfo = CustomExtrusionPropertyInfo;
@@ -453,6 +462,20 @@ public:
     bool set_plugin_active(Plugin *plugin, bool active);
     // Set activation by plugin ID and report success.
     bool set_plugin_active(const std::string &plugin_id, bool active);
+    // Retain unavailable plugin-to-package associations from activated.ini.
+    void set_plugin_contract_packages(const std::map<std::string, std::string> &packages);
+    // Validate and copy a native export against its manifest before registration.
+    bool set_plugin_runtime_contracts(const std::string &package_id,
+        const std::map<std::string, uint32_t> &contracts, std::string &error);
+    // Rebuild maxima from user intent, never from the smaller executable set.
+    void resolve_active_plugin_contracts();
+    // Return the process-wide resolved dynamic table, including failed providers.
+    const PluginContractTable &plugin_contracts() const { return m_resolved_plugin_contracts; }
+    // Return contract-derived execution blocks without changing the user's
+    // requested activation state; dialogs retain that state when saving.
+    const std::map<std::string, std::string> &contract_activation_errors() const { return m_contract_activation_errors; }
+    // Check the current external registration/initialization owner's declaration.
+    bool property_contract_declared(const char *name, uint32_t version) const;
 
     // Diagnose missing/inactive direct dependencies after the complete active
     // set is established. This read-only check does not block activation or
@@ -612,7 +635,8 @@ public:
     // automatically through plugin_registration_scope().
     void begin_plugin_package_load(const std::string &package_id,
                                    const std::string &package_path,
-                                   bool allows_no_plugins = false);
+                                   bool allows_no_plugins = false,
+                                   const std::map<std::string, uint32_t> &contracts = {});
     void report_plugin_package_load_issue(const std::string &package_id,
                                           PluginPackageLoadIssue issue);
     void finish_plugin_package_load(const std::string &package_id);
@@ -786,8 +810,21 @@ public:
     void initialize_plugins();
     // Register a custom property descriptor and return its runtime type ID.
     slic3r_property_type register_property(const char *namespaced_name,
+                                           uint32_t contract_version,
                                            uint32_t byte_count,
                                            uint32_t alignment);
+    // Log a conflict with borrowed existing metadata and the current registrant's
+    // requested version/layout; record an initialization failure when applicable.
+    void report_property_conflict(const PropertyInfo &existing, uint32_t requested_version,
+                                  uint32_t byte_count, uint32_t alignment);
+    // Capture a successful registration for the current module or initializer.
+    // Fixed-ID callers pass their canonical name; custom descriptors retain holders.
+    void record_property_registration(const char *name, uint32_t version, slic3r_property_type type);
+    // Return canonical, compiled fixed-ID contracts. They seed every resolution
+    // independently of plugin activation; legacy read aliases are not separate seeds.
+    static const PluginContractTable &host_property_contracts();
+    // Return shared SDK contracts selected from the generated SDK entries.
+    static const std::map<std::string, uint32_t> &sdk_property_contracts();
     // Find a property descriptor by runtime type; the pointer is borrowed.
     const PropertyInfo *property_info(slic3r_property_type type) const;
     // Find a property descriptor by namespaced name; the pointer is borrowed.
@@ -835,6 +872,10 @@ private:
         std::string package_root;
         std::string package_id;
         bool external_plugin = false;
+        // Scope-local observations are attributed to every registered module member.
+        std::map<std::string, uint32_t> property_contracts;
+        std::set<slic3r_property_type> property_types;
+        std::vector<std::string> registered_plugin_ids;
     };
 
     // Construct the process-wide registry with copied built-in selector declarations.
@@ -855,6 +896,13 @@ private:
 
     std::vector<std::unique_ptr<Plugin>> m_registered_plugins;
     std::unordered_set<Plugin *> m_active_plugins;
+    std::set<std::string> m_requested_plugin_ids;
+    std::set<std::string> m_failed_plugin_ids;
+    std::map<std::string, std::string> m_contract_plugin_packages;
+    std::map<std::string, PluginContractDeclaration> m_package_contract_declarations;
+    std::map<std::string, std::map<std::string, uint32_t>> m_builtin_plugin_contracts;
+    PluginContractTable m_resolved_plugin_contracts;
+    std::map<std::string, std::string> m_contract_activation_errors;
     std::map<std::string, std::string> m_blocked_plugin_activations;
     std::map<std::string, std::set<std::string>> m_activation_groups;
     std::map<slicing_step_t, std::vector<Plugin *>> m_plugins_by_step;

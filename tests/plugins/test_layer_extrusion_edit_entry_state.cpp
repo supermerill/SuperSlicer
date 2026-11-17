@@ -241,7 +241,7 @@ TEST_CASE("Layer entry-state properties use compatible dynamic contracts",
     };
     CHECK_THROWS_AS(
         PluginPropertyKey<IncompatiblePositionPayload>::register_dynamic(
-            handle, PRINTING_LAYER_ENTRY_POSITION_PROPERTY_NAME),
+            handle, PRINTING_LAYER_ENTRY_POSITION_PROPERTY_NAME, PRINTING_LAYER_ENTRY_POSITION_PROPERTY_VERSION),
         std::runtime_error);
 }
 

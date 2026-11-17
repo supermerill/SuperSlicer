@@ -325,7 +325,7 @@ TEST_CASE("EntryPointProperty has one compatible private dynamic contract",
     };
     CHECK_THROWS_AS(
         PluginPropertyKey<IncompatibleEntryPointProperty>::register_dynamic(
-            handle, PRINTING_EXTRUSION_ENTRY_POINT_PROPERTY_NAME),
+            handle, PRINTING_EXTRUSION_ENTRY_POINT_PROPERTY_NAME, PRINTING_EXTRUSION_ENTRY_POINT_PROPERTY_VERSION),
         std::runtime_error);
 }
 

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cmath>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -15,6 +16,7 @@
 
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_bridge.h"
+#include "libslic3r/Api/plugin/cpp/properties/PrintingExtrusionScopeProperty.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_extrusion_property.h"
 #include "libslic3r/Api/plugin/c/slic3r_data_tree.h"
@@ -49,6 +51,9 @@ functions copy explanations and contain exceptions at the C calling boundary.
 orchestrator_send_log() writes text through the application's logger without
 attributing a package failure. Initialization callbacks return stored error
 identifiers rather than invoking a separate failure-reporting function.
+Property registration compares version, size and alignment before returning an
+existing ID. Shared bridge/support names require the external package's header
+declaration. Version queries read host metadata rather than stored payload bytes.
 
 Representative direct calls (branches are not a timeline):
 
@@ -59,6 +64,11 @@ Representative direct calls (branches are not a timeline):
     orchestrator_register_exclusive_group()
         `-- Orchestrator::record_exclusive_group_declaration()
 
+    orchestrator_register_property()
+        |-- builtin_property_infos() preserves host-owned versions
+        |-- Orchestrator::property_contract_declared()
+        `-- Orchestrator::register_property()
+
     orchestrator_execute_plugin()
         |-- to_orchestrator()
         |-- host_orchestrator->owns_plugin()
@@ -67,6 +77,13 @@ Representative direct calls (branches are not a timeline):
 */
 
 extern "C" {
+// Check a borrowed descriptor and its package declaration, then return a host-owned
+// runtime ID. Invalid layouts/versions and exceptions return the invalid ID.
+slic3r_property_type orchestrator_register_property(orchestrator_handle *orch, const char *namespaced_name,
+    uint32_t contract_version, uint32_t byte_count, uint32_t alignment);
+// Copy the host-owned version to borrowed caller storage; unknown IDs, null
+// outputs and exceptions return false without accessing any payload bytes.
+bool orchestrator_property_version(const orchestrator_handle *orch, slic3r_property_type type, uint32_t *version);
 // Check registered ids, including disabled plugins, without changing ownership or activation; invalid input or failure returns zero.
 // The application is borrowed, and exceptions cannot cross C.
 int32_t orchestrator_is_plugin_registered(orchestrator_handle *orch, const char *plugin_id);
@@ -105,32 +122,38 @@ struct GenericPropertyInfo
     const char *name;
     uint32_t byte_count;
     uint32_t alignment;
+    uint32_t version;
+    const char *contract;
 };
 
 // Initialize and lend the process-owned immutable payload metadata table without arguments; the caller must not free it and static vector allocation failures propagate.
 const std::vector<GenericPropertyInfo> &builtin_property_infos()
 {
     static const std::vector<GenericPropertyInfo> infos = {
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_ATTRIBUTES,      "slic3r.extrusion.attributes",      sizeof(c_extrusion_property_attributes),      alignof(c_extrusion_property_attributes) },
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_SPEED,           "slic3r.extrusion.speed",           sizeof(c_extrusion_property_speed),           alignof(c_extrusion_property_speed) },
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_FAN,             "slic3r.extrusion.fan",             sizeof(c_extrusion_property_fan),             alignof(c_extrusion_property_fan) },
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_MODIFIER,        "slic3r.extrusion.modifier",        sizeof(c_extrusion_property_modifier),        alignof(c_extrusion_property_modifier) },
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_CUSTOM_GCODE,    "slic3r.extrusion.custom_gcode",    sizeof(c_extrusion_property_custom_gcode),    alignof(c_extrusion_property_custom_gcode) },
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_SPECIAL_COMMAND, "slic3r.extrusion.special_command", sizeof(c_extrusion_property_special_command), alignof(c_extrusion_property_special_command) },
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_OVERHANG,        "slic3r.extrusion.overhang",        sizeof(c_extrusion_property_overhang),        alignof(c_extrusion_property_overhang) },
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_Z_OFFSET,        "slic3r.extrusion.z_offset",        sizeof(c_extrusion_property_z_offset),        alignof(c_extrusion_property_z_offset) },
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_PERIMETER,       "slic3r.extrusion.perimeter",       sizeof(c_extrusion_property_perimeter),       alignof(c_extrusion_property_perimeter) },
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_INFILL,          "slic3r.extrusion.infill",          sizeof(c_extrusion_property_infill),          alignof(c_extrusion_property_infill) },
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_AXIS,            "slic3r.extrusion.axis",            sizeof(c_extrusion_property_extrusion_axis),  alignof(c_extrusion_property_extrusion_axis) },
-        { SLIC3R_PROPERTY_TYPE_EXTRUSION_HEATER,          "slic3r.extrusion.heater",          sizeof(c_extrusion_property_heater),          alignof(c_extrusion_property_heater) },
-        { SLIC3R_PROPERTY_TYPE_LAYER_SUPPORT,             "slic3r.layer.support",             sizeof(c_layer_support_property),             alignof(c_layer_support_property) },
-        { SLIC3R_PROPERTY_TYPE_LAYER_BRIM,                "slic3r.layer.brim",                sizeof(c_layer_brim_property),                alignof(c_layer_brim_property) },
-        { SLIC3R_PROPERTY_TYPE_LAYER_ADHESION,            "slic3r.layer.adhesion",            sizeof(c_layer_adhesion_property),            alignof(c_layer_adhesion_property) },
-        { SLIC3R_PROPERTY_TYPE_LAYER_INSTANCE,            "slic3r.layer.instance",            sizeof(c_layer_instance_property),            alignof(c_layer_instance_property) },
-        { SLIC3R_PROPERTY_TYPE_BRIDGE_SURFACE, "bridge_preparation.surface.v1", sizeof(c_bridge_surface_property), alignof(c_bridge_surface_property) },
-        { SLIC3R_PROPERTY_TYPE_BRIDGE_VOLUME, "bridge_preparation.volume.v1", sizeof(c_bridge_volume_property), alignof(c_bridge_volume_property) },
-        { SLIC3R_PROPERTY_TYPE_BRIDGE_STRAND, "bridge_preparation.atomic_strand.v1", sizeof(c_bridge_strand_property), alignof(c_bridge_strand_property) },
-        { SLIC3R_PROPERTY_TYPE_SUPPORT_PIPELINE, "support.pipeline_state.v1", sizeof(c_support_pipeline_property), alignof(c_support_pipeline_property) },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_ATTRIBUTES, "slic3r.extrusion.attributes", sizeof(c_extrusion_property_attributes), alignof(c_extrusion_property_attributes), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_SPEED, "slic3r.extrusion.speed", sizeof(c_extrusion_property_speed), alignof(c_extrusion_property_speed), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_FAN, "slic3r.extrusion.fan", sizeof(c_extrusion_property_fan), alignof(c_extrusion_property_fan), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_MODIFIER, "slic3r.extrusion.modifier", sizeof(c_extrusion_property_modifier), alignof(c_extrusion_property_modifier), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_CUSTOM_GCODE, "slic3r.extrusion.custom_gcode", sizeof(c_extrusion_property_custom_gcode), alignof(c_extrusion_property_custom_gcode), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_SPECIAL_COMMAND, "slic3r.extrusion.special_command", sizeof(c_extrusion_property_special_command), alignof(c_extrusion_property_special_command), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_OVERHANG, "slic3r.extrusion.overhang", sizeof(c_extrusion_property_overhang), alignof(c_extrusion_property_overhang), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_Z_OFFSET, "slic3r.extrusion.z_offset", sizeof(c_extrusion_property_z_offset), alignof(c_extrusion_property_z_offset), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_PERIMETER, "slic3r.extrusion.perimeter", sizeof(c_extrusion_property_perimeter), alignof(c_extrusion_property_perimeter), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_INFILL, "slic3r.extrusion.infill", sizeof(c_extrusion_property_infill), alignof(c_extrusion_property_infill), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_AXIS, "slic3r.extrusion.axis", sizeof(c_extrusion_property_extrusion_axis), alignof(c_extrusion_property_extrusion_axis), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_EXTRUSION_HEATER, "slic3r.extrusion.heater", sizeof(c_extrusion_property_heater), alignof(c_extrusion_property_heater), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_LAYER_SUPPORT, "slic3r.layer.support", sizeof(c_layer_support_property), alignof(c_layer_support_property), SLIC3R_PLUGIN_API_DATA_TREE_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_LAYER_BRIM, "slic3r.layer.brim", sizeof(c_layer_brim_property), alignof(c_layer_brim_property), SLIC3R_PLUGIN_API_DATA_TREE_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_LAYER_ADHESION, "slic3r.layer.adhesion", sizeof(c_layer_adhesion_property), alignof(c_layer_adhesion_property), SLIC3R_PLUGIN_API_DATA_TREE_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_LAYER_INSTANCE, "slic3r.layer.instance", sizeof(c_layer_instance_property), alignof(c_layer_instance_property), SLIC3R_PLUGIN_API_DATA_TREE_MAJOR, nullptr },
+        { SLIC3R_PROPERTY_TYPE_BRIDGE_SURFACE, SLIC3R_CONTRACT_NAME(BRIDGE_PREPARATION_SURFACE), sizeof(c_bridge_surface_property), alignof(c_bridge_surface_property), SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_SURFACE), SLIC3R_CONTRACT_NAME(BRIDGE_PREPARATION_SURFACE) },
+        { SLIC3R_PROPERTY_TYPE_BRIDGE_VOLUME, SLIC3R_CONTRACT_NAME(BRIDGE_PREPARATION_VOLUME), sizeof(c_bridge_volume_property), alignof(c_bridge_volume_property), SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_VOLUME), SLIC3R_CONTRACT_NAME(BRIDGE_PREPARATION_VOLUME) },
+        { SLIC3R_PROPERTY_TYPE_BRIDGE_STRAND, "bridge_preparation.atomic_strand", sizeof(c_bridge_strand_property), alignof(c_bridge_strand_property), SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_VOLUME), SLIC3R_CONTRACT_NAME(BRIDGE_PREPARATION_VOLUME) },
+        { SLIC3R_PROPERTY_TYPE_SUPPORT_PIPELINE, SLIC3R_CONTRACT_NAME(SUPPORT_PIPELINE_STATE), sizeof(c_support_pipeline_property), alignof(c_support_pipeline_property), SLIC3R_CONTRACT_VERSION(SUPPORT_PIPELINE_STATE), SLIC3R_CONTRACT_NAME(SUPPORT_PIPELINE_STATE) },
+        { SLIC3R_PROPERTY_TYPE_BRIDGE_SURFACE, "bridge_preparation.surface.v1", sizeof(c_bridge_surface_property), alignof(c_bridge_surface_property), SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_SURFACE), SLIC3R_CONTRACT_NAME(BRIDGE_PREPARATION_SURFACE) },
+        { SLIC3R_PROPERTY_TYPE_BRIDGE_VOLUME, "bridge_preparation.volume.v1", sizeof(c_bridge_volume_property), alignof(c_bridge_volume_property), SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_VOLUME), SLIC3R_CONTRACT_NAME(BRIDGE_PREPARATION_VOLUME) },
+        { SLIC3R_PROPERTY_TYPE_BRIDGE_STRAND, "bridge_preparation.atomic_strand.v1", sizeof(c_bridge_strand_property), alignof(c_bridge_strand_property), SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_VOLUME), SLIC3R_CONTRACT_NAME(BRIDGE_PREPARATION_VOLUME) },
+        { SLIC3R_PROPERTY_TYPE_SUPPORT_PIPELINE, "support.pipeline_state.v1", sizeof(c_support_pipeline_property), alignof(c_support_pipeline_property), SLIC3R_CONTRACT_VERSION(SUPPORT_PIPELINE_STATE), SLIC3R_CONTRACT_NAME(SUPPORT_PIPELINE_STATE) },
     };
     return infos;
 }
@@ -198,6 +221,38 @@ Slic3r::PluginPackageLoadErrorCode plugin_package_load_error_code(raw_plugin_pac
 }
 
 } // namespace
+
+namespace Slic3r {
+// Use the same generated entries as native exports, without a second name list.
+const std::map<std::string, uint32_t> &Orchestrator::sdk_property_contracts()
+{
+    static constexpr std::pair<const char *, uint32_t> entries[] = {
+#define SLIC3R_PLUGIN_CONTRACT_ENTRY(suffix) {SLIC3R_CONTRACT_NAME(suffix), SLIC3R_CONTRACT_VERSION(suffix)},
+#include "libslic3r/Api/plugin/c/slic3r_plugin_contract_entries.inc"
+#undef SLIC3R_PLUGIN_CONTRACT_ENTRY
+    };
+    static_assert(sizeof(entries) / sizeof(entries[0]) == SLIC3R_PLUGIN_SDK_CONTRACT_COUNT,
+        "Include every SDK contract header before expanding the SDK entries.");
+    static const std::map<std::string, uint32_t> contracts(std::begin(entries), std::end(entries));
+    return contracts;
+}
+
+// Derive authoritative seeds from the same immutable descriptors used by C
+// registration and version queries; aliases retain their canonical type's seed.
+const PluginContractTable &Orchestrator::host_property_contracts()
+{
+    static const PluginContractTable contracts = [] {
+        PluginContractTable result;
+        for (const GenericPropertyInfo &info : builtin_property_infos()) {
+            const GenericPropertyInfo *canonical = builtin_property_info(info.type);
+            if (info.contract != nullptr && std::string(info.name) == canonical->name)
+                result.emplace(info.contract, ResolvedPluginContract{info.version, {{"", ContractSourceKind::Host}}});
+        }
+        return result;
+    }();
+    return contracts;
+}
+} // namespace Slic3r
 
 extern "C" {
 
@@ -505,7 +560,16 @@ void orchestrator_begin_plugin_package_load(orchestrator_handle *orch, const cha
     try {
         const boost::filesystem::path root(package_root);
         Slic3r::Orchestrator *host = to_orchestrator(orch);
-        host->begin_plugin_package_load(root.filename().string(), root.string());
+        // This C hook reads metadata on the host side. The Python DLL validates
+        // it independently in its own module. A failed host read is logged here;
+        // the Python loader reports the metadata error to the user separately.
+        Slic3r::PluginPackageMetadata metadata;
+        std::string error;
+        if (!Slic3r::read_plugin_package_metadata((root / "version.ini").string(), metadata, error)) {
+            BOOST_LOG_TRIVIAL(error) << error;
+            metadata.contracts.clear();
+        }
+        host->begin_plugin_package_load(root.filename().string(), root.string(), false, metadata.contracts);
         package_registration_scopes.push_back({host, package_root, host->plugin_registration_scope(root.string(), true)});
     } catch (...) {
     }
@@ -568,28 +632,60 @@ bridge_detector_instance orchestrator_create_bridge_detector(orchestrator_handle
 
 slic3r_property_type orchestrator_register_property(orchestrator_handle *orch,
                                                     const char *namespaced_name,
+                                                    uint32_t contract_version,
                                                     uint32_t byte_count,
                                                     uint32_t alignment)
 {
-    if (namespaced_name == nullptr || namespaced_name[0] == '\0' ||
-        byte_count == 0 || !is_power_of_two(alignment))
+    try {
+        if (namespaced_name == nullptr || namespaced_name[0] == '\0' || contract_version == 0 ||
+            byte_count == 0 || !is_power_of_two(alignment))
+            return SLIC3R_PROPERTY_TYPE_INVALID;
+        Slic3r::Orchestrator *orchestrator = to_orchestrator(orch);
+        // Fixed IDs keep the host layout; shared bridge/support names also
+        // require the current external package's header declaration.
+        for (const GenericPropertyInfo &info : builtin_property_infos()) {
+            if (std::string(info.name) != namespaced_name) continue;
+            const GenericPropertyInfo *canonical = builtin_property_info(info.type);
+            if (info.version != contract_version || info.byte_count != byte_count || info.alignment != alignment) {
+                if (orchestrator != nullptr) {
+                    const Slic3r::Orchestrator::PropertyInfo existing{
+                        info.type, canonical->name, info.byte_count, info.alignment, info.version, {"", Slic3r::ContractSourceKind::Host}};
+                    orchestrator->report_property_conflict(existing, contract_version, byte_count, alignment);
+                }
+                return SLIC3R_PROPERTY_TYPE_INVALID;
+            }
+            if (info.contract != nullptr &&
+                (orchestrator == nullptr || !orchestrator->property_contract_declared(info.contract, contract_version))) {
+                BOOST_LOG_TRIVIAL(error) << "Property contract '" << info.contract << "' does not match this package's [contracts]; include the header that declares it.";
+                return SLIC3R_PROPERTY_TYPE_INVALID;
+            }
+            if (info.contract != nullptr)
+                orchestrator->record_property_registration(info.contract, contract_version, info.type);
+            return info.type;
+        }
+        return orchestrator == nullptr ? SLIC3R_PROPERTY_TYPE_INVALID :
+            orchestrator->register_property(namespaced_name, contract_version, byte_count, alignment);
+    } catch (...) {
         return SLIC3R_PROPERTY_TYPE_INVALID;
+    }
+}
 
-    /*
-    Built-in names are reserved. A plugin may use the numeric built-in id
-    directly, but it must not re-register the same name with a different ABI
-    contract.
-    */
-    for (const GenericPropertyInfo &info : builtin_property_infos())
-        if (std::string(info.name) == namespaced_name)
-            return info.byte_count == byte_count && info.alignment == alignment ?
-                info.type :
-                SLIC3R_PROPERTY_TYPE_INVALID;
-
-    Slic3r::Orchestrator *orchestrator = to_orchestrator(orch);
-    return orchestrator == nullptr ?
-        SLIC3R_PROPERTY_TYPE_INVALID :
-        orchestrator->register_property(namespaced_name, byte_count, alignment);
+bool orchestrator_property_version(const orchestrator_handle *orch, slic3r_property_type type, uint32_t *version)
+{
+    try {
+        if (version == nullptr) return false;
+        if (const GenericPropertyInfo *info = builtin_property_info(type)) {
+            *version = info->version;
+            return true;
+        }
+        const Slic3r::Orchestrator *orchestrator = to_orchestrator(orch);
+        const Slic3r::Orchestrator::PropertyInfo *info = orchestrator == nullptr ? nullptr : orchestrator->property_info(type);
+        if (info == nullptr) return false;
+        *version = info->version;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 uint32_t orchestrator_property_byte_count(const orchestrator_handle *orch, slic3r_property_type type)

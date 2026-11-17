@@ -342,7 +342,7 @@ TEST_CASE("Legacy contact fusion follows native contact patterns and the three a
     REQUIRE(region != nullptr);
     slic3r_api::StoredSurfaceCollection surfaces(store);
     const slic3r_api::PluginPropertyKey<int32_t> marker = slic3r_api::PluginPropertyKey<int32_t>::register_dynamic(
-        reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()), "tests.support.contact.marker");
+        reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()), "tests.support.contact.marker", 1);
     const raw_surface_type side = RAW_SURFACE_TYPE_MOD_SUPPORT | RAW_SURFACE_TYPE_DENS_SOLID |
         (top ? RAW_SURFACE_TYPE_POS_TOP : RAW_SURFACE_TYPE_POS_BOTTOM) | (bridge ? RAW_SURFACE_TYPE_MOD_BRIDGE : 0);
     for (size_t index = 0; index < areas.size(); ++index) {

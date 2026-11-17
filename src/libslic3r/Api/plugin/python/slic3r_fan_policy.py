@@ -5,6 +5,7 @@
 Register keys during initialization with the owning API. Returned payload views
 follow the property container's lifetime; no plan or device state is cached here.
 Numerical policy kernels live in the C++ SDK; Python can inspect the same records.
+The key helpers use the defining header's MAJOR as the property version.
 
     key = fan_policy_context_key(api)
     context = tool.properties().get(key)
@@ -25,6 +26,8 @@ from slic3r_api_generated import (
     CPrintingLayerTimeProperty,
     FAN_POLICY_CONTEXT_PROPERTY_NAME,
     PRINTING_LAYER_TIME_PROPERTY_NAME,
+    SLIC3R_PLUGIN_API_FAN_POLICY_MAJOR,
+    SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME_MAJOR,
     RAW_FAN_POLICY_PHASE_BASE,
     RAW_FAN_POLICY_PHASE_TIME,
     RAW_FAN_POLICY_PHASE_CLOSED,
@@ -40,13 +43,15 @@ PrintingLayerTimeProperty = CPrintingLayerTimeProperty
 @abi_requires_headers("slic3r_fan_policy.h", "slic3r_orchestrator.h")
 def fan_policy_context_key(api) -> PluginPropertyKey:
     """Register the public tool-context layout in this API's orchestrator."""
-    return PluginPropertyKey.register_dynamic(api, FAN_POLICY_CONTEXT_PROPERTY_NAME, FanPolicyContext)
+    return PluginPropertyKey.register_dynamic(api, FAN_POLICY_CONTEXT_PROPERTY_NAME, FanPolicyContext,
+        contract_version=SLIC3R_PLUGIN_API_FAN_POLICY_MAJOR)
 
 
 @abi_requires_headers("slic3r_printing_layer_time.h", "slic3r_orchestrator.h")
 def printing_layer_time_property_key(api) -> PluginPropertyKey:
     """Register the unchanged per-layer duration layout and stable identity."""
-    return PluginPropertyKey.register_dynamic(api, PRINTING_LAYER_TIME_PROPERTY_NAME, PrintingLayerTimeProperty)
+    return PluginPropertyKey.register_dynamic(api, PRINTING_LAYER_TIME_PROPERTY_NAME, PrintingLayerTimeProperty,
+        contract_version=SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME_MAJOR)
 
 
 def validate_fan_policy_context(context, expected_phase: int) -> None:

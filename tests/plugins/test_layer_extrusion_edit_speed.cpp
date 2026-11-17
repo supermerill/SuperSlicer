@@ -2563,6 +2563,7 @@ TEST_CASE("Layer fan plugin exposes its independent contract",
     CHECK(orchestrator_register_property(
               orchestrator,
               PRINTING_LAYER_TIME_PROPERTY_NAME,
+              SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME_MAJOR,
               uint32_t(sizeof(c_printing_layer_time_property) + 1),
               uint32_t(alignof(c_printing_layer_time_property))) == SLIC3R_PROPERTY_TYPE_INVALID);
 }
@@ -3000,7 +3001,7 @@ TEST_CASE("Public fan context publishes references despite protected leaves and 
     orchestrator_handle *orch = reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance());
     const PluginPropertyKey<slic3r_api::FanPolicy::Context> context_key = slic3r_api::FanPolicy::context_property_key(orch);
     CHECK(slic3r_api::FanPolicy::context_property_key(orch).type() == context_key.type());
-    CHECK(orchestrator_register_property(orch, FAN_POLICY_CONTEXT_PROPERTY_NAME,
+    CHECK(orchestrator_register_property(orch, FAN_POLICY_CONTEXT_PROPERTY_NAME, SLIC3R_PLUGIN_API_FAN_POLICY_MAJOR,
         uint32_t(sizeof(c_fan_policy_context) + 1), uint32_t(alignof(c_fan_policy_context))) == SLIC3R_PROPERTY_TYPE_INVALID);
     const PluginPropertyKey<PrintingLayerTimeProperty> time_key = registered_layer_time_property_key();
     for (PrintingGroup &group : prepared.print.mutable_printing_plan().groups)

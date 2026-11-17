@@ -11,11 +11,9 @@
 
 namespace slic3r_api { namespace DenseInfillPlugin {
 
-constexpr const char *DENSE_INFILL_HINT_PROPERTY_NAME =
-    "superslicer.dense_infill.surface_hint";
-
 /*
 Small property carried by dense-infill surfaces.
+Its name and version identify this private property in the registry.
 
 The surface-generation plugin writes this payload on the surface pieces that
 must be filled with denser sparse infill. The infill recipe modifier reads it
@@ -27,6 +25,11 @@ struct SurfaceDenseInfillHint
     uint16_t max_solid_layers_on_top = 0;
     uint16_t priority = 0;
 };
+
+constexpr const char *DENSE_INFILL_HINT_PROPERTY_NAME =
+    "superslicer.dense_infill.surface_hint";
+// A change to the payload layout or meaning requires a version bump.
+constexpr uint32_t DENSE_INFILL_HINT_PROPERTY_VERSION = 1;
 
 class DenseInfillSurfaceMarker : public PluginBase
 {

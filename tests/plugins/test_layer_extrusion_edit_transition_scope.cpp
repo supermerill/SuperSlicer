@@ -250,7 +250,7 @@ TEST_CASE("Compact extrusion scope property uses one private runtime contract",
     CHECK_THROWS_AS(
         slic3r_api::PluginPropertyKey<IncompatibleScopeProperty>::register_dynamic(
             reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()),
-            PRINTING_EXTRUSION_SCOPE_PROPERTY_NAME),
+            PRINTING_EXTRUSION_SCOPE_PROPERTY_NAME, SLIC3R_CONTRACT_VERSION(SLIC3R_PRINTING_PLAN_EXTRUSION_SCOPE)),
         std::runtime_error);
 }
 

@@ -1,10 +1,9 @@
 # Using Plugin Properties
 
-> Base snapshot commit: `b1692c6920`, with the host-policy extraction described below.
+> Base snapshot commit: `3342bf6482`, with shared-contract version checks and accessors described below.
 >
-> Per-header ABI: `slic3r_extrusion_property.h` 4.0, `slic3r_def.h` 1.5.
-> Public policy records: `slic3r_fan_policy.h` 2.0,
-> `slic3r_printing_layer_time.h` 1.0; append-only API IDs in `slic3r_plugin_types.h` 4.2.
+> Per-header ABI: `slic3r_extrusion_property.h` 4.0, `slic3r_def.h` 1.6.
+> Versioned registration: `slic3r_orchestrator.h` 4.0; contract export: `slic3r_plugin.h` 1.1.
 
 The commit above identifies the source-tree state against which this guide and
 its examples were checked. It is not the commit that adds this document: a
@@ -18,6 +17,51 @@ the two plugins to a host implementation class.
 
 This guide uses the C++ API as the primary interface. The final section maps the
 same concepts to the C ABI and Python views.
+
+## Shared contract versions
+
+Every registration supplies an explicit positive version. A payload defined in
+a statically versioned header uses that header's MAJOR. A shared payload in a
+header without a static version uses its dynamic contract version; a private
+payload uses a named version constant beside its definition. For a dynamic
+contract, registration uses the header's two accessors:
+
+```c
+orchestrator_register_property(orch, SLIC3R_CONTRACT_NAME(EXAMPLE_SURFACE_STATE),
+    SLIC3R_CONTRACT_VERSION(EXAMPLE_SURFACE_STATE), sizeof(payload), alignment);
+```
+
+See [Package ABI Compatibility](package-abi.md) for declarations, package-local
+headers and resolution precedence. The declaration gate applies only to known
+shared names: SDK contracts and names declared by any known package. A registrant
+declaring that name must use its declared version. Otherwise, a known shared
+name is refused with a request to include its declaring header. Private names
+need no manifest declaration and are checked only by the registry.
+External plugins register properties in `initialize()`: only
+active plugins are initialized. The registry persists, so constructor or
+library-load registration reserves names even when that package is later
+disabled. Registrations outside initialization or package loading are not
+attributed to a package.
+
+The registry reuses a name only for an identical version, byte count and
+alignment. A different descriptor is rejected except during initialization when
+its custom entry is held only by unrequested built-ins and no package holds it.
+That case receives a new ID; name lookup selects the new descriptor, while the
+old ID remains valid. Activation changes require a restart, so disabled holders
+never run in that process. Constructor/library-load conflicts never release an
+entry because the requested set is not known yet. Fixed-ID host entries never
+release. Change the version whenever the layout or its interpretation changes.
+`orchestrator_property_version(orch, type, &version)` returns the registered
+version, including host-owned built-in versions; readers can refuse an older
+payload before reading it. Version zero and unknown types are invalid.
+
+`bridge_preparation.surface`, `bridge_preparation.volume`,
+`bridge_preparation.atomic_strand` and `support.pipeline_state` use version 1.
+The strand belongs to the volume contract. Their `.v1` names are lookup aliases for
+one release; new registrations use the stable unsuffixed names. Existing
+`schema_version` payload fields remain version 1 for serialized data and do not
+replace contract checks. See [Package ABI Compatibility](package-abi.md) for
+active-plugin maxima, failed-provider behavior and source diagnostics.
 
 ## The Three Parts Of A Property
 
@@ -123,7 +167,7 @@ Two dynamic properties carry pipeline metadata without borrowing host objects:
 Their minimal C headers define the layouts independently of Config, orchestrator
 and tree APIs. Register C++ keys with `printing_layer_time_property_key(orch)`
 and `FanPolicy::context_property_key(orch)` before parallel processing. C callers
-use `orchestrator_register_property()` with the published name, `sizeof` and
+use `orchestrator_register_property()` with the published name, positive contract version, `sizeof` and
 alignment. Numeric IDs are local to that orchestrator, not preset data.
 
 Timing is the **whole layer's duration**, shared by every tool visit, not a
@@ -341,6 +385,8 @@ struct SurfaceQualityHint
     uint32_t source_id;
     float score;
 };
+// A layout or meaning change requires a version bump.
+constexpr uint32_t SURFACE_QUALITY_HINT_VERSION = 1;
 
 static_assert(std::is_trivially_copyable<SurfaceQualityHint>::value,
               "A plugin property payload must be trivially copyable.");
@@ -352,7 +398,7 @@ public:
         m_quality_hint(
             slic3r_api::PluginPropertyKey<SurfaceQualityHint>::register_dynamic(
                 orchestrator,
-                "com.example.quality.surface_hint"))
+                "com.example.quality.surface_hint", SURFACE_QUALITY_HINT_VERSION))
     {
     }
 

@@ -90,6 +90,65 @@ namespace {
 void write_package_metadata(const boost::filesystem::path &package_root, const std::string &package_id);
 }
 
+// Load both fixture packages, resolve by user intent, and restore execution state.
+TEST_CASE("Shared contracts resolve across native package activation", "[plugins][loader][contracts]")
+{
+    Slic3r::Orchestrator &host = Slic3r::Orchestrator::instance();
+    std::vector<Slic3r::Plugin *> previous(host.active_plugins().begin(), host.active_plugins().end());
+    const Slic3r::ScopeGuard restore([&]() {
+        host.clear_active_plugins();
+        for (Slic3r::Plugin *plugin : previous) host.set_plugin_active(plugin, true);
+    });
+    const boost::filesystem::path repository = boost::filesystem::path(TEST_DATA_DIR).parent_path().parent_path() /
+        "build/temp" / boost::filesystem::unique_path("contracts-%%%%-%%%%");
+    const char *binaries[] = {SLIC3R_TEST_CONTRACT_V1_DLL, SLIC3R_TEST_CONTRACT_V2_DLL,
+                             SLIC3R_TEST_CONTRACT_VFAILED_DLL, SLIC3R_TEST_CONTRACT_V1_DLL};
+    for (size_t index = 0; index < 4; ++index) {
+        const std::string id = index == 3 ? "fixture.contract.mismatch" :
+            "fixture.contract.v" + (index == 2 ? std::string("failed") : std::to_string(index + 1));
+        const boost::filesystem::path package = repository / id;
+        boost::filesystem::create_directories(package);
+        write_package_metadata(package, id);
+        {
+            boost::nowide::ofstream stream((package / "version.ini").string(), std::ios::app);
+            stream << "\n[contracts]\nfixture.shared=" << (index == 0 ? 1 : 2) << "\n";
+        }
+#ifdef _WIN32
+        const char *filename = "plugin.dll";
+#elif defined(__APPLE__)
+        const char *filename = "plugin.dylib";
+#else
+        const char *filename = "plugin.so";
+#endif
+        boost::filesystem::copy_file(binaries[index], package / filename);
+    }
+    Slic3r::load_plugin_packages_from_repository(repository, host);
+    const Slic3r::PluginPackageLoadReport *mismatch = host.plugin_package_load_report("fixture.contract.mismatch");
+    REQUIRE(mismatch != nullptr);
+    REQUIRE_FALSE(mismatch->issues.empty());
+    CHECK(mismatch->issues.front().code == Slic3r::PluginPackageLoadErrorCode::InvalidPackage);
+    CHECK(mismatch->issues.front().detail.find("manifest/runtime") != std::string::npos);
+    host.clear_active_plugins();
+    REQUIRE(host.set_plugin_active("fixture.contract.v1", true));
+    REQUIRE(host.set_plugin_active("fixture.contract.v2", true));
+    CHECK_FALSE(host.is_plugin_active("fixture.contract.v1"));
+    CHECK(host.is_plugin_active("fixture.contract.v2"));
+    REQUIRE(host.plugin_contracts().count("fixture.shared") == 1);
+    CHECK(host.plugin_contracts().at("fixture.shared").version == 2);
+    CHECK(host.blocked_plugin_activations().at("fixture.contract.v1").find("fixture.contract.v2") != std::string::npos);
+    REQUIRE(host.set_plugin_active("fixture.contract.v2", false));
+    CHECK(host.plugin_contracts().at("fixture.shared").version == 1);
+    CHECK(host.is_plugin_active("fixture.contract.v1"));
+    REQUIRE(host.set_plugin_active("fixture.contract.vfailed", true));
+    host.initialize_plugins();
+    CHECK_FALSE(host.is_plugin_active("fixture.contract.vfailed"));
+    CHECK_FALSE(host.is_plugin_active("fixture.contract.v1"));
+    CHECK(host.plugin_contracts().at("fixture.shared").version == 2);
+    REQUIRE(host.set_plugin_active("fixture.contract.vfailed", false));
+    CHECK(host.is_plugin_active("fixture.contract.v1"));
+    CHECK(host.plugin_contracts().at("fixture.shared").version == 1);
+}
+
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
 // Enable a Python object only after both C queries confirm registration without activation, then initialize and execute it.
 // The loader owns the retained object. The test restores previous activation after checking its counters.
@@ -286,6 +345,52 @@ const Slic3r::PluginPackageLoadReport &load_fixture(const boost::filesystem::pat
 }
 
 } // namespace
+
+// Readable declarations keep unavailable requested providers in resolution.
+TEST_CASE("Missing package libraries retain requested contract maxima", "[plugins][loader][contracts]")
+{
+    Slic3r::Orchestrator &host = Slic3r::Orchestrator::instance();
+    const std::vector<Slic3r::Plugin *> previous(host.active_plugins().begin(), host.active_plugins().end());
+    const Slic3r::ScopeGuard restore([&]() {
+        host.clear_active_plugins();
+        host.set_plugin_contract_packages({});
+        for (Slic3r::Plugin *plugin : previous) host.set_plugin_active(plugin, true);
+    });
+    const boost::filesystem::path repository = boost::filesystem::path("build/temp") /
+        boost::filesystem::unique_path("missing-contract-library-%%%%-%%%%");
+    const std::string high_id = "fixture.contract.missing.v2";
+    const boost::filesystem::path high = repository / high_id;
+    write_package_metadata(high, high_id);
+    {
+        boost::nowide::ofstream manifest((high / "version.ini").string(), std::ios::app);
+        manifest << "\n[contracts]\nfixture.shared=2\n";
+    }
+    if (host.get_plugin("fixture.contract.v1") == nullptr) {
+        const boost::filesystem::path low = repository / "fixture.contract.v1";
+        write_package_metadata(low, "fixture.contract.v1");
+        {
+            boost::nowide::ofstream manifest((low / "version.ini").string(), std::ios::app);
+            manifest << "\n[contracts]\nfixture.shared=1\n";
+        }
+        boost::filesystem::copy_file(SLIC3R_TEST_CONTRACT_V1_DLL, low / plugin_library_filename());
+    }
+    // A loaded library stays mapped on Windows, so retain the test repository.
+    Slic3r::load_plugin_packages_from_repository(repository, host);
+    const Slic3r::PluginPackageLoadReport *report = host.plugin_package_load_report(high_id);
+    REQUIRE(report != nullptr);
+    CHECK(report->state == Slic3r::PluginPackageLoadState::Failed);
+    REQUIRE(host.get_plugin("fixture.contract.v1") != nullptr);
+    host.clear_active_plugins();
+    host.set_plugin_contract_packages({{high_id, high_id}});
+    REQUIRE(host.set_plugin_active("fixture.contract.v1", true));
+    CHECK_FALSE(host.set_plugin_active(high_id, true));
+    CHECK(host.plugin_contracts().at("fixture.shared").version == 2);
+    CHECK_FALSE(host.is_plugin_active("fixture.contract.v1"));
+    CHECK(host.blocked_plugin_activations().at("fixture.contract.v1").find(high_id) != std::string::npos);
+    CHECK_FALSE(host.set_plugin_active(high_id, false));
+    CHECK(host.plugin_contracts().at("fixture.shared").version == 1);
+    CHECK(host.is_plugin_active("fixture.contract.v1"));
+}
 
 TEST_CASE("Plugin loader reports a missing registration export",
           "[plugins][loader][diagnostics]")

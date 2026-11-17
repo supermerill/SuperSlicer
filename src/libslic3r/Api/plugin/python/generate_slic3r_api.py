@@ -37,6 +37,9 @@ from pathlib import Path
 
 HEADER_ROOT = Path(__file__).resolve().parents[1] / "c"
 DEFAULT_OUTPUT = Path(__file__).resolve().with_name("slic3r_api_generated.py")
+CONTRACT_DEFINITION = re.compile(
+    r'^[ \t]*#[ \t]*define[ \t]+SLIC3R_PLUGIN_CONTRACT_(\w+)\([ \t]*F[ \t]*\)[ \t]+F[ \t]*\([ \t]*"([^"]*)"[ \t]*,[ \t]*([0-9]+)[ \t]*\)[ \t]*$',
+    re.MULTILINE)
 
 HEADER_ORDER = [
     "slic3r_def.h",
@@ -333,7 +336,7 @@ def sanitize_expr(expr: str) -> str:
     return expr.strip()
 
 
-def try_eval(expr: str, values: dict[str, int | float | str]) -> int | float | str | None:
+def try_eval(expr: str, values: dict[str, int | float | str | tuple[str, int]]) -> int | float | str | tuple[str, int] | None:
     expr = sanitize_expr(expr)
     if not expr:
         return None
@@ -344,11 +347,17 @@ def try_eval(expr: str, values: dict[str, int | float | str]) -> int | float | s
         return None
 
 
-def parse_constants(text: str) -> list[tuple[str, int | float | str]]:
-    values: dict[str, int | float | str] = {}
+def parse_constants(text: str) -> list[tuple[str, int | float | str | tuple[str, int]]]:
+    values: dict[str, int | float | str | tuple[str, int]] = {}
     ordered: list[str] = []
+    # Preserve each contract's name and version literals together.
+    for suffix, name, version in CONTRACT_DEFINITION.findall(text):
+        constant = "SLIC3R_PLUGIN_CONTRACT_" + suffix
+        if constant not in values:
+            ordered.append(constant)
+        values[constant] = (name, int(version))
 
-    for match in re.finditer(r"^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.+?)$", text, flags=re.M):
+    for match in re.finditer(r"^[ \t]*#define[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+(.+?)$", text, flags=re.M):
         name, expr = match.groups()
         if "(" in name:
             continue
@@ -579,6 +588,7 @@ def ctype_expr(c_type: str, class_names: set[str], callback_names: dict[str, str
 
 
 PRIMITIVE_CTYPES = {
+    "bool": "ctypes.c_bool",
     "char": "ctypes.c_char",
     "void": "None",
     "int": "ctypes.c_int",
@@ -754,6 +764,7 @@ def generate_abi_catalog() -> str:
     path_by_name = {path.relative_to(root).as_posix(): path for path in paths}
     versions = {}
     direct_dependencies = {}
+    contracts = {}
 
     for name, path in path_by_name.items():
         text = path.read_text(encoding="utf-8")
@@ -761,6 +772,9 @@ def generate_abi_catalog() -> str:
         minor = re.search(r"^#define SLIC3R_PLUGIN_API_\w+_MINOR\s+(\d+)[uU]?\s*$", text, re.MULTILINE)
         if major and minor:
             versions[name] = [int(major[1]), int(minor[1])]
+        contracts[name] = dict((n, int(v)) for _suffix, n, v in CONTRACT_DEFINITION.findall(text))
+        if contracts[name] and name not in versions:
+            versions[name] = [0, 0]
 
         dependencies = []
         for include in re.findall(r'^\s*#include\s+"([^"]+)"', text, re.MULTILINE):
@@ -813,6 +827,7 @@ def generate_abi_catalog() -> str:
             name: {
                 "version": versions[name],
                 "dependencies": versioned_dependencies(name),
+                "contracts": contracts[name],
             }
             for name in sorted(versions)
         },

@@ -29,6 +29,9 @@ are intentionally separate so a consumer only depends on the state it needs.
 
 #define PRINTING_LAYER_ENTRY_POSITION_PROPERTY_NAME "slic3r.printing_layer.entry_position"
 #define PRINTING_LAYER_ENTRY_TOOL_PROPERTY_NAME "slic3r.printing_layer.entry_tool"
+/* A layout or meaning change requires a bump to the corresponding version. */
+#define PRINTING_LAYER_ENTRY_POSITION_PROPERTY_VERSION 1u
+#define PRINTING_LAYER_ENTRY_TOOL_PROPERTY_VERSION 1u
 
 typedef enum raw_printing_layer_entry_position_state {
     RAW_PRINTING_LAYER_ENTRY_POSITION_UNKNOWN = 0,
@@ -60,6 +63,7 @@ static inline plugin_property_type register_printing_layer_entry_position_proper
     return (plugin_property_type)orchestrator_register_property(
         orchestrator,
         PRINTING_LAYER_ENTRY_POSITION_PROPERTY_NAME,
+        PRINTING_LAYER_ENTRY_POSITION_PROPERTY_VERSION,
         (uint32_t)sizeof(c_printing_layer_entry_position_property),
         alignment);
 }
@@ -76,6 +80,7 @@ static inline plugin_property_type register_printing_layer_entry_tool_property(
     return (plugin_property_type)orchestrator_register_property(
         orchestrator,
         PRINTING_LAYER_ENTRY_TOOL_PROPERTY_NAME,
+        PRINTING_LAYER_ENTRY_TOOL_PROPERTY_VERSION,
         (uint32_t)sizeof(c_printing_layer_entry_tool_property),
         alignment);
 }
@@ -102,7 +107,7 @@ inline PluginPropertyKey<PrintingLayerEntryPositionProperty>
 printing_layer_entry_position_property_key(orchestrator_handle *orchestrator)
 {
     return PluginPropertyKey<PrintingLayerEntryPositionProperty>::register_dynamic(
-        orchestrator, PRINTING_LAYER_ENTRY_POSITION_PROPERTY_NAME);
+        orchestrator, PRINTING_LAYER_ENTRY_POSITION_PROPERTY_NAME, PRINTING_LAYER_ENTRY_POSITION_PROPERTY_VERSION);
 }
 
 /* Register and return the typed active-tool key owned by this orchestrator. */
@@ -110,7 +115,7 @@ inline PluginPropertyKey<PrintingLayerEntryToolProperty>
 printing_layer_entry_tool_property_key(orchestrator_handle *orchestrator)
 {
     return PluginPropertyKey<PrintingLayerEntryToolProperty>::register_dynamic(
-        orchestrator, PRINTING_LAYER_ENTRY_TOOL_PROPERTY_NAME);
+        orchestrator, PRINTING_LAYER_ENTRY_TOOL_PROPERTY_NAME, PRINTING_LAYER_ENTRY_TOOL_PROPERTY_VERSION);
 }
 
 } // namespace slic3r_api

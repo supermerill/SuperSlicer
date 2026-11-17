@@ -42,6 +42,12 @@ extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *);
 extern "C" SLIC3R_PLUGIN_API uint32_t slic3r_plugin_abi_version(void) { return 51u; }
 #else
 #include "libslic3r/Api/plugin/c/slic3r_plugin.h"
+#ifdef SLIC3R_TEST_CONTRACT_VERSION
+// Set the guard directly to publish this library's selected contract version
+// without including the shared payload header.
+#define SLIC3R_PLUGIN_CONTRACT_FIXTURE_SHARED(F) F("fixture.shared", SLIC3R_TEST_CONTRACT_VERSION)
+#define SLIC3R_PLUGIN_PACKAGE_CONTRACT_ENTRIES "tests/plugins/plugin_loader_contract_entries.inc"
+#endif
 static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES == 0, "Vtable version must be first.");
 
 #ifndef SLIC3R_TEST_PLUGIN_MISSING_ABI
@@ -138,8 +144,36 @@ extern "C" SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(
 #endif // SLIC3R_TEST_PLUGIN_LEGACY_ABI
 
 #ifndef SLIC3R_TEST_PLUGIN_MISSING_REGISTER
-extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *)
+extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *orch)
 {
+#ifdef SLIC3R_TEST_CONTRACT_VERSION
+    // Static callbacks and context remain valid for the retained fixture module.
+    static plugin_vtable table = [] {
+        plugin_vtable result{};
+        result.struct_size = sizeof(result);
+        result.get_id = [](void *) { return SLIC3R_TEST_CONTRACT_ID; };
+        result.get_name = result.get_id;
+        result.get_description = [](void *) { return "Shared contract fixture"; };
+        result.get_exclusive_group = [](void *) { return ""; };
+        result.get_step = [](void *) { return STEP_POST_SLICING; };
+        result.get_dependencies = [](void *) { return const_strings_t{}; };
+        result.get_priority = [](void *) -> int32_t { return 100; };
+        result.used_config_keys = [](void *, raw_used_config_key *) -> int32_t { return 0; };
+        result.defined_config_keys = [](void *, const char **) -> int32_t { return 0; };
+        result.initialize = [](void *, storage_handle *) -> int32_t {
+#ifdef SLIC3R_TEST_CONTRACT_INIT_FAIL
+            return PLUGIN_ERROR_GENERAL;
+#else
+            return PLUGIN_ERROR_OK;
+#endif
+        };
+        result.setup = [](void *, const plugin_run_context *, uint32_t) {};
+        result.setup_run = [](void *, const plugin_run_context *) {};
+        result.run = [](void *, const plugin_run_context *) {};
+        return result;
+    }();
+    orchestrator_register_plugin(orch, plugin_instance{nullptr, &table});
+#endif
 #ifdef SLIC3R_TEST_PLUGIN_THROW_REGISTER
     throw std::runtime_error("Registration fixture failure.");
 #endif

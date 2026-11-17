@@ -98,7 +98,7 @@ std::vector<GeneratedScript> generated_scripts(Print &print)
         slic3r_api::PluginPropertyKey<
             slic3r_api::NozzleCleaningPlugin::NozzleCleaningGeneratedProperty>::register_dynamic(
                 reinterpret_cast<orchestrator_handle *>(&orchestrator),
-                NOZZLE_CLEANING_MARKER);
+                NOZZLE_CLEANING_MARKER, slic3r_api::NozzleCleaningPlugin::k_generated_property_version);
     const PrintingPlan &core_plan = *print.printing_plan();
     const slic3r_api::ConstPrintingPlan plan(
         reinterpret_cast<const printing_plan_handle *>(&core_plan));

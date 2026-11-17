@@ -9,6 +9,97 @@ using namespace Slic3r;
 
 extern "C" int test_plugin_api_headers_c(void);
 
+// Maxima retain every selected source even when no compatible plugin remains.
+TEST_CASE("Dynamic contract maxima retain failed providers until user deactivation", "[plugins][contracts]")
+{
+    PluginContractDeclaration low{"fixture.low", {{"fixture.payload", 1}}, std::nullopt, false};
+    PluginContractDeclaration high{"fixture.high", {{"fixture.payload", 2}}, std::nullopt, true};
+    PluginContractDeclaration equal{"fixture.equal", {{"fixture.payload", 2}}, std::nullopt, false};
+    PluginContractResolution result = resolve_plugin_contracts({low, high, equal});
+    CHECK(result.contracts.at("fixture.payload").version == 2);
+    CHECK(result.contracts.at("fixture.payload").sources.size() == 2);
+    CHECK(result.incompatible.count("fixture.low") == 1);
+    CHECK(result.incompatible.at("fixture.low").find("fixture.high") != std::string::npos);
+    CHECK(result.incompatible.at("fixture.low").find("fixture.equal") != std::string::npos);
+    CHECK(result.incompatible.at("fixture.low").find("initialization failed") != std::string::npos);
+    result = resolve_plugin_contracts({low});
+    CHECK(result.contracts.at("fixture.payload").version == 1);
+    CHECK(result.incompatible.empty());
+    high.runtime = {{"fixture.payload", 3}};
+    result = resolve_plugin_contracts({low, high});
+    CHECK(result.incompatible.at("fixture.high").find("manifest/runtime") != std::string::npos);
+    CHECK(result.contracts.at("fixture.payload").version == 3);
+    CHECK_FALSE(validate_plugin_contracts({{"fixture.payload", 0}}).empty());
+    CHECK_FALSE(validate_plugin_contracts({{"slic3r_plugin_types.h", 1}}).empty());
+}
+
+// Requested built-in seeds remain authoritative even when a higher package fails.
+TEST_CASE("Requested built-ins take precedence over package maxima", "[plugins][contracts]")
+{
+    const PluginContractTable builtin = {{"fixture.payload", {1,
+        {{"builtin.first", ContractSourceKind::Builtin}, {"builtin.second", ContractSourceKind::Builtin}}}}};
+    const PluginContractDeclaration low{"package.low", {{"fixture.payload", 1}}, std::nullopt, false};
+    const PluginContractDeclaration high{"package.high", {{"fixture.payload", 2}}, std::nullopt, true};
+    PluginContractResolution result = resolve_plugin_contracts({low, high}, builtin);
+    CHECK(result.contracts.at("fixture.payload").version == 1);
+    CHECK(result.contracts.at("fixture.payload").sources.size() == 2);
+    CHECK(result.incompatible.count("package.low") == 0);
+    REQUIRE(result.incompatible.count("package.high") == 1);
+    CHECK(result.incompatible.at("package.high").find("builtin.first") != std::string::npos);
+    CHECK(result.incompatible.at("package.high").find("builtin.second") != std::string::npos);
+    CHECK(result.incompatible.at("package.high").find("declares 2") != std::string::npos);
+    CHECK(result.incompatible.at("package.high").find("Disable the built-in plugin(s)") != std::string::npos);
+    CHECK(result.incompatible.at("package.high").find("update 'package.high'") != std::string::npos);
+    // No requested built-in means no built-in seed, so even failed packages set maxima.
+    result = resolve_plugin_contracts({low, high});
+    CHECK(result.contracts.at("fixture.payload").version == 2);
+    CHECK(result.incompatible.count("package.low") == 1);
+}
+
+TEST_CASE("Compiled host contract seeds reject differing package versions", "[plugins][contracts]")
+{
+    const PluginContractTable host = {{"fixture.fixed_payload", {2, {{"", ContractSourceKind::Host}}}}};
+    const PluginContractResolution result = resolve_plugin_contracts({
+        {"package.low", {{"fixture.fixed_payload", 1}}, std::nullopt, false},
+        {"package.high", {{"fixture.fixed_payload", 3}}, std::nullopt, false}}, host);
+    CHECK(result.contracts.at("fixture.fixed_payload").version == 2);
+    REQUIRE(result.incompatible.size() == 2);
+    for (const auto &[id, message] : result.incompatible) {
+        CHECK(message.find("from host") != std::string::npos);
+        CHECK(message.find("Update '" + id + "'") != std::string::npos);
+        CHECK(message.find("Disable") == std::string::npos);
+    }
+}
+
+// Resolve each name independently rather than selecting a compatible clique.
+TEST_CASE("Dynamic contract cycles can reject every provider", "[plugins][contracts]")
+{
+    const PluginContractResolution result = resolve_plugin_contracts({
+        {"a", {{"fixture.a", 2}, {"fixture.b", 1}}, std::nullopt, false},
+        {"b", {{"fixture.b", 2}, {"fixture.c", 1}}, std::nullopt, false},
+        {"c", {{"fixture.c", 2}, {"fixture.a", 1}}, std::nullopt, false}});
+    CHECK(result.incompatible.size() == 3);
+    CHECK(result.contracts.size() == 3);
+    for (const auto &[name, entry] : result.contracts) CHECK(entry.version == 2);
+}
+
+TEST_CASE("Package shared contracts parse literal names and reject invalid versions", "[plugins][contracts][repository]")
+{
+    const std::string prefix = "[plugin]\npackage_version=1\nslicer_version=1\n[abi]\nslic3r_plugin_types.h=4.0\n";
+    for (const std::string &section : {std::string(""), std::string("[contracts]\nfixture.payload=1\n"),
+             std::string("[contracts]\nfixture.payload=0\n"), std::string("[contracts]\nslic3r_plugin_types.h=1\n"),
+             std::string("[contracts]\nfixture.payload=1\nfixture.payload=2\n")}) {
+        PluginPackageMetadata metadata;
+        std::string error;
+        REQUIRE(parse_plugin_package_metadata(prefix + section, metadata, error));
+        CHECK(metadata.compatibility.compatible() == (section.empty() || section == "[contracts]\nfixture.payload=1\n"));
+        if (!metadata.compatibility.compatible()) {
+            CHECK(metadata.compatibility.message().find("Section [contracts]") != std::string::npos);
+            CHECK(metadata.compatibility.message().find("Section [abi]") == std::string::npos);
+        }
+    }
+}
+
 // Check the additive extrusion contract without changing public structure sizes or the two legacy flag bits.
 TEST_CASE("Extrusion rotation publishes minor 1.1 and refuses later requirements",
           "[plugins][abi][rotation]")
@@ -78,14 +169,14 @@ TEST_CASE("Package ABI uses literal header names and ignores the build version",
 }
 
 // Parse test-owned package descriptions against the compiled header-version table without loading plugin code.
-TEST_CASE("Orchestrator package requirements accept 3.5 and reject newer minors", "[plugins][abi][repository]")
+TEST_CASE("Orchestrator package requirements require major 4 and reject newer minors", "[plugins][abi][repository]")
 {
-    const std::string version = GENERATE(std::string("3.4"), std::string("3.5"), std::string("3.6"));
+    const std::string version = GENERATE(std::string("3.5"), std::string("4.0"), std::string("4.1"));
     PluginPackageMetadata metadata;
     std::string error;
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n"
         "[abi]\nslic3r_plugin_types.h=4.0\nslic3r_orchestrator.h=" + version + "\n", metadata, error));
-    CHECK(metadata.compatibility.compatible() == (version != "3.6"));
+    CHECK(metadata.compatibility.compatible() == (version == "4.0"));
 }
 
 // Check additive data-tree requirements against the host's compiled version table.

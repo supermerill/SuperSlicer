@@ -45,9 +45,6 @@ namespace slic3r_api { namespace NozzleCleaningPlugin {
 namespace {
 
 const char *const k_no_dependencies[] = { nullptr };
-const char *const k_generated_property_name =
-    "superslicer.nozzle_cleaning.generated";
-
 const raw_used_config_key k_used_config_keys[] = {
     { "nozzle_cleaning_gcode", RAW_CO_STRING, RAW_CONTAINER_TYPE_PROJECT, RAW_PRESET_TYPE_FFF_PRINTER },
     { "nozzle_cleaning_interval_layers", RAW_CO_INT, RAW_CONTAINER_TYPE_PROJECT, RAW_PRESET_TYPE_FFF_PRINTER },
@@ -1134,7 +1131,7 @@ NozzleCleaning &NozzleCleaning::instance(orchestrator_handle *orchestrator)
 NozzleCleaning::NozzleCleaning(orchestrator_handle *orchestrator) :
     PluginBase(orchestrator),
     m_generated_property(PluginPropertyKey<NozzleCleaningGeneratedProperty>::register_dynamic(
-        orchestrator, k_generated_property_name))
+        orchestrator, k_generated_property_name, k_generated_property_version))
 {}
 
 const char *NozzleCleaning::id_impl() const noexcept

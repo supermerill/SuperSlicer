@@ -781,7 +781,16 @@ def serialize_manifest(requirements: set[str], catalog: AbiCatalog) -> str:
     lines = ["[abi]"]
     for header in sorted(requirements):
         version = catalog.headers[header]["version"]
-        lines.append(f"{header} = {version[0]}.{version[1]}")
+        if version != [0, 0]:
+            lines.append(f"{header} = {version[0]}.{version[1]}")
+    contracts = {}
+    for header in sorted(requirements):
+        for name, version in catalog.headers[header].get("contracts", {}).items():
+            if name in contracts and contracts[name] != version:
+                raise ValueError(f"Conflicting shared contract: {name}")
+            contracts[name] = version
+    lines += ["", "[contracts]"]
+    lines += [f"{name} = {version}" for name, version in sorted(contracts.items())]
     return "\n".join(lines) + "\n"
 
 

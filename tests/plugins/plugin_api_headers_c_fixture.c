@@ -13,6 +13,7 @@
    types, not distinct structs introduced inside function prototypes. The step
    calls are type-checked in uncalled functions and never reach a live host.
    Finalization also instantiates the fixed-size bridge payloads from slic3r_bridge.h.
+   Contract accessors expose a C11 integer constant and the matching stable name.
 
    Calls written in the unexecuted compile-only probe body:
 
@@ -28,6 +29,7 @@
 #elif defined(__GNUC__)
 #pragma GCC diagnostic error "-Wincompatible-pointer-types"
 #endif
+#include <string.h>
 #include "libslic3r/Api/plugin/c/slic3r_volume.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
 #include "libslic3r/Api/plugin/c/slic3r_clipper.h"
@@ -40,6 +42,8 @@
 #ifdef __cplusplus
 #error This fixture must be compiled as C.
 #endif
+_Static_assert(SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_SURFACE) == 1,
+    "The bridge surface contract version is a C integer constant.");
 
 /* Borrow but ignore the payload, storage and entries; return success without
    mutation. Its exact C signature checks the finalization callback type. */
@@ -224,7 +228,8 @@ int test_plugin_api_headers_c(void)
     /* A call with no argument at all is rejected before anything is dereferenced. */
     if (slice_fn(NULL, NULL, NULL, NULL, 0u, NULL) != RAW_MESH_SLICE_STATUS_INVALID_ARGUMENT)
         return 0;
-    return perimeter_slices_fn != 0 && perimeter_slices_fn(NULL) == NULL &&
+    return strcmp(SLIC3R_CONTRACT_NAME(BRIDGE_PREPARATION_SURFACE), "bridge_preparation.surface") == 0 &&
+           perimeter_slices_fn != 0 && perimeter_slices_fn(NULL) == NULL &&
            diff_ex_fn != 0 && intersection_ex_fn != 0 && variable_offset_fn != 0 && expand_fn != 0 &&
            union_fn != 0 && union_ex_fn != 0 && offset_ex_fn != 0 && offset2_ex_fn != 0 &&
            fill_rules[0] == 0 && fill_rules[1] == 1 && fill_rules[2] == 2 &&

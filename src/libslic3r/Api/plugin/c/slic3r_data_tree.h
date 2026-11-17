@@ -234,7 +234,8 @@ classes.
 Normal creation flow:
 
     plugin_property_type type = orchestrator_register_property(
-        orch, "my_plugin.surface_info", sizeof(my_surface_info), alignof(my_surface_info));
+        orch, SLIC3R_CONTRACT_NAME(MY_PLUGIN_SURFACE_INFO), SLIC3R_CONTRACT_VERSION(MY_PLUGIN_SURFACE_INFO),
+        sizeof(my_surface_info), alignof(my_surface_info));
 
     my_surface_info *info = (my_surface_info *)plugin_property_get_or_add_data_mutable(
         orch, surface_collection_get_properties_mutable(scratch_surfaces, index), type);

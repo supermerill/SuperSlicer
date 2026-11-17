@@ -6,6 +6,7 @@
 #include "test_data.hpp"
 
 #include "libslic3r/Api/plugin/c/slic3r_data_tree.h"
+#include "libslic3r/Api/plugin/c/slic3r_bridge.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
@@ -29,6 +30,7 @@
 #include "libslic3r/Steps/StepLayerHeightGeneration.hpp"
 #include "libslic3r/Steps/StepSlicing.hpp"
 #include "libslic3r/Surface.hpp"
+#include "libslic3r/Utils.hpp"
 
 #include <utility>
 #include <limits>
@@ -37,6 +39,55 @@
 #include <stdexcept>
 #include <vector>
 #include <thread>
+#include <boost/filesystem.hpp>
+#include <boost/nowide/fstream.hpp>
+
+// Version checks reject equal-sized incompatible payloads before storage is read.
+TEST_CASE("Property registry checks versions independently of payload layout", "[plugins][properties][contracts]")
+{
+    Slic3r::Orchestrator &host = Slic3r::Orchestrator::instance();
+    orchestrator_handle *orch = host.handle();
+    const slic3r_property_type type = orchestrator_register_property(orch, "fixture.versioned_payload", 1, 8, 4);
+    REQUIRE(type != SLIC3R_PROPERTY_TYPE_INVALID);
+    CHECK(orchestrator_register_property(orch, "fixture.versioned_payload", 1, 8, 4) == type);
+    CHECK(orchestrator_register_property(orch, "fixture.versioned_payload", 2, 8, 4) == SLIC3R_PROPERTY_TYPE_INVALID);
+    CHECK(orchestrator_register_property(orch, "fixture.versioned_payload", 1, 16, 4) == SLIC3R_PROPERTY_TYPE_INVALID);
+    CHECK(orchestrator_register_property(orch, "fixture.versioned_payload", 0, 8, 4) == SLIC3R_PROPERTY_TYPE_INVALID);
+    uint32_t version = 0;
+    REQUIRE(orchestrator_property_version(orch, type, &version));
+    CHECK(version == 1);
+    REQUIRE(orchestrator_property_version(orch, SLIC3R_PROPERTY_TYPE_BRIDGE_SURFACE, &version));
+    CHECK(version == 1);
+    REQUIRE(orchestrator_property_version(orch, SLIC3R_PROPERTY_TYPE_EXTRUSION_SPEED, &version));
+    CHECK(version == SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR);
+    REQUIRE(orchestrator_property_version(orch, SLIC3R_PROPERTY_TYPE_LAYER_SUPPORT, &version));
+    CHECK(version == SLIC3R_PLUGIN_API_DATA_TREE_MAJOR);
+    REQUIRE(orchestrator_property_version(orch, SLIC3R_PROPERTY_TYPE_BRIDGE_STRAND, &version));
+    CHECK(version == SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_VOLUME));
+    CHECK_FALSE(orchestrator_property_version(orch, type, nullptr));
+    CHECK_FALSE(orchestrator_property_version(orch, SLIC3R_PROPERTY_TYPE_INVALID, &version));
+    for (const char *name : {"bridge_preparation.surface", "bridge_preparation.volume", "support.pipeline_state"})
+        CHECK(orchestrator_register_property(orch, name, 2, 8, 4) == SLIC3R_PROPERTY_TYPE_INVALID);
+    Slic3r::Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope("build/temp/undeclared_fixture", true);
+    CHECK(orchestrator_register_property(orch, "fixture.private", 1, 8, 4) != SLIC3R_PROPERTY_TYPE_INVALID);
+    CHECK_FALSE(host.property_contract_declared("bridge_preparation.surface", 1));
+    CHECK(orchestrator_register_property(orch, "bridge_preparation.atomic_strand", 1,
+        sizeof(c_bridge_strand_property), alignof(c_bridge_strand_property)) == SLIC3R_PROPERTY_TYPE_INVALID);
+    CHECK(orchestrator_register_property(orch, "slic3r.extrusion.speed", SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR,
+        sizeof(c_extrusion_property_speed), alignof(c_extrusion_property_speed)) == SLIC3R_PROPERTY_TYPE_EXTRUSION_SPEED);
+    CHECK(extrusion_property_register_type(orch, "fixture.private_extrusion", 8, 4) != EXTRUSION_PROPERTY_TYPE_INVALID);
+    host.begin_plugin_package_load("known-contract-owner", "build/temp/known-contract-owner", true,
+        {{"fixture.known_shared", 3}});
+    CHECK_FALSE(host.property_contract_declared("fixture.known_shared", 3));
+    CHECK(orchestrator_register_property(orch, "fixture.known_shared", 3, 8, 4) == SLIC3R_PROPERTY_TYPE_INVALID);
+    host.begin_plugin_package_load("undeclared_fixture", "build/temp/undeclared_fixture", true,
+        {{"fixture.known_shared", 3}, {"bridge_preparation.volume", 1}});
+    CHECK(orchestrator_register_property(orch, "bridge_preparation.atomic_strand", 1,
+        sizeof(c_bridge_strand_property), alignof(c_bridge_strand_property)) == SLIC3R_PROPERTY_TYPE_BRIDGE_STRAND);
+    CHECK(host.property_contract_declared("fixture.known_shared", 3));
+    CHECK_FALSE(host.property_contract_declared("fixture.known_shared", 2));
+    CHECK(orchestrator_register_property(orch, "fixture.known_shared", 3, 8, 4) != SLIC3R_PROPERTY_TYPE_INVALID);
+}
 
 namespace {
 using namespace Slic3r;
@@ -91,7 +142,7 @@ orchestrator_handle *test_orchestrator_handle()
 slic3r_api::PluginPropertyKey<TestSurfacePayload> test_surface_payload_key()
 {
     return slic3r_api::PluginPropertyKey<TestSurfacePayload>::register_dynamic(
-        test_orchestrator_handle(), "tests.surface.payload");
+        test_orchestrator_handle(), "tests.surface.payload", 1);
 }
 
 slic3r_api::PluginProperties property_view(PluginPropertyContainer &container)
@@ -176,7 +227,220 @@ private:
 };
 #endif
 
+// Register a conflicting descriptor during initialization so diagnostics retain
+// the requesting plugin identity rather than only a process-wide log line.
+class PropertyConflictProbe : public slic3r_api::PluginBase
+{
+public:
+    explicit PropertyConflictProbe(orchestrator_handle *orch, const char *id = "tests.property.conflict") :
+        PluginBase(orch), m_orch(orch), m_id(id) {}
+    std::string contract_name = "tests.attributed.payload";
+    uint32_t version = 2;
+    uint32_t byte_count = 8;
+    uint32_t alignment = 4;
+    mutable slic3r_property_type result = SLIC3R_PROPERTY_TYPE_INVALID;
+private:
+    const char *id_impl() const noexcept override { return m_id.c_str(); }
+    const char *name_impl() const noexcept override { return "Property conflict probe"; }
+    slicing_step_t step_impl() const noexcept override { return STEP_POST_SLICING; }
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    int32_t priority_impl() const noexcept override { return 0; }
+    void inilialize_impl(storage_handle *) const override {
+        result = orchestrator_register_property(m_orch, contract_name.c_str(), version, byte_count, alignment);
+    }
+    void run_impl(const plugin_run_context *) const override {}
+    orchestrator_handle *m_orch;
+    std::string m_id;
+};
+
 } // namespace
+
+// Scopes observe reused properties as well as new ones, including registrations
+// after a module member is registered. Only initialization can replace a descriptor.
+TEST_CASE("Disabled built-in property holders permit initializing package replacements", "[plugins][properties][contracts]")
+{
+    Orchestrator &host = Orchestrator::instance();
+    const std::vector<Plugin *> previous(host.active_plugins().begin(), host.active_plugins().end());
+    const ScopeGuard restore([&]() {
+        host.clear_active_plugins();
+        for (Plugin *plugin : previous) host.set_plugin_active(plugin, true);
+    });
+    static std::vector<std::unique_ptr<PropertyConflictProbe>> probes;
+    for (const std::string scenario : {"disabled", "requested", "loading", "package_owned", "layout"}) {
+        host.clear_active_plugins();
+        const std::string name = "tests.release." + scenario;
+        const std::string builtin_id = name + ".builtin";
+        const std::string external_id = name + ".external";
+        probes.emplace_back(new PropertyConflictProbe(host.handle(), builtin_id.c_str()));
+        PropertyConflictProbe &builtin = *probes.back();
+        builtin.contract_name = name;
+        builtin.version = 1;
+        slic3r_property_type old_type;
+        {
+            Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope({}, false);
+            REQUIRE(host.register_plugin(builtin.c_instance()));
+            old_type = orchestrator_register_property(host.handle(), name.c_str(), 1, 8, 4);
+            REQUIRE(old_type != SLIC3R_PROPERTY_TYPE_INVALID);
+        }
+        // A second module reuses the descriptor and must also become a holder.
+        probes.emplace_back(new PropertyConflictProbe(host.handle(), (builtin_id + ".second").c_str()));
+        PropertyConflictProbe &second = *probes.back();
+        second.contract_name = name;
+        second.version = 1;
+        {
+            Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope({}, false);
+            CHECK(orchestrator_register_property(host.handle(), name.c_str(), 1, 8, 4) == old_type);
+            REQUIRE(host.register_plugin(second.c_instance()));
+        }
+        const boost::filesystem::path package = boost::filesystem::path("build/temp") /
+            boost::filesystem::unique_path("property-release-%%%%-%%%%");
+        boost::filesystem::create_directories(package);
+        const ScopeGuard cleanup([&]() { boost::filesystem::remove_all(package); });
+        const std::string package_id = package.filename().string();
+        const bool requested = scenario == "requested";
+        const bool layout = scenario == "layout";
+        {
+            boost::nowide::ofstream manifest((package / "version.ini").string());
+            manifest << "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n"
+                        "[abi]\nslic3r_plugin_types.h=4.0\n[contracts]\n" << name << "="
+                     << (requested || layout ? 1 : 2) << "\n";
+        }
+        PluginPackageMetadata metadata;
+        std::string error;
+        REQUIRE(read_plugin_package_metadata((package / "version.ini").string(), metadata, error));
+        REQUIRE(metadata.contracts.size() == 1);
+        REQUIRE(metadata.contracts.at(name) == (requested || layout ? 1 : 2));
+        host.begin_plugin_package_load(package_id, package.string(), false, metadata.contracts);
+        probes.emplace_back(new PropertyConflictProbe(host.handle(), external_id.c_str()));
+        PropertyConflictProbe &external = *probes.back();
+        external.contract_name = name;
+        external.version = layout ? 1 : 2;
+        external.byte_count = layout ? 16 : 8;
+        {
+            Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope(package.string(), true);
+            if (scenario == "package_owned") {
+                // The declaration gate permits only the manifest's version.
+                // A separate matching manifest gives this descriptor a package holder.
+                boost::nowide::ofstream manifest((package / "version.ini").string());
+                manifest << "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n"
+                            "[abi]\nslic3r_plugin_types.h=4.0\n[contracts]\n" << name << "=1\n";
+                manifest.close();
+                REQUIRE(read_plugin_package_metadata((package / "version.ini").string(), metadata, error));
+                REQUIRE(metadata.contracts.size() == 1);
+                REQUIRE(metadata.contracts.at(name) == 1);
+                host.begin_plugin_package_load(package_id, package.string(), false, metadata.contracts);
+                CHECK(orchestrator_register_property(host.handle(), name.c_str(), 1, 8, 4) == old_type);
+            }
+            REQUIRE(host.register_plugin(external.c_instance()));
+            // Loading never releases even a descriptor held only by disabled built-ins.
+            CHECK(orchestrator_register_property(host.handle(), name.c_str(), 2, 8, 4) == SLIC3R_PROPERTY_TYPE_INVALID);
+        }
+        host.finish_plugin_package_load(package_id);
+        if (scenario == "loading") continue;
+        if (requested) REQUIRE(host.set_plugin_active(builtin_id + ".second", true));
+        REQUIRE(host.set_plugin_active(external_id, true));
+        host.consume_plugin_messages();
+        host.initialize_plugins();
+        if (requested || scenario == "package_owned") {
+            CHECK(external.result == SLIC3R_PROPERTY_TYPE_INVALID);
+            bool attributed = false;
+            for (const Orchestrator::PluginMessage &message : host.consume_plugin_messages()) {
+                if (message.plugin_id != external_id) continue;
+                attributed = true;
+                CHECK(message.message.find(name) != std::string::npos);
+                CHECK(message.message.find("registrant '" + external_id + "'") != std::string::npos);
+            }
+            CHECK(attributed);
+        } else {
+            REQUIRE(external.result != SLIC3R_PROPERTY_TYPE_INVALID);
+            CHECK(external.result != old_type);
+            CHECK(host.property_info(name.c_str())->type == external.result);
+            CHECK(host.property_info(name.c_str())->version == external.version);
+            uint32_t version = 0;
+            REQUIRE(orchestrator_property_version(host.handle(), external.result, &version));
+            CHECK(version == external.version);
+            REQUIRE(orchestrator_property_version(host.handle(), old_type, &version));
+            CHECK(version == 1);
+            CHECK(orchestrator_register_property(host.handle(), name.c_str(), external.version,
+                external.byte_count, 4) == external.result);
+        }
+    }
+}
+
+// Both version and layout conflicts reject the registrant with source attribution.
+TEST_CASE("Property conflicts retain existing and requesting identities", "[plugins][properties][contracts]")
+{
+    Orchestrator &host = Orchestrator::instance();
+    const std::vector<Plugin *> previous(host.active_plugins().begin(), host.active_plugins().end());
+    const ScopeGuard restore([&]() {
+        host.clear_active_plugins();
+        for (Plugin *plugin : previous) host.set_plugin_active(plugin, true);
+    });
+    host.clear_active_plugins();
+    REQUIRE(orchestrator_register_property(host.handle(), "tests.attributed.payload", 1, 8, 4) != SLIC3R_PROPERTY_TYPE_INVALID);
+    static PropertyConflictProbe probe(host.handle());
+    if (host.get_plugin("tests.property.conflict") == nullptr)
+        REQUIRE(host.register_plugin(probe.c_instance()));
+    for (const bool version_conflict : {true, false}) {
+        probe.version = version_conflict ? 2 : 1;
+        probe.byte_count = version_conflict ? 8 : 16;
+        host.consume_plugin_messages();
+        REQUIRE(host.set_plugin_active("tests.property.conflict", true));
+        host.initialize_plugins();
+        CHECK(probe.result == SLIC3R_PROPERTY_TYPE_INVALID);
+        CHECK_FALSE(host.is_plugin_active("tests.property.conflict"));
+        bool attributed = false;
+        for (const Orchestrator::PluginMessage &message : host.consume_plugin_messages()) {
+            if (message.plugin_id != "tests.property.conflict") continue;
+            attributed = true;
+            CHECK(message.message.find("tests.attributed.payload") != std::string::npos);
+            CHECK(message.message.find("version 1 from host") != std::string::npos);
+            CHECK(message.message.find("registrant 'tests.property.conflict'") != std::string::npos);
+            CHECK(message.message.find(version_conflict ? "requests version 2" : "size 16") != std::string::npos);
+        }
+        CHECK(attributed);
+    }
+}
+
+// Fixed-ID payload conflicts fail initialization with the same attributed
+// metadata diagnostic as dynamic registrations, even for external registrants.
+TEST_CASE("Built-in property conflicts retain an external initializer's identity", "[plugins][properties][contracts]")
+{
+    Orchestrator &host = Orchestrator::instance();
+    const std::vector<Plugin *> previous(host.active_plugins().begin(), host.active_plugins().end());
+    const ScopeGuard restore([&]() {
+        host.clear_active_plugins();
+        for (Plugin *plugin : previous) host.set_plugin_active(plugin, true);
+    });
+    host.clear_active_plugins();
+    const char *id = "tests.property.builtin.conflict.external";
+    static PropertyConflictProbe probe(host.handle(), id);
+    probe.contract_name = "bridge_preparation.surface";
+    probe.version = 2;
+    probe.byte_count = sizeof(c_bridge_surface_property);
+    probe.alignment = alignof(c_bridge_surface_property);
+    if (host.get_plugin(id) == nullptr) {
+        Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope("build/temp/property_conflict_external", true);
+        REQUIRE(host.register_plugin(probe.c_instance()));
+    }
+    host.consume_plugin_messages();
+    REQUIRE(host.set_plugin_active(id, true));
+    host.initialize_plugins();
+    CHECK(probe.result == SLIC3R_PROPERTY_TYPE_INVALID);
+    CHECK_FALSE(host.is_plugin_active(id));
+    bool attributed = false;
+    for (const Orchestrator::PluginMessage &message : host.consume_plugin_messages()) {
+        if (message.plugin_id != id) continue;
+        attributed = true;
+        CHECK(message.message.find("bridge_preparation.surface") != std::string::npos);
+        CHECK(message.message.find("version 1 from host") != std::string::npos);
+        CHECK(message.message.find("size " + std::to_string(sizeof(c_bridge_surface_property))) != std::string::npos);
+        CHECK(message.message.find("alignment " + std::to_string(alignof(c_bridge_surface_property))) != std::string::npos);
+        CHECK(message.message.find("registrant '" + std::string(id) + "'") != std::string::npos);
+        CHECK(message.message.find("requests version 2") != std::string::npos);
+    }
+    CHECK(attributed);
+}
 
 TEST_CASE("Data-tree property getters preserve exact inclusive editing windows",
           "[plugins][properties][freeze]")
@@ -870,13 +1134,13 @@ TEST_CASE("PluginPropertyKey gives built-in and dynamic properties one access mo
 
     const PluginPropertyKey<RuntimePropertyPayload> first_key =
         PluginPropertyKey<RuntimePropertyPayload>::register_dynamic(
-            test_orchestrator_handle(), "tests.plugin-property-key.first");
+            test_orchestrator_handle(), "tests.plugin-property-key.first", 1);
     const PluginPropertyKey<RuntimePropertyPayload> repeated_key =
         PluginPropertyKey<RuntimePropertyPayload>::register_dynamic(
-            test_orchestrator_handle(), "tests.plugin-property-key.first");
+            test_orchestrator_handle(), "tests.plugin-property-key.first", 1);
     const PluginPropertyKey<RuntimePropertyPayload> second_key =
         PluginPropertyKey<RuntimePropertyPayload>::register_dynamic(
-            test_orchestrator_handle(), "tests.plugin-property-key.second");
+            test_orchestrator_handle(), "tests.plugin-property-key.second", 1);
 
     CHECK(first_key.type() == repeated_key.type());
     CHECK(first_key.type() != second_key.type());
@@ -948,7 +1212,7 @@ TEST_CASE("PluginPropertyKey gives built-in and dynamic properties one access mo
     // A stable name may never be rebound to a different binary payload.
     CHECK_THROWS_AS(
         PluginPropertyKey<IncompatibleRuntimePropertyPayload>::register_dynamic(
-            test_orchestrator_handle(), "tests.plugin-property-key.first"),
+            test_orchestrator_handle(), "tests.plugin-property-key.first", 1),
         std::runtime_error);
 }
 
@@ -1165,7 +1429,7 @@ TEST_CASE("Extrusion visitors resolve inherited dynamic properties by key",
 
     const PluginPropertyKey<RuntimePropertyPayload> property_key =
         PluginPropertyKey<RuntimePropertyPayload>::register_dynamic(
-            test_orchestrator_handle(), "tests.plugin-property-key.visitor");
+            test_orchestrator_handle(), "tests.plugin-property-key.visitor", 1);
 
     PluginStorage storage;
     StoredExtrusionEntity root(reinterpret_cast<storage_handle *>(&storage));

@@ -507,6 +507,8 @@ struct TransitionMarker
 {
     uint32_t id;
 };
+// A layout or meaning change requires a version bump.
+constexpr uint32_t TRANSITION_MARKER_VERSION = 1;
 
 using MarkerEntity = slic3r_api::PrintingEntity<TransitionMarker>;
 
@@ -516,7 +518,7 @@ void process_marked_entities(
 {
     const slic3r_api::PluginPropertyKey<TransitionMarker> marker_key =
         slic3r_api::PluginPropertyKey<TransitionMarker>::register_dynamic(
-            orchestrator, "example.transition_marker");
+            orchestrator, "example.transition_marker", TRANSITION_MARKER_VERSION);
 
     slic3r_api::PrintingEntityPropertyTraversal<TransitionMarker> traversal(
         marker_key,

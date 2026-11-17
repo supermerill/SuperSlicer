@@ -12,6 +12,8 @@ Central source of compatibility decisions for installation and execution.
 Read all C contracts only here, not in every consumer. INI parsing preserves
 header names literally and never treats the informational slicer version as
 an ABI constraint.
+Resolution combines host/built-in seeds with selected package declarations.
+See doc/plugins/package-abi.md for precedence and declaration rules.
 
 Representative direct calls (branches are not a timeline):
 
@@ -22,12 +24,18 @@ Representative direct calls (branches are not a timeline):
         |-- host_plugin_api_contracts()
         |-- std::find_if()
         `-- version_text()
+
+    resolve_plugin_contracts()
+        |-- validate_plugin_contracts() rejects static-name collisions
+        |-- preserve authoritative seeds; collect unseeded package maxima and sources
+        `-- diagnose each selected plugin against the complete table
 */
 #include "PluginApiCompatibility.hpp"
 #include <algorithm>
 #include <charconv>
 #include <iterator>
 #include <set>
+#include <regex>
 #include <sstream>
 #include <boost/nowide/fstream.hpp>
 #include <boost/algorithm/string/trim.hpp>
@@ -193,6 +201,91 @@ PluginApiCompatibility validate_plugin_api_table(const std::vector<slic3r_major_
     return validate_plugin_api_requirements(requirements);
 }
 
+// Return the first invalid name/version or static-header collision; an empty
+// string means every dynamic declaration is valid.
+std::string validate_plugin_contracts(const std::map<std::string, uint32_t> &contracts)
+{
+    static const std::regex name_pattern("[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+");
+    for (const auto &[name, version] : contracts) {
+        for (const PluginApiRequirement &entry : host_plugin_api_contracts())
+            if (entry.header == name)
+                return "Dynamic contract '" + name + "' collides with a host-owned static header.";
+        if (version == 0 || !std::regex_match(name, name_pattern))
+            return "Invalid dynamic contract '" + name + "' version " + std::to_string(version) + ".";
+    }
+    return {};
+}
+
+// Preserve host and requested-built-in seeds, collect package maxima for other
+// names, then diagnose mismatches without shrinking the user-selected source set.
+PluginContractResolution resolve_plugin_contracts(const std::vector<PluginContractDeclaration> &active,
+                                                 const PluginContractTable &seeds)
+{
+    PluginContractResolution result;
+    result.contracts = seeds;
+    for (const PluginContractDeclaration &plugin : active) {
+        const std::map<std::string, uint32_t> &declarations = plugin.runtime ? *plugin.runtime : plugin.manifest;
+        const std::string invalid = validate_plugin_contracts(declarations);
+        if (!invalid.empty())
+            result.incompatible[plugin.plugin_id] = invalid;
+        if (plugin.runtime && *plugin.runtime != plugin.manifest)
+            result.incompatible[plugin.plugin_id] = "Plugin '" + plugin.plugin_id + "': manifest/runtime contract mismatch.";
+        for (const auto &[name, version] : declarations) {
+            if (!validate_plugin_contracts({{name, version}}).empty())
+                continue;
+            // A matching package does not own the authoritative version either.
+            if (seeds.count(name) != 0)
+                continue;
+            ResolvedPluginContract &entry = result.contracts[name];
+            if (version > entry.version) {
+                entry.version = version;
+                entry.sources.clear();
+            }
+            if (version == entry.version)
+                entry.sources.push_back({plugin.plugin_id, plugin.runtime ? ContractSourceKind::Runtime : ContractSourceKind::Manifest});
+        }
+    }
+    // Each mismatched contract appends one newline-terminated explanation to
+    // its plugin's diagnostic, naming every source and marking failed initialization.
+    for (const PluginContractDeclaration &plugin : active) {
+        const std::map<std::string, uint32_t> &declarations = plugin.runtime ? *plugin.runtime : plugin.manifest;
+        for (const auto &[name, version] : declarations) {
+            const PluginContractTable::const_iterator found = result.contracts.find(name);
+            if (found == result.contracts.end() || found->second.version == version)
+                continue;
+            std::string sources;
+            bool host_source = false;
+            for (const ContractSource &source : found->second.sources) {
+                if (!sources.empty()) sources += ", ";
+                if (source.kind == ContractSourceKind::Host) {
+                    sources += "host";
+                    host_source = true;
+                    continue;
+                }
+                if (source.kind == ContractSourceKind::Builtin) {
+                    sources += "built-in plugin '" + source.plugin_id + "'";
+                    continue;
+                }
+                sources += "'" + source.plugin_id + "' (" +
+                    (source.kind == ContractSourceKind::Runtime ? "runtime" : "manifest");
+                const std::vector<PluginContractDeclaration>::const_iterator provider = std::find_if(active.begin(), active.end(),
+                    [&source](const PluginContractDeclaration &candidate) { return candidate.plugin_id == source.plugin_id; });
+                if (provider != active.end() && provider->initialization_failed)
+                    sources += ", active, initialization failed";
+                sources += ")";
+            }
+            const std::string advice = seeds.count(name) == 0 ?
+                "Disable the source plugin or update '" + plugin.plugin_id + "'.\n" :
+                (host_source ? "Update '" + plugin.plugin_id + "'.\n" :
+                    "Disable the built-in plugin(s) or update '" + plugin.plugin_id + "'.\n");
+            result.incompatible[plugin.plugin_id] += "Contract '" + name + "' resolves to " +
+                std::to_string(found->second.version) + " from " + sources + ". Plugin '" + plugin.plugin_id +
+                "' declares " + std::to_string(version) + ": disabled. " + advice;
+        }
+    }
+    return result;
+}
+
 bool parse_plugin_package_metadata(const std::string &text, PluginPackageMetadata &metadata, std::string &error)
 {
     metadata = {};
@@ -202,9 +295,10 @@ bool parse_plugin_package_metadata(const std::string &text, PluginPackageMetadat
         // destroy the package identity needed to keep it inspectable in cache.
         // Section boundaries alone are scanned here; INI keys and values are
         // still parsed by property_tree, including duplicate-key rejection.
-        std::ostringstream identity_text, abi_text;
+        std::ostringstream identity_text, abi_text, contracts_text;
         std::istringstream input(text);
         bool in_abi = false;
+        bool in_contracts = false;
         size_t abi_sections = 0;
         std::string line;
         while (std::getline(input, line)) {
@@ -213,12 +307,15 @@ bool parse_plugin_package_metadata(const std::string &text, PluginPackageMetadat
                 const size_t closing = trimmed.find(']');
                 in_abi = closing != std::string::npos &&
                     boost::algorithm::trim_copy(trimmed.substr(1, closing - 1)) == "abi";
+                in_contracts = closing != std::string::npos &&
+                    boost::algorithm::trim_copy(trimmed.substr(1, closing - 1)) == "contracts";
                 if (in_abi)
                     ++abi_sections;
             }
             // Keep original line numbers in both streams for parser diagnostics.
             abi_text << (in_abi ? line : "") << '\n';
-            identity_text << (in_abi ? "" : line) << '\n';
+            contracts_text << (in_contracts ? line : "") << '\n';
+            identity_text << (in_abi || in_contracts ? "" : line) << '\n';
         }
         boost::property_tree::ptree tree;
         std::istringstream identity_input(identity_text.str());
@@ -226,6 +323,29 @@ bool parse_plugin_package_metadata(const std::string &text, PluginPackageMetadat
         const boost::property_tree::ptree &plugin = tree.get_child("plugin");
         metadata.package_version = plugin.get<std::string>("package_version", "");
         metadata.slicer_version = plugin.get<std::string>("slicer_version", "");
+        std::string contract_error;
+        try {
+            boost::property_tree::ptree contract_tree;
+            std::istringstream contracts_input(contracts_text.str());
+            boost::property_tree::read_ini(contracts_input, contract_tree);
+            const boost::optional<boost::property_tree::ptree &> contracts = contract_tree.get_child_optional("contracts");
+            if (contracts) {
+                for (const boost::property_tree::ptree::value_type &entry : *contracts) {
+                    const std::string value = entry.second.get_value<std::string>();
+                    uint32_t version = 0;
+                    const std::from_chars_result parsed = std::from_chars(value.data(), value.data() + value.size(), version);
+                    if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() || version == 0) {
+                        contract_error = "Invalid [contracts] version for '" + entry.first + "': " + value;
+                        break;
+                    }
+                    metadata.contracts.emplace(entry.first, version);
+                }
+            }
+            if (contract_error.empty())
+                contract_error = validate_plugin_contracts(metadata.contracts);
+        } catch (const std::exception &exception) {
+            contract_error = "Malformed [contracts] section: " + std::string(exception.what());
+        }
         if (abi_sections == 0) {
             metadata.compatibility.status = PluginApiCompatibilityStatus::Incompatible;
             metadata.compatibility.issues.push_back({"slic3r_plugin_types.h", {}, host_plugin_api_contracts().front().version,
@@ -274,6 +394,10 @@ bool parse_plugin_package_metadata(const std::string &text, PluginPackageMetadat
         metadata.compatibility = validate_plugin_api_requirements(metadata.abi);
         for (PluginApiIssue &issue : metadata.compatibility.issues)
             issue.detail = "Section [abi], key '" + issue.header + "': " + issue.detail;
+        if (!contract_error.empty()) {
+            metadata.compatibility.status = PluginApiCompatibilityStatus::Incompatible;
+            metadata.compatibility.issues.push_back({{}, {}, std::nullopt, "Section [contracts]: " + contract_error});
+        }
         return true;
     } catch (const std::exception &exception) {
         error = "Cannot read plugin version.ini: " + std::string(exception.what());

@@ -45,6 +45,7 @@ struct PropertyInfo
     const char *name;
     uint32_t byte_count;
     uint32_t alignment;
+    uint32_t version;
 };
 
 static ExtrusionEntity *to_extrusion(extrusion_entity_handle *me)
@@ -76,20 +77,22 @@ static const Orchestrator *to_orchestrator(const orchestrator_handle *me)
 static const std::vector<PropertyInfo> &builtin_property_infos()
 {
     static const std::vector<PropertyInfo> infos = {
-        { EXTRUSION_PROPERTY_TYPE_ATTRIBUTES,      "slic3r.extrusion.attributes",      sizeof(c_extrusion_property_attributes),      alignof(c_extrusion_property_attributes) },
-        { EXTRUSION_PROPERTY_TYPE_SPEED,           "slic3r.extrusion.speed",           sizeof(c_extrusion_property_speed),           alignof(c_extrusion_property_speed) },
-        { EXTRUSION_PROPERTY_TYPE_FAN,             "slic3r.extrusion.fan",             sizeof(c_extrusion_property_fan),             alignof(c_extrusion_property_fan) },
-        { EXTRUSION_PROPERTY_TYPE_MODIFIER,        "slic3r.extrusion.modifier",        sizeof(c_extrusion_property_modifier),        alignof(c_extrusion_property_modifier) },
-        { EXTRUSION_PROPERTY_TYPE_CUSTOM_GCODE,    "slic3r.extrusion.custom_gcode",    sizeof(c_extrusion_property_custom_gcode),    alignof(c_extrusion_property_custom_gcode) },
-        { EXTRUSION_PROPERTY_TYPE_SPECIAL_COMMAND, "slic3r.extrusion.special_command", sizeof(c_extrusion_property_special_command), alignof(c_extrusion_property_special_command) },
-        { EXTRUSION_PROPERTY_TYPE_OVERHANG,        "slic3r.extrusion.overhang",        sizeof(c_extrusion_property_overhang),        alignof(c_extrusion_property_overhang) },
-        { EXTRUSION_PROPERTY_TYPE_Z_OFFSET,        "slic3r.extrusion.z_offset",        sizeof(c_extrusion_property_z_offset),        alignof(c_extrusion_property_z_offset) },
-        { EXTRUSION_PROPERTY_TYPE_PERIMETER,       "slic3r.extrusion.perimeter",       sizeof(c_extrusion_property_perimeter),       alignof(c_extrusion_property_perimeter) },
-        { EXTRUSION_PROPERTY_TYPE_INFILL,          "slic3r.extrusion.infill",          sizeof(c_extrusion_property_infill),          alignof(c_extrusion_property_infill) },
-        { EXTRUSION_PROPERTY_TYPE_EXTRUSION_AXIS,  "slic3r.extrusion.axis",            sizeof(c_extrusion_property_extrusion_axis),  alignof(c_extrusion_property_extrusion_axis) },
-        { EXTRUSION_PROPERTY_TYPE_HEATER,           "slic3r.extrusion.heater",          sizeof(c_extrusion_property_heater),          alignof(c_extrusion_property_heater) },
-        { SLIC3R_PROPERTY_TYPE_BRIDGE_VOLUME, "bridge_preparation.volume.v1", sizeof(c_bridge_volume_property), alignof(c_bridge_volume_property) },
-        { SLIC3R_PROPERTY_TYPE_BRIDGE_STRAND, "bridge_preparation.atomic_strand.v1", sizeof(c_bridge_strand_property), alignof(c_bridge_strand_property) },
+        { EXTRUSION_PROPERTY_TYPE_ATTRIBUTES, "slic3r.extrusion.attributes", sizeof(c_extrusion_property_attributes), alignof(c_extrusion_property_attributes), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { EXTRUSION_PROPERTY_TYPE_SPEED, "slic3r.extrusion.speed", sizeof(c_extrusion_property_speed), alignof(c_extrusion_property_speed), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { EXTRUSION_PROPERTY_TYPE_FAN, "slic3r.extrusion.fan", sizeof(c_extrusion_property_fan), alignof(c_extrusion_property_fan), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { EXTRUSION_PROPERTY_TYPE_MODIFIER, "slic3r.extrusion.modifier", sizeof(c_extrusion_property_modifier), alignof(c_extrusion_property_modifier), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { EXTRUSION_PROPERTY_TYPE_CUSTOM_GCODE, "slic3r.extrusion.custom_gcode", sizeof(c_extrusion_property_custom_gcode), alignof(c_extrusion_property_custom_gcode), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { EXTRUSION_PROPERTY_TYPE_SPECIAL_COMMAND, "slic3r.extrusion.special_command", sizeof(c_extrusion_property_special_command), alignof(c_extrusion_property_special_command), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { EXTRUSION_PROPERTY_TYPE_OVERHANG, "slic3r.extrusion.overhang", sizeof(c_extrusion_property_overhang), alignof(c_extrusion_property_overhang), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { EXTRUSION_PROPERTY_TYPE_Z_OFFSET, "slic3r.extrusion.z_offset", sizeof(c_extrusion_property_z_offset), alignof(c_extrusion_property_z_offset), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { EXTRUSION_PROPERTY_TYPE_PERIMETER, "slic3r.extrusion.perimeter", sizeof(c_extrusion_property_perimeter), alignof(c_extrusion_property_perimeter), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { EXTRUSION_PROPERTY_TYPE_INFILL, "slic3r.extrusion.infill", sizeof(c_extrusion_property_infill), alignof(c_extrusion_property_infill), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { EXTRUSION_PROPERTY_TYPE_EXTRUSION_AXIS, "slic3r.extrusion.axis", sizeof(c_extrusion_property_extrusion_axis), alignof(c_extrusion_property_extrusion_axis), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { EXTRUSION_PROPERTY_TYPE_HEATER, "slic3r.extrusion.heater", sizeof(c_extrusion_property_heater), alignof(c_extrusion_property_heater), SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR },
+        { SLIC3R_PROPERTY_TYPE_BRIDGE_VOLUME, SLIC3R_CONTRACT_NAME(BRIDGE_PREPARATION_VOLUME), sizeof(c_bridge_volume_property), alignof(c_bridge_volume_property), SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_VOLUME) },
+        { SLIC3R_PROPERTY_TYPE_BRIDGE_VOLUME, "bridge_preparation.volume.v1", sizeof(c_bridge_volume_property), alignof(c_bridge_volume_property), SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_VOLUME) },
+        { SLIC3R_PROPERTY_TYPE_BRIDGE_STRAND, "bridge_preparation.atomic_strand", sizeof(c_bridge_strand_property), alignof(c_bridge_strand_property), SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_VOLUME) },
+        { SLIC3R_PROPERTY_TYPE_BRIDGE_STRAND, "bridge_preparation.atomic_strand.v1", sizeof(c_bridge_strand_property), alignof(c_bridge_strand_property), SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_VOLUME) },
     };
     return infos;
 }

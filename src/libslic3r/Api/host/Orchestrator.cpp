@@ -93,6 +93,10 @@ Cleanup happens when recomputing from a saved pipeline boundary or destroying Pr
 initialize_plugins() interprets each initialization return code, disables
 failures and preserves an already-recorded rejection. execute_plugin() runs
 a service, a directly callable job, with borrowed data valid for that call.
+User intent is separate from executable membership. Registration observes module
+properties; resolution combines host/built-in seeds and package declarations.
+See doc/plugins/package-abi.md for resolution and doc/plugins/properties.md for
+registry ownership, reuse and replacement rules.
 Per-call preparations and executions may run in parallel.
 Invalidation means recomputing affected results; service steps resolve to
 the processing stages that produce those results.
@@ -126,8 +130,9 @@ Representative direct calls (branches are not a timeline):
         |-- plugin_ptr->initialize()
         |-- error_message()
         |-- record_plugin_initialization_failure()
-        |-- this->set_plugin_active()
-        `-- validate_used_config_key_definition()
+        |-- retain requested IDs when removing failed executable plugins
+        |-- validate_used_config_key_definition()
+        `-- resolve_active_plugin_contracts() [host/built-in seeds, then package maxima; includes failed requested IDs]
 
     Orchestrator::execute_plugin()
         |-- this->prepare_plugin_host_context()
@@ -1662,6 +1667,9 @@ bool Orchestrator::register_plugin(plugin_instance plugin) {
     if (has_source) m_plugin_sources.emplace(new_id, m_plugin_registration_sources.back());
     try { m_registered_plugins.emplace_back(std::move(new_plugin)); }
     catch (...) { if (has_source) m_plugin_sources.erase(new_id); throw; }
+    if (has_source && !m_plugin_registration_sources.back().external_plugin &&
+        m_plugin_registration_sources.back().package_id.empty())
+        m_plugin_registration_sources.back().registered_plugin_ids.push_back(new_id);
     if (!m_plugin_registration_sources.empty() &&
         m_plugin_registration_sources.back().external_plugin) {
         PluginPackageLoadReport &report = m_plugin_package_load_reports[
@@ -1677,7 +1685,8 @@ bool Orchestrator::register_plugin(plugin_instance plugin) {
 // Replace any previous report and begin collecting load results for one package.
 void Orchestrator::begin_plugin_package_load(const std::string &package_id,
                                              const std::string &package_path,
-                                             bool allows_no_plugins)
+                                             bool allows_no_plugins,
+                                             const std::map<std::string, uint32_t> &contracts)
 {
     if (package_id.empty())
         return;
@@ -1686,6 +1695,7 @@ void Orchestrator::begin_plugin_package_load(const std::string &package_id,
     report.package_path = package_path;
     report.allows_no_plugins = allows_no_plugins;
     m_plugin_package_load_reports[package_id] = std::move(report);
+    m_package_contract_declarations[package_id] = {package_id, contracts, std::nullopt, false};
 }
 
 // Append one diagnostic and update the package state without unloading plugins.
@@ -1789,10 +1799,24 @@ Orchestrator::PluginRegistrationScope Orchestrator::plugin_registration_scope(st
     return PluginRegistrationScope(this);
 }
 
-// Remove the most recent registration context; the scope stack must not be empty.
+// Attribute the module's complete observed property set to every built-in
+// registered in this scope, then remove its registration context.
 void Orchestrator::end_plugin_registration_scope()
 {
     assert(!m_plugin_registration_sources.empty());
+    const PluginRegistrationSource &scope = m_plugin_registration_sources.back();
+    if (!scope.external_plugin && scope.package_id.empty()) {
+        for (const std::string &id : scope.registered_plugin_ids) {
+            std::map<std::string, uint32_t> &contracts = m_builtin_plugin_contracts[id];
+            contracts.insert(scope.property_contracts.begin(), scope.property_contracts.end());
+            for (PropertyInfo &info : m_custom_property_infos) {
+                if (scope.property_types.count(info.type) == 0) continue;
+                info.builtin_holders.insert(id);
+                if (info.source.kind == ContractSourceKind::Host)
+                    info.source = {id, ContractSourceKind::Builtin};
+            }
+        }
+    }
     m_plugin_registration_sources.pop_back();
 }
 
@@ -2086,13 +2110,39 @@ std::string Orchestrator::current_gui_rule_owner() const
     return m_initializing_plugin != nullptr ? m_initializing_plugin->get_id() : std::string(CORE_GUI_RULE_OWNER);
 }
 
-// Assign or reuse a type ID after validating the descriptor; incompatible reuse is rejected.
+// Assign or reuse a type ID after validating the descriptor. Only initializing
+// callers can replace entries held exclusively by unrequested built-ins.
 slic3r_property_type Orchestrator::register_property(const char *namespaced_name,
+                                                     uint32_t contract_version,
                                                      uint32_t byte_count,
                                                      uint32_t alignment)
 {
-    if (namespaced_name == nullptr || namespaced_name[0] == '\0' || byte_count == 0 || alignment == 0)
+    if (namespaced_name == nullptr || namespaced_name[0] == '\0' || contract_version == 0 || byte_count == 0 || alignment == 0)
         return SLIC3R_PROPERTY_TYPE_INVALID;
+    // Check existing ownership and conflicts, then the package declaration,
+    // before reusing the matching ID or creating a new descriptor.
+    const PropertyInfo *existing = this->property_info(namespaced_name);
+    if (existing != nullptr && (existing->version != contract_version || existing->byte_count != byte_count || existing->alignment != alignment)) {
+        const bool inactive_builtin_only = existing->type >= SLIC3R_PROPERTY_TYPE_CUSTOM_BEGIN &&
+            !existing->package_owned && !existing->builtin_holders.empty() &&
+            std::none_of(existing->builtin_holders.begin(), existing->builtin_holders.end(),
+                [this](const std::string &id) { return m_requested_plugin_ids.count(id) != 0; });
+        if (m_initializing_plugin == nullptr || !inactive_builtin_only) {
+            report_property_conflict(*existing, contract_version, byte_count, alignment);
+            return SLIC3R_PROPERTY_TYPE_INVALID;
+        }
+        // Keep the old ID valid for disabled holders. They never execute in
+        // this process: activation changes require a restart. Name lookup uses
+        // the newest descriptor only after its declaration check succeeds.
+        existing = nullptr;
+    }
+    if (!property_contract_declared(namespaced_name, contract_version)) {
+        const std::string error = "Property contract '" + std::string(namespaced_name) + "' version " +
+            std::to_string(contract_version) + " does not match this package's [contracts]; include the header that declares it.";
+        BOOST_LOG_TRIVIAL(error) << error;
+        if (m_initializing_plugin != nullptr) record_plugin_initialization_failure(error.c_str());
+        return SLIC3R_PROPERTY_TYPE_INVALID;
+    }
 
     /*
     The orchestrator owns the string-to-id mapping for custom properties. The
@@ -2100,10 +2150,9 @@ slic3r_property_type Orchestrator::register_property(const char *namespaced_name
     again for each orchestrator so parallel plugin configurations do not share
     mutable global state.
     */
-    if (const PropertyInfo *existing = this->property_info(namespaced_name)) {
-        return existing->byte_count == byte_count && existing->alignment == alignment ?
-            existing->type :
-            SLIC3R_PROPERTY_TYPE_INVALID;
+    if (existing != nullptr) {
+        record_property_registration(namespaced_name, contract_version, existing->type);
+        return existing->type;
     }
 
     PropertyInfo info;
@@ -2113,8 +2162,75 @@ slic3r_property_type Orchestrator::register_property(const char *namespaced_name
     info.name = namespaced_name;
     info.byte_count = byte_count;
     info.alignment = alignment;
+    info.version = contract_version;
+    info.source = m_initializing_plugin != nullptr ?
+        ContractSource{m_initializing_plugin->get_id(), ContractSourceKind::Runtime} :
+        ContractSource{"", ContractSourceKind::Host};
+    if (!m_plugin_registration_sources.empty() && !m_plugin_registration_sources.back().package_id.empty())
+        info.source = {m_plugin_registration_sources.back().package_id, ContractSourceKind::Runtime};
     m_custom_property_infos.emplace_back(std::move(info));
+    record_property_registration(namespaced_name, contract_version, m_custom_property_infos.back().type);
     return m_custom_property_infos.back().type;
+}
+
+// Observe successful new and reused properties in the active registration
+// scope or initializer. Package ownership persists even when a package is disabled.
+void Orchestrator::record_property_registration(const char *name, uint32_t version, slic3r_property_type type)
+{
+    bool package_owned = false;
+    std::string builtin_id;
+    if (m_initializing_plugin != nullptr) {
+        const std::string &id = m_initializing_plugin->get_id();
+        const std::map<std::string, PluginRegistrationSource>::const_iterator source = m_plugin_sources.find(id);
+        package_owned = source != m_plugin_sources.end() &&
+            (source->second.external_plugin || !source->second.package_id.empty());
+        if (!package_owned) {
+            builtin_id = id;
+            m_builtin_plugin_contracts[id][name] = version;
+        }
+    } else if (!m_plugin_registration_sources.empty()) {
+        PluginRegistrationSource &scope = m_plugin_registration_sources.back();
+        package_owned = scope.external_plugin || !scope.package_id.empty();
+        if (!scope.external_plugin && scope.package_id.empty()) {
+            scope.property_contracts[name] = version;
+            scope.property_types.insert(type);
+        }
+    }
+    for (PropertyInfo &info : m_custom_property_infos) {
+        if (info.type != type) continue;
+        info.package_owned = info.package_owned || package_owned;
+        if (!builtin_id.empty()) {
+            info.builtin_holders.insert(builtin_id);
+            if (info.source.kind == ContractSourceKind::Host ||
+                (!info.package_owned && info.source.kind == ContractSourceKind::Runtime))
+                info.source = {builtin_id, ContractSourceKind::Builtin};
+        }
+        break;
+    }
+}
+
+// Format fixed-ID and dynamic conflicts identically and retain attributed
+// initialization failures without changing either registered descriptor.
+void Orchestrator::report_property_conflict(const PropertyInfo &existing, uint32_t requested_version,
+                                          uint32_t byte_count, uint32_t alignment)
+{
+    // Attribute the request to the initializing plugin, the loading package,
+    // or the host when neither registration context is present.
+    const std::string registrant = m_initializing_plugin != nullptr ? m_initializing_plugin->get_id() :
+        (!m_plugin_registration_sources.empty() && m_plugin_registration_sources.back().external_plugin ?
+            m_plugin_registration_sources.back().package_id : "host");
+    std::string source = existing.source.kind == ContractSourceKind::Host ? "host" :
+        "plugin/package '" + existing.source.plugin_id + "'";
+    if (existing.source.kind == ContractSourceKind::Builtin) {
+        source = "built-in plugin(s)";
+        for (const std::string &id : existing.builtin_holders) source += " '" + id + "'";
+    }
+    const std::string error = "Property contract '" + existing.name + "' already has version " +
+        std::to_string(existing.version) + " from " + source + " (size " + std::to_string(existing.byte_count) +
+        ", alignment " + std::to_string(existing.alignment) + "); registrant '" + registrant + "' requests version " +
+        std::to_string(requested_version) + " (size " + std::to_string(byte_count) + ", alignment " + std::to_string(alignment) + ").";
+    BOOST_LOG_TRIVIAL(error) << error;
+    if (m_initializing_plugin != nullptr) record_plugin_initialization_failure(error.c_str());
 }
 
 // Reuse the generic property registry for the extrusion-property ABI type.
@@ -2122,7 +2238,11 @@ extrusion_property_type Orchestrator::register_custom_extrusion_property(const c
                                                                          uint32_t byte_count,
                                                                          uint32_t alignment)
 {
-    return static_cast<extrusion_property_type>(this->register_property(namespaced_name, byte_count, alignment));
+    // The unversioned extrusion API uses this version for private payloads.
+    // Known shared names still require a matching package declaration.
+    constexpr uint32_t private_extrusion_property_version = 1;
+    return static_cast<extrusion_property_type>(this->register_property(namespaced_name,
+        private_extrusion_property_version, byte_count, alignment));
 }
 
 // Validate and retain one annotation definition; conflicting duplicate keys are rejected.
@@ -2188,7 +2308,7 @@ Orchestrator::property_info(slic3r_property_type type) const
 const Orchestrator::CustomExtrusionPropertyInfo*
 Orchestrator::custom_extrusion_property_info(const char *namespaced_name) const
 {
-    // Name lookup uses the same table as numeric lookup.
+    // Name lookup selects the latest descriptor; old numeric IDs stay valid.
     return this->property_info(namespaced_name);
 }
 
@@ -2198,9 +2318,9 @@ Orchestrator::property_info(const char *namespaced_name) const
     if (namespaced_name == nullptr)
         return nullptr;
 
-    for (const PropertyInfo &info : m_custom_property_infos)
-        if (info.name == namespaced_name)
-            return &info;
+    for (std::vector<PropertyInfo>::const_reverse_iterator info = m_custom_property_infos.rbegin(); info != m_custom_property_infos.rend(); ++info)
+        if (info->name == namespaced_name)
+            return &*info;
     return nullptr;
 }
 
@@ -3274,7 +3394,11 @@ bool Orchestrator::is_plugin_active(const std::string &plugin_id) const
 void Orchestrator::clear_active_plugins()
 {
     m_active_plugins.clear();
+    m_requested_plugin_ids.clear();
+    m_resolved_plugin_contracts.clear();
+    m_contract_activation_errors.clear();
     m_blocked_plugin_activations.clear();
+    resolve_active_plugin_contracts();
 }
 
 // Insert or erase a non-null handle. This internal overload assumes that the
@@ -3285,17 +3409,137 @@ bool Orchestrator::set_plugin_active(Plugin *plugin, bool active)
     if (plugin == nullptr)
         return false;
 
-    if (active)
-        m_active_plugins.insert(plugin);
-    else
-        m_active_plugins.erase(plugin);
-    return true;
+    return set_plugin_active(plugin->get_id(), active);
 }
 
-// Resolve the ID and delegate activation to the handle overload.
+// Retain activation intent for the ID and recompute executable membership.
 bool Orchestrator::set_plugin_active(const std::string &plugin_id, bool active)
 {
-    return this->set_plugin_active(this->get_plugin(plugin_id), active);
+    if (active) {
+        m_failed_plugin_ids.erase(plugin_id);
+        m_blocked_plugin_activations.erase(plugin_id);
+        m_requested_plugin_ids.insert(plugin_id);
+    }
+    else m_requested_plugin_ids.erase(plugin_id);
+    resolve_active_plugin_contracts();
+    return get_plugin(plugin_id) != nullptr;
+}
+
+// Copy persisted plugin-to-package associations for unavailable providers.
+void Orchestrator::set_plugin_contract_packages(const std::map<std::string, std::string> &packages)
+{
+    m_contract_plugin_packages = packages;
+}
+
+// Retain a native declaration only when its names and versions match the
+// manifest; return false with a diagnostic without replacing manifest data.
+bool Orchestrator::set_plugin_runtime_contracts(const std::string &package_id,
+    const std::map<std::string, uint32_t> &contracts, std::string &error)
+{
+    PluginContractDeclaration &declaration = m_package_contract_declarations[package_id];
+    error = validate_plugin_contracts(contracts);
+    if (error.empty() && contracts != declaration.manifest)
+        error = "Plugin package '" + package_id + "': manifest/runtime contract mismatch.";
+    if (error.empty())
+        declaration.runtime = contracts;
+    return error.empty();
+}
+
+// Resolve contracts from user intent, then derive executable membership and
+// queue changed diagnostics without removing failed providers from that intent.
+void Orchestrator::resolve_active_plugin_contracts()
+{
+    PluginContractTable seeds = host_property_contracts();
+    // Only requested built-ins seed their observed contracts. Compiled fixed-ID
+    // versions already in the table remain authoritative over those declarations.
+    for (const std::string &id : m_requested_plugin_ids) {
+        const std::map<std::string, std::map<std::string, uint32_t>>::const_iterator builtin = m_builtin_plugin_contracts.find(id);
+        if (builtin == m_builtin_plugin_contracts.end()) continue;
+        for (const auto &[name, version] : builtin->second) {
+            ResolvedPluginContract &seed = seeds[name];
+            if (!seed.sources.empty() && seed.sources.front().kind == ContractSourceKind::Host) continue;
+            seed.version = version;
+            seed.sources.push_back({id, ContractSourceKind::Builtin});
+        }
+    }
+    std::vector<PluginContractDeclaration> active;
+    // User-requested IDs, not executable plugins, keep failed providers in the
+    // declarations that determine each maximum version.
+    for (const std::string &id : m_requested_plugin_ids) {
+        std::string package;
+        const std::map<std::string, PluginRegistrationSource>::const_iterator source = m_plugin_sources.find(id);
+        if (source != m_plugin_sources.end()) package = source->second.package_id;
+        // Persisted associations identify the package even when it is not loaded.
+        if (package.empty()) {
+            const std::map<std::string, std::string>::const_iterator association = m_contract_plugin_packages.find(id);
+            if (association != m_contract_plugin_packages.end()) package = association->second;
+        }
+        const std::map<std::string, PluginContractDeclaration>::const_iterator found = m_package_contract_declarations.find(package);
+        if (found == m_package_contract_declarations.end()) continue;
+        PluginContractDeclaration declaration = found->second;
+        declaration.plugin_id = id;
+        const PluginPackageLoadReport *report = plugin_package_load_report(package);
+        declaration.initialization_failed = m_failed_plugin_ids.count(id) != 0 ||
+            (report != nullptr && report->state == PluginPackageLoadState::Failed);
+        active.push_back(std::move(declaration));
+    }
+    PluginContractResolution resolution = resolve_plugin_contracts(active, seeds);
+    const std::map<std::string, std::string> previous_errors = m_contract_activation_errors;
+    m_resolved_plugin_contracts = std::move(resolution.contracts);
+    // Clear previous contract blocks before applying the newly resolved ones.
+    for (const auto &[id, message] : m_contract_activation_errors)
+        m_blocked_plugin_activations.erase(id);
+    m_contract_activation_errors = std::move(resolution.incompatible);
+    // Derive the executable set only after the complete requested set resolves.
+    for (const std::string &id : m_requested_plugin_ids) {
+        Plugin *plugin = get_plugin(id);
+        if (plugin == nullptr) continue;
+        if (m_contract_activation_errors.count(id) || m_failed_plugin_ids.count(id) || m_blocked_plugin_activations.count(id))
+            m_active_plugins.erase(plugin);
+        else
+            m_active_plugins.insert(plugin);
+    }
+    for (const auto &[id, message] : m_contract_activation_errors) {
+        m_blocked_plugin_activations[id] = message;
+        const Plugin *plugin = get_plugin(id);
+        // Queue a message only when this plugin's diagnostic differs.
+        const std::map<std::string, std::string>::const_iterator previous = previous_errors.find(id);
+        if (plugin != nullptr && (previous == previous_errors.end() || previous->second != message))
+            add_plugin_message(PluginMessageLevel::Error, plugin, plugin->get_step(), message.c_str());
+    }
+    // Remove unrequested plugins last, independently of their contract status.
+    for (const std::unique_ptr<Plugin> &plugin : m_registered_plugins)
+        if (!m_requested_plugin_ids.count(plugin->get_id())) m_active_plugins.erase(plugin.get());
+}
+
+// Check the package attributed by initialization or loading against its retained
+// declaration. Host and unattributed callers have no package declaration to check.
+bool Orchestrator::property_contract_declared(const char *name, uint32_t version) const
+{
+    if (name == nullptr || version == 0) return false;
+    std::string package;
+    if (m_initializing_plugin != nullptr) {
+        const std::map<std::string, PluginRegistrationSource>::const_iterator source = m_plugin_sources.find(m_initializing_plugin->get_id());
+        if (source != m_plugin_sources.end() && source->second.external_plugin) package = source->second.package_id;
+    } else if (!m_plugin_registration_sources.empty() && m_plugin_registration_sources.back().external_plugin)
+        package = m_plugin_registration_sources.back().package_id;
+    // Host and built-in callers have no package declaration. Registrations
+    // outside initialization/loading are also unattributed: this true result
+    // is the documented limitation of package attribution at this boundary.
+    if (package.empty()) return true;
+    const std::map<std::string, PluginContractDeclaration>::const_iterator found = m_package_contract_declarations.find(package);
+    if (found != m_package_contract_declarations.end()) {
+        for (const std::map<std::string, uint32_t> *declarations :
+             {&found->second.manifest, found->second.runtime ? &*found->second.runtime : &found->second.manifest}) {
+            const std::map<std::string, uint32_t>::const_iterator declaration = declarations->find(name);
+            if (declaration != declarations->end()) return declaration->second == version;
+        }
+    }
+    if (sdk_property_contracts().count(name) != 0) return false;
+    for (const auto &[id, declaration] : m_package_contract_declarations)
+        if (declaration.manifest.count(name) != 0 || (declaration.runtime && declaration.runtime->count(name) != 0))
+            return false;
+    return true;
 }
 
 std::vector<std::string> Orchestrator::active_plugin_dependency_errors() const
@@ -3508,7 +3752,7 @@ void Orchestrator::block_unsatisfied_plugin_dependencies(const std::vector<std::
         const std::map<std::string, std::string> rejected = plugin_activation_errors(selected);
         changed = !rejected.empty();
         for (const auto &[id, reason] : rejected) {
-            set_plugin_active(id, false);
+            m_active_plugins.erase(get_plugin(id));
             m_blocked_plugin_activations[id] = reason;
         }
     } while (changed);
@@ -3886,7 +4130,8 @@ void Orchestrator::initialize_plugins() {
                 record_plugin_initialization_failure(message.c_str());
             }
             if (m_initializing_plugin_failed) {
-                this->set_plugin_active(plugin_ptr.get(), false);
+                m_failed_plugin_ids.insert(plugin_ptr->get_id());
+                m_active_plugins.erase(plugin_ptr.get());
                 BOOST_LOG_TRIVIAL(error) << "Disabled plugin '" << plugin_ptr->get_id()
                                          << "' after initialization failure: "
                                          << m_initializing_plugin_failure;
@@ -3920,7 +4165,8 @@ void Orchestrator::initialize_plugins() {
         for (const Plugin::UsedConfigKey &used_key : plugin_ptr->get_used_config_keys()) {
             std::string failure;
             if (!validate_used_config_key_definition(*plugin_ptr, used_key, failure)) {
-                this->set_plugin_active(plugin_ptr.get(), false);
+                m_failed_plugin_ids.insert(plugin_ptr->get_id());
+                m_active_plugins.erase(plugin_ptr.get());
                 const std::string message = failure + " Plugin will be disabled.";
                 BOOST_LOG_TRIVIAL(error) << "Plugin '" << plugin_ptr->get_id() << "': " << message;
                 // This validation runs after plugin initialization, so plugin
@@ -3934,6 +4180,9 @@ void Orchestrator::initialize_plugins() {
             }
         }
     }
+    // Keep failed providers in the unchanged user-selected set while refreshing
+    // source diagnostics; executable membership never seeds contract maxima.
+    resolve_active_plugin_contracts();
 }
 
 // Start with empty plugin-owned storage.

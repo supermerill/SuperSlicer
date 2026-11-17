@@ -1135,7 +1135,8 @@ void PluginConfigDialog::build_catalog()
                            m_state->original_active_plugin_ids.end();
         const std::map<std::string, std::string> &blocked = Orchestrator::instance().blocked_plugin_activations();
         if (blocked.count(entry.id) != 0) {
-            entry.active = false;
+            if (Orchestrator::instance().contract_activation_errors().count(entry.id) == 0)
+                entry.active = false;
             entry.diagnostic = from_u8(blocked.at(entry.id));
         }
         if (!plugin->get_package_root().empty()) {
@@ -1639,7 +1640,10 @@ void PluginConfigDialog::build()
             if (!entry.modifiable) continue;
             const bool was_active = entry.active;
             entry.active = std::find(selected.begin(), selected.end(), entry.id) != selected.end();
-            if (entry.active) entry.diagnostic.clear();
+            if (entry.active) {
+                if (Orchestrator::instance().contract_activation_errors().count(entry.id) == 0)
+                    entry.diagnostic.clear();
+            }
             else if (was_active || !entry.diagnostic.empty() || (&entry == &target && active)) {
                 entry.diagnostic.clear();
                 std::set<std::string> candidate(selected.begin(), selected.end());

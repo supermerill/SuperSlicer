@@ -38,7 +38,7 @@ inline PluginPropertyKey<PrintingLayerTimeProperty>
 printing_layer_time_property_key(orchestrator_handle *orchestrator)
 {
     return PluginPropertyKey<PrintingLayerTimeProperty>::register_dynamic(
-        orchestrator, PRINTING_LAYER_TIME_PROPERTY_NAME);
+        orchestrator, PRINTING_LAYER_TIME_PROPERTY_NAME, SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME_MAJOR);
 }
 
 static_assert(sizeof(PrintingLayerTimeProperty) == sizeof(c_printing_layer_time_property), "Timing ABI layout");

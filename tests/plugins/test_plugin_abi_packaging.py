@@ -45,6 +45,23 @@ def load_python_module(name, path):
 
 
 class AbiPackagingTests(unittest.TestCase):
+    def test_shared_contracts_follow_python_header_selection(self):
+        namespace = {}
+        exec(self.generator.generate(), namespace)
+        self.assertEqual(namespace["SLIC3R_PLUGIN_CONTRACT_BRIDGE_PREPARATION_SURFACE"], ("bridge_preparation.surface", 1))
+        self.assertEqual(namespace["FAN_POLICY_CONTEXT_PROPERTY_NAME"], "slic3r.printing_tool.fan_context")
+        self.assertEqual(namespace["PRINTING_LAYER_TIME_PROPERTY_NAME"], "slic3r.printing_layer.time")
+        # Read the same catalogue consumed by the analyzer; unrelated headers
+        # contribute no contracts to a package's selected requirements.
+        with tempfile.TemporaryDirectory() as directory:
+            catalog, _path = self._write_catalog(Path(directory))
+            selected = catalog.close_requirements({"slic3r_bridge.h"})
+            text = self.analyzer.serialize_manifest(selected, catalog)
+            self.assertIn("bridge_preparation.surface = 1", text)
+            self.assertIn("support.pipeline_state = 1", text)
+            text = self.analyzer.serialize_manifest(catalog.close_requirements(set()), catalog)
+            self.assertNotIn("bridge_preparation.surface", text)
+
     @classmethod
     def setUpClass(cls):
         generator_path = ROOT / "src/libslic3r/Api/plugin/python/generate_slic3r_api.py"
@@ -120,8 +137,9 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT"], 59)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_FAN_POLICY"], 60)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME"], 61)
-        self.assertEqual(catalog["headers"]["slic3r_config_def.h"]["version"], [1, 6])
-        self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [3, 5])
+        self.assertEqual(catalog["headers"]["slic3r_config_def.h"]["version"], [1, 7])
+        self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [4, 0])
+        self.assertEqual(catalog["headers"]["slic3r_def.h"]["version"], [1, 6])
         self.assertEqual(namespace["PLUGIN_INITIALIZE"]._restype_, ctypes.c_int32)
         self.assertEqual(self.generator.ctype_expr("raw_plugin_log_level", set(), {}), "ctypes.c_int")
         self.assertIn("RawExclusiveGroupDef", namespace)
@@ -188,6 +206,7 @@ class AbiPackagingTests(unittest.TestCase):
                                             ("slic3r_printing_layer_time.h", "CPrintingLayerTimeProperty", [1, 0])):
                 self.assertEqual(catalog["headers"][header]["version"], version)
                 self.assertEqual(catalog["headers"][header]["dependencies"], [])
+                self.assertEqual(catalog["headers"][header].get("contracts", {}), {})
                 self.assertEqual(catalog["python_symbols"][symbol], [header])
             self.assertNotIn(
                 "slic3r_gcode_thumbnail.h",

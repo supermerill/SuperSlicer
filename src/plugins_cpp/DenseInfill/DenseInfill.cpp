@@ -981,7 +981,7 @@ DenseInfillSurfaceMarker &DenseInfillSurfaceMarker::instance(orchestrator_handle
 DenseInfillSurfaceMarker::DenseInfillSurfaceMarker(orchestrator_handle *orch) :
     PluginBase(orch),
     m_hint_property(PluginPropertyKey<SurfaceDenseInfillHint>::register_dynamic(
-        orch, DENSE_INFILL_HINT_PROPERTY_NAME))
+        orch, DENSE_INFILL_HINT_PROPERTY_NAME, DENSE_INFILL_HINT_PROPERTY_VERSION))
 {
 }
 
@@ -1035,7 +1035,7 @@ DenseInfillRecipeModifier &DenseInfillRecipeModifier::instance(orchestrator_hand
 DenseInfillRecipeModifier::DenseInfillRecipeModifier(orchestrator_handle *orch) :
     PluginBase(orch),
     m_hint_property(PluginPropertyKey<SurfaceDenseInfillHint>::register_dynamic(
-        orch, DENSE_INFILL_HINT_PROPERTY_NAME))
+        orch, DENSE_INFILL_HINT_PROPERTY_NAME, DENSE_INFILL_HINT_PROPERTY_VERSION))
 {
 }
 
@@ -1078,7 +1078,7 @@ DenseInfillPostInfillOrder &DenseInfillPostInfillOrder::instance(orchestrator_ha
 DenseInfillPostInfillOrder::DenseInfillPostInfillOrder(orchestrator_handle *orch) :
     PluginBase(orch),
     m_hint_property(PluginPropertyKey<SurfaceDenseInfillHint>::register_dynamic(
-        orch, DENSE_INFILL_HINT_PROPERTY_NAME))
+        orch, DENSE_INFILL_HINT_PROPERTY_NAME, DENSE_INFILL_HINT_PROPERTY_VERSION))
 {
 }
 

@@ -809,15 +809,17 @@ class Slic3rAPI:
         return register_extrusion_property_type(self, namespaced_name, payload_cls)
 
     @abi_requires_headers("slic3r_orchestrator.h")
-    def register_property_key(self, namespaced_name: str, payload_cls) -> PluginPropertyKey:
+    def register_property_key(self, namespaced_name: str, payload_cls, *, contract_version) -> PluginPropertyKey:
         """
         Register a typed dynamic property for this orchestrator.
+        Pass the defining header's MAJOR, a shared contract tuple's version, or
+        a named private payload version as contract_version.
 
         The returned key may be used with both extrusion entities and generic
         data-tree property containers. Keep the key rather than serializing its
         numeric id: dynamic ids are local to this API/orchestrator instance.
         """
-        return PluginPropertyKey.register_dynamic(self, namespaced_name, payload_cls)
+        return PluginPropertyKey.register_dynamic(self, namespaced_name, payload_cls, contract_version=contract_version)
 
     def clipper(self, storage_address: int) -> ClipperContext:
         return ClipperContext(self, storage_address)

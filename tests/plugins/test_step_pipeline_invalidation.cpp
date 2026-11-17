@@ -198,7 +198,7 @@ slic3r_property_type metadata_property_type()
 {
     static const slic3r_api::PluginPropertyKey<MetadataPayload> key =
         slic3r_api::PluginPropertyKey<MetadataPayload>::register_dynamic(
-            reinterpret_cast<orchestrator_handle *>(&Slic3r::Orchestrator::instance()), "tests.checkpoint.metadata");
+            reinterpret_cast<orchestrator_handle *>(&Slic3r::Orchestrator::instance()), "tests.checkpoint.metadata", 1);
     return key.type();
 }
 
@@ -222,7 +222,7 @@ public:
     MetadataPlugin(orchestrator_handle *orchestrator, const char *id, slicing_step_t step, int value)
         : PluginBase(orchestrator), m_id(id), m_step(step), m_value(value)
     {
-        phase_property_type = slic3r_api::PluginPropertyKey<MetadataPayload>::register_dynamic(orchestrator, id).type();
+        phase_property_type = slic3r_api::PluginPropertyKey<MetadataPayload>::register_dynamic(orchestrator, id, 1).type();
     }
     const char *id() const { return m_id; }
     slic3r_property_type phase_property_type;

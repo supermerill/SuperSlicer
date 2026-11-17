@@ -402,12 +402,12 @@ class PythonPrintingPlanViewTests(unittest.TestCase):
         policy = importlib.import_module("slic3r_fan_policy")
         registry = {}
 
-        def register(orch, name, size, alignment):
+        def register(orch, name, version, size, alignment):
             identity = address(orch), name
             previous = registry.get(identity)
             if previous is not None:
-                return previous[0] if previous[1:] == (size, alignment) else self.generated.SLIC3R_PROPERTY_TYPE_INVALID
-            registry[identity] = (0x10000 + len(registry), size, alignment)
+                return previous[0] if previous[1:] == (version, size, alignment) else self.generated.SLIC3R_PROPERTY_TYPE_INVALID
+            registry[identity] = (0x10000 + len(registry), version, size, alignment)
             return registry[identity][0]
 
         host = types.SimpleNamespace(orchestrator_register_property=register)
@@ -419,6 +419,8 @@ class PythonPrintingPlanViewTests(unittest.TestCase):
         self.assertEqual(context_key.payload_cls, policy.FanPolicyContext)
         self.assertEqual(address(context_key.orchestrator), 11)
         time_key = policy.printing_layer_time_property_key(api)
+        self.assertEqual(registry[(11, b"slic3r.printing_tool.fan_context")][1], self.generated.SLIC3R_PLUGIN_API_FAN_POLICY_MAJOR)
+        self.assertEqual(registry[(11, b"slic3r.printing_layer.time")][1], self.generated.SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME_MAJOR)
         self.assertNotEqual(context_key.type(), time_key.type())
         self.assertEqual(time_key.payload_cls, policy.PrintingLayerTimeProperty)
         self.assertEqual(ctypes.sizeof(policy.FanPolicyContext), 136)

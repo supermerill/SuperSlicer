@@ -27,8 +27,8 @@
 #ifndef slic3r_orchestrator_h_
 #define slic3r_orchestrator_h_
 
-#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR 3u
-#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR 5u
+#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR 4u
+#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR 0u
 
 /*
 Property registration guide:
@@ -36,6 +36,7 @@ Property registration guide:
 */
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "slic3r_bridge_detector.h"
 #include "slic3r_plugin_types.h"
@@ -393,16 +394,25 @@ stored by PluginPropertyContainer and ExtrusionPropertyContainer. Custom ids
 belong to one orchestrator; register the same name again for each slicing
 orchestrator instead of serializing the numeric value.
 
-If the name was already registered with the same size and alignment, the
-existing id is returned. If the same name is registered with a different layout,
-SLIC3R_PROPERTY_TYPE_INVALID is returned.
+contract_version is positive and matches the payload's defining header MAJOR,
+dynamic contract declaration, or named private version. Register in initialize().
+Version or layout conflicts return SLIC3R_PROPERTY_TYPE_INVALID with a diagnostic.
+See doc/plugins/properties.md for registry rules and doc/plugins/package-abi.md
+for shared declarations and resolution.
 */
 SLIC3R_HOST_API slic3r_property_type orchestrator_register_property(
     orchestrator_handle *orch,
     const char *namespaced_name,
+    uint32_t contract_version,
     uint32_t byte_count,
     uint32_t alignment
 );
+
+/* Copy the host-owned payload version into caller storage. Return false for an
+   unknown type or null output. The orchestrator is borrowed; no bytes are read
+   from the payload and no exception crosses this boundary. */
+SLIC3R_HOST_API bool orchestrator_property_version(
+    const orchestrator_handle *orch, slic3r_property_type type, uint32_t *version);
 
 /* Return metadata for a built-in or registered property type. */
 SLIC3R_HOST_API uint32_t orchestrator_property_byte_count(

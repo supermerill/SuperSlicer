@@ -21,6 +21,9 @@ exceptions, and records a per-package diagnostic instead of aborting the
 whole plugin library. Loaded native modules remain resident for the process
 lifetime because registered plugin instances may contain function pointers into
 those modules.
+The optional shared-contract export is copied and compared with [contracts]
+before registration. A package loading record retains its manifest even when
+the library cannot load, so user-selected failed packages still resolve maxima.
 
 Registration and activation are deliberately separate. Disabled plugins are
 still registered so they can appear in the configuration dialog and provide
@@ -220,6 +223,11 @@ void register_exclusive_step_group_ui_fragments_impl(Orchestrator &orchestrator)
 
 using RegisterPluginFn = void (*)(orchestrator_handle *);
 using PluginAbiVersionFn = int32_t (*)(slic3r_major_minor_version *);
+using PluginContractVersionsFn = int32_t (*)(slic3r_contract_version *);
+// Copy the borrowed export into host storage and compare it with version.ini.
+// An absent export is an empty declaration for packages built with an older SDK.
+bool read_plugin_contract_versions(Orchestrator &host, const std::string &package_id,
+                                  PluginContractVersionsFn versions_fn, std::string &error);
 using PluginLoadClock = std::chrono::steady_clock;
 
 // Startup runs before the GUI exists. Preserve a recoverable activation error
@@ -373,20 +381,54 @@ bool read_plugin_api_versions(PluginAbiVersionFn version_fn, std::string &error_
     return false;
 }
 
+bool read_plugin_contract_versions(Orchestrator &host, const std::string &package_id,
+                                  PluginContractVersionsFn versions_fn, std::string &error)
+{
+    try {
+        std::map<std::string, uint32_t> contracts;
+        if (versions_fn != nullptr) {
+            const int32_t count = versions_fn(nullptr);
+            if (count < 0) {
+                error = "Invalid shared-contract table size.";
+                return false;
+            }
+            std::vector<slic3r_contract_version> versions(static_cast<size_t>(count));
+            if (count != 0 && versions_fn(versions.data()) != count) {
+                error = "Shared-contract table size changed during query.";
+                return false;
+            }
+            for (const slic3r_contract_version &entry : versions) {
+                if (entry.name == nullptr || !contracts.emplace(entry.name, entry.version).second) {
+                    error = "Null or duplicate shared-contract name.";
+                    return false;
+                }
+            }
+        }
+        return host.set_plugin_runtime_contracts(package_id, contracts, error);
+    } catch (const std::exception &exception) {
+        error = "Cannot read shared-contract export: " + std::string(exception.what());
+        return false;
+    } catch (...) {
+        error = "Shared-contract export threw an unknown exception.";
+        return false;
+    }
+}
+
 void load_plugin_library(const boost::filesystem::path &plugin_path,
                          const boost::filesystem::path &package_root,
                          const std::string &package_id,
                          bool internal_package,
-                         orchestrator_handle *orchestrator)
+                         orchestrator_handle *orchestrator,
+                         const PluginPackageMetadata &metadata,
+                         bool metadata_read)
 {
     const PluginLoadClock::time_point start = PluginLoadClock::now();
     Orchestrator &host = *reinterpret_cast<Orchestrator *>(orchestrator);
-    host.begin_plugin_package_load(package_id, package_root.string(), internal_package);
     // Validate the sidecar before executing any native code. The export check
     // below remains mandatory even when this package declaration is compatible.
-    PluginPackageMetadata metadata;
-    std::string metadata_error;
-    if (!read_plugin_package_metadata((package_root / "version.ini").string(), metadata, metadata_error) ||
+    host.begin_plugin_package_load(package_id, package_root.string(), internal_package,
+        metadata_read ? metadata.contracts : std::map<std::string, uint32_t>{});
+    if (!metadata_read ||
         !metadata.compatibility.compatible()) {
         PluginPackageLoadIssue issue;
         issue.code = PluginPackageLoadErrorCode::ApiHeaderVersionMismatch;
@@ -434,6 +476,17 @@ void load_plugin_library(const boost::filesystem::path &plugin_path,
         return;
     }
 
+    std::string contract_error;
+    if (!read_plugin_contract_versions(host, package_id,
+            reinterpret_cast<PluginContractVersionsFn>(GetProcAddress(module, "slic3r_plugin_contract_versions")), contract_error)) {
+        PluginPackageLoadIssue issue;
+        issue.code = PluginPackageLoadErrorCode::InvalidPackage;
+        issue.detail = contract_error;
+        report_plugin_package_issue(host, package_id, std::move(issue));
+        FreeLibrary(module);
+        host.finish_plugin_package_load(package_id);
+        return;
+    }
     FARPROC farproc = GetProcAddress(module, "register_plugin");
     if (farproc == NULL) {
         PluginPackageLoadIssue issue;
@@ -509,6 +562,17 @@ void load_plugin_library(const boost::filesystem::path &plugin_path,
         return;
     }
 
+    std::string contract_error;
+    if (!read_plugin_contract_versions(host, package_id,
+            reinterpret_cast<PluginContractVersionsFn>(dlsym(module, "slic3r_plugin_contract_versions")), contract_error)) {
+        PluginPackageLoadIssue issue;
+        issue.code = PluginPackageLoadErrorCode::InvalidPackage;
+        issue.detail = contract_error;
+        report_plugin_package_issue(host, package_id, std::move(issue));
+        dlclose(module);
+        host.finish_plugin_package_load(package_id);
+        return;
+    }
     void *symbol = dlsym(module, "register_plugin");
     if (symbol == nullptr) {
         const char *symbol_error = dlerror();
@@ -598,9 +662,15 @@ void load_plugins_from_repository_impl(
             const boost::filesystem::path package_library = plugin_path / plugin_package_library_filename();
             const boost::filesystem::path package_manifest = plugin_path / "description.ini";
             const boost::filesystem::path package_version = plugin_path / "version.ini";
+            // Retain readable declarations even when later package checks fail.
+            PluginPackageMetadata metadata;
+            std::string metadata_error;
+            const bool metadata_read = boost::filesystem::is_regular_file(package_version) &&
+                read_plugin_package_metadata(package_version.string(), metadata, metadata_error);
+            if (!metadata_read) metadata.contracts.clear();
             if (!boost::filesystem::is_regular_file(package_manifest) ||
                 !boost::filesystem::is_regular_file(package_version)) {
-                host.begin_plugin_package_load(package_name, plugin_path.string());
+                host.begin_plugin_package_load(package_name, plugin_path.string(), false, metadata.contracts);
                 PluginPackageLoadIssue issue;
                 issue.code = PluginPackageLoadErrorCode::InvalidPackage;
                 issue.detail = "The installed package must contain description.ini and version.ini.";
@@ -613,7 +683,7 @@ void load_plugins_from_repository_impl(
             std::string description_error;
             if (!read_plugin_package_description(package_manifest, description, description_error) ||
                 description.id != package_name) {
-                host.begin_plugin_package_load(package_name, plugin_path.string());
+                host.begin_plugin_package_load(package_name, plugin_path.string(), false, metadata.contracts);
                 PluginPackageLoadIssue issue;
                 issue.code = PluginPackageLoadErrorCode::InvalidPackage;
                 issue.detail = description_error.empty() ?
@@ -635,15 +705,13 @@ void load_plugins_from_repository_impl(
             if (expected_exact)
                 found_bundled_exact.insert(package_name);
             if (description.is_bundled_exact || expected_exact) {
-                PluginPackageMetadata metadata;
-                std::string metadata_error;
-                const bool identity_matches = expected_exact && description.is_bundled_exact &&
-                    read_plugin_package_metadata(package_version.string(), metadata, metadata_error) &&
+                const bool identity_matches = expected_exact && description.is_bundled_exact && metadata_read &&
                     metadata.package_version == expected->second.package_version &&
                     metadata.slicer_version == expected->second.slicer_version &&
                     metadata.compatibility.compatible();
                 if (!identity_matches) {
-                    host.begin_plugin_package_load(package_name, plugin_path.string(), description.is_internal);
+                    host.begin_plugin_package_load(package_name, plugin_path.string(), description.is_internal,
+                        metadata_read ? metadata.contracts : std::map<std::string, uint32_t>{});
                     PluginPackageLoadIssue issue;
                     issue.code = PluginPackageLoadErrorCode::InvalidPackage;
                     issue.detail = expected_exact ?
@@ -660,9 +728,9 @@ void load_plugins_from_repository_impl(
             if (boost::filesystem::is_regular_file(package_library)) {
                 BOOST_LOG_TRIVIAL(info) << "Loading plugin package '" << plugin_path.string() << "'.";
                 load_plugin_library(package_library, plugin_path, package_name,
-                                    description.is_internal, orchestrator);
+                                     description.is_internal, orchestrator, metadata, metadata_read);
             } else if (!is_python_plugin_package(plugin_path)) {
-                host.begin_plugin_package_load(package_name, plugin_path.string());
+                host.begin_plugin_package_load(package_name, plugin_path.string(), false, metadata.contracts);
                 PluginPackageLoadIssue issue;
                 issue.code = PluginPackageLoadErrorCode::InvalidPackage;
                 issue.detail = "The installed package contains neither a native plugin library nor a Python entry point.";
@@ -698,7 +766,11 @@ void load_plugins_from_repository_impl(
         const std::string package_id = package_root.filename().string();
         if (host.plugin_package_load_report(package_id) != nullptr)
             continue;
-        host.begin_plugin_package_load(package_id, package_root.string());
+        PluginPackageMetadata metadata;
+        std::string metadata_error;
+        const bool metadata_read = read_plugin_package_metadata((package_root / "version.ini").string(), metadata, metadata_error);
+        host.begin_plugin_package_load(package_id, package_root.string(), false,
+            metadata_read ? metadata.contracts : std::map<std::string, uint32_t>{});
         PluginPackageLoadIssue issue;
         if (python_runtime == nullptr || python_runtime->state == PluginPackageLoadState::Failed) {
             issue.code = PluginPackageLoadErrorCode::PythonRuntimeUnavailable;
@@ -1339,6 +1411,7 @@ void load_plugins()
     BOOST_LOG_TRIVIAL(info) << "Loaded " << active_plugin_ids.size() << " active plugin id(s) from "
                             << (user_configuration_available ? plugin_activation_config_path(config_dir).string() :
                                 (boost::filesystem::path(resources_dir()) / "plugins/default_activated.ini").string()) << ".";
+    orchestrator.set_plugin_contract_packages(plugin_config.plugin_packages);
     activate_plugins_from_ids(orchestrator, active_plugin_ids, user_configuration_available);
     register_exclusive_step_group_options_impl(orchestrator);
 

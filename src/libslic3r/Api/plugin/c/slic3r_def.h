@@ -6,10 +6,21 @@
 #define slic3r_def_h_
 
 #define SLIC3R_PLUGIN_API_DEF_MAJOR 1u
-#define SLIC3R_PLUGIN_API_DEF_MINOR 5u
+#define SLIC3R_PLUGIN_API_DEF_MINOR 6u
 
 #include <assert.h>
 #include <stdint.h>
+
+/* A shared payload header declares SLIC3R_PLUGIN_CONTRACT_EXAMPLE_PAYLOAD(F)
+   as F("example.payload", 1). Include it before using these accessors:
+       SLIC3R_CONTRACT_NAME(EXAMPLE_PAYLOAD) returns the stable string literal;
+       SLIC3R_CONTRACT_VERSION(EXAMPLE_PAYLOAD) returns the raw decimal literal.
+   Both values come from that one definition. The unsuffixed version also
+   supports two-level stringification for the package's offline manifest. */
+#define SLIC3R_CONTRACT_NAME_OF_(name, version) name
+#define SLIC3R_CONTRACT_VERSION_OF_(name, version) version
+#define SLIC3R_CONTRACT_NAME(suffix) SLIC3R_PLUGIN_CONTRACT_##suffix(SLIC3R_CONTRACT_NAME_OF_)
+#define SLIC3R_CONTRACT_VERSION(suffix) SLIC3R_PLUGIN_CONTRACT_##suffix(SLIC3R_CONTRACT_VERSION_OF_)
 
 /* Typed runtime identities belong to one orchestrator. Stable names, not these
    numeric values, identify them across orchestrators or serialized files. */

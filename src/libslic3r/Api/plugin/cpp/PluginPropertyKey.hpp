@@ -55,14 +55,17 @@ public:
     /*
     Register a private payload contract for one orchestrator.
 
-    Reusing the same name and layout returns the existing id. A conflicting
+    Pass the defining header's MAJOR, SLIC3R_CONTRACT_VERSION(suffix) for a
+    dynamic shared contract, or a named private payload version.
+    Reusing the same name, version and layout returns the existing id. A conflicting
     layout is rejected before any property bytes can be interpreted with the
     wrong C++ type. Keep the returned key in the plugin instance: dynamic ids
     are meaningful only for the orchestrator that registered them and must not
     be serialized as stable values.
     */
     static PluginPropertyKey register_dynamic(orchestrator_handle *orchestrator,
-                                              const char *namespaced_name)
+                                              const char *namespaced_name,
+                                              uint32_t contract_version)
     {
         validate_payload();
         if (orchestrator == nullptr)
@@ -71,7 +74,7 @@ public:
             throw std::invalid_argument("A dynamic plugin property needs a non-empty namespaced name.");
 
         const slic3r_property_type type = orchestrator_register_property(
-            orchestrator, namespaced_name, uint32_t(sizeof(Payload)), uint32_t(alignof(Payload)));
+            orchestrator, namespaced_name, contract_version, uint32_t(sizeof(Payload)), uint32_t(alignof(Payload)));
         if (type == SLIC3R_PROPERTY_TYPE_INVALID)
             throw std::runtime_error("The dynamic plugin property has an incompatible registered layout.");
         return PluginPropertyKey(orchestrator, type);

@@ -24,6 +24,12 @@ cannot accidentally use a newer header without declaring that requirement.
 This is intentionally not included by slic3r_plugin.h or any API header. The
 preprocessor must see the package's final include set before it evaluates the
 conditional entries below.
+The same include set selects shared-header contracts for the runtime export and
+the independent offline contract manifest consumed by the package tool.
+For out-of-tree payload headers, generate a package entries include and define
+SLIC3R_PLUGIN_PACKAGE_CONTRACT_ENTRIES as its header path string before this
+header, for example "my_package_contract_entries.inc". Both exports include
+that list after the SDK entries. Include the package payload headers first.
 */
 
 #ifndef slic3r_plugin_h_
@@ -55,6 +61,25 @@ SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(
     return SLIC3R_PLUGIN_API_COUNT;
 }
 
+/* Fill caller-owned shared-contract entries or return their count. No allocation
+   or callback is performed, and no exception crosses this export. */
+SLIC3R_PLUGIN_API int32_t slic3r_plugin_contract_versions(slic3r_contract_version *versions)
+{
+    int32_t count = 0;
+#define SLIC3R_PLUGIN_CONTRACT_ENTRY(suffix) \
+    if (versions != NULL) { \
+        versions[count].name = SLIC3R_CONTRACT_NAME(suffix); \
+        versions[count].version = SLIC3R_CONTRACT_VERSION(suffix); \
+    } \
+    ++count;
+#include "slic3r_plugin_contract_entries.inc"
+#ifdef SLIC3R_PLUGIN_PACKAGE_CONTRACT_ENTRIES
+#include SLIC3R_PLUGIN_PACKAGE_CONTRACT_ENTRIES
+#endif
+#undef SLIC3R_PLUGIN_CONTRACT_ENTRY
+    return count;
+}
+
 /*
 Offline manifest record. The package tool reads these bounded ASCII bytes from
 the binary without loading it. Keep the V1 delimiters stable; the terminating
@@ -75,6 +100,19 @@ SLIC3R_PLUGIN_API SLIC3R_ABI_USED extern const char slic3r_plugin_abi_manifest[]
 #include "slic3r_plugin_api_version_entries.inc"
 #undef SLIC3R_PLUGIN_API_VERSION_ENTRY
     "SLIC3R_ABI_MANIFEST_V1_END\n";
+
+/* The independent contract record uses the exact same guarded entries as the
+   runtime export. The package tool reads it without executing library code. */
+SLIC3R_PLUGIN_API SLIC3R_ABI_USED extern const char slic3r_plugin_contract_manifest[] =
+    "SLIC3R_CONTRACT_MANIFEST_V1_BEGIN\n"
+#define SLIC3R_PLUGIN_CONTRACT_ENTRY(suffix) \
+    SLIC3R_CONTRACT_NAME(suffix) "=" SLIC3R_ABI_STRING(SLIC3R_CONTRACT_VERSION(suffix)) "\n"
+#include "slic3r_plugin_contract_entries.inc"
+#ifdef SLIC3R_PLUGIN_PACKAGE_CONTRACT_ENTRIES
+#include SLIC3R_PLUGIN_PACKAGE_CONTRACT_ENTRIES
+#endif
+#undef SLIC3R_PLUGIN_CONTRACT_ENTRY
+    "SLIC3R_CONTRACT_MANIFEST_V1_END\n";
 #undef SLIC3R_ABI_USED
 #undef SLIC3R_ABI_STRING
 #undef SLIC3R_ABI_STRING_IMPL

@@ -32,6 +32,8 @@ the roots owned by its own PrintingLayerGroup.
 
 #define PRINTING_EXTRUSION_ENTRY_POINT_PROPERTY_NAME \
     "slic3r.printing_extrusion.entry_points"
+/* A layout or meaning change requires a version bump. */
+#define PRINTING_EXTRUSION_ENTRY_POINT_PROPERTY_VERSION 1u
 
 /* Approximate or exact XY endpoints of one complete PrintingExtrusion tree. */
 typedef struct c_printing_extrusion_entry_point_property {
@@ -54,7 +56,7 @@ inline PluginPropertyKey<EntryPointProperty>
 entry_point_property_key(orchestrator_handle *orchestrator)
 {
     return PluginPropertyKey<EntryPointProperty>::register_dynamic(
-        orchestrator, PRINTING_EXTRUSION_ENTRY_POINT_PROPERTY_NAME);
+        orchestrator, PRINTING_EXTRUSION_ENTRY_POINT_PROPERTY_NAME, PRINTING_EXTRUSION_ENTRY_POINT_PROPERTY_VERSION);
 }
 
 } // namespace slic3r_api

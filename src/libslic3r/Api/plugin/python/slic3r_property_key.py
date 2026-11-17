@@ -10,6 +10,9 @@ A key couples a ctypes payload layout with the numeric property id understood
 by the host. Built-in keys are process-wide. Dynamic keys additionally retain
 the API/orchestrator that registered them, because their numeric ids are local
 to that orchestrator and must never be reused with another one.
+Generated SLIC3R_PLUGIN_CONTRACT_* values are (name, version) tuples. Unpack the
+tuple and pass its name and contract_version to register_dynamic(), rather than
+repeating either literal in plugin code.
 
 The key owns no native payload and allocates no storage. Values returned by
 ``get()`` are independent Python copies; values returned by ``get_mutable()``
@@ -86,13 +89,19 @@ class PluginPropertyKey:
         namespaced_name: str,
         payload_cls,
         orchestrator=None,
+        *,
+        contract_version,
     ) -> "PluginPropertyKey":
         """
         Register a stable payload layout and return its orchestrator-bound key.
 
         ``namespaced_name`` must be globally descriptive for the plugin, such
         as ``com.example.plugin.surface_priority``. Re-registering that name is
-        accepted only when size and alignment are identical. The numeric id is
+        accepted only when version, size and alignment are identical. Pass the
+        defining header's MAJOR, the version from a shared contract tuple, or a
+        named private payload version as ``contract_version``. Shared contracts
+        must be declared through selected headers or the package manifest.
+        The numeric id is
         runtime-local and must not be serialized or copied to another API.
         """
         _validate_payload_class(payload_cls)
@@ -105,6 +114,7 @@ class PluginPropertyKey:
         property_type = int(api.host.orchestrator_register_property(
             ctypes.c_void_p(orchestrator_address),
             namespaced_name.encode("utf-8"),
+            contract_version,
             ctypes.sizeof(payload_cls),
             ctypes.alignment(payload_cls),
         ))

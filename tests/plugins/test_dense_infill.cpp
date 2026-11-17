@@ -140,7 +140,8 @@ dense_hint_property_key()
     return slic3r_api::PluginPropertyKey<
         slic3r_api::DenseInfillPlugin::SurfaceDenseInfillHint>::register_dynamic(
             orchestrator,
-            slic3r_api::DenseInfillPlugin::DENSE_INFILL_HINT_PROPERTY_NAME);
+            slic3r_api::DenseInfillPlugin::DENSE_INFILL_HINT_PROPERTY_NAME,
+            slic3r_api::DenseInfillPlugin::DENSE_INFILL_HINT_PROPERTY_VERSION);
 }
 
 size_t dense_hint_count(const PrintObject &object)

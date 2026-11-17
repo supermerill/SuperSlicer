@@ -109,7 +109,7 @@ PluginPropertyKey<TestPrintingScopePayload> printing_scope_property_key(
     orchestrator_handle *orchestrator)
 {
     return PluginPropertyKey<TestPrintingScopePayload>::register_dynamic(
-        orchestrator, "tests.printing-plan.scope-properties");
+        orchestrator, "tests.printing-plan.scope-properties", 1);
 }
 
 /* Set one registered payload on a plan scope without transferring its layout. */

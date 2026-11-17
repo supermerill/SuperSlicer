@@ -9,13 +9,18 @@ slicer_version = 2.7.63.0-alpha+UNKNOWN
 
 [abi]
 slic3r_plugin_types.h = 4.1
-slic3r_orchestrator.h = 3.5
+slic3r_orchestrator.h = 4.0
 slic3r_slicing_step.h = 2.4
 slic3r_config_def.h = 1.7
 slic3r_extrusion_entity.h = 1.0
 steps/slic3r_step_post_perimeter.h = 1.0
 steps/slic3r_step_gcode_export.h = 4.2
 slic3r_gcode_thumbnail.h = 2.0
+
+[contracts]
+bridge_preparation.surface = 1
+bridge_preparation.volume = 1
+support.pipeline_state = 1
 ```
 
 The slicer version records the build environment, not compatibility. It remains
@@ -29,8 +34,15 @@ versions and missing ABI declarations are incompatible.
 
 The plugin-types 4.1 initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The
-orchestrator 3.5 interface supplies activation-independent registration lookup
-and application-side logging. Package manifests and native version tables use
+orchestrator 4.0 interface supplies versioned property registration and
+`orchestrator_property_version()`, activation-independent registration lookup
+and application-side logging. Its registration signature requires a positive
+contract version; packages requiring orchestrator 3.x must be rebuilt.
+Plugin-entry 1.1 (`slic3r_plugin.h`) declares the optional
+`slic3r_plugin_contract_versions()` export and its borrowed-name entries.
+Def 1.6 (`slic3r_def.h`) supplies `SLIC3R_CONTRACT_NAME(suffix)` and
+`SLIC3R_CONTRACT_VERSION(suffix)` for extracting shared-contract literals.
+Package manifests and native version tables use
 these public header macros; generated Python bindings derive their callback
 return types and requirements from the same headers.
 A contract whose structure is validated against its own `sizeof` (a vtable or
@@ -146,6 +158,101 @@ and unchecked remote versions neutrally. The version chooser can download an
 unchecked package and schedules it only after successful validation. Automatic
 selection considers only verified compatible versions, ordered by package
 version and then stable archive identifier.
+
+## Shared contracts between plugins
+
+Static `[abi]` requirements are owned by the host and retain the same major/minor
+comparison. Dynamic `[contracts]` names are stable, namespaced and compared by
+exact positive `uint32_t` version. They cannot use a static header's name.
+
+Declare each shared contract in a function-like macro in its public header, preceded
+by a comment saying what the version protects:
+
+```c
+/* Protect the surface-state payload's layout and field meanings. */
+#define SLIC3R_PLUGIN_CONTRACT_EXAMPLE_SURFACE_STATE(F) F("example.surface_state", 1)
+```
+
+Use `SLIC3R_CONTRACT_NAME(EXAMPLE_SURFACE_STATE)` and
+`SLIC3R_CONTRACT_VERSION(EXAMPLE_SURFACE_STATE)` at registration sites; the
+latter is a raw decimal literal so the offline record stringifies it as `1`.
+Python bindings expose the same definition as a `(name, version)` tuple.
+Run `python tools/gen_plugin_contracts.py --write` after editing contract macros.
+The committed SDK file `slic3r_plugin_contract_entries.inc` has guarded entries.
+The generator scans C/C++ SDK payload headers. Payloads in public C++-only
+headers participate in native exports just like C payloads.
+Host-only entry/exit, layer-entry state and wipe-tower visit payloads are not SDK
+declarations. Their observed version is authoritative while a built-in holder is
+requested. See [Plugin Properties](properties.md) for registry reuse, replacement
+when every holder is disabled, ownership and restart rules.
+`--check` fails if regeneration differs. `--json` prints a global tooling
+catalogue, not a package's requirements. The string literal determines the macro
+suffix; the second argument is its positive decimal version without a suffix.
+Definitions with the contract prefix require this form; the register header's
+`SLIC3R_PLUGIN_CONTRACT_ENTRY` is the only exception. Duplicate names with
+different versions, zero versions and collisions with static header names are errors.
+
+Include the shared headers before `slic3r_plugin_register_version.h` in the
+package's entry translation unit, just as for static API requirements. Only
+defined contract macros contribute to `slic3r_plugin_contract_versions()` and
+the separate `SLIC3R_CONTRACT_MANIFEST_V1` offline record. Packaging reads that
+record without executing code and writes `[contracts]`. The ABI record and its
+delimiters are independent. Older binaries without a contract record/export
+declare an empty dynamic set. The host rejects a manifest/runtime divergence.
+
+The Python ABI catalogue associates shared contracts with their defining headers,
+including shared headers without a static ABI version. The package analyzer uses
+its existing selected-header dependency closure and emits those headers' contracts
+in the same generated INI. `abi_requires_headers("slic3r_bridge.h")` can express
+an explicit header dependency when a helper does not otherwise reference it.
+
+Resolution first seeds the dynamic contracts of host fixed-ID payloads and the observed property
+versions of requested built-ins, including failed ones. These are authoritative:
+a differing package version, higher or lower, is blocked. Diagnostics name the
+host or every built-in holder and advise updating the package, or disabling the
+built-in holders. Matching packages do not become owners of a seed.
+Unseeded names use the maximum version over user-enabled plugin IDs,
+including providers that fail loading or initialization. Installed but disabled
+packages do not contribute. Equal maxima retain every plugin and manifest/runtime
+source. Plugins declaring a lower version cannot execute; diagnostics identify
+the sources and advise disabling them or updating the lower-version plugin.
+The table is not recomputed after these automatic rejections. A user activation
+change rebuilds it from user intent, so disabling the high provider unblocks the
+lower one. Independent maxima can reject every participant in a contract cycle;
+there is no compatibility graph or automatic conflict selection.
+
+### Package-local shared headers
+
+A payload defined in a header with `SLIC3R_PLUGIN_API_*_MAJOR/MINOR` uses the
+header MAJOR as its property version. That header declares no dynamic contract.
+A shared header without a static version may declare a function-like contract
+as above. Private payloads need no contract declaration; their registry version
+is a named constant beside the payload.
+
+For out-of-tree shared headers, generate a package-local entries file:
+
+```sh
+python tools/gen_plugin_contracts.py --package-root my_package/include --output my_package/include/my_package_contract_entries.inc --write
+python tools/gen_plugin_contracts.py --package-root my_package/include --output my_package/include/my_package_contract_entries.inc --check
+```
+
+Package mode applies the SDK validation rules and rejects collisions with SDK
+contract names or macro suffixes, and with static header names. In the native
+entry translation unit, include the payload headers, then select the generated
+list before including the export header:
+
+```c
+#include "libslic3r/Api/plugin/c/slic3r_plugin.h"
+#include "my_package_payload.h"
+#define SLIC3R_PLUGIN_PACKAGE_CONTRACT_ENTRIES "my_package_contract_entries.inc"
+#include "libslic3r/Api/plugin/c/slic3r_plugin_register_version.h"
+```
+
+Both the runtime export and offline record expand SDK entries followed by this
+package list. Python packages put out-of-tree `[contracts]` entries in their base
+`version.ini`; the packager merges them with analyzer-derived contracts. A
+duplicate name is accepted only when its version matches. Offline contract
+records contain plain decimal versions without C integer suffixes.
 
 ## Embedded Changelogs
 

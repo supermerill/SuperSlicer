@@ -58,7 +58,7 @@ class PropertyHost:
         )
         return 1
 
-    def orchestrator_register_property(self, orchestrator, name, byte_count, alignment):
+    def orchestrator_register_property(self, orchestrator, name, contract_version, byte_count, alignment):
         self.registration = (
             address(orchestrator),
             bytes(name),
@@ -316,7 +316,7 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
     def test_dynamic_property_key_is_typed_and_orchestrator_bound(self):
         api = self.make_api()
         key = self.properties.PluginPropertyKey.register_dynamic(
-            api, "example.custom", CustomPayload
+            api, "example.custom", CustomPayload, contract_version=1
         )
         self.assertEqual(api.host.registration, (77, b"example.custom", 4, 4))
 
@@ -376,7 +376,7 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
     def test_public_visitor_tracks_depth_and_inherited_typed_property(self):
         api = self.make_api()
         key = self.properties.PluginPropertyKey.register_dynamic(
-            api, "example.inherited", CustomPayload
+            api, "example.inherited", CustomPayload, contract_version=1
         )
         key.get_or_add(self.extrusions.MutableExtrusionEntity(api, 1)).value = 12
 

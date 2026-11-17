@@ -91,7 +91,7 @@ slic3r_api::PluginPropertyKey<TestTraversalProperty> traversal_property_key()
     return slic3r_api::PluginPropertyKey<TestTraversalProperty>::register_dynamic(
         reinterpret_cast<orchestrator_handle *>(
             &Slic3r::Orchestrator::instance()),
-        "tests.printing_entity_property_traversal.marker");
+        "tests.printing_entity_property_traversal.marker", 1);
 }
 
 slic3r_api::PluginPropertyKey<TestTraversalAuxiliaryProperty>
@@ -100,7 +100,7 @@ traversal_auxiliary_property_key()
     return slic3r_api::PluginPropertyKey<TestTraversalAuxiliaryProperty>::register_dynamic(
         reinterpret_cast<orchestrator_handle *>(
             &Slic3r::Orchestrator::instance()),
-        "tests.printing_entity_property_traversal.auxiliary");
+        "tests.printing_entity_property_traversal.auxiliary", 1);
 }
 
 slic3r_api::PluginPropertyKey<TestTraversalAuxiliaryProperty>
@@ -109,7 +109,7 @@ traversal_second_auxiliary_property_key()
     return slic3r_api::PluginPropertyKey<TestTraversalAuxiliaryProperty>::register_dynamic(
         reinterpret_cast<orchestrator_handle *>(
             &Slic3r::Orchestrator::instance()),
-        "tests.printing_entity_property_traversal.second_auxiliary");
+        "tests.printing_entity_property_traversal.second_auxiliary", 1);
 }
 
 Slic3r::ExtrusionEntityUPtr empty_entity()

@@ -216,6 +216,33 @@ test_support_tree_family.cpp
     test_wipe_tower_toolchange_unretract.cpp
     )
 
+foreach(_contract_variant 1 2 failed)
+    set(_contract_version ${_contract_variant})
+    if(_contract_variant STREQUAL "failed")
+        set(_contract_version 2)
+    endif()
+    string(TOUPPER "${_contract_variant}" _contract_variant_upper)
+    add_library(plugin_loader_contract_v${_contract_variant}_fixture SHARED
+        plugin_loader_contract_entries.inc
+        plugin_loader_fixture.cpp)
+    if(_contract_variant STREQUAL "failed")
+        target_compile_definitions(plugin_loader_contract_v${_contract_variant}_fixture PRIVATE SLIC3R_TEST_CONTRACT_INIT_FAIL)
+    endif()
+    target_compile_definitions(plugin_loader_contract_v${_contract_variant}_fixture PRIVATE
+        SLIC3R_PLUGIN_EXPORTS SLIC3R_TEST_CONTRACT_VERSION=${_contract_version}
+        SLIC3R_TEST_CONTRACT_ID="fixture.contract.v${_contract_variant}")
+    target_include_directories(plugin_loader_contract_v${_contract_variant}_fixture PRIVATE ../..)
+    if(WIN32)
+        target_link_libraries(plugin_loader_contract_v${_contract_variant}_fixture PRIVATE Slic3r)
+    else()
+        target_link_libraries(plugin_loader_contract_v${_contract_variant}_fixture PRIVATE libslic3r)
+    endif()
+    set_target_properties(plugin_loader_contract_v${_contract_variant}_fixture PROPERTIES FOLDER "tests/plugins")
+    add_dependencies(${_TEST_NAME}_tests plugin_loader_contract_v${_contract_variant}_fixture)
+    target_compile_definitions(${_TEST_NAME}_tests PRIVATE
+        SLIC3R_TEST_CONTRACT_V${_contract_variant_upper}_DLL=R"\($<TARGET_FILE:plugin_loader_contract_v${_contract_variant}_fixture>\)")
+endforeach()
+
 add_library(plugin_loader_missing_register_fixture SHARED plugin_loader_fixture.cpp)
 target_compile_definitions(plugin_loader_missing_register_fixture PRIVATE
     SLIC3R_PLUGIN_EXPORTS
@@ -460,6 +487,9 @@ set_tests_properties(plugins_inactive_builder_settings PROPERTIES
 # Hidden probes intentionally stop their process, so a separate driver checks
 # the guard's status and diagnostic without aborting the ordinary plugin suite.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME plugins_contract_generator
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_contract_generator.py")
+set_tests_properties(plugins_contract_generator PROPERTIES TIMEOUT 60 LABELS "plugins;contracts")
 add_test(NAME plugins_seam_visibility_guard
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_seam_visibility_guard.py"
         "$<TARGET_FILE:${_TEST_NAME}_tests>")

@@ -88,7 +88,8 @@ EPropertyFan transform_request(const EPropertyFan &request, float percent, fan_r
 // Register during initialization, then retain the key per owning orchestrator.
 inline PluginPropertyKey<Context> context_property_key(orchestrator_handle *orchestrator)
 {
-    return PluginPropertyKey<Context>::register_dynamic(orchestrator, FAN_POLICY_CONTEXT_PROPERTY_NAME);
+    return PluginPropertyKey<Context>::register_dynamic(orchestrator, FAN_POLICY_CONTEXT_PROPERTY_NAME,
+        SLIC3R_PLUGIN_API_FAN_POLICY_MAJOR);
 }
 
 static_assert(sizeof(Context) == sizeof(c_fan_policy_context), "Fan context ABI layout");
