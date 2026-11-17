@@ -323,6 +323,7 @@ group:Options for support material and raft
 	setting:support_material_closing_radius
 	setting:tags$Advanced$Expert$Prusa:support_material_buildplate_only
 	setting:sidetext_width$7:support_material_xy_spacing
+	setting:sidetext_width$7:support_material_contact_xy_spacing
 	setting:support_material_synchronize_layers
 group:Options for support material interface
 	setting:support_material_interface_layer_height
