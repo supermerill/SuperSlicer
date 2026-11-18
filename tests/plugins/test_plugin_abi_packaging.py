@@ -504,6 +504,7 @@ class AbiPackagingTests(unittest.TestCase):
             for data_tree_method in (
                 "bridging_flow",
                 "bottom_z",
+                "convex_hull_bounding_box",
                 "copy_from",
                 "curled_line",
                 "curled_line_count",
