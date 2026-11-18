@@ -64,7 +64,7 @@
 #ifdef __cplusplus
 #error This fixture must be compiled as C.
 #endif
-_Static_assert(SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_SURFACE) == 1,
+_Static_assert(SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_SURFACE) == 2,
     "The bridge surface contract version is a C integer constant.");
 
 _Static_assert(offsetof(plugin_vtable, struct_size) == 0, "Table size offset");

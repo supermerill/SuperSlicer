@@ -18,7 +18,7 @@ steps/slic3r_step_gcode_export.h = 5.0
 slic3r_gcode_thumbnail.h = 3.0
 
 [contracts]
-bridge_preparation.surface = 1
+bridge_preparation.surface = 2
 bridge_preparation.volume = 1
 support.pipeline_state = 1
 ```

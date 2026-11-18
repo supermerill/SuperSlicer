@@ -59,10 +59,12 @@ release. Change the version whenever the layout or its interpretation changes.
 version, including host-owned built-in versions; readers can refuse an older
 payload before reading it. Version zero and unknown types are invalid.
 
-`bridge_preparation.surface`, `bridge_preparation.volume`,
+`bridge_preparation.surface` uses version 2: its internal bridges are no longer
+grown, and their threads may leave them at their ends. `bridge_preparation.volume`,
 `bridge_preparation.atomic_strand` and `support.pipeline_state` use version 1.
 The strand belongs to the volume contract. Their `.v1` names are lookup aliases for
-one release; new registrations use the stable unsuffixed names. Existing
+one release; the surface contract has none. New registrations use the stable
+unsuffixed names. Existing
 `schema_version` payload fields remain version 1 for serialized data and do not
 replace contract checks. See [Package ABI Compatibility](package-abi.md) for
 active-plugin maxima, failed-provider behavior and source diagnostics.

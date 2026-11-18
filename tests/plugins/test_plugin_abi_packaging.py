@@ -48,7 +48,7 @@ class AbiPackagingTests(unittest.TestCase):
     def test_shared_contracts_follow_python_header_selection(self):
         namespace = {}
         exec(self.generator.generate(), namespace)
-        self.assertEqual(namespace["SLIC3R_PLUGIN_CONTRACT_BRIDGE_PREPARATION_SURFACE"], ("bridge_preparation.surface", 1))
+        self.assertEqual(namespace["SLIC3R_PLUGIN_CONTRACT_BRIDGE_PREPARATION_SURFACE"], ("bridge_preparation.surface", 2))
         self.assertEqual(namespace["FAN_POLICY_CONTEXT_PROPERTY_NAME"], "slic3r.printing_tool.fan_context")
         self.assertEqual(namespace["PRINTING_LAYER_TIME_PROPERTY_NAME"], "slic3r.printing_layer.time")
         # Read the same catalogue consumed by the analyzer; unrelated headers
@@ -57,7 +57,7 @@ class AbiPackagingTests(unittest.TestCase):
             catalog, _path = self._write_catalog(Path(directory))
             selected = catalog.close_requirements({"slic3r_bridge.h"})
             text = self.analyzer.serialize_manifest(selected, catalog)
-            self.assertIn("bridge_preparation.surface = 1", text)
+            self.assertIn("bridge_preparation.surface = 2", text)
             self.assertIn("support.pipeline_state = 1", text)
             text = self.analyzer.serialize_manifest(catalog.close_requirements(set()), catalog)
             self.assertNotIn("bridge_preparation.surface", text)

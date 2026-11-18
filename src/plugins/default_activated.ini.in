@@ -76,6 +76,7 @@ lightning = 1
 ensuring = 1
 infill.post_process.gap_fill = 1
 infill.post_process.full_fill_volume = 1
+infill.post_process.internal_bridge_anchors = 1
 ordering.plan_builder.by_layer = 1
 ordering.plan_builder.by_object = 1
 ordering.object_instance_catalog = 1
