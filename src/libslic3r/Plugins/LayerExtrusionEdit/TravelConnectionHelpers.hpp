@@ -22,6 +22,9 @@ first boundary and count its marked roots, then join all preparation tasks.
 Within each editing callback, collect() records the local pairs and snaps
 nearby seams so later pairs see the adjusted points. apply() asks the provider
 for paths, writes travels and updates flags.
+annotate() may then add one G-code comment per travel, for verbose output; it
+places the comment first in the target scope's before phase, right after the
+inserted travel, so it leaves the travel phase a single geometric leaf.
 
     // In each preparation task:
     connector.prepare(group.layer, group.index);
@@ -42,6 +45,7 @@ its outgoing flag from the next non-empty layer summary.
 
 #include <atomic>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
@@ -145,6 +149,11 @@ public:
     // invalid paths, inconsistent summaries or cancellation can throw after edits.
     void apply(PluginCall call, const LayerTravelChronology &chronology,
                const TravelPathPlanner &planner, const char *progress_message);
+
+    // After apply(), prepend non-empty comments indexed like chronology.travels to the targets' before phases.
+    // Size mismatch, missing phases, cancellation or insertion failures throw; earlier comments may remain.
+    void annotate(const LayerTravelChronology &chronology, const std::vector<std::string> &comments,
+                  CancellationToken cancel) const;
 
     // Return the number of destination scopes completed across the batch.
     uint64_t done() const noexcept { return m_progress.done(); }

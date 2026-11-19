@@ -35,6 +35,7 @@ to update its own final outgoing flag without mutating the next layer.
     |-- planner chooses each planar path in pair order
     |-- define_travel_leaf() validates endpoints and interpolates Z
     `-- next_nonempty_layer() resolves the final outgoing flag
+    ScopeTravelConnector::annotate() prepends comments to the targets' before phases
 */
 
 #include "TravelConnectionHelpers.hpp"
@@ -673,6 +674,32 @@ void ScopeTravelConnector::apply(PluginCall call, const LayerTravelChronology &c
     printing_extrusion_scope_set_flag(*source,
         PRINTING_EXTRUSION_SCOPE_OUTGOING_TRAVEL_MATERIALIZED,
         following != nullptr ? following->first_travel_materialized_after_run : false);
+}
+
+void ScopeTravelConnector::annotate(const LayerTravelChronology &chronology,
+                                   const std::vector<std::string> &comments, CancellationToken cancel) const
+{
+    if (comments.size() != chronology.travels.size())
+        throw std::invalid_argument("Travel comments must match the chronology's travels.");
+    for (size_t travel_idx = 0; travel_idx < comments.size(); ++travel_idx) {
+        cancel.throw_if_cancelled();
+        if (comments[travel_idx].empty())
+            continue;
+        const ExtrusionScope::OrderedExtrusionScope scope(
+            chronology.roots.at(chronology.travels[travel_idx].pair_index), m_scope_property);
+        MutableExtrusionEntity before = scope.before();
+        if (!before.valid())
+            throw std::runtime_error("A travel target has no before phase for its comment.");
+        before.set_can_rotate(false);
+        // An empty phase becomes the event itself; otherwise a new first leaf keeps existing events after it.
+        MutableExtrusionEntity event = before;
+        if (before.segment_count() != 0 || before.child_count() != 0 || before.property_count() != 0)
+            event = before.emplace_ordered_leaf(OrderedLeafPosition::Before, before.child_count() == 0 ?
+                ExistingPropertyPlacement::MoveWithExistingContent : ExistingPropertyPlacement::KeepOnParent);
+        if (!event.valid())
+            throw std::runtime_error("Unable to insert a travel comment.");
+        event.custom_gcode(comments[travel_idx], C_EXTRUSION_CUSTOM_GCODE_COMMENT);
+    }
 }
 
 std::vector<c_point> straight_path(const TravelEndpoint &source,
