@@ -30,7 +30,8 @@ namespace slic3r_api::Support::Common {
 namespace {
 constexpr clipper_join_type_t join_type = CLIPPER_JOIN_SQUARE;
 
-// Synchronizes coplanar contact thicknesses when requested and returns contacts sorted by extreme Z.
+// Share coplanar contact thicknesses when requested, then sort by extreme Z.
+// At the same extreme, top contacts precede bottom contacts and lower print Z comes first within each type.
 GeneratorLayers prepare_contact_extremes(bool sync, GeneratedSupport &out);
 // Place one interval of the handed-over layout between start and end. The previous top contact keeps its span as one slab first;
 // the current top contact, when it has no thickness yet, becomes the top dense slab. Returns the Z where the current extreme ends.
@@ -290,8 +291,10 @@ GeneratorLayers prepare_contact_extremes(bool sync, GeneratedSupport &out)
     GeneratorLayers extremes = out.top;
     extremes.insert(extremes.end(), out.bottom.begin(), out.bottom.end());
     std::sort(extremes.begin(), extremes.end(), [](const GeneratorLayer *a, const GeneratorLayer *b) {
-        return a->extreme_z() < b->extreme_z() || (a->extreme_z() == b->extreme_z() &&
-            a->type == LayerType::TopContact && b->type == LayerType::BottomContact);
+        if (a->extreme_z() != b->extreme_z()) return a->extreme_z() < b->extreme_z();
+        if (a->type != b->type) return a->type == LayerType::TopContact;
+        // Size the lower top contact before a taller one uses their shared interval.
+        return a->print_z < b->print_z;
     });
     return extremes;
 }
