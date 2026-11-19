@@ -303,11 +303,9 @@ stop_fake_bridge_test: ;
         }
     }
 
-    // if no direction produced coverage, then there's no bridge direction ?
     if (!have_coverage) {
-        //try again to choose the least worse
-        // use only poly contour angles
-        if (bridge_direction_override == 0.) {
+        // Without coverage between anchors, try contour directions in automatic mode.
+        if (bridge_direction_override < 0.) {
             candidates = bridge_direction_candidates(true);
         } else
             candidates.emplace_back(BridgeDirection(bridge_direction_override));
