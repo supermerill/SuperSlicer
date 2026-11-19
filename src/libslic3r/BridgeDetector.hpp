@@ -52,7 +52,7 @@ public:
 
     BridgeDetector(ExPolygon _expolygon, const ExPolygons &_lower_slices, coord_t _extrusion_spacing, coord_t _precision, int layer_id);
     BridgeDetector(const ExPolygons &_expolygons, const ExPolygons &_lower_slices, coord_t _extrusion_spacing, coord_t _precision, int layer_id);
-    // If bridge_direction_override != 0, then the angle is used instead of auto-detect.
+    // A negative value selects automatic detection; a nonnegative value is an angle in radians.
     bool detect_angle(double bridge_direction_override = -1);
     Polygons coverage(double angle = -1) const;
     void unsupported_edges(double angle, Polylines* unsupported) const;
