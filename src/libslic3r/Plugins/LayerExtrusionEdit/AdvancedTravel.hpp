@@ -9,8 +9,11 @@ Register the default advanced travel provider during built-in plugin registratio
 The layer_extrusion_edit.travel selector honours explicit active provider IDs. It uses
 ScopeTravelConnector (TravelConnectionHelpers.hpp) to record ordered extrusion
 gaps, then fills them with XY routes. Gaps where avoid_crossing_perimeters applies
-use the zone planner; the other gaps stay straight.
-The zone planner collects active island attractors and forbidden tops.
+use the zone planner; the other gaps, and zone routes that end in a straight
+fallback, use the best-effort NoTravel path of NoTravelRouting.hpp. NoTravel
+volumes are therefore avoided whatever the avoidance settings.
+The zone planner collects active island attractors, forbidden tops and the
+layer's NoTravel sections, which are forbidden for every tool and instance.
 Active means present in the host activation set, configured by activated.ini.
 Collection occurs only when the chronology contains an eligible travel after layer entry. The
 layer-entry travel stays straight. The compatibility planner checks regional
@@ -21,7 +24,8 @@ advanced travel. The provider reads their activation when preparing the session
 and calls the selected built-in computations in its worker.
 The three members are island_attractors, forbidden_tops and printed_tops. When active,
 printed_tops replaces forbidden_tops, starting each top after the last arrival
-in its original island rather than at the beginning of the layer.
+in its original island rather than at the beginning of the layer. NoTravel zones
+have no activation member: the presence of a NoTravel volume enables them.
 When an endpoint is outside the part, the planner also collects platter obstacles
 from the current and earlier groups, uniting translated slices before grouping
 the endpoint obstacles.

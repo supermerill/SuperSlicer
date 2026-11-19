@@ -115,6 +115,11 @@ advanced routing and requires outside-part tower gaps crossing a non-containing
 part to detour, with every travel segment clear of its original slices. All three
 runs preserve deposited volume. Diagnostics name both endpoint kinds and their XY.
 
+The NoTravel scene prints two islands with a NoTravel box between them. Straight
+travel, advanced travel with avoidance disabled and advanced travel with avoidance
+enabled must keep every detour out of the box, replay model edits like a fresh
+Print, and publish the detours as consecutive G-code travel moves.
+
     TEST_CASE: validate setting coverage and compare the resulting cases
     |-- TravelActivation: enable travel providers and export, then restore the saved set
     `-- run_case: process the ring and central island, publish text, copy observations
@@ -206,6 +211,128 @@ size_t count_wipes(const slic3r_api::ExtrusionEntity &entity, raw_extrusion_role
 // Copy ordered scope handles for immediate inspection while their owning Print remains alive.
 void collect_scope_handles(slic3r_api::MutableExtrusionEntity entity,
                            std::vector<slic3r_api::MutableExtrusionEntity> &scopes);
+// Publish a real two-island print and require every deviated plan route to occur
+// as consecutive, non-extruding G-code XY moves, not just as isolated vertices.
+Result no_travel_export(Print &print, const DynamicPrintConfig &config);
+
+Result no_travel_export(Print &print, const DynamicPrintConfig &config)
+{
+    print.set_status_silent();
+    print.process();
+    Test::GCode::select_printing_plan_firmware(print, "marlin2");
+    const auto reference = Test::GCode::temporary_gcode_path();
+    const auto output = Test::GCode::temporary_gcode_path();
+    auto &host = Orchestrator::instance();
+    host.export_gcode(print, reference.string(), nullptr);
+    const auto selection = host.select_gcode_exporter(print, print.full_print_config());
+    REQUIRE(selection.plugin_id == k_default_gcode_exporter_id);
+    REQUIRE(Test::export_print_to(host, print, print.full_print_config(), reference.string(), output.string(), selection) == output.string());
+    Result result;
+    for (const auto &group : print.printing_plan()->groups)
+        for (const auto &layer : group.layers)
+            for (const auto &tool : layer.tool_groups)
+                for (const auto &extrusion : tool.extrusions)
+                    collect_travels(*extrusion.root, {}, result);
+    std::vector<Point> emitted;
+    GCodeReader reader;
+    reader.apply_config(config);
+    reader.parse_buffer(Test::GCode::read_text_file(output), [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+        if (line.extruding(state) && line.dist_XY(state) > 0.)
+            result.volume += line.dist_E(state) * PI * 1.75 * 1.75 / 4.;
+        // Extrusions break the sequence; they cannot complete a detour match.
+        if (line.extruding(state)) emitted.emplace_back(std::numeric_limits<coord_t>::max(), std::numeric_limits<coord_t>::max());
+        else if ((line.cmd_is("G0") || line.cmd_is("G1")) && !line.has_e() && (line.has_x() || line.has_y()))
+            emitted.push_back(line.new_XY_scaled(state));
+    });
+    REQUIRE(result.volume > 0.);
+    for (const auto &route : result.travels) {
+        if (route.size() <= 6) continue;
+        // A point within the 0.001 mm output resolution of the previous one publishes no move.
+        std::vector<Point> moves;
+        Point last(route[0], route[1]);
+        for (size_t p = 3; p < route.size(); p += 3) {
+            const Point point(route[p], route[p+1]);
+            if (std::abs(point.x() - last.x()) <= scale_i(0.001) && std::abs(point.y() - last.y()) <= scale_i(0.001))
+                continue;
+            moves.push_back(point);
+            last = point;
+        }
+        bool found = false;
+        for (size_t begin = 0; begin + moves.size() <= emitted.size() && !found; ++begin) {
+            bool matches = true;
+            for (size_t p = 0; p < moves.size(); ++p)
+                if (std::abs(double(emitted[begin+p].x()) - moves[p].x()) > scale_i(0.001) ||
+                    std::abs(double(emitted[begin+p].y()) - moves[p].y()) > scale_i(0.001)) {
+                    matches = false; break;
+                }
+            found = matches;
+        }
+        CHECK(found);
+    }
+    Test::GCode::remove_output_pair(reference);
+    Test::GCode::remove_output_pair(output);
+    return result;
+}
+
+TEST_CASE("NoTravel routing reaches G-code and replays model edits", "[plugins][plugin-e2e][no-travel-routing]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    auto &host = Orchestrator::instance();
+    TravelActivation active(host);
+    REQUIRE(active.success);
+    // Straight travel, and advanced travel outside and inside perimeter avoidance.
+    const std::string mode = GENERATE(std::string("straight"), std::string("advanced"), std::string("advanced-avoiding"));
+    const bool avoiding = mode == "advanced-avoiding";
+    CAPTURE(mode);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict(Steps::plugin_exclusive_group_option_key(host, STEP_LAYER_EXTRUSION_EDIT,
+        "layer_extrusion_edit.travel"), mode == "straight" ? "layer_extrusion_edit.travel.default" :
+                                                            "layer_extrusion_edit.travel.advanced");
+    config.set_deserialize_strict({{"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "1"},
+        {"skirts", "0"}, {"brim_width", "0"}, {"fill_density", "0"}, {"top_solid_layers", "1"},
+        {"bottom_solid_layers", "1"}, {"avoid_crossing_perimeters", avoiding ? "1" : "0"},
+        {"avoid_crossing_not_first_layer", "0"}, {"retract_lift", "0"}});
+    TriangleMesh mesh = make_cube(4., 4., 0.6);
+    TriangleMesh right = make_cube(4., 4., 0.6);
+    right.translate(20., 0., 0.); mesh.merge(right);
+    Model model;
+    auto *object = model.add_object("two islands", "islands.stl", mesh);
+    object->add_instance()->set_offset(Vec3d(40., 40., 0.));
+    Print replay;
+    replay.apply(model, config);
+    const auto baseline = no_travel_export(replay, config);
+    if (!avoiding) CHECK(baseline.deviated == 0);
+    auto *helper = object->add_volume(make_cube(4., 8., 1.), ModelVolumeType::NO_TRAVEL, false);
+    helper->set_offset(Vec3d(10., -2., 0.));
+    for (int edit = 0; edit < 5; ++edit) {
+        CAPTURE(edit);
+        if (edit == 1) helper->set_offset(Vec3d(12., -2., 0.));
+        if (edit == 2) helper->set_type(ModelVolumeType::SEAM_POSITION_CENTER_Z);
+        if (edit == 3) helper->set_type(ModelVolumeType::NO_TRAVEL);
+        if (edit == 4) object->delete_volume(1);
+        replay.apply(model, config);
+        const auto changed = no_travel_export(replay, config);
+        Print fresh;
+        fresh.apply(model, config);
+        const auto expected = no_travel_export(fresh, config);
+        CHECK(changed.travels == expected.travels);
+        CHECK(changed.volume == Approx(expected.volume));
+        CHECK(changed.volume == Approx(baseline.volume));
+        if (edit == 0 || edit == 1 || edit == 3) {
+            REQUIRE(changed.deviated > 0);
+            const double x = edit == 0 ? 50. : 52.;
+            const ExPolygons core{ExPolygon(Polygon(Points{Point::new_scale(x+0.002, 38.002),
+                Point::new_scale(x+3.998, 38.002), Point::new_scale(x+3.998, 45.998), Point::new_scale(x+0.002, 45.998)}))};
+            for (const auto &route : changed.travels) {
+                if (route.size() <= 6) continue; // Ordinary detours, not out-of-scope layer entries.
+                Polyline path;
+                for (size_t p = 0; p < route.size(); p += 3) path.points.emplace_back(route[p], route[p+1]);
+                CHECK(intersection_pl(Polylines{path}, core).empty());
+            }
+        } else if (!avoiding) CHECK(changed.deviated == 0);
+        if (edit == 4) CHECK(changed.travels == baseline.travels);
+    }
+}
 
 // Vary support crossing settings independently through slicing, routing, wiping and text publication.
 TEST_CASE("Support crossing settings reach production G-code", "[plugins][plugin-e2e][support-crossing-e2e]")

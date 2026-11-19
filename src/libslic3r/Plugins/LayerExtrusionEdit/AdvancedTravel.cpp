@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <iterator>
 #include <stdexcept>
+#include <string>
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
@@ -13,6 +14,7 @@
 #include "AvoidCrossing/CompatibilityPlanner.hpp"
 #include "AdvancedTravel/DefaultZoneContributors.hpp"
 #include "AdvancedTravel/ZonePlanner.hpp"
+#include "NoTravelRouting.hpp"
 #include "TravelConnectionHelpers.hpp"
 
 /*
@@ -20,13 +22,18 @@ Advanced travel supplies XY routes between ordered extrusions to the layer
 editor. prepare allocates connector summaries, and prepare_groups joins the workers
 that publish one summary per layer group. Each edit_group collects a chronology:
 an ordered record of borrowed extrusion gaps with their seams already snapped.
+It then slices the layer's NoTravel volumes once (NoTravelRouting.hpp).
 A gap is routed by the zone planner when perimeter avoidance applies to it
-(ZonePlanner::eligible); every other gap stays straight.
+(ZonePlanner::eligible); every other gap, and every zone route that ends in a
+straight fallback, takes the shared NoTravel path: direct, or one best-effort
+detour around the NoTravel sections. Disabling avoid_crossing_perimeters therefore
+keeps NoTravel avoidance.
 The zone planner first checks whether any gap is eligible, then collects active
-attractors and forbidden tops, and routes in chronology order.
+attractors, forbidden tops and the NoTravel sections, and routes in chronology order.
 Printed tops are opt-in and replace static forbidden tops when active; their dates
 start after the last arrival in each original island. Attractors publish raw
-perimeter slices dated by source-or-target membership. The planner builds a fixed
+perimeter slices dated by source-or-target membership. NoTravel sections are
+forbidden for the whole layer, for every tool and instance. The planner builds a fixed
 initial platter from the scaled bed_shape contour, groups endpoint-containing
 original forbidden and outside-part pieces transitively by overlap or contact.
 For each combination of keeping or ignoring these groups, it unions the remaining
@@ -63,6 +70,8 @@ The incoming layer-entry travel has no source extrusion and remains straight.
 The connector inserts travels, interpolates Z and updates flags and progress.
 The plan owns all borrowed extrusions throughout both phases; no chronology or
 planner survives the callback. Cancellation and routing errors propagate.
+Workers merge NoTravel exemptions and rejected detours into the session totals.
+Successful finalization after the workers join reports nonzero totals in one warning.
 
     register_advanced_travel_plugin: register the permanent provider
     register_advanced_travel_contributors: register three metadata-only zone choices
@@ -70,17 +79,21 @@ planner survives the callback. Cancellation and routing errors propagate.
     prepare_groups: publish the summaries and join
     edit_group: own the chronology and planners for one worker callback
         |-- ScopeTravelConnector::collect: record ordered gaps and snap seams
+        |-- NoTravel::sections: slice NoTravel volumes at print_z
         |-- eligibility guard: evaluate ZonePlanner::eligible without building zones
-        |-- TravelZoneView: collect active attractors and forbidden tops when eligible
-        `-- ScopeTravelConnector::apply: call the planner once per gap in order and insert routes
-            |-- ZonePlanner::path: group endpoint obstacles and score accepted routes
-            |   |-- outside_part / platter_blockers: classify endpoints and collect outside-part geometry
-            |   |-- touches: group original pieces by overlap or contact
-            |   `-- route: use cached domains for one combination and try ranked hypotheses
-            |       |-- endpoint_candidates / exit_candidates: attach endpoints to W
-            |       |-- detour: route connectors on W_p rings with the public Clipper operation
-            |       `-- blocked: check exits and the remaining path against their respective obstacle masks
-            `-- straight_path: ineligible gaps
+        |-- TravelZoneView: collect active attractors, forbidden tops and NoTravel zones when eligible
+        |-- ScopeTravelConnector::apply: call the planner once per gap in order and insert routes
+        |   |-- ZonePlanner::path: group endpoint obstacles and score accepted routes
+        |   |   |-- outside_part / platter_blockers: classify endpoints and collect outside-part geometry
+        |   |   |-- touches: group original pieces by overlap or contact
+        |   |   `-- route: use cached domains for one combination and try ranked hypotheses
+        |   |       |-- endpoint_candidates / exit_candidates: attach endpoints to W
+        |   |       |-- detour: route connectors on W_p rings with the public Clipper operation
+        |   |       `-- blocked: check exits and the remaining path against their respective obstacle masks
+        |   `-- NoTravel::path: ineligible gaps and zone fallbacks
+        `-- NoTravel::Totals::merge: add this worker's counts after editing
+    pipeline_finalize
+        `-- NoTravel::Totals::report: warn once after successful editing
 */
 
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace AdvancedTravelPlugin {
@@ -141,6 +154,7 @@ struct AdvancedTravelSession
         connector(scope, entry, count), attractors(attractors), tops(tops), printed_tops(printed_tops) {}
 
     ScopeTravelConnector connector;
+    NoTravel::Totals totals;
     const bool attractors, tops, printed_tops;
 };
 
@@ -172,6 +186,9 @@ private:
     void prepare_groups(PluginCall call, const LayerEditBatch &batch, AdvancedTravelSession &session) const override;
     // Snap seams, route local gaps and publish travel flags; cancellation and errors may leave partial edits.
     void edit_group(PluginCall call, LayerEditGroup group, AdvancedTravelSession &session, storage_handle *scratch) const override;
+    // Publish the execution's warning after successful joins; leave the plan unchanged.
+    void pipeline_finalize(PluginCall call, LayerEditPayload &, AdvancedTravelSession &session,
+                           raw_pipeline_status status) const override;
 
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope;
     PluginPropertyKey<PrintingLayerEntryPositionProperty> m_entry;
@@ -195,7 +212,8 @@ const char *AdvancedTravel::name_impl() const noexcept
 
 const char *AdvancedTravel::description_impl() const noexcept
 {
-    return "Routes travels around perimeters, tops and other islands where avoid_crossing_perimeters applies.";
+    return "Routes travels around perimeters, tops and other islands where avoid_crossing_perimeters applies, "
+           "and around NoTravel volumes everywhere (best effort).";
 }
 
 const char *AdvancedTravel::exclusive_group_impl() const noexcept
@@ -265,8 +283,12 @@ void AdvancedTravel::edit_group(PluginCall call, LayerEditGroup group, AdvancedT
     const ConstPrintingPlan plan = group.plan;
     const Config config = print.config();
     const coord_t print_z = group.layer.print_z();
-    const auto direct_path = [](const PendingTravel &travel) {
-        return straight_path(travel.source, travel.target, travel.extruder_id);
+    const PluginCommon::polygon_work::ExPolygons no_travel =
+        NoTravel::sections(plan, print_z, scratch, call);
+    NoTravel::Counts counts;
+    const auto no_travel_path = [&](const PendingTravel &travel) {
+        return NoTravel::path(travel.source, travel.target, travel.extruder_id,
+                              !travel.source_extrusion.valid(), print_z, no_travel, scratch, cancel, counts);
     };
     AvoidCrossing::CompatibilityPlanner planner(print, plan, cancel, scratch);
     const Config region_defaults(print_get_default_region_config(print.handle()));
@@ -281,9 +303,9 @@ void AdvancedTravel::edit_group(PluginCall call, LayerEditGroup group, AdvancedT
     constexpr const char *message = "Connecting advanced travel paths";
     size_t t = 0;
     if (!any_avoidance_active) {
-        session.connector.apply(call, chronology, [&direct_path, &chronology, &t](
+        session.connector.apply(call, chronology, [&no_travel_path, &chronology, &t](
             const TravelEndpoint &, const TravelEndpoint &, extruder_index_t) {
-            return direct_path(chronology.travels.at(t++));
+            return no_travel_path(chronology.travels.at(t++));
         }, message);
     } else {
         // The contributors and zone planner use the same copied geometry.
@@ -292,6 +314,7 @@ void AdvancedTravel::edit_group(PluginCall call, LayerEditGroup group, AdvancedT
         const zones::DefaultAttractorContributor attractors;
         const zones::DefaultForbiddenTopsContributor tops;
         const zones::PrintedTopsContributor printed_tops;
+        const zones::NoTravelContributor no_travel_zones(no_travel);
         std::vector<std::reference_wrapper<const zones::ZoneContributor>> active;
         if (session.attractors)
             active.push_back(std::cref(attractors));
@@ -299,21 +322,32 @@ void AdvancedTravel::edit_group(PluginCall call, LayerEditGroup group, AdvancedT
             active.push_back(std::cref(printed_tops));
         else if (session.tops)
             active.push_back(std::cref(tops));
+        active.push_back(std::cref(no_travel_zones));
         zones::TravelZoneView view(active, input);
         zones::ZonePlanner zone_planner(planner, view, config, auxiliary_avoidance, scratch, cancel, print, inputs,
             plan, group.group_idx, print_z);
         // apply calls this exactly once per PendingTravel, in chronology order.
-        session.connector.apply(call, chronology, [&zone_planner, &direct_path, &chronology, &t](
+        session.connector.apply(call, chronology, [&zone_planner, &no_travel_path, &chronology, &t](
             const TravelEndpoint &, const TravelEndpoint &, extruder_index_t) {
             const size_t current = t++;
             const PendingTravel &travel = chronology.travels.at(current);
             if (travel.source_extrusion.handle() == nullptr || !zone_planner.eligible(travel.source, travel.target))
-                return direct_path(travel);
-            return zone_planner.path(current, travel);
+                return no_travel_path(travel);
+            // A counted fallback is the zone planner's direct gap; NoTravel may still detour it.
+            const size_t fallbacks = zone_planner.fallbacks();
+            std::vector<c_point> route = zone_planner.path(current, travel);
+            return zone_planner.fallbacks() == fallbacks ? route : no_travel_path(travel);
         }, message);
     }
     if (t != chronology.travels.size())
         throw std::logic_error("Advanced travel did not consume every pending travel.");
+    session.totals.merge(counts);
+}
+
+void AdvancedTravel::pipeline_finalize(PluginCall call, LayerEditPayload &, AdvancedTravelSession &session,
+                                       raw_pipeline_status status) const
+{
+    session.totals.report(call, status);
 }
 } // namespace
 

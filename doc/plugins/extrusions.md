@@ -674,7 +674,8 @@ is absent; newly initialized configurations receive that ID from the generated
 definition.
 
 Advanced travel routes a gap with its zone planner only where perimeter
-avoidance applies; every other gap keeps the direct path.
+avoidance applies; every other gap keeps the direct path, apart from the
+best-effort NoTravel detour of [Default straight travel](default-travel.md).
 `avoid_crossing_perimeters` is read at both regional endpoints by
 `AvoidCrossing::CompatibilityPlanner`. When an endpoint lies on a region boundary,
 the lookup can miss because the point may belong to two regions; the planner then
@@ -751,8 +752,14 @@ every traversed pair, including pairs without a new gap. Advanced travel uses
 the chronology directly; it does not keep a second chronology map.
 
 Advanced travel always routes with its zone planner; there is no planner
-selector. A gap after layer entry that perimeter avoidance covers goes to the
-zone planner; every other gap keeps the direct path.
+selector. Each worker slices the layer's NoTravel volumes once. A gap after
+layer entry that perimeter avoidance covers goes to the zone planner. Every other
+gap, and every gap whose zone routing ends in a counted straight fallback, takes
+the shared NoTravel path of `NoTravelRouting.hpp`: the direct gap, or one
+best-effort detour around the NoTravel sections. NoTravel volumes are therefore
+avoided whether `avoid_crossing_perimeters` is on or off. The exemptions and
+rejected detours of that path are reported once per execution, as for straight
+travel.
 
 A dated zone has an attractor or forbidden role, polygon geometry in platter XY
 coordinates, a half-open interval `[begin, end)` in T, and a scope. `SIZE_MAX`
@@ -771,7 +778,12 @@ applicable zone-index set. The individual attractor and forbidden indexes stay
 available to the planner; no forbidden union is built by the view. Zone
 construction is skipped if there is no eligible gap after layer entry.
 
-Contributors are independently activated plugins under
+NoTravel sections are always published as forbidden zones for the whole layer,
+one per connected section, for every tool and instance; a NoTravel volume is
+their only switch. A section containing an endpoint belongs to that endpoint's
+group, so the planner may omit it like any other endpoint obstacle.
+
+The other contributors are independently activated plugins under
 `layer_extrusion_edit.travel.advanced.zones.`:
 
 - `island_attractors` is active by default. It publishes each original perimeter
@@ -905,15 +917,16 @@ heuristic, not shortest-path search; `blocked` checks obstacles shrunk by
 `SCALED_EPSILON`. Walls thinner than twice that inset can disappear from the
 check. Domains, detours, the reference and the score use original obstacle geometry.
 Platter containment uses the cached expanded contour. The planner's final fallback is
-the direct gap.
+the direct gap; advanced travel then replaces it with the shared NoTravel path.
 
 ```text
 AdvancedTravel::edit_group: collect and fill one layer's gaps
 |-- ScopeTravelConnector::collect: record chronology and snap seams
+|-- NoTravel::sections: slice NoTravel volumes at the layer print_z
 |-- eligibility guard: test whether at least one gap can use the zone planner
-|-- TravelZoneView: collect active contributors, cache dated unions of attractors
+|-- TravelZoneView: collect active contributors and NoTravel zones, cache dated unions of attractors
 `-- ScopeTravelConnector::apply: request routes in T order and insert travels
-    |-- straight_path: ineligible gaps
+    |-- NoTravel::path: ineligible gaps and zone fallbacks
     `-- ZonePlanner::path: group endpoint obstacles and score admissible routes
         |-- is_off_object_layer / platter_blockers: resolve outside-part geometry
         |-- touches: group original pieces by overlap or contact

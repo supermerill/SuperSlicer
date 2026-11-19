@@ -3,8 +3,8 @@
 ## Unreleased
 
 - Volume 3.0 includes the non-printing `NoTravel` helper mesh (type 14).
-  C++ and Python expose `is_no_travel()`. Projects preserve these meshes;
-  travel providers do not read them yet.
+  C++ and Python expose `is_no_travel()`. Projects preserve these meshes,
+  and both bundled travel providers try to route around their layer sections.
 
 - Clipper 2.2 adds `clipper_detour_polyline_expolygons()` in C, C++ and
   Python. It replaces stretches between crossings of a closed ring with
