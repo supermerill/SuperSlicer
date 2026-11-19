@@ -210,6 +210,17 @@ StoredExPolygonCollection axial_expand(storage_handle *storage, const ExPolygonC
                     break;
                 }
             if (containing==nullptr) {
+                // Rounding near-parallel edges can leave part of the core outside
+                // the union. Extend within the interval with the largest overlap;
+                // the original core is added back after expansion.
+                double overlap=0.;
+                for (const Interval &candidate : domains) {
+                    const double shared=std::min(candidate.right.at(middle),seed.right.at(middle))-
+                        std::max(candidate.left.at(middle),seed.left.at(middle));
+                    if (shared>overlap) { overlap=shared; containing=&candidate; }
+                }
+            }
+            if (containing==nullptr) {
                 // Polygon normalization may remove a sub-epsilon tip created
                 // by rotating integer vertices. Keep its core, without anchors.
                 if (hi-lo<=SCALED_EPSILON) continue;
