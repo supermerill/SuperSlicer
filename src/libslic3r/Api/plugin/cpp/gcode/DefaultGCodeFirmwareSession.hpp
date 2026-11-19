@@ -73,10 +73,12 @@ public:
     ~DefaultGCodeFirmwareSession() override;
 
     // Copy every setting needed during the export and reset all transient
-    // machine state. The borrowed Config view is not retained.
+    // machine state. Without a plan, SEMM follows the setting; begin_print()
+    // resolves it against the tools actually visited. The Config is not retained.
     void setup(const Config &config);
 
-    // Cache group copy sets/completion counts and declare real catalog instances for cancellation.
+    // Resolve SEMM from the plan's tool visits. For cancellation, cache group copy
+    // sets and completion counts, and declare only real catalog instances.
     std::string begin_print(const Print &print, const ConstPrintingPlan &plan) override;
     // Build the plugin-side Reader client used to interpret custom G-code.
     // Both handles remain host-owned and must outlive this firmware session.
