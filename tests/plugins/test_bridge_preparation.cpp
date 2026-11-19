@@ -1313,13 +1313,14 @@ TEST_CASE("Bridge and instance metadata keep distinct registered layouts","[plug
         const char *name;
         uint32_t size;
         uint32_t alignment;
+        uint32_t version;
     };
     const Layout layouts[] = {
-        {SLIC3R_PROPERTY_TYPE_LAYER_INSTANCE,"slic3r.layer.instance",sizeof(c_layer_instance_property),alignof(c_layer_instance_property)},
-        {SLIC3R_PROPERTY_TYPE_BRIDGE_SURFACE,"bridge_preparation.surface.v1",sizeof(c_bridge_surface_property),alignof(c_bridge_surface_property)},
-        {SLIC3R_PROPERTY_TYPE_BRIDGE_VOLUME,"bridge_preparation.volume.v1",sizeof(c_bridge_volume_property),alignof(c_bridge_volume_property)},
-        {SLIC3R_PROPERTY_TYPE_BRIDGE_STRAND,"bridge_preparation.atomic_strand.v1",sizeof(c_bridge_strand_property),alignof(c_bridge_strand_property)},
-        {SLIC3R_PROPERTY_TYPE_SUPPORT_PIPELINE,"support.pipeline_state.v1",sizeof(c_support_pipeline_property),alignof(c_support_pipeline_property)}
+        {SLIC3R_PROPERTY_TYPE_LAYER_INSTANCE,"slic3r.layer.instance",sizeof(c_layer_instance_property),alignof(c_layer_instance_property),SLIC3R_PLUGIN_API_DATA_TREE_MAJOR},
+        {SLIC3R_PROPERTY_TYPE_BRIDGE_SURFACE,"bridge_preparation.surface",sizeof(c_bridge_surface_property),alignof(c_bridge_surface_property),1u},
+        {SLIC3R_PROPERTY_TYPE_BRIDGE_VOLUME,"bridge_preparation.volume",sizeof(c_bridge_volume_property),alignof(c_bridge_volume_property),1u},
+        {SLIC3R_PROPERTY_TYPE_BRIDGE_STRAND,"bridge_preparation.atomic_strand",sizeof(c_bridge_strand_property),alignof(c_bridge_strand_property),1u},
+        {SLIC3R_PROPERTY_TYPE_SUPPORT_PIPELINE,"support.pipeline_state",sizeof(c_support_pipeline_property),alignof(c_support_pipeline_property),1u}
     };
     std::vector<slic3r_property_type> ids;
     for (const Layout &layout : layouts) {
@@ -1331,6 +1332,9 @@ TEST_CASE("Bridge and instance metadata keep distinct registered layouts","[plug
         CHECK(std::string(name)==layout.name);
         CHECK(orchestrator_property_byte_count(nullptr,layout.type)==layout.size);
         CHECK(orchestrator_property_alignment(nullptr,layout.type)==layout.alignment);
+        uint32_t version = 0;
+        REQUIRE(orchestrator_property_version(nullptr, layout.type, &version));
+        CHECK(version == layout.version);
     }
 }
 
