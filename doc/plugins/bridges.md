@@ -42,7 +42,9 @@ end extension into this region's eligible internal infill, bounded by one lower
 sparse pitch (normal sparse spacing divided by density). This surface-based reach
 does not locate the phase of a particular sparse line and is not an exact contact
 guarantee for nonuniform patterns. With void below, the reach is one solid spacing.
-An enabled `bridge_angle`, including zero, is authoritative. An undetectable
+An enabled `bridge_angle`, including zero, is authoritative. If detection
+finds no direction for an external bridge, it follows the layer's configured
+fill direction and the plugin reports a warning. An undetectable
 internal angle uses lower sparse's configured layer direction +90 degrees,
 including template, increment and alternating-layer settings; without a usable
 lower density it uses the current normal fill direction +90 degrees.

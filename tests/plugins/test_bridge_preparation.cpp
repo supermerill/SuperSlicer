@@ -1230,6 +1230,30 @@ TEST_CASE("Bridge preparation detects its direction and respects explicit zero a
     }
 }
 
+// A lower island that does not overlap the bridge supplies no anchor.
+TEST_CASE("An external bridge without a detectable direction follows the layer fill","[plugins][bridge-preparation][bridge-direction]")
+{
+    Fixture fixture({{"bridge_angle","!0"},{"fill_angle","30"},{"fill_angle_template",""},
+        {"fill_angle_increment","10"},{"fill_angle_cross","1"}});
+    PrintObject &object=fixture.prepared.print.object(0);
+    for (Layer &layer : object.layers()) for (LayerSliceIsland &island : layer.islands()) {
+        island.overlaps_above.clear();island.overlaps_below.clear();
+    }
+    const ExPolygons lower{rectangle_expolygon(-8,-1,-6,1)};
+    Layer &first=object.layer(0);
+    ApiInternal::LayerRegionAccess::slices_mutable(first.region(0))=lower;
+    ApiInternal::LayerAccess::set_islands(first,ExPolygons(lower));
+    for (LayerSliceIsland &island : first.islands()) {
+        island.fill_regions(first);ApiInternal::LayerIslandAccess::set_infill_areas(island,ExPolygons{island.get_slice()});
+    }
+    Layer::build_up_down_graph(object.layer(0),object.layer(1));
+    fixture.prepare();
+    const Surface &bridge=fixture.bridge();
+    CHECK(std::abs(std::remainder(bridge.bridge_angle-130.*PI/180.,PI))<1e-5);
+    REQUIRE(bridge.get_property<slic3r_api::BridgeSurfaceInfo>()!=nullptr);
+    CHECK_FALSE(bool(bridge.get_property<slic3r_api::BridgeSurfaceInfo>()->angle_from_user));
+}
+
 TEST_CASE("Three connected bridge seeds are consumed once with stable grouping","[plugins][bridge-preparation]")
 {
     uint64_t key=0;
