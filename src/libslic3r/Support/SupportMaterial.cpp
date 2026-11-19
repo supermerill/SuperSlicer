@@ -64,6 +64,18 @@
 
 #include <cassert>
 
+/* The native support generator projects contact areas toward the bed, places
+   intermediate layers and fills the resulting support. The object owns the
+   published layers. Raster boundaries stay in cell coordinates until their
+   complete rings can be scaled to print coordinates.
+
+       PrintObjectSupportMaterial::generate()
+       |-- top_contact_layers(): find the areas that need support
+       |-- bottom_contact_layers_and_layer_support_areas(): project contacts down
+       |   `-- SupportGridPattern::extract_support(): extract projected raster areas
+       |       `-- contours_simplified(): trace and scale the cell boundaries
+       `-- generate_support_toolpaths(): fill the support layers
+*/
 using namespace Slic3r::FFFSupport;
 
 namespace Slic3r {
@@ -123,8 +135,7 @@ static std::vector<unsigned char> rasterize_polygons(const Vec2i32 &grid_size, c
     agg::render_scanlines(rasterizer, scanline, renderer);
     return data;
 }
-// Grid has to have the boundary pixels unset.
-static Polygons contours_simplified(const Vec2i32 &grid_size, const double pixel_size, Point left_bottom, const std::vector<unsigned char> &grid, coord_t offset, bool fill_holes)
+Polygons contours_simplified(const Vec2i32 &grid_size, const double pixel_size, Point left_bottom, const std::vector<unsigned char> &grid, coord_t offset, bool fill_holes)
 {
     assert(std::abs(2 * offset) < pixel_size - 10);
 
@@ -216,7 +227,8 @@ static Polygons contours_simplified(const Vec2i32 &grid_size, const double pixel
             poly.points.push_back(lines[i_line_current].b);
         }
     end_of_poly:
-        out.push_back(std::move(poly));
+        // Copy the cell ring: moving a Polygon normalizes endpoints using scaled tolerances.
+        out.push_back(poly);
     }
 
     // 3) Scale the polygons back into world, shrink slightly and remove collinear points.

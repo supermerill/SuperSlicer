@@ -2,6 +2,8 @@
 #include "support_grid_test_helpers.hpp"
 #include "gcode_test_helpers.hpp"
 #include "libslic3r/Plugins/Support/Grid/SupportFamilyGrid.hpp"
+#include "libslic3r/Plugins/Support/Grid/GridSupportGenerator.hpp"
+#include "libslic3r/Support/SupportMaterial.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportPublication.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportZPlacement.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
@@ -12,11 +14,13 @@ slab on a post needs bed-reaching columns; a low platform also needs bottom
 contacts. Surface position bits encode which side of the object is supported.
 These tests exercise the real STEP_SUPPORT dispatcher and API publication.
 Variable-height cantilevers additionally check temporary slab placement and
-the published support tops before a complete G-code export.
+the published support tops before a complete G-code export. Raster fixtures
+check the corner count, area and winding before clipping can hide a lost corner.
 
 Representative direct calls (branches are not a timeline):
 
     TEST_CASE
+        |-- raster_contours() / contours_simplified(): trace the same cell boundaries
         |-- make_cube()
         |-- mesh.merge()
         |-- SG::init_print_with_profile()
@@ -27,6 +31,38 @@ Representative direct calls (branches are not a timeline):
 
 using namespace Slic3r;
 namespace SG = Slic3r::Test::SupportGrid;
+
+// Check both production extractors before clipping, with and without raster hole filling.
+TEST_CASE("Grid raster contours retain every real corner", "[plugins][support-grid][grid-contours]")
+{
+    const int shape = GENERATE(0, 1, 2, 3, 4, 5, 6);
+    const bool fill_holes = GENERATE(false, true);
+    CAPTURE(shape, fill_holes);
+    const int widths[] = {1, 3, 2, 3, 1, 10, 2};
+    const int heights[] = {1, 3, 1, 1, 2, 10, 2};
+    const int width = widths[shape], height = heights[shape], stride = width + 2;
+    std::vector<unsigned char> pixels(stride * (height + 2), 0);
+    for (int y = 1; y <= height; ++y)
+        for (int x = 1; x <= width; ++x)
+            pixels[y * stride + x] = !((shape == 1 && x == 2 && y == 2) || (shape == 6 && x == 2 && y == 2));
+    const double pixel = scale_d(1.);
+    PluginStorage storage;
+    const slic3r_api::StoredPolygonCollection plugin = slic3r_api::Support::Grid::raster_contours(
+        reinterpret_cast<storage_handle *>(&storage), stride, height + 2, pixel, {0, 0}, pixels, 0, fill_holes);
+    const Polygons native = contours_simplified(Vec2i32(stride, height + 2), pixel, Point(0, 0), pixels, 0, fill_holes);
+    const bool hole = shape == 1 && !fill_holes;
+    for (const Polygons *rings : {&SG::native(plugin), &native}) {
+        REQUIRE(rings->size() == (hole ? 2 : 1));
+        size_t clockwise = 0;
+        for (const Polygon &ring : *rings) {
+            REQUIRE(ring.size() == (shape == 6 ? 6 : 4));
+            clockwise += ring.is_clockwise();
+            const double expected_cells = ring.is_clockwise() ? width * height - (shape == 6 ? 1 : 0) : 1.;
+            CHECK(std::abs(ring.area()) == Approx(expected_cells * pixel * pixel));
+        }
+        CHECK(clockwise == 1);
+    }
+}
 
 // Slice four separate cantilevers with borrowed production helpers, inspect their owned slabs, then process and export them.
 // Roof demand below the first layer is dropped, near it is snapped, and higher roofs retain the configured gap relative to
