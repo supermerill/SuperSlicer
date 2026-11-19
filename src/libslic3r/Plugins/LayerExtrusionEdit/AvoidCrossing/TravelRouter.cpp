@@ -17,6 +17,8 @@ have decided that avoidance is active and routing is needed. Callers retain
 responsibility for crossing tests, path insertion and Z motion. This heuristic
 does not find a shortest path or guarantee that a returned path avoids every boundary.
 A detour budget may replace any computed detour with the direct segment.
+route_on_boundary exposes ring following on caller-built geometry in the caller's
+coordinates, without layer selection, box clipping or a detour budget.
 
 TravelBoundary.hpp provides internal rings in object-local coordinates and
 external rings in print coordinates. Internal rings follow insets of filled
@@ -49,12 +51,13 @@ length is checked against the absolute-mm or percentage detour budget.
     `-- TravelBoundary::init_layer: prepare the initial interior inset
     travel_to: choose local or print coordinates, rings and a working box; enforce the budget
     |-- TravelBoundary::build_internal or build_external: lazily prepare rings
-    `-- avoid_perimeters_inner: place endpoints and append a ring-following path
+    `-- route_on_boundary: place endpoints and follow the rings the segment crosses or nears
         |-- find_point_on_boundary: try the grid, then a containing island's inset
         |-- segment_intersections: collect crossings and accumulated distances
         |   `-- extend_for_closest_lines: protect nearby projected points
         |-- jump_between_island: score bridges using lazily built island grids
-        |   |-- brute_force_jump: recover when grid queries leave edges unknown
+        |   |-- select_island_bridge: choose points with the weighted bridge score
+        |   |   `-- brute_force_jump: recover when grid queries leave edges unknown
         |   `-- segment_intersections: rebuild approaches around the selected bridge
         |-- get_shortest_direction: select the ring walk by float score
         `-- simplify_travel: coalesce neighbours and remove unobstructed waypoints
@@ -66,6 +69,11 @@ must remain valid. External geometry is requested only when needed. Cancellation
 and allocation failures propagate without returning a partial path.
 */
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace AvoidCrossing {
+// Score grid and vertex-to-edge candidates between distinct nonempty components, retaining their lazy grids and branch counts.
+// Return no bridge if either ring segment cannot be seeded; allow epsilon extension of start/end and require nonnegative weight. Callback and allocation failures propagate.
+std::optional<IslandBridge> select_island_bridge(Boundary &boundary, size_t start_island, size_t end_island,
+    PluginCommon::work::Point &start, PluginCommon::work::Point &end, double weight,
+    RouterCounts &counts, const std::function<void()> &cancel);
 namespace {
 using namespace PluginCommon::polygon_work;
 using PluginCommon::polygon_work::Point;
@@ -116,19 +124,14 @@ static Direction get_shortest_direction(const Boundary &boundary, const Intersec
 static std::vector<TravelPoint> simplify_travel(const Boundary &boundary, const std::vector<TravelPoint> &travel);
 // Record a projected point on its outgoing edge, using zero distance when it coincides with a vertex.
 static void set_intersection(Intersection &intersection, const Polygon &polygon, size_t edge, const Point &point);
-// Update first and last when grid queries leave an edge unknown, then score vertex-to-edge bridges using weighted approaches.
-static void brute_force_jump(Intersection &first, Intersection &last, const Line &line,
+// Update first and last when grid queries leave an edge unknown, then score vertex-to-edge bridges using weighted approaches; return false if either edge remains unknown.
+static bool brute_force_jump(Intersection &first, Intersection &last, const Line &line,
                              const Polygon &a, const Polygon &b, double weight);
 // Collect, parameterize and sort crossings along a segment, then add nearby protected endpoints.
 static std::vector<Intersection> segment_intersections(const Boundary &boundary, const Point &start, const Point &end, coord_t radius);
 // Replace the crossing chain by the weighted bridge between distinct islands, lazily building their grids.
 static void jump_between_island(Boundary &boundary, Point start, Point end, std::vector<Intersection> &intersections,
                                 coord_t radius, double weight, RouterCounts &counts, const std::function<void()> &cancel);
-// Append a ring-following path to expected-empty out after endpoint placement; return the final intersection count.
-// Failed placement replaces out with two points and returns zero.
-static size_t avoid_perimeters_inner(Boundary &boundary, const Point &real_start, const Point &real_end, coord_t spacing,
-                                     const LayerInput &layer, std::vector<TravelPoint> &out, storage_handle *storage,
-                                     RouterCounts &counts, const std::function<void()> &cancel);
 
 struct AllIntersectionsVisitor
 {
@@ -489,7 +492,7 @@ static void set_intersection(Intersection &intersection, const Polygon &polygon,
     } else intersection.distance = float(polygon.points[edge].distance_to(point));
 }
 
-static void brute_force_jump(Intersection &first, Intersection &last, const Line &line,
+static bool brute_force_jump(Intersection &first, Intersection &last, const Line &line,
                              const Polygon &a, const Polygon &b, double weight)
 {
     double shortest = line.length() * (1 + weight), squared = shortest * shortest;
@@ -511,21 +514,21 @@ static void brute_force_jump(Intersection &first, Intersection &last, const Line
             }
         }
     }
-    assert(first.line_idx != size_t(-1) && last.line_idx != size_t(-1));
+    if (first.line_idx == size_t(-1) || last.line_idx == size_t(-1)) return false;
     const Intersection saved_last = last;
     Point point;
     double distance = Line(b.points[last.line_idx], b.points[(last.line_idx + 1) % b.size()]).distance_to_squared(first.point, &point);
     if (distance < squared) {
         distance = std::sqrt(distance);
         distance += line.a.distance_to(first.point) * weight + point.distance_to(line.b) * weight;
-        if (distance < shortest) { assert(distance > 0); shortest = distance; squared = shortest * shortest; set_intersection(last, b, last.line_idx, point); }
+        if (distance < shortest) { assert(distance >= 0); shortest = distance; squared = shortest * shortest; set_intersection(last, b, last.line_idx, point); }
     }
     distance = Line(a.points[first.line_idx], a.points[(first.line_idx + 1) % a.size()]).distance_to_squared(saved_last.point, &point);
     if (distance < squared) {
         distance = std::sqrt(distance);
         distance += line.a.distance_to(point) * weight + saved_last.point.distance_to(line.b) * weight;
         if (distance < shortest) {
-            last = saved_last; assert(distance > 0); shortest = distance; squared = shortest * shortest;
+            last = saved_last; assert(distance >= 0); shortest = distance; squared = shortest * shortest;
             set_intersection(first, a, first.line_idx, point);
         }
     }
@@ -536,7 +539,7 @@ static void brute_force_jump(Intersection &first, Intersection &last, const Line
                 distance = std::sqrt(distance);
                 distance += line.a.distance_to(a.points[i]) * weight + point.distance_to(line.b) * weight;
                 if (distance < shortest) {
-                    assert(distance > 0); shortest = distance; squared = shortest * shortest;
+                    assert(distance >= 0); shortest = distance; squared = shortest * shortest;
                     set_intersection(first, a, i, a.points[i]); set_intersection(last, b, j, point);
                 }
             }
@@ -545,12 +548,13 @@ static void brute_force_jump(Intersection &first, Intersection &last, const Line
                 distance = std::sqrt(distance);
                 distance += line.a.distance_to(point) * weight + b.points[j].distance_to(line.b) * weight;
                 if (distance < shortest) {
-                    assert(distance > 0); shortest = distance; squared = shortest * shortest;
+                    assert(distance >= 0); shortest = distance; squared = shortest * shortest;
                     set_intersection(first, a, i, point); set_intersection(last, b, j, b.points[j]);
                 }
             }
         }
     }
+    return true;
 }
 
 static std::vector<Intersection> segment_intersections(const Boundary &boundary, const Point &start, const Point &end, coord_t radius)
@@ -576,9 +580,23 @@ static void jump_between_island(Boundary &boundary, Point start, Point end, std:
     assert(intersections.size() > 1);
     if (boundary.islands[intersections.front().border_idx] == boundary.islands[intersections.back().border_idx]) return;
     ++counts.island_jumps;
+    const std::optional<IslandBridge> bridge = select_island_bridge(boundary,
+        boundary.islands[intersections.front().border_idx], boundary.islands[intersections.back().border_idx],
+        start, end, weight, counts, cancel);
+    if (!bridge) return;
+    // Recompute the approaches so ring following connects to the selected bridge endpoints.
+    intersections = segment_intersections(boundary, start, bridge->from, radius);
+    const std::vector<Intersection> tail = segment_intersections(boundary, bridge->to, end, radius);
+    intersections.insert(intersections.end(), tail.begin(), tail.end());
+}
+
+} // namespace
+
+std::optional<IslandBridge> select_island_bridge(Boundary &boundary, size_t start_island, size_t end_island,
+                                 Point &start, Point &end, double weight,
+                                 RouterCounts &counts, const std::function<void()> &cancel)
+{
     const double straight_distance = start.distance_to(end);
-    size_t start_island = boundary.islands[intersections.front().border_idx];
-    size_t end_island = boundary.islands[intersections.back().border_idx];
     // If one island's box contains the other, look for a hole whose box also contains it to use as the bridge ring.
     if (contains(boundary.bboxes[start_island], boundary.bboxes[end_island])) {
         for (size_t i = start_island + 1; i < boundary.islands.size() && boundary.islands[i] == start_island; ++i) {
@@ -634,7 +652,7 @@ static void jump_between_island(Boundary &boundary, Point start, Point end, std:
     }
     if (first.line_idx >= a.size() || last.line_idx >= b.size()) {
         ++counts.brute_force;
-        brute_force_jump(first, last, Line(start, end), a, b, weight);
+        if (!brute_force_jump(first, last, Line(start, end), a, b, weight)) return std::nullopt;
     } else {
         Point from_start, from_end;
         double distance_start = Line(b.points[last.line_idx], b.points[(last.line_idx + 1) % b.size()]).distance_to_squared(first.point, &from_start);
@@ -642,10 +660,10 @@ static void jump_between_island(Boundary &boundary, Point start, Point end, std:
         double distance_end = Line(a.points[first.line_idx], a.points[(first.line_idx + 1) % a.size()]).distance_to_squared(last.point, &from_end);
         distance_end = start.distance_to(from_end) * weight + std::sqrt(distance_end) + last.point.distance_to(end) * weight;
         if (distance_start <= distance_end) {
-            assert(distance_start > 0); shortest = distance_start; squared = shortest * shortest;
+            assert(distance_start >= 0); shortest = distance_start; squared = shortest * shortest;
             set_intersection(last, b, last.line_idx, from_start);
         } else {
-            assert(distance_end > 0); shortest = distance_end; squared = shortest * shortest;
+            assert(distance_end >= 0); shortest = distance_end; squared = shortest * shortest;
             set_intersection(first, a, first.line_idx, from_end);
         }
         // Prune cell pairs by the current score bound before comparing vertex-to-edge bridges.
@@ -674,7 +692,7 @@ static void jump_between_island(Boundary &boundary, Point start, Point end, std:
                                     distance = std::sqrt(distance);
                                     distance += start.distance_to(start_line.a) * weight + point.distance_to(end) * weight;
                                     if (distance < shortest) {
-                                        assert(distance > 0); shortest = distance; squared = shortest * shortest;
+                                        assert(distance >= 0); shortest = distance; squared = shortest * shortest;
                                         cell_distance = size_t(1 + shortest / start_grid.resolution());
                                         set_intersection(first, a, si->second, start_line.a);
                                         set_intersection(last, b, ei->second, point);
@@ -685,7 +703,7 @@ static void jump_between_island(Boundary &boundary, Point start, Point end, std:
                                     distance = std::sqrt(distance);
                                     distance += start.distance_to(point) * weight + end_line.a.distance_to(end) * weight;
                                     if (distance < shortest) {
-                                        assert(distance > 0); shortest = distance; squared = shortest * shortest;
+                                        assert(distance >= 0); shortest = distance; squared = shortest * shortest;
                                         cell_distance = size_t(1 + shortest / start_grid.resolution());
                                         set_intersection(first, a, si->second, point);
                                         set_intersection(last, b, ei->second, end_line.a);
@@ -699,22 +717,21 @@ static void jump_between_island(Boundary &boundary, Point start, Point end, std:
         }
     }
     assert(first.line_idx != size_t(-1) && last.line_idx != size_t(-1));
-    // Recompute the approaches so ring following connects to the selected bridge endpoints.
-    intersections = segment_intersections(boundary, start, first.point, radius);
-    const std::vector<Intersection> tail = segment_intersections(boundary, last.point, end, radius);
-    intersections.insert(intersections.end(), tail.begin(), tail.end());
+    return IslandBridge{first.point, last.point};
 }
 
-static size_t avoid_perimeters_inner(Boundary &boundary, const Point &real_start, const Point &real_end, coord_t spacing,
-                                     const LayerInput &layer, std::vector<TravelPoint> &out, storage_handle *storage,
-                                     RouterCounts &counts, const std::function<void()> &cancel)
+Polyline route_on_boundary(Boundary &boundary, Point real_start, Point real_end, coord_t placement_spacing,
+                           coord_t segment_radius, bool island_jump, double jump_weight, storage_handle *storage,
+                           RouterCounts &counts, const std::function<void()> &cancel)
 {
+    if (boundary.boundaries.empty()) return Polyline{real_start, real_end};
+    std::vector<TravelPoint> out;
     Point start = real_start, end = real_end;
     // Internal routing first places endpoints in the insets; external routing leaves their placement unchanged.
-    if (spacing > 0) {
+    if (placement_spacing > 0) {
         if (!boundary.grid.bbox().contains(start) || !boundary.grid.bbox().contains(end) ||
-            !find_point_on_boundary(start, boundary, (spacing * 3) / 2, counts) ||
-            !find_point_on_boundary(end, boundary, (spacing * 3) / 2, counts)) {
+            !find_point_on_boundary(start, boundary, (placement_spacing * 3) / 2, counts) ||
+            !find_point_on_boundary(end, boundary, (placement_spacing * 3) / 2, counts)) {
             // Try farther projections up to half the direct distance when normal inset placement fails.
             const double distance = start.distance_to(end);
             const EdgeGrid::Grid::ClosestPointResult first = boundary.grid.closest_point_signed_distance(start, distance / 2);
@@ -763,21 +780,17 @@ static size_t avoid_perimeters_inner(Boundary &boundary, const Point &real_start
             };
             if (!better && first.contour_idx == size_t(-1) && last.contour_idx != size_t(-1)) better = search(last, start);
             if (!better && last.contour_idx == size_t(-1) && first.contour_idx != size_t(-1)) better = search(first, end);
-            if (!better) { out = {{start, -1}, {end, -1}}; return 0; }
+            if (!better) { cancel(); return Polyline{real_start, real_end}; }
         }
     }
+    // Far endpoint placement may leave one working point beyond the grid's indexed cells.
     cancel();
-    std::vector<Intersection> intersections = segment_intersections(boundary, start, end, 2 * layer.perimeter_spacing);
+    if (!boundary.grid.bbox().contains(start) || !boundary.grid.bbox().contains(end))
+        return Polyline{real_start, real_end};
+    std::vector<Intersection> intersections = segment_intersections(boundary, start, end, segment_radius);
     std::vector<TravelPoint> result{{start, -1}};
-    if (intersections.size() > 1 && !boundary.islands.empty()) {
-        for (const RegionInput &region : layer.regions) {
-            if (region.avoid_travel_island) {
-                jump_between_island(boundary, start, end, intersections, 2 * layer.perimeter_spacing,
-                    region.avoid_travel_island_weight, counts, cancel);
-                break;
-            }
-        }
-    }
+    if (intersections.size() > 1 && !boundary.islands.empty() && island_jump)
+        jump_between_island(boundary, start, end, intersections, segment_radius, jump_weight, counts, cancel);
     for (auto first = intersections.begin(); first != intersections.end(); ++first) {
         cancel();
         const Intersection &a = *first;
@@ -815,10 +828,8 @@ static size_t avoid_perimeters_inner(Boundary &boundary, const Point &real_start
     while (out.size() > 1 && out.back().point.coincides_with_epsilon(out[out.size() - 2].point)) out.erase(out.end() - 2);
     assert(out.size() > 1);
     for (size_t i = 1; i < out.size(); ++i) assert(!out[i - 1].point.coincides_with_epsilon(out[i].point));
-    return intersections.size();
+    return to_polyline(out);
 }
-
-} // namespace
 
 void TravelRouter::init_layer(storage_handle *storage, const Input &input, std::function<ExternalInput()> external_input,
                                std::function<void()> throw_if_canceled)
@@ -858,9 +869,17 @@ PluginCommon::work::Polyline TravelRouter::travel_to(const TravelContext &contex
         const BoundingBox box(to_point(boundary->bbox.min), to_point(boundary->bbox.max));
         if (!boundary->bbox.contains(to_vec2d(start))) { ++m_counts.outside_bbox; nearest_start = nearest_point(box, start); }
         if (!boundary->bbox.contains(to_vec2d(end))) { ++m_counts.outside_bbox; nearest_end = nearest_point(box, end); }
-        std::vector<TravelPoint> path;
-        avoid_perimeters_inner(*boundary, nearest_start, nearest_end, spacing, layer, path, m_storage, m_counts, m_throw_if_canceled);
-        result = to_polyline(path);
+        bool island_jump = false;
+        double jump_weight = 0.;
+        for (const RegionInput &region : layer.regions) {
+            if (region.avoid_travel_island) {
+                island_jump = true;
+                jump_weight = region.avoid_travel_island_weight;
+                break;
+            }
+        }
+        result = route_on_boundary(*boundary, nearest_start, nearest_end, spacing, 2 * layer.perimeter_spacing,
+                                   island_jump, jump_weight, m_storage, m_counts, m_throw_if_canceled);
         assert(result.size() > 1);
         for (size_t i = 1; i < result.size(); ++i) assert(!result.points[i - 1].coincides_with_epsilon(result.points[i]));
         result.points.front() = start; result.points.back() = end;

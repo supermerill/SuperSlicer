@@ -944,7 +944,7 @@ void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, Retr
         session.progress.advance(run_ctx, session.total.load(std::memory_order_relaxed), "Creating retractions");
     };
     AvoidCrossing::CompatibilityPlanner planner(
-        group.print, group.plan, CancellationToken(run_ctx), scratch, group.group_idx, group.layer.print_z());
+        group.print, group.plan, CancellationToken(run_ctx), scratch);
 
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,

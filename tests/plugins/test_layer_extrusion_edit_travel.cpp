@@ -1,4 +1,5 @@
 #include <catch2/catch.hpp>
+#include "libslic3r/Steps/StepPipeline.hpp"
 
 #include <cstdint>
 #include <initializer_list>
@@ -7,12 +8,15 @@
 #include <tbb/task_arena.h>
 
 #include "plugin_test_helpers.hpp"
+#include "avoid_crossing_test_helpers.hpp"
 #include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/ExtrusionEntityCanonical.hpp"
@@ -25,6 +29,9 @@
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/ExtrusionScopeHelpers.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/TravelConnectionHelpers.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/AvoidCrossing/CompatibilityPlanner.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/AdvancedTravel/TravelZones.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/AdvancedTravel/DefaultZoneContributors.hpp"
 #include "libslic3r/Plugins/PrintingPlan/PrintingExtrusionScopeProperty.h"
 #include "libslic3r/Steps/StepLayerHeightGeneration.hpp"
 #include "libslic3r/Steps/StepLayerExtrusionEdition.hpp"
@@ -49,6 +56,27 @@ All borrowed views remain within the lifetime of their unchanged plan structure.
     prepare_connector() publishes summaries in batch order
     collect() records gaps and snaps nearby seams without filling travel phases
     apply() fills travel phases and updates flags, counting each destination scope
+Eligibility checks slice a cube and attach controlled paths to its real region
+island, then evaluate prepared gaps with the compatibility planner's predicate.
+The ring scene routes a gap across a hole with advanced travel and its island
+attractors, and checks that the published route stays out of the hole.
+The controlled three-island scene toggles contributor activation with either
+advanced or straight travel selected. Advanced travel may detour its inter-island
+gap because of attractors or forbidden tops; layer entry stays straight in every case.
+The same-attractor case keeps its direct travel; only inter-component gaps or a
+forbidden-top contributor can add a detour.
+The dated-top scene crosses a third island between two distinct attractors
+before and after that island's last arrival, in two shifted instances. Every
+segment of the later detour is checked against the third island's core top.
+The narrow-bridge scene checks its sliced and printed connection separately
+from expected routing. A chain of deposited perimeter paths must span the neck,
+joining only at endpoints within the scaled epsilon. A controlled gap has a chord outside the material;
+active attractors and every routed segment are checked in platter coordinates.
+
+    controlled scene: slice region masks, attach ordered paths, select active members
+        `-- StepLayerExtrusionEdition::run_step: insert travels for point-count checks
+    narrow_bridge_scene: verify a continuous printed chain, prepare eligible gap, query default zones
+        `-- StepLayerExtrusionEdition::run_step: route the controlled gap with advanced travel
 */
 
 namespace {
@@ -60,13 +88,25 @@ constexpr const char *TRANSITION_SCOPE_PLUGIN =
     "layer_extrusion_edit.transition_scope.default";
 constexpr const char *TRAVEL_PLUGIN = "layer_extrusion_edit.travel.default";
 constexpr const char *RETRACTION_PLUGIN = "layer_extrusion_edit.retraction.default";
-constexpr const char *AVOID_CROSSING_TRAVEL_PLUGIN =
-    "layer_extrusion_edit.travel.avoid_crossing_perimeters";
+constexpr const char *ADVANCED_TRAVEL_PLUGIN = "layer_extrusion_edit.travel.advanced";
 
 /* Publish summaries for a single printing group in layer order.
    The connector must have one slot per layer; malformed layers can throw. */
 void prepare_connector(PrintingGroup &group,
     slic3r_api::LayerExtrusionEdit::TravelConnection::ScopeTravelConnector &connector);
+
+struct NarrowBridgeResult
+{
+    ExPolygons slices;
+    ExPolygons bridge;
+    Point source;
+    Point target;
+    slic3r_api::PluginCommon::polygon_work::ExPolygons attractors;
+    Polyline route;
+};
+
+// Slice a one-line bridge, require an endpoint-connected deposited chain and eligible gap, then copy active zones and the production route.
+NarrowBridgeResult narrow_bridge_scene();
 
 class ScopedActivePlugins
 {
@@ -221,7 +261,7 @@ void prepare_connector(PrintingGroup &group,
     }
 }
 
-TEST_CASE("Avoid-crossing travel keeps the straight fallback without regional context",
+TEST_CASE("Advanced travel keeps the straight fallback without regional context",
           "[plugins][layer-extrusion-edit][travel][avoid-crossing-perimeters]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -240,7 +280,7 @@ TEST_CASE("Avoid-crossing travel keeps the straight fallback without regional co
     append_extrusion(tool, make_path(
         Point(scale_i(3.), 0), Point(scale_i(4.), 0)));
 
-    run_travel_plugins(print, AVOID_CROSSING_TRAVEL_PLUGIN);
+    run_travel_plugins(print, ADVANCED_TRAVEL_PLUGIN);
 
     REQUIRE(travel_count(print) == 1);
     const slic3r_api::LayerExtrusionEdit::ExtrusionScope::OrderedExtrusionScope scope(
@@ -269,24 +309,38 @@ TEST_CASE("Straight travel plugin exposes its ordered-layer contract",
     CHECK(plugin->get_used_config_keys().empty());
 }
 
-TEST_CASE("Avoid-crossing travel is the default provider in the travel group",
+// The advanced provider reads the compatibility planner's routing settings and the fixed bed shape.
+TEST_CASE("Advanced travel exposes routing settings and bed shape",
           "[plugins][layer-extrusion-edit][travel][avoid-crossing-perimeters]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
-    Plugin *plugin = Orchestrator::instance().get_plugin(AVOID_CROSSING_TRAVEL_PLUGIN);
-    REQUIRE(plugin != nullptr);
-    CHECK(plugin->get_step() == STEP_LAYER_EXTRUSION_EDIT);
-    CHECK(plugin->get_priority() == -50);
-    CHECK(plugin->get_exclusive_group_priority() == -1);
-    CHECK(plugin->get_exclusive_group() == "layer_extrusion_edit.travel");
-    REQUIRE(plugin->get_dependencies().size() == 2);
-    CHECK(plugin->get_dependencies()[0] == TRANSITION_SCOPE_PLUGIN);
-    CHECK(plugin->get_dependencies()[1] == ENTRY_STATE_PLUGIN);
-
-    const std::vector<Plugin::UsedConfigKey> keys = plugin->get_used_config_keys();
-    CHECK(std::any_of(keys.begin(), keys.end(), [](const Plugin::UsedConfigKey &key) {
+    Plugin *advanced = Orchestrator::instance().get_plugin(ADVANCED_TRAVEL_PLUGIN);
+    REQUIRE(advanced != nullptr);
+    CHECK(advanced->get_id() == ADVANCED_TRAVEL_PLUGIN);
+    CHECK(advanced->get_step() == STEP_LAYER_EXTRUSION_EDIT);
+    CHECK(advanced->get_priority() == -50);
+    CHECK(advanced->get_exclusive_group_priority() == -2);
+    CHECK(advanced->get_exclusive_group() == "layer_extrusion_edit.travel");
+    CHECK(advanced->get_dependencies() == std::vector<std::string>{TRANSITION_SCOPE_PLUGIN, ENTRY_STATE_PLUGIN});
+    const std::vector<Plugin::UsedConfigKey> actual = advanced->get_used_config_keys();
+    namespace avoidance = slic3r_api::LayerExtrusionEdit::AvoidCrossing;
+    std::vector<raw_used_config_key> expected(size_t(avoidance::CompatibilityPlanner::used_config_keys(nullptr)));
+    avoidance::CompatibilityPlanner::used_config_keys(expected.data());
+    REQUIRE(actual.size() == expected.size() + 1);
+    for (size_t idx = 0; idx < expected.size(); ++idx) {
+        CHECK(actual[idx].key == expected[idx].key);
+        CHECK(actual[idx].type == expected[idx].type);
+        CHECK(actual[idx].container_type == expected[idx].container_type);
+        CHECK(actual[idx].option_preset_type == expected[idx].option_preset_type);
+    }
+    CHECK(std::any_of(actual.begin(), actual.end(), [](const Plugin::UsedConfigKey &key) {
         return key.key == "avoid_crossing_perimeters" && key.type == RAW_CO_BOOL;
     }));
+    CHECK(actual.back().key == "bed_shape");
+    CHECK(actual.back().type == RAW_CO_VECTOR_POINT);
+    CHECK(actual.back().container_type == RAW_CONTAINER_TYPE_NONE);
+    CHECK(actual.back().option_preset_type == RAW_PRESET_TYPE_NONE);
+    CHECK(PrintConfigDef::instance().option_keys(RAW_PRESET_TYPE_FFF_PRINTER).count("bed_shape") == 1);
 }
 
 TEST_CASE("AvoidCrossingPerimeters crossing test rejects contained travels",
@@ -344,7 +398,7 @@ TEST_CASE("AvoidCrossingPerimeters crossing test rejects contained travels",
     CHECK(detector.can_cross_perimeter(leaving, true));
 }
 
-TEST_CASE("Avoid-crossing travel routes around a hole between enabled endpoints",
+TEST_CASE("Advanced travel routes around a hole between enabled endpoints",
           "[plugins][layer-extrusion-edit][travel][avoid-crossing-perimeters]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -411,7 +465,8 @@ TEST_CASE("Avoid-crossing travel routes around a hole between enabled endpoints"
     append_extrusion(tool, make_path(
         target, Point(target.x() + scale_i(1.), target.y())), region_island, catalog_id);
 
-    run_travel_plugins(print, AVOID_CROSSING_TRAVEL_PLUGIN);
+    run_layer_edit_plugins(print, {TRANSITION_SCOPE_PLUGIN, ENTRY_STATE_PLUGIN, ADVANCED_TRAVEL_PLUGIN,
+        "layer_extrusion_edit.travel.advanced.zones.island_attractors"});
 
     REQUIRE(travel_count(print) == 1);
     const ExtrusionEntity &scope = *tool.extrusions[snap_closed_source ? 2 : 1].root;
@@ -421,17 +476,14 @@ TEST_CASE("Avoid-crossing travel routes around a hole between enabled endpoints"
     CHECK(travel.polyline_ref().size() > 2);
     CHECK(travel.first_point() == source);
     CHECK(travel.last_point() == target);
-    AvoidCrossingPerimeters oracle;
-    oracle.init_layer(*built_layer);
-    Polyline expected = oracle.travel_to(
-        {*built_layer, source - shift, shift, extruder_index_t(0), 0., false}, target - shift);
-    for (Point &point : expected.points)
-        point += shift;
-    expected.points.front() = source;
-    expected.points.back() = target;
-    REQUIRE(travel.polyline_ref().size() == expected.size());
-    for (size_t idx = 0; idx < expected.size(); ++idx)
-        CHECK(travel.polyline_ref().get_point(idx) == expected.points[idx]);
+    // The hole spans [10, 20] in both axes of the object; the route must stay out of its interior.
+    const ExPolygon hole(Polygon(Points{box.min + Point(scale_i(10.1), scale_i(10.1)) + shift,
+        box.min + Point(scale_i(19.9), scale_i(10.1)) + shift, box.min + Point(scale_i(19.9), scale_i(19.9)) + shift,
+        box.min + Point(scale_i(10.1), scale_i(19.9)) + shift}));
+    Polyline route;
+    for (size_t idx = 0; idx < travel.polyline_ref().size(); ++idx)
+        route.points.push_back(travel.polyline_ref().get_point(idx));
+    CHECK(intersection_pl(route, hole).empty());
     if (snap_closed_source) {
         const slic3r_api::LayerExtrusionEdit::ExtrusionScope::OrderedExtrusionScope snapped =
             ordered_scope(*tool.extrusions[1].root);
@@ -837,6 +889,345 @@ TEST_CASE("Semantic continuous transitions keep the travel slot empty",
         slic3r_api::PRINTING_EXTRUSION_SCOPE_INCOMING_TRAVEL_MATERIALIZED));
 }
 
+namespace {
+NarrowBridgeResult narrow_bridge_scene()
+{
+    namespace travel = slic3r_api::LayerExtrusionEdit::TravelConnection;
+    namespace zones = slic3r_api::LayerExtrusionEdit::AdvancedTravel;
+    namespace avoidance = slic3r_api::LayerExtrusionEdit::AvoidCrossing;
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict(Steps::plugin_exclusive_group_option_key(host, STEP_LAYER_EXTRUSION_EDIT,
+        "layer_extrusion_edit.travel"), "layer_extrusion_edit.travel.advanced");
+    config.set_deserialize_strict({{"avoid_crossing_perimeters", "1"}, {"avoid_crossing_top", "1"},
+        {"avoid_crossing_not_first_layer", "0"}, {"avoid_crossing_perimeters_max_detour", "0"},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "1"},
+        {"external_perimeter_extrusion_width", "0.4"}, {"perimeter_extrusion_width", "0.4"},
+        {"thin_walls", "1"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"},
+        {"fill_density", "0%"}, {"skirts", "0"}, {"brim_width", "0"}});
+    Print print;
+    Model model;
+    Slic3r::Test::init_print({Test::Plugins::dumbbell(0.4)}, print, model, config);
+    print.set_status_silent();
+    print.process();
+    Layer &layer = print.object(0).layers()[1];
+    REQUIRE(layer.lslices().size() == 1);
+    const Point minimum = get_extents(layer.lslices()).min;
+    const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
+    const c_point shift = print_view.object(0).instance_shift(0);
+    const Point origin = minimum + Point(shift.x, shift.y);
+    NarrowBridgeResult result;
+    result.slices = layer.lslices();
+    for (ExPolygon &slice : result.slices) slice.translate(shift.x, shift.y);
+    result.bridge = {ExPolygon(Polygon(Points{
+        origin + Point(scale_i(10.), scale_i(4.8)), origin + Point(scale_i(15.), scale_i(4.8)),
+        origin + Point(scale_i(15.), scale_i(5.2)), origin + Point(scale_i(10.), scale_i(5.2))}))};
+    result.source = origin + Point(scale_i(5.), scale_i(2.));
+    result.target = origin + Point(scale_i(20.), scale_i(2.));
+    REQUIRE(result.slices.front().contains(result.source));
+    REQUIRE(result.slices.front().contains(result.target));
+    REQUIRE(diff_ex(result.bridge, result.slices).empty());
+    REQUIRE_FALSE(diff_pl(Polylines{Polyline(Points{result.source, result.target})}, result.slices).empty());
+
+    // Require a continuous deposited perimeter chain across the neck; attribute changes may split it into leaves.
+    bool printed_bridge = false;
+    Polylines bridge_parts;
+    std::vector<const ExtrusionEntity *> deposited;
+    for (const LayerSliceIsland &island : layer.islands())
+        for (const LayerRegionIsland &region : island.regions_islands())
+            for (const auto &[role, bucket] : region.extrusion_buckets())
+                collect_geometric_leaves(bucket, deposited);
+    for (const ExtrusionEntity *leaf : deposited) {
+        const ExtrusionAttributes *attributes = leaf->get_property<ExtrusionAttributes>();
+        if (attributes == nullptr || !attributes->extrusion_role().is_perimeter()) continue;
+        Polyline path = leaf->polyline_ref().to_polyline();
+        path.translate(shift.x, shift.y);
+        append(bridge_parts, intersection_pl(Polylines{path}, result.bridge));
+    }
+    std::vector<size_t> pending_parts;
+    std::vector<bool> reached(bridge_parts.size(), false);
+    for (size_t i = 0; i < bridge_parts.size(); ++i)
+        if (get_extents(bridge_parts[i]).min.x() <= origin.x() + scale_i(10.1)) pending_parts.push_back(i);
+    while (!pending_parts.empty()) {
+        const size_t current = pending_parts.back();
+        pending_parts.pop_back();
+        if (reached[current]) continue;
+        reached[current] = true;
+        const Polyline &part = bridge_parts[current];
+        if (get_extents(part).max.x() >= origin.x() + scale_i(14.9)) printed_bridge = true;
+        // Only shared endpoints within the scaled epsilon connect deposited pieces.
+        for (size_t i = 0; i < bridge_parts.size(); ++i)
+            if (!reached[i] && (part.front().coincides_with_epsilon(bridge_parts[i].front()) ||
+                part.front().coincides_with_epsilon(bridge_parts[i].back()) ||
+                part.back().coincides_with_epsilon(bridge_parts[i].front()) ||
+                part.back().coincides_with_epsilon(bridge_parts[i].back()))) pending_parts.push_back(i);
+    }
+    REQUIRE(printed_bridge);
+    const slic3r_api::Layer layer_view(reinterpret_cast<const layer_handle *>(&layer));
+    const LayerRegionIsland *region = reinterpret_cast<const LayerRegionIsland *>(
+        layer_view.island(0).get_or_create_full_region_island(0).handle());
+    PrintingPlan &plan = print.mutable_printing_plan();
+    const uint32_t catalog = plan.find_or_add_object_instance(print.object(0), 0);
+    plan.groups.clear(); plan.groups.resize(1); plan.groups[0].layers.resize(1);
+    PrintingLayerGroup &current = plan.groups[0].layers[0];
+    current.print_z = layer.scaled_print_z(); current.tool_groups.resize(1);
+    PrintingToolGroup &tool = current.tool_groups[0]; tool.extruder_id = 0;
+    append_extrusion(tool, make_path(result.source - Point(scale_i(0.1), 0), result.source), region, catalog);
+    append_extrusion(tool, make_path(result.target, result.target + Point(scale_i(0.1), 0)), region, catalog);
+    print.pipeline_progress().reset();
+    run_layer_edit_plugins(print, {TRANSITION_SCOPE_PLUGIN, ENTRY_STATE_PLUGIN});
+    travel::ScopeTravelConnector connector(scope_property_key(), slic3r_api::printing_layer_entry_position_property_key(
+        reinterpret_cast<orchestrator_handle *>(&host)), uint32_t(plan.groups[0].layers.size()));
+    prepare_connector(plan.groups[0], connector);
+    slic3r_api::PrintingLayerGroup current_view(reinterpret_cast<printing_layer_group_handle *>(&current));
+    travel::LayerTravelChronology chronology = connector.collect(current_view, 0, {});
+    REQUIRE(chronology.travels.size() == 1);
+    PluginStorage storage;
+    storage_handle *scratch = reinterpret_cast<storage_handle *>(&storage);
+    const slic3r_api::ConstPrintingPlan plan_view(reinterpret_cast<const printing_plan_handle *>(&plan));
+    avoidance::CompatibilityPlanner eligibility(print_view, plan_view, {}, scratch);
+    const travel::PendingTravel &pending = chronology.travels.front();
+    REQUIRE(eligibility.avoidance_enabled(pending.source, pending.target));
+    REQUIRE(pending.source.position.x == result.source.x());
+    REQUIRE(pending.source.position.y == result.source.y());
+    REQUIRE(pending.target.position.x == result.target.x());
+    REQUIRE(pending.target.position.y == result.target.y());
+    avoidance::LayerInputCache cache;
+    const zones::ZoneContributorInput input{print_view, plan_view, scratch, {}, cache, chronology.travels};
+    zones::DefaultAttractorContributor attractors;
+    zones::DefaultForbiddenTopsContributor tops;
+    zones::TravelZoneView zone_view({std::cref(attractors), std::cref(tops)}, input);
+    result.attractors = zone_view.query(0, pending).attractors;
+
+    print.pipeline_progress().reset();
+    run_layer_edit_plugins(print, {TRANSITION_SCOPE_PLUGIN, ENTRY_STATE_PLUGIN,
+        "layer_extrusion_edit.travel.advanced",
+        "layer_extrusion_edit.travel.advanced.zones.island_attractors",
+        "layer_extrusion_edit.travel.advanced.zones.forbidden_tops"});
+    const slic3r_api::ExtrusionEntity route = ordered_scope(*tool.extrusions[1].root).travel();
+    REQUIRE(route.point_count() >= 2);
+    for (size_t p = 0; p < route.point_count(); ++p) {
+        const c_point point = route.point(p);
+        result.route.points.emplace_back(point.x, point.y);
+    }
+    REQUIRE(result.route.points.front() == result.source);
+    REQUIRE(result.route.points.back() == result.target);
+    return result;
+}
+} // namespace
+
+// Keep scene validity visible independently of expected routing failures.
+TEST_CASE("Advanced narrow bridge scene has connected printed material and an eligible travel", "[plugins][advanced-router]")
+{
+    narrow_bridge_scene();
+}
+
+// A route between the squares must use their printed neck, not the empty chord below it.
+TEST_CASE("Advanced travel follows the connected attractor through a one-perimeter bridge", "[plugins][advanced-router]")
+{
+    const NarrowBridgeResult result = narrow_bridge_scene();
+    size_t connected_attractors = 0;
+    for (const slic3r_api::PluginCommon::polygon_work::ExPolygon &area : result.attractors) {
+        if (area.contains({result.source.x(), result.source.y()}) &&
+            area.contains({result.target.x(), result.target.y()}) &&
+            area.contains({(result.source.x() + result.target.x()) / 2, result.source.y() + scale_i(3.)}))
+            ++connected_attractors;
+    }
+    CAPTURE(result.attractors.size(), connected_attractors, result.route.points.size());
+    CHECK(connected_attractors == 1);
+    bool through_bridge = false;
+    for (size_t p = 1; p < result.route.points.size(); ++p) {
+        const Polyline segment(Points{result.route.points[p - 1], result.route.points[p]});
+        through_bridge |= !intersection_pl(Polylines{segment}, result.bridge).empty();
+        CAPTURE(p, segment.points.front(), segment.points.back());
+        CHECK(diff_pl(Polylines{segment}, result.slices).empty());
+    }
+    CHECK(through_bridge);
+}
+
+// Keep layer entry straight; for same-attractor endpoints the option without a domain is admitted in M and cheaper than weighted links, while a later cross-component or top route detours.
+TEST_CASE("Advanced zones keep layer entry straight while later travels avoid tops", "[plugins][travel][travel-zones]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool following_gap = GENERATE(false, true);
+    const int contributors = GENERATE(0, 1, 2, 3);
+    const bool advanced = GENERATE(false, true);
+    const bool same_attractor = GENERATE(false, true);
+    Orchestrator &host = Orchestrator::instance();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict(Steps::plugin_exclusive_group_option_key(host, STEP_LAYER_EXTRUSION_EDIT,
+        "layer_extrusion_edit.travel"), advanced ? "layer_extrusion_edit.travel.advanced" : TRAVEL_PLUGIN);
+    config.set_deserialize_strict({{"avoid_crossing_perimeters", "1"}, {"avoid_crossing_top", "1"},
+        {"avoid_crossing_not_first_layer", "0"}, {"avoid_crossing_perimeters_max_detour", "0"},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "2"},
+        {"top_solid_layers", "1"}, {"bottom_solid_layers", "1"}, {"skirts", "0"}, {"brim_width", "0"}});
+    TriangleMesh mesh = make_cube(4., 4., 0.6);
+    TriangleMesh middle = make_cube(4., 4., 0.6);
+    middle.translate(8., 0., 0.); mesh.merge(middle);
+    TriangleMesh tower = make_cube(4., 4., 1.);
+    tower.translate(16., 0., 0.); mesh.merge(tower);
+    Print print;
+    Model model;
+    Slic3r::Test::init_print({mesh}, print, model, config);
+    print.set_status_silent();
+    print.process();
+    Layer &layer = print.object(0).layers()[2];
+    const Point minimum = get_extents(layer.lslices()).min;
+    const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
+    const c_point shift = print_view.object(0).instance_shift(0);
+    const Point left = minimum + Point(scale_i(2.), scale_i(2.));
+    const Point right = minimum + Point(scale_i(18.), scale_i(2.));
+    const LayerRegionIsland *left_region = nullptr, *right_region = nullptr;
+    const slic3r_api::Layer layer_view(reinterpret_cast<const layer_handle *>(&layer));
+    for (size_t i = 0; i < layer.lslices().size(); ++i) {
+        const slic3r_api::LayerRegionIsland region = layer_view.island(i).get_or_create_full_region_island(0);
+        if (layer.lslices()[i].contains(left)) left_region = reinterpret_cast<const LayerRegionIsland *>(region.handle());
+        if (layer.lslices()[i].contains(right)) right_region = reinterpret_cast<const LayerRegionIsland *>(region.handle());
+    }
+    REQUIRE(left_region != nullptr);
+    REQUIRE(right_region != nullptr);
+    PrintingPlan &plan = print.mutable_printing_plan();
+    const uint32_t catalog = plan.find_or_add_object_instance(print.object(0), 0);
+    plan.groups.clear();
+    plan.groups.resize(1);
+    plan.groups[0].layers.resize(2);
+    PrintingLayerGroup &previous = plan.groups[0].layers[0];
+    previous.print_z = scale_i(0.4);
+    previous.tool_groups.resize(1);
+    previous.tool_groups[0].extruder_id = 0;
+    const Point entry = minimum + Point(scale_i(-2.) + shift.x, scale_i(2.) + shift.y);
+    append_extrusion(previous.tool_groups[0], make_path(entry - Point(scale_i(1.), 0), entry));
+    PrintingLayerGroup &current = plan.groups[0].layers[1];
+    current.print_z = layer.scaled_print_z();
+    current.tool_groups.resize(1);
+    PrintingToolGroup &tool = current.tool_groups[0];
+    tool.extruder_id = 0;
+    const Point target = same_attractor ? left + Point(shift.x + scale_i(1.8), shift.y) : right + Point(shift.x, shift.y);
+    append_extrusion(tool, make_path(target, target + (same_attractor ? Point(0, scale_i(0.1)) : Point(scale_i(1.), 0))),
+        same_attractor ? left_region : right_region, catalog);
+    if (following_gap)
+        append_extrusion(tool, make_path(left + Point(shift.x - (same_attractor ? scale_i(1.8) : 0), shift.y),
+            left + Point(shift.x + scale_i(1.), shift.y)), left_region, catalog);
+    // This hand-built plan is a separate layer-edit run, not another unit of the completed slicing run.
+    print.pipeline_progress().reset();
+    ScopedActivePlugins active({TRANSITION_SCOPE_PLUGIN, ENTRY_STATE_PLUGIN,
+        TRAVEL_PLUGIN,
+        "layer_extrusion_edit.travel.advanced",
+        "layer_extrusion_edit.travel.advanced.zones.island_attractors",
+        "layer_extrusion_edit.travel.advanced.zones.forbidden_tops"});
+    REQUIRE(host.set_plugin_active("layer_extrusion_edit.travel.advanced.zones.island_attractors", (contributors & 1) != 0));
+    REQUIRE(host.set_plugin_active("layer_extrusion_edit.travel.advanced.zones.forbidden_tops", !same_attractor && (contributors & 2) != 0));
+    host.reset_plugin_cancel();
+    const Test::Plugins::ScopedPrintRun run(host, print);
+    Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, host, print);
+    REQUIRE_FALSE(host.is_plugin_cancelled(&print));
+    const slic3r_api::LayerExtrusionEdit::ExtrusionScope::OrderedExtrusionScope first = ordered_scope(*tool.extrusions[0].root);
+    REQUIRE(first.travel().point_count() == 2);
+    CHECK(first.travel().point(0).x == entry.x());
+    CHECK(first.travel().point(1).x == target.x());
+    if (following_gap) {
+        const bool expected_detour = advanced && !same_attractor &&
+            ((contributors & 1) != 0 || (contributors & 2) != 0);
+        CHECK((ordered_scope(*tool.extrusions[1].root).travel().point_count() > 2) ==
+            expected_detour);
+    }
+}
+
+// Compare inter-island crossings before and after the middle island's arrival, with both static-top activation states.
+TEST_CASE("Printed tops start avoiding a third island only after its last arrival", "[plugins][travel][travel-zones]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool static_tops = GENERATE(false, true);
+    const bool printed_tops = GENERATE(false, true);
+    Orchestrator &host = Orchestrator::instance();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict(Steps::plugin_exclusive_group_option_key(host, STEP_LAYER_EXTRUSION_EDIT,
+        "layer_extrusion_edit.travel"), "layer_extrusion_edit.travel.advanced");
+    config.set_deserialize_strict({{"avoid_crossing_perimeters", "1"}, {"avoid_crossing_top", "1"},
+        {"avoid_crossing_not_first_layer", "0"}, {"avoid_crossing_perimeters_max_detour", "0"},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "2"},
+        {"top_solid_layers", "1"}, {"bottom_solid_layers", "1"}, {"skirts", "0"}, {"brim_width", "0"}});
+    TriangleMesh mesh = make_cube(4., 4., 0.6);
+    for (double x : {8., 16.}) {
+        TriangleMesh cube = make_cube(4., 4., 0.6);
+        cube.translate(x, 0., 0.); mesh.merge(cube);
+    }
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(mesh, ModelVolumeType::MODEL_PART, false);
+    object->add_instance();
+    object->add_instance()->set_offset(Vec3d(60., 30., 0.));
+    object->ensure_on_bed();
+    Print print;
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+    Layer &layer = print.object(0).layers().back();
+    const Point minimum = get_extents(layer.lslices()).min;
+    const slic3r_api::Layer layer_view(reinterpret_cast<const layer_handle *>(&layer));
+    const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
+    Point centers[3];
+    const LayerRegionIsland *regions[3] = {nullptr, nullptr, nullptr};
+    for (size_t i = 0; i < 3; ++i) {
+        centers[i] = minimum + Point(scale_i(2. + 8. * i), scale_i(2.));
+        for (size_t j = 0; j < layer.lslices().size(); ++j)
+            if (layer.lslices()[j].contains(centers[i]))
+                regions[i] = reinterpret_cast<const LayerRegionIsland *>(
+                    layer_view.island(j).get_or_create_full_region_island(0).handle());
+        REQUIRE(regions[i] != nullptr);
+    }
+    AvoidCrossingPerimeters oracle;
+    oracle.init_layer(layer);
+    oracle.travel_to({layer, centers[0], Point::Zero(), extruder_index_t(0), 0., false}, centers[2]);
+    ExPolygons middle_tops;
+    for (const ExPolygon &top : oracle.internal_boundary().to_avoid)
+        if (top.contains(centers[1])) middle_tops.push_back(top);
+    REQUIRE_FALSE(middle_tops.empty());
+    PrintingPlan &plan = print.mutable_printing_plan();
+    plan.groups.clear(); plan.groups.resize(1); plan.groups[0].layers.resize(1);
+    PrintingLayerGroup &current = plan.groups[0].layers[0];
+    current.print_z = layer.scaled_print_z(); current.tool_groups.resize(1);
+    PrintingToolGroup &tool = current.tool_groups[0]; tool.extruder_id = 0;
+    for (size_t instance = 0; instance < 2; ++instance) {
+        const uint32_t id = plan.find_or_add_object_instance(print.object(0), instance);
+        const c_point shift = print_view.object(0).instance_shift(instance);
+        for (size_t island : {size_t(0), size_t(2), size_t(1), size_t(0), size_t(2)}) {
+            const Point start = centers[island] + Point(shift.x, shift.y);
+            append_extrusion(tool, make_path(start, start + Point(scale_i(0.1), 0)), regions[island], id);
+        }
+    }
+    print.pipeline_progress().reset();
+    ScopedActivePlugins active({TRANSITION_SCOPE_PLUGIN, ENTRY_STATE_PLUGIN,
+        "layer_extrusion_edit.travel.advanced",
+        "layer_extrusion_edit.travel.advanced.zones.island_attractors"});
+    REQUIRE(host.set_plugin_active("layer_extrusion_edit.travel.advanced.zones.forbidden_tops", static_tops));
+    REQUIRE(host.set_plugin_active("layer_extrusion_edit.travel.advanced.zones.printed_tops", printed_tops));
+    host.reset_plugin_cancel();
+    const Test::Plugins::ScopedPrintRun run(host, print);
+    Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, host, print);
+    REQUIRE_FALSE(host.is_plugin_cancelled(&print));
+    for (size_t instance = 0; instance < 2; ++instance) {
+        const c_point shift = print_view.object(0).instance_shift(instance);
+        for (size_t index : {size_t(1), size_t(4)}) {
+            const slic3r_api::ExtrusionEntity route = ordered_scope(*tool.extrusions[instance * 5 + index].root).travel();
+            const bool detour = printed_tops ? index == 4 : static_tops;
+            double length = 0.;
+            bool crosses = false;
+            for (size_t p = 1; p < route.point_count(); ++p) {
+                const c_point a = route.point(p - 1), b = route.point(p);
+                const Polyline segment(Points{Point(a.x - shift.x, a.y - shift.y), Point(b.x - shift.x, b.y - shift.y)});
+                length += segment.length();
+                crosses |= !intersection_pl(Polylines{segment}, middle_tops).empty();
+            }
+            CHECK(crosses == !detour);
+            const c_point first = route.point(0), last = route.point(route.point_count() - 1);
+            const double direct = Point(first.x, first.y).distance_to(Point(last.x, last.y));
+            CHECK((length > direct + SCALED_EPSILON) == detour);
+        }
+    }
+}
+
 TEST_CASE("Prepared travel chronology records snapped sources and layer entry provenance",
           "[plugins][layer-extrusion-edit][travel][chronology]")
 {
@@ -904,12 +1295,15 @@ TEST_CASE("Prepared travel chronology records snapped sources and layer entry pr
     size_t calls = 0;
     connector.apply(call, chronology, [&calls, &chronology](const TravelEndpoint &source,
         const TravelEndpoint &target, extruder_index_t tool) {
+        REQUIRE(calls < chronology.travels.size());
         CHECK(source.position.x == chronology.travels[calls].source.position.x);
         CHECK(target.position.x == chronology.travels[calls].target.position.x);
+        CHECK(tool == chronology.travels[calls].extruder_id);
         ++calls;
         return straight_path(source, target, tool);
     }, nullptr);
     CHECK(calls == 2);
+    CHECK(calls == chronology.travels.size());
     CHECK(connector.done() == 4);
     size_t index = 0;
     for (PrintingToolGroup &tool : first.tool_groups) {
@@ -951,6 +1345,71 @@ TEST_CASE("Prepared travel chronology records snapped sources and layer entry pr
         connector.apply(call, none, straight_path, nullptr);
         CHECK(connector.done() == 5);
     }
+}
+
+// Check activation and summary flags on controlled gaps with real sliced regional provenance.
+TEST_CASE("Compatibility eligibility supplies dated travel activation",
+          "[plugins][layer-extrusion-edit][travel][travel-zones][avoid-crossing-perimeters]")
+{
+    using namespace slic3r_api::LayerExtrusionEdit;
+    using namespace TravelConnection;
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool enabled = GENERATE(false, true);
+    const bool exclude_first = GENERATE(false, true);
+    const size_t layer_index = GENERATE(size_t(0), size_t(1));
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"avoid_crossing_perimeters", enabled ? "1" : "0"},
+        {"avoid_crossing_not_first_layer", exclude_first ? "1" : "0"}});
+    Print print;
+    Model model;
+    Slic3r::Test::init_print({Slic3r::Test::TestMesh::cube_20x20x20}, print, model, config);
+    Orchestrator &orchestrator = Orchestrator::instance();
+    Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
+    slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
+    const slic3r_api::Layer layer = print_view.object(0).layer(layer_index);
+    REQUIRE(layer.island_count() > 0);
+    const slic3r_api::LayerRegionIsland region = layer.island(0).get_or_create_full_region_island(0);
+    REQUIRE(region.region_count() > 0);
+    const Point center = get_extents(print.object(0).layer(layer_index).lslices()).center();
+    const c_point shift = print_view.object(0).instance_shift(0);
+    const Point start = center + Point(shift.x, shift.y);
+    PrintingPlan &plan = print.mutable_printing_plan();
+    const uint32_t catalog = plan.find_or_add_object_instance(print.object(0), 0);
+    plan.groups.resize(1);
+    plan.groups[0].layers.resize(1);
+    PrintingLayerGroup &group = plan.groups[0].layers[0];
+    group.print_z = print.object(0).layer(layer_index).scaled_print_z();
+    group.tool_groups.resize(1);
+    PrintingToolGroup &tool = group.tool_groups[0];
+    tool.extruder_id = 0;
+    const LayerRegionIsland *core_region = reinterpret_cast<const LayerRegionIsland *>(region.handle());
+    append_extrusion(tool, make_path(start, start + Point(scale_i(1.), 0)), core_region, catalog);
+    append_extrusion(tool, make_path(start + Point(scale_i(2.), 0), start + Point(scale_i(3.), 0)), core_region, catalog);
+    append_extrusion(tool, make_path(start + Point(scale_i(4.), 0), start + Point(scale_i(5.), 0)));
+    run_layer_edit_plugins(print, {TRANSITION_SCOPE_PLUGIN, ENTRY_STATE_PLUGIN});
+    ScopeTravelConnector connector(scope_property_key(), slic3r_api::printing_layer_entry_position_property_key(
+        reinterpret_cast<orchestrator_handle *>(&orchestrator)), uint32_t(plan.groups[0].layers.size()));
+    prepare_connector(plan.groups[0], connector);
+    slic3r_api::PrintingLayerGroup group_view(reinterpret_cast<printing_layer_group_handle *>(&group));
+    const LayerTravelChronology chronology = connector.collect(group_view, 0, {});
+    REQUIRE(chronology.travels.size() == 2);
+    const slic3r_api::ConstPrintingPlan plan_view(reinterpret_cast<const printing_plan_handle *>(&plan));
+    PluginStorage storage;
+    AvoidCrossing::CompatibilityPlanner planner(print_view, plan_view, {}, reinterpret_cast<storage_handle *>(&storage));
+    const bool expected = enabled && !(exclude_first && layer_index == 0);
+    CHECK(planner.avoidance_enabled(chronology.travels[0].source, chronology.travels[0].target) == expected);
+    CHECK_FALSE(planner.avoidance_enabled(chronology.travels[1].source, chronology.travels[1].target));
+    CHECK_FALSE(planner.avoidance_enabled(chronology.travels[1].target, chronology.travels[1].source));
+    TravelEndpoint invalid_instance = chronology.travels[0].target;
+    invalid_instance.printing_catalog_id = SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE;
+    CHECK_FALSE(planner.avoidance_enabled(chronology.travels[0].source, invalid_instance));
+    bool any_eligible = false;
+    for (const PendingTravel &travel : chronology.travels)
+        any_eligible = any_eligible || (travel.source_extrusion.handle() != nullptr &&
+            planner.avoidance_enabled(travel.source, travel.target));
+    CHECK(any_eligible == expected);
 }
 
 TEST_CASE("Connector preparation snaps a stationary deposit",

@@ -32,6 +32,8 @@ for paths, writes travels and updates flags.
 A LayerTravelChronology owns its bookkeeping but borrows the plan views.
 Apply it with the same connector while the layer and its structure remain
 intact. It retains neither property pointers nor traversal contexts.
+pair_extrusions retains the target owner and tool of every traversed pair,
+including pairs that are continuous or already have a materialized travel.
 
 All tree mutations remain local to the current layer. In particular, a worker
 never writes the previous layer's final scope: that scope's own worker updates
@@ -97,6 +99,13 @@ struct PendingTravel
 struct LayerTravelChronology
 {
     std::vector<PendingTravel> travels;
+    // Target owner and tool for every traversed pair, including continuous and already materialized transitions.
+    struct PairExtrusion
+    {
+        PrintingExtrusion target{nullptr};
+        extruder_index_t extruder_id = EXTRUDER_ID_UNKNOWN;
+    };
+    std::vector<PairExtrusion> pair_extrusions;
 
 private:
     friend class ScopeTravelConnector;
@@ -131,7 +140,7 @@ public:
     // The index must name this layer's prepared slot. Invalid pairs or cancellation can throw after snapping.
     LayerTravelChronology collect(PrintingLayerGroup &layer, uint32_t index, CancellationToken cancel) const;
 
-    // Plan gaps in pair order, write travels and flags on the current layer, and advance progress per destination.
+    // Call the planner once per gap in order, write travels and flags, and advance progress per destination.
     // Use once with a chronology collected by this connector after all summaries join. Missing markers,
     // invalid paths, inconsistent summaries or cancellation can throw after edits.
     void apply(PluginCall call, const LayerTravelChronology &chronology,

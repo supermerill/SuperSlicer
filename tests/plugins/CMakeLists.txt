@@ -184,6 +184,7 @@ test_support_tree_family.cpp
     test_retraction_wipe_e2e.cpp
     test_skirt_brim_default_generator.cpp
     test_skirt_brim_pipeline.cpp
+    test_elephant_foot_thin_bands.cpp
     test_hole_size_compensation.cpp
     test_slice_volume.cpp
     test_xy_size_compensation_geometry.cpp
@@ -214,6 +215,7 @@ test_support_tree_family.cpp
     test_surface_solid_shells.cpp
     test_surface_top_surface_expansion.cpp
     test_tool_change_wipe.cpp
+    test_travel_zones.cpp
     test_tree_geometry.cpp
     test_vase_multi_island_connector.cpp
     test_vendor_config.cpp
@@ -221,6 +223,7 @@ test_support_tree_family.cpp
     test_wipe_tower_layout.cpp
     test_wipe_tower_manager.cpp
     test_wipe_tower_toolchange_unretract.cpp
+    test_zone_planner.cpp
     )
 
 foreach(_contract_variant 1 2 failed)

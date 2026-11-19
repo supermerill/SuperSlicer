@@ -8,9 +8,10 @@
 Travel boundaries for one layer and one tool
 ==========================================
 TravelRouter (TravelRouter.hpp) owns one TravelBoundary to obtain rings along
-which it can detour instead of crossing perimeters. The travel provider in
-AvoidCrossingPerimetersTravel.cpp keeps
-one router per layer and tool. This component builds geometry, not travel paths.
+which it can detour instead of crossing perimeters. Advanced travel's top
+contributors (AdvancedTravel/DefaultZoneContributors.cpp) build one internal
+boundary per layer to read its excluded tops and island growth masks.
+This component builds geometry, not travel paths.
 Tool clipping unions the selected tool's perimeter, sparse fill and solid fill areas.
 The internal boundary follows inner perimeters in one object's coordinates.
 The external boundary follows holes of all objects, placed per instance in print
@@ -29,6 +30,8 @@ The non-const external accessor gives routing its geometry.
 Boundary owns its rings and excluded top areas; grids borrow their point arrays.
 These arrays must not change after indexing. Neither Boundary nor TravelBoundary
 can be copied or moved, so their owners must keep them at a stable address.
+For caller-supplied geometry, build_boundary fills a stable Boundary directly;
+route_on_boundary in TravelRouter.hpp routes in the same coordinate system.
 */
 #include <map>
 
@@ -43,7 +46,7 @@ struct Boundary
     PluginCommon::polygon_work::Polygons boundaries;
     // For each ring, its island's contour index in boundaries; empty externally.
     std::vector<size_t> islands;
-    // Box of all rings, padded by two perimeter spacings plus epsilon; routing clips travels to it.
+    // Box of all rings, padded by the supplied extra space plus epsilon; TravelRouter::travel_to clips travels to it.
     PluginCommon::polygon_work::BoundingBoxf bbox;
     // Per-ring boxes, used to find which hole of an island encloses another island; empty externally.
     std::vector<PluginCommon::work::BoundingBox> bboxes;
@@ -55,6 +58,7 @@ struct Boundary
     // Keyed by its index in boundaries; created when a jump first uses that ring.
     std::map<int, PluginCommon::EdgeGrid::Grid> island_to_grid;
     // Original island/inset pairs before top removal and tool clipping; empty externally.
+    // Caller-built boundaries need pairs only when routing places endpoints (placement_spacing > 0).
     // Routing tests inset containment and uses the original island to find an inset edge beyond grid reach.
     std::vector<std::pair<PluginCommon::polygon_work::ExPolygon, PluginCommon::polygon_work::ExPolygon>> boundary_growth;
     // Unioned inset top areas, checked before shortcuts when an endpoint cannot reach a boundary.
@@ -72,6 +76,11 @@ struct Boundary
     // Release borrowed grids before clearing their owned geometry.
     void clear();
 };
+
+// Move islands into out and index their rings in the caller's coordinate system; pad boxes by extra_space plus epsilon.
+// Preserve supplied out.to_avoid areas even for empty islands. Keep out alive during routing; storage is only borrowed for this call.
+void build_boundary(storage_handle *storage, PluginCommon::polygon_work::ExPolygons &&islands,
+                    coord_t extra_space, Boundary &out);
 
 // Tests read these counts to identify reached inset branches; they never affect geometry.
 // Both init_layer and build_internal reset them; build_internal then fills them.

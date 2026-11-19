@@ -409,6 +409,14 @@ set(SLIC3R_SOURCES
 	Plugins/Infill/SimpleInfillPatterns.hpp
 	Plugins/Infill/SmoothPattern.cpp
 	Plugins/Infill/SmoothPattern.hpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel.cpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel.hpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/DefaultZoneContributors.cpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/DefaultZoneContributors.hpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/TravelZones.cpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/TravelZones.hpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/ZonePlanner.cpp
+	Plugins/LayerExtrusionEdit/AdvancedTravel/ZonePlanner.hpp
 	Plugins/LayerExtrusionEdit/AvoidCrossing/AvoidCrossingInput.cpp
 	Plugins/LayerExtrusionEdit/AvoidCrossing/AvoidCrossingInput.hpp
 	Plugins/LayerExtrusionEdit/AvoidCrossing/CompatibilityPlanner.cpp
@@ -420,8 +428,6 @@ set(SLIC3R_SOURCES
 	Plugins/LayerExtrusionEdit/AvoidCrossing/TravelBoundary.hpp
 	Plugins/LayerExtrusionEdit/AvoidCrossing/TravelRouter.cpp
 	Plugins/LayerExtrusionEdit/AvoidCrossing/TravelRouter.hpp
-	Plugins/LayerExtrusionEdit/AvoidCrossingPerimetersTravel.cpp
-	Plugins/LayerExtrusionEdit/AvoidCrossingPerimetersTravel.hpp
 	Plugins/LayerExtrusionEdit/CoolingSlowdown.cpp
 	Plugins/LayerExtrusionEdit/CoolingSlowdown.hpp
 	Plugins/LayerExtrusionEdit/CreateRetraction.cpp

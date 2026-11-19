@@ -12,7 +12,9 @@ a travel phase before each real incoming transition. collect() streams those
 roots and records real gaps without calling a planner. It snaps nearby seams
 immediately because a closed seam can also be the next pair's source. apply()
 plans the recorded paths, fills reserved phases and publishes materialized flags.
-The chronology owns vectors of plan views, not geometry, property pointers or
+Each traversed pair also records its target PrintingExtrusion and tool, including
+continuous pairs and materialized travels, so summaries need not infer printed
+owners from gaps alone. The chronology owns vectors of plan views, not geometry, property pointers or
 traversal contexts. Use the same connector to apply it before structural plan
 mutation or layer destruction. apply() reads the connector's next-layer
 summaries. Leaf geometry edits do not change child lists.
@@ -83,7 +85,7 @@ bool find_first_geometry(MutableExtrusionEntity entity, coord_t print_z,
 bool find_last_geometry(MutableExtrusionEntity entity, coord_t print_z,
                         coord_t inherited_z_offset, GeometricLeaf &result);
 
-/* Build one planner endpoint, including regional provenance and an inner probe. */
+/* Copy one leaf endpoint, regional provenance and inner probe into planner input. */
 TravelEndpoint endpoint_from_leaf(const GeometricLeaf &leaf,
                                   const PrintingExtrusion &owner, bool from_begin);
 
@@ -601,6 +603,8 @@ LayerTravelChronology ScopeTravelConnector::collect(PrintingLayerGroup &layer,
                     previous, *next, entry, contexts, m_scope_property,
                     chronology.roots.size(), chronology.travels, chronology.target_z);
                 chronology.roots.push_back(next->entity);
+                chronology.pair_extrusions.push_back(
+                    {next->printing_extrusion, next->tool_group.extruder_id()});
                 chronology.materialized.push_back(materialized);
                 return;
             }
