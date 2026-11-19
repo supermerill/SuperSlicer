@@ -321,6 +321,37 @@ TEST_CASE("SDK union preserves layer island order for four recorded fragments", 
     CHECK(Slic3r::area(normalized_converted) == Approx(Slic3r::area(native)).epsilon(1e-12));
 }
 
+// Move an engine-owned hole to the root without changing its winding, as can
+// happen in a clipping result. Conversion must keep its area unfilled.
+TEST_CASE("Clipper conversion restores a hole attached to the root", "[plugins][clipper][clipper-misplaced-hole]")
+{
+    using namespace Slic3r;
+    Polygon outer = rectangle_mm(0., 0., 20., 20.);
+    Polygon hole = rectangle_mm(5., 5., 15., 15.);
+    outer.make_counter_clockwise();
+    hole.make_clockwise();
+    ClipperLib::Clipper engine;
+    REQUIRE(engine.AddPath(outer.points, ClipperLib::ptSubject, true));
+    REQUIRE(engine.AddPath(hole.points, ClipperLib::ptSubject, true));
+    ClipperLib::PolyTree tree;
+    REQUIRE(engine.Execute(ClipperLib::ctUnion, tree, ClipperLib::pftNonZero, ClipperLib::pftNonZero));
+    REQUIRE(tree.ChildCount() == 1);
+    ClipperLib::PolyNode *contour = tree.Childs.front();
+    REQUIRE(contour->ChildCount() == 1);
+    ClipperLib::PolyNode *misplaced = contour->Childs.front();
+    contour->Childs.clear();
+    misplaced->Parent = &tree;
+    tree.Childs.push_back(misplaced);
+
+    const ExPolygons islands = ApiClipper::make_polytree_shapes(std::move(tree))->to_expolygons();
+    REQUIRE(islands.size() == 1);
+    REQUIRE(islands.front().holes.size() == 1);
+    CHECK(islands.front().contour.is_counter_clockwise());
+    CHECK(islands.front().holes.front().is_clockwise());
+    CHECK(islands.front().contour.area() == Approx(outer.area()));
+    CHECK(islands.front().holes.front().area() == Approx(hole.area()));
+}
+
 namespace {
 // Serialize contours with their holes and multiplicity. Unordered comparison
 // accepts cyclic ring starts and independent island/hole permutations, not winding

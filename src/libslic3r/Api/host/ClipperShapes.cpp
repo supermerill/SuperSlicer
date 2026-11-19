@@ -46,6 +46,7 @@ Representative direct calls (branches are not a timeline):
 
     PolyTreeShapes::to_expolygons()
         |-- traverse_pt()
+        |-- rebuild the tree by winding if its hierarchy disagrees with its rings
         `-- order_tree_islands()
 */
 
@@ -136,6 +137,19 @@ static ExPolygons expolygons_from_polytree(const ClipperLib::PolyTree &tree)
     ExPolygons out;
     traverse_pt(&tree, &out);
     return out;
+}
+
+// Report whether a contour or hole has the opposite winding to its role.
+static bool expolygons_have_reversed_rings(const ExPolygons &expolygons)
+{
+    for (const ExPolygon &expolygon : expolygons) {
+        if (!expolygon.contour.is_counter_clockwise())
+            return true;
+        for (const Polygon &hole : expolygon.holes)
+            if (!hole.is_clockwise())
+                return true;
+    }
+    return false;
 }
 
 static ClipperLib::PolyTree polytree_from_paths(const ClipperLib::Paths &paths, bool do_union)
@@ -284,11 +298,23 @@ public:
         return out;
     }
 
-    // Copy an owned tree and, only with multiple roots, stably rank all simple disjoint-or-strictly-nested contours by decreasing box area; holes stay attached, equal box areas retain order, and allocation failures propagate.
+    // Copy islands from the owned tree, rebuilding misplaced rings by their winding.
+    // With multiple roots, order larger bounding boxes first and keep ties stable.
     ExPolygons to_expolygons() const override
     {
-        ExPolygons out;
-        traverse_pt(&m_tree, &out);
+        ExPolygons out = expolygons_from_polytree(m_tree);
+        if (expolygons_have_reversed_rings(out)) {
+            // A hole attached to the root is read as a contour. Positive fill
+            // subtracts it from its containing contour and drops isolated reversed rings.
+            ClipperLib::Clipper clipper;
+            clipper.AddPaths(to_paths(), ClipperLib::ptSubject, true);
+            ClipperLib::PolyTree repaired;
+            clipper.Execute(ClipperLib::ctUnion, repaired, ClipperLib::pftPositive, ClipperLib::pftPositive);
+            out = expolygons_from_polytree(repaired);
+            if (repaired.ChildCount() > 1)
+                order_tree_islands(out);
+            return out;
+        }
         // A one-pass tree can expose nested islands as independent roots; box area orders containers before contents in O(V + N log N), while also reordering unequal disjoint boxes.
         if (m_tree.ChildCount() > 1) order_tree_islands(out);
         return out;
