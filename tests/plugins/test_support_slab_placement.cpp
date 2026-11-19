@@ -95,6 +95,34 @@ TEST_CASE("Slab step resolves zero absolute percentage and negative settings", "
     CHECK(SC::slab_step(c_float_or_percent{-50., true}, 0.4, 0.3) == 0);
 }
 
+// Top contacts with a shared extreme still need their own positive heights.
+TEST_CASE("Synchronized contact chains assign every top contact height", "[plugins][support-grid][support-placement][support-contact-order]")
+{
+    PluginStorage storage;
+    SC::GeneratedSupport support{reinterpret_cast<storage_handle *>(&storage)};
+    SC::SlabSpacing rules = spacing(2);
+    rules.first_z = scale_to_layer_coord(0.1);
+    rules.min_height = scale_to_layer_coord(0.0125);
+    rules.base_step = scale_to_layer_coord(0.2);
+    rules.machine_step = 0;
+    rules.synchronize = true;
+    // Exercise shared extremes throughout a chain, not just at the first contact.
+    for (int i = 0; i < 64; ++i) {
+        const coord_t z = scale_to_layer_coord(0.15 + 0.1 * i);
+        support.top.push_back(&SC::add_layer(support, SC::LayerType::TopContact, z, z, 0));
+        if (i % 2 == 1)
+            support.bottom.push_back(&SC::add_layer(support, SC::LayerType::BottomContact, z,
+                z - scale_to_layer_coord(0.1), scale_to_layer_coord(0.1)));
+    }
+    SC::place_intermediate_slabs(rules, {}, support);
+    for (const SC::GeneratorLayer *contact : support.top) {
+        CAPTURE(unscaled(contact->print_z), unscaled(contact->bottom_z));
+        CHECK(contact->height >= rules.min_height);
+        CHECK(contact->height <= rules.interface_step);
+        CHECK(contact->bottom_z + contact->height == contact->print_z);
+    }
+}
+
 // The dense slabs stand right above the bottom contact and right under the top contact, the splitter gets the sparse span between
 // the two stacks, and the top contact keeps its Z while its thickness becomes the dense step.
 TEST_CASE("Handed-over middle keeps dense stacks at both ends of an interval", "[plugins][support-grid][support-placement]")
