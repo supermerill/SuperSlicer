@@ -531,8 +531,8 @@ TEST_CASE("Group preference defaults to 100 when the optional ABI callback is om
                   "The combined provider and fan timing API uses plugin_types 4.2.");
     static_assert(SLIC3R_PLUGIN_API_CONFIG_DEF_MAJOR == 1u && SLIC3R_PLUGIN_API_CONFIG_DEF_MINOR == 7u,
                   "Group declarations, file paths and selector visibility use config_def 1.7.");
-    static_assert(SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 3u && SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR == 5u,
-                  "Registration queries and application logging require orchestrator 3.5.");
+    static_assert(SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 4u && SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR == 0u,
+                  "Versioned property registration uses orchestrator 4.0.");
     static_assert(std::is_same<plugin_initialize_fn, int32_t (*)(void *, storage_handle *)>::value,
                   "Initialization returns a diagnostic id through the plugin_types 4.0 interface.");
     static_assert(offsetof(plugin_vtable, struct_size) == 0, "Provider table size is its first field.");
