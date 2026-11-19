@@ -303,7 +303,9 @@ void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation 
                 pieces.push_back({surface,region,destination,std::move(part)});
             }
             StoredExPolygonCollection missing=subtract(storage,original.readonly(),covered.readonly());
-            if (!missing.empty())
+            // The same tolerance applies to uncovered slivers and overlaps.
+            StoredExPolygonCollection opened=clipper_offset2(clipper(missing.readonly()),-double(SCALED_EPSILON),double(SCALED_EPSILON)).to_expolygon_collection();
+            if (defect_area(opened.readonly())>partition_tolerance)
                 throw std::runtime_error("Bridge preparation cannot partition a source surface by its physical regions.");
         }
     }
@@ -367,8 +369,14 @@ void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation 
         StoredExPolygonCollection reconstructed=subtract(storage,expanded.readonly(),lower.readonly());
         StoredExPolygonCollection lost=subtract(storage,core.readonly(),reconstructed.readonly());
         StoredExPolygonCollection extra=subtract(storage,reconstructed.readonly(),core.readonly());
-        if (!invalid.empty() || !lost.empty() || !extra.empty())
-            throw std::runtime_error("A bridge anchor does not preserve its reconstructible core.");
+        // Use the island partition tolerance for slivers along nearly parallel
+        // edges. An anchor must still reconstruct the core beyond that tolerance.
+        for (const ExPolygonCollection defect : {invalid.readonly(),lost.readonly(),extra.readonly()}) {
+            if (defect.empty()) continue;
+            StoredExPolygonCollection opened=clipper_offset2(clipper(defect),-double(SCALED_EPSILON),double(SCALED_EPSILON)).to_expolygon_collection();
+            if (defect_area(opened.readonly())>partition_tolerance)
+                throw std::runtime_error("A bridge anchor does not preserve its reconstructible core.");
+        }
         if (previous==claimed.end()) claimed.emplace(source.region.handle(),added.readonly().clone(storage));
         else previous->second.append_copy_from(added.readonly());
         size_t destination=outputs.size();
