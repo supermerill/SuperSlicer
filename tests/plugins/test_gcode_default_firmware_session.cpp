@@ -2318,6 +2318,20 @@ TEST_CASE("Default firmware deduplicates identical consecutive printable markers
     CHECK(count_occurrences(output, ";HEIGHT:0.2\n") == 1);
 }
 
+// Classic can mark a thin perimeter as a bridge, with or without the external flag.
+TEST_CASE("Bridged thin perimeters keep the overhang G-code label", "[plugins][gcode][role-labels]")
+{
+    for (const raw_extrusion_role modifiers : {raw_extrusion_role(0), raw_extrusion_role(RAW_EXTRUSION_ROLE_EXTERNAL),
+        raw_extrusion_role(RAW_EXTRUSION_ROLE_THIN), raw_extrusion_role(RAW_EXTRUSION_ROLE_THIN | RAW_EXTRUSION_ROLE_EXTERNAL)}) {
+        const raw_extrusion_role role = RAW_EXTRUSION_ROLE_PERIMETER | RAW_EXTRUSION_ROLE_BRIDGE | modifiers;
+        CAPTURE(role);
+        CHECK(slic3r_api::extrusion_role_to_string(role) == "Overhang perimeter");
+    }
+    CHECK(slic3r_api::extrusion_role_to_string(RAW_EXTRUSION_ROLE_THIN_WALL) == "Thin wall");
+    CHECK(slic3r_api::extrusion_role_to_string(RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER) == "External perimeter");
+    CHECK(slic3r_api::extrusion_role_to_string(RAW_EXTRUSION_ROLE_BRIDGE_INFILL) == "Bridge infill");
+}
+
 TEST_CASE("Default firmware maps raw extrusion roles to G-code labels")
 {
     CHECK(slic3r_api::extrusion_role_to_string(RAW_EXTRUSION_ROLE_NONE) == "Unknown");
