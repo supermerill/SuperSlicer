@@ -20,6 +20,12 @@ namespace Slic3r {
 
 class PrintObject;
 
+// Trace a borrowed row-major raster with a zero border and return scaled corner rings.
+// Origin, pixel size and offset are scaled; |2 * offset| must be less than pixel_size - 10.
+// With fill_holes, fill empty cells that have two opposite filled neighbors.
+Polygons contours_simplified(const Vec2i32 &grid_size, double pixel_size, Point left_bottom,
+    const std::vector<unsigned char> &grid, coord_t offset, bool fill_holes);
+
 // This class manages raft and supports for a single PrintObject.
 // Instantiated by Slic3r::Print::Object->_support_material()
 // This class is instantiated before the slicing starts as Object.pm will query
