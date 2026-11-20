@@ -633,8 +633,8 @@ TEST_CASE("PluginBase counts dependencies through the required terminator", "[pl
 TEST_CASE("Plugin table checks size and version before asking for metadata",
           "[plugins][orchestrator][abi][selector-group-priority]")
 {
-    static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR == 5u && SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR == 0u,
-                  "The provider descriptor uses plugin_types 5.0.");
+    static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR == 5u && SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR == 1u,
+                  "The host exposes the plugin_types 5.1 contract.");
     static_assert(SLIC3R_PLUGIN_API_CONFIG_DEF_MAJOR == 1u && SLIC3R_PLUGIN_API_CONFIG_DEF_MINOR == 7u,
                   "Group declarations, file paths and selector visibility use config_def 1.7.");
     static_assert(SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 4u && SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR == 0u,

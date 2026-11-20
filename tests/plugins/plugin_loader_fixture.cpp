@@ -135,7 +135,7 @@ extern "C" SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(
     requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES] = {4, 2};
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_BAD_API_MINOR
-    requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES].minor = 1;
+    requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES].minor = SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR + 1;
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_OLD_SPEED_FAN
     // Actual former Speed layout, not current-version-plus-one.

@@ -1,0 +1,173 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+#include "PluginCallContext.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <exception>
+
+#include <boost/log/trivial.hpp>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+
+#include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
+
+// Implements the C operations on an explicitly borrowed plugin execution.
+// The execution owns its allocation storage and serializes progress before
+// forwarding it to the orchestrator. The existing orchestrator callbacks queue diagnostics and
+// publish progress, using the Print and run explicitly supplied by the host.
+// A loop owns its TBB cancellation group and destroys each callback's scratch
+// storage before joining. The caller keeps the context and user data alive.
+//
+//   PluginExecution::PluginExecution -> bind the borrowed host state
+//   plugin_call_is_cancelled -> stopped -> failed and poll Print/run
+//   plugin_call_report_warning -> report_warning -> queue diagnostic
+//   plugin_call_report_error -> report_error -> mark failed, stop run, queue diagnostic
+//   plugin_call_report_progress -> report_progress -> clamp, drop non-increasing updates without text, publish
+//   plugin_call_execution_storage -> execution_storage -> borrow owned storage
+//   plugin_call_parallel_for -> TBB range dispatch
+//       -> poll cancellation, then call the plugin with local scratch
+//       -> on host failure after a callback, join and report an execution error
+//   PluginExecution destructor -> release owned storage and its allocations
+
+// The public C declarations document null inputs, lifetimes, effects and errors.
+// PluginCallContext.hpp declares the corresponding host operations.
+
+int32_t plugin_call_is_cancelled(const plugin_call_context *ctx)
+{
+    return ctx != nullptr && reinterpret_cast<const Slic3r::PluginExecution *>(ctx)->stopped();
+}
+
+void plugin_call_report_warning(const plugin_call_context *ctx, const char *message)
+{
+    if (ctx != nullptr)
+        reinterpret_cast<const Slic3r::PluginExecution *>(ctx)->report_warning(message);
+}
+
+void plugin_call_report_error(const plugin_call_context *ctx, const char *message)
+{
+    if (ctx != nullptr)
+        reinterpret_cast<const Slic3r::PluginExecution *>(ctx)->report_error(message);
+}
+
+void plugin_call_report_progress(const plugin_call_context *ctx, double fraction, const char *message)
+{
+    if (ctx != nullptr)
+        reinterpret_cast<const Slic3r::PluginExecution *>(ctx)->report_progress(fraction, message);
+}
+
+storage_handle *plugin_call_execution_storage(const plugin_call_context *ctx)
+{
+    return ctx != nullptr ? reinterpret_cast<const Slic3r::PluginExecution *>(ctx)->execution_storage() : nullptr;
+}
+
+int32_t plugin_call_parallel_for(const plugin_call_context *ctx, uint32_t begin, uint32_t end,
+                                plugin_call_task_fn fn, void *user_data)
+{
+    if (ctx == nullptr || fn == nullptr)
+        return -1;
+    if (begin >= end)
+        return 0;
+
+    std::atomic_bool called {false};
+    try {
+        // Ambient TBB cancellation must not skip indices in this execution.
+        tbb::task_group_context group(tbb::task_group_context::isolated);
+        tbb::parallel_for(tbb::blocked_range<uint32_t>(begin, end), [&](const tbb::blocked_range<uint32_t> &range) {
+            for (uint32_t index = range.begin(); index != range.end(); ++index) {
+                Slic3r::PluginStorage scratch;
+                if (plugin_call_is_cancelled(ctx))
+                    return;
+                // Record that a callback started, so a later host failure also fails the execution.
+                called.store(true);
+                try {
+                    fn(ctx, index, reinterpret_cast<storage_handle *>(&scratch), user_data);
+                } catch (...) {
+                    try {
+                        BOOST_LOG_TRIVIAL(error) << "Exception escaped a plugin_call_parallel_for callback";
+                    } catch (...) {
+                    }
+                    std::terminate();
+                }
+            }
+        }, group);
+    } catch (...) {
+        // TBB has joined any admitted callbacks before propagating the failure.
+        if (called.load())
+            plugin_call_report_error(ctx, "Host failed while running plugin callbacks");
+        return -2;
+    }
+    return 0;
+}
+
+namespace Slic3r {
+
+PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print &print, slicing_step_t step,
+                                 Orchestrator::RunContext &run_context)
+    : m_run_context(run_context)
+{
+    m_context.orchestrator = &orchestrator;
+    m_context.plugin = &plugin;
+    m_context.print = &print;
+    m_context.step = step;
+    m_context.run_context = &run_context;
+    m_context.execution_error = &m_failed;
+}
+
+const plugin_call_context *PluginExecution::handle() const noexcept
+{
+    return reinterpret_cast<const plugin_call_context *>(this);
+}
+
+bool PluginExecution::failed() const noexcept
+{
+    return m_failed.load(std::memory_order_relaxed);
+}
+
+bool PluginExecution::stopped() const noexcept
+{
+    return failed() || orchestrator_plugin_is_cancelled(&m_context);
+}
+
+void PluginExecution::request_stop() noexcept
+{
+    m_run_context.request_plugin_cancel();
+}
+
+void PluginExecution::report_warning(const char *message) const
+{
+    orchestrator_plugin_report_warning(&m_context, message);
+}
+
+void PluginExecution::report_error(const char *message) const
+{
+    orchestrator_plugin_report_error(&m_context, message);
+}
+
+void PluginExecution::report_progress(double fraction, const char *message) const
+{
+    if (std::isnan(fraction))
+        return;
+    try {
+        const std::lock_guard<std::mutex> lock(m_progress_mutex);
+        fraction = std::clamp(fraction, 0.0, 1.0);
+        // Skip updates that do not raise the fraction unless they supply text to publish.
+        if (fraction <= m_fraction && (message == nullptr || message[0] == '\0'))
+            return;
+        m_fraction = std::max(m_fraction, fraction);
+        orchestrator_plugin_report_progress(&m_context, m_fraction, message);
+    } catch (...) {
+        // Best-effort status must not stop the plugin or unwind through C.
+    }
+}
+
+storage_handle *PluginExecution::execution_storage() const noexcept
+{
+    return reinterpret_cast<storage_handle *>(&m_storage);
+}
+
+void link_plugin_call_context_api() noexcept {}
+
+} // namespace Slic3r

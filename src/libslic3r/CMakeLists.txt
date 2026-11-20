@@ -68,6 +68,8 @@ set(SLIC3R_SOURCES
 	Api/host/Orchestrator.hpp
 	Api/host/Plugin.cpp
 	Api/host/Plugin.hpp
+	Api/host/PluginCallContext.cpp
+	Api/host/PluginCallContext.hpp
 	Api/host/StepSelectorTraits.hpp
 	Api/host/slic3r_bridge_detector.cpp
 	Api/host/slic3r_clipper.cpp
@@ -126,6 +128,7 @@ set(SLIC3R_SOURCES
 	Api/plugin/c/slic3r_orchestrator.h
 	Api/plugin/c/slic3r_plugin.h
 	Api/plugin/c/slic3r_plugin_api_version_entries.inc
+	Api/plugin/c/slic3r_plugin_call_context.h
 	Api/plugin/c/slic3r_plugin_register_version.h
 	Api/plugin/c/slic3r_plugin_run_context.h
 	Api/plugin/c/slic3r_plugin_types.h

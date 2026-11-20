@@ -2,7 +2,7 @@
 ///|/
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
-/* Compile slic3r_volume.h, slic3r_plugin_run_context.h and slic3r_clipper.h as C with their real
+/* Compile the volume, run context, call context and clipper headers as C with their real
    dependencies (slic3r_utils.h, slic3r_data_tree.h, slic3r_slicing_step.h, ...): nothing is
    neutralised. Function pointers declared with the full signature and initialised without a cast
    make the compiler type-check the parameters and return type of the declarations; the pragmas below
@@ -33,6 +33,7 @@
 #include <string.h>
 #include "libslic3r/Api/plugin/c/slic3r_volume.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
+#include "libslic3r/Api/plugin/c/slic3r_plugin_call_context.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_types.h"
 #include "libslic3r/Api/plugin/c/slic3r_clipper.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
@@ -64,6 +65,16 @@ static int32_t c_plugin_initialize(void *ctx, storage_handle *storage);
 static void c_plugin_setup(void *ctx, const plugin_run_context *run_ctx, uint32_t run_count);
 /* Ignore the borrowed execution arguments; this probe performs no work. */
 static void c_plugin_run(void *ctx, const plugin_run_context *run_ctx);
+/* Count any unexpected task invocation without using the borrowed handles. */
+static void c_plugin_call_task(const plugin_call_context *ctx, uint32_t index, storage_handle *scratch, void *data);
+
+static void c_plugin_call_task(const plugin_call_context *ctx, uint32_t index, storage_handle *scratch, void *data)
+{
+    (void)ctx;
+    (void)index;
+    (void)scratch;
+    ++*(int *)data;
+}
 
 static const raw_plugin_descriptor *c_plugin_data(void *ctx)
 {
@@ -282,6 +293,23 @@ int test_plugin_api_headers_c(void)
     c_surface surface;
     plugin_run_context context;
     slicing_step_t step = STEP_SLICING;
+    int32_t (*parallel_fn)(const plugin_call_context *, uint32_t, uint32_t, plugin_call_task_fn, void *) =
+        plugin_call_parallel_for;
+    int32_t (*cancelled_fn)(const plugin_call_context *) = plugin_call_is_cancelled;
+    storage_handle *(*storage_fn)(const plugin_call_context *) = plugin_call_execution_storage;
+    void (*warning_fn)(const plugin_call_context *, const char *) = plugin_call_report_warning;
+    void (*error_fn)(const plugin_call_context *, const char *) = plugin_call_report_error;
+    void (*progress_fn)(const plugin_call_context *, double, const char *) = plugin_call_report_progress;
+    plugin_call_task_fn task_fn = c_plugin_call_task;
+    int calls = 0;
+
+    /* No execution is required to exercise the NULL behavior of the C declarations. */
+    warning_fn(NULL, NULL);
+    error_fn(NULL, NULL);
+    progress_fn(NULL, 0.0, NULL);
+    if (parallel_fn(NULL, 0u, 1u, task_fn, &calls) != -1 || calls != 0 ||
+        cancelled_fn(NULL) || storage_fn(NULL) != NULL)
+        return 0;
 
     surface.expolygon = 0;
     surface.type = (raw_surface_type)0;

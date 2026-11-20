@@ -61,6 +61,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Api/plugin/c/slic3r_geometry.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
+#include "libslic3r/Api/plugin/c/slic3r_plugin_call_context.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
 #include "libslic3r/Api/plugin/c/slic3r_printing_plan.h"
 #include "libslic3r/Api/plugin/c/slic3r_printing_layer_time.h"

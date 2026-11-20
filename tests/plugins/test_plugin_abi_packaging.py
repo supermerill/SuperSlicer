@@ -136,11 +136,12 @@ class AbiPackagingTests(unittest.TestCase):
         catalog = json.loads(self.generator.generate_abi_catalog())
         for symbol in ("PLUGIN_ERROR_OK", "PLUGIN_ERROR_GENERAL"):
             self.assertEqual(catalog["python_symbols"][symbol], ["slic3r_plugin_types.h"])
-        self.assertEqual(catalog["headers"]["slic3r_plugin_types.h"]["version"], [5, 0])
+        self.assertEqual(catalog["headers"]["slic3r_plugin_types.h"]["version"], [5, 1])
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH"], 58)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT"], 59)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_FAN_POLICY"], 60)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME"], 61)
+        self.assertEqual(namespace["SLIC3R_PLUGIN_API_PLUGIN_CALL_CONTEXT"], 62)
         self.assertEqual(catalog["headers"]["slic3r_config_def.h"]["version"], [1, 7])
         self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [4, 0])
         self.assertEqual(catalog["headers"]["slic3r_def.h"]["version"], [1, 8])
@@ -151,6 +152,21 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertIn("slic3r_orchestrator.h", catalog["c_functions"][name])
         for name in ("orchestrator_report_plugin_initialization_failure", "orchestrator_report_plugin_registration_warning"):
             self.assertNotIn(name, catalog["c_functions"])
+
+    def test_plugin_call_context_contract(self):
+        """Check the generated worker callback and ownership of the C exports in the ABI catalog."""
+        import ctypes
+        namespace = {}
+        exec(self.generator.generate(), namespace)
+        header = "slic3r_plugin_call_context.h"
+        catalog = json.loads(self.generator.generate_abi_catalog())
+        self.assertEqual(catalog["headers"][header]["version"], [1, 0])
+        callback = namespace[self.generator.callback_name("plugin_call_task_fn")]
+        self.assertIsNone(callback._restype_)
+        self.assertEqual(callback._argtypes_, (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p))
+        for name in ("is_cancelled", "report_warning", "report_error", "report_progress",
+                     "execution_storage", "parallel_for"):
+            self.assertEqual(catalog["c_functions"]["plugin_call_" + name], [header])
 
     def test_union_and_failed_generation_never_publish_partial_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -185,7 +201,7 @@ class AbiPackagingTests(unittest.TestCase):
             output = Path(directory) / "abi.ini"
             output.write_text(self.generator.generate_abi_manifest(), encoding="utf-8")
             versions = manifest.read_ini_abi(output)
-            self.assertEqual(versions["slic3r_plugin_types.h"], (5, 0))
+            self.assertEqual(versions["slic3r_plugin_types.h"], (5, 1))
             for header in self.generator.header_paths():
                 if re.search(r"^#define SLIC3R_PLUGIN_API_\w+_MAJOR\s+\d+", header.read_text(encoding="utf-8"), re.MULTILINE):
                     self.assertIn(header.relative_to(self.generator.HEADER_ROOT).as_posix(), versions)

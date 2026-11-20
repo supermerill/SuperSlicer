@@ -20,7 +20,7 @@
 #define slic3r_plugin_types_h_
 
 #define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR 5u
-#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR 0u
+#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR 1u
 
 /* Alternative preference used by the C++ and Python adapters when a plugin sets none. */
 #define RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY 100
@@ -176,6 +176,7 @@ typedef enum slic3r_plugin_api_id {
     SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT = 59,
     SLIC3R_PLUGIN_API_FAN_POLICY = 60,
     SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME = 61,
+    SLIC3R_PLUGIN_API_PLUGIN_CALL_CONTEXT = 62,
     /* SLIC3R_PLUGIN_API_COUNT is always last and has its value auto-filled. */
     SLIC3R_PLUGIN_API_COUNT
 } slic3r_plugin_api_id;

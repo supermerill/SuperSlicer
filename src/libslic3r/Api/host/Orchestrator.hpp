@@ -114,9 +114,9 @@ bool c_api_executions_cancel_on_error();
 
 } // namespace Slic3r
 
-// Host-side state passed back to callbacks through the opaque C ABI handle.
-// It is intentionally not exposed in Api/plugin/c: plugins only see
-// plugin_host_context* and must use the callbacks from plugin_run_context.
+// Host-side state shared by the callbacks in plugin_run_context and the
+// implementation of the separate plugin_call_context in PluginCallContext.hpp.
+// Plugins can call either interface only through that interface's public C header.
 struct plugin_host_context
 {
     Slic3r::Orchestrator *orchestrator = nullptr;

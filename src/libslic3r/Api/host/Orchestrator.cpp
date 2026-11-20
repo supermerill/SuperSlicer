@@ -4,6 +4,7 @@
 ///|/
 
 #include "Orchestrator.hpp"
+#include "PluginCallContext.hpp"
 #include "GCodeExportMetadata.hpp"
 #include "GCodeReaderService.hpp"
 #include "GCodeThumbnailRenderer.hpp"
@@ -1134,6 +1135,7 @@ Orchestrator::Orchestrator()
 {
     Steps::register_builtin_step_selectors(*this);
     link_config_definition_api();
+    link_plugin_call_context_api();
     // Zero is a real schema identity, not an allocation failure. Registering it
     // here lets generic callers resolve the portable Reader schema by name
     // while keeping the complete lower half unavailable to plugin allocation.

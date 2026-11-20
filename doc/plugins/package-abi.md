@@ -8,7 +8,7 @@ package_version = 1.0.0
 slicer_version = 2.7.63.0-alpha+UNKNOWN
 
 [abi]
-slic3r_plugin_types.h = 5.0
+slic3r_plugin_types.h = 5.1
 slic3r_orchestrator.h = 4.0
 slic3r_slicing_step.h = 2.4
 slic3r_config_def.h = 1.7
@@ -42,6 +42,10 @@ built against 4.x must be rebuilt; their manifest or exported version table is
 checked before the host can reach registration.
 An optional field added in a minor version starts at or beyond the previously
 published `sizeof` and may be read only if it fits within `struct_size`.
+
+Plugin-types 5.1 adds contract ID 62 for `slic3r_plugin_call_context.h` 1.0.
+Packages using the explicit execution context must declare that header requirement.
+The plugin vtable is unchanged and the 5.1 host still accepts 5.0 requirements.
 
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The

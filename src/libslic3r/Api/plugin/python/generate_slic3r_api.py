@@ -52,6 +52,7 @@ HEADER_ORDER = [
     "slic3r_config.h",
     "slic3r_slicing_step.h",
     "slic3r_plugin_run_context.h",
+    "slic3r_plugin_call_context.h",
     "slic3r_extrusions.h",
     "slic3r_gcode_script.h",
     "slic3r_gcode_reader.h",

@@ -19,7 +19,9 @@
    Use is_cancelled(), report_warning(), report_error() or report_progress() with host_context.
    The context and step data are borrowed for the call. Do not retain their addresses.
    plugin_storage is persistent allocation storage shared by the plugin's calls.
-   The optional progress_context is separate: PluginBase uses it for C++ progress counters. */
+   The optional progress_context is separate: PluginBase uses it for C++ progress counters.
+   slic3r_plugin_call_context.h defines a separate interface for explicit executions;
+   that header does not change the callbacks or allocation lifetime in this header. */
 
 #ifdef __cplusplus
 extern "C" {
