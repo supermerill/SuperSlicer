@@ -8,6 +8,8 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdio>
 #include <limits>
 #include <thread>
 
@@ -29,8 +31,46 @@
 //
 //   tests -> ExecutionFixture -> register a plugin that does no work
 //       -> call context functions -> poll or update the supplied execution
+//       -> PluginCallProgress -> publish worker counts and phase changes to the owning Print
 //       -> parallel loop -> record callback results or synchronize two callbacks
 //       -> destroy execution -> observe release of an owned extrusion object
+
+namespace slic3r_api::detail {
+
+// Match the legacy object passed by the host and cast back in PluginBase.
+struct PluginProgressAbiCheck {
+    struct Phase {
+        std::atomic<int32_t> done;
+        std::atomic<uint32_t> max;
+        std::atomic<uint32_t> finished_runs;
+        std::atomic<uint32_t> active;
+        const char *message_format;
+    };
+    struct Layout {
+        std::array<Phase, 16> phases;
+        std::atomic<uint32_t> run_count;
+        std::atomic<int> last_percent;
+        std::atomic<int32_t> last_phase;
+        plugin_host_context *host_context;
+        plugin_report_progress_fn report_progress;
+    };
+    using LegacyPhase = PluginProgress::PhaseProgress;
+    static_assert(sizeof(PluginProgress) == sizeof(Layout) && alignof(PluginProgress) == alignof(Layout));
+    static_assert(sizeof(LegacyPhase) == sizeof(Phase) && alignof(LegacyPhase) == alignof(Phase));
+    static_assert(offsetof(LegacyPhase, done) == offsetof(Phase, done));
+    static_assert(offsetof(LegacyPhase, max) == offsetof(Phase, max));
+    static_assert(offsetof(LegacyPhase, finished_runs) == offsetof(Phase, finished_runs));
+    static_assert(offsetof(LegacyPhase, active) == offsetof(Phase, active));
+    static_assert(offsetof(LegacyPhase, message_format) == offsetof(Phase, message_format));
+    static_assert(offsetof(PluginProgress, m_phases) == offsetof(Layout, phases));
+    static_assert(offsetof(PluginProgress, m_run_count) == offsetof(Layout, run_count));
+    static_assert(offsetof(PluginProgress, m_last_percent) == offsetof(Layout, last_percent));
+    static_assert(offsetof(PluginProgress, m_last_phase) == offsetof(Layout, last_phase));
+    static_assert(offsetof(PluginProgress, m_host_context) == offsetof(Layout, host_context));
+    static_assert(offsetof(PluginProgress, m_report_progress) == offsetof(Layout, report_progress));
+};
+
+} // namespace slic3r_api::detail
 
 namespace {
 using namespace Slic3r;
@@ -185,6 +225,227 @@ TEST_CASE_METHOD(ExecutionFixture, "Call context progress never decreases", "[pl
     CHECK(percentages.front() == 0);
     CHECK(percentages.back() == 100);
     CHECK(std::is_sorted(percentages.begin(), percentages.end()));
+}
+
+// Run a work counter per Print and collect only the publications for that Print.
+TEST_CASE_METHOD(ExecutionFixture, "Pipeline progress counters are shared by workers but not by executions",
+                 "[plugins][plugin-call-context][progress]")
+{
+    Print second_print;
+    Orchestrator::RunContext second_run;
+    Orchestrator::RunScope second_scope = host.enter_run(second_run, &second_print);
+    PluginExecution first(host, plugin, print, STEP_SUPPORT, run);
+    PluginExecution second(host, plugin, second_print, STEP_SUPPORT, second_run);
+    const std::array<slic3r_api::PluginCall, 2> calls {
+        slic3r_api::PluginCall(first.handle()), slic3r_api::PluginCall(second.handle())};
+    std::array<std::vector<PrintBase::SlicingStatus>, 2> updates;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) { updates[0].push_back(status); });
+    second_print.set_status_callback([&](const PrintBase::SlicingStatus &status) { updates[1].push_back(status); });
+    slic3r_api::PluginCallProgress first_progress(calls[0]);
+    slic3r_api::PluginCallProgress second_progress(calls[1]);
+    const std::array<slic3r_api::PluginCallProgress *, 2> progress {&first_progress, &second_progress};
+    const std::array<uint32_t, 2> totals {64, 80};
+    const std::array<const char *, 2> formats {"First: %u / %u", "Second: %u / %u"};
+    Rendezvous gate;
+    std::array<std::exception_ptr, 2> errors;
+    std::array<std::thread, 2> callers;
+    for (size_t i = 0; i < callers.size(); ++i) {
+        callers[i] = std::thread([&, i] {
+            try {
+                gate.meet();
+                slic3r_api::PluginCallProgress &counter = *progress[i];
+                counter.set_phase_format(slic3r_api::PluginCallProgress::DefaultPhase, formats[i]);
+                calls[i].parallel_for(0, totals[i], [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
+                    counter.add_max(1);
+                });
+                calls[i].parallel_for(0, totals[i] - 1, [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
+                    counter.increment();
+                });
+                counter.finish_run();
+            } catch (...) {
+                errors[i] = std::current_exception();
+            }
+        });
+    }
+    for (std::thread &caller : callers)
+        caller.join();
+    for (size_t i = 0; i < callers.size(); ++i) {
+        if (errors[i])
+            std::rethrow_exception(errors[i]);
+        CHECK(progress[i]->max() == totals[i]);
+        CHECK(progress[i]->done() == totals[i]);
+        REQUIRE(updates[i].size() >= 2);
+        uint32_t previous_done = 0;
+        int previous_percent = -1;
+        for (const PrintBase::SlicingStatus &status : updates[i]) {
+            // Workers may overtake one another; each published bucket must still
+            // be new and carry the corresponding count for this Print.
+            uint32_t done = 0, total = 0;
+            REQUIRE(std::sscanf(status.main_text.c_str(), i == 0 ? "First: %u / %u" : "Second: %u / %u",
+                &done, &total) == 2);
+            CHECK(total == totals[i]);
+            CHECK(done > previous_done);
+            CHECK(status.percent > previous_percent);
+            char expected[32];
+            std::snprintf(expected, sizeof(expected), formats[i], done, totals[i]);
+            CHECK(status.percent == int(done * 100 / totals[i]));
+            CHECK(status.main_text == expected);
+            previous_done = done;
+            previous_percent = status.percent;
+        }
+        CHECK(previous_done == totals[i]);
+        CHECK(previous_percent == 100);
+    }
+}
+
+// Switch messages when the next phase becomes visible without lowering the host percentage.
+TEST_CASE_METHOD(ExecutionFixture, "Pipeline progress switches phases without lowering host progress",
+                 "[plugins][plugin-call-context][progress]")
+{
+    PluginExecution execution(host, plugin, print, STEP_SUPPORT, run);
+    const slic3r_api::PluginCall call(execution.handle());
+    slic3r_api::PluginCallProgress progress(call);
+    std::vector<PrintBase::SlicingStatus> updates;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) { updates.push_back(status); });
+    progress.set_phase_format(0, "First: %u / %u");
+    progress.set_phase_format(1, "Second: %u / %u");
+    progress.add_max(0, 4);
+    progress.add_max(1, 2);
+    progress.increment_by(0, 3);
+    progress.finish_run(0);
+    CHECK(progress.done(0) == 4);
+    progress.increment(1);
+    progress.finish_run(1);
+    CHECK(progress.done(1) == 2);
+    REQUIRE(updates.size() == 4);
+    CHECK(updates[0].percent == 75);
+    CHECK(updates[0].main_text == "First: 3 / 4");
+    CHECK(updates[1].percent == 75);
+    CHECK(updates[1].main_text == "Second: 0 / 2");
+    CHECK(updates[2].percent == 75);
+    CHECK(updates[2].main_text == "Second: 1 / 2");
+    CHECK(updates[3].percent == 100);
+    CHECK(updates[3].main_text == "Second: 2 / 2");
+}
+
+// A joined object loop shares one counter whose final object completes unfinished work.
+TEST_CASE_METHOD(ExecutionFixture, "Pipeline progress waits for both object runs",
+                 "[plugins][plugin-call-context][progress]")
+{
+    PluginExecution execution(host, plugin, print, STEP_SUPPORT, run);
+    const slic3r_api::PluginCall call(execution.handle());
+    slic3r_api::PluginCallProgress progress(call, 2);
+    std::vector<PrintBase::SlicingStatus> updates;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) { updates.push_back(status); });
+    progress.set_phase_format(0, "Objects: %u / %u");
+    progress.add_max(2);
+    uint32_t after_first_finish = 0;
+    tbb::task_arena arena(1);
+    arena.execute([&] {
+        call.parallel_for(0, 2, [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
+            if (progress.done() == 0) {
+                progress.increment();
+                progress.finish_run();
+                after_first_finish = progress.done();
+            } else {
+                progress.finish_run();
+            }
+        });
+    });
+    CHECK(after_first_finish == 1);
+    CHECK(progress.done() == 2);
+    REQUIRE(updates.size() == 2);
+    CHECK(updates.front().percent == 50);
+    CHECK(updates.back().percent == 100);
+    CHECK(updates.back().main_text == "Objects: 2 / 2");
+}
+
+// Announce an activated empty phase after real work, but silence an empty counter.
+TEST_CASE_METHOD(ExecutionFixture, "Pipeline progress announces only subsequent empty phases",
+                 "[plugins][plugin-call-context][progress]")
+{
+    PluginExecution execution(host, plugin, print, STEP_SUPPORT, run);
+    const slic3r_api::PluginCall call(execution.handle());
+    slic3r_api::PluginCallProgress progress(call);
+    std::vector<PrintBase::SlicingStatus> updates;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) { updates.push_back(status); });
+    SECTION("The next phase has no work") {
+        progress.set_phase_format(1, "Empty: %u / %u");
+        progress.add_max(4);
+        progress.increment_by(3);
+        progress.finish_run(0);
+        progress.finish_run(1);
+        REQUIRE(updates.size() == 2);
+        CHECK(updates[0].percent == 75);
+        CHECK(updates[1].percent == 75);
+        CHECK(updates[1].main_text == "Empty: 0 / 0");
+    }
+    SECTION("There is only one phase and no work") {
+        progress.finish_run();
+        CHECK(updates.empty());
+    }
+}
+
+// Count single-threaded progress buckets exactly, including the first 0% report.
+TEST_CASE_METHOD(ExecutionFixture, "Pipeline progress publishes once per whole percent",
+                 "[plugins][plugin-call-context][progress]")
+{
+    PluginExecution execution(host, plugin, print, STEP_SUPPORT, run);
+    const slic3r_api::PluginCall call(execution.handle());
+    slic3r_api::PluginCallProgress progress(call);
+    std::vector<int> percentages;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) { percentages.push_back(status.percent); });
+    progress.add_max(1000);
+    for (uint32_t i = 0; i < 1000; ++i)
+        progress.increment();
+    progress.finish_run();
+    REQUIRE(percentages.size() == 101);
+    for (int percent = 0; percent <= 100; ++percent)
+        CHECK(percentages[size_t(percent)] == percent);
+}
+
+// Keep two loop callbacks active on distinct threads and check their shared publications.
+TEST_CASE_METHOD(ExecutionFixture, "Pipeline progress balances work from two TBB threads",
+                 "[plugins][plugin-call-context][progress]")
+{
+    if (tbb::this_task_arena::max_concurrency() < 2 ||
+        tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) < 2) {
+        WARN("Two TBB slots are needed to share a pipeline progress counter");
+        return;
+    }
+    PluginExecution execution(host, plugin, print, STEP_SUPPORT, run);
+    const slic3r_api::PluginCall call(execution.handle());
+    slic3r_api::PluginCallProgress progress(call);
+    std::vector<PrintBase::SlicingStatus> updates;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) { updates.push_back(status); });
+    Rendezvous gate;
+    std::array<std::thread::id, 2> threads;
+    std::array<bool, 2> arrived {};
+    tbb::task_arena arena(2);
+    arena.execute([&] {
+        call.parallel_for(0, 2, [&](slic3r_api::PluginCall, uint32_t index, storage_handle *) {
+            threads[index] = std::this_thread::get_id();
+            progress.add_max(1);
+            arrived[index] = gate.meet(true);
+            progress.increment();
+        });
+    });
+    CHECK(progress.max() == 2);
+    CHECK(progress.done() == 2);
+    if (!arrived[0] || !arrived[1]) {
+        WARN("TBB did not share pipeline progress across two threads before the deadline");
+        return;
+    }
+    CHECK(threads[0] != threads[1]);
+    REQUIRE_FALSE(updates.empty());
+    int previous_percent = -1;
+    for (const PrintBase::SlicingStatus &status : updates) {
+        CHECK(status.percent > previous_percent);
+        CHECK((status.percent == 50 || status.percent == 100));
+        CHECK(status.main_text == (status.percent == 50 ? "Plugin progress: 1 / 2" : "Plugin progress: 2 / 2"));
+        previous_percent = status.percent;
+    }
+    CHECK(updates.back().percent == 100);
 }
 
 // Two live threads write the shared storage; its owner releases a tracked object.

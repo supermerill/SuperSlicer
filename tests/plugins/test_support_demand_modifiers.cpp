@@ -290,7 +290,11 @@ DemandSummary run_support_demand(Model &&model, const DynamicPrintConfig &config
 
     Orchestrator &orchestrator = Orchestrator::instance();
     run_until_support_demand_input(orchestrator, print);
-    Steps::StepSupportDemand::run_step(orchestrator, print);
+    {
+        Orchestrator::RunContext run;
+        Orchestrator::RunScope scope = orchestrator.enter_run(run, &print);
+        Steps::StepSupportDemand::run_step(orchestrator, print);
+    }
     if (prepare_extrusions)
         run_perimeter_steps(orchestrator, print);
     DemandSummary summary = summarize_support_demand(print.object(0));
@@ -519,7 +523,11 @@ ThinStrip run_with_thin_strip(const Scene &scene, const double strip_width_in_li
     Steps::StepPostSlicing::prepare(print);
     Steps::StepPostSlicing::run_step(host, print);
     Steps::StepSupportDemand::prepare(print);
-    Steps::StepSupportDemand::run_step(host, print);
+    {
+        Orchestrator::RunContext run;
+        Orchestrator::RunScope scope = host.enter_run(run, &print);
+        Steps::StepSupportDemand::run_step(host, print);
+    }
     Steps::StepPrepareForPeriemters::prepare(print);
     Steps::StepPrepareForPeriemters::run_step(host, print);
     Steps::StepGeneratePerimeter::prepare(print);
@@ -738,7 +746,11 @@ TEST_CASE("Painted enforcers on a sloped overhang ask for support outside the la
     init_print_from_model(model, print, support_demand_config(true, false, 0, 0));
     Orchestrator &orchestrator = Orchestrator::instance();
     run_until_support_demand_input(orchestrator, print);
-    Steps::StepSupportDemand::run_step(orchestrator, print);
+    {
+        Orchestrator::RunContext run;
+        Orchestrator::RunScope scope = orchestrator.enter_run(run, &print);
+        Steps::StepSupportDemand::run_step(orchestrator, print);
+    }
     const PrintObject &object = print.object(0);
     REQUIRE(has_meaningful_demand(summarize_support_demand(object)));
     for (size_t layer_idx = 1; layer_idx < object.layer_count(); ++layer_idx) {
@@ -930,6 +942,81 @@ TEST_CASE("Perimeter bridge removal exports a linear narrow-span STL matrix", "[
         CHECK(moves > 0);
         if (test.name == "support retained") CHECK(support_moves > 0);
         else CHECK(support_moves == 0);
+    }
+}
+
+TEST_CASE("Pipeline overhang demand exports support for two roof objects", "[plugins][support-demand][plugin-e2e][support-demand-pipeline-e2e]")
+{
+    namespace E2E = Slic3r::Test::PluginE2E;
+    namespace GC = Slic3r::Test::GCode;
+    namespace SG = Slic3r::Test::SupportGrid;
+    DynamicPrintConfig baseline = SG::config("grid", false, 3, true);
+    Orchestrator &host = Orchestrator::instance();
+    const char *id = "support.demand.overhangs";
+    REQUIRE(host.is_plugin_active(id));
+    REQUIRE(host.get_plugin(id)->pipeline_interface() != nullptr);
+    baseline.set_deserialize_strict({{"support_material_auto", "1"},
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"},
+        {"gcode_firmware_plugin", "gcode.firmware.marlin2"}, {"use_relative_e_distances", "0"},
+        {"filament_diameter", "1.75,1.75"}});
+    const std::vector<E2E::Case> cases = E2E::linear_cases(host, {id}, baseline, {
+        {{"support_material"}, {{"support disabled", {{"support_material", "0"}}}}},
+        {{"support_material_auto"}, {{"automatic disabled", {{"support_material_auto", "0"}}}}},
+        {{"support_material_threshold"}, {{"threshold", {{"support_material_threshold", "60"}}}}},
+        {{"support_material_enforce_layers"}, {{"enforced layers", {{"support_material_enforce_layers", "2"}}}}}
+    });
+    REQUIRE(cases.size() == 5);
+    std::vector<TriangleMesh> roofs;
+    for (bool platform : {false, true}) {
+        TriangleMesh mesh = SG::slab(platform);
+        boost::filesystem::path path = GC::temporary_gcode_path();
+        path.replace_extension(".stl");
+        try {
+            REQUIRE(mesh.write_binary(path.string().c_str()));
+            roofs.emplace_back();
+            REQUIRE(roofs.back().ReadSTLFile(path.string().c_str()));
+            boost::filesystem::remove(path);
+        } catch (...) {
+            boost::system::error_code ignored;
+            boost::filesystem::remove(path, ignored);
+            throw;
+        }
+    }
+    for (const E2E::Case &test : cases) {
+        INFO(test.name);
+        const DynamicPrintConfig config = E2E::apply_case(baseline, test);
+        Model model;
+        Print print;
+        Slic3r::Test::init_print(std::vector<TriangleMesh>(roofs), print, model, config);
+        REQUIRE(print.objects().size() == 2);
+        const boost::filesystem::path path = GC::temporary_gcode_path();
+        std::string code;
+        try {
+            print.process();
+            code = GC::read_text_file(host.export_gcode_cli(print, path.string()));
+            GC::remove_output_pair(path);
+        } catch (...) {
+            GC::remove_output_pair(path);
+            throw;
+        }
+        const bool expect_support = test.name != "support disabled" && test.name != "automatic disabled";
+        for (const PrintObject &object : print.objects())
+            CHECK(object.auxiliary_layers().empty() != expect_support);
+        size_t moves = 0, support_moves = 0;
+        std::string type;
+        GCodeReader reader;
+        reader.apply_config(config);
+        reader.parse_buffer(code, [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+            if (line.comment().rfind("TYPE:", 0) == 0)
+                type = line.comment().substr(5);
+            if (line.extruding(state) && line.dist_XY(state) > 0.) {
+                ++moves;
+                if (type.rfind("Support material", 0) == 0)
+                    ++support_moves;
+            }
+        });
+        CHECK(moves > 0);
+        CHECK((support_moves > 0) == expect_support);
     }
 }
 

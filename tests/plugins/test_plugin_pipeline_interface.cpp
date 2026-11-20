@@ -47,7 +47,7 @@ using namespace Slic3r;
 
 enum class Mode {
     Success, CancelSetup, Skip, SetupNullError, SetupSessionError, SetupThrows,
-    RunError, RunCode, CancelRun, InternalCancel, InternalCancelError, ExternalStopThenFinalizeError,
+    RunError, RunCode, CancelRun, InternalCancel, InternalCancelError, ExternalStopThenFinalizeError, ExternalStopThenRunCode,
     RunThrows, FinalizeError, FinalizeThrows
 };
 
@@ -297,9 +297,9 @@ int32_t run(void *, const plugin_call_context *call, void *payload, void *sessio
             plugin_call_report_error(call, "internal cancellation with a run failure");
         return 0;
     }
-    if (observation.mode == Mode::ExternalStopThenFinalizeError) {
+    if (observation.mode == Mode::ExternalStopThenFinalizeError || observation.mode == Mode::ExternalStopThenRunCode) {
         Orchestrator::instance().request_plugin_cancel(observation.print);
-        return 0;
+        return observation.mode == Mode::ExternalStopThenRunCode ? 1 : 0;
     }
     if (observation.mode == Mode::RunCode || observation.mode == Mode::RunError)
         return 1;
@@ -558,6 +558,7 @@ TEST_CASE("Perimeter preparation pipeline finalizes only returned sessions", "[p
         Transition{Mode::InternalCancel, 1, 1, 1, RAW_PIPELINE_CANCELLED, 0, true},
         Transition{Mode::InternalCancelError, 1, 1, 1, RAW_PIPELINE_CANCELLED, 0, true},
         Transition{Mode::ExternalStopThenFinalizeError, 1, 1, 1, RAW_PIPELINE_CANCELLED, 0, true},
+        Transition{Mode::ExternalStopThenRunCode, 1, 1, 1, RAW_PIPELINE_RUN_FAILED, 0, true},
         Transition{Mode::RunThrows, 1, 1, 1, RAW_PIPELINE_RUN_FAILED, 0, true},
         Transition{Mode::FinalizeError, 1, 1, 1, RAW_PIPELINE_SUCCESS, 16, true},
         Transition{Mode::FinalizeThrows, 1, 1, 1, RAW_PIPELINE_SUCCESS, 16, true});
@@ -597,7 +598,7 @@ TEST_CASE("Perimeter preparation pipeline finalizes only returned sessions", "[p
         CHECK(result.destroyed == 1);
         CHECK(result.finalized_at_destruction);
     }
-    if (transition.mode == Mode::RunCode) {
+    if (transition.mode == Mode::RunCode || transition.mode == Mode::ExternalStopThenRunCode) {
         const std::vector<Orchestrator::PluginMessage> messages = active.host.consume_plugin_messages();
         const auto found = std::find_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
             return message.plugin_id == "test.pipeline.pre_perimeter" &&

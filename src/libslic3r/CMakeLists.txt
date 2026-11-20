@@ -245,6 +245,8 @@ set(SLIC3R_SOURCES
 	Api/plugin/cpp/ParallelFor.hpp
 	Api/plugin/cpp/PerimeterStepViews.hpp
 	Api/plugin/cpp/PluginBase.hpp
+	Api/plugin/cpp/PluginCall.hpp
+	Api/plugin/cpp/PluginPipeline.hpp
 	Api/plugin/cpp/PluginContext.hpp
 	Api/plugin/cpp/PrintingEntityPropertyTraversal.hpp
 	Api/plugin/cpp/PrintingExtrusionScopeViews.hpp

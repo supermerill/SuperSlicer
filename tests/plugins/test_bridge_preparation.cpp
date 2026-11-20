@@ -1607,7 +1607,11 @@ TEST_CASE("Support completeness separates unavailable producers from computed em
     {
         Active active({});
         Steps::StepSupportDemand::clear(print);
-        Steps::StepSupportDemand::run_step(orch,print);
+        {
+            Orchestrator::RunContext run;
+            Orchestrator::RunScope scope = orch.enter_run(run, &print);
+            Steps::StepSupportDemand::run_step(orch, print);
+        }
         const slic3r_api::SupportPipelineInfo *state=object.get_property<slic3r_api::SupportPipelineInfo>();
         REQUIRE(state!=nullptr);CHECK(state->demand_computed==1);
         Steps::StepGenerateSupport::run_step(orch,print);
@@ -1663,7 +1667,12 @@ TEST_CASE("Forced layers and explicit local demand require a real support produc
         Print &print=fixture.prepared.print;
         Active active({});
         Steps::StepSupportDemand::clear(print);
-        Steps::StepSupportDemand::run_step(Orchestrator::instance(),print);
+        {
+            Orchestrator &host = Orchestrator::instance();
+            Orchestrator::RunContext run;
+            Orchestrator::RunScope scope = host.enter_run(run, &print);
+            Steps::StepSupportDemand::run_step(host, print);
+        }
         if (kind==1)
             ApiInternal::LayerIslandAccess::support_demand_mutable(fixture.island())=ExPolygons{rectangle_expolygon(-2,-1,2,1)};
         Steps::StepSupportToolpath::run_step(Orchestrator::instance(),print);

@@ -24,16 +24,17 @@ stored by earlier support-demand plugins.
 
 The normal execution flow is:
 
-    setup_run_impl()
-    `-- reserve progress for every island above the first layer
+    pipeline_setup()
+    `-- count islands above the first layer in the execution's session
 
-    run_impl()
+    pipeline_run() -> parallel_for() -> process_object()
     |-- read the object support settings
     |-- for each layer from bottom to top, compare it with the layer below
     |-- enlarge the lower-layer coverage according to the overhang threshold
     |   or the external-perimeter width
     |-- subtract that coverage from the current island slice
-    `-- union the unsupported area with the island's existing demand
+    |-- union the unsupported area with the island's existing demand
+    `-- PluginCallProgress -> count completed and skipped islands; publish whole-percent changes
 
 The first layer is skipped because it has no lower layer to provide support.
 Automatic demand is generated only when support material and automatic support
@@ -45,7 +46,10 @@ width of the island is used.
 The calculation is performed independently for each layer island. The result
 is limited to the current island slice and stored in the island's support
 demand. This stage identifies areas that need support; it does not generate the
-support extrusions themselves.
+support extrusions themselves. Each object is one parallel_for index with
+callback-local clipping storage; parallel_for joins all callbacks before
+returning. Workers share one PluginCallProgress island counter for the
+execution, keeping published counts and percentages in order.
 */
 
 namespace slic3r_api { namespace Support { namespace SupportDemandOverhangsPlugin {
@@ -96,7 +100,6 @@ bool enforced_support_layer(const ObjectSupportDemandConfig &config, uint32_t la
     return config.support_material_enforce_layers > 0 && layer_idx < uint32_t(config.support_material_enforce_layers);
 }
 
-// Reads the smallest positive external-perimeter flow width of the borrowed island, or 0.4 mm when none exists; returns scaled units without changing the island.
 coord_t island_external_perimeter_width(const LayerIsland &island)
 {
     coord_t width = std::numeric_limits<coord_t>::max();
@@ -108,7 +111,6 @@ coord_t island_external_perimeter_width(const LayerIsland &island)
     return width < std::numeric_limits<coord_t>::max() ? width : scale_i(0.4);
 }
 
-// Returns zero for enforced layers, otherwise the guarded threshold margin using borrowed lower height and the island's minimum positive external width; views are unchanged, failed host flow reads return a null flow, and no positive width makes island_external_perimeter_width() fall back to 0.4 mm.
 coord_t lower_layer_offset(const ObjectSupportDemandConfig &config,
                            const Layer &lower_layer,
                            const LayerIsland &island,
@@ -120,8 +122,15 @@ coord_t lower_layer_offset(const ObjectSupportDemandConfig &config,
     return Common::overhang_margin(config.support_material_threshold, lower_layer.height(), island_external_perimeter_width(island), true);
 }
 
-// Converts and validates borrowed unsupported areas before unioning existing demand, then moves storage-owned polygons into the island without revalidation or a cancellation check; context must allow demand mutation and geometry/allocation failures propagate. Common unites first, then converts/validates/checks cancellation; changing that order could change output.
-void add_to_demand(const plugin_run_context *run_ctx,
+// Converts and validates borrowed unsupported areas before unioning existing demand,
+// then moves storage-owned polygons into the island if the host permits the edit.
+void add_to_demand(PluginCall call, const LayerIsland &island, storage_handle *storage, ClipperOperand &unsupported);
+
+// Compare layers of a borrowed object and update the execution's shared island counter.
+// Polygon allocations stay in worker scratch; cancellation and geometry errors unwind the worker.
+void process_object(PluginCall call, const Object &object, storage_handle *storage, PluginCallProgress &progress);
+
+void add_to_demand(PluginCall call,
                    const LayerIsland &island,
                    storage_handle *storage,
                    ClipperOperand &unsupported)
@@ -137,7 +146,8 @@ void add_to_demand(const plugin_run_context *run_ctx,
     if (!existing.empty())
         polygons = clipper_union2(clipper(existing), clipper(polygons)).to_expolygon_collection();
 
-    expolygons_move(support_demand_get_island_mutable(run_ctx, island.handle()), polygons.mutable_handle());
+    if (expolygon_collection_handle *demand = support_demand_get_island_mutable_v2(call.context(), island.handle()))
+        expolygons_move(demand, polygons.mutable_handle());
 }
 
 } // namespace
@@ -179,43 +189,44 @@ int32_t SupportDemandOverhangs::priority_impl() const noexcept
     return 0;
 }
 
-const char *SupportDemandOverhangs::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> SupportDemandOverhangs::pipeline_setup(
+    PluginCall call, pipeline_support_demand_payload &payload) const
 {
-    return "Support demand overhangs: %u / %u islands";
+    std::unique_ptr<PluginCallProgress> progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Support demand overhangs: %u / %u islands");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Common::island_work_count(Object(payload.objects[index]), 1));
+    }
+    return progress;
 }
 
-// Borrows a demand payload and reserves progress for islands above layer zero; missing payload does nothing and cancellation propagates.
-void SupportDemandOverhangs::setup_run_impl(const plugin_run_context *run_ctx) const
+void SupportDemandOverhangs::pipeline_run(
+    PluginCall call, pipeline_support_demand_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_support_demand *ctx = plugin_ctx_as_support_demand(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    progress().add_max(Common::island_work_count(object, 1));
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *scratch) {
+        process_object(worker, Object(payload.objects[index]), scratch, progress);
+    });
 }
 
-void SupportDemandOverhangs::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_support_demand *ctx = plugin_ctx_as_support_demand(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
+namespace {
 
-    const Object object(ctx->object);
+void process_object(PluginCall call, const Object &object, storage_handle *storage, PluginCallProgress &progress)
+{
+    // Count skipped islands as completed without allocating clipping storage for them.
     const ObjectSupportDemandConfig object_config = read_object_config(object);
     if (!has_support_demand(object_config)) {
-        progress().finish_run();
+        const uint32_t skipped = Common::island_work_count(object, 1);
+        if (skipped > 0)
+            progress.increment_by(skipped);
         return;
     }
 
-    storage_handle *storage = run_ctx->plugin_storage;
     ClipperContext clipper(storage);
     const bool support_auto = has_auto_support(object_config);
 
     for (uint32_t layer_idx = 1; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
 
         const Layer layer = object.layer(layer_idx);
         const Layer lower_layer = object.layer(layer_idx - 1);
@@ -223,11 +234,11 @@ void SupportDemandOverhangs::run_impl(const plugin_run_context *run_ctx) const
         const bool enforced_layer = enforced_support_layer(object_config, layer_idx);
 
         for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
 
             const LayerIsland island = layer.island(island_idx);
             if (!support_auto && !enforced_layer) {
-                progress().increment();
+                progress.increment();
                 continue;
             }
 
@@ -237,13 +248,13 @@ void SupportDemandOverhangs::run_impl(const plugin_run_context *run_ctx) const
                 lower_support = clipper_offset(lower_support, double(offset));
 
             ClipperOperand unsupported = clipper_diff_with_safety_offset(clipper(island.slice()), lower_support);
-            add_to_demand(run_ctx, island, storage, unsupported);
-            progress().increment();
+            add_to_demand(call, island, storage, unsupported);
+            progress.increment();
         }
     }
-
-    progress().finish_run();
 }
+
+} // namespace
 
 void register_support_demand_overhangs_plugin(orchestrator_handle *orch)
 {

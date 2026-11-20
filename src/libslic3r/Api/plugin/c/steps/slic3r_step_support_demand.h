@@ -6,9 +6,10 @@
 #define slic3r_step_support_demand_h_
 
 #define SLIC3R_PLUGIN_API_STEP_SUPPORT_DEMAND_MAJOR 2u
-#define SLIC3R_PLUGIN_API_STEP_SUPPORT_DEMAND_MINOR 0u
+#define SLIC3R_PLUGIN_API_STEP_SUPPORT_DEMAND_MINOR 1u
 
 #include "slic3r_step_common.h"
+#include "../slic3r_plugin_call_context.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,7 +29,11 @@ The demand is stored in each LayerSliceIsland. It is empty when the step
 starts; plugins run in priority order and each one reads and edits what the
 previous ones left.
 
-Normal plugin usage:
+Pipeline plugins receive pipeline_support_demand_payload in setup, run and
+finalize. Walk its objects and request a writable collection with
+support_demand_get_island_mutable_v2() using the call context.
+
+Legacy plugin usage:
 
 1. Cast the generic plugin_run_context with plugin_ctx_as_support_demand().
    If it returns NULL, the current run is not STEP_SUPPORT_DEMAND.
@@ -67,6 +72,19 @@ with storage_free(). It stays valid until the island is destroyed.
 */
 SLIC3R_HOST_API expolygon_collection_handle *support_demand_get_island_mutable(const plugin_run_context *run_ctx,
                                                                                const layer_island_handle *island);
+
+/* Apply the same edit window and ownership rules using the Print borrowed by
+   the call context. Do not free the result. On refusal, report an error for
+   that execution. Return NULL without a report if call or island is NULL. */
+SLIC3R_HOST_API expolygon_collection_handle *support_demand_get_island_mutable_v2(const plugin_call_context *call,
+                                                                                  const layer_island_handle *island);
+
+/* One pipeline execution borrows the array and all its read-only object handles
+   through finalize. Workers may edit demand only for their assigned object. */
+typedef struct pipeline_support_demand_payload {
+    uint32_t count;
+    const object_handle *const *objects;
+} pipeline_support_demand_payload;
 
 typedef struct run_ctx_support_demand {
     /*

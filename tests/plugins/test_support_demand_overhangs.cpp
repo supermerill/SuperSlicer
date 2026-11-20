@@ -136,6 +136,8 @@ DemandSummary run_support_demand(const TriangleMesh &mesh, const DynamicPrintCon
     Orchestrator &orchestrator = Orchestrator::instance();
     run_until_support_demand_input(orchestrator, print);
 
+    Orchestrator::RunContext run;
+    Orchestrator::RunScope scope = orchestrator.enter_run(run, &print);
     Steps::StepSupportDemand::run_step(orchestrator, print);
     return summarize_support_demand(print.object(0));
 }
@@ -162,6 +164,13 @@ TEST_CASE("SupportDemandOverhangs is gated by support_material", "[plugins][supp
     const DemandSummary enabled = run_support_demand(
         steep_slope, support_demand_config(true, true, 0, 0));
     REQUIRE(has_meaningful_demand(enabled));
+}
+
+TEST_CASE("Automatic overhang detection needs no support for a cube", "[plugins][support-demand]")
+{
+    const DemandSummary cube = run_support_demand(
+        make_cube(8., 8., 4.), support_demand_config(true, true, 0, 0));
+    CHECK(cube.polygon_count == 0);
 }
 
 TEST_CASE("SupportDemandOverhangs is gated by support_material_auto", "[plugins][support-demand]")
@@ -250,6 +259,8 @@ TEST_CASE("Support demand is island data, readable later and emptied by the step
     run_until_support_demand_input(orchestrator, print);
     REQUIRE_FALSE(has_meaningful_demand(summarize_support_demand(print.object(0))));
 
+    Orchestrator::RunContext run;
+    Orchestrator::RunScope scope = orchestrator.enter_run(run, &print);
     Steps::StepSupportDemand::run_step(orchestrator, print);
     REQUIRE(has_meaningful_demand(summarize_support_demand(print.object(0))));
 

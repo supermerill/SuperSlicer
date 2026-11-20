@@ -172,6 +172,7 @@ test_support_tree_family.cpp
     test_plugin_storage.cpp
     test_plugin_run_context.cpp
     test_plugin_call_context.cpp
+    test_plugin_pipeline_cpp.cpp
     test_plugin_pipeline_interface.cpp
     test_polygon_simplify.cpp
     test_polyholes.cpp
@@ -193,6 +194,7 @@ test_support_tree_family.cpp
     test_support_demand_buildplate_only.cpp
     test_support_demand_modifiers.cpp
     test_support_demand_overhangs.cpp
+    test_support_demand_pipeline.cpp
     test_support_toolpath_step.cpp
     test_support_toolpath_legacy.cpp
     test_support_toolpath_branch.cpp

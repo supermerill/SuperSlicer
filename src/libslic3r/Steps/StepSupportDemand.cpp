@@ -34,9 +34,10 @@
 
        run_step()
            |-- Detail::validate_or_report() [before and after dispatch]
-           `-- Detail::run_object_step_plugins() [provider lifecycle and joined object runs]
+           |-- Detail::run_pipeline_plugin() [one session across the selected objects]
+           `-- Detail::run_object_step_plugin() [legacy lifecycle and joined object runs]
 
-   Lifecycle calls to Plugin::setup/setup_run/run belong to the dispatcher, not
+   Legacy setup/setup_run/run and pipeline setup/run/finalize belong to the Detail runners, not
    directly to run_step(). Providers run in sequence; one provider's object work
    may run in parallel. Print/object handles in its payload are borrowed.
 */
@@ -85,17 +86,30 @@ void run_step(Orchestrator &orchestrator, Print &print)
     Detail::validate_or_report(validate_pre, print, "Support-demand pre-step validation");
     // Each plugin starts from the demand left by the previous ones; the first one
     // starts from empty islands (clear() or freshly sliced layers).
-    Detail::run_object_step_plugins(orchestrator,
-                                    print,
-                                    STEP_SUPPORT_DEMAND,
-                                    &print.full_print_config(),
-                                    print.objects().size(),
-                                    [&print](const size_t object_idx) {
+    const size_t count = print.objects().size();
+    const auto payload_for = [&print](const size_t object_idx) {
         run_ctx_support_demand context = {};
         context.print = reinterpret_cast<const print_handle *>(&print);
         context.object = reinterpret_cast<const object_handle *>(&print.object(object_idx));
         return context;
-    });
+    };
+    for (Plugin *plugin : selected_or_active_plugins_for_step(orchestrator, STEP_SUPPORT_DEMAND,
+                                                              &print.full_print_config())) {
+        if (plugin == nullptr)
+            continue;
+        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
+            assert(count <= UINT32_MAX);
+            std::vector<const object_handle *> objects;
+            objects.reserve(count);
+            for (size_t i = 0; i < count; ++i)
+                objects.push_back(payload_for(i).object);
+            pipeline_support_demand_payload payload{uint32_t(count), objects.data()};
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT_DEMAND, *plugin, *table, &payload);
+        } else {
+            Detail::run_object_step_plugin(orchestrator, print, STEP_SUPPORT_DEMAND, *plugin, count, payload_for);
+            print.pipeline_progress().complete_plugin(STEP_SUPPORT_DEMAND, plugin->get_id());
+        }
+    }
     Detail::validate_or_report(validate_post, print, "Support-demand post-step validation");
     // A completed empty demand differs from a pass that has not run.
     for (PrintObject &object : print.objects())

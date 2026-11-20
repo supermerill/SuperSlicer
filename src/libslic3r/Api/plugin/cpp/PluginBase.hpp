@@ -11,17 +11,19 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "libslic3r/Api/plugin/c/slic3r_plugin.h"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 
 /*
-PluginBase and PluginProgress: writing a C++ plugin through the C interface
-=======================================================================
+PluginBase, PluginProgress and PluginCallProgress: writing a C++ plugin through the C interface
+===============================================================================================
 
 The host is the slicer application. A plugin is an object that performs work at
 a processing stage, called a step. PluginBase adapts a derived C++ class to the
@@ -29,10 +31,25 @@ C ABI, the binary calling interface used by the host. It builds the function
 table and descriptor and catches exceptions in its callbacks, so a plugin need not write that
 table or the C-to-C++ wrappers itself.
 
-PluginProgress is a thread-safe work counter selected by PluginBase for each callback. A plugin
+PluginProgress is a thread-safe work counter selected by PluginBase for each legacy callback. A plugin
 estimates its work during preparation, then reports completed units during
 execution. The host displays the progress it receives; it does not infer how
 much work a plugin will perform.
+
+For a pipeline, keep one PluginCallProgress progress(call) in the pipeline
+session or in the function that joins the workers. Unlike PluginProgress, it
+borrows the explicit call at construction and is never reset or passed to the
+host. For example, register work with progress.add_max(count), then capture
+progress by reference in call.parallel_for and call progress.increment() after
+each unit. Configure phase formats before sharing the counter and register all
+expected work before completing it.
+
+The pipeline counter publishes when the visible phase or its whole percentage
+changes. Either set_phase_format() or add_max() activates a phase. If a phase
+can finish below its maximum, call finish_run(phase) once per planned run to
+fill the remainder. Also finish each phase that must give way to a following
+phase. The host displays the new phase's message without lowering the displayed
+percentage.
 
 A minimal plugin that counts one work unit per call can be written as follows:
 
@@ -78,7 +95,7 @@ during registration. If materialization fails, the host rejects this instance;
 the failure is logged and is not retried. Keep the instance at a stable address.
 Registration does not transfer ownership
 of the object or its code: both must outlive every host callback. The context of
-an individual callback, plugin_run_context, is borrowed only for that call and
+an individual legacy callback, plugin_run_context, is borrowed only for that call and
 must not be saved for a later run.
 
 Some plugins are alternatives for one job, an exclusive group. Its selector is
@@ -89,8 +106,13 @@ plugin's id and throws if the host rejects the description. Execution priority
 controls call order within a step; exclusive_group_priority_impl() separately
 ranks alternatives for the default choice.
 
-For one step/plugin pair, register the instance and initialize it before
-preparing the execution. Prepare every job before running any of them;
+get_interface_impl() supplies an optional C interface lookup callback.
+legacy_lifecycle_enabled_impl() controls whether c_instance() publishes
+setup, setup_run, run and optional clear. Pipeline-only plugins use the
+interface published by PluginPipeline.hpp instead of those callbacks.
+
+For one legacy step/plugin pair, register the instance and initialize it before
+preparing execution. Prepare every job before running any of them;
 all preparation workers finish before execution workers start.
 
 setup_run_impl() prepares work and estimates its size. Only run_impl() should
@@ -102,12 +124,12 @@ displayed format, and setup_safe() resets the counters before setup_impl().
 
 Initialization returns PLUGIN_ERROR_OK on success or a message id obtained from
 orchestrator_set_error_message() on failure; it does not let exceptions cross C.
-The setup and run wrappers treat PluginCancelled as cooperative cancellation and
+The legacy setup and run wrappers treat PluginCancelled as cooperative cancellation and
 add no error message. Standard and unknown exceptions instead become plugin
 errors through the current callback context. The host observes the stop/error
 state after the callback returns.
 
-The host may supply separate counters for each execution.
+The host may supply separate counters for each legacy execution.
 ProgressScope selects them for the current callback, then restores the previous selection.
 Without host counters, PluginBase uses the plugin's own counters.
 On the callback thread, obtain PluginProgress &counters = progress().
@@ -143,6 +165,51 @@ Representative direct calls (branches are not a timeline):
 */
 
 namespace slic3r_api {
+
+namespace detail {
+
+// Return the first unfinished phase index, or -1 when none remain.
+template<class IsFinished>
+int32_t first_progress_phase(uint32_t phase_count, IsFinished is_finished)
+{
+    for (uint32_t phase = 0; phase < phase_count; ++phase)
+        if (!is_finished(phase))
+            return int32_t(phase);
+    return -1;
+}
+
+// Limit the reported completed units to the range of the phase.
+inline uint32_t progress_units(int64_t done, uint32_t max)
+{
+    return uint32_t(std::clamp<int64_t>(done, 0, int64_t(max)));
+}
+
+// Compute the whole percentage of the completed units. An empty phase starts at zero.
+inline int progress_percent(uint32_t done, uint32_t max)
+{
+    return max == 0 ? 0 : int(uint64_t(done) * 100u / max);
+}
+
+// Format transient status text. Return empty text for an absent or invalid format.
+template<class... Args>
+std::string format_progress_message(const char *format, Args... args)
+{
+    if (format == nullptr)
+        return {};
+
+    const int needed = std::snprintf(nullptr, 0, format, args...);
+    if (needed <= 0)
+        return {};
+
+    std::vector<char> buffer(size_t(needed) + 1);
+    std::snprintf(buffer.data(), buffer.size(), format, args...);
+    return std::string(buffer.data(), size_t(needed));
+}
+
+// Defined in tests to assert PluginProgress layout compatibility.
+struct PluginProgressAbiCheck;
+
+} // namespace detail
 
 // Thread-safe progress helper for C++ plugins.
 //
@@ -194,6 +261,7 @@ public:
         add_max(DefaultPhase, count);
     }
 
+    // Add expected work units to the selected phase.
     void add_max(uint32_t phase, uint32_t count)
     {
         if (phase >= MaxPhases)
@@ -220,6 +288,7 @@ public:
         increment_by(DefaultPhase, count);
     }
 
+    // Move the selected phase by count and publish if its visible percentage changes.
     void increment_by(uint32_t phase, int32_t count)
     {
         if (phase >= MaxPhases)
@@ -269,6 +338,7 @@ public:
         increment_byf(DefaultPhase, count, format, args...);
     }
 
+    // Move the selected phase by count and publish the formatted text if needed.
     template<class... Args>
     void increment_byf(uint32_t phase, int32_t count, const char *format, Args... args)
     {
@@ -286,6 +356,8 @@ public:
     uint32_t run_count() const { return m_run_count.load(std::memory_order_relaxed); }
 
 private:
+    friend struct detail::PluginProgressAbiCheck;
+
     struct PhaseProgress
     {
         std::atomic<int32_t> done { 0 };
@@ -295,8 +367,7 @@ private:
         const char *message_format = "Plugin progress: %u / %u";
     };
 
-    // Convert completed work units to a [0.0, 1.0] progress value and pass it
-    // through the C ABI callback when the visible percentage changes.
+    // Atomically add delta to the phase's completed units and return the new total.
     int32_t add_done(uint32_t phase, int32_t delta)
     {
         int32_t current = m_phases[phase].done.load(std::memory_order_relaxed);
@@ -320,15 +391,13 @@ private:
         return progress.done.load(std::memory_order_relaxed) >= int32_t(progress.max.load(std::memory_order_relaxed));
     }
 
+    // Find the first phase with unfinished legacy runs or work.
     int32_t first_visible_phase() const
     {
-        for (uint32_t phase = 0; phase < MaxPhases; ++phase) {
-            if (!phase_finished(phase))
-                return int32_t(phase);
-        }
-        return -1;
+        return detail::first_progress_phase(MaxPhases, [this](uint32_t phase) { return phase_finished(phase); });
     }
 
+    // Publish when the visible phase or its percentage changes.
     void report_if_needed(uint32_t updated_phase,
                           const char *message,
                           bool allow_completed_updated_phase = false)
@@ -352,8 +421,7 @@ private:
             return;
 
         const int32_t done = progress.done.load(std::memory_order_relaxed);
-        const uint32_t clamped_done = uint32_t(std::clamp<int64_t>(done, 0, int64_t(max)));
-        const int percent = int((uint64_t(clamped_done) * 100u) / max);
+        const int percent = detail::progress_percent(detail::progress_units(done, max), max);
         const bool phase_changed = m_last_phase.exchange(visible_phase, std::memory_order_relaxed) != visible_phase;
         if (phase_changed)
             m_last_percent.store(-1, std::memory_order_relaxed);
@@ -372,27 +440,20 @@ private:
         return phase_message(phase, m_phases[phase].done.load(std::memory_order_relaxed));
     }
 
+    // Format the completed and total work for this phase.
     std::string phase_message(uint32_t phase, int32_t done) const
     {
         const PhaseProgress &progress = m_phases[phase];
         const uint32_t max = progress.max.load(std::memory_order_relaxed);
-        const uint32_t clamped_done = uint32_t(std::clamp<int64_t>(done, 0, int64_t(max)));
+        const uint32_t clamped_done = detail::progress_units(done, max);
         return format_message(progress.message_format, clamped_done, max);
     }
 
+    // Format a legacy status message with the supplied arguments.
     template<class... Args>
     static std::string format_message(const char *format, Args... args)
     {
-        if (format == nullptr)
-            return {};
-
-        const int needed = std::snprintf(nullptr, 0, format, args...);
-        if (needed <= 0)
-            return {};
-
-        std::vector<char> buffer(size_t(needed) + 1);
-        std::snprintf(buffer.data(), buffer.size(), format, args...);
-        return std::string(buffer.data(), size_t(needed));
+        return detail::format_progress_message(format, args...);
     }
 
     std::array<PhaseProgress, MaxPhases> m_phases;
@@ -401,6 +462,165 @@ private:
     std::atomic<int32_t> m_last_phase { -1 };
     plugin_host_context *m_host_context = nullptr;
     plugin_report_progress_fn m_report_progress = nullptr;
+};
+
+// Counts work for one pipeline call without sharing a C++ object with the host.
+// Set each phase's total before it becomes visible. Within a phase only
+// strictly increasing whole percentages are published. Finish each run's
+// phases in order so that every phase can be announced.
+class PluginCallProgress
+{
+public:
+    static constexpr uint32_t DefaultPhase = PluginProgress::DefaultPhase;
+    static constexpr uint32_t MaxPhases = PluginProgress::MaxPhases;
+
+    // Borrow the call until all workers have joined. Each phase expects
+    // run_count finish calls, one per object or other planned run.
+    explicit PluginCallProgress(PluginCall call, uint32_t run_count = 1) noexcept
+        : m_call(call), m_run_count(run_count)
+    {
+        m_phases[DefaultPhase].active.store(true);
+    }
+
+    // Activate the phase and borrow its printf format (completed units and total;
+    // null uses the default). Configure before workers start and keep the string
+    // alive until workers join; phases >= MaxPhases are ignored.
+    void set_phase_format(uint32_t phase, const char *format) noexcept
+    {
+        if (phase < MaxPhases) {
+            m_phases[phase].format = format != nullptr ? format : "Plugin progress: %u / %u";
+            m_phases[phase].active.store(true);
+        }
+    }
+
+    // Atomically register work for the default phase without publishing.
+    void add_max(uint32_t count) noexcept { add_max(DefaultPhase, count); }
+
+    // Atomically register work and activate the phase without publishing.
+    void add_max(uint32_t phase, uint32_t count) noexcept
+    {
+        if (phase < MaxPhases) {
+            m_phases[phase].max.fetch_add(count);
+            m_phases[phase].active.store(true);
+        }
+    }
+
+    // Count one completed unit and publish if the visible phase or whole percentage advances.
+    void increment(uint32_t phase = DefaultPhase) noexcept { increment_by(phase, 1); }
+
+    // Count completed units in the default phase and publish if the visible phase or whole percentage advances.
+    void increment_by(uint32_t count) noexcept { increment_by(DefaultPhase, count); }
+
+    // Count completed units and publish if the phase or whole percentage advances.
+    void increment_by(uint32_t phase, uint32_t count) noexcept
+    {
+        if (phase >= MaxPhases)
+            return;
+        m_phases[phase].done.fetch_add(count);
+        publish_if_advanced();
+    }
+
+    // Finish one planned run. The final run fills missing units and shows the
+    // next phase, or the last phase's completion when no phase remains. Ignored
+    // for inactive or out-of-range phases.
+    void finish_run(uint32_t phase = DefaultPhase) noexcept
+    {
+        if (phase >= MaxPhases || !m_phases[phase].active.load())
+            return;
+        Phase &work = m_phases[phase];
+        if (work.finished_runs.fetch_add(1) + 1 != m_run_count)
+            return;
+        const uint32_t total = work.max.load();
+        uint32_t done = work.done.load();
+        while (done < total && !work.done.compare_exchange_weak(done, total)) {}
+        publish_if_advanced(int32_t(phase));
+    }
+
+    // Read the number of completed units in a phase without waiting for publication.
+    uint32_t done(uint32_t phase = DefaultPhase) const noexcept
+    {
+        return phase < MaxPhases ? m_phases[phase].done.load() : 0;
+    }
+
+    // Read the number of expected units in a phase.
+    uint32_t max(uint32_t phase = DefaultPhase) const noexcept
+    {
+        return phase < MaxPhases ? m_phases[phase].max.load() : 0;
+    }
+
+private:
+    struct Phase {
+        std::atomic<uint32_t> done {0};
+        std::atomic<uint32_t> max {0};
+        std::atomic<uint32_t> finished_runs {0};
+        std::atomic<bool> active {false};
+        const char *format = "Plugin progress: %u / %u";
+    };
+
+    struct Update {
+        int32_t phase = -1;
+        uint32_t done = 0;
+        uint32_t max = 0;
+        int percent = 0;
+
+        // Sort first by phase, then by its whole percentage, with -1 for no update.
+        int key() const noexcept { return phase < 0 ? -1 : phase * 101 + percent; }
+    };
+
+    // Read the text counts and percentage for the phase that should be displayed.
+    // A new empty phase can announce itself, but empty initial work stays silent.
+    Update visible_update(int32_t completed_phase) const noexcept
+    {
+        int32_t phase = detail::first_progress_phase(MaxPhases, [this](uint32_t index) {
+            const Phase &work = m_phases[index];
+            return !work.active.load() ||
+                (work.finished_runs.load() >= m_run_count && work.done.load() >= work.max.load());
+        });
+        if (phase < 0)
+            phase = completed_phase;
+        if (phase < 0)
+            return {};
+        const uint32_t total = max(uint32_t(phase));
+        if (total == 0 && phase == int32_t(DefaultPhase))
+            return {};
+        const uint32_t count = detail::progress_units(done(uint32_t(phase)), total);
+        return {phase, count, total, detail::progress_percent(count, total)};
+    }
+
+    // Skip unchanged updates without locking. Under the publication lock,
+    // recheck the visible phase and never publish a stale phase or percentage.
+    // Formatting and status delivery are best effort and cannot stop the work.
+    void publish_if_advanced(int32_t completed_phase = -1) noexcept
+    {
+        if (visible_update(completed_phase).key() <= m_last_update.load())
+            return;
+        try {
+            const std::lock_guard<std::mutex> lock(m_publish_mutex);
+            const Update update = visible_update(completed_phase);
+            if (update.key() <= m_last_update.load())
+                return;
+            // Format on the stack first; fall back to heap allocation if truncated.
+            char buffer[128];
+            const char *format = m_phases[uint32_t(update.phase)].format;
+            const int length = std::snprintf(buffer, sizeof(buffer), format, update.done, update.max);
+            const double fraction = double(update.percent) / 100.0;
+            if (length >= int(sizeof(buffer))) {
+                const std::string message = detail::format_progress_message(format, update.done, update.max);
+                m_call.progress(fraction, message.c_str());
+            } else {
+                m_call.progress(fraction, length > 0 ? buffer : nullptr);
+            }
+            m_last_update.store(update.key());
+        } catch (...) {
+            // A formatting or locking failure must not interrupt the plugin.
+        }
+    }
+
+    PluginCall m_call;
+    const uint32_t m_run_count;
+    std::array<Phase, MaxPhases> m_phases;
+    std::atomic<int> m_last_update {-1};
+    std::mutex m_publish_mutex;
 };
 
 // Base class for C++ plugins exposed through the C ABI.
@@ -444,9 +664,17 @@ public:
                 log_descriptor_failure("Unknown C++ exception");
             }
         }
-        // Set the cleanup callback only when this instance opts into per-Print cleanup.
+        // A pipeline-only instance publishes no legacy callbacks, so the host cannot run it as legacy.
         m_instance_vtable = vtable();
-        m_instance_vtable.clear = clear_enabled_impl() ? &PluginBase::clear_bridge : nullptr;
+        m_instance_vtable.get_interface = get_interface_impl();
+        if (legacy_lifecycle_enabled_impl()) {
+            m_instance_vtable.clear = clear_enabled_impl() ? &PluginBase::clear_bridge : nullptr;
+        } else {
+            m_instance_vtable.setup = nullptr;
+            m_instance_vtable.setup_run = nullptr;
+            m_instance_vtable.run = nullptr;
+            m_instance_vtable.clear = nullptr;
+        }
         instance.vt = &m_instance_vtable;
         return instance;
     }
@@ -513,6 +741,12 @@ protected:
 
     // Stable plugin identifier. It must be unique among registered plugins.
     virtual const char *id_impl() const noexcept = 0;
+
+    // Return a C interface lookup callback, or nullptr; the host may call it before initialization.
+    virtual plugin_get_interface_fn get_interface_impl() const noexcept { return nullptr; }
+
+    // Return false to publish no setup, setup_run, run or clear callback.
+    virtual bool legacy_lifecycle_enabled_impl() const noexcept { return true; }
 
     // Short user-facing plugin name. It is used in plugin selectors while
     // id_impl() remains the stable serialized value. Override when the id is

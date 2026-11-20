@@ -34,6 +34,10 @@ void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error = nullptr);
 // Accepts demand outputs without algorithm-specific validation.
 bool validate_post(const Print &print, std::string *error = nullptr);
+// Dispatch selected providers with the Print's object handles. Pipeline
+// providers borrow the run context bound to the Print; every returned session is
+// finalized. Cancellation and plugin failure propagate without advancing the
+// provider's progress.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 } // namespace Steps::StepSupportDemand

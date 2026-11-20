@@ -39,6 +39,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_clipper.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_wipetower.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
@@ -54,6 +55,8 @@ _Static_assert(offsetof(plugin_vtable, api_version) == 4, "Table version offset"
 _Static_assert(offsetof(plugin_vtable, get_plugin_data) == 8, "Table getter offset");
 _Static_assert(offsetof(plugin_vtable, get_interface) < offsetof(plugin_vtable, setup), "Interface precedes legacy callbacks");
 _Static_assert(SLIC3R_PLUGIN_API_PIPELINE_INTERFACE == 63, "Pipeline interface ABI ID");
+_Static_assert(sizeof(((pipeline_support_demand_payload *)0)->count) == sizeof(uint32_t),
+               "Support demand pipeline count");
 _Static_assert(RAW_PIPELINE_SUCCESS == 0 && RAW_PIPELINE_SETUP_FAILED == 1 &&
                RAW_PIPELINE_RUN_FAILED == 2 && RAW_PIPELINE_CANCELLED == 3, "Pipeline status values");
 _Static_assert(offsetof(raw_plugin_descriptor, struct_size) == 0, "Descriptor size offset");

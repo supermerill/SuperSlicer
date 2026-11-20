@@ -113,7 +113,11 @@ inline void prefix(Print &print)
     Steps::StepPostSlicing::prepare(print);
     Steps::StepPostSlicing::run_step(host, print);
     Steps::StepSupportDemand::prepare(print);
-    Steps::StepSupportDemand::run_step(host, print);
+    {
+        Orchestrator::RunContext run;
+        Orchestrator::RunScope scope = host.enter_run(run, &print);
+        Steps::StepSupportDemand::run_step(host, print);
+    }
     Steps::StepPrepareForPeriemters::prepare(print);
     Steps::StepPrepareForPeriemters::run_step(host, print);
     Steps::StepGeneratePerimeter::prepare(print);
