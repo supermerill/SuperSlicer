@@ -15,8 +15,12 @@ volumes are therefore avoided whatever the avoidance settings.
 The zone planner collects active island attractors, forbidden tops and the
 layer's NoTravel sections, which are forbidden for every tool and instance.
 Active means present in the host activation set, configured by activated.ini.
-Collection occurs only when the chronology contains an eligible travel after layer entry. The
-layer-entry travel stays straight. The compatibility planner checks regional
+Collection occurs only when the chronology contains an eligible travel. A
+layer entry can route unless avoid_crossing_layer_entry is straight. The
+worker reads the previous layer's last real instance from a joined summary.
+If an island of that instance at the target layer Z lies within four nozzle
+diameters, the route can approach and attach to its ring; otherwise the start
+attaches only to the platter. The compatibility planner checks regional
 eligibility without copying geometry. Contributors and the zone planner share
 one worker-local layer-input cache.
 The permanent contributor plugins expose only STEP_NONE metadata and depend on
