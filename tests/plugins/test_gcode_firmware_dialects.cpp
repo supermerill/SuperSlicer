@@ -76,7 +76,8 @@ Representative direct calls (branches are not a timeline):
         |-- configure_standard_firmware()
         |-- append_path_extrusion()
         |-- make_firmware_path()
-        |-- Steps::StepExtrusionEdition::run_step()
+        |-- Test::Plugins::run_print_step() [bind the Print's context]
+        |   `-- Steps::StepExtrusionEdition::run_step()
         |-- events.append_after()
         `-- export_with_firmware()
 */
@@ -1133,7 +1134,7 @@ TEST_CASE("Marlin 2 shares fan state but keeps heater state per extruder",
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
         CHECK(count_command_lines(output, "T0") == 2);
@@ -3572,7 +3573,7 @@ TEST_CASE("Bambu firmware opens and closes the spaghetti detector around the pri
             }
         }
         Steps::StepExtrusionEdition::clear(print);
-        Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+        Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
         // Work written after the last layer and after the last group, to prove the
         // detector closes after both and still before end_gcode.
         ExtrusionNop layer_marker;

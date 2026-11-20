@@ -198,7 +198,7 @@ TEST_CASE("Avoid-crossing keeps global adhesion travels direct",
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, orchestrator, print);
     size_t global_regions = 0;
     for (const PrintingGroup &group : print.printing_plan()->groups)
         for (const PrintingLayerGroup &layer : group.layers)
@@ -362,7 +362,7 @@ TEST_CASE("Avoid-crossing resolves a sliced modifier boundary with an interior p
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, orchestrator, print);
     PrintingPlan &plan = print.mutable_printing_plan();
     const LayerRegionIsland *native_region = nullptr;
     uint32_t catalog = PRINTING_OBJECT_INSTANCE_ID_NONE;
@@ -507,7 +507,7 @@ TEST_CASE("Default travel with avoidance disabled equals explicit straight trave
         print.pipeline_progress().reset();
         Steps::StepExtrusionOrdering::clear(print);
         Steps::StepExtrusionOrdering::prepare(print);
-        Steps::StepExtrusionOrdering::run_step(orchestrator, print);
+        Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, orchestrator, print);
         {
             Slic3r::Test::TransitionPipeline::ScopedActivePlugins active({
                 "layer_extrusion_edit.transition_scope.default", "layer_extrusion_edit.entry_state.default",
@@ -792,7 +792,7 @@ void check_scene(const Scene scenario)
         Orchestrator &orchestrator = Orchestrator::instance();
         Steps::StepExtrusionOrdering::clear(print);
         Steps::StepExtrusionOrdering::prepare(print);
-        Steps::StepExtrusionOrdering::run_step(orchestrator, print);
+        Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, orchestrator, print);
         // Record the ordered source stream before any editor inserts travel geometry.
         std::ostringstream ordered;
         std::vector<Leaf> before;
@@ -965,7 +965,7 @@ TopRoutes top_oracle_routes(const bool avoid_top)
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, orchestrator, print);
     const PrintingPlan &plan = *print.printing_plan();
     std::vector<Leaf> leaves;
     for (const PrintingGroup &group : plan.groups)

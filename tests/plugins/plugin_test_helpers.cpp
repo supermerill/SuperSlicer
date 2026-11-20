@@ -14,7 +14,15 @@ option definitions are finalized, preserving its avoidance-provider default.
 They are then deactivated before FFF/SLA configuration caches are created, so
 unrelated tests can choose editor chains without inserting travel geometry.
 
+Direct plugin tests borrow the Print's current execution context, or own one
+until their synchronous dispatch finishes. ScopedPrintRun restores the previous
+thread binding before destroying any context it owns.
+
 Representative direct calls (branches are not a timeline):
+
+    run_pipeline_plugin()
+        |-- ScopedPrintRun() [find or create the Print context and bind it]
+        `-- Detail::run_pipeline_plugin() [dispatch through the validated table]
 
     plugin_test_startup_sets()
         `-- ensure_plugin_test_runtime_initialized()
@@ -73,6 +81,7 @@ Representative direct calls (branches are not a timeline):
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Steps/StepRunner.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Config/FFFPrintConfig.hpp"
@@ -174,6 +183,23 @@ Representative direct calls (branches are not a timeline):
 #include "plugins_cpp/Polyholes/Polyholes.hpp"
 
 namespace Slic3r::Test::Plugins {
+
+ScopedPrintRun::ScopedPrintRun(Orchestrator &host, Print &print)
+    : m_scope(host.enter_run([&]() -> Orchestrator::RunContext & {
+        if (Orchestrator::RunContext *existing = host.find_run_context(&print))
+            return *existing;
+        return m_local.emplace();
+    }(), &print))
+{}
+
+void run_pipeline_plugin(Orchestrator &host, Print &print, slicing_step_t step, Plugin &plugin, void *payload)
+{
+    const raw_pipeline_interface *table = plugin.pipeline_interface();
+    if (table == nullptr)
+        throw std::invalid_argument("The test plugin has no validated pipeline interface.");
+    const ScopedPrintRun scope(host, print);
+    Steps::Detail::run_pipeline_plugin(host, print, step, plugin, *table, payload);
+}
 // Borrow immutable startup identity sets after shared initialization; later test registrations are excluded and startup/allocation failures propagate.
 const PluginTestStartupSets &plugin_test_startup_sets();
 // Complete shared startup and borrow its saved report for the lower or upper signed-32-bit priority error.

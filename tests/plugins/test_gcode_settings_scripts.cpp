@@ -113,7 +113,7 @@ PrintingPlan &install_mixed_height_plan(Print &print)
 {
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
     return print.mutable_printing_plan();
 }
 
@@ -124,7 +124,7 @@ void prepare_mixed_height_gcode_plan(Print &print)
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, orchestrator, print);
 }
 
 // Find the by-layer group at print_z with two distinct source-layer heights;
@@ -177,7 +177,7 @@ TEST_CASE("Configured G-code scripts become typed global plan events",
     PrintingPlan &plan = print.mutable_printing_plan();
 
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
     REQUIRE(plan.events.before().child_count() == 1);
     REQUIRE(plan.events.after().child_count() == 1);
@@ -197,7 +197,7 @@ TEST_CASE("Configured G-code scripts become typed global plan events",
     config.option<ConfigOptionString>("start_gcode")->value.clear();
     config.option<ConfigOptionString>("end_gcode")->value.clear();
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
     CHECK_FALSE(plan.events.has_before());
     CHECK_FALSE(plan.events.has_after());
 }
@@ -232,7 +232,7 @@ TEST_CASE("Configured layer and filament scripts become scoped plan events",
     group.layers.back().tool_groups.back().extruder_id = 0;
 
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
     REQUIRE(group.events.before().child_count() == 1);
     const ExtrusionPropertyCustomGcode *first_before_layer =
@@ -317,7 +317,7 @@ TEST_CASE("Configured layer and filament scripts become scoped plan events",
     config.option<ConfigOptionStrings>("end_filament_gcode")->set(std::vector<std::string>{"", ""});
     config.option<ConfigOptionString>("end_gcode")->value.clear();
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
     CHECK_FALSE(group.events.has_before());
     CHECK_FALSE(group.layers[0].events.has_after());
     CHECK_FALSE(group.layers[1].events.has_before());
@@ -367,7 +367,7 @@ TEST_CASE("Between-object scripts select the requested side of the group move",
 
     config.option<ConfigOptionBool>("between_objects_gcode_before_move")->value = false;
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
     CHECK_FALSE(plan.groups[0].events.has_after());
     CHECK_FALSE(plan.groups[1].events.has_before());
     CHECK_FALSE(plan.groups[1].events.has_after());
@@ -397,7 +397,7 @@ TEST_CASE("Between-object scripts select the requested side of the group move",
 
     config.option<ConfigOptionBool>("between_objects_gcode_before_move")->value = true;
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
     REQUIRE(plan.groups[0].events.after().child_count() == 1);
     CHECK_FALSE(plan.groups[1].events.has_before());
     CHECK_FALSE(plan.groups[1].events.has_after());
@@ -435,7 +435,7 @@ TEST_CASE("Single-extruder multimaterial finalizes only the active logical tool"
     plan.groups.front().layers.front().tool_groups.back().extruder_id = 1;
 
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
     REQUIRE(plan.events.after().child_count() == 1);
     const ExtrusionEntity &event = plan.events.after().child(0);
@@ -495,7 +495,7 @@ TEST_CASE("Configured scripts use ordered plan tools and final layer state",
     Steps::StepExtrusionEdition::clear(print);
     Slic3r::Test::TransitionPipeline::run_layer_plugins(
         print, {Slic3r::Test::TransitionPipeline::TOOLCHANGE_PLUGIN});
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
     // Only producer-frozen values stay attached to their events; end_gcode
     // reads live layer state after these Z edits.
@@ -507,7 +507,7 @@ TEST_CASE("Configured scripts use ordered plan tools and final layer state",
     Orchestrator &orchestrator = Orchestrator::instance();
     orchestrator.reset_plugin_cancel();
     try {
-        Steps::StepGenerateGcode::run_step(orchestrator, print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, orchestrator, print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
 
@@ -618,14 +618,14 @@ TEST_CASE("Layer scripts report consumed filament",
     group.layers.back().tool_groups.back().extruder_id = 0;
 
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     Orchestrator &orchestrator = Orchestrator::instance();
     orchestrator.reset_plugin_cancel();
     try {
-        Steps::StepGenerateGcode::run_step(orchestrator, print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, orchestrator, print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
 
@@ -706,14 +706,14 @@ TEST_CASE("Scripts read per-filament extruded volume and weight",
                 15.f, 400.f));
 
         Steps::StepExtrusionEdition::clear(print);
-        Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+        Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
         const boost::filesystem::path output_path = temporary_gcode_path();
         remove_output_pair(output_path);
         Orchestrator &orchestrator = Orchestrator::instance();
         orchestrator.reset_plugin_cancel();
         try {
-            Steps::StepGenerateGcode::run_step(orchestrator, print, output_path.string());
+            Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, orchestrator, print, output_path.string());
             const std::string output = read_text_file(output_path);
             INFO(output);
 
@@ -891,7 +891,7 @@ TEST_CASE("Color-change producer uses its tool group's source height",
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
     publish_color_change_record(print, scale_i(0.8), 2);
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
     PrintingPlan &plan = print.mutable_printing_plan();
     PrintingLayerGroup *mixed_layer = find_mixed_height_layer(plan, scale_i(0.8));
     REQUIRE(mixed_layer != nullptr);
@@ -1282,14 +1282,14 @@ TEST_CASE("End script uses stable defaults when a plan has no layers",
     print.mutable_printing_plan();
 
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     Orchestrator &orchestrator = Orchestrator::instance();
     orchestrator.reset_plugin_cancel();
     try {
-        Steps::StepGenerateGcode::run_step(orchestrator, print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, orchestrator, print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
         CHECK(output == "G21\nG90\nM82\n; EMPTY_END L-1 Z0 M0 F0 P-1 N-1\n");

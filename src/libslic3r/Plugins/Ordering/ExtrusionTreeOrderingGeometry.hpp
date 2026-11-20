@@ -27,7 +27,7 @@ ordering can lock its flags.
 
 Example after choosing to reverse a MutableExtrusionEntity strand:
     if (atomic_strand(strand.readonly()) && strand.readonly().reversible())
-        ExtrusionTree::reverse_tree_keeping_loops(strand, run_ctx);
+        ExtrusionTree::reverse_tree_keeping_loops(strand, CancellationToken(run_ctx));
 */
 
 namespace slic3r_api { namespace Ordering { namespace TreeOrderingGeometry {

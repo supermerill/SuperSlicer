@@ -101,5 +101,52 @@ private:
 
 static_assert(std::is_trivially_copyable_v<PluginCall>);
 
+// Use this value in code shared by legacy callbacks that receive
+// plugin_run_context and pipeline callbacks that receive PluginCall.
+// Use PluginCall directly in code that only serves pipeline callbacks.
+// For example, a pipeline callback can call a shared helper with:
+//   ExtrusionTree::reverse_tree(entity, CancellationToken(call));
+// Use the token only while its borrowed context is valid. Do not retain it
+// beyond the callback that supplied the context.
+// A default token never requests cancellation.
+class CancellationToken
+{
+public:
+    // Make a token for work without a host context.
+    CancellationToken() noexcept = default;
+
+    // Borrow the legacy callback context. A null context never cancels.
+    explicit CancellationToken(const plugin_run_context *context) noexcept
+        : m_context(context), m_cancelled(check_legacy) {}
+
+    // Borrow the pipeline context without retaining the PluginCall wrapper.
+    explicit CancellationToken(PluginCall call) noexcept
+        : m_context(call.context()), m_cancelled(check_pipeline) {}
+
+    // Throw PluginCancelled if the borrowed execution has stopped; a default token never throws.
+    void throw_if_cancelled() const
+    {
+        if (m_cancelled != nullptr && m_cancelled(m_context))
+            throw PluginCancelled{};
+    }
+
+private:
+    // Check the legacy context with is_cancelled(), which uses its optional host callback.
+    static bool check_legacy(const void *context)
+    {
+        return is_cancelled(static_cast<const plugin_run_context *>(context));
+    }
+
+    // Read the host execution state with plugin_call_is_cancelled().
+    static bool check_pipeline(const void *context)
+    {
+        return plugin_call_is_cancelled(static_cast<const plugin_call_context *>(context)) != 0;
+    }
+
+    // Borrowed context passed to m_cancelled; a null check function never cancels.
+    const void *m_context = nullptr;
+    bool (*m_cancelled)(const void *) = nullptr;
+};
+
 } // namespace slic3r_api
 #endif

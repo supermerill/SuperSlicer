@@ -58,6 +58,7 @@
 
 #include "gcode_test_helpers.hpp"
 #include "plugin_e2e_test_helpers.hpp"
+#include "plugin_test_helpers.hpp"
 #include "support_grid_test_helpers.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
@@ -958,10 +959,11 @@ TEST_CASE("Foreign ordering is refused before its lifecycle only for atomic brid
         print.pipeline_progress().begin_step(STEP_ORDERING, "Ordering bridge test");
         if (bridged) {
             REQUIRE(measure_object(print.object(0)).atomic > 0);
-            CHECK_THROWS_WITH(Steps::StepExtrusionOrdering::run_step(host, print), Catch::Contains("atomic"));
+            CHECK_THROWS_WITH(Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, host, print),
+                              Catch::Contains("atomic"));
             CHECK(probe.setups == 0);CHECK(probe.runs == 0);
         } else {
-            REQUIRE_NOTHROW(Steps::StepExtrusionOrdering::run_step(host, print));
+            REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, host, print));
             CHECK(probe.setups > 0);CHECK(probe.runs > 0);
             REQUIRE_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_ORDERING));
         }

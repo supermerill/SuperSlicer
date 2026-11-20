@@ -167,6 +167,7 @@ void run_pre_sort(Print &print)
     ScopedActivePlugins active{PRE_SORT_PLUGIN};
     Orchestrator &orchestrator = Orchestrator::instance();
     orchestrator.reset_plugin_cancel();
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
     Steps::StepExtrusionOrdering::run_step(orchestrator, print);
     REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
 }

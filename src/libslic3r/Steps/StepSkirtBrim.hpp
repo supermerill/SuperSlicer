@@ -30,6 +30,7 @@ void clear(Print &print);
 void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error = nullptr);
 bool validate_post(const Print &print, std::string *error = nullptr);
+// Append skirt and brim to the borrowed Print, then normalize directions and rebuild its hull. A plugin stop throws before that final work.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 } // namespace Steps::StepSkirtBrim

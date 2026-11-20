@@ -21,8 +21,9 @@ Representative direct calls (branches are not a timeline):
         |-- print.apply()
         |-- print.validate() -> accept a tower with a positive object step, without exporting it
         |-- print.process()
-        |-- Steps::StepExtrusionOrdering::run_step()
-        |-- Steps::StepGenerateWipeTower::run_step()
+        |-- Test::Plugins::run_print_step() [bind the Print for each step]
+        |   |-- Steps::StepExtrusionOrdering::run_step()
+        |   `-- Steps::StepGenerateWipeTower::run_step()
         `-- check_wipes()
 */
 #include <catch2/catch.hpp>
@@ -545,7 +546,7 @@ TEST_CASE("Bambu plate metadata reads generated tower geometry", "[plugins][wipe
     Model model;
     build_instance_plan(print, model, false, false);
     const_cast<PrintObjectConfig &>(print.object(0).config()).wipe_tower_rotation_angle.value = 90.;
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     const ApiHost::GCodeExportDescription generated = ApiHost::copy_gcode_export_objects(reinterpret_cast<const print_handle *>(&print));
     REQUIRE(generated.wipe_tower.present);
     CHECK(generated.wipe_tower.area > 0.);
@@ -570,7 +571,7 @@ TEST_CASE("Wipe manager inserts transformed bands at collected incoming anchors"
     WipeActivation active;
     Print print;
     build_plan(print);
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->requests.size() == 3);
     REQUIRE(active.first->bands.size() == 3);
     CHECK(active.first->phases[0] == C_WIPE_TOWER_EDIT);
@@ -606,7 +607,7 @@ TEST_CASE("Wipe manager leaves disabled and unserved plans untouched", "[plugins
     Print print;
     build_plan(print, enabled);
     const ExtrusionEntity *retained = print.printing_plan()->groups[0].layers[0].tool_groups[0].extrusions[0].root.get();
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     CHECK(print.printing_plan()->object_instances.empty());
     CHECK(active.first->phases.empty());
     CHECK(print.printing_plan()->groups[0].layers[0].tool_groups[0].extrusions[0].root.get() == retained);
@@ -623,7 +624,7 @@ TEST_CASE("Wipe service priority and equal anchors retain band and insertion ord
     active.first->outgoing = true;
     Print print;
     build_plan(print);
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->bands.size() == 6);
     REQUIRE(active.second->bands.size() == 3);
     const double depth = 4. * Flow::new_from_width(0.6f, 0.4f, 0.2f, 1.f).spacing();
@@ -664,7 +665,7 @@ TEST_CASE("Global tower eligibility and an empty request list do not modify the 
             for (Printing::PrintingToolGroup &tool : layer.tool_groups)
                 tool.extruder_id = 0;
     }
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     CHECK(print.printing_plan()->object_instances.empty());
     CHECK(active.first->requests.empty());
     for (const Printing::PrintingLayerGroup &layer : print.printing_plan()->groups[0].layers)
@@ -680,7 +681,7 @@ TEST_CASE("Empty service output is not inserted and service errors retain their 
     build_plan(print);
     SECTION("empty roots") {
         active.first->empty = true;
-        Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+        Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
         CHECK(check_wipes(print) == 0);
         CHECK(active.first->bands.size() == 3);
     }
@@ -690,7 +691,7 @@ TEST_CASE("Empty service output is not inserted and service errors retain their 
         active.first->failure_phase = phase;
         Orchestrator &host = Orchestrator::instance();
         (void) host.consume_plugin_messages();
-        CHECK_THROWS_WITH(Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print),
+        CHECK_THROWS_WITH(Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print),
                          "WIPE_TOWER_WIPE stopped after plugin 'test.wipe.low' reported an error during run.");
         const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
         size_t errors = 0;
@@ -716,7 +717,7 @@ TEST_CASE("Manager brackets a two-part tool change with one speed save and resto
     build_plan(print);
     active.first->supplied_requests = true;
     active.first->supplied = {{1, {0, 0, 1, 0}, {0, 0, 0, 1}, 1, 1, 8.}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     const Printing::PrintingPlan &plan = *print.printing_plan();
     CHECK(count_plan_commands(plan, ExtrusionPropertySpecialCommand::Code::SAVE_AND_RESET_SPEED_RATIO) == 1);
     CHECK(count_plan_commands(plan, ExtrusionPropertySpecialCommand::Code::RESTORE_SPEED_RATIO) == 1);
@@ -746,7 +747,7 @@ TEST_CASE("Manager saves before the tool change of an incoming-only request", "[
     build_plan(print);
     active.first->supplied_requests = true;
     active.first->supplied = {{1, {0, 0, 1, 0}, {}, 1, 0, 8.}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     const Printing::PrintingPlan &plan = *print.printing_plan();
     CHECK(count_plan_commands(plan, ExtrusionPropertySpecialCommand::Code::SAVE_AND_RESET_SPEED_RATIO) == 1);
     CHECK(count_plan_commands(plan, ExtrusionPropertySpecialCommand::Code::RESTORE_SPEED_RATIO) == 1);
@@ -774,7 +775,7 @@ TEST_CASE("Manager brackets an outgoing-only unload with one speed save and rest
     build_plan(print);
     active.first->supplied_requests = true;
     active.first->supplied = {{1, {}, {0, 0, 0, 1}, 0, 1, 8.}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     const Printing::PrintingPlan &plan = *print.printing_plan();
     CHECK(count_plan_commands(plan, ExtrusionPropertySpecialCommand::Code::SAVE_AND_RESET_SPEED_RATIO) == 1);
     CHECK(count_plan_commands(plan, ExtrusionPropertySpecialCommand::Code::RESTORE_SPEED_RATIO) == 1);
@@ -801,7 +802,7 @@ TEST_CASE("Manager adds no speed command for empty service output", "[plugins][w
     active.first->empty = true;
     active.first->supplied_requests = true;
     active.first->supplied = {{1, {0, 0, 1, 0}, {0, 0, 0, 1}, 1, 1, 8.}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     const Printing::PrintingPlan &plan = *print.printing_plan();
     CHECK(count_plan_commands(plan, ExtrusionPropertySpecialCommand::Code::SAVE_AND_RESET_SPEED_RATIO) == 0);
     CHECK(count_plan_commands(plan, ExtrusionPropertySpecialCommand::Code::RESTORE_SPEED_RATIO) == 0);
@@ -820,7 +821,7 @@ TEST_CASE("Manager floats a supplied request above the tower top without mainten
     build_plan(print);
     active.first->supplied_requests = true;
     active.first->supplied = {{1, {0, 0, 1, 0}, {}, 1, 0, 8., 0}, {2, {}, {0, 1, 0, 1}, 0, 1, 8., 1}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     const Printing::PrintingPlan &plan = *print.printing_plan();
     const Printing::PrintingLayerGroup &lower = plan.groups[0].layers[0];
     const Printing::PrintingLayerGroup &upper = plan.groups[0].layers[1];
@@ -843,7 +844,7 @@ TEST_CASE("Wipe post-validation rejects malformed synthetic provenance and root 
     WipeActivation active;
     Print print;
     build_plan(print);
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(print.printing_plan()->object_instances.size() == 1);
     REQUIRE(print.printing_plan()->groups[0].layers[0].tool_groups[1].extrusions.size() == 3);
     Printing::PrintingExtrusion &wipe = print.mutable_printing_plan().groups[0].layers[0].tool_groups[1].extrusions[0];
@@ -912,7 +913,7 @@ TEST_CASE("Process settings distinguish synthetic wipes from missing real source
     WipeActivation active;
     Print print;
     build_plan(print);
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     slic3r_api::PrintingPlan plan = Test::GCode::printing_plan_view(print);
     slic3r_api::PrintingToolGroup tool = plan.group(0).layer_group(0).tool_group(1);
     const slic3r_api::PrintingExtrusion wipe = tool.extrusion(0);
@@ -987,8 +988,8 @@ TEST_CASE("Sliced two-extruder ordering reaches the wipe manager and full G-code
     }
     // Direct step calls have no export progress plan; the normal export initializes its own accounting below.
     print.pipeline_progress().reset();
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE_FALSE(active.first->requests.empty());
     CHECK(check_wipes(print) == active.first->requests.size());
     std::string error;
@@ -1042,7 +1043,7 @@ TEST_CASE("Parallel groups share one global tower with fused and stacked Z offse
     active.first->supplied_requests = true;
     active.first->supplied = {{1, {0, 0, 0, 0}, {}, 1, 0, 8.}, {2, {0, 1, 0, 0}, {}, 1, 0, 16.},
         {3, {1, 0, 0, 0}, {}, 1, 0, 8.}, {4, {1, 1, 0, 0}, {}, 1, 0, 80.}};
-    REQUIRE_NOTHROW(Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print));
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print));
     REQUIRE(active.first->bands.size() == 4);
     // Each lower-Z batch stacks above the previous tower top; the bands keep print order.
     const double zs[] = {0.2, 0.4, 0.6, 0.8};
@@ -1066,7 +1067,7 @@ TEST_CASE("Parallel groups share one global tower with fused and stacked Z offse
     Test::GCode::select_printing_plan_firmware(print, "gcode.firmware.marlin2");
     const boost::filesystem::path checkout = boost::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
     const std::string path = (checkout / "build" / "temp" / "wipe_tower_parallel.gcode").string();
-    REQUIRE_NOTHROW(Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, path));
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, path));
     const std::string gcode = Test::GCode::read_text_file(path);
     bool raised = false;
     bool returned = false;
@@ -1099,7 +1100,7 @@ TEST_CASE("Close source groups share a tower layer using their thinnest source h
     attach_source_layer(print, view.group(0).layer_group(1), 0.2);
     active.first->supplied_requests = true;
     active.first->supplied = {{1, {0, 0, 0, 0}, {}, 1, 0, 8.}, {2, {0, 1, 0, 0}, {}, 1, 0, 8.}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->bands.size() == 2);
     CHECK(active.first->bands[0].z == Approx(0.2));
     CHECK(active.first->bands[1].z == Approx(0.2));
@@ -1137,7 +1138,7 @@ TEST_CASE("Global tower maintenance spans the first layer through the last reque
     const_cast<DynamicPrintConfig &>(print.full_print_config()).set_deserialize_strict("first_layer_speed", "50%");
     active.first->supplied_requests = true;
     active.first->supplied.push_back({1, {0, 2, 1, 0}, {}, 1, 0, 8.});
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->bands.size() == 1);
     for (size_t l = 0; l < 4; ++l) {
         const Printing::PrintingLayerGroup &layer = print.printing_plan()->groups[0].layers[l];
@@ -1212,7 +1213,7 @@ TEST_CASE("Manager contour visits precede service edits and obey the toolchange 
         active.first->supplied_requests = true;
         no_requests = true;
     }
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->edit_tools.size() == 3);
     CHECK(active.first->edit_tools[0] == (forced ? std::vector<extruder_index_t>{1, 0} : std::vector<extruder_index_t>{0}));
     for (size_t l = 0; l < 2; ++l) {
@@ -1255,7 +1256,7 @@ TEST_CASE("Manager selects independently catalogued instance towers", "[plugins]
     active.first->supplied = separate ? std::vector<c_wipe_tower_request>{
         {1, {0, 1, 0, 0}, {}, 1, 0, 8.}, {2, {1, 1, 0, 0}, {}, 1, 0, 8.}} :
         std::vector<c_wipe_tower_request>{{1, {0, 1, 0, 0}, {}, 1, 0, 8.}, {2, {0, 1, 1, 0}, {}, 1, 0, 8.}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->bands.size() == 2);
     const uint32_t first_id = active.first->bands[0].catalog_id;
     const uint32_t second_id = active.first->bands[1].catalog_id;
@@ -1303,7 +1304,7 @@ TEST_CASE("Global and instance towers coexist without cataloguing unused towers"
     print.mutable_printing_plan().groups[0].layers[1].tool_groups[1].extrusions[0].printing_catalog_id = UINT32_MAX;
     active.first->supplied_requests = true;
     active.first->supplied = {{1, {0, 1, 0, 0}, {}, 1, 0, 8.}, {2, {0, 1, 1, 0}, {}, 1, 0, 8.}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->bands.size() == 2);
     const Printing::PrintingPlan &plan = *print.printing_plan();
     REQUIRE(plan.object_instances.size() == 4);
@@ -1353,7 +1354,7 @@ TEST_CASE("Tower choice at end anchors stays in the layer and supports global fa
     active.first->supplied_requests = true;
     active.first->supplied = incoming ? std::vector<c_wipe_tower_request>{{1, {0, 1, 0, 1}, {}, 1, 0, 8.}} :
         std::vector<c_wipe_tower_request>{{1, {}, {0, 1, tool, 1}, 0, 1, 8.}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     if (dropped) {
         CHECK(active.first->bands.empty());
         CHECK(print.printing_plan()->object_instances.size() == 2);
@@ -1385,7 +1386,7 @@ TEST_CASE("Manager sparse-layer skipping produces thicker bounded maintenance", 
     const_cast<DynamicPrintConfig &>(print.full_print_config()).set_deserialize_strict("max_layer_height", "75%,75%");
     active.first->supplied_requests = true;
     active.first->supplied = {{1, {0, 3, 0, 0}, {}, 1, 0, 8.}, {2, {0, 6, 0, 0}, {}, 1, 0, 8.}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->bands.size() == 2);
     CHECK(active.first->bands[0].height == Approx(0.3));
     CHECK(active.first->bands[1].height == Approx(0.3));
@@ -1415,7 +1416,7 @@ TEST_CASE("Manager removes unused forced contour visits above the last request",
     const ExtrusionEntity *retained = print.printing_plan()->groups[0].layers[1].tool_groups[0].extrusions[0].root.get();
     active.first->supplied_requests = true;
     active.first->supplied = {{1, {0, 0, 1, 0}, {}, 1, 0, 8.}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->edit_tools.size() == 3);
     CHECK(active.first->edit_tools[1].size() == 2);
     CHECK(print.printing_plan()->groups[0].layers[0].tool_groups.size() == 2);
@@ -1453,7 +1454,7 @@ TEST_CASE("Forced contour visits stop at the last original tool-change layer", "
         active.first->supplied_requests = true;
         active.first->supplied = {{1, {0, 3, 0, 0}, {}, 1, 0, 8.}};
     }
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->edit_tools.size() == 4);
     CHECK(active.first->edit_tools[0] == std::vector<extruder_index_t>{0, 1});
     CHECK(active.first->edit_tools[1] == std::vector<extruder_index_t>{1, 0});
@@ -1490,7 +1491,7 @@ TEST_CASE("Extended tower maintenance has optional tapered cone rings", "[plugin
     config.wipe_tower_cone_angle.value = cone ? 60. : 0.;
     active.first->supplied_requests = true;
     active.first->supplied = {{1, {0, 1, 1, 0}, {}, 1, 0, 300.}};
-    Steps::StepGenerateWipeTower::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->bands.size() == 1);
     CHECK(active.first->bands[0].y1 > 40.);
     double prior_ring_area = 0.;

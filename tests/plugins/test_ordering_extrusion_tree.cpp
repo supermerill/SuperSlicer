@@ -291,6 +291,7 @@ void run_tree_ordering(Print &print)
     ScopedActivePlugins active{TREE_ORDERING_PLUGIN};
     Orchestrator &orchestrator = Orchestrator::instance();
     orchestrator.reset_plugin_cancel();
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
     Steps::StepExtrusionOrdering::run_step(orchestrator, print);
     REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
 }
@@ -581,7 +582,7 @@ TEST_CASE("STEP_ORDERING precondition validates perimeter loop metadata",
 
         std::string thrown_message;
         try {
-            Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), fixture.print());
+            Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), fixture.print());
         } catch (const RuntimeError &error) {
             thrown_message = error.what();
         }

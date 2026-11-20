@@ -6,7 +6,6 @@
 
 #include "StepSkirtBrim.hpp"
 
-#include <atomic>
 #include <cassert>
 #include <memory>
 #include <vector>
@@ -22,6 +21,18 @@
 #include "libslic3r/Steps/StepPipeline.hpp"
 #include "libslic3r/Steps/StepRunner.hpp"
 
+/*
+Build first-layer adhesion geometry for the slicing pipeline. Plugins append
+skirt and brim to the caller's Print. Once all plugins succeed, the step
+normalizes path direction and updates the first-layer convex hull.
+
+  clear() [discard earlier skirt and brim]
+  run_step()
+    Select plugins from the Print configuration.
+    run_single_run_plugin() [append geometry and complete each plugin]
+    normalize_skirt_brim_direction() [align the completed paths]
+    rebuild_first_layer_convex_hull_after_skirt_brim() [include the new paths]
+*/
 namespace Slic3r::Steps::StepSkirtBrim {
 namespace {
 
@@ -72,22 +83,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
         needs per-object behavior can iterate print.objects() itself; this
         keeps global-vs-object brim decisions inside the generator.
         */
-        std::atomic_bool execution_error { false };
-        plugin_host_context host_context =
-            Detail::prepare_guarded_plugin_host_context(
-                orchestrator, STEP_SKIRT_BRIM, *plugin, print, execution_error);
-        host_context.object_count = print.objects().size();
-        plugin_run_context run_context =
-            orchestrator.prepare_plugin_run_context(STEP_SKIRT_BRIM, plugin, &host_context);
-        run_context.data = &payload;
-
-        plugin->setup(run_context, 1);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_SKIRT_BRIM, *plugin, execution_error, "setup");
-        plugin->setup_run(run_context);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_SKIRT_BRIM, *plugin, execution_error, "setup_run");
-        plugin->run(run_context);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_SKIRT_BRIM, *plugin, execution_error, "run");
-        print.pipeline_progress().complete_plugin(STEP_SKIRT_BRIM, plugin->get_id());
+        Detail::run_single_run_plugin(orchestrator, print, STEP_SKIRT_BRIM, *plugin, &payload);
     }
 
     ApiInternal::PrintAccess::normalize_skirt_brim_direction(print);

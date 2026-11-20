@@ -27,6 +27,8 @@ void clear(Print &print);
 void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error = nullptr);
 bool validate_post(const Print &print, std::string *error = nullptr);
+// Order the borrowed Print's extrusion plan, then lock its trees and validate the result.
+// Reject incompatible providers before running them; propagate a stop before locking.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 } // namespace Steps::StepExtrusionOrdering

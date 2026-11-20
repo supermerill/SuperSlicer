@@ -224,7 +224,7 @@ void prepare_child_for_entry(storage_handle *storage,
         TreeOrderingGeometry::disable_rotation_recursively(child, run_ctx);
     } else if (candidate.reverse_before_printing) {
         throw_if_cancelled(run_ctx);
-        ExtrusionTree::reverse_tree_keeping_loops(child, run_ctx);
+        ExtrusionTree::reverse_tree_keeping_loops(child, CancellationToken(run_ctx));
     }
 }
 

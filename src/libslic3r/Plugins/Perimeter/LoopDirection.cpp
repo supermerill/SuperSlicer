@@ -193,7 +193,7 @@ void orient_loops(MutableExtrusionEntity entity, const Directions &directions, c
         if (directions.reverse_all || (directions.reverse_overhangs && has_overhang_path(view)))
             want_ccw = !want_ccw;
         if (is_counter_clockwise(view.collect_points()) != want_ccw)
-            ExtrusionTree::reverse_tree(entity, run_ctx);
+            ExtrusionTree::reverse_tree(entity, CancellationToken(run_ctx));
         forbid_reversal(entity);
         return;
     }

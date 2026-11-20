@@ -1380,7 +1380,7 @@ TEST_CASE("PrintingPlan object instance ids remain stable after plan reordering"
 
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
     REQUIRE(print.printing_plan() != nullptr);
     REQUIRE(print.printing_plan()->object_instances.size() == 4);
 }
@@ -1869,7 +1869,7 @@ TEST_CASE("STEP_EXTRUSION_EDIT rebuilds scope events in plugin priority order",
     CHECK_FALSE(plan.groups.front().layers.front().tool_groups.front().events.has_after());
 
     ScopedActivePlugins active({g_second_plan_event_editor.id, g_first_plan_event_editor.id});
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
     CHECK(g_first_plan_event_editor.payload_valid.load());
     CHECK(g_second_plan_event_editor.payload_valid.load());
@@ -1884,7 +1884,7 @@ TEST_CASE("STEP_EXTRUSION_EDIT rebuilds scope events in plugin priority order",
     // A repeated pipeline execution rebuilds the same ordered sequences. It
     // must not retain the two events produced by the previous execution.
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
     CHECK(g_first_plan_event_editor.run_count.load() == 2);
     CHECK(g_second_plan_event_editor.run_count.load() == 2);
     CHECK(plan.events.before().child_count() == 2);
@@ -1930,7 +1930,7 @@ TEST_CASE("Default plan builder clones and instance-shifts stationary deposits",
     root.append(std::move(deposit));
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
     REQUIRE(print.printing_plan() != nullptr);
     REQUIRE(print.printing_plan()->groups.size() == 1);
     const PrintingGroup &group = print.printing_plan()->groups.front();
@@ -2051,7 +2051,7 @@ TEST_CASE("Default plan builder publishes generic command properties and shifted
         root->append(std::move(command));
         Steps::StepExtrusionOrdering::clear(print);
         Steps::StepExtrusionOrdering::prepare(print);
-        Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+        Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
         REQUIRE(print.printing_plan() != nullptr);
         REQUIRE(print.printing_plan()->groups.size() == 1);
         const PrintingGroup &group = print.printing_plan()->groups.front();
@@ -2142,7 +2142,7 @@ TEST_CASE("STEP_ORDERING locks unvisited trees and all event scopes only at its 
         }
         REQUIRE(source->child(0).can_reverse());
         REQUIRE(event_nodes.front()->can_sort());
-        Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+        Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
         const auto check = [&](const auto &self, const ExtrusionEntity &node, const ExtrusionEntity &before,
                                const bool same_handles, const bool new_scope_root) -> void {
             if (same_handles) CHECK(std::find(handles.begin(), handles.end(), &node) != handles.end());
@@ -2229,7 +2229,7 @@ TEST_CASE("Ordering providers reverse authorized composed units with fixed paths
                 reinterpret_cast<extrusion_entity_handle *>(tool.extrusions[0].root.get())));
             entry.entry = {0, 0};
             entry.exit = {10, 0};
-            Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+            Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
             outer = std::move(tool.extrusions[0].root);
         }
         REQUIRE(outer->child_count() == 1);
@@ -2263,7 +2263,7 @@ TEST_CASE("Ordering finalization waits for the last plugin and never hides a plu
         PrintingPlan &plan = print.mutable_printing_plan();
         plan.events.append_before(ExtrusionEntity(true));
         std::string error;
-        try { Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print); }
+        try { Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print); }
         catch (const std::exception &exception) { error = exception.what(); }
         const auto messages = Orchestrator::instance().consume_plugin_messages();
         CHECK(g_ordering_boundary_probe.run_count == 1);
@@ -2319,7 +2319,7 @@ TEST_CASE("STEP_ORDERING post validation diagnoses remaining permissions at exac
         nodes.emplace_back(&scope.first->append_before(event), scope.second + ".events.before.child[0]");
         nodes.emplace_back(&scope.first->append_after(event), scope.second + ".events.after.child[0]");
     }
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
     for (const auto &node : nodes) {
         for (const std::string permission : {"can_sort", "can_reverse", "can_rotate"}) {
             CAPTURE(node.second, permission);
@@ -2481,7 +2481,7 @@ TEST_CASE("STEP_ORDERING runs default plugin chain on a shared PrintingPlan", "[
     CHECK(Steps::get_exclusive_steps().find(STEP_ORDERING) == Steps::get_exclusive_steps().end());
 
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, orchestrator, print);
 
     REQUIRE(print.printing_plan() != nullptr);
     CHECK(print.printing_plan()->groups.size() == 1);
@@ -2535,7 +2535,7 @@ TEST_CASE("STEP_ORDERING includes print-level auxiliary layers", "[printing][pla
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, orchestrator, print);
 
     REQUIRE(print.printing_plan() != nullptr);
     REQUIRE(print.printing_plan()->groups.size() == 1);

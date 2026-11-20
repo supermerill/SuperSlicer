@@ -42,6 +42,13 @@ Finalize is called once for every returned session. Print cancellation takes
 precedence over local failure and external stop. Only success or a normal
 skip advances progress, after the session and its execution storage are gone.
 
+For a legacy plugin that works once on an entire print, call
+run_single_run_plugin(orchestrator, print, step, plugin, &payload).
+Use it for chains whose three phases share one payload and whose progress
+advances immediately after each successful plugin. STEP_GCODE does not use it
+because it completes plugins after publishing plan facts. STEP_WIPETOWER
+selects a manager instead of running a chain.
+
 Operation notes:
 - run_object_step_plugin
 - Plugin::setup: prepare one execution
@@ -239,6 +246,30 @@ inline void throw_if_plugin_stopped(Orchestrator &orchestrator,
     default:
         throw PluginStopped(prefix + "a stop was requested.");
     }
+}
+
+// Run the three legacy phases once with borrowed data, checking for a stop after
+// each phase. Only STEP_SKIRT_BRIM sets host_context.object_count; other
+// steps leave it unset.
+// Complete progress only after all phases succeed.
+inline void run_single_run_plugin(Orchestrator &orchestrator, Print &print, slicing_step_t step,
+                                  Plugin &plugin, void *payload)
+{
+    std::atomic_bool execution_error{false};
+    plugin_host_context host_context =
+        prepare_guarded_plugin_host_context(orchestrator, step, plugin, print, execution_error);
+    if (step == STEP_SKIRT_BRIM)
+        host_context.object_count = print.objects().size();
+    plugin_run_context run_context = orchestrator.prepare_plugin_run_context(step, &plugin, &host_context);
+    run_context.data = payload;
+    // Prepare one execution for the entire print, not one per object.
+    plugin.setup(run_context, 1);
+    throw_if_plugin_stopped(orchestrator, print, step, plugin, execution_error, "setup");
+    plugin.setup_run(run_context);
+    throw_if_plugin_stopped(orchestrator, print, step, plugin, execution_error, "setup_run");
+    plugin.run(run_context);
+    throw_if_plugin_stopped(orchestrator, print, step, plugin, execution_error, "run");
+    print.pipeline_progress().complete_plugin(step, plugin.get_id());
 }
 
 // Borrow this Print's run context, table and payload for one synchronous

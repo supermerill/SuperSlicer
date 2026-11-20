@@ -51,6 +51,7 @@ Closed paths and return-to-seam settings share the same continuity and phase che
 */
 
 #include "layer_extrusion_edit_transition_test_helpers.hpp"
+#include "plugin_test_helpers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -532,7 +533,7 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
     print.pipeline_progress().reset();
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
     PrintingPlan &plan = print.mutable_printing_plan();
     const slic3r_api::ConstPrintingPlan original_plan(reinterpret_cast<const printing_plan_handle *>(&plan));
     const LayerRegionIsland *region = nullptr;
@@ -894,7 +895,7 @@ TEST_CASE("Wipe-only-crossing matches the core decision on sliced masks",
     print.pipeline_progress().reset();
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
     PrintingPlan &plan = print.mutable_printing_plan();
     const LayerRegionIsland *region = nullptr;
     uint32_t catalog = PRINTING_OBJECT_INSTANCE_ID_NONE;
@@ -961,7 +962,7 @@ TEST_CASE("Wipe crossing distinguishes inset radii tools instances and global sk
     print.pipeline_progress().reset();
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
     PrintingPlan &plan = print.mutable_printing_plan();
     const slic3r_api::ConstPrintingPlan plan_view(reinterpret_cast<const printing_plan_handle *>(&plan));
     const LayerRegionIsland *region = nullptr;

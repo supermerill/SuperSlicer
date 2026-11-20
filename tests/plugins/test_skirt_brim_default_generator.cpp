@@ -102,7 +102,8 @@ centers can lie inside a hole while bead width overlaps its edge.
     |   |-- restrict active plugins to slicing and the default adhesion plugins
     |   |-- StepLayerHeightGeneration::run_step()
     |   |-- StepSlicing::run_step()
-    |   |-- StepSkirtBrim::run_step()
+    |   |-- Test::Plugins::run_print_step() [bind the Print's context]
+    |   |   `-- StepSkirtBrim::run_step()
     |   `-- check reported plugin messages; restore the active selection on return
     `-- inspect published data after the runner returns, according to the scenario
         |-- object_brim_auxiliary_layers() selects layers by their adhesion tag
@@ -400,7 +401,7 @@ void run_prepared_print_until_skirt_brim(PreparedBrimPrint &prepared,
     Steps::StepLayerHeightGeneration::run_step(orchestrator, prepared.print);
     Steps::StepSlicing::run_step(orchestrator, prepared.print);
     (void) orchestrator.consume_plugin_messages();
-    Steps::StepSkirtBrim::run_step(orchestrator, prepared.print);
+    Test::Plugins::run_print_step(Steps::StepSkirtBrim::run_step, orchestrator, prepared.print);
     for (const Orchestrator::PluginMessage &message : orchestrator.consume_plugin_messages()) {
         INFO("Plugin " << message.plugin_id << " reported: " << message.message);
         CHECK(message.level != Orchestrator::PluginMessageLevel::Error);
@@ -857,7 +858,7 @@ TEST_CASE("Global brim patches retain instance ownership and ordered preview geo
         CHECK(unscaled(box.max.x()) < (index == 0 ? 45. : 105.));
     }
     object.mutable_auxiliary_layers().front()->get_or_add_property<LayerInstanceProperty>().object_instance_idx = 2;
-    CHECK_THROWS(Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), prepared.print));
+    CHECK_THROWS(Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), prepared.print));
     bool reported_owner_error = false;
     for (const Orchestrator::PluginMessage &message : Orchestrator::instance().consume_plugin_messages())
         reported_owner_error = reported_owner_error || message.message.find("Auxiliary layer owner instance index") != std::string::npos;
@@ -1409,7 +1410,7 @@ TEST_CASE("Local skirt many copy timing", "[.][skirt-local-cost]")
         for (size_t round = 0; round < 1; ++round) {
             Steps::StepSkirtBrim::clear(prepared.print);
             const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-            Steps::StepSkirtBrim::run_step(Orchestrator::instance(), prepared.print);
+            Test::Plugins::run_print_step(Steps::StepSkirtBrim::run_step, Orchestrator::instance(), prepared.print);
             const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
             REQUIRE(prepared.print.object(0).instances().size() == copies);
             REQUIRE_FALSE(prepared.print.object(0).skirt().empty());
@@ -1443,6 +1444,7 @@ TEST_CASE("STEP_SKIRT_BRIM stops immediately when a plugin reports an error",
             failing_skirt_brim_plugin().set_phase(test_case.phase);
             ScopedActivePlugins active({FAILING_SKIRT_BRIM_PLUGIN});
             Print print;
+            const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
 
             try {
                 Steps::StepSkirtBrim::run_step(orchestrator, print);

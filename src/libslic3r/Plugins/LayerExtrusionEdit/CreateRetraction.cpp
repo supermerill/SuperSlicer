@@ -12,6 +12,16 @@ This module resolves the retraction settings at those boundaries and appends
 firmware-neutral E-axis requests to the existing ordered phases. Local scope
 pairs use their owner views directly. Only layer-edge values are copied into a
 small scalar cache so parallel workers never inspect or mutate another layer.
+
+    CreateRetraction::setup_run_impl() / run_impl()
+        `-- boundary_state() [summarize the first or last side of a scope]
+    CreateTerminalRetraction::run_impl()
+        |-- boundary_state() [read the final scope]
+        `-- append_terminal_retraction() [add the final request to the plan]
+    boundary_state()
+        |-- scope_endpoint() [find the first or last geometric leaf]
+        |   `-- find_first_geometry() / find_last_geometry()
+        `-- normal_retract_target() [read the printer or region setting if requested]
 */
 
 #include "CreateRetraction.hpp"
@@ -31,6 +41,7 @@ small scalar cache so parallel workers never inspect or mutate another layer.
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingEntityPropertyTraversal.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
@@ -170,41 +181,50 @@ std::optional<raw_extrusion_role> first_content_role(
     const ExtrusionScope::OrderedExtrusionScope &scope,
     const plugin_run_context *run_ctx);
 
-/* Resolve the first geometric leaf, optionally starting with entity resolved. */
+// Copy the first geometric endpoint and return whether one was found, optionally starting with the entity's state already resolved.
+// Deposits have no interior probe.
+// The token throws PluginCancelled on a stop; Z overflow also throws.
 bool find_first_geometry(MutableExtrusionEntity entity, coord_t print_z,
                          const EffectiveState &parent,
                          GeometricEndpoint &endpoint,
                          bool entity_already_resolved,
-                         const plugin_run_context *run_ctx);
+                         CancellationToken cancel);
 
-/* Resolve the last geometric leaf, optionally starting with entity resolved. */
+// Copy the last geometric endpoint and return whether one was found, optionally starting with the entity's state already resolved.
+// Deposits have no interior probe.
+// The token throws PluginCancelled on a stop; Z overflow also throws.
 bool find_last_geometry(MutableExtrusionEntity entity, coord_t print_z,
                         const EffectiveState &parent,
                         GeometricEndpoint &endpoint,
                         bool entity_already_resolved,
-                        const plugin_run_context *run_ctx);
+                        CancellationToken cancel);
 
-/* Resolve one scope endpoint while retaining only its effective leaf state. */
+// Find the requested scope endpoint and its effective leaf state. Throw if there
+// is no printable geometry or the token signals a stop with PluginCancelled.
 GeometricEndpoint scope_endpoint(const ScopeEntity &scope,
                                  const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
                                  bool first,
-                                 const plugin_run_context *run_ctx);
+                                 CancellationToken cancel);
 
-/* Read the source-region override for the normal retraction target. */
+// Use the source-region override when enabled or the printer value when no
+// override applies. For an unmatched deposit, use the island's first region.
+// Throw for unresolved ordinary geometry or PluginCancelled
+// when the token signals a stop.
 double normal_retract_target(const Config &print_config,
                              const PrintingPlan &plan,
                              const ScopeEntity &source,
                              const GeometricEndpoint &endpoint,
-                             const plugin_run_context *run_ctx);
+                             CancellationToken cancel);
 
-/* Convert a scope side into the scalar decision format. */
+// Copy the chosen side's position, modifiers and tool and optionally resolve
+// its retraction target. Propagate lookup failures and PluginCancelled from the token.
 BoundaryState boundary_state(const ScopeEntity &scope,
                              const Config &print_config,
                              const PrintingPlan &plan,
                              const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
                              bool first,
                              bool resolve_normal_target,
-                             const plugin_run_context *run_ctx);
+                             CancellationToken cancel);
 
 /* Return the direct XY gap used by retract_before_travel. */
 double planar_gap_mm(const BoundaryState &source,
@@ -242,11 +262,13 @@ uint32_t scope_count(PrintingLayerGroup &layer,
                      const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
                      const plugin_run_context *run_ctx);
 
-/* Append the end-of-print Retract event to the plan after sequence. */
+// Append an end-of-print Retract event to the plan's trailing events. Append
+// nothing for null storage or a non-positive target. Throw if insertion fails
+// or if the token signals a stop with PluginCancelled.
 void append_terminal_retraction(storage_handle *storage,
                                 PrintingPlan &plan,
                                 double target,
-                                const plugin_run_context *run_ctx);
+                                CancellationToken cancel);
 
 /* Parallel provider that writes retraction operations around scope pairs. */
 class CreateRetraction final : public PluginBase
@@ -402,14 +424,13 @@ std::optional<raw_extrusion_role> first_content_role(
     return result;
 }
 
-// Resolve borrowed geometry in forward order and copy its endpoint and modifier; deposits have no interior probe, and cancellation or Z overflow throws without mutation.
 bool find_first_geometry(MutableExtrusionEntity entity, const coord_t print_z,
                          const EffectiveState &parent,
                          GeometricEndpoint &endpoint,
                          const bool entity_already_resolved,
-                         const plugin_run_context *run_ctx)
+                         CancellationToken cancel)
 {
-    throw_if_cancelled(run_ctx);
+    cancel.throw_if_cancelled();
     const EffectiveState state = entity_already_resolved ?
         parent : resolved_state(entity.readonly(), parent);
     ExtrusionScope::LeafEndpoints endpoints;
@@ -429,22 +450,21 @@ bool find_first_geometry(MutableExtrusionEntity entity, const coord_t print_z,
         return true;
     }
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        cancel.throw_if_cancelled();
         if (find_first_geometry(entity.child_mutable(child_idx), print_z,
-                                state, endpoint, false, run_ctx))
+                                state, endpoint, false, cancel))
             return true;
     }
     return false;
 }
 
-// Resolve borrowed geometry backwards and copy its endpoint and modifier; deposits have no interior probe, and cancellation or Z overflow throws without mutation.
 bool find_last_geometry(MutableExtrusionEntity entity, const coord_t print_z,
                         const EffectiveState &parent,
                         GeometricEndpoint &endpoint,
                         const bool entity_already_resolved,
-                        const plugin_run_context *run_ctx)
+                        CancellationToken cancel)
 {
-    throw_if_cancelled(run_ctx);
+    cancel.throw_if_cancelled();
     const EffectiveState state = entity_already_resolved ?
         parent : resolved_state(entity.readonly(), parent);
     ExtrusionScope::LeafEndpoints endpoints;
@@ -464,9 +484,9 @@ bool find_last_geometry(MutableExtrusionEntity entity, const coord_t print_z,
         return true;
     }
     for (uint32_t child_idx = entity.child_count(); child_idx > 0; --child_idx) {
-        throw_if_cancelled(run_ctx);
+        cancel.throw_if_cancelled();
         if (find_last_geometry(entity.child_mutable(child_idx - 1), print_z,
-                               state, endpoint, false, run_ctx))
+                               state, endpoint, false, cancel))
             return true;
     }
     return false;
@@ -476,9 +496,9 @@ GeometricEndpoint scope_endpoint(
     const ScopeEntity &scope,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
     const bool first,
-    const plugin_run_context *run_ctx)
+    CancellationToken cancel)
 {
-    throw_if_cancelled(run_ctx);
+    cancel.throw_if_cancelled();
     const ExtrusionScope::OrderedExtrusionScope ordered(scope.entity, key);
     const EffectiveState scope_state = traversal_state(scope.effective_properties);
     MutableExtrusionEntity content = ordered.content();
@@ -486,22 +506,21 @@ GeometricEndpoint scope_endpoint(
     GeometricEndpoint endpoint;
     const bool found = first ?
         find_first_geometry(content, scope.layer_group.print_z(), scope_state,
-                            endpoint, content_is_scope, run_ctx) :
+                            endpoint, content_is_scope, cancel) :
         find_last_geometry(content, scope.layer_group.print_z(), scope_state,
-                           endpoint, content_is_scope, run_ctx);
+                           endpoint, content_is_scope, cancel);
     if (!found)
         throw std::runtime_error("A prepared retraction scope has no printable geometry.");
     return endpoint;
 }
 
-// Read borrowed regional settings at the source point, using the island's first region for unmatched deposits; return printer defaults when disabled, and throw for cancellation or unresolved ordinary geometry.
 double normal_retract_target(const Config &print_config,
                              const PrintingPlan &plan,
                              const ScopeEntity &source,
                              const GeometricEndpoint &endpoint,
-                             const plugin_run_context *run_ctx)
+                             CancellationToken cancel)
 {
-    throw_if_cancelled(run_ctx);
+    cancel.throw_if_cancelled();
     const extruder_index_t extruder_id = source.tool_group.extruder_id();
     const double printer_target = print_config.vector_float_or_default(
         "retract_length", extruder_id, 0.0);
@@ -516,7 +535,7 @@ double normal_retract_target(const Config &print_config,
     };
     RegionSettingsPointResult lookup = RegionSettings::lookup_at_point(
         region_island, k_retraction_region_keys, lookup_point);
-    throw_if_cancelled(run_ctx);
+    cancel.throw_if_cancelled();
     if (!lookup.found() && endpoint.has_interior_point) {
         lookup_point = c_point{
             endpoint.interior_point.x - shift.x,
@@ -524,7 +543,7 @@ double normal_retract_target(const Config &print_config,
         };
         lookup = RegionSettings::lookup_at_point(
             region_island, k_retraction_region_keys, lookup_point);
-        throw_if_cancelled(run_ctx);
+        cancel.throw_if_cancelled();
     }
     if (!lookup.found() && endpoint.leaf.is_deposit()) {
         const Config config = region_island.region(0).print_region().config();
@@ -544,10 +563,10 @@ BoundaryState boundary_state(
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
     const bool first,
     const bool resolve_normal_target,
-    const plugin_run_context *run_ctx)
+    CancellationToken cancel)
 {
-    throw_if_cancelled(run_ctx);
-    const GeometricEndpoint endpoint = scope_endpoint(scope, key, first, run_ctx);
+    cancel.throw_if_cancelled();
+    const GeometricEndpoint endpoint = scope_endpoint(scope, key, first, cancel);
     BoundaryState state;
     state.valid = true;
     state.position = endpoint.position;
@@ -555,7 +574,7 @@ BoundaryState boundary_state(
     state.extruder_id = scope.tool_group.extruder_id();
     if (resolve_normal_target)
         state.normal_retract_target = normal_retract_target(
-            print_config, plan, scope, endpoint, run_ctx);
+            print_config, plan, scope, endpoint, cancel);
     return state;
 }
 
@@ -706,18 +725,18 @@ uint32_t scope_count(
 void append_terminal_retraction(storage_handle *storage,
                                 PrintingPlan &plan,
                                 const double target,
-                                const plugin_run_context *run_ctx)
+                                CancellationToken cancel)
 {
-    throw_if_cancelled(run_ctx);
+    cancel.throw_if_cancelled();
     if (storage == nullptr || target <= 0.0)
         return;
     StoredExtrusionEntity event(storage);
     event.set_can_rotate(false);
-    throw_if_cancelled(run_ctx);
+    cancel.throw_if_cancelled();
     set_event_attributes(event.mutable_view(), RAW_EXTRUSION_ROLE_RETRACT);
-    throw_if_cancelled(run_ctx);
+    cancel.throw_if_cancelled();
     event.get_or_add(EPropertyExtrusionAxis::key).retract_to(target, false);
-    throw_if_cancelled(run_ctx);
+    cancel.throw_if_cancelled();
     if (!plan.events().append_after_move(event.mutable_view()).valid())
         throw std::runtime_error("Unable to append the terminal retraction event.");
 }
@@ -893,14 +912,14 @@ void CreateRetraction::setup_run_impl(const plugin_run_context *run_ctx) const
             throw_if_cancelled(run_ctx);
             if (previous == nullptr && next != nullptr) {
                 summary.first = boundary_state(
-                    *next, print_config, plan, m_scope_property, true, false, run_ctx);
+                    *next, print_config, plan, m_scope_property, true, false, CancellationToken(run_ctx));
                 summary.first_incoming_toolchange = printing_extrusion_scope_has_flag(
                     *next->property,
                     PRINTING_EXTRUSION_SCOPE_INCOMING_TOOLCHANGE);
             }
             if (previous != nullptr && next == nullptr) {
                 summary.last = boundary_state(
-                    *previous, print_config, plan, m_scope_property, false, true, run_ctx);
+                    *previous, print_config, plan, m_scope_property, false, true, CancellationToken(run_ctx));
                 summary.last_outgoing_toolchange = printing_extrusion_scope_has_flag(
                     *previous->property,
                     PRINTING_EXTRUSION_SCOPE_OUTGOING_TOOLCHANGE);
@@ -949,7 +968,7 @@ void CreateRetraction::run_impl(const plugin_run_context *run_ctx) const
                         throw std::runtime_error(
                             "Inter-layer scopes disagree about their tool-change transition.");
                     const BoundaryState target = boundary_state(
-                        *next, print_config, plan, m_scope_property, true, false, run_ctx);
+                        *next, print_config, plan, m_scope_property, true, false, CancellationToken(run_ctx));
                     const RetractionDecision decision = decide_boundary(
                         print_config, preceding->last, target, true,
                         incoming_toolchange);
@@ -971,9 +990,9 @@ void CreateRetraction::run_impl(const plugin_run_context *run_ctx) const
                         "Adjacent scopes disagree about their retraction transition.");
                 if (outgoing_transition) {
                     const BoundaryState source = boundary_state(
-                        *previous, print_config, plan, m_scope_property, false, true, run_ctx);
+                        *previous, print_config, plan, m_scope_property, false, true, CancellationToken(run_ctx));
                     const BoundaryState target = boundary_state(
-                        *next, print_config, plan, m_scope_property, true, false, run_ctx);
+                        *next, print_config, plan, m_scope_property, true, false, CancellationToken(run_ctx));
                     const RetractionDecision decision = decide_boundary(
                         print_config, source, target, false,
                         boundary_toolchange(*previous->property, *next->property));
@@ -992,7 +1011,7 @@ void CreateRetraction::run_impl(const plugin_run_context *run_ctx) const
                     throw std::runtime_error(
                         "Inter-layer scopes disagree about their tool-change transition.");
                 const BoundaryState source = boundary_state(
-                    *previous, print_config, plan, m_scope_property, false, true, run_ctx);
+                    *previous, print_config, plan, m_scope_property, false, true, CancellationToken(run_ctx));
                 const RetractionDecision decision = decide_boundary(
                     print_config, source, following->first, true,
                     outgoing_toolchange);
@@ -1097,11 +1116,11 @@ void CreateTerminalRetraction::run_impl(
                             "The PrintingPlan contains several terminal extrusion scopes.");
                     found_terminal = true;
                     const BoundaryState source = boundary_state(
-                        *next, print_config, plan, m_scope_property, false, true, run_ctx);
+                        *next, print_config, plan, m_scope_property, false, true, CancellationToken(run_ctx));
                     if (source.modifier.disable_retraction == 0)
                         append_terminal_retraction(
                             run_ctx->plugin_storage, plan,
-                            source.normal_retract_target, run_ctx);
+                            source.normal_retract_target, CancellationToken(run_ctx));
                 },
                 MatchingEntityDescendants::Skip);
             throw_if_cancelled(run_ctx);

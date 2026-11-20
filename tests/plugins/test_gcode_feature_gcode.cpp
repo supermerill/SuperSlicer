@@ -111,7 +111,7 @@ TEST_CASE("Feature G-code counts stationary deposit role transitions",
     append_path_extrusion(tool, make_firmware_path(
         ArcPolyline(Points{Point(scale_i(3.0), 0), Point(scale_i(4.0), 0)}), 20.f, 400.f));
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
     CHECK(tool.extrusions[0].root->get_property<ExtrusionPropertyCustomGcode>() == nullptr);
     const ExtrusionEntity &first = *tool.extrusions[1].root;
     const ExtrusionPropertyCustomGcode *first_script = first.get_property<ExtrusionPropertyCustomGcode>();
@@ -213,7 +213,7 @@ TEST_CASE("Feature G-code follows explicit role transitions without duplicating 
             15.f, 400.f, -1.f, -1.f, -1.f, ExtrusionRole::InternalInfill));
 
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
     const ExtrusionEntity &first_root = *first_tool.extrusions[0].root;
     const ExtrusionPropertyCustomGcode *first_property =
@@ -256,7 +256,7 @@ TEST_CASE("Feature G-code follows explicit role transitions without duplicating 
     // The custom travel remains in the preserved second child and the feature
     // event remains the first child of exactly one ordered wrapper.
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
     CHECK(first_root.child_count() == 0);
     REQUIRE(travel_root.child_count() == 2);
     CHECK(travel_root.child(0).child_count() == 0);
@@ -285,7 +285,7 @@ TEST_CASE("Feature G-code follows explicit role transitions without duplicating 
 
     config.option<ConfigOptionString>("feature_gcode")->value.clear();
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
     CHECK(first_root.get_property<ExtrusionPropertyCustomGcode>() == nullptr);
     CHECK(travel_root.child_count() == 0);
     const ExtrusionPropertyCustomGcode *cleaned_travel_property =
@@ -327,7 +327,7 @@ TEST_CASE("Feature G-code validates and normalizes rich extrusion roles",
         std::unique_ptr<Print> print = prepare_role(
             RAW_EXTRUSION_ROLE_PERIMETER | RAW_EXTRUSION_ROLE_SOLID);
         Steps::StepExtrusionEdition::clear(*print);
-        Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), *print);
+        Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), *print);
         const ExtrusionEntity &root =
             *print->mutable_printing_plan().groups.front().layers.front().tool_groups.front().extrusions.front().root;
         const ExtrusionPropertyCustomGcode *property =
@@ -340,6 +340,7 @@ TEST_CASE("Feature G-code validates and normalizes rich extrusion roles",
         std::unique_ptr<Print> print = prepare_role(
             RAW_EXTRUSION_ROLE_PERIMETER | RAW_EXTRUSION_ROLE_INFILL);
         Orchestrator &orchestrator = Orchestrator::instance();
+        const Test::Plugins::ScopedPrintRun scope(orchestrator, *print);
         orchestrator.reset_plugin_cancel();
         (void)orchestrator.consume_plugin_messages();
         Steps::StepExtrusionEdition::clear(*print);
@@ -392,7 +393,7 @@ TEST_CASE("Feature G-code ignores retraction and wipe process roles",
         15.f, 400.f));
 
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
     REQUIRE(tool.extrusions.front().root->get_property<ExtrusionPropertyCustomGcode>() != nullptr);
     for (size_t extrusion_idx = 1; extrusion_idx + 1 < tool.extrusions.size(); ++extrusion_idx)

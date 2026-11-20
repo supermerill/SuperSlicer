@@ -719,7 +719,7 @@ TEST_CASE("STEP_ORDERING separates sparse and solid infill at the infill bucket'
     BOOST_SCOPE_EXIT((&host)(plugin)(plugin_was_active)) {
         host.set_plugin_active(plugin, plugin_was_active);
     } BOOST_SCOPE_EXIT_END
-    Steps::StepExtrusionOrdering::run_step(host, print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, host, print);
 
     size_t infill_buckets = 0;
     size_t mixed_layers = 0;

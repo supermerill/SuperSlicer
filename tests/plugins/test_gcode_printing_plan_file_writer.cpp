@@ -448,7 +448,7 @@ TEST_CASE("STEP_GCODE default writer rejects an invalid plan without publishing 
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
 
-    CHECK_THROWS_AS(Steps::StepGenerateGcode::run_step(
+    CHECK_THROWS_AS(Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step,
                         orchestrator, print, output_path.string()), RuntimeError);
     orchestrator.reset_plugin_cancel();
     CHECK_FALSE(boost::filesystem::exists(output_path));
@@ -632,7 +632,7 @@ TEST_CASE("Default firmware selects the tool of an otherwise empty PrintingPlan"
     remove_output_pair(output_path);
 
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         REQUIRE(boost::filesystem::exists(output_path));
         CHECK(count_command_lines(read_text_file(output_path), "T0") == 1);
         CHECK_FALSE(boost::filesystem::exists(output_path.string() + ".tmp"));
@@ -653,7 +653,7 @@ TEST_CASE("Default firmware publishes a preamble for an empty PrintingPlan", "[p
     remove_output_pair(output_path);
 
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         REQUIRE(boost::filesystem::exists(output_path));
         CHECK(read_text_file(output_path) == "G21\nG90\nM82\n");
         CHECK(print.gcode_reader_source_path() == output_path.string());
@@ -777,7 +777,7 @@ TEST_CASE("PrintingPlan markers survive generated file Reader integration",
     GCodeProcessorResult result;
     try {
         Steps::StepGenerateGcode::clear(print);
-        const std::string reader_plugin_id = Steps::StepGenerateGcode::run_step(
+        const std::string reader_plugin_id = Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step,
             orchestrator, print, output_path.string());
         REQUIRE(reader_plugin_id == "gcode.reader.marlin2");
         REQUIRE(print.gcode_reader_source_path() == output_path.string());
@@ -869,7 +869,7 @@ TEST_CASE("PrintingPlan firmware executes host-owned scripts",
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
-        Steps::StepGenerateGcode::run_step(
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step,
             Orchestrator::instance(), print, output_path.string());
         REQUIRE(boost::filesystem::exists(output_path));
         const std::string output = read_text_file(output_path);
@@ -898,7 +898,7 @@ TEST_CASE("PrintingPlan scripts cannot replace a previously published file",
     remove_output_pair(output_path);
     write_text_file(output_path, "previous output\n");
     CHECK_THROWS_AS(
-        Steps::StepGenerateGcode::run_step(
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step,
             Orchestrator::instance(), print, output_path.string()),
         RuntimeError);
     Orchestrator::instance().reset_plugin_cancel();
@@ -945,7 +945,7 @@ TEST_CASE("STEP_GCODE fails when the output directory is unavailable", "[plugins
         boost::filesystem::unique_path("slic3r-missing-output-dir-%%%%-%%%%");
     const boost::filesystem::path output_path = missing_directory / "out.gcode";
 
-    CHECK_THROWS_AS(Steps::StepGenerateGcode::run_step(orchestrator, print, output_path.string()),
+    CHECK_THROWS_AS(Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, orchestrator, print, output_path.string()),
                     RuntimeError);
     orchestrator.reset_plugin_cancel();
     CHECK_FALSE(boost::filesystem::exists(output_path));
@@ -1308,7 +1308,7 @@ TEST_CASE("STEP_GCODE marks each plugin completed in order and leaves the Reader
 
     // The runner alone, without the Reader pass: the three plugin units are completed in plan order
     // (complete_plugin throws otherwise), and the Reader unit is still pending.
-    REQUIRE_NOTHROW(Steps::StepGenerateGcode::run_step(orchestrator, print, output_path.string()));
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, orchestrator, print, output_path.string()));
     CHECK(print.pipeline_progress().percent() == 75);
     CHECK_THROWS_AS(print.pipeline_progress().verify_step_complete(STEP_GCODE), std::logic_error);
     REQUIRE_NOTHROW(print.pipeline_progress().complete_plugin(STEP_GCODE, Steps::k_gcode_read_progress_unit));

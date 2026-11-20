@@ -219,6 +219,32 @@ TEST_CASE("C++ pipeline tables belong to individual instances", "[plugins][pipel
     CHECK_FALSE(host.register_plugin(unwired.c_instance()));
 }
 
+// Dispatch the probe plugin once with a new Print context and once with an already registered one.
+TEST_CASE("Pipeline test helper scopes the Print", "[plugins][pipeline-test-helper]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin &plugin = register_probe(host);
+    const tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
+    Print print;
+    Work first{Work::Normal, &print};
+    REQUIRE(host.find_run_context(&print) == nullptr);
+    Test::Plugins::run_pipeline_plugin(host, print, STEP_PRE_PERIMETER, plugin, &first);
+    CHECK(first.workers == 8);
+    CHECK(first.finalized == 1);
+    CHECK(host.find_run_context(&print) == nullptr);
+
+    const Test::Plugins::ScopedPrintRun scope(host, print);
+    Orchestrator::RunContext *context = host.find_run_context(&print);
+    REQUIRE(context != nullptr);
+    Work next{Work::ExternalStop, &print, context};
+    CHECK_THROWS_AS(Test::Plugins::run_pipeline_plugin(host, print, STEP_PRE_PERIMETER, plugin, &next),
+                    Steps::Detail::PluginStopped);
+    CHECK(host.find_run_context(&print) == context);
+    CHECK(context->plugin_cancel_requested());
+    CHECK(next.status == RAW_PIPELINE_CANCELLED);
+}
+
 TEST_CASE("C++ call progress stays monotone across workers", "[plugins][pipeline-cpp]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();

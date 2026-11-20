@@ -1921,7 +1921,7 @@ TEST_CASE("Production wipe includes manager-forced contour visits and can be dis
     Orchestrator &host = Orchestrator::instance();
     REQUIRE(host.set_plugin_active(plugin_id, enabled));
     try {
-        Steps::StepGenerateWipeTower::run_step(host, print);
+        Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, host, print);
     } catch (...) {
         host.set_plugin_active(plugin_id, true);
         throw;

@@ -1240,7 +1240,7 @@ TEST_CASE("STEP_GCODE rejects an invalid speed before touching output",
     remove_output_pair(output_path);
     write_text_file(output_path, "previous output\n");
     try {
-        Steps::StepGenerateGcode::run_step(
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step,
             Orchestrator::instance(), print, output_path.string());
         FAIL("STEP_GCODE accepted a geometric leaf without speed");
     } catch (const RuntimeError &error) {
@@ -1265,7 +1265,7 @@ TEST_CASE("STEP_GCODE rejects an invalid E-only command before touching output",
     remove_output_pair(output_path);
     write_text_file(output_path, "previous output\n");
     try {
-        Steps::StepGenerateGcode::run_step(
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step,
             Orchestrator::instance(), print, output_path.string());
         FAIL("STEP_GCODE accepted an E-only extrusion command without speed");
     } catch (const RuntimeError &error) {
@@ -1748,7 +1748,7 @@ TEST_CASE("Default firmware emits inherited process state and ordered linear mov
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
 
@@ -1985,7 +1985,7 @@ TEST_CASE("Default firmware accepts different object layer heights in the by-lay
         std::vector<std::string>{"", ""});
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, orchestrator, print);
     PrintingPlan &plan = print.mutable_printing_plan();
     REQUIRE(plan.groups.size() == 1);
 
@@ -2014,7 +2014,7 @@ TEST_CASE("Default firmware accepts different object layer heights in the by-lay
     Steps::StepExtrusionEdition::clear(print);
     Slic3r::Test::TransitionPipeline::run_layer_plugins(
         print, {Slic3r::Test::TransitionPipeline::TOOLCHANGE_PLUGIN});
-    Steps::StepExtrusionEdition::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, orchestrator, print);
     PrintingPlan &installed_plan = print.mutable_printing_plan();
     mixed_layer = nullptr;
     size_t mixed_layer_idx = 0;
@@ -2774,7 +2774,7 @@ TEST_CASE("Default firmware preserves arcs and computes their extrusion length",
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         const std::string output = read_text_file(output_path);
         const size_t arc_pos = output.find("G3 X10 R5 E");
         REQUIRE(arc_pos != std::string::npos);
@@ -2825,7 +2825,7 @@ TEST_CASE("Default firmware interprets one acceleration field from the movement 
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
         CHECK(count_occurrences(output, "M204 T1200\n") == 1);
@@ -2870,7 +2870,7 @@ TEST_CASE("Default firmware writes the E value prepared by the extruder state",
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
         CHECK(output.find("G1 E.00001") != std::string::npos);
@@ -3983,7 +3983,7 @@ TEST_CASE("E-only unretraction resolves zero speed per extruder without inherite
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
         const std::string retract_feed = tool_id == 0 ? "2400" : "3300";
@@ -4066,7 +4066,7 @@ TEST_CASE("Default firmware encodes semantic retract wipe and unretract leaves",
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
         const size_t retract_pos = output.find("G1 E-.2");
@@ -4125,7 +4125,7 @@ TEST_CASE("Default firmware accepts a motion-only wipe without an E request",
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
         CHECK(output.find(";WIPE_START\n") != std::string::npos);
@@ -4197,7 +4197,7 @@ TEST_CASE("Default firmware supports native semantic retraction",
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
         CHECK(count_occurrences(output, "G10\n") == 1);
@@ -4346,7 +4346,7 @@ TEST_CASE("Default firmware restores inherited requests between sibling nodes",
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string());
         const std::string output = read_text_file(output_path);
         INFO(output);
 
@@ -4969,7 +4969,7 @@ TEST_CASE("Default firmware rejects missing process properties and unknown tools
         const boost::filesystem::path output_path = temporary_gcode_path();
         remove_output_pair(output_path);
         CHECK_THROWS_AS(
-            Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string()),
+            Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string()),
             RuntimeError);
         Orchestrator::instance().reset_plugin_cancel();
         CHECK_FALSE(boost::filesystem::exists(output_path));
@@ -4998,7 +4998,7 @@ TEST_CASE("Default firmware rejects missing process properties and unknown tools
         remove_output_pair(output_path);
         write_text_file(output_path, "previous output\n");
         CHECK_THROWS_AS(
-            Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string()),
+            Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string()),
             RuntimeError);
         Orchestrator::instance().reset_plugin_cancel();
         CHECK(read_text_file(output_path) == "previous output\n");
@@ -5026,7 +5026,7 @@ TEST_CASE("Default firmware rejects missing process properties and unknown tools
 
         const boost::filesystem::path output_path = temporary_gcode_path();
         remove_output_pair(output_path);
-        Steps::StepGenerateGcode::run_step(
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step,
             Orchestrator::instance(), print, output_path.string());
         const std::string output = read_text_file(output_path);
         CHECK(output.find("M204") == std::string::npos);
@@ -5050,7 +5050,7 @@ TEST_CASE("Default firmware rejects missing process properties and unknown tools
         const boost::filesystem::path output_path = temporary_gcode_path();
         remove_output_pair(output_path);
         CHECK_THROWS_AS(
-            Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, output_path.string()),
+            Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, output_path.string()),
             RuntimeError);
         Orchestrator::instance().reset_plugin_cancel();
         CHECK_FALSE(boost::filesystem::exists(output_path));
@@ -5094,7 +5094,7 @@ TEST_CASE("Preamble brackets start script before priming and restores profile st
             event.get_property<ExtrusionPropertyCustomGcode>()->script_type = GCODE_SCRIPT_TYPE_START_GCODE;
             plan.events.append_before(std::move(event));
         }
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, path.string());
         const std::string text = read_text_file(path);
         INFO(text);
         CHECK(count_occurrences(text, "UNIQUE_START") == 1);
@@ -5692,7 +5692,7 @@ TEST_CASE("Exporter chooses thumbnail placement including BIQU at byte zero",
     const boost::filesystem::path path = temporary_gcode_path();
     remove_output_pair(path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, path.string());
         const std::string reference = read_text_file(path);
         // The reference holds G-code only, whatever the thumbnail settings.
         CHECK(reference.find("generated by") == std::string::npos);
@@ -5772,7 +5772,7 @@ TEST_CASE("Optional thumbnails are skipped when no GUI renderer is available",
     const boost::filesystem::path path = temporary_gcode_path();
     remove_output_pair(path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, path.string());
         const std::string reference = read_text_file(path);
         const std::string text = export_with_simple_exporter(print, config, path, ThumbnailsGeneratorCallback());
         CHECK(text.find("thumbnail begin") == std::string::npos);
@@ -5819,7 +5819,7 @@ TEST_CASE("Thumbnail rendering failure preserves an existing G-code file",
     remove_output_pair(reference);
     remove_output_pair(destination);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, reference.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, reference.string());
         write_text_file(destination, "previous output\n");
         Orchestrator &orchestrator = Orchestrator::instance();
         const Orchestrator::GCodeExporterSelection selection = orchestrator.select_gcode_exporter(print, config);
@@ -5873,7 +5873,7 @@ TEST_CASE("Every export renders its own thumbnails",
     const boost::filesystem::path path = temporary_gcode_path();
     remove_output_pair(path);
     try {
-        Steps::StepGenerateGcode::run_step(Orchestrator::instance(), print, path.string());
+        Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, Orchestrator::instance(), print, path.string());
         export_with_simple_exporter(print, config, path, render);
         CHECK(calls == 2);
         export_with_simple_exporter(print, config, path, render);

@@ -1,6 +1,5 @@
 #include "StepExtrusionEdition.hpp"
 
-#include <atomic>
 #include <string>
 #include <vector>
 
@@ -19,6 +18,11 @@ STEP_EXTRUSION_EDIT is the sequential plan-wide editing stage. It rebuilds all
 scope events, then lets each active plugin append its event trees in priority
 order. Unlike STEP_LAYER_EXTRUSION_EDIT, this stage never runs layer groups in
 parallel because plan, group, layer, and tool boundaries share one hierarchy.
+
+  clear() [remove previous events from the Print's plan]
+  run_step()
+    Select plugins from the Print configuration.
+    run_single_run_plugin() [append events and complete each plugin]
 */
 
 namespace Slic3r::Steps::StepExtrusionEdition {
@@ -84,21 +88,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
         if (plugin == nullptr)
             continue;
 
-        std::atomic_bool execution_error { false };
-        plugin_host_context host_context =
-            Detail::prepare_guarded_plugin_host_context(
-                orchestrator, STEP_EXTRUSION_EDIT, *plugin, print, execution_error);
-        plugin_run_context run_context =
-            orchestrator.prepare_plugin_run_context(STEP_EXTRUSION_EDIT, plugin, &host_context);
-        run_context.data = &payload;
-
-        plugin->setup(run_context, 1);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_EXTRUSION_EDIT, *plugin, execution_error, "setup");
-        plugin->setup_run(run_context);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_EXTRUSION_EDIT, *plugin, execution_error, "setup_run");
-        plugin->run(run_context);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_EXTRUSION_EDIT, *plugin, execution_error, "run");
-        print.pipeline_progress().complete_plugin(STEP_EXTRUSION_EDIT, plugin->get_id());
+        Detail::run_single_run_plugin(orchestrator, print, STEP_EXTRUSION_EDIT, *plugin, &payload);
     }
 }
 

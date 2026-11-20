@@ -9,6 +9,7 @@
 
 #include "gcode_test_helpers.hpp"
 #include "layer_extrusion_edit_transition_test_helpers.hpp"
+#include "plugin_test_helpers.hpp"
 #include "support_grid_test_helpers.hpp"
 
 #include "libslic3r/Api/plugin/cpp/AuxiliaryLayerHelpers.hpp"
@@ -98,7 +99,7 @@ SupportAccelerations support_accelerations(std::initializer_list<ConfigBase::Set
 
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
     REQUIRE(print.printing_plan() != nullptr);
     Test::TransitionPipeline::run_layer_plugins(print, {DEFAULT_ACCELERATION_PLUGIN});
 

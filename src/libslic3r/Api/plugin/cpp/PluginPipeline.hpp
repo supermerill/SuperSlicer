@@ -28,6 +28,10 @@
 // Each other exception is reported as a failure even after a stop.
 namespace slic3r_api {
 
+// Return std::make_unique<EmptySession>() from pipeline_setup when run needs
+// no state; returning nullptr skips run and finalize.
+struct EmptySession {};
+
 template<class Payload, class Session>
 class PluginPipeline : public PluginBase
 {

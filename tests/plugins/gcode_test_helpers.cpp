@@ -1,4 +1,5 @@
 #include "gcode_test_helpers.hpp"
+#include "plugin_test_helpers.hpp"
 #include "libslic3r/ExtrusionEntityCanonical.hpp"
 
 #include <catch2/catch.hpp>
@@ -36,7 +37,8 @@ Representative direct calls (branches are not a timeline):
         |-- temporary_gcode_path()
         |-- remove_output_pair()
         |-- Orchestrator::instance()
-        |-- Steps::StepGenerateGcode::run_step()
+        |-- Plugins::run_print_step() [bind the Print's context]
+        |   `-- Steps::StepGenerateGcode::run_step()
         `-- read_text_file()
 */
 
@@ -378,7 +380,7 @@ std::string export_with_firmware(Print &print, const std::string &firmware_id)
     Orchestrator &orchestrator = Orchestrator::instance();
     orchestrator.reset_plugin_cancel();
     try {
-        Steps::StepGenerateGcode::run_step(orchestrator, print, output_path.string());
+        Plugins::run_print_step(Steps::StepGenerateGcode::run_step, orchestrator, print, output_path.string());
         const std::string output = read_text_file(output_path);
         remove_output_pair(output_path);
         orchestrator.reset_plugin_cancel();

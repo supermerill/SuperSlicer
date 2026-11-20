@@ -297,7 +297,7 @@ void prepare_ordered_plan(PreparedSpeedPrint &prepared,
 
     Steps::StepExtrusionOrdering::clear(prepared.print);
     Steps::StepExtrusionOrdering::prepare(prepared.print);
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), prepared.print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), prepared.print);
     REQUIRE(prepared.print.printing_plan() != nullptr);
 }
 
@@ -424,7 +424,7 @@ void prepare_regional_process_plan(
 
     Steps::StepExtrusionOrdering::clear(prepared.print);
     Steps::StepExtrusionOrdering::prepare(prepared.print);
-    Steps::StepExtrusionOrdering::run_step(orchestrator, prepared.print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, orchestrator, prepared.print);
     REQUIRE(prepared.print.printing_plan() != nullptr);
 }
 
@@ -3247,7 +3247,7 @@ void prepare_fan_settings_plan(PreparedSpeedPrint &prepared, const DynamicPrintC
     property.end_distance_from_prev_layer = 0.5f;
     Steps::StepExtrusionOrdering::clear(prepared.print);
     Steps::StepExtrusionOrdering::prepare(prepared.print);
-    Steps::StepExtrusionOrdering::run_step(Orchestrator::instance(), prepared.print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), prepared.print);
     REQUIRE(prepared.print.printing_plan() != nullptr);
 }
 

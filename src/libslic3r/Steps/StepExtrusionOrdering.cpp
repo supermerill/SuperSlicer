@@ -33,13 +33,11 @@
            |   `-- validate_layer_perimeters()
            |       `-- validate_perimeter_entity()
            |-- selected_or_active_plugins_for_step()
-           |-- plugin->setup()
-           |-- plugin->setup_run()
-            |-- plugin->run()
-            |-- finalize_ordering_plan()
-            |   |-- lock_ordering_events() [every plan/group/layer/tool scope]
-            |   `-- lock_ordering_tree() [disable permissions without changing content]
-            `-- validate_post()
+           |-- run_single_run_plugin() [run each provider and complete progress]
+           |-- finalize_ordering_plan()
+           |   |-- lock_ordering_events() [every plan/group/layer/tool scope]
+           |   `-- lock_ordering_tree() [disable permissions without changing content]
+           `-- validate_post()
 
    Provider lifecycle calls occur only after the atomic-strand compatibility
    check. Their order is setup, setup_run, then run; tree branches show callers,
@@ -572,19 +570,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
             continue;
         last_plugin_id = plugin->get_id();
 
-        std::atomic_bool execution_error { false };
-        plugin_host_context host_context =
-            Detail::prepare_guarded_plugin_host_context(orchestrator, STEP_ORDERING, *plugin, print, execution_error);
-        plugin_run_context run_context = orchestrator.prepare_plugin_run_context(STEP_ORDERING, plugin, &host_context);
-        run_context.data = &payload;
-
-        plugin->setup(run_context, 1);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_ORDERING, *plugin, execution_error, "setup");
-        plugin->setup_run(run_context);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_ORDERING, *plugin, execution_error, "setup_run");
-        plugin->run(run_context);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_ORDERING, *plugin, execution_error, "run");
-        print.pipeline_progress().complete_plugin(STEP_ORDERING, plugin->get_id());
+        Detail::run_single_run_plugin(orchestrator, print, STEP_ORDERING, *plugin, &payload);
     }
 
     finalize_ordering_plan(plan, print);

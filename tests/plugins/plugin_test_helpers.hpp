@@ -1,9 +1,12 @@
 #ifndef test_plugins_plugin_test_helpers_hpp_
 #define test_plugins_plugin_test_helpers_hpp_
 
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
+
+#include "libslic3r/Api/host/Orchestrator.hpp"
 
 /*
 Tests share one initialized plugin runtime so option definitions and provider
@@ -19,12 +22,42 @@ and layout fragment ids copied at startup, unaffected by later tests.
 A provider is a registered plugin; a selector is a setting that chooses a provider.
 A layout fragment describes part of the settings UI.
 Example: const auto &sets = Slic3r::Test::Plugins::plugin_test_startup_sets();
+
+Bind a Print to the calling thread before calling a step directly. For example:
+    run_print_step(Steps::StepSupportDemand::run_step, host, print);
+Keep a ScopedPrintRun alive to check orchestrator.is_plugin_cancelled(&print)
+after a step.
 */
 
 struct orchestrator_handle;
 namespace Slic3r { struct PluginPackageLoadReport; }
 
 namespace Slic3r::Test::Plugins {
+
+class ScopedPrintRun
+{
+public:
+    // Bind the calling thread to the Print's RunContext for the scope's lifetime.
+    // Reuse the Print's context if one exists; otherwise create one.
+    ScopedPrintRun(Orchestrator &host, Print &print);
+
+private:
+    // Declare the owned context first so the scope releases its binding before the context is destroyed.
+    std::optional<Orchestrator::RunContext> m_local;
+    Orchestrator::RunScope m_scope;
+};
+
+// Call step(Orchestrator &, Print &, Args...) in the Print's context and pass through its result or exception.
+template<class Step, class... Args>
+decltype(auto) run_print_step(Step step, Orchestrator &host, Print &print, Args &&...args)
+{
+    const ScopedPrintRun scope(host, print);
+    return step(host, print, std::forward<Args>(args)...);
+}
+
+// Open the Print's scope and call Steps::Detail::run_pipeline_plugin with the borrowed void* payload.
+// Throw std::invalid_argument if the plugin has no validated table; the payload must match the step and Print.
+void run_pipeline_plugin(Orchestrator &host, Print &print, slicing_step_t step, Plugin &plugin, void *payload);
 
 // These sets record the providers, selectors and layout fragments present before individual tests run.
 struct PluginTestStartupSets

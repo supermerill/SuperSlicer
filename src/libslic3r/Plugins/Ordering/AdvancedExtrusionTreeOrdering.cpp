@@ -1181,7 +1181,7 @@ void reverse_entity_tree(
     const plugin_run_context *run_ctx)
 {
     throw_if_cancelled(run_ctx);
-    ExtrusionTree::reverse_tree_keeping_loops(entity, run_ctx);
+    ExtrusionTree::reverse_tree_keeping_loops(entity, CancellationToken(run_ctx));
     throw_if_cancelled(run_ctx);
     if (estimates != nullptr)
         reverse_cached_estimates(entity.readonly(), *estimates, run_ctx);

@@ -20,6 +20,8 @@ void clear(Print &print);
 void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error = nullptr);
 bool validate_post(const Print &print, std::string *error = nullptr);
+// Let each selected plugin append events to the borrowed Print's plan in priority order.
+// Propagate a stop before calling later plugins.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 } // namespace Steps::StepExtrusionEdition

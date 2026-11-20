@@ -184,7 +184,7 @@ void run_temperature_plugins(Print &print)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
-    Steps::StepExtrusionEdition::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, orchestrator, print);
 }
 
 // Run only the temperature layer provider while preserving the orchestrator's active set; fake tower roots use this because the real wipe-tower producer did not create them.

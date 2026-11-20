@@ -21,6 +21,7 @@ retraction-cycle coalescing, and cleanup before a repeated plugin run.
 #include <vector>
 
 #include "layer_extrusion_edit_transition_test_helpers.hpp"
+#include "plugin_test_helpers.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
@@ -57,6 +58,7 @@ void run_nozzle_cleaning(Print &print, const uint32_t run_count = 1)
     for (uint32_t run_idx = 0; run_idx < run_count; ++run_idx) {
         orchestrator.reset_plugin_cancel();
         Steps::StepExtrusionEdition::clear(print);
+        const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
         Steps::StepExtrusionEdition::run_step(orchestrator, print);
         REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
     }

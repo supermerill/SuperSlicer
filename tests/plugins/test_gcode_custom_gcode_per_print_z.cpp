@@ -250,7 +250,7 @@ TEST_CASE("Custom height markers become ordered typed plan events",
     });
 
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
     const ExtrusionEntity &events = layer.tool_groups.front().events.before();
     REQUIRE(events.child_count() == 6);
@@ -347,7 +347,7 @@ TEST_CASE("Custom height semantic tags precede exactly one script payload",
     });
 
     Steps::StepExtrusionEdition::clear(print);
-    Steps::StepExtrusionEdition::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
 
     const ExtrusionEntity &events = layer.tool_groups.front().events.before();
     REQUIRE(events.child_count() == 3);
