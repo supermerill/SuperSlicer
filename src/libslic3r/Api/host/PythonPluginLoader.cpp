@@ -14,8 +14,9 @@
    load_python_plugin_from_path() loads its script under a unique module name.
 
    A script's register_plugin(api) returns Python objects. register_python_plugin_object()
-   creates a PythonPlugin adapter holding its Python reference and C-callable
-   functions. s_python_plugins owns it before registration can expose its address,
+   creates a PythonPlugin adapter holding a reference to the Python object,
+   C-callable functions and a descriptor backed by copied Python attributes.
+   s_python_plugins owns the adapter before registration can expose its address,
    including failure paths. Null or None entries in a returned sequence are skipped.
    Activation later decides whether a registered object runs.
 
@@ -482,7 +483,10 @@ int32_t group_priority_attribute(PyObject *object, const std::string &plugin_id)
 {
     PyObject *attribute = PyObject_GetAttrString(object, "exclusive_group_priority");
     if (attribute == nullptr) {
-        if (PyErr_ExceptionMatches(PyExc_AttributeError)) { PyErr_Clear(); return 100; }
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+            return RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY;
+        }
         throw std::runtime_error("Cannot read group preference for Python plugin '" + plugin_id + "': " + take_python_error());
     }
     const bool integer = PyLong_Check(attribute) != 0;
@@ -713,7 +717,8 @@ bool python_plugin_has_clear(PyObject *plugin, const std::string &plugin_id)
 class PythonPlugin
 {
 public:
-    // Copy descriptions while Python's interpreter lock is held, retaining the object after successful construction.
+    // Copy Python attributes into a stable C descriptor while the interpreter lock is held.
+    // Retain the Python object only after successful construction.
     // Slicing data is unchanged. Invalid attributes and allocation failures throw before registration exposes the object.
     PythonPlugin(PyObject *plugin,
                  const OrchestratorSetErrorMessageFn set_error_message,
@@ -745,6 +750,13 @@ public:
         }
         for (const std::string &key : m_defined_config_keys)
             m_defined_config_key_ptrs.push_back(key.c_str());
+        m_descriptor = {
+            sizeof(raw_plugin_descriptor), m_step, m_id.c_str(), m_name.c_str(), m_description.c_str(),
+            m_exclusive_group.c_str(), m_priority, m_exclusive_group_priority,
+            {m_dependency_ptrs.data(), uint32_t(m_dependency_ptrs.size())},
+            uint32_t(m_used_config_key_views.size()), uint32_t(m_defined_config_key_ptrs.size()),
+            m_used_config_key_views.data(), m_defined_config_key_ptrs.data()
+        };
         Py_INCREF(m_plugin);
     }
 
@@ -767,63 +779,10 @@ public:
     }
 
 private:
-    static const char *get_id_bridge(void *plugin_ctx)
+    // Borrow the descriptor without calling Python, allocating or changing state.
+    static const raw_plugin_descriptor *get_plugin_data_bridge(void *plugin_ctx) noexcept
     {
-        return static_cast<PythonPlugin *>(plugin_ctx)->m_id.c_str();
-    }
-
-    static const char *get_name_bridge(void *plugin_ctx)
-    {
-        return static_cast<PythonPlugin *>(plugin_ctx)->m_name.c_str();
-    }
-
-    static const char *get_description_bridge(void *plugin_ctx)
-    {
-        return static_cast<PythonPlugin *>(plugin_ctx)->m_description.c_str();
-    }
-
-    static const char *get_exclusive_group_bridge(void *plugin_ctx)
-    {
-        return static_cast<PythonPlugin *>(plugin_ctx)->m_exclusive_group.c_str();
-    }
-
-    static slicing_step_t get_step_bridge(void *plugin_ctx)
-    {
-        return static_cast<PythonPlugin *>(plugin_ctx)->m_step;
-    }
-
-    static const_strings_t get_dependencies_bridge(void *plugin_ctx)
-    {
-        PythonPlugin *plugin = static_cast<PythonPlugin *>(plugin_ctx);
-        const_strings_t out = {};
-        out.items = plugin->m_dependency_ptrs.empty() ? nullptr : plugin->m_dependency_ptrs.data();
-        out.size = uint32_t(plugin->m_dependency_ptrs.size());
-        return out;
-    }
-
-    static int32_t get_priority_bridge(void *plugin_ctx)
-    {
-        return static_cast<PythonPlugin *>(plugin_ctx)->m_priority;
-    }
-
-    static int32_t used_config_keys_bridge(void *plugin_ctx, raw_used_config_key *keys)
-    {
-        PythonPlugin *plugin = static_cast<PythonPlugin *>(plugin_ctx);
-        if (keys != nullptr) {
-            for (size_t i = 0; i < plugin->m_used_config_key_views.size(); ++i)
-                keys[i] = plugin->m_used_config_key_views[i];
-        }
-        return int32_t(plugin->m_used_config_key_views.size());
-    }
-
-    static int32_t defined_config_keys_bridge(void *plugin_ctx, const char **keys)
-    {
-        PythonPlugin *plugin = static_cast<PythonPlugin *>(plugin_ctx);
-        if (keys != nullptr) {
-            for (size_t i = 0; i < plugin->m_defined_config_key_ptrs.size(); ++i)
-                keys[i] = plugin->m_defined_config_key_ptrs[i];
-        }
-        return int32_t(plugin->m_defined_config_key_ptrs.size());
+        return &static_cast<const PythonPlugin *>(plugin_ctx)->m_descriptor;
     }
 
     // Initialize under Python's interpreter lock using borrowed storage. Return success or an error id without exceptions crossing C.
@@ -964,32 +923,18 @@ private:
         }
     }
 
-    // Return the borrowed object's copied preference. No Python calls, state changes, allocations or failures occur.
-    static int32_t get_exclusive_group_priority_bridge(void *plugin_ctx)
-    {
-        return static_cast<PythonPlugin *>(plugin_ctx)->m_exclusive_group_priority;
-    }
-
-    // Borrow the function table, including preference and optional cleanup. No state changes or allocations occur.
+    // Borrow the function table, which carries the API version this loader was compiled with. No state changes or allocations occur.
     static const plugin_vtable &vtable()
     {
         static const plugin_vtable vt = {
             sizeof(plugin_vtable),
-            &PythonPlugin::get_id_bridge,
-            &PythonPlugin::get_name_bridge,
-            &PythonPlugin::get_description_bridge,
-            &PythonPlugin::get_exclusive_group_bridge,
-            &PythonPlugin::get_step_bridge,
-            &PythonPlugin::get_dependencies_bridge,
-            &PythonPlugin::get_priority_bridge,
-            &PythonPlugin::used_config_keys_bridge,
-            &PythonPlugin::defined_config_keys_bridge,
+            {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+            &PythonPlugin::get_plugin_data_bridge,
             &PythonPlugin::initialize_bridge,
             &PythonPlugin::setup_bridge,
             &PythonPlugin::setup_run_bridge,
             &PythonPlugin::run_bridge,
-            nullptr,
-            &PythonPlugin::get_exclusive_group_priority_bridge
+            nullptr
         };
         return vt;
     }
@@ -1001,7 +946,7 @@ private:
     std::string m_exclusive_group;
     slicing_step_t m_step;
     int32_t m_priority = 0;
-    int32_t m_exclusive_group_priority = 100;
+    int32_t m_exclusive_group_priority = RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY;
     std::vector<std::string> m_dependencies;
     std::vector<const char *> m_dependency_ptrs;
     std::vector<PythonUsedConfigKey> m_used_config_keys;
@@ -1013,6 +958,8 @@ private:
     OrchestratorSetErrorMessageFn m_set_error_message = nullptr;
     orchestrator_handle *m_orchestrator = nullptr;
     plugin_vtable m_instance_vtable = {};
+    // Points into this adapter's copied strings and arrays; valid while the adapter is registered.
+    raw_plugin_descriptor m_descriptor = {};
 };
 
 bool resolve_registration_functions(const boost::filesystem::path &host_library_path,
@@ -1153,8 +1100,9 @@ void register_python_plugin_object(PyObject *plugin_object,
     const std::string package_id = package_root.empty() ? current_module_path().parent_path().filename().string() : package_root.filename().string();
     std::unique_ptr<PythonPlugin> plugin(new PythonPlugin(plugin_object, functions.set_error_message, orchestrator));
     plugin_instance instance = plugin->c_instance();
-    const char *id = instance.vt->get_id(instance.ctx);
-    const slicing_step_t step = instance.vt->get_step(instance.ctx);
+    const raw_plugin_descriptor *data = instance.vt->get_plugin_data(instance.ctx);
+    const char *id = data->id;
+    const slicing_step_t step = data->step;
     if (functions.is_plugin_registered(orchestrator, id) != 0)
         throw std::runtime_error("Python plugin '" + std::string(id) + "' is already registered.");
     s_python_plugins.reserve(s_python_plugins.size() + 1);

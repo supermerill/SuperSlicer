@@ -13,15 +13,16 @@
 #include <string>
 
 /*
-This file wraps a plugin's functions and copies its descriptions for the application.
+This file wraps a plugin's functions and copies its metadata for the application.
 A plugin supplies functions to the host, the slicer application, through a C
 ABI (binary calling interface). A callback is one such function; its context
 pointer identifies the plugin object without transferring ownership.
 
 Construct Plugin from plugin_instance, which pairs that context with
-plugin_vtable, a function table with an explicit byte count. The constructor validates required
-functions, copies available functions and descriptive strings, and reads no
-optional field beyond the supplied size.
+plugin_vtable, a function table with an explicit byte count. The constructor checks
+the table version and required functions before asking for the plugin-owned
+descriptor. It copies the available functions and metadata, with no reads of
+optional fields beyond the supplied size.
 
 Read identity and group membership with get_id() and get_exclusive_group().
 get_priority() controls execution ordering; get_exclusive_group_priority()
@@ -40,6 +41,8 @@ Representative direct calls (branches are not a timeline):
     Plugin::Plugin()
         |-- validate_plugin_instance()
         |-- std::memcpy()
+        |-- get_plugin_data()
+        |-- check descriptor size, id, array/count pairs and limits
         |-- read_plugin_used_config_keys()
         `-- read_plugin_defined_config_keys()
 
@@ -58,50 +61,49 @@ namespace Slic3r {
 
 namespace {
 
-const int32_t MAX_PLUGIN_CONFIG_KEYS = 1024;
+static_assert(offsetof(plugin_vtable, struct_size) == 0);
+static_assert(offsetof(plugin_vtable, api_version) == 4);
+static_assert(offsetof(plugin_vtable, get_plugin_data) == 8);
+static_assert(offsetof(raw_plugin_descriptor, struct_size) == 0);
+static_assert(offsetof(raw_plugin_descriptor, step) == 4);
+static_assert(offsetof(raw_plugin_descriptor, id) == 8);
+static_assert(sizeof(raw_plugin_descriptor) ==
+              offsetof(raw_plugin_descriptor, defined_config_keys) + sizeof(raw_plugin_descriptor::defined_config_keys));
 
-// Check the borrowed table's size and required functions without calling the plugin or reading optional fields.
-// Missing functions throw without changing plugin state.
+// Check the borrowed table's sizes, version and required functions without calling the plugin.
+// An incompatible table throws without changing plugin state.
 void validate_plugin_instance(const plugin_instance &c_api);
+// Copy typed settings from a size-checked descriptor into host-owned strings, skipping NULL keys.
+// Untyped keys and allocation failures throw before registration.
+void read_plugin_used_config_keys(const raw_plugin_descriptor &data, std::vector<Plugin::UsedConfigKey> &out);
+// Copy defined settings from a size-checked descriptor, resolving each type from its used settings.
+// Missing or conflicting types and allocation failures throw before registration.
+void read_plugin_defined_config_keys(const raw_plugin_descriptor &data,
+                                     const std::vector<Plugin::UsedConfigKey> &used_keys,
+                                     std::vector<Plugin::DefinedConfigKey> &out);
 
 void validate_plugin_instance(const plugin_instance &c_api)
 {
     if (c_api.vt == nullptr)
         throw std::runtime_error("Plugin instance has no vtable.");
+    if (c_api.vt->struct_size < offsetof(plugin_vtable, get_plugin_data) + sizeof(c_api.vt->get_plugin_data))
+        throw std::runtime_error("Plugin vtable has an incomplete startup prefix.");
+    if (c_api.vt->api_version.major != SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR)
+        throw std::runtime_error("Plugin vtable has an incompatible API major version.");
+    if (c_api.vt->api_version.minor > SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR)
+        throw std::runtime_error("Plugin vtable has a newer API minor version.");
     if (c_api.vt->struct_size < offsetof(plugin_vtable, run) + sizeof(c_api.vt->run))
         throw std::runtime_error("Plugin vtable has an incomplete required prefix.");
-    if (c_api.vt->get_id == nullptr || c_api.vt->get_name == nullptr ||
-        c_api.vt->get_description == nullptr ||
-        c_api.vt->get_exclusive_group == nullptr ||
-        c_api.vt->get_step == nullptr ||
-        c_api.vt->get_dependencies == nullptr || c_api.vt->get_priority == nullptr ||
-        c_api.vt->used_config_keys == nullptr || c_api.vt->defined_config_keys == nullptr ||
+    if (c_api.vt->get_plugin_data == nullptr ||
         c_api.vt->initialize == nullptr || c_api.vt->setup == nullptr ||
         c_api.vt->setup_run == nullptr || c_api.vt->run == nullptr)
         throw std::runtime_error("Plugin vtable has missing callbacks.");
 }
 
-void read_plugin_used_config_keys(const plugin_instance &c_api,
-                                  plugin_used_config_keys_fn callback,
-                                  std::vector<Plugin::UsedConfigKey> &out)
+void read_plugin_used_config_keys(const raw_plugin_descriptor &data, std::vector<Plugin::UsedConfigKey> &out)
 {
-    // Plugin key lists use a C-style double-call convention. The cap prevents a
-    // broken plugin from reserving an arbitrary amount of memory during startup.
-    const int32_t key_count = callback(c_api.ctx, nullptr);
-    if (key_count < 0 || key_count > MAX_PLUGIN_CONFIG_KEYS)
-        throw std::runtime_error("Plugin returned an invalid used_config_keys count.");
-
-    if (key_count == 0)
-        return;
-
-    std::vector<raw_used_config_key> keys;
-    keys.assign(size_t(key_count), raw_used_config_key{});
-    const int32_t written_count = callback(c_api.ctx, keys.data());
-    if (written_count < 0 || written_count > key_count)
-        throw std::runtime_error("Plugin wrote an invalid used_config_keys count.");
-
-    for (int32_t i = 0; i < written_count; ++i) {
-        const raw_used_config_key &key = keys[size_t(i)];
+    for (uint32_t i = 0; i < data.used_config_key_count; ++i) {
+        const raw_used_config_key &key = data.used_config_keys[i];
         if (key.key == nullptr)
             continue;
         if (key.type == RAW_CO_NONE)
@@ -116,29 +118,13 @@ void read_plugin_used_config_keys(const plugin_instance &c_api,
     }
 }
 
-void read_plugin_defined_config_keys(const plugin_instance &c_api,
-                                     plugin_defined_config_keys_fn callback,
+void read_plugin_defined_config_keys(const raw_plugin_descriptor &data,
                                      const std::vector<Plugin::UsedConfigKey> &used_keys,
                                      std::vector<Plugin::DefinedConfigKey> &out)
 {
-    const int32_t key_count = callback(c_api.ctx, nullptr);
-    if (key_count < 0 || key_count > MAX_PLUGIN_CONFIG_KEYS)
-        throw std::runtime_error("Plugin returned an invalid defined_config_keys count.");
-
-    if (key_count == 0)
-        return;
-
-    std::vector<const char *> keys;
-    keys.assign(size_t(key_count), nullptr);
-    const int32_t written_count = callback(c_api.ctx, keys.data());
-    if (written_count < 0 || written_count > key_count)
-        throw std::runtime_error("Plugin wrote an invalid defined_config_keys count.");
-
-    // Defined keys intentionally reuse the richer used-key declaration. This
-    // keeps the lightweight activation callback ABI stable while making a
-    // setting's type available before an inactive plugin is initialized.
-    for (int32_t i = 0; i < written_count; ++i) {
-        const char *defined_key = keys[size_t(i)];
+    // Take each type from the used keys, so settings are described before the plugin creates its full definitions.
+    for (uint32_t i = 0; i < data.defined_config_key_count; ++i) {
+        const char *defined_key = data.defined_config_keys[i];
         if (defined_key == nullptr)
             continue;
 
@@ -174,47 +160,50 @@ Plugin::Plugin(plugin_instance c_api,
     std::memcpy(&m_validated_vtable, c_api.vt, offsetof(plugin_vtable, run) + sizeof(c_api.vt->run));
     if (c_api.vt->struct_size >= offsetof(plugin_vtable, clear) + sizeof(c_api.vt->clear))
         m_validated_vtable.clear = c_api.vt->clear;
-    if (c_api.vt->struct_size >= offsetof(plugin_vtable, get_exclusive_group_priority) + sizeof(c_api.vt->get_exclusive_group_priority))
-        m_validated_vtable.get_exclusive_group_priority = c_api.vt->get_exclusive_group_priority;
     m_validated_vtable.struct_size = sizeof(plugin_vtable);
     m_c_api.vt = &m_validated_vtable;
-    c_api.vt = &m_validated_vtable;
 
-    const char *plugin_id = c_api.vt->get_id(c_api.ctx);
-    const char *plugin_name = c_api.vt->get_name(c_api.ctx);
-    const char *plugin_description = c_api.vt->get_description(c_api.ctx);
-    const char *plugin_exclusive_group = c_api.vt->get_exclusive_group(c_api.ctx);
-    this->m_id = plugin_id != nullptr ? plugin_id : "";
+    const raw_plugin_descriptor *data = c_api.vt->get_plugin_data(c_api.ctx);
+    if (data == nullptr)
+        throw std::runtime_error("Plugin instance has no descriptor.");
+    if (data->struct_size < offsetof(raw_plugin_descriptor, defined_config_keys) + sizeof(data->defined_config_keys))
+        throw std::runtime_error("Plugin descriptor has an incomplete required prefix.");
+    if (data->id == nullptr || data->id[0] == '\0')
+        throw std::runtime_error("Plugin descriptor has no id.");
+    if (data->dependencies.size > RAW_PLUGIN_MAX_DEPENDENCIES ||
+        (data->dependencies.size != 0 && data->dependencies.items == nullptr))
+        throw std::runtime_error("Plugin descriptor has an invalid dependencies array or count.");
+    if (data->used_config_key_count > RAW_PLUGIN_MAX_CONFIG_KEYS ||
+        (data->used_config_key_count != 0 && data->used_config_keys == nullptr))
+        throw std::runtime_error("Plugin descriptor has an invalid used_config_keys array or count.");
+    if (data->defined_config_key_count > RAW_PLUGIN_MAX_CONFIG_KEYS ||
+        (data->defined_config_key_count != 0 && data->defined_config_keys == nullptr))
+        throw std::runtime_error("Plugin descriptor has an invalid defined_config_keys array or count.");
+
+    this->m_id = data->id;
     this->m_translation_domain = std::move(default_translation_domain);
     if (this->m_translation_domain.empty())
         this->m_translation_domain = this->m_id;
-    this->m_name = plugin_name != nullptr && plugin_name[0] != '\0' ? plugin_name : this->m_id;
-    this->m_description = plugin_description != nullptr ? plugin_description : "";
-    // NULL preserves the legacy singleton fallback. An explicit empty string
-    // opts out for addressable services, whose caller selects an id directly
-    // instead of reading a generated configuration selector.
-    this->m_exclusive_group = plugin_exclusive_group != nullptr ?
-        plugin_exclusive_group : this->m_id;
-    this->m_step = c_api.vt->get_step(c_api.ctx);
+    this->m_name = data->name != nullptr && data->name[0] != '\0' ? data->name : this->m_id;
+    this->m_description = data->description != nullptr ? data->description : "";
+    // An explicit empty group opts out of the generated selector for a service.
+    this->m_exclusive_group = data->exclusive_group != nullptr ? data->exclusive_group : this->m_id;
+    this->m_step = data->step;
     // Service kinds have no checkpoint-owned execution lifetime to pair with a clear callback.
-    if (c_api.vt->clear != nullptr &&
+    if (m_validated_vtable.clear != nullptr &&
         Steps::execution_index(this->m_step) >= Steps::execution_order().size())
         throw std::runtime_error(
             "Plugin '" + this->m_id +
             "' declares a clear callback without a supported pipeline cleanup boundary.");
-    this->m_priority = c_api.vt->get_priority(c_api.ctx);
-    if (c_api.vt->get_exclusive_group_priority != nullptr)
-        m_exclusive_group_priority = c_api.vt->get_exclusive_group_priority(c_api.ctx);
-    const_strings_t cstrings = c_api.vt->get_dependencies(c_api.ctx);
-    if (cstrings.items) {
-        for (size_t i = 0; i < cstrings.size; ++i) {
-            m_dependencies.emplace_back(cstrings.items[i]);
-        }
+    this->m_priority = data->priority;
+    this->m_exclusive_group_priority = data->exclusive_group_priority;
+    for (uint32_t i = 0; i < data->dependencies.size; ++i) {
+        if (data->dependencies.items[i] != nullptr)
+            m_dependencies.emplace_back(data->dependencies.items[i]);
     }
 
-    read_plugin_used_config_keys(c_api, c_api.vt->used_config_keys, m_used_config_keys);
-    read_plugin_defined_config_keys(
-        c_api, c_api.vt->defined_config_keys, m_used_config_keys, m_defined_config_keys);
+    read_plugin_used_config_keys(*data, m_used_config_keys);
+    read_plugin_defined_config_keys(*data, m_used_config_keys, m_defined_config_keys);
 }
 
 void Plugin::setup(const plugin_run_context &context, uint32_t run_count) const

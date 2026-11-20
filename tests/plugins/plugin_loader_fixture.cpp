@@ -3,7 +3,7 @@
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 
-/* This library supplies controlled compatibility and registration failures to loader tests.
+/* This library supplies controlled compatibility and registration cases to loader tests.
    The host is the slicer application. Its package loader opens a native shared
    library and looks up exported functions, functions available by name outside
    the library. Build definitions select which deliberately invalid library this
@@ -16,7 +16,8 @@
    passed to normal application execution.
 
    When available, register_plugin() supplies the selected registration behavior,
-   including a deliberate exception. Loader tests open these libraries through
+   including a deliberate exception or a no-op provider with typed metadata.
+   Loader tests open these libraries through
    normal package discovery and inspect application-owned diagnostic reports.
 
    Loader call order:
@@ -48,6 +49,9 @@ extern "C" SLIC3R_PLUGIN_API uint32_t slic3r_plugin_abi_version(void) { return 5
 #define SLIC3R_PLUGIN_CONTRACT_FIXTURE_SHARED(F) F("fixture.shared", SLIC3R_TEST_CONTRACT_VERSION)
 #define SLIC3R_PLUGIN_PACKAGE_CONTRACT_ENTRIES "tests/plugins/plugin_loader_contract_entries.inc"
 #endif
+#ifdef SLIC3R_TEST_PLUGIN_METADATA
+#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#endif
 static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES == 0, "Vtable version must be first.");
 
 #ifndef SLIC3R_TEST_PLUGIN_MISSING_ABI
@@ -55,11 +59,13 @@ static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES == 0, "Vtable version must be first
 extern "C" SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(slic3r_major_minor_version *requirements);
 #endif
 #ifndef SLIC3R_TEST_PLUGIN_MISSING_REGISTER
-// Ignore the borrowed application; configured throwing cases report an unexpected registration attempt without taking ownership.
-extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *);
+// Register the configured probes with the borrowed host, or throw in the deliberate failure variants.
+extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *host);
 #endif
 
 #ifdef SLIC3R_TEST_PLUGIN_ABI3
+using plugin_used_config_keys_fn = int32_t (*)(void *, raw_used_config_key *);
+using plugin_defined_config_keys_fn = int32_t (*)(void *, const char **);
 struct Abi3PluginVtable {
     const char *(*get_id)(void *);
     const char *(*get_name)(void *);
@@ -86,7 +92,7 @@ static_assert(offsetof(Abi3PluginVtable, get_id) == 0, "ABI3 has no size prefix.
     defined(SLIC3R_TEST_PLUGIN_UNKNOWN_API) || defined(SLIC3R_TEST_PLUGIN_ZERO_API_TABLE) || \
     defined(SLIC3R_TEST_PLUGIN_MISSING_VTABLE) || defined(SLIC3R_TEST_PLUGIN_INVALID_API_SIZE) || \
     defined(SLIC3R_TEST_PLUGIN_CHANGING_API_SIZE) || defined(SLIC3R_TEST_PLUGIN_ABI3) || \
-    defined(SLIC3R_TEST_PLUGIN_OLD_SPEED_FAN)
+    defined(SLIC3R_TEST_PLUGIN_ABI42) || defined(SLIC3R_TEST_PLUGIN_OLD_SPEED_FAN)
 extern "C" SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(
     slic3r_major_minor_version *requirements)
 {
@@ -119,14 +125,17 @@ extern "C" SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(
     requirements[SLIC3R_PLUGIN_API_COUNT].major = 1;
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_BAD_API_MAJOR
-    requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES].major = SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR + 1;
+    requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES].major = 6;
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_ABI3
     requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES].major = 3;
     requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES].minor = 0;
 #endif
+#ifdef SLIC3R_TEST_PLUGIN_ABI42
+    requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES] = {4, 2};
+#endif
 #ifdef SLIC3R_TEST_PLUGIN_BAD_API_MINOR
-    requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES].minor = SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR + 1;
+    requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES].minor = 1;
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_OLD_SPEED_FAN
     // Actual former Speed layout, not current-version-plus-one.
@@ -143,23 +152,82 @@ extern "C" SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(
 #endif
 #endif // SLIC3R_TEST_PLUGIN_LEGACY_ABI
 
+#ifdef SLIC3R_TEST_PLUGIN_METADATA
+namespace {
+// Publish fixed metadata while leaving print data unchanged.
+class MetadataProbe final : public slic3r_api::PluginBase {
+public:
+    // Keep the host reference for registration and diagnostics.
+    explicit MetadataProbe(orchestrator_handle *host, bool invalid = false) : PluginBase(host), m_invalid(invalid) {}
+private:
+    // Return the provider id.
+    const char *id_impl() const noexcept override
+    {
+        return m_invalid ? "test.loader.native.invalid_metadata" : "test.loader.native.metadata";
+    }
+    // Return the provider label.
+    const char *name_impl() const noexcept override { return "Native metadata probe"; }
+    // Describe the provider without consulting host state.
+    const char *description_impl() const noexcept override { return "Checks metadata across the native loader."; }
+    // Select a group distinct from the provider id.
+    const char *exclusive_group_impl() const noexcept override { return "test.loader.native.group"; }
+    // Run after slicing.
+    slicing_step_t step_impl() const noexcept override { return STEP_POST_SLICING; }
+    // Borrow the ordered, terminated dependency list.
+    const char *const *dependencies_impl() const noexcept override
+    {
+        static const char *const deps[] = {"polyholes", "bridge_detector.default", nullptr};
+        return deps;
+    }
+    // Order the provider after zero-priority work.
+    int32_t priority_impl() const noexcept override { return 73; }
+    // Prefer this provider over alternatives using the default rank.
+    int32_t exclusive_group_priority_impl() const noexcept override { return -8; }
+    // Report or write two typed keys, or report an invalid capacity for the rejected probe.
+    int32_t used_config_keys(raw_used_config_key *keys) const noexcept override
+    {
+        if (m_invalid) return RAW_PLUGIN_MAX_CONFIG_KEYS + 1;
+        if (keys != nullptr) {
+            keys[0] = {"layer_height", RAW_CO_FLOAT, RAW_CONTAINER_TYPE_REGION, RAW_PRESET_TYPE_FFF_PRINT};
+            keys[1] = {"test_loader_metadata_option", RAW_CO_BOOL, RAW_CONTAINER_TYPE_OBJECT, RAW_PRESET_TYPE_FFF_PRINT};
+        }
+        return 2;
+    }
+    // Report or write the one key this provider declares as defined.
+    int32_t defined_config_keys(const char **keys) const noexcept override
+    {
+        if (keys != nullptr) keys[0] = "test_loader_metadata_option";
+        return 1;
+    }
+    // Leave the borrowed job unchanged.
+    void run_impl(const plugin_run_context *) const override {}
+    bool m_invalid;
+};
+}
+#endif
+
 #ifndef SLIC3R_TEST_PLUGIN_MISSING_REGISTER
-extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *orch)
+extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *host)
 {
 #ifdef SLIC3R_TEST_CONTRACT_VERSION
-    // Static callbacks and context remain valid for the retained fixture module.
-    static plugin_vtable table = [] {
+    // The descriptor and callbacks remain valid while the module is loaded.
+    static const raw_plugin_descriptor descriptor = [] {
+        raw_plugin_descriptor result{};
+        result.struct_size = sizeof(result);
+        result.step = STEP_POST_SLICING;
+        result.id = SLIC3R_TEST_CONTRACT_ID;
+        result.name = result.id;
+        result.description = "Shared contract fixture";
+        result.exclusive_group = "";
+        result.priority = 100;
+        result.exclusive_group_priority = RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY;
+        return result;
+    }();
+    static const plugin_vtable table = [] {
         plugin_vtable result{};
         result.struct_size = sizeof(result);
-        result.get_id = [](void *) { return SLIC3R_TEST_CONTRACT_ID; };
-        result.get_name = result.get_id;
-        result.get_description = [](void *) { return "Shared contract fixture"; };
-        result.get_exclusive_group = [](void *) { return ""; };
-        result.get_step = [](void *) { return STEP_POST_SLICING; };
-        result.get_dependencies = [](void *) { return const_strings_t{}; };
-        result.get_priority = [](void *) -> int32_t { return 100; };
-        result.used_config_keys = [](void *, raw_used_config_key *) -> int32_t { return 0; };
-        result.defined_config_keys = [](void *, const char **) -> int32_t { return 0; };
+        result.api_version = {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR};
+        result.get_plugin_data = [](void *) { return &descriptor; };
         result.initialize = [](void *, storage_handle *) -> int32_t {
 #ifdef SLIC3R_TEST_CONTRACT_INIT_FAIL
             return PLUGIN_ERROR_GENERAL;
@@ -172,10 +240,17 @@ extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *orch)
         result.run = [](void *, const plugin_run_context *) {};
         return result;
     }();
-    orchestrator_register_plugin(orch, plugin_instance{nullptr, &table});
+    orchestrator_register_plugin(host, plugin_instance{nullptr, &table});
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_THROW_REGISTER
     throw std::runtime_error("Registration fixture failure.");
+#elif defined(SLIC3R_TEST_PLUGIN_METADATA)
+    static MetadataProbe invalid(host, true);
+    static MetadataProbe probe(host);
+    orchestrator_register_plugin(host, invalid.c_instance());
+    orchestrator_register_plugin(host, probe.c_instance());
+#else
+    (void)host;
 #endif
 }
 #endif

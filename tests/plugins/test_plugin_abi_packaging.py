@@ -111,16 +111,20 @@ class AbiPackagingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             abi_requires_headers("")
 
-    def test_clear_callback_is_not_exposed(self):
+    def test_native_registration_details_are_not_exposed(self):
         namespace = {}
         exec(self.generator.generate(), namespace)
         self.assertNotIn("PLUGIN_CLEAR", namespace)
+        self.assertNotIn("PLUGIN_GET_PLUGIN_DATA", namespace)
+        self.assertNotIn("RawPluginDescriptor", namespace)
         self.assertIn("PLUGIN_RUN", namespace)
         self.assertEqual(self.generator.parse_callbacks(
             "typedef int32_t (*plugin_clear_fn)(void *plugin_ctx, "
             "const print_handle *print, storage_handle *plugin_storage);"), [])
         catalog = json.loads(self.generator.generate_abi_catalog())
         self.assertNotIn("PLUGIN_CLEAR", catalog["python_symbols"])
+        self.assertNotIn("PLUGIN_GET_PLUGIN_DATA", catalog["python_symbols"])
+        self.assertNotIn("RawPluginDescriptor", catalog["python_symbols"])
 
     def test_error_id_contract(self):
         """Check diagnostic constants, initialization return type and the headers that define generated manager functions."""
@@ -132,7 +136,7 @@ class AbiPackagingTests(unittest.TestCase):
         catalog = json.loads(self.generator.generate_abi_catalog())
         for symbol in ("PLUGIN_ERROR_OK", "PLUGIN_ERROR_GENERAL"):
             self.assertEqual(catalog["python_symbols"][symbol], ["slic3r_plugin_types.h"])
-        self.assertEqual(catalog["headers"]["slic3r_plugin_types.h"]["version"], [4, 2])
+        self.assertEqual(catalog["headers"]["slic3r_plugin_types.h"]["version"], [5, 0])
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH"], 58)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT"], 59)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_FAN_POLICY"], 60)
@@ -181,7 +185,7 @@ class AbiPackagingTests(unittest.TestCase):
             output = Path(directory) / "abi.ini"
             output.write_text(self.generator.generate_abi_manifest(), encoding="utf-8")
             versions = manifest.read_ini_abi(output)
-            self.assertIn("slic3r_plugin_types.h", versions)
+            self.assertEqual(versions["slic3r_plugin_types.h"], (5, 0))
             for header in self.generator.header_paths():
                 if re.search(r"^#define SLIC3R_PLUGIN_API_\w+_MAJOR\s+\d+", header.read_text(encoding="utf-8"), re.MULTILINE):
                     self.assertIn(header.relative_to(self.generator.HEADER_ROOT).as_posix(), versions)

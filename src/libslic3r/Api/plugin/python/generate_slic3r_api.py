@@ -456,8 +456,8 @@ def parse_callbacks(text: str) -> list[CallbackDef]:
         flags=re.S,
     )
     for match in pattern.finditer(remove_preprocessor_lines(text)):
-        # ctypes Python callbacks cannot return a struct by value; the native bridge owns clear.
-        if match.group("name") == "plugin_clear_fn":
+        # The native loader supplies cleanup and metadata callbacks for Python objects.
+        if match.group("name") in {"plugin_clear_fn", "plugin_get_plugin_data_fn"}:
             continue
         args = [arg_type(arg) for arg in split_args(match.group("args"))]
         callbacks.append(CallbackDef(match.group("name"), match.group("ret").strip(), args))
@@ -495,7 +495,8 @@ def parse_structs(text: str) -> list[StructDef]:
     )
     for match in typedef_pattern.finditer(body_text):
         name = match.group("name")
-        if name.endswith("_vtable") or name == "plugin_vtable":
+        # Python supplies registration metadata as object attributes, not C structures.
+        if name.endswith("_vtable") or name == "raw_plugin_descriptor":
             continue
         fields = [field for field in (parse_field(part) for part in match.group("body").split(";")) if field]
         structs.append(StructDef(name, fields))
@@ -520,7 +521,7 @@ def parse_structs(text: str) -> list[StructDef]:
     )
     for match in named_pattern.finditer(body_text):
         name = match.group("name")
-        if name in parsed_names or name.endswith("_vtable") or name == "plugin_vtable":
+        if name in parsed_names or name.endswith("_vtable") or name == "raw_plugin_descriptor":
             continue
         fields = [field for field in (parse_field(part) for part in match.group("body").split(";")) if field]
         structs.append(StructDef(name, fields))

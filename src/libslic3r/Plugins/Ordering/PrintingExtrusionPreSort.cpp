@@ -359,11 +359,12 @@ private:
 
 void register_printing_extrusion_pre_sort_plugin(orchestrator_handle *orchestrator)
 {
-    orchestrator_register_plugin(
-        orchestrator, PrintingExtrusionPreSort::instance(orchestrator).c_instance());
     const plugin_instance member = PrintingExtrusionPreSort::instance(orchestrator).c_instance();
+    orchestrator_register_plugin(orchestrator, member);
     raw_exclusive_group_def definition = raw_exclusive_group_def_init();
-    definition.exclusive_group = member.vt->get_exclusive_group(member.ctx);
+    const raw_plugin_descriptor *data = member.vt->get_plugin_data(member.ctx);
+    if (data == nullptr) return;
+    definition.exclusive_group = data->exclusive_group;
     definition.category = RAW_OPTION_CATEGORY_OUTPUT;
     definition.label = "Printing extrusion pre-sort";
     definition.tooltip = "Selects how complete PrintingExtrusion objects are coarsely ordered.";

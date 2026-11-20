@@ -28,6 +28,9 @@ parameters; the plugin returns an opaque detector instance through the C API.
 
 The normal execution flow is:
 
+    BridgeDetector::c_instance()
+    `-- default_plugin_vtable exposes the detector's service descriptor and entry points
+
     BridgeDetector::run()
     |-- validate the bridge-detector context
     |-- copy the input polygons and lower-layer slices
@@ -53,8 +56,11 @@ namespace slic3r_api { namespace BridgeDetectorPlugin {
 
 namespace {
 
-const char *k_bridge_detector_id = "bridge_detector.default";
-const char *k_no_dependencies[] = { nullptr };
+constexpr raw_plugin_descriptor default_plugin_data = {
+    sizeof(raw_plugin_descriptor), BRIDGE_DETECTOR, "bridge_detector.default", "Bridge detector",
+    "Detect bridge direction and unsupported bridge edges for other plugins.", "", -100000,
+    RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY, {}, 0, 0, nullptr, nullptr
+};
 
 static Slic3r::ExPolygon *to_expolygon(expolygon_handle *me) { return reinterpret_cast<Slic3r::ExPolygon *>(me); }
 static const Slic3r::ExPolygon *to_expolygon(const expolygon_handle *me) {
@@ -196,23 +202,17 @@ const bridge_detector_vtable native_bridge_detector_vtable = {
     &get_layer_id
 };
 
-plugin_vtable default_plugin_vtable = {
+const plugin_vtable default_plugin_vtable = {
     sizeof(plugin_vtable),
     // Plugin registration vtable. This plugin is a service provider: run()
     // creates a detector instance instead of editing print data directly.
-    &BridgeDetector::get_id_bridge,
-    &BridgeDetector::get_name_bridge,
-    &BridgeDetector::get_description_bridge,
-    &BridgeDetector::get_exclusive_group_bridge,
-    &BridgeDetector::get_step_bridge,
-    &BridgeDetector::get_dependencies_bridge,
-    &BridgeDetector::get_priority_bridge,
-    &BridgeDetector::used_config_keys_bridge,
-    &BridgeDetector::defined_config_keys_bridge,
+    {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+    &BridgeDetector::get_plugin_data_bridge,
     &BridgeDetector::initialize_bridge,
     &BridgeDetector::setup_bridge,
     &BridgeDetector::setup_run_bridge,
-    &BridgeDetector::run_bridge
+    &BridgeDetector::run_bridge,
+    nullptr
 };
 
 template <typename Callback>
@@ -271,99 +271,15 @@ BridgeDetector &BridgeDetector::instance(orchestrator_handle *orch)
 
 plugin_instance BridgeDetector::c_instance() const
 {
-    // Expose this C++ singleton as a plain C plugin_instance. The host stores the
-    // opaque ctx pointer and calls back through default_plugin_vtable.
     plugin_instance instance = {};
     instance.ctx = const_cast<BridgeDetector *>(this);
     instance.vt = &default_plugin_vtable;
     return instance;
 }
 
-const char *BridgeDetector::id() const noexcept
+const raw_plugin_descriptor *BridgeDetector::get_plugin_data_bridge(void *) noexcept
 {
-    return k_bridge_detector_id;
-}
-
-const char *BridgeDetector::name() const noexcept
-{
-    return "Bridge detector";
-}
-
-const char *BridgeDetector::description() const noexcept
-{
-    return "Detect bridge direction and unsupported bridge edges for other plugins.";
-}
-
-const char *BridgeDetector::exclusive_group() const noexcept
-{
-    return "";
-}
-
-slicing_step_t BridgeDetector::step() const noexcept
-{
-    return BRIDGE_DETECTOR;
-}
-
-const char *const *BridgeDetector::dependencies() const noexcept
-{
-    return k_no_dependencies;
-}
-
-int32_t BridgeDetector::priority() const noexcept
-{
-    return -100000;
-}
-
-const char *BridgeDetector::get_id_bridge(void *plugin_ctx)
-{
-    return static_cast<BridgeDetector *>(plugin_ctx)->id();
-}
-
-const char *BridgeDetector::get_name_bridge(void *plugin_ctx)
-{
-    return static_cast<BridgeDetector *>(plugin_ctx)->name();
-}
-
-const char *BridgeDetector::get_description_bridge(void *plugin_ctx)
-{
-    return static_cast<BridgeDetector *>(plugin_ctx)->description();
-}
-
-const char *BridgeDetector::get_exclusive_group_bridge(void *plugin_ctx)
-{
-    return static_cast<BridgeDetector *>(plugin_ctx)->exclusive_group();
-}
-
-slicing_step_t BridgeDetector::get_step_bridge(void *plugin_ctx)
-{
-    return static_cast<BridgeDetector *>(plugin_ctx)->step();
-}
-
-const_strings_t BridgeDetector::get_dependencies_bridge(void *plugin_ctx)
-{
-    const_strings_t out = {};
-    const char *const *deps = static_cast<BridgeDetector *>(plugin_ctx)->dependencies();
-    uint32_t count = 0;
-    while (deps != nullptr && deps[count] != nullptr)
-        ++count;
-    out.items = deps;
-    out.size = count;
-    return out;
-}
-
-int32_t BridgeDetector::get_priority_bridge(void *plugin_ctx)
-{
-    return static_cast<BridgeDetector *>(plugin_ctx)->priority();
-}
-
-int32_t BridgeDetector::used_config_keys_bridge(void *, raw_used_config_key *)
-{
-    return 0;
-}
-
-int32_t BridgeDetector::defined_config_keys_bridge(void *, const char **)
-{
-    return 0;
+    return &default_plugin_data;
 }
 
 int32_t BridgeDetector::initialize_bridge(void *plugin_ctx, storage_handle *storage)

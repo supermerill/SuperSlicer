@@ -52,7 +52,13 @@ typedef enum raw_container_type {
 } raw_container_type;
 
 /* Where the option instance is available */
-typedef enum raw_option_preset_type : uint32_t{
+#ifdef __cplusplus
+typedef enum raw_option_preset_type : uint32_t
+#else
+/* C11 has no enum base type. The enum supplies constants; the typedef fixes the ABI width. */
+enum raw_option_preset_type_values
+#endif
+{
     RAW_PRESET_TYPE_NONE = 0,
     RAW_PRESET_TYPE_FFF_PRINT,
     RAW_PRESET_TYPE_FFF_FILAMENT,
@@ -67,7 +73,14 @@ typedef enum raw_option_preset_type : uint32_t{
     RAW_PRESET_TYPE_SLA_MATERIAL_OVERRIDE,
     RAW_PRESET_TYPE_SLA_PRINTER,
     RAW_PRESET_TYPE_COUNT
-} raw_option_preset_type;
+}
+#ifdef __cplusplus
+raw_option_preset_type
+#endif
+;
+#ifndef __cplusplus
+typedef uint32_t raw_option_preset_type;
+#endif
 
 #ifdef __cplusplus
 } // extern "C"

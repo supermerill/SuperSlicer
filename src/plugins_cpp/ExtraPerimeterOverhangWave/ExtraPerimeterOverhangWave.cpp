@@ -1151,10 +1151,12 @@ void ExtraPerimeterOverhangWave::run_impl(const plugin_run_context *run_ctx) con
 
 void register_extra_perimeter_overhang_wave_plugin(orchestrator_handle *orch)
 {
-    orchestrator_register_plugin(orch, ExtraPerimeterOverhangWave::instance(orch).c_instance());
     const plugin_instance member = ExtraPerimeterOverhangWave::instance(orch).c_instance();
+    orchestrator_register_plugin(orch, member);
     raw_exclusive_group_def definition = raw_exclusive_group_def_init();
-    definition.exclusive_group = member.vt->get_exclusive_group(member.ctx);
+    const raw_plugin_descriptor *data = member.vt->get_plugin_data(member.ctx);
+    if (data == nullptr) return;
+    definition.exclusive_group = data->exclusive_group;
     definition.category = RAW_OPTION_CATEGORY_PERIMETER;
     definition.label = "Extra overhang perimeter strategy";
     definition.tooltip = "Choose the algorithm used to add extra perimeter anchors under overhangs.";

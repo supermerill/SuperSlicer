@@ -102,6 +102,9 @@ struct ServicePluginState
     std::atomic<bool> callback_contract_respected { true };
     std::atomic<bool> action_performed { false };
     storage_handle *storage = nullptr;
+    raw_plugin_descriptor descriptor = {};
+    unsigned descriptor_calls = 0;
+    bool null_descriptor = false;
 };
 
 ServicePluginState g_service_low;
@@ -114,12 +117,12 @@ void ensure_service_plugins_registered();
 // Register a permanent borrowed test plugin and copy its group text as application data; private numeric stages keep default rules.
 // Slicing data is unchanged; assertions and allocation failures reach the test runner.
 void register_service_plugin(Orchestrator &orchestrator, ServicePluginState &state);
-// Borrow the complete function table, including the test object's preference function; no state changes or failures occur.
+// Borrow the function table without changing state.
 const plugin_vtable *service_vtable();
-// Return one test state's copied group preference without changing state or transferring ownership; the call cannot fail.
-int32_t service_group_priority(void *context);
-// Return the state's borrowed permanent group id without changing state or transferring ownership; the call cannot fail.
-const char *service_group(void *context);
+// Count a read and borrow the descriptor, unless this test requests a NULL result.
+const raw_plugin_descriptor *service_data(void *context);
+// Populate the descriptor from test-owned values before registration, without allocation.
+void prepare_service_data(ServicePluginState &state);
 // Submit a deliberately null condition only when requested; the C boundary records failure of the current initializer.
 // Context/storage remain borrowed, no option is inserted, and zero is returned while the manager retains the rejection.
 int32_t service_initialize(void *context, storage_handle *storage);
@@ -153,50 +156,19 @@ void perform_callback_action(ServicePluginState &state,
     }
 }
 
-const char *service_id(void *context)
+const raw_plugin_descriptor *service_data(void *context)
 {
-    return static_cast<ServicePluginState *>(context)->id;
+    ServicePluginState &state = *static_cast<ServicePluginState *>(context);
+    ++state.descriptor_calls;
+    return state.null_descriptor ? nullptr : &state.descriptor;
 }
 
-const char *service_name(void *context)
+void prepare_service_data(ServicePluginState &state)
 {
-    return service_id(context);
-}
-
-const char *service_description(void *)
-{
-    return "Test provider for generic orchestrator execution.";
-}
-
-const char *service_group(void *context)
-{
-    return static_cast<ServicePluginState *>(context)->exclusive_group;
-}
-
-slicing_step_t service_step(void *context)
-{
-    return static_cast<ServicePluginState *>(context)->step;
-}
-
-const_strings_t service_dependencies(void *context)
-{
-    const ServicePluginState &state = *static_cast<ServicePluginState *>(context);
-    return {state.dependencies.data(), static_cast<uint32_t>(state.dependencies.size())};
-}
-
-int32_t service_priority(void *context)
-{
-    return static_cast<ServicePluginState *>(context)->priority;
-}
-
-int32_t service_used_config_keys(void *, raw_used_config_key *)
-{
-    return 0;
-}
-
-int32_t service_defined_config_keys(void *, const char **)
-{
-    return 0;
+    state.descriptor = {sizeof(raw_plugin_descriptor), state.step, state.id, state.id,
+        "Test provider for generic orchestrator execution.", state.exclusive_group, state.priority,
+        state.group_priority, {state.dependencies.data(), uint32_t(state.dependencies.size())},
+        0, 0, nullptr, nullptr};
 }
 
 int32_t service_initialize(void *context, storage_handle *)
@@ -262,30 +234,17 @@ void service_run(void *context, const plugin_run_context *run_context)
     perform_callback_action(state, run_context, state.run_action);
 }
 
-int32_t service_group_priority(void *context)
-{
-    return static_cast<ServicePluginState *>(context)->group_priority;
-}
-
 const plugin_vtable *service_vtable()
 {
     static const plugin_vtable table = {
         sizeof(plugin_vtable),
-        &service_id,
-        &service_name,
-        &service_description,
-        &service_group,
-        &service_step,
-        &service_dependencies,
-        &service_priority,
-        &service_used_config_keys,
-        &service_defined_config_keys,
+        {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        &service_data,
         &service_initialize,
         &service_setup,
         &service_setup_run,
         &service_run,
-        nullptr,
-        &service_group_priority
+        nullptr
     };
     return &table;
 }
@@ -294,6 +253,7 @@ void register_service_plugin(Orchestrator &orchestrator, ServicePluginState &sta
 {
     if (orchestrator.get_plugin(state.id) != nullptr)
         return;
+    prepare_service_data(state);
     plugin_instance instance = {};
     instance.ctx = &state;
     instance.vt = service_vtable();
@@ -522,23 +482,167 @@ TEST_CASE("PluginBase initializer exceptions disable the provider and preserve p
     CHECK(attributed == 1);
 }
 
-// Copy test-owned function tables, checking the required byte count and each optional field boundary independently.
-// Wrappers borrow local objects without registration or print changes. Invalid tables must throw before reading descriptions.
-TEST_CASE("Group preference defaults to 100 when the optional ABI callback is omitted",
+namespace {
+// Expose counted key queries and a terminated dependency list without touching print data.
+class MetadataMaterializationProbe final : public slic3r_api::PluginBase {
+public:
+    // Borrow the host, id and optional dependency array for this probe.
+    MetadataMaterializationProbe(orchestrator_handle *host, const char *id, const char *const *deps = nullptr)
+        : PluginBase(host), m_id(id), m_deps(deps) {}
+
+    int32_t used_capacity = 2;
+    int32_t used_written = 1;
+    bool cleanup = false;
+    mutable unsigned used_sizes = 0, used_fills = 0, defined_sizes = 0, defined_fills = 0;
+private:
+    // Return the borrowed id.
+    const char *id_impl() const noexcept override { return m_id; }
+    // Use a step that supports cleanup.
+    slicing_step_t step_impl() const noexcept override { return STEP_POST_INFILL; }
+    // Borrow the test's terminated dependency list.
+    const char *const *dependencies_impl() const noexcept override { return m_deps; }
+    // Use normal execution priority.
+    int32_t priority_impl() const noexcept override { return 0; }
+    // Read the cleanup flag, independently of the metadata.
+    bool clear_enabled_impl() const noexcept override { return cleanup; }
+    // Count sizing and filling calls separately; write only within capacity, even when the reported count is invalid.
+    int32_t used_config_keys(raw_used_config_key *keys) const noexcept override
+    {
+        if (keys == nullptr) { ++used_sizes; return used_capacity; }
+        ++used_fills;
+        keys[0] = {"test.probe.key", RAW_CO_BOOL, RAW_CONTAINER_TYPE_REGION, RAW_PRESET_TYPE_FFF_PRINT};
+        if (used_capacity > 1)
+            keys[1] = {"test.probe.key.unreported", RAW_CO_BOOL, RAW_CONTAINER_TYPE_REGION, RAW_PRESET_TYPE_FFF_PRINT};
+        return used_written;
+    }
+    // Count both phases, write both supplied slots and report only the first.
+    int32_t defined_config_keys(const char **keys) const noexcept override
+    {
+        if (keys == nullptr) { ++defined_sizes; return 2; }
+        ++defined_fills;
+        keys[0] = "test.probe.key";
+        keys[1] = "test.probe.key.unreported";
+        return 1;
+    }
+    // Leave the job unchanged.
+    void run_impl(const plugin_run_context *) const override {}
+    const char *m_id;
+    const char *const *m_deps;
+};
+
+static_assert(!std::is_copy_constructible_v<slic3r_api::PluginBase> &&
+              !std::is_move_constructible_v<slic3r_api::PluginBase>);
+static_assert(!std::is_copy_constructible_v<MetadataMaterializationProbe> &&
+              !std::is_move_constructible_v<MetadataMaterializationProbe>);
+}
+
+TEST_CASE("PluginBase freezes only the metadata from its first successful materialization",
+          "[plugins][orchestrator][abi]")
+{
+    Orchestrator &host = Orchestrator::instance();
+    MetadataMaterializationProbe probe(reinterpret_cast<orchestrator_handle *>(&host), "test.metadata.once");
+    const plugin_instance first = probe.c_instance();
+    const raw_plugin_descriptor *data = first.vt->get_plugin_data(first.ctx);
+    REQUIRE(data != nullptr);
+    CHECK(first.vt->clear == nullptr);
+    CHECK(data->used_config_key_count == 1);
+    CHECK(data->defined_config_key_count == 1);
+    Plugin copied(first, "", "");
+    REQUIRE(copied.get_used_config_keys().size() == 1);
+    CHECK(copied.get_used_config_keys()[0].key == "test.probe.key");
+    REQUIRE(copied.get_defined_config_keys().size() == 1);
+    CHECK(copied.get_defined_config_keys()[0].key == "test.probe.key");
+    CHECK(copied.get_defined_config_keys()[0].type == RAW_CO_BOOL);
+    CHECK(probe.used_sizes == 1);
+    CHECK(probe.used_fills == 1);
+    CHECK(probe.defined_sizes == 1);
+    CHECK(probe.defined_fills == 1);
+    probe.cleanup = true;
+    const plugin_instance second = probe.c_instance();
+    CHECK(second.vt->clear != nullptr);
+    CHECK(second.vt->get_plugin_data(second.ctx) == data);
+    CHECK(probe.used_sizes == 1);
+    CHECK(probe.used_fills == 1);
+    CHECK(probe.defined_sizes == 1);
+    CHECK(probe.defined_fills == 1);
+}
+
+TEST_CASE("Failed PluginBase materialization is rejected once without stopping registration",
+          "[plugins][orchestrator][abi]")
+{
+    Orchestrator &host = Orchestrator::instance();
+    orchestrator_handle *handle = reinterpret_cast<orchestrator_handle *>(&host);
+    static MetadataMaterializationProbe good_size(handle, "test.metadata.good_after_invalid_size");
+    static MetadataMaterializationProbe good_fill(handle, "test.metadata.good_after_invalid_fill");
+    const bool invalid_size = GENERATE(true, false);
+    const char *id = invalid_size ? "test.metadata.invalid_size" : "test.metadata.invalid_fill";
+    MetadataMaterializationProbe bad(handle, id);
+    MetadataMaterializationProbe &good = invalid_size ? good_size : good_fill;
+    const char *good_id = invalid_size ? "test.metadata.good_after_invalid_size" : "test.metadata.good_after_invalid_fill";
+    bad.used_capacity = invalid_size ? RAW_PLUGIN_MAX_CONFIG_KEYS + 1 : 2;
+    bad.used_written = 3;
+    const std::string package = id;
+    host.begin_plugin_package_load(package, package);
+    {
+        Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope(package, true);
+        CHECK_FALSE(host.register_plugin(bad.c_instance()));
+        raw_exclusive_group_def group = raw_exclusive_group_def_init();
+        group.exclusive_group = id;
+        group.label = "Rejected metadata probe";
+        CHECK_FALSE(bad.register_exclusive_group(STEP_POST_INFILL, group));
+        REQUIRE(host.register_plugin(good.c_instance()));
+        group.exclusive_group = good_id;
+        group.label = "Valid metadata probe";
+        CHECK(good.register_exclusive_group(STEP_POST_INFILL, group));
+    }
+    host.finish_plugin_package_load(package);
+    CHECK(host.get_plugin(id) == nullptr);
+    const PluginPackageLoadReport *report = host.plugin_package_load_report(package);
+    REQUIRE(report != nullptr);
+    REQUIRE(report->issues.size() == 1);
+    CHECK(report->issues.front().code == PluginPackageLoadErrorCode::RegistrationFailed);
+    CHECK(report->issues.front().detail == "Plugin instance has no descriptor.");
+    CHECK(report->registered_plugin_ids == std::vector<std::string>{good_id});
+    CHECK(host.get_plugin(good_id) != nullptr);
+    const plugin_instance repeated = bad.c_instance();
+    CHECK(repeated.vt->get_plugin_data(repeated.ctx) == nullptr);
+    CHECK(bad.used_sizes == 1);
+    CHECK(bad.used_fills == (invalid_size ? 0u : 1u));
+}
+
+TEST_CASE("PluginBase counts dependencies through the required terminator", "[plugins][orchestrator][abi]")
+{
+    Orchestrator &host = Orchestrator::instance();
+    std::vector<const char *> dependencies(RAW_PLUGIN_MAX_DEPENDENCIES + 1, "test.dependency");
+    dependencies.back() = nullptr;
+    MetadataMaterializationProbe limit(reinterpret_cast<orchestrator_handle *>(&host), "test.metadata.dep_limit",
+                                       dependencies.data());
+    const plugin_instance instance = limit.c_instance();
+    REQUIRE(instance.vt->get_plugin_data(instance.ctx) != nullptr);
+    CHECK(Plugin(instance, "", "").get_dependencies().size() == RAW_PLUGIN_MAX_DEPENDENCIES);
+    dependencies.back() = "test.dependency";
+    dependencies.push_back(nullptr);
+    MetadataMaterializationProbe excess(reinterpret_cast<orchestrator_handle *>(&host), "test.metadata.dep_excess",
+                                        dependencies.data());
+    const plugin_instance overflow = excess.c_instance();
+    CHECK(overflow.vt->get_plugin_data(overflow.ctx) == nullptr);
+    CHECK_THROWS_WITH(Plugin(overflow, "", ""), Catch::Contains("no descriptor"));
+}
+
+// Copy test-owned tables at required and optional field boundaries. Reject invalid tables before reading metadata.
+TEST_CASE("Plugin table checks size and version before asking for metadata",
           "[plugins][orchestrator][abi][selector-group-priority]")
 {
-    static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR == 4u && SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR == 2u,
-                  "The combined provider and fan timing API uses plugin_types 4.2.");
+    static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR == 5u && SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR == 0u,
+                  "The provider descriptor uses plugin_types 5.0.");
     static_assert(SLIC3R_PLUGIN_API_CONFIG_DEF_MAJOR == 1u && SLIC3R_PLUGIN_API_CONFIG_DEF_MINOR == 7u,
                   "Group declarations, file paths and selector visibility use config_def 1.7.");
     static_assert(SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 4u && SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR == 0u,
                   "Versioned property registration uses orchestrator 4.0.");
     static_assert(std::is_same<plugin_initialize_fn, int32_t (*)(void *, storage_handle *)>::value,
-                  "Initialization returns a diagnostic id through the plugin_types 4.0 interface.");
+                  "Initialization returns a diagnostic id.");
     static_assert(offsetof(plugin_vtable, struct_size) == 0, "Provider table size is its first field.");
     static_assert(offsetof(plugin_vtable, clear) > offsetof(plugin_vtable, run), "Cleanup follows the required prefix.");
-    static_assert(offsetof(plugin_vtable, get_exclusive_group_priority) > offsetof(plugin_vtable, clear),
-                  "Group preference is an independent optional tail.");
     static_assert(offsetof(raw_exclusive_group_def, declaring_plugin_id) > offsetof(raw_exclusive_group_def, exclusive_group),
                   "The complete descriptor names its registered declaring member.");
     static_assert(offsetof(raw_exclusive_group_def, has_mode) > offsetof(raw_exclusive_group_def, value_when_absent),
@@ -549,41 +653,211 @@ TEST_CASE("Group preference defaults to 100 when the optional ABI callback is om
     state.id = "slic3r.test.sized_metadata";
     state.step = STEP_POST_INFILL;
     state.group_priority = -3;
+    prepare_service_data(state);
+    const uint32_t bootstrap = uint32_t(offsetof(plugin_vtable, get_plugin_data) + sizeof(service_vtable()->get_plugin_data));
     const uint32_t required = uint32_t(offsetof(plugin_vtable, run) + sizeof(service_vtable()->run));
     const uint32_t clear_end = uint32_t(offsetof(plugin_vtable, clear) + sizeof(service_vtable()->clear));
-    const uint32_t priority_end = uint32_t(offsetof(plugin_vtable, get_exclusive_group_priority) +
-                                           sizeof(service_vtable()->get_exclusive_group_priority));
-    for (uint32_t size : {required, clear_end - 1, clear_end, priority_end - 1, priority_end}) {
+    for (uint32_t size : {required, clear_end - 1, clear_end}) {
         INFO(size);
         plugin_vtable table = *service_vtable();
         table.struct_size = size;
         Plugin plugin({&state, &table}, "Slic3r", "");
-        CHECK(plugin.get_exclusive_group_priority() == (size >= priority_end ? -3 : 100));
+        CHECK(plugin.get_exclusive_group_priority() == -3);
         CHECK_FALSE(plugin.has_clear());
         // Changing the original table must not replace the copied execution function.
         table.run = nullptr;
         plugin_run_context context = {};
         state.allow_null_payload = true;
         plugin.run(context);
-        CHECK(state.run_count.load() > 0);
+        CHECK(state.run_count.load() == state.descriptor_calls);
     }
     plugin_vtable table = *service_vtable();
-    table.get_exclusive_group_priority = nullptr;
-    Plugin omitted({&state, &table}, "Slic3r", "");
-    CHECK(omitted.get_exclusive_group_priority() == 100);
-    table = *service_vtable();
-    state.group_priority = 7;
+    CHECK_THROWS_WITH(Plugin({&state, nullptr}, "Slic3r", ""), Catch::Contains("no vtable"));
+    state.descriptor.exclusive_group_priority = 7;
     Plugin positive({&state, &table}, "Slic3r", "");
     CHECK(positive.get_exclusive_group_priority() == 7);
+    state.descriptor_calls = 0;
+    table.struct_size = bootstrap - 1;
+    CHECK_THROWS_WITH(Plugin({&state, &table}, "Slic3r", ""), Catch::Contains("incomplete startup prefix"));
     table.struct_size = required - 1;
-    table.get_id = nullptr;
+    table.get_plugin_data = nullptr;
     CHECK_THROWS_WITH(Plugin({&state, &table}, "Slic3r", ""), Catch::Contains("incomplete required prefix"));
     table.struct_size = sizeof(table);
     CHECK_THROWS_WITH(Plugin({&state, &table}, "Slic3r", ""), Catch::Contains("missing callbacks"));
+    table = *service_vtable();
+    ++table.api_version.major;
+    CHECK_THROWS_WITH(Plugin({&state, &table}, "Slic3r", ""), Catch::Contains("incompatible API major"));
+    table = *service_vtable();
+    ++table.api_version.minor;
+    CHECK_THROWS_WITH(Plugin({&state, &table}, "Slic3r", ""), Catch::Contains("newer API minor"));
+    CHECK(state.descriptor_calls == 0);
     struct ExtendedTable { plugin_vtable table; uint64_t unknown; } extended = {*service_vtable(), 42};
     extended.table.struct_size = sizeof(extended);
     Plugin future({&state, &extended.table}, "Slic3r", "");
     CHECK(future.get_exclusive_group_priority() == 7);
+}
+
+TEST_CASE("Plugin descriptor checks its own size and id", "[plugins][orchestrator][abi]")
+{
+    ServicePluginState state;
+    state.id = "test.descriptor";
+    prepare_service_data(state);
+    plugin_instance instance = {&state, service_vtable()};
+    const uint32_t required = uint32_t(offsetof(raw_plugin_descriptor, defined_config_keys) +
+                                       sizeof(state.descriptor.defined_config_keys));
+    SECTION("Exact size") { state.descriptor.struct_size = required; }
+    SECTION("Oversized data") {
+        struct ExtendedData { raw_plugin_descriptor descriptor; uint64_t unknown; } data = {state.descriptor, 42};
+        data.descriptor.struct_size = sizeof(data);
+        plugin_vtable table = *instance.vt;
+        table.get_plugin_data = [](void *ctx) -> const raw_plugin_descriptor * {
+            return &static_cast<ExtendedData *>(ctx)->descriptor;
+        };
+        CHECK(Plugin({&data, &table}, "", "").get_id() == state.id);
+        return;
+    }
+    SECTION("Truncated data") {
+        state.descriptor.struct_size = required - 1;
+        CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("descriptor has an incomplete"));
+        return;
+    }
+    SECTION("NULL data") {
+        state.null_descriptor = true;
+        CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("no descriptor"));
+        return;
+    }
+    SECTION("NULL or empty id") {
+        for (const char *id : {static_cast<const char *>(nullptr), ""}) {
+            state.descriptor.id = id;
+            CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("descriptor has no id"));
+        }
+        return;
+    }
+    CHECK(Plugin(instance, "", "").get_id() == state.id);
+    CHECK(state.descriptor_calls == 1);
+}
+
+TEST_CASE("Plugin descriptor validates arrays before copying metadata", "[plugins][orchestrator][abi]")
+{
+    ServicePluginState state;
+    state.id = "test.descriptor.arrays";
+    prepare_service_data(state);
+    plugin_instance instance = {&state, service_vtable()};
+    raw_plugin_descriptor &data = state.descriptor;
+    std::vector<raw_used_config_key> used(RAW_PLUGIN_MAX_CONFIG_KEYS);
+    std::vector<const char *> defined(RAW_PLUGIN_MAX_CONFIG_KEYS, nullptr);
+    std::vector<const char *> deps(RAW_PLUGIN_MAX_DEPENDENCIES, nullptr);
+    SECTION("Nonzero counts require arrays") {
+        data.dependencies = {nullptr, 1};
+        CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("invalid dependencies"));
+        data.dependencies = {};
+        data.used_config_key_count = 1;
+        CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("invalid used_config_keys"));
+        data.used_config_key_count = 0;
+        data.defined_config_key_count = 1;
+        CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("invalid defined_config_keys"));
+    }
+    SECTION("Zero counts do not read arrays") {
+        const char *key = "not read";
+        raw_used_config_key untyped = {key, RAW_CO_NONE, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE};
+        data.dependencies = {&key, 0};
+        data.used_config_keys = &untyped;
+        data.defined_config_keys = &key;
+        Plugin plugin(instance, "", "");
+        CHECK(plugin.get_dependencies().empty());
+        CHECK(plugin.get_used_config_keys().empty());
+        CHECK(plugin.get_defined_config_keys().empty());
+    }
+    SECTION("Array limits and NULL entries") {
+        data.dependencies = {deps.data(), RAW_PLUGIN_MAX_DEPENDENCIES};
+        data.used_config_keys = used.data();
+        data.used_config_key_count = RAW_PLUGIN_MAX_CONFIG_KEYS;
+        data.defined_config_keys = defined.data();
+        data.defined_config_key_count = RAW_PLUGIN_MAX_CONFIG_KEYS;
+        Plugin plugin(instance, "", "");
+        CHECK(plugin.get_dependencies().empty());
+        CHECK(plugin.get_used_config_keys().empty());
+        CHECK(plugin.get_defined_config_keys().empty());
+        ++data.dependencies.size;
+        CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("invalid dependencies"));
+        --data.dependencies.size;
+        ++data.used_config_key_count;
+        CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("invalid used_config_keys"));
+        --data.used_config_key_count;
+        ++data.defined_config_key_count;
+        CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("invalid defined_config_keys"));
+    }
+    SECTION("Defined settings need exactly one used type") {
+        data.used_config_keys = used.data();
+        data.used_config_key_count = 1;
+        used[0].key = "setting";
+        CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("without a value type"));
+        used[0].type = RAW_CO_BOOL;
+        data.defined_config_keys = defined.data();
+        data.defined_config_key_count = 1;
+        defined[0] = "different";
+        CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("without a matching used_config_keys entry"));
+        defined[0] = used[0].key;
+        used[1] = used[0];
+        used[1].type = RAW_CO_STRING;
+        data.used_config_key_count = 2;
+        CHECK_THROWS_WITH(Plugin(instance, "", ""), Catch::Contains("conflicting used_config_keys types"));
+    }
+}
+
+TEST_CASE("Plugin owns copied metadata and preserves descriptor fallbacks", "[plugins][orchestrator][abi]")
+{
+    ServicePluginState state;
+    char id[] = "copy.id", name[] = "name", description[] = "description", group[] = "group";
+    char dependency[] = "other.plugin", key[] = "setting";
+    const char *dependencies[] = {dependency, nullptr, "second", dependency};
+    const char *defined[] = {key, nullptr, key};
+    raw_used_config_key used[] = {
+        {key, RAW_CO_BOOL, RAW_CONTAINER_TYPE_REGION, RAW_PRESET_TYPE_FFF_PRINT},
+        {},
+        {key, RAW_CO_BOOL, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE}
+    };
+    state.descriptor = {sizeof(raw_plugin_descriptor), STEP_POST_INFILL, id, name, description, group,
+        9, -4, {dependencies, 4}, 3, 3, used, defined};
+    const plugin_instance instance = {&state, service_vtable()};
+    SECTION("Deep copy retains list order and duplicates") {
+        Plugin plugin(instance, "", "");
+        id[0] = name[0] = description[0] = group[0] = dependency[0] = key[0] = '\0';
+        used[0].type = RAW_CO_NONE;
+        state.descriptor = {};
+        CHECK(plugin.get_id() == "copy.id");
+        CHECK(plugin.get_name() == "name");
+        CHECK(plugin.get_description() == "description");
+        CHECK(plugin.get_exclusive_group() == "group");
+        CHECK(plugin.get_step() == STEP_POST_INFILL);
+        CHECK(plugin.get_priority() == 9);
+        CHECK(plugin.get_exclusive_group_priority() == -4);
+        const std::vector<std::string> expected_dependencies = {"other.plugin", "second", "other.plugin"};
+        CHECK(plugin.get_dependencies() == expected_dependencies);
+        REQUIRE(plugin.get_used_config_keys().size() == 2);
+        CHECK(plugin.get_used_config_keys()[0].key == "setting");
+        CHECK(plugin.get_used_config_keys()[0].type == RAW_CO_BOOL);
+        CHECK(plugin.get_used_config_keys()[0].container_type == RAW_CONTAINER_TYPE_REGION);
+        CHECK(plugin.get_used_config_keys()[0].option_preset_type == RAW_PRESET_TYPE_FFF_PRINT);
+        CHECK(plugin.get_used_config_keys()[1].container_type == RAW_CONTAINER_TYPE_NONE);
+        REQUIRE(plugin.get_defined_config_keys().size() == 2);
+        for (const Plugin::DefinedConfigKey &entry : plugin.get_defined_config_keys()) {
+            CHECK(entry.key == "setting");
+            CHECK(entry.type == RAW_CO_BOOL);
+        }
+    }
+    SECTION("NULL fields and explicit empty strings") {
+        state.descriptor.name = state.descriptor.description = state.descriptor.exclusive_group = nullptr;
+        Plugin fallback(instance, "", "");
+        CHECK(fallback.get_name() == id);
+        CHECK(fallback.get_description().empty());
+        CHECK(fallback.get_exclusive_group() == id);
+        state.descriptor.name = state.descriptor.description = state.descriptor.exclusive_group = "";
+        Plugin empty(instance, "", "");
+        CHECK(empty.get_name() == id);
+        CHECK(empty.get_description().empty());
+        CHECK(empty.get_exclusive_group().empty());
+    }
 }
 
 // Copy the C++ adapter's cleanup function at each optional-field boundary, then change the original table and invoke the copy.
@@ -594,11 +868,13 @@ TEST_CASE("Sized callback tables retain cleanup only when its complete pointer i
     Orchestrator &host = Orchestrator::instance();
     ClearTrackingPlugin probe(reinterpret_cast<orchestrator_handle *>(&host), "slic3r.test.sized_clear");
     const plugin_instance original = probe.c_instance();
+    const raw_plugin_descriptor *data = original.vt->get_plugin_data(original.ctx);
+    const plugin_instance repeated = probe.c_instance();
+    CHECK(repeated.vt->get_plugin_data(repeated.ctx) == data);
+    CHECK(data->exclusive_group_priority == RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY);
     const uint32_t required = uint32_t(offsetof(plugin_vtable, run) + sizeof(original.vt->run));
     const uint32_t clear_end = uint32_t(offsetof(plugin_vtable, clear) + sizeof(original.vt->clear));
-    const uint32_t preference_end = uint32_t(offsetof(plugin_vtable, get_exclusive_group_priority) +
-                                              sizeof(original.vt->get_exclusive_group_priority));
-    for (uint32_t size : {required, clear_end - 1, clear_end, preference_end - 1, preference_end}) {
+    for (uint32_t size : {required, clear_end - 1, clear_end}) {
         INFO(size);
         probe.reset();
         plugin_vtable table = *original.vt;
@@ -611,6 +887,14 @@ TEST_CASE("Sized callback tables retain cleanup only when its complete pointer i
         CHECK(probe.clear_count() == (size >= clear_end ? 1u : 0u));
         CHECK(probe.clear_print() == nullptr);
     }
+    ServicePluginState service;
+    service.id = "test.service.no_cleanup";
+    service.step = BRIDGE_DETECTOR;
+    service.exclusive_group = "";
+    prepare_service_data(service);
+    plugin_vtable table = *service_vtable();
+    table.clear = original.vt->clear;
+    CHECK_THROWS_WITH(Plugin({&service, &table}, "", ""), Catch::Contains("without a supported pipeline cleanup boundary"));
 }
 
 // Initialize only permanent no-op plugins, then finalize test-owned choice lists with temporary activation restored afterward.
@@ -641,8 +925,10 @@ TEST_CASE("Whole-step perimeter defaults include providers with distinct exclusi
             states[index].group_priority = priorities[index];
             states[index].exclusive_group = whole_step ? groups[index] : "finalize.group";
             states[index].reject_auto_during_initialize = index == 0;
-            if (host.get_plugin(ids[index]) == nullptr)
+            if (host.get_plugin(ids[index]) == nullptr) {
+                prepare_service_data(states[index]);
                 REQUIRE(host.register_plugin({&states[index], service_vtable()}));
+            }
             REQUIRE(host.set_plugin_active(ids[index], false));
         }
         if (!whole_step) {

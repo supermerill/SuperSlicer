@@ -1609,7 +1609,9 @@ static bool manifest_is_compatible(const std::string &abi_lines)
     PluginPackageMetadata metadata;
     std::string error;
     REQUIRE(parse_plugin_package_metadata(
-        "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n[abi]\nslic3r_plugin_types.h=4.1\n" + abi_lines,
+        "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n[abi]\nslic3r_plugin_types.h=" +
+        std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR) + "." +
+        std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR) + "\n" + abi_lines,
         metadata, error));
     return metadata.compatibility.compatible();
 }

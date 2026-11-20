@@ -325,7 +325,7 @@ target_compile_definitions(${_TEST_NAME}_tests PRIVATE
     SLIC3R_TEST_PLUGIN_THROW_REGISTER_DLL=R"\($<TARGET_FILE:plugin_loader_throw_register_fixture>\)")
 
 # Malformed protocol fixtures must fail before their throwing registration runs.
-foreach(_variant IN ITEMS abi3 legacy_abi unknown_api zero_api_table missing_vtable invalid_api_size changing_api_size old_speed_fan)
+foreach(_variant IN ITEMS abi3 abi42 legacy_abi unknown_api zero_api_table missing_vtable invalid_api_size changing_api_size old_speed_fan)
     string(TOUPPER "${_variant}" _variant_upper)
     add_library(plugin_loader_${_variant}_fixture SHARED plugin_loader_fixture.cpp)
     target_compile_definitions(plugin_loader_${_variant}_fixture PRIVATE
@@ -338,6 +338,21 @@ foreach(_variant IN ITEMS abi3 legacy_abi unknown_api zero_api_table missing_vta
     target_compile_definitions(${_TEST_NAME}_tests PRIVATE
         SLIC3R_TEST_PLUGIN_${_variant_upper}_DLL=R"\($<TARGET_FILE:plugin_loader_${_variant}_fixture>\)")
 endforeach()
+
+add_library(plugin_loader_metadata_fixture SHARED plugin_loader_fixture.cpp)
+target_compile_definitions(plugin_loader_metadata_fixture PRIVATE SLIC3R_PLUGIN_EXPORTS SLIC3R_TEST_PLUGIN_METADATA)
+target_include_directories(plugin_loader_metadata_fixture PRIVATE ../../src)
+if (WIN32)
+    target_link_libraries(plugin_loader_metadata_fixture PRIVATE Slic3r)
+    target_compile_definitions(${_TEST_NAME}_tests PRIVATE
+        SLIC3R_TEST_PLUGIN_METADATA_HOST_DLL=R"\($<TARGET_FILE:Slic3r>\)")
+else()
+    target_link_libraries(plugin_loader_metadata_fixture PRIVATE libslic3r)
+endif()
+set_target_properties(plugin_loader_metadata_fixture PROPERTIES FOLDER "tests/plugins")
+add_dependencies(${_TEST_NAME}_tests plugin_loader_metadata_fixture)
+target_compile_definitions(${_TEST_NAME}_tests PRIVATE
+    SLIC3R_TEST_PLUGIN_METADATA_DLL=R"\($<TARGET_FILE:plugin_loader_metadata_fixture>\)")
 
 target_link_libraries(${_TEST_NAME}_tests test_common test_common_data libslic3r)
 # Scoped to the strict-freeze tests so toggling the option rebuilds only them.
@@ -425,6 +440,18 @@ if (TARGET python_plugin_loader)
         )
     endforeach()
 
+    # The neutral Python packages follow the public plugin table version.
+    set(_plugin_types_header "${CMAKE_CURRENT_SOURCE_DIR}/../../src/libslic3r/Api/plugin/c/slic3r_plugin_types.h")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_plugin_types_header}")
+    file(STRINGS "${_plugin_types_header}" _plugin_types_major REGEX "^#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR ")
+    file(STRINGS "${_plugin_types_header}" _plugin_types_minor REGEX "^#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR ")
+    string(REGEX REPLACE "^.* ([0-9]+)u$" "\\1" _plugin_types_major "${_plugin_types_major}")
+    string(REGEX REPLACE "^.* ([0-9]+)u$" "\\1" _plugin_types_minor "${_plugin_types_minor}")
+    set(TEST_PLUGIN_TYPES_VERSION "${_plugin_types_major}.${_plugin_types_minor}")
+    foreach(_package pure_python_package python_priority_low_package python_priority_high_package invalid_python_clear_package)
+        configure_file("${_package}/version.ini.in" "${_package}/version.ini" @ONLY)
+    endforeach()
+
     add_custom_target(${_TEST_NAME}_python_runtime
         COMMAND "${CMAKE_COMMAND}" -E remove_directory
             "${_python_test_runtime_directory}/plugins/python"
@@ -443,22 +470,34 @@ if (TARGET python_plugin_loader)
         COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/pure_python_package"
             "${_python_test_runtime_directory}/plugins/python.external.package_root"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_BINARY_DIR}/pure_python_package/version.ini"
+            "${_python_test_runtime_directory}/plugins/python.external.package_root/version.ini"
         ${_python_plugin_copy_commands}
         COMMAND "${CMAKE_COMMAND}" -E remove_directory
             "${_python_test_runtime_directory}/plugins/python.test.priority.low"
         COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/python_priority_low_package"
             "${_python_test_runtime_directory}/plugins/python.test.priority.low"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_BINARY_DIR}/python_priority_low_package/version.ini"
+            "${_python_test_runtime_directory}/plugins/python.test.priority.low/version.ini"
         COMMAND "${CMAKE_COMMAND}" -E remove_directory
             "${_python_test_runtime_directory}/plugins/python.test.priority.high"
         COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/python_priority_high_package"
             "${_python_test_runtime_directory}/plugins/python.test.priority.high"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_BINARY_DIR}/python_priority_high_package/version.ini"
+            "${_python_test_runtime_directory}/plugins/python.test.priority.high/version.ini"
         COMMAND "${CMAKE_COMMAND}" -E remove_directory
             "${_python_test_runtime_directory}/plugins/python.test.clear.invalid_registration"
         COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/invalid_python_clear_package"
             "${_python_test_runtime_directory}/plugins/python.test.clear.invalid_registration"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_BINARY_DIR}/invalid_python_clear_package/version.ini"
+            "${_python_test_runtime_directory}/plugins/python.test.clear.invalid_registration/version.ini"
         COMMENT "Copy Python plugin runtime to plugin tests"
         VERBATIM
     )

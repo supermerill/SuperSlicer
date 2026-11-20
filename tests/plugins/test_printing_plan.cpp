@@ -340,6 +340,7 @@ struct PlanEventEditorState
     std::atomic_uint32_t setup_run_count{0};
     std::atomic_uint32_t run_count{0};
     std::atomic_bool payload_valid{true};
+    raw_plugin_descriptor descriptor = {};
 };
 
 PlanEventEditorState g_first_plan_event_editor{"test.extrusion_edit.events.first", -10, 0};
@@ -347,15 +348,17 @@ PlanEventEditorState g_second_plan_event_editor{"test.extrusion_edit.events.seco
 PlanEventEditorState g_ordering_boundary_probe{"test.ordering.boundary.probe", 20000, 0};
 bool g_ordering_boundary_fail = false;
 
-const char *plan_event_editor_id(void *ctx) { return static_cast<PlanEventEditorState *>(ctx)->id; }
-const char *plan_event_editor_name(void *ctx) { return static_cast<PlanEventEditorState *>(ctx)->id; }
-const char *plan_event_editor_description(void *) { return "Records global plan event scheduling."; }
-const char *plan_event_editor_group(void *) { return ""; }
-slicing_step_t plan_event_editor_step(void *) { return STEP_EXTRUSION_EDIT; }
-int32_t plan_event_editor_priority(void *ctx) { return static_cast<PlanEventEditorState *>(ctx)->priority; }
-const_strings_t plan_event_editor_dependencies(void *) { return {}; }
-int32_t plan_event_editor_used_keys(void *, raw_used_config_key *) { return 0; }
-int32_t plan_event_editor_defined_keys(void *, const char **) { return 0; }
+// Borrow the metadata prepared for this editor without changing it.
+const raw_plugin_descriptor *plan_event_editor_data(void *ctx);
+const raw_plugin_descriptor *plan_event_editor_data(void *ctx) { return &static_cast<PlanEventEditorState *>(ctx)->descriptor; }
+// Prepare the editor's metadata before registration; the state owns the descriptor.
+void prepare_plan_event_editor_data(PlanEventEditorState &state, slicing_step_t step);
+void prepare_plan_event_editor_data(PlanEventEditorState &state, slicing_step_t step)
+{
+    state.descriptor = {sizeof(raw_plugin_descriptor), step, state.id, state.id,
+        "Records global plan event scheduling.", "", state.priority,
+        RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY, {}, 0, 0, nullptr, nullptr};
+}
 int32_t plan_event_editor_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
 
 void plan_event_editor_setup(void *ctx, const plugin_run_context *run_ctx, uint32_t run_count)
@@ -403,19 +406,12 @@ const plugin_vtable *plan_event_editor_vtable()
 {
     static const plugin_vtable table = {
         sizeof(plugin_vtable),
-        &plan_event_editor_id,
-        &plan_event_editor_name,
-        &plan_event_editor_description,
-        &plan_event_editor_group,
-        &plan_event_editor_step,
-        &plan_event_editor_dependencies,
-        &plan_event_editor_priority,
-        &plan_event_editor_used_keys,
-        &plan_event_editor_defined_keys,
+        {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        &plan_event_editor_data,
         &plan_event_editor_initialize,
         &plan_event_editor_setup,
         &plan_event_editor_setup_run,
-        &plan_event_editor_run
+        &plan_event_editor_run, nullptr
     };
     return &table;
 }
@@ -427,6 +423,7 @@ void register_plan_event_editors()
     for (PlanEventEditorState *state : states) {
         if (orchestrator.get_plugin(state->id) != nullptr)
             continue;
+        prepare_plan_event_editor_data(*state, STEP_EXTRUSION_EDIT);
         plugin_instance instance = {state, plan_event_editor_vtable()};
         REQUIRE(orchestrator.register_plugin(instance));
     }
@@ -1666,12 +1663,12 @@ void register_ordering_boundary_probe()
         return;
     static const plugin_vtable table = [] {
         plugin_vtable value = *plan_event_editor_vtable();
-        value.get_step = [](void *) { return STEP_ORDERING; };
         value.setup = [](void *, const plugin_run_context *, uint32_t) {};
         value.setup_run = [](void *, const plugin_run_context *) {};
         value.run = &ordering_boundary_probe_run;
         return value;
     }();
+    prepare_plan_event_editor_data(g_ordering_boundary_probe, STEP_ORDERING);
     REQUIRE(orchestrator.register_plugin({&g_ordering_boundary_probe, &table}));
 }
 

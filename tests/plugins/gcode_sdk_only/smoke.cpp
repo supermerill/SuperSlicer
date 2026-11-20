@@ -1,8 +1,8 @@
 /*
 Run the isolated SDK DLL's firmware probe. The dynamic loader resolves its host
 C ABI and SDK implementation before main() can report the probe's exit status.
-The exported version table must also declare the fan/timing headers used in the
-other translation unit, so package compatibility checks see the real requirements.
+The exported version table must declare the registration ABI and the fan/timing
+headers used in the other translation unit, so package checks see the actual requirements.
 
     main()
     |-- slic3r_plugin_abi_version(): verify the complete public requirement table
@@ -31,6 +31,9 @@ int main()
     std::vector<slic3r_major_minor_version> versions(size_t(count), slic3r_major_minor_version{});
     if (slic3r_plugin_abi_version(versions.data()) != count)
         return 11;
+    if (versions[SLIC3R_PLUGIN_API_PLUGIN_TYPES].major != SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR ||
+        versions[SLIC3R_PLUGIN_API_PLUGIN_TYPES].minor != SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR)
+        return 15;
     if (versions[SLIC3R_PLUGIN_API_FAN_POLICY].major != SLIC3R_PLUGIN_API_FAN_POLICY_MAJOR ||
         versions[SLIC3R_PLUGIN_API_FAN_POLICY].minor != SLIC3R_PLUGIN_API_FAN_POLICY_MINOR)
         return 12;

@@ -432,11 +432,12 @@ void CreateToolChange::run_impl(const plugin_run_context *run_ctx) const
 
 void register_create_tool_change_plugin(orchestrator_handle *orchestrator)
 {
-    orchestrator_register_plugin(
-        orchestrator, CreateToolChange::instance(orchestrator).c_instance());
     const plugin_instance member = CreateToolChange::instance(orchestrator).c_instance();
+    orchestrator_register_plugin(orchestrator, member);
     raw_exclusive_group_def definition = raw_exclusive_group_def_init();
-    definition.exclusive_group = member.vt->get_exclusive_group(member.ctx);
+    const raw_plugin_descriptor *data = member.vt->get_plugin_data(member.ctx);
+    if (data == nullptr) return;
+    definition.exclusive_group = data->exclusive_group;
     definition.label = "Tool changes";
     definition.tooltip = "Selects how ordered tool visits materialize physical tool selection.";
     CreateToolChange::instance(orchestrator).register_exclusive_group(STEP_LAYER_EXTRUSION_EDIT, definition);

@@ -1108,10 +1108,12 @@ private:
 
 void register_default_skirt_generator_plugin(orchestrator_handle *orchestrator)
 {
-    orchestrator_register_plugin(orchestrator, DefaultSkirtGenerator::instance(orchestrator).c_instance());
     const plugin_instance member = DefaultSkirtGenerator::instance(orchestrator).c_instance();
+    orchestrator_register_plugin(orchestrator, member);
     raw_exclusive_group_def definition = raw_exclusive_group_def_init();
-    definition.exclusive_group = member.vt->get_exclusive_group(member.ctx);
+    const raw_plugin_descriptor *data = member.vt->get_plugin_data(member.ctx);
+    if (data == nullptr) return;
+    definition.exclusive_group = data->exclusive_group;
     definition.label = "Skirt generator";
     definition.tooltip = "Selects which plugin generates skirt extrusion around the first-layer envelope.";
     DefaultSkirtGenerator::instance(orchestrator).register_exclusive_group(STEP_SKIRT_BRIM, definition);

@@ -302,7 +302,8 @@ TEST_CASE("Disabled built-in property holders permit initializing package replac
         {
             boost::nowide::ofstream manifest((package / "version.ini").string());
             manifest << "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n"
-                        "[abi]\nslic3r_plugin_types.h=4.0\n[contracts]\n" << name << "="
+                        "[abi]\nslic3r_plugin_types.h=" << SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR
+                     << "." << SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR << "\n[contracts]\n" << name << "="
                      << (requested || layout ? 1 : 2) << "\n";
         }
         PluginPackageMetadata metadata;
@@ -323,7 +324,8 @@ TEST_CASE("Disabled built-in property holders permit initializing package replac
                 // A separate matching manifest gives this descriptor a package holder.
                 boost::nowide::ofstream manifest((package / "version.ini").string());
                 manifest << "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n"
-                            "[abi]\nslic3r_plugin_types.h=4.0\n[contracts]\n" << name << "=1\n";
+                            "[abi]\nslic3r_plugin_types.h=" << SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR
+                         << "." << SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR << "\n[contracts]\n" << name << "=1\n";
                 manifest.close();
                 REQUIRE(read_plugin_package_metadata((package / "version.ini").string(), metadata, error));
                 REQUIRE(metadata.contracts.size() == 1);

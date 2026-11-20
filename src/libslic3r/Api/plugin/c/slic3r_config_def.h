@@ -19,8 +19,8 @@
    name that member and call orchestrator_register_exclusive_group() while its
    installed package directory is current during loading. The application keeps
    one complete description, preferring enabled describing members by their
-   group priority, a number each plugin reports (smallest preferred; 100 when
-   absent), then by id. Descriptions supplied
+   group priority (smallest preferred), then by id. The C descriptor requires
+   the group priority; the C++ and Python adapters default to 100. Descriptions supplied
    by the slicer itself cannot be replaced by member descriptions.
    Member text uses its named translation catalogue; without a catalogue owned
    by that package it is displayed verbatim and a non-fatal warning is recorded.

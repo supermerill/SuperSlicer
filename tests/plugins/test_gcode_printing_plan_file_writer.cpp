@@ -1019,6 +1019,7 @@ struct StepProbeState
     const char *id;
     slicing_step_t step;
     int32_t priority;
+    raw_plugin_descriptor descriptor = {};
 };
 
 // The STEP_GCODE modifier: appends a movement to the output and fails as its mode requests.
@@ -1051,14 +1052,8 @@ const char *const k_step_gcode_modifier_line = "G1 X10 Y10 F1000\n";
 using ProbeRunFn = void (*)(void *, const plugin_run_context *);
 
 // Callbacks of the test plugins' C vtable. Each one answers from the StepProbeState behind the context.
-const char *probe_id(void *ctx);
-const char *probe_description(void *ctx);
-const char *probe_empty_text(void *ctx);
-slicing_step_t probe_step(void *ctx);
-int32_t probe_priority(void *ctx);
-const_strings_t probe_dependencies(void *ctx);
-int32_t probe_used_keys(void *ctx, raw_used_config_key *keys);
-int32_t probe_defined_keys(void *ctx, const char **keys);
+// Borrow the metadata prepared for the probe without changing it.
+const raw_plugin_descriptor *probe_data(void *ctx);
 int32_t probe_initialize(void *ctx, storage_handle *storage);
 void probe_setup(void *ctx, const plugin_run_context *run_ctx, uint32_t run_count);
 void probe_setup_run(void *ctx, const plugin_run_context *run_ctx);
@@ -1087,14 +1082,7 @@ void prepare_pending_step_gcode_print(Print &print);
 // Run export_gcode() and return the error message of the exception it throws, or an empty text.
 std::string export_gcode_error(Print &print, const boost::filesystem::path &path, GCodeProcessorResult &result);
 
-const char *probe_id(void *ctx) { return static_cast<StepProbeState *>(ctx)->id; }
-const char *probe_description(void *) { return "Test plugin of the STEP_GCODE tests."; }
-const char *probe_empty_text(void *) { return ""; }
-slicing_step_t probe_step(void *ctx) { return static_cast<StepProbeState *>(ctx)->step; }
-int32_t probe_priority(void *ctx) { return static_cast<StepProbeState *>(ctx)->priority; }
-const_strings_t probe_dependencies(void *) { return {}; }
-int32_t probe_used_keys(void *, raw_used_config_key *) { return 0; }
-int32_t probe_defined_keys(void *, const char **) { return 0; }
+const raw_plugin_descriptor *probe_data(void *ctx) { return &static_cast<StepProbeState *>(ctx)->descriptor; }
 int32_t probe_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
 void probe_setup(void *, const plugin_run_context *, uint32_t) {}
 void probe_setup_run(void *, const plugin_run_context *) {}
@@ -1136,19 +1124,12 @@ plugin_vtable make_probe_vtable(ProbeRunFn run)
 {
     return plugin_vtable {
         sizeof(plugin_vtable),
-        &probe_id,
-        &probe_id,
-        &probe_description,
-        &probe_empty_text,
-        &probe_step,
-        &probe_dependencies,
-        &probe_priority,
-        &probe_used_keys,
-        &probe_defined_keys,
+        {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        &probe_data,
         &probe_initialize,
         &probe_setup,
         &probe_setup_run,
-        run
+        run, nullptr
     };
 }
 
@@ -1157,6 +1138,9 @@ void register_probe_plugin(StepProbeState &state, const plugin_vtable *vtable)
     Orchestrator &orchestrator = Orchestrator::instance();
     if (orchestrator.get_plugin(state.id) != nullptr)
         return;
+    state.descriptor = {sizeof(raw_plugin_descriptor), state.step, state.id, state.id,
+        "Test plugin of the STEP_GCODE tests.", "", state.priority,
+        RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY, {}, 0, 0, nullptr, nullptr};
     plugin_instance instance = {&state, vtable};
     REQUIRE(orchestrator.register_plugin(instance));
     Plugin *plugin = orchestrator.get_plugin(state.id);

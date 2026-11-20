@@ -15,7 +15,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_plugin_types.h"
 
 /*
-Plugin copies a validated C function table for the slicer application.
+Plugin copies a validated C function table and its metadata for the slicer application.
 The plugin object and its executable code remain owned by the plugin.
 Call initialize(), then setup(), setup_run() and run().
 These phases prepare the plugin before executing its jobs.
@@ -23,8 +23,8 @@ These calls associate the host's execution state with their calling thread.
 clear() releases a Print's cached data at a saved pipeline boundary or during Print destruction.
 It receives the Print identity and the same persistent storage used during setup().
 
-The wrapper copies callback addresses and descriptive text after validating the
-reported C table size. It does not own the provider object or the executable
+The wrapper validates the table's version and size, then copies callback
+addresses and the metadata read from its descriptor. It does not own the provider object or the executable
 code those addresses refer to. Keep both alive through every host callback.
 Cleanup at a saved pipeline boundary releases data for the supplied Print;
 it does not destroy the registered provider.
@@ -80,7 +80,8 @@ protected:
     std::vector<UsedConfigKey> m_used_config_keys;
     std::vector<DefinedConfigKey> m_defined_config_keys;
     int m_priority;
-    int32_t m_exclusive_group_priority = 100;
+    // Preference among alternatives, copied from the required descriptor field; the smallest wins.
+    int32_t m_exclusive_group_priority;
     // Number of run() calls since registration; tests use it to prove that a service did not run.
     // Copy construction starts at zero, copy assignment keeps the target's value, which keeps Plugin copyable.
     // The increment happens before the plugin callback, so a failing run is counted too.
@@ -94,8 +95,8 @@ protected:
     mutable RunCounter m_run_count;
 
 public:
-    // Check and copy the function table and descriptions while borrowing the plugin object.
-    // Slicing data is unchanged; invalid descriptions or allocation failures throw before registration.
+    // Check the ABI version and copy the function table and metadata while borrowing the plugin object.
+    // Invalid table or descriptor fields and allocation failures throw before registration.
     Plugin(plugin_instance c_api,
            std::string default_translation_domain,
            std::string package_root);

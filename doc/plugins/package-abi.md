@@ -8,7 +8,7 @@ package_version = 1.0.0
 slicer_version = 2.7.63.0-alpha+UNKNOWN
 
 [abi]
-slic3r_plugin_types.h = 4.1
+slic3r_plugin_types.h = 5.0
 slic3r_orchestrator.h = 4.0
 slic3r_slicing_step.h = 2.4
 slic3r_config_def.h = 1.7
@@ -32,7 +32,18 @@ must match the host; required minor versions must not exceed it. `0.0` denotes
 an unused contract. Unknown nonzero requirements, duplicate keys, invalid
 versions and missing ABI declarations are incompatible.
 
-The plugin-types 4.1 initialization callback returns an error identifier: zero
+Plugin-types 5.0 replaces individual metadata callbacks with `get_plugin_data()`.
+Its return value is a plugin-owned descriptor that remains valid while the plugin
+is registered. The host checks its size, then copies its strings and arrays.
+Starting with v5, the table's size, version and descriptor getter are fixed in
+position and meaning, as are the descriptor's size, step and id. The host
+rejects a different major or a newer minor before calling the getter. Packages
+built against 4.x must be rebuilt; their manifest or exported version table is
+checked before the host can reach registration.
+An optional field added in a minor version starts at or beyond the previously
+published `sizeof` and may be read only if it fits within `struct_size`.
+
+The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The
 orchestrator 4.0 interface supplies versioned property registration and
 `orchestrator_property_version()`, activation-independent registration lookup
@@ -61,11 +72,11 @@ Config-option 3.1 adds `graph_data_create()` and `graph_data_free()` for standal
 host graphs copied from plugin points. Borrowed configuration graphs remain read-only
 and must not be freed. Existing 3.0 packages remain compatible.
 
-Plugin-types 4.1 includes the support-toolpath header identity
+The header identities include
 `SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH` (58), naming
 `steps/slic3r_step_support_toolpath.h`, and the exporter header identity
 `SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT` (59), naming
-`steps/slic3r_step_gcode_export.h`. Its sized vtable layout is unchanged from 4.0.
+`steps/slic3r_step_gcode_export.h`.
 
 Data-tree 5.0 removes the branch surface modifier and reserves bit 10. Support-toolpath
 2.0 removes the branch role: branch bodies are sparse support, and the sheath algorithm

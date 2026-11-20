@@ -9,6 +9,12 @@ using namespace Slic3r;
 
 extern "C" int test_plugin_api_headers_c(void);
 
+namespace {
+const std::string plugin_types_abi = "[abi]\nslic3r_plugin_types.h=" +
+    std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR) + "." +
+    std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR) + "\n";
+const std::string plugin_types_abi_line = plugin_types_abi.substr(sizeof("[abi]\n") - 1);
+}
 // Maxima retain every selected source even when no compatible plugin remains.
 TEST_CASE("Dynamic contract maxima retain failed providers until user deactivation", "[plugins][contracts]")
 {
@@ -85,7 +91,7 @@ TEST_CASE("Dynamic contract cycles can reject every provider", "[plugins][contra
 
 TEST_CASE("Package shared contracts parse literal names and reject invalid versions", "[plugins][contracts][repository]")
 {
-    const std::string prefix = "[plugin]\npackage_version=1\nslicer_version=1\n[abi]\nslic3r_plugin_types.h=4.0\n";
+    const std::string prefix = "[plugin]\npackage_version=1\nslicer_version=1\n" + plugin_types_abi;
     for (const std::string &section : {std::string(""), std::string("[contracts]\nfixture.payload=1\n"),
              std::string("[contracts]\nfixture.payload=0\n"), std::string("[contracts]\nslic3r_plugin_types.h=1\n"),
              std::string("[contracts]\nfixture.payload=1\nfixture.payload=2\n")}) {
@@ -126,7 +132,7 @@ TEST_CASE("Package ABI diagnostics identify the manifest section key and invalid
     const std::string declaration = GENERATE(std::string(""),
         std::string("[abi]\n"),
         std::string("[abi]\nslic3r_plugin_types.h=bad.version\n"),
-        std::string("[abi]\nslic3r_plugin_types.h=3.0\nslic3r_plugin_types.h=3.0\n"));
+        plugin_types_abi + plugin_types_abi_line);
     const boost::filesystem::path path = boost::filesystem::temp_directory_path() /
         boost::filesystem::unique_path("plugin-version-%%%%-%%%%.ini");
     {
@@ -148,9 +154,9 @@ TEST_CASE("Package ABI diagnostics identify the manifest section key and invalid
         CHECK(diagnostic.find("bad.version") != std::string::npos);
         CHECK(diagnostic.find("major.minor") != std::string::npos);
     }
-    if (declaration.find("3.0") != std::string::npos) {
+    if (declaration == plugin_types_abi + plugin_types_abi_line) {
         CHECK(diagnostic.find("line 6") != std::string::npos);
-        CHECK(diagnostic.find("slic3r_plugin_types.h=3.0") != std::string::npos);
+        CHECK(diagnostic.find(plugin_types_abi_line.substr(0, plugin_types_abi_line.size() - 1)) != std::string::npos);
     }
 }
 
@@ -160,7 +166,7 @@ TEST_CASE("Package ABI uses literal header names and ignores the build version",
         PluginPackageMetadata metadata;
         std::string error;
         REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=" + slicer +
-            "\n[abi]\nslic3r_plugin_types.h=4.0\nsteps/slic3r_step_post_perimeter.h=1.0\nfuture.h=0.0\n", metadata, error));
+            "\n" + plugin_types_abi + "steps/slic3r_step_post_perimeter.h=1.0\nfuture.h=0.0\n", metadata, error));
         CHECK(metadata.compatibility.compatible());
         REQUIRE(metadata.abi.size() == 3);
         CHECK(metadata.abi[1].header == "steps/slic3r_step_post_perimeter.h");
@@ -174,8 +180,8 @@ TEST_CASE("Orchestrator package requirements require major 4 and reject newer mi
     const std::string version = GENERATE(std::string("3.5"), std::string("4.0"), std::string("4.1"));
     PluginPackageMetadata metadata;
     std::string error;
-    REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n"
-        "[abi]\nslic3r_plugin_types.h=4.0\nslic3r_orchestrator.h=" + version + "\n", metadata, error));
+    REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
+        plugin_types_abi + "slic3r_orchestrator.h=" + version + "\n", metadata, error));
     CHECK(metadata.compatibility.compatible() == (version == "4.0"));
 }
 
@@ -186,8 +192,8 @@ TEST_CASE("Data tree package requirements accept 5.1 through 5.7 and reject 5.8"
         std::string("5.4"), std::string("5.5"), std::string("5.6"), std::string("5.7"), std::string("5.8"));
     PluginPackageMetadata metadata;
     std::string error;
-    REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n"
-        "[abi]\nslic3r_plugin_types.h=4.0\nslic3r_data_tree.h=" + version + "\n", metadata, error));
+    REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
+        plugin_types_abi + "slic3r_data_tree.h=" + version + "\n", metadata, error));
     CHECK(metadata.compatibility.compatible() == (version != "5.8"));
 }
 
@@ -198,10 +204,11 @@ TEST_CASE("Package ABI rejects missing invalid and conflicting requirements", "[
         std::string("[abi]\nslic3r_plugin_types.h=2.0\n"),
         std::string("[abi]\nslic3r_plugin_types.h=2.4\n"),
         std::string("[abi]\nslic3r_plugin_types.h=3.0\n"),
-        std::string("[abi]\nslic3r_plugin_types.h=5.0\n"),
-        std::string("[abi]\nslic3r_plugin_types.h=4.65535\n"),
-        std::string("[abi]\nslic3r_plugin_types.h=4.0\nfuture.h=1.0\n"),
-        std::string("[abi]\nslic3r_plugin_types.h=4.0\nslic3r_plugin_types.h=4.0\n"),
+        std::string("[abi]\nslic3r_plugin_types.h=4.2\n"),
+        std::string("[abi]\nslic3r_plugin_types.h=6.0\n"),
+        std::string("[abi]\nslic3r_plugin_types.h=5.1\n"),
+        plugin_types_abi + "future.h=1.0\n",
+        plugin_types_abi + plugin_types_abi_line,
         std::string("[abi]\nslic3r_plugin_types.h=1.0.0\n"),
         std::string("[abi]\nslic3r_plugin_types.h=-1.0\n"),
         std::string("[abi]\nslic3r_plugin_types.h=65536.0\n"));
@@ -225,8 +232,8 @@ TEST_CASE("Clipper 2.2 rejects 1.x packages and accepts earlier 2.x minors", "[p
     for (const char *version : {"1.0", "1.3", "1.65535"}) {
         PluginPackageMetadata metadata;
         std::string error;
-        parse_plugin_package_metadata(std::string("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n"
-            "[abi]\nslic3r_plugin_types.h=4.0\nslic3r_clipper.h=") + version + "\n", metadata, error);
+        parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
+            plugin_types_abi + "slic3r_clipper.h=" + version + "\n", metadata, error);
         CHECK(metadata.compatibility.status == PluginApiCompatibilityStatus::Incompatible);
         CHECK(metadata.compatibility.message().find("slic3r_clipper.h") != std::string::npos);
     }
@@ -234,8 +241,8 @@ TEST_CASE("Clipper 2.2 rejects 1.x packages and accepts earlier 2.x minors", "[p
     for (const char *version : {"2.0", "2.1", "2.2", "2.3"}) {
         PluginPackageMetadata current;
         std::string error;
-        REQUIRE(parse_plugin_package_metadata(std::string("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n"
-            "[abi]\nslic3r_plugin_types.h=4.0\nslic3r_clipper.h=") + version + "\n", current, error));
+        REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
+            plugin_types_abi + "slic3r_clipper.h=" + version + "\n", current, error));
         CHECK(current.compatibility.compatible() == (std::string(version) != "2.3"));
     }
 }
@@ -253,8 +260,8 @@ TEST_CASE("Volume API 2.1 rejects 1.x packages and keeps 2.0 packages compatible
     for (const char *version : {"1.0", "1.2", "1.65535"}) {
         PluginPackageMetadata metadata;
         std::string error;
-        parse_plugin_package_metadata(std::string("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n"
-            "[abi]\nslic3r_plugin_types.h=4.0\nslic3r_volume.h=") + version + "\n", metadata, error);
+        parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
+            plugin_types_abi + "slic3r_volume.h=" + version + "\n", metadata, error);
         CHECK(metadata.compatibility.status == PluginApiCompatibilityStatus::Incompatible);
         CHECK(metadata.compatibility.message().find("slic3r_volume.h") != std::string::npos);
     }
@@ -262,8 +269,8 @@ TEST_CASE("Volume API 2.1 rejects 1.x packages and keeps 2.0 packages compatible
     for (const char *version : {"2.0", "2.1", "2.2"}) {
         PluginPackageMetadata current;
         std::string error;
-        REQUIRE(parse_plugin_package_metadata(std::string("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n"
-            "[abi]\nslic3r_plugin_types.h=4.0\nslic3r_volume.h=") + version + "\n", current, error));
+        REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
+            plugin_types_abi + "slic3r_volume.h=" + version + "\n", current, error));
         CHECK(current.compatibility.compatible() == (std::string(version) != "2.2"));
     }
 }
@@ -284,15 +291,19 @@ TEST_CASE("DLL and package validators share the same contract registry", "[plugi
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
     table.assign(1, {0, 0});
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
-    table.assign(1, {4, 0});
+    table.assign(1, {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR});
     CHECK(validate_plugin_api_table(table).compatible());
+    table.assign(1, {4, 2});
+    CHECK_FALSE(validate_plugin_api_table(table).compatible());
     table.assign(1, {3, 0});
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
     table.assign(1, {2, 0});
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
     table.assign(1, {2, 4});
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
-    table.assign(1, {5, 0});
+    table.assign(1, {6, 0});
+    CHECK_FALSE(validate_plugin_api_table(table).compatible());
+    table.assign(1, {5, 1});
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
     CHECK(PluginPackageMetadata{}.compatibility.status == PluginApiCompatibilityStatus::NotChecked);
 }

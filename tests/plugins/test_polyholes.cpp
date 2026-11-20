@@ -38,10 +38,10 @@ namespace {
 
 using namespace Slic3r;
 
-// Borrow the complete function table with its byte count; optional cleanup/preference functions are null, and no changes or failures occur.
+// Borrow the function table without changing or transferring ownership.
 const plugin_vtable *duplicate_option_plugin_vtable();
-// Return the alternative's execution priority without state or ownership changes; the call cannot fail.
-int32_t duplicate_plugin_priority(void *);
+// Borrow the descriptor prepared by the test without changing it.
+const raw_plugin_descriptor *duplicate_plugin_data(void *plugin_ctx);
 // Borrow test state and register its optional description; return success while the application retains any registration rejection.
 int32_t duplicate_plugin_initialize(void *plugin_ctx, storage_handle *);
 // Return a regional Polyholes setting description by value using literal text and slicing invalidation; no registration occurs.
@@ -355,7 +355,6 @@ size_t occurrence_count(const std::string &text, const std::string &needle)
     return count;
 }
 
-const char *const k_no_dependencies[] = { nullptr };
 const char *const k_duplicate_polyhole_key[] = { "hole_to_polyhole" };
 const char *const k_duplicate_builtin_key[] = { "layer_height" };
 
@@ -368,6 +367,8 @@ struct DuplicateOptionPluginState
     bool create_polyhole_option = false;
     bool omit_used_keys = false;
     bool conflicting_used_types = false;
+    raw_plugin_descriptor descriptor = {};
+    std::vector<raw_used_config_key> used_keys;
 };
 
 DuplicateOptionPluginState g_same_group_duplicate {
@@ -410,72 +411,33 @@ DuplicateOptionPluginState g_other_group_initializer {
     true
 };
 
-const char *duplicate_plugin_id(void *plugin_ctx)
+const raw_plugin_descriptor *duplicate_plugin_data(void *plugin_ctx)
 {
-    return static_cast<DuplicateOptionPluginState *>(plugin_ctx)->id;
+    return &static_cast<DuplicateOptionPluginState *>(plugin_ctx)->descriptor;
 }
 
-const char *duplicate_plugin_name(void *plugin_ctx)
+// Prepare the borrowed test state's descriptor and used key array before the host copies both.
+// The state owns the array; allocation failures propagate to the test.
+void prepare_duplicate_plugin_data(DuplicateOptionPluginState &state);
+void prepare_duplicate_plugin_data(DuplicateOptionPluginState &state)
 {
-    return static_cast<DuplicateOptionPluginState *>(plugin_ctx)->id;
-}
-
-const char *duplicate_plugin_description(void *)
-{
-    return "Test plugin for duplicate config option ownership.";
-}
-
-const char *duplicate_plugin_exclusive_group(void *plugin_ctx)
-{
-    return static_cast<DuplicateOptionPluginState *>(plugin_ctx)->exclusive_group;
-}
-
-slicing_step_t duplicate_plugin_step(void *)
-{
-    return STEP_POST_SLICING;
-}
-
-const_strings_t duplicate_plugin_dependencies(void *)
-{
-    const_strings_t out = {};
-    out.items = k_no_dependencies;
-    out.size = 0;
-    return out;
-}
-
-int32_t duplicate_plugin_priority(void *)
-{
-    return 0;
-}
-
-int32_t duplicate_plugin_used_keys(void *plugin_ctx, raw_used_config_key *keys)
-{
-    const DuplicateOptionPluginState &state = *static_cast<DuplicateOptionPluginState *>(plugin_ctx);
-    if (state.omit_used_keys)
-        return 0;
-
-    const size_t key_count = state.defined_key_count * (state.conflicting_used_types ? 2 : 1);
-    if (keys != nullptr) {
+    state.used_keys.clear();
+    if (!state.omit_used_keys) {
+        state.used_keys.resize(state.defined_key_count * (state.conflicting_used_types ? 2 : 1));
         for (size_t idx = 0; idx < state.defined_key_count; ++idx) {
             const raw_config_option_type type = std::string(state.defined_keys[idx]) == "layer_height" ?
                 RAW_CO_FLOAT : RAW_CO_BOOL;
-            keys[idx] = raw_used_config_key{
+            state.used_keys[idx] = raw_used_config_key{
                 state.defined_keys[idx], type, RAW_CONTAINER_TYPE_REGION, RAW_PRESET_TYPE_FFF_PRINT};
             if (state.conflicting_used_types)
-                keys[state.defined_key_count + idx] = raw_used_config_key{
+                state.used_keys[state.defined_key_count + idx] = raw_used_config_key{
                     state.defined_keys[idx], RAW_CO_STRING, RAW_CONTAINER_TYPE_REGION, RAW_PRESET_TYPE_FFF_PRINT};
         }
     }
-    return int32_t(key_count);
-}
-
-int32_t duplicate_plugin_defined_keys(void *plugin_ctx, const char **keys)
-{
-    const DuplicateOptionPluginState &state = *static_cast<DuplicateOptionPluginState *>(plugin_ctx);
-    if (keys != nullptr)
-        for (size_t idx = 0; idx < state.defined_key_count; ++idx)
-            keys[idx] = state.defined_keys[idx];
-    return int32_t(state.defined_key_count);
+    state.descriptor = {sizeof(raw_plugin_descriptor), STEP_POST_SLICING, state.id, state.id,
+        "Test plugin for duplicate config option ownership.", state.exclusive_group, 0,
+        RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY, {}, uint32_t(state.used_keys.size()),
+        uint32_t(state.defined_key_count), state.used_keys.data(), state.defined_keys};
 }
 
 raw_config_option_def duplicate_polyhole_option_def()
@@ -517,19 +479,12 @@ const plugin_vtable *duplicate_option_plugin_vtable()
 {
     static const plugin_vtable vt = {
         sizeof(plugin_vtable),
-        &duplicate_plugin_id,
-        &duplicate_plugin_name,
-        &duplicate_plugin_description,
-        &duplicate_plugin_exclusive_group,
-        &duplicate_plugin_step,
-        &duplicate_plugin_dependencies,
-        &duplicate_plugin_priority,
-        &duplicate_plugin_used_keys,
-        &duplicate_plugin_defined_keys,
+        {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        &duplicate_plugin_data,
         &duplicate_plugin_initialize,
         &duplicate_plugin_setup,
         &duplicate_plugin_setup_run,
-        &duplicate_plugin_run
+        &duplicate_plugin_run, nullptr
     };
     return &vt;
 }
@@ -540,6 +495,7 @@ void register_duplicate_option_plugin(DuplicateOptionPluginState &state)
     if (orchestrator.get_plugin(state.id) != nullptr)
         return;
 
+    prepare_duplicate_plugin_data(state);
     plugin_instance instance = {};
     instance.ctx = &state;
     instance.vt = duplicate_option_plugin_vtable();
@@ -735,6 +691,7 @@ TEST_CASE("Defined plugin settings obtain their type from used settings", "[plug
     instance.ctx = &state;
     instance.vt = duplicate_option_plugin_vtable();
 
+    prepare_duplicate_plugin_data(state);
     Plugin plugin(instance, std::string(), std::string());
     REQUIRE(plugin.get_defined_config_keys().size() == 1);
     CHECK(plugin.get_defined_config_keys().front().key == "hole_to_polyhole");
@@ -751,6 +708,7 @@ TEST_CASE("Defined plugin settings require a matching typed used setting", "[plu
         false
     };
     state.omit_used_keys = true;
+    prepare_duplicate_plugin_data(state);
     plugin_instance instance = {};
     instance.ctx = &state;
     instance.vt = duplicate_option_plugin_vtable();
@@ -774,6 +732,7 @@ TEST_CASE("Defined plugin settings reject conflicting used setting types", "[plu
         false
     };
     state.conflicting_used_types = true;
+    prepare_duplicate_plugin_data(state);
     plugin_instance instance = {};
     instance.ctx = &state;
     instance.vt = duplicate_option_plugin_vtable();

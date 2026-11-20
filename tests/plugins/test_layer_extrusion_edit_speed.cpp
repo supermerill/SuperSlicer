@@ -615,6 +615,7 @@ struct RecordingEditorState
     const char *id = nullptr;
     int32_t priority = 0;
     bool writes_marker = false;
+    raw_plugin_descriptor descriptor = {};
     std::atomic_uint32_t setup_count{0};
     std::atomic_uint32_t setup_run_count{0};
     std::atomic_uint32_t run_count{0};
@@ -625,15 +626,9 @@ struct RecordingEditorState
 RecordingEditorState g_first_editor{"test.layer_edit.first", -20, true};
 RecordingEditorState g_second_editor{"test.layer_edit.second", 20, false};
 
-const char *recording_id(void *ctx) { return static_cast<RecordingEditorState *>(ctx)->id; }
-const char *recording_name(void *ctx) { return static_cast<RecordingEditorState *>(ctx)->id; }
-const char *recording_description(void *) { return "Records layer editor scheduling."; }
-const char *recording_group(void *) { return ""; }
-slicing_step_t recording_step(void *) { return STEP_LAYER_EXTRUSION_EDIT; }
-int32_t recording_priority(void *ctx) { return static_cast<RecordingEditorState *>(ctx)->priority; }
-const_strings_t recording_dependencies(void *) { return {}; }
-int32_t recording_used_keys(void *, raw_used_config_key *) { return 0; }
-int32_t recording_defined_keys(void *, const char **) { return 0; }
+// Borrow the metadata prepared for this editor without changing it.
+const raw_plugin_descriptor *recording_data(void *ctx);
+const raw_plugin_descriptor *recording_data(void *ctx) { return &static_cast<RecordingEditorState *>(ctx)->descriptor; }
 int32_t recording_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
 
 // Validate the setup payload and count the single setup call for one plugin.
@@ -686,19 +681,12 @@ const plugin_vtable *recording_vtable()
 {
     static const plugin_vtable table = {
         sizeof(plugin_vtable),
-        &recording_id,
-        &recording_name,
-        &recording_description,
-        &recording_group,
-        &recording_step,
-        &recording_dependencies,
-        &recording_priority,
-        &recording_used_keys,
-        &recording_defined_keys,
+        {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        &recording_data,
         &recording_initialize,
         &recording_setup,
         &recording_setup_run,
-        &recording_run
+        &recording_run, nullptr
     };
     return &table;
 }
@@ -711,6 +699,9 @@ void register_recording_editors()
     for (RecordingEditorState *state : states) {
         if (orchestrator.get_plugin(state->id) != nullptr)
             continue;
+        state->descriptor = {sizeof(raw_plugin_descriptor), STEP_LAYER_EXTRUSION_EDIT, state->id, state->id,
+            "Records layer editor scheduling.", "", state->priority,
+            RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY, {}, 0, 0, nullptr, nullptr};
         plugin_instance instance = {state, recording_vtable()};
         REQUIRE(orchestrator.register_plugin(instance));
     }

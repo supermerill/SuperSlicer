@@ -13,7 +13,8 @@
    types, not distinct structs introduced inside function prototypes. The step
    calls are type-checked in uncalled functions and never reach a live host.
    Finalization also instantiates the fixed-size bridge payloads from slic3r_bridge.h.
-   Contract accessors expose a C11 integer constant and the matching stable name.
+    Contract accessors expose a C11 integer constant and the matching stable name.
+    The registration probe checks the fixed startup offsets and the descriptor getter type.
 
    Calls written in the unexecuted compile-only probe body:
 
@@ -32,6 +33,7 @@
 #include <string.h>
 #include "libslic3r/Api/plugin/c/slic3r_volume.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
+#include "libslic3r/Api/plugin/c/slic3r_plugin_types.h"
 #include "libslic3r/Api/plugin/c/slic3r_clipper.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
@@ -44,6 +46,66 @@
 #endif
 _Static_assert(SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_SURFACE) == 1,
     "The bridge surface contract version is a C integer constant.");
+
+_Static_assert(offsetof(plugin_vtable, struct_size) == 0, "Table size offset");
+_Static_assert(offsetof(plugin_vtable, api_version) == 4, "Table version offset");
+_Static_assert(offsetof(plugin_vtable, get_plugin_data) == 8, "Table getter offset");
+_Static_assert(offsetof(raw_plugin_descriptor, struct_size) == 0, "Descriptor size offset");
+_Static_assert(offsetof(raw_plugin_descriptor, step) == 4, "Descriptor step offset");
+_Static_assert(offsetof(raw_plugin_descriptor, id) == 8, "Descriptor id offset");
+_Static_assert(sizeof(raw_plugin_descriptor) == offsetof(raw_plugin_descriptor, defined_config_keys) +
+    sizeof(((raw_plugin_descriptor *)0)->defined_config_keys), "Descriptor has no tail padding");
+
+/* Return an immutable descriptor without reading the context or transferring ownership. */
+static const raw_plugin_descriptor *c_plugin_data(void *ctx);
+/* Initialize this probe without touching its borrowed context or storage. */
+static int32_t c_plugin_initialize(void *ctx, storage_handle *storage);
+/* Ignore the borrowed setup arguments; this probe has no work to prepare. */
+static void c_plugin_setup(void *ctx, const plugin_run_context *run_ctx, uint32_t run_count);
+/* Ignore the borrowed execution arguments; this probe performs no work. */
+static void c_plugin_run(void *ctx, const plugin_run_context *run_ctx);
+
+static const raw_plugin_descriptor *c_plugin_data(void *ctx)
+{
+    static const raw_plugin_descriptor data = {
+        .struct_size = sizeof(raw_plugin_descriptor),
+        .step = STEP_POST_SLICING,
+        .id = "test.c.descriptor",
+        .exclusive_group_priority = RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY
+    };
+    (void)ctx;
+    return &data;
+}
+
+static int32_t c_plugin_initialize(void *ctx, storage_handle *storage)
+{
+    (void)ctx;
+    (void)storage;
+    return PLUGIN_ERROR_OK;
+}
+
+static void c_plugin_setup(void *ctx, const plugin_run_context *run_ctx, uint32_t run_count)
+{
+    (void)ctx;
+    (void)run_ctx;
+    (void)run_count;
+}
+
+static void c_plugin_run(void *ctx, const plugin_run_context *run_ctx)
+{
+    (void)ctx;
+    (void)run_ctx;
+}
+
+static const plugin_vtable c_plugin_table = {
+    .struct_size = sizeof(plugin_vtable),
+    .api_version = {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+    .get_plugin_data = c_plugin_data,
+    .initialize = c_plugin_initialize,
+    .setup = c_plugin_setup,
+    .setup_run = c_plugin_run,
+    .run = c_plugin_run
+};
 
 /* Borrow but ignore the payload, storage and entries; return success without
    mutation. Its exact C signature checks the finalization callback type. */
@@ -234,5 +296,6 @@ int test_plugin_api_headers_c(void)
            union_fn != 0 && union_ex_fn != 0 && offset_ex_fn != 0 && offset2_ex_fn != 0 &&
            fill_rules[0] == 0 && fill_rules[1] == 1 && fill_rules[2] == 2 &&
            slice_statuses[0] == 1 && slice_statuses[1] == 0 && slice_statuses[2] == -1 &&
-           slice_statuses[3] == -2 && context.step == STEP_SLICING && surface.id == 0;
+           slice_statuses[3] == -2 && context.step == STEP_SLICING && surface.id == 0 &&
+           c_plugin_table.get_plugin_data(NULL)->step == STEP_POST_SLICING;
 }

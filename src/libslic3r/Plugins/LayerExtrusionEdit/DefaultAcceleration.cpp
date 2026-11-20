@@ -1063,10 +1063,12 @@ void DefaultAcceleration::run_impl(const plugin_run_context *run_ctx) const
 
 void register_default_acceleration_plugin(orchestrator_handle *orch)
 {
-    orchestrator_register_plugin(orch, DefaultAcceleration::instance(orch).c_instance());
     const plugin_instance member = DefaultAcceleration::instance(orch).c_instance();
+    orchestrator_register_plugin(orch, member);
     raw_exclusive_group_def definition = raw_exclusive_group_def_init();
-    definition.exclusive_group = member.vt->get_exclusive_group(member.ctx);
+    const raw_plugin_descriptor *data = member.vt->get_plugin_data(member.ctx);
+    if (data == nullptr) return;
+    definition.exclusive_group = data->exclusive_group;
     definition.label = "Extrusion acceleration";
     definition.tooltip = "Selects how ordered layer extrusions receive their process acceleration.";
     DefaultAcceleration::instance(orch).register_exclusive_group(STEP_LAYER_EXTRUSION_EDIT, definition);

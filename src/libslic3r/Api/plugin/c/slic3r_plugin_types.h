@@ -7,10 +7,10 @@
    used to invoke plugin functions independently of their implementation language.
 
    A plugin_instance pairs borrowed object data with plugin_vtable, a table of
-   function pointers. Fill struct_size with the table's byte size, provide the
-   required functions, then register the instance through the manager API.
-   The object and its code must outlive all application calls; optional functions
-   are available only when their complete fields fit the reported size.
+   function pointers. Set the table's byte size and compilation API version, provide
+   the required functions and a stable descriptor, then register through the manager API.
+   The object and its code must outlive all application calls. An optional function
+   is available only when its whole field fits within the table's struct_size.
 
    The application calls initialize, then setup, setup_run and run for jobs.
    Initialization and clear (cleanup) return diagnostic numbers. Use
@@ -19,8 +19,15 @@
 #ifndef slic3r_plugin_types_h_
 #define slic3r_plugin_types_h_
 
-#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR 4u
-#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR 2u
+#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR 5u
+#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR 0u
+
+/* Alternative preference used by the C++ and Python adapters when a plugin sets none. */
+#define RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY 100
+/* Largest entry count the host accepts in used_config_keys or defined_config_keys. */
+#define RAW_PLUGIN_MAX_CONFIG_KEYS 1024
+/* Largest entry count the host accepts in dependencies. */
+#define RAW_PLUGIN_MAX_DEPENDENCIES 1024
 
 #include <stddef.h>
 #include <stdint.h>
@@ -93,37 +100,6 @@ typedef struct raw_used_config_key {
     raw_container_type container_type;
     raw_option_preset_type option_preset_type;
 } raw_used_config_key;
-
-/*
-Return the configuration options read or defined by this plugin.
-
-This uses the usual C double-call pattern:
-- call with keys == NULL to get the number of entries to allocate;
-- call again with an array of that size to receive borrowed key pointers and
-  value expectations owned by the plugin.
-
-The host uses this list to validate plugin contracts and to enable/disable GUI
-fields when several plugins are available for an exclusive step and a project
-selects one of them. Every key returned by defined_config_keys must have a
-matching typed entry in this list, even when the plugin only defines that option
-for its GUI or for another plugin.
-*/
-typedef int32_t (*plugin_used_config_keys_fn)(void *plugin_ctx, raw_used_config_key *keys);
-
-/*
-Return the configuration option keys defined by this plugin.
-
-This is a lightweight declaration used for early validation before a plugin is
-enabled from the GUI. The authoritative check still happens when the plugin
-calls orchestrator_create_option_def(), because only that call contains the full
-definition to compare.
-Every key returned here must also appear in plugin_used_config_keys_fn. The host
-uses that typed declaration to describe settings before an inactive plugin has
-called initialize().
-
-Use the same double-call convention as plugin_used_config_keys_fn.
-*/
-typedef int32_t (*plugin_defined_config_keys_fn)(void *plugin_ctx, const char **keys);
 
 /*
 Each identifier represents one public C header. A package reports a dense
@@ -209,69 +185,69 @@ typedef struct slic3r_major_minor_version {
     uint16_t minor;
 } slic3r_major_minor_version;
 
+/* The plugin owns this descriptor and every string and array it references.
+   The host copies them during registration. Keep them valid and unchanged
+   while the plugin is registered.
+   From v5 onward, struct_size, step and id keep a fixed position and meaning.
+   Set struct_size to the descriptor's byte size; in v5 it must include defined_config_keys.
+   A field added in a minor version starts at or after the previous version's sizeof.
+   The host reads that field only if it fits entirely in struct_size. */
+typedef struct raw_plugin_descriptor {
+    uint32_t struct_size;
+    slicing_step_t step;
+    /* Serialized id used by configuration, activation lists and dependencies.
+       Keep it stable across releases; never NULL, empty or translated. */
+    const char *id;
+    /* Display label only, never serialized in place of id. NULL or empty uses id. */
+    const char *name;
+    /* Longer display text; NULL uses an empty string. */
+    const char *description;
+    /* Only the selected active alternative in the group runs. NULL uses the plugin id.
+       Empty opts out of the generated selector, for an addressable service. A step with one selector for the
+       whole step forces its own group regardless of the value here. */
+    const char *exclusive_group;
+    /* Execution priority must be equal among alternatives of one effective group. */
+    int32_t priority;
+    /* The smallest preference wins among active alternatives; ties use the smallest id.
+       This does not affect execution order. The C++ and Python adapters default to
+       RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY. */
+    int32_t exclusive_group_priority;
+    /* At most RAW_PLUGIN_MAX_DEPENDENCIES entries. NULL items in the array are ignored. */
+    const_strings_t dependencies;
+    /* Each key array may contain at most RAW_PLUGIN_MAX_CONFIG_KEYS entries.
+       For dependencies and both key arrays, a zero count means the host reads no array;
+       a nonzero count requires a non-NULL array. */
+    uint32_t used_config_key_count;
+    uint32_t defined_config_key_count;
+    /* Settings read or defined by this plugin. Entries with a NULL key are ignored. */
+    const raw_used_config_key *used_config_keys;
+    /* Settings defined by this plugin. Each non-NULL key must also appear in
+       used_config_keys with one value type, so the host can describe these settings before initialization.
+       Full definitions are checked by orchestrator_create_option_def(). */
+    const char *const *defined_config_keys;
+} raw_plugin_descriptor;
+
+/* Borrow the plugin-owned descriptor without allocation or mutation. Return NULL
+   to make the host reject this instance. No exception may escape this C callback;
+   the caller never frees the descriptor. */
+typedef const raw_plugin_descriptor *(*plugin_get_plugin_data_fn)(void *plugin_ctx);
+
 /* ========================= PLUGIN VTABLE ========================= */
 
+/* The first three fields form the fixed startup layout from v5 onward.
+   The host checks their size and version before making any call through this table.
+   The host rejects any other major after checking this startup layout; package and
+   exported API version checks may reject the library earlier.
+   The required prefix ends after run; all its callbacks must be non-NULL.
+   Unknown trailing bytes are ignored. Added minor-version fields follow the same
+   offset and size rules as raw_plugin_descriptor. */
 typedef struct plugin_vtable {
-
-    /* Required prefix ends after run; every callback in that prefix must be nonnull.
-       The host reads this size before any callback.
-       Optional members are read only when offsetof(member) + sizeof(member) fits.
-       Unknown trailing bytes are ignored. Packages with an incompatible major are
-       rejected before registration; their vtables cannot be read as this layout. */
+    /* Byte size of this function table. */
     uint32_t struct_size;
-
-    /*
-    Stable machine-readable id.
-
-    This value is used in config files, dependencies and plugin activation
-    lists. It must not be translated and should not change between releases
-    unless the plugin is intentionally replaced by a different plugin.
-    */
-    const char* (*get_id)(void *plugin_ctx);
-
-    /*
-    Short user-facing name.
-
-    This is displayed in combo boxes and plugin lists. It may contain spaces and
-    should be clear to non-developers. It is only a label: the host still stores
-    get_id() as the serialized value.
-    */
-    const char* (*get_name)(void *plugin_ctx);
-
-    /*
-    Optional longer user-facing description.
-
-    Return an empty string if there is no useful description yet. The pointer is
-    borrowed from the plugin and only read during registration.
-    */
-    const char* (*get_description)(void *plugin_ctx);
-
-    /*
-    Machine-readable exclusive group id.
-
-    Plugins in the same exclusive group are alternatives: the project stores a
-    selector setting and the host runs only the selected active plugin from the
-    group. Return the plugin id when the plugin has no known alternatives yet;
-    NULL also requests this singleton fallback for older plugins. Return an
-    empty string only for an addressable service that deliberately has no
-    selector and may remain active alongside every other provider of its step.
-
-    Some host-defined "unique" steps force all active plugins for that step into
-    one exclusive group even if this callback returns empty. This lets old-style
-    step replacement plugins use the same selection machinery.
-    */
-    const char* (*get_exclusive_group)(void *plugin_ctx);
-
-    slicing_step_t (*get_step)(void *plugin_ctx);
-
-    const_strings_t (*get_dependencies)(void *plugin_ctx);
-
-    /* Execution priority must be equal among alternatives of one effective group. */
-    int32_t (*get_priority)(void *plugin_ctx);
-
-    plugin_used_config_keys_fn used_config_keys;
-
-    plugin_defined_config_keys_fn defined_config_keys;
+    /* PLUGIN_TYPES major and minor from the header used to compile this plugin. */
+    slic3r_major_minor_version api_version;
+    /* Return the descriptor, or NULL to reject this instance; see plugin_get_plugin_data_fn. */
+    plugin_get_plugin_data_fn get_plugin_data;
 
     /* Initialize settings before slicing. Return success or a diagnostic id;
        the application disables a failed instance without duplicating a rejection
@@ -304,18 +280,6 @@ typedef struct plugin_vtable {
     pointer is absent and must not be read.
     */
     plugin_clear_fn clear;
-
-    /*
-    Exclusive-group preference, independent from execution priority get_priority().
-    Among active alternatives, the smallest value is the default; equal values
-    use the smallest provider id, independent of registration order. Execution
-    ordering does not use this preference. The callback borrows plugin_ctx and
-    returns a stable int32_t during registration, with no ownership transfer.
-    This optional tail member defaults to 100 when absent or NULL. The host reads
-    it only when offsetof(plugin_vtable, get_exclusive_group_priority) plus its
-    full member size fits struct_size; an incomplete pointer is never read.
-    */
-    int32_t (*get_exclusive_group_priority)(void *plugin_ctx);
 
 } plugin_vtable;
 

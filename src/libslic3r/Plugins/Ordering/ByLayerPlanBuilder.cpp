@@ -44,6 +44,7 @@ Representative direct calls (branches are not a timeline):
 
 namespace slic3r_api { namespace Ordering { namespace DefaultOrderingPlugin {
 // Register the permanent borrowed plugin and copy its alternative-selection setting description into the application.
+// Skip the setting if the plugin could not provide its descriptor.
 // Print data is unchanged; allocation failures or rejected descriptions throw.
 void register_by_layer_plan_builder_plugin(orchestrator_handle *orch);
 
@@ -140,10 +141,13 @@ private:
 
 void register_by_layer_plan_builder_plugin(orchestrator_handle *orch)
 {
-    orchestrator_register_plugin(orch, ByLayerPlanBuilder::instance(orch).c_instance());
     const plugin_instance member = ByLayerPlanBuilder::instance(orch).c_instance();
+    orchestrator_register_plugin(orch, member);
+    const raw_plugin_descriptor *data = member.vt->get_plugin_data(member.ctx);
+    if (data == nullptr)
+        return;
     raw_exclusive_group_def definition = raw_exclusive_group_def_init();
-    definition.exclusive_group = member.vt->get_exclusive_group(member.ctx);
+    definition.exclusive_group = data->exclusive_group;
     definition.category = RAW_OPTION_CATEGORY_OUTPUT;
     definition.option_key = "print_plan_builder";
     definition.label = "Print sequence";

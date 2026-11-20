@@ -7,7 +7,7 @@
 > Per-header ABI: `slic3r_extrusion_property.h` 5.1, `slic3r_def.h` 1.8, `slic3r_data_tree.h` 5.7.
 > Versioned registration: `slic3r_orchestrator.h` 4.0; contract export: `slic3r_plugin.h` 1.1.
 > Public policy records: `slic3r_fan_policy.h` 2.0,
-> `slic3r_printing_layer_time.h` 1.0; append-only API IDs in `slic3r_plugin_types.h` 4.2.
+> `slic3r_printing_layer_time.h` 1.0; plugin descriptors and API IDs in `slic3r_plugin_types.h` 5.0.
 
 The commit above identifies the source-tree state against which this guide and
 its examples were checked. It is not the commit that adds this document: a

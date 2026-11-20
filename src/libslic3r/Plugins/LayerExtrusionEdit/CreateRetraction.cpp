@@ -39,6 +39,7 @@ small scalar cache so parallel workers never inspect or mutate another layer.
 
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace CreateRetractionPlugin {
 // Register the permanent borrowed plugins and copy their alternative-selection setting descriptions into the application.
+// Skip a group description when its plugin could not provide its descriptor.
 // Print data is unchanged; allocation failures or rejected descriptions throw.
 void register_create_retraction_plugins(orchestrator_handle *orchestrator);
 
@@ -1114,19 +1115,21 @@ void CreateTerminalRetraction::run_impl(
 
 void register_create_retraction_plugins(orchestrator_handle *orchestrator)
 {
-    orchestrator_register_plugin(
-        orchestrator, CreateRetraction::instance(orchestrator).c_instance());
     const plugin_instance member = CreateRetraction::instance(orchestrator).c_instance();
-    raw_exclusive_group_def definition = raw_exclusive_group_def_init();
-    definition.exclusive_group = member.vt->get_exclusive_group(member.ctx);
-    definition.label = "Retraction planning";
-    definition.tooltip = "Selects how semantic retractions are placed around ordered travels.";
-    CreateRetraction::instance(orchestrator).register_exclusive_group(STEP_LAYER_EXTRUSION_EDIT, definition);
-    orchestrator_register_plugin(
-        orchestrator, CreateTerminalRetraction::instance(orchestrator).c_instance());
+    orchestrator_register_plugin(orchestrator, member);
+    if (const raw_plugin_descriptor *data = member.vt->get_plugin_data(member.ctx)) {
+        raw_exclusive_group_def definition = raw_exclusive_group_def_init();
+        definition.exclusive_group = data->exclusive_group;
+        definition.label = "Retraction planning";
+        definition.tooltip = "Selects how semantic retractions are placed around ordered travels.";
+        CreateRetraction::instance(orchestrator).register_exclusive_group(STEP_LAYER_EXTRUSION_EDIT, definition);
+    }
     const plugin_instance terminal_member = CreateTerminalRetraction::instance(orchestrator).c_instance();
+    orchestrator_register_plugin(orchestrator, terminal_member);
     raw_exclusive_group_def terminal_definition = raw_exclusive_group_def_init();
-    terminal_definition.exclusive_group = terminal_member.vt->get_exclusive_group(terminal_member.ctx);
+    const raw_plugin_descriptor *data = terminal_member.vt->get_plugin_data(terminal_member.ctx);
+    if (data == nullptr) return;
+    terminal_definition.exclusive_group = data->exclusive_group;
     terminal_definition.label = "Terminal retraction";
     terminal_definition.tooltip = "Selects how the final printable scope leaves filament retracted.";
     CreateTerminalRetraction::instance(orchestrator).register_exclusive_group(STEP_EXTRUSION_EDIT, terminal_definition);

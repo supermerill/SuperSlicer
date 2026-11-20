@@ -82,6 +82,7 @@ struct RecordingPluginState
     bool rejected_perimeter_bucket = false;
     int32_t group_priority = 100;
     size_t direct_publications = 0;
+    raw_plugin_descriptor descriptor = {};
 };
 
 // Exercise replacement and clearing through the generator's public callback on its first island.
@@ -152,57 +153,15 @@ RecordingPluginState *const g_recording_plugins[] = {
 // Register permanent borrowed test objects and copy their group descriptions into the application without changing print data.
 // Rejected registrations fail assertions or throw; descriptions become application-owned.
 void register_recording_plugins();
-// Borrow the complete function table, including the test object's preference function; no state changes or failures occur.
+// Borrow the function table without changing state.
 const plugin_vtable *recording_vtable();
 // Ignore borrowed initialization arguments and return success without state changes or failure.
 int32_t recording_initialize(void *, storage_handle *);
-// Return one test state's copied group preference without changing state or transferring ownership; the call cannot fail.
-int32_t recording_group_priority(void *plugin_ctx);
-
-const_strings_t recording_get_dependencies(void *)
+// Borrow the metadata prepared for this probe without changing it.
+const raw_plugin_descriptor *recording_data(void *plugin_ctx);
+const raw_plugin_descriptor *recording_data(void *plugin_ctx)
 {
-    const_strings_t out = {};
-    return out;
-}
-
-const char *recording_get_id(void *plugin_ctx)
-{
-    return static_cast<RecordingPluginState *>(plugin_ctx)->id;
-}
-
-const char *recording_get_name(void *plugin_ctx)
-{
-    return static_cast<RecordingPluginState *>(plugin_ctx)->id;
-}
-
-const char *recording_get_description(void *)
-{
-    return "";
-}
-
-const char *recording_get_exclusive_group(void *plugin_ctx)
-{
-    return static_cast<RecordingPluginState *>(plugin_ctx)->exclusive_group;
-}
-
-slicing_step_t recording_get_step(void *plugin_ctx)
-{
-    return static_cast<RecordingPluginState *>(plugin_ctx)->step;
-}
-
-int32_t recording_get_priority(void *plugin_ctx)
-{
-    return static_cast<RecordingPluginState *>(plugin_ctx)->priority;
-}
-
-int32_t recording_used_config_keys(void *, raw_used_config_key *)
-{
-    return 0;
-}
-
-int32_t recording_defined_config_keys(void *, const char **)
-{
-    return 0;
+    return &static_cast<RecordingPluginState *>(plugin_ctx)->descriptor;
 }
 
 int32_t recording_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
@@ -385,30 +344,17 @@ void recording_run(void *plugin_ctx, const plugin_run_context *run_ctx)
         check_direct_publication(state, run_ctx);
 }
 
-int32_t recording_group_priority(void *plugin_ctx)
-{
-    return static_cast<RecordingPluginState *>(plugin_ctx)->group_priority;
-}
-
 const plugin_vtable *recording_vtable()
 {
     static const plugin_vtable vt = {
         sizeof(plugin_vtable),
-        &recording_get_id,
-        &recording_get_name,
-        &recording_get_description,
-        &recording_get_exclusive_group,
-        &recording_get_step,
-        &recording_get_dependencies,
-        &recording_get_priority,
-        &recording_used_config_keys,
-        &recording_defined_config_keys,
+        {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        &recording_data,
         &recording_initialize,
         &recording_setup,
         &recording_setup_run,
         &recording_run,
-        nullptr,
-        &recording_group_priority
+        nullptr
     };
     return &vt;
 }
@@ -425,6 +371,8 @@ void register_recording_plugins()
         if (orchestrator.get_plugin(state->id) != nullptr)
             continue;
 
+        state->descriptor = {sizeof(raw_plugin_descriptor), state->step, state->id, state->id, "",
+            state->exclusive_group, state->priority, state->group_priority, {}, 0, 0, nullptr, nullptr};
         plugin_instance instance = {};
         instance.ctx = state;
         instance.vt = recording_vtable();
@@ -723,6 +671,9 @@ TEST_CASE("Perimeter publication replaces whole buckets and preserves source sco
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &orchestrator = Orchestrator::instance();
     if (orchestrator.get_plugin(g_direct_publisher.id) == nullptr) {
+        g_direct_publisher.descriptor = {sizeof(raw_plugin_descriptor), g_direct_publisher.step,
+            g_direct_publisher.id, g_direct_publisher.id, "", g_direct_publisher.exclusive_group,
+            g_direct_publisher.priority, g_direct_publisher.group_priority, {}, 0, 0, nullptr, nullptr};
         plugin_instance instance = {};
         instance.ctx = &g_direct_publisher;
         instance.vt = recording_vtable();

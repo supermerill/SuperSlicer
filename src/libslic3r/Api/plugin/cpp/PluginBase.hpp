@@ -26,7 +26,7 @@ PluginBase and PluginProgress: writing a C++ plugin through the C interface
 The host is the slicer application. A plugin is an object that performs work at
 a processing stage, called a step. PluginBase adapts a derived C++ class to the
 C ABI, the binary calling interface used by the host. It builds the function
-table and contains exceptions at its callbacks, so a plugin need not write that
+table and descriptor and catches exceptions in its callbacks, so a plugin need not write that
 table or the C-to-C++ wrappers itself.
 
 PluginProgress is a thread-safe work counter selected by PluginBase for each callback. A plugin
@@ -71,7 +71,12 @@ Register a long-lived instance with the same host passed to its constructor:
     orchestrator_register_plugin(host, plugin.c_instance());
 
 The returned plugin_instance contains a borrowed pointer to the C++ object and
-a function table with its size in bytes. Registration does not transfer ownership
+a function table with its size in bytes. The first c_instance() call captures
+the metadata; the metadata methods must have no side effects and their strings
+must remain valid and unchanged while registered. Call c_instance() serially
+during registration. If materialization fails, the host rejects this instance;
+the failure is logged and is not retried. Keep the instance at a stable address.
+Registration does not transfer ownership
 of the object or its code: both must outlive every host callback. The context of
 an individual callback, plugin_run_context, is borrowed only for that call and
 must not be saved for a later run.
@@ -408,10 +413,13 @@ class PluginBase
 public:
     virtual ~PluginBase() = default;
 
-    // Start definition with raw_exclusive_group_def_init(); this member supplies its own id. Return true when added or false when already present.
+    // Start definition with raw_exclusive_group_def_init(); this member supplies its own id.
+    // Return true when added, or false when already present or when this member's metadata could not be prepared.
     // Throw std::invalid_argument when the application rejects the description with a negative C result.
     bool register_exclusive_group(slicing_step_t step, raw_exclusive_group_def definition) const
     {
+        if (m_descriptor_failed)
+            return false;
         definition.declaring_plugin_id = id_impl();
         const int32_t result = orchestrator_register_exclusive_group(m_orchestrator, step, &definition);
         if (result < 0)
@@ -420,17 +428,73 @@ public:
     }
 
     // Return the C ABI instance registered with orchestrator_register_plugin().
+    // Capture the descriptor on the first call. Log any failure and expose no descriptor for the host to reject.
     // Built-in plugins usually expose this through a register_*_plugin()
     // function; external plugin DLLs usually call it from register_plugin().
-    plugin_instance c_instance() const
+    plugin_instance c_instance() const noexcept
     {
         plugin_instance instance = {};
         instance.ctx = const_cast<PluginBase *>(this);
-        // Cleanup participation varies by instance; never modify the shared vtable for one plugin.
+        if (m_descriptor.struct_size == 0 && !m_descriptor_failed) {
+            try {
+                materialize_descriptor();
+            } catch (const std::exception &error) {
+                log_descriptor_failure(error.what());
+            } catch (...) {
+                log_descriptor_failure("Unknown C++ exception");
+            }
+        }
+        // Set the cleanup callback only when this instance opts into per-Print cleanup.
         m_instance_vtable = vtable();
         m_instance_vtable.clear = clear_enabled_impl() ? &PluginBase::clear_bridge : nullptr;
         instance.vt = &m_instance_vtable;
         return instance;
+    }
+
+private:
+    // Fill the descriptor and instance-owned arrays, borrowing strings from the plugin.
+    // Invalid counts and allocation failures throw before publishing the descriptor.
+    void materialize_descriptor() const
+    {
+        const char *const *deps = dependencies_impl();
+        for (uint32_t i = 0; deps != nullptr && deps[i] != nullptr; ++i) {
+            if (i == RAW_PLUGIN_MAX_DEPENDENCIES)
+                throw std::runtime_error("Plugin returned an invalid dependencies count.");
+            m_dependencies.push_back(deps[i]);
+        }
+
+        const int32_t used_count = used_config_keys(nullptr);
+        const int32_t defined_count = defined_config_keys(nullptr);
+        if (used_count < 0 || used_count > RAW_PLUGIN_MAX_CONFIG_KEYS)
+            throw std::runtime_error("Plugin returned an invalid used_config_keys count.");
+        if (defined_count < 0 || defined_count > RAW_PLUGIN_MAX_CONFIG_KEYS)
+            throw std::runtime_error("Plugin returned an invalid defined_config_keys count.");
+        m_used_keys.assign(size_t(used_count), raw_used_config_key{});
+        m_defined_keys.assign(size_t(defined_count), nullptr);
+        const int32_t used_written = used_count == 0 ? 0 : used_config_keys(m_used_keys.data());
+        const int32_t defined_written = defined_count == 0 ? 0 : defined_config_keys(m_defined_keys.data());
+        if (used_written < 0 || used_written > used_count)
+            throw std::runtime_error("Plugin wrote an invalid used_config_keys count.");
+        if (defined_written < 0 || defined_written > defined_count)
+            throw std::runtime_error("Plugin wrote an invalid defined_config_keys count.");
+
+        m_descriptor = {
+            sizeof(raw_plugin_descriptor), step_impl(), id_impl(), name_impl(), description_impl(),
+            exclusive_group_impl(), priority_impl(), exclusive_group_priority_impl(),
+            {m_dependencies.data(), uint32_t(m_dependencies.size())},
+            uint32_t(used_written), uint32_t(defined_written), m_used_keys.data(), m_defined_keys.data()
+        };
+    }
+
+    // Mark materialization failed and log the reason through a fixed buffer, which may truncate it, without allocating.
+    void log_descriptor_failure(const char *reason) const noexcept
+    {
+        m_descriptor_failed = true;
+        const char *id = id_impl();
+        char message[1024];
+        std::snprintf(message, sizeof(message), "Cannot prepare plugin metadata for '%s': %s",
+                      id != nullptr && id[0] != '\0' ? id : "(unknown)", reason);
+        orchestrator_send_log(m_orchestrator, RAW_PLUGIN_LOG_ERROR, message);
     }
 
 protected:
@@ -468,19 +532,21 @@ protected:
     // Pipeline step where the plugin runs, for example STEP_POST_SLICING.
     virtual slicing_step_t step_impl() const noexcept = 0;
 
-    // Null-terminated dependency list. Return `{ nullptr }` when there are no
-    // dependencies. PluginBase converts it to const_strings_t for the C ABI.
+    // Return nullptr or a list terminated by nullptr. The list must include
+    // the terminator even at RAW_PLUGIN_MAX_DEPENDENCIES; the count limit
+    // cannot protect an unterminated array. Strings remain valid while registered.
     virtual const char *const *dependencies_impl() const noexcept = 0;
 
     // Lower priority runs first inside a step.
     virtual int32_t priority_impl() const noexcept = 0;
     // Return this member's preference rank among alternatives.
-    virtual int32_t exclusive_group_priority_impl() const noexcept { return 100; }
+    virtual int32_t exclusive_group_priority_impl() const noexcept { return RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY; }
 
     // Configuration options read or defined by this plugin. The default is
     // empty; every key returned by defined_config_keys() must also be present.
-    // Return the required entry count when keys is nullptr, otherwise fill the
-    // caller-provided array with borrowed key pointers and type expectations.
+    // Return the required count with keys == nullptr. Otherwise fill at most
+    // that many entries and return the number written, from zero to the capacity.
+    // The plugin owns the key strings and keeps them valid while registered.
     virtual int32_t used_config_keys(raw_used_config_key *keys) const noexcept
     {
         (void)keys;
@@ -490,7 +556,9 @@ protected:
     // Configuration option keys created by this plugin. The host uses this
     // declaration for early activation checks; orchestrator_create_option_def()
     // still performs the full definition compatibility validation. The host
-    // obtains each defined key's type from used_config_keys().
+    // obtains each defined key's type from used_config_keys(). With keys == nullptr,
+    // return the required count; otherwise write at most that many borrowed keys
+    // and return the number written. Keep their strings valid while registered.
     virtual int32_t defined_config_keys(const char **keys) const noexcept
     {
         (void)keys;
@@ -636,57 +704,11 @@ private:
         return orchestrator_set_error_message(m_orchestrator, message);
     }
 
-    static const char *get_id_bridge(void *plugin_ctx)
+    // Borrow the plugin's descriptor, or return nullptr after failed materialization, without changing state.
+    static const raw_plugin_descriptor *get_plugin_data_bridge(void *plugin_ctx) noexcept
     {
-        return static_cast<PluginBase *>(plugin_ctx)->id_impl();
-    }
-
-    static const char *get_name_bridge(void *plugin_ctx)
-    {
-        return static_cast<PluginBase *>(plugin_ctx)->name_impl();
-    }
-
-    static const char *get_description_bridge(void *plugin_ctx)
-    {
-        return static_cast<PluginBase *>(plugin_ctx)->description_impl();
-    }
-
-    static const char *get_exclusive_group_bridge(void *plugin_ctx)
-    {
-        return static_cast<PluginBase *>(plugin_ctx)->exclusive_group_impl();
-    }
-
-    static slicing_step_t get_step_bridge(void *plugin_ctx)
-    {
-        return static_cast<PluginBase *>(plugin_ctx)->step_impl();
-    }
-
-    static const_strings_t get_dependencies_bridge(void *plugin_ctx)
-    {
-        const char *const *deps = static_cast<PluginBase *>(plugin_ctx)->dependencies_impl();
-        uint32_t count = 0;
-        while (deps != nullptr && deps[count] != nullptr)
-            ++count;
-
-        const_strings_t out = {};
-        out.items = deps;
-        out.size = count;
-        return out;
-    }
-
-    static int32_t get_priority_bridge(void *plugin_ctx)
-    {
-        return static_cast<PluginBase *>(plugin_ctx)->priority_impl();
-    }
-
-    static int32_t used_config_keys_bridge(void *plugin_ctx, raw_used_config_key *keys)
-    {
-        return static_cast<PluginBase *>(plugin_ctx)->used_config_keys(keys);
-    }
-
-    static int32_t defined_config_keys_bridge(void *plugin_ctx, const char **keys)
-    {
-        return static_cast<PluginBase *>(plugin_ctx)->defined_config_keys(keys);
+        const PluginBase &plugin = *static_cast<const PluginBase *>(plugin_ctx);
+        return plugin.m_descriptor_failed ? nullptr : &plugin.m_descriptor;
     }
 
     // Borrow the plugin and storage to initialize it, returning a diagnostic id without allowing exceptions through C.
@@ -717,32 +739,18 @@ private:
         return static_cast<PluginBase *>(plugin_ctx)->clear_safe(print, storage);
     }
 
-    // Read the borrowed plugin's preference rank without changing its state.
-    static int32_t get_exclusive_group_priority_bridge(void *plugin_ctx)
-    {
-        return static_cast<PluginBase *>(plugin_ctx)->exclusive_group_priority_impl();
-    }
-
-    // Borrow the complete function table, including cleanup and alternative-preference functions.
-    static const plugin_vtable &vtable()
+    // Borrow the shared function table, which carries the API version this header was compiled with.
+    static const plugin_vtable &vtable() noexcept
     {
         static const plugin_vtable vt = {
             sizeof(plugin_vtable),
-            &PluginBase::get_id_bridge,
-            &PluginBase::get_name_bridge,
-            &PluginBase::get_description_bridge,
-            &PluginBase::get_exclusive_group_bridge,
-            &PluginBase::get_step_bridge,
-            &PluginBase::get_dependencies_bridge,
-            &PluginBase::get_priority_bridge,
-            &PluginBase::used_config_keys_bridge,
-            &PluginBase::defined_config_keys_bridge,
+            {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+            &PluginBase::get_plugin_data_bridge,
             &PluginBase::initialize_bridge,
             &PluginBase::setup_bridge,
             &PluginBase::setup_run_bridge,
             &PluginBase::run_bridge,
-            &PluginBase::clear_bridge,
-            &PluginBase::get_exclusive_group_priority_bridge
+            &PluginBase::clear_bridge
         };
         return vt;
     }
@@ -750,6 +758,14 @@ private:
     // Per-instance copy of the shared vtable, so enabling clear for one derived
     // plugin does not modify the table every other instance points to.
     mutable plugin_vtable m_instance_vtable = {};
+    // This instance owns the descriptor and its arrays, which borrow the plugin's strings.
+    mutable raw_plugin_descriptor m_descriptor = {};
+    // Set once when materialization fails: no retry, get_plugin_data() returns nullptr and
+    // register_exclusive_group() returns false.
+    mutable bool m_descriptor_failed = false;
+    mutable std::vector<const char *> m_dependencies;
+    mutable std::vector<raw_used_config_key> m_used_keys;
+    mutable std::vector<const char *> m_defined_keys;
     mutable PluginProgress m_progress;
     inline static thread_local PluginProgress *s_active_progress = nullptr;
 
