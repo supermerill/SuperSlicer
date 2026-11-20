@@ -321,7 +321,8 @@ void activate_plugins_from_ids(Orchestrator &orchestrator,
     orchestrator.clear_active_plugins();
 
     for (const std::string &plugin_id : plugin_ids) {
-        if (orchestrator.set_plugin_active(plugin_id, true)) {
+        if (orchestrator.get_plugin(plugin_id) != nullptr) {
+            orchestrator.set_plugin_active(plugin_id, true);
             continue;
         }
 
@@ -333,8 +334,11 @@ void activate_plugins_from_ids(Orchestrator &orchestrator,
     }
     // Validate after assembling the complete set, never against a partial list.
     orchestrator.block_unsatisfied_plugin_dependencies(plugin_ids);
-    for (const auto &[id, error] : orchestrator.blocked_plugin_activations())
-        BOOST_LOG_TRIVIAL(error) << "Activation blocked: " << error;
+    for (const auto &[id, error] : orchestrator.blocked_plugin_activations()) {
+        const Plugin *plugin = orchestrator.get_plugin(id);
+        if (plugin == nullptr || plugin->pipeline_interface_error() == nullptr)
+            BOOST_LOG_TRIVIAL(error) << "Activation blocked: " << error;
+    }
     for (const std::string &id : plugin_ids)
         if (orchestrator.is_plugin_active(id))
             BOOST_LOG_TRIVIAL(info) << "Activated plugin '" << id << "'.";

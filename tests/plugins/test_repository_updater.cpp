@@ -3319,7 +3319,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
 
     REQUIRE(http.pending_count() == 1);
     CHECK(http.pending_front().url() == "https://example.invalid/plugin-3.zip");
-    http.succeed_front(make_plugin_archive("3.0.0.0", "6.0"), 200);
+    http.succeed_front(make_plugin_archive("3.0.0.0", "5.1"), 200);
     updater.wait_for_pending_operations();
 
     REQUIRE(http.pending_count() == 1);

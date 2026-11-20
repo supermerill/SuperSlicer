@@ -11,8 +11,9 @@
 #include "slic3r_utils.h"
 
 /* A host-supplied context gives a plugin access to one execution. Use it
-   during the call and in the workers the call starts; do not retain it after
-   the call. Poll cancellation during long work. Use the execution storage for
+   during the execution and in its joined workers. Do not retain it after
+   the execution ends.
+   Poll cancellation during long work. Use the execution storage for
    allocations needed across calls in the same execution, and the scratch
    storage supplied by the parallel loop for allocations needed only in one
    callback. Do not use a storage or its allocations after its owner ends: the

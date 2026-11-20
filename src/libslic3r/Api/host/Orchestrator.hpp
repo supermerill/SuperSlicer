@@ -455,12 +455,13 @@ public:
     bool is_plugin_active(const Plugin *plugin) const;
     // Query activation by plugin ID; unknown IDs are inactive.
     bool is_plugin_active(const std::string &plugin_id) const;
-    // Deactivate all plugins without removing their registrations.
+    // Deactivate all plugins without removing their registrations or interface refusal diagnostics.
     void clear_active_plugins();
-    // Set activation for a non-null plugin owned by this orchestrator. This
-    // internal overload trusts the pointer's origin and does not verify it.
+    // Validate a borrowed plugin before activating it. An invalid interface
+    // leaves it inactive, records a diagnostic and returns false. Deactivation
+    // keeps an interface refusal until activation succeeds.
     bool set_plugin_active(Plugin *plugin, bool active);
-    // Set activation by plugin ID and report success.
+    // Set activation by plugin ID. Return false for an unknown ID or when its interface prevents activation.
     bool set_plugin_active(const std::string &plugin_id, bool active);
     // Retain unavailable plugin-to-package associations from activated.ini.
     void set_plugin_contract_packages(const std::map<std::string, std::string> &packages);
@@ -507,8 +508,8 @@ public:
     // Missing registrations fail atomically; cycles terminate through the visited set.
     bool plugin_dependency_closure(const std::vector<std::string> &ids,
                                    std::vector<std::string> &closure, std::string &error) const;
-    // Called after the entire activation set is assembled. Reject invalid consumers
-    // transitively and retain diagnostics for the startup notification and catalog.
+    // After assembling the active set, keep its interface refusals and
+    // recompute dependency and group refusals until no invalid consumer remains.
     void block_unsatisfied_plugin_dependencies(const std::vector<std::string> &requested = {});
     // Return the reasons recorded when plugin activation was blocked.
     const std::map<std::string, std::string> &blocked_plugin_activations() const { return m_blocked_plugin_activations; }
@@ -623,6 +624,7 @@ public:
         const SelectorIdentity &identity, bool auto_enabled);
 
     // Execute setup/setup_run/run for caller-owned payloads; reported_error is call-local and requires at most one payload.
+    // An incomplete legacy trio returns RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT.
     raw_plugin_execution_status execute_plugin(Plugin &plugin,
                                                Print *print,
                                                const raw_plugin_run_payload *payloads,
@@ -749,6 +751,10 @@ public:
     // Associate context with this thread and the optional Print.
     // Keep the returned scope alive until all execution workers have finished.
     RunScope enter_run(RunContext &context, Print *print = nullptr);
+
+    // Borrow the Print's context, or this thread's context if print is NULL.
+    // Return NULL when no run context is associated with that Print or thread.
+    RunContext *find_run_context(const Print *print) const;
     // Use host_context's execution on this thread until the returned scope ends.
     // This does not register a Print or take ownership of the context.
     RunScope bind_run(const plugin_host_context *host_context);
@@ -849,9 +855,6 @@ public:
     const std::vector<GenericFacetsAnnotationDefinition> &generic_facets_annotations() const { return m_generic_facets_annotations; }
 
 private:
-    // Return the supplied Print's context, or this thread's context when print is null.
-    // The pointer is borrowed. Return null when the selected association is absent.
-    RunContext *find_run_context(const Print *print) const;
     mutable std::mutex m_run_contexts_mutex;
     std::map<const Print *, RunContext *> m_run_contexts;
     // Protect access to the map of plugin storages during execution. Startup is serialized separately.

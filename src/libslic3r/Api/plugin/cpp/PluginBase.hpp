@@ -747,6 +747,7 @@ private:
             {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
             &PluginBase::get_plugin_data_bridge,
             &PluginBase::initialize_bridge,
+            nullptr,
             &PluginBase::setup_bridge,
             &PluginBase::setup_run_bridge,
             &PluginBase::run_bridge,

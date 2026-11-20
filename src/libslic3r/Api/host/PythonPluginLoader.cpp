@@ -931,6 +931,7 @@ private:
             {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
             &PythonPlugin::get_plugin_data_bridge,
             &PythonPlugin::initialize_bridge,
+            nullptr,
             &PythonPlugin::setup_bridge,
             &PythonPlugin::setup_run_bridge,
             &PythonPlugin::run_bridge,

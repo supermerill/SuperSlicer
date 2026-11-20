@@ -209,6 +209,7 @@ const plugin_vtable default_plugin_vtable = {
     {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
     &BridgeDetector::get_plugin_data_bridge,
     &BridgeDetector::initialize_bridge,
+    nullptr,
     &BridgeDetector::setup_bridge,
     &BridgeDetector::setup_run_bridge,
     &BridgeDetector::run_bridge,

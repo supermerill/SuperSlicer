@@ -172,6 +172,7 @@ test_support_tree_family.cpp
     test_plugin_storage.cpp
     test_plugin_run_context.cpp
     test_plugin_call_context.cpp
+    test_plugin_pipeline_interface.cpp
     test_polygon_simplify.cpp
     test_polyholes.cpp
     test_output_filename.cpp

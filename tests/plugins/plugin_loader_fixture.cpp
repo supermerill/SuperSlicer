@@ -125,7 +125,7 @@ extern "C" SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(
     requirements[SLIC3R_PLUGIN_API_COUNT].major = 1;
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_BAD_API_MAJOR
-    requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES].major = 6;
+    requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES] = {5, 1};
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_ABI3
     requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES].major = 3;
@@ -235,6 +235,7 @@ extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *host)
             return PLUGIN_ERROR_OK;
 #endif
         };
+        result.get_interface = nullptr;
         result.setup = [](void *, const plugin_run_context *, uint32_t) {};
         result.setup_run = [](void *, const plugin_run_context *) {};
         result.run = [](void *, const plugin_run_context *) {};

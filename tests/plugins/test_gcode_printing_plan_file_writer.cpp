@@ -1127,6 +1127,7 @@ plugin_vtable make_probe_vtable(ProbeRunFn run)
         {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         &probe_data,
         &probe_initialize,
+        nullptr,
         &probe_setup,
         &probe_setup_run,
         run, nullptr

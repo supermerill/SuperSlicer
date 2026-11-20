@@ -5,6 +5,7 @@
 #include "Plugin.hpp"
 
 #include "Orchestrator.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Steps/StepPipeline.hpp"
 
 #include <cstddef>
@@ -28,6 +29,8 @@ Read identity and group membership with get_id() and get_exclusive_group().
 get_priority() controls execution ordering; get_exclusive_group_priority()
 ranks alternatives for the same job. After registration, initialize() returns
 a diagnostic id; setup(), setup_run() and run() prepare and execute jobs.
+Before initialization, validate_pipeline_interface() checks the table
+returned for SLIC3R_PIPELINE_INTERFACE_ID. It retains a borrowed pointer only for steps with a pipeline runner.
 All calls still borrow plugin-owned context and code, which must remain alive.
 The host context links a callback to one execution's progress and stop state.
 setup(), setup_run() and run() install this link on their calling thread.
@@ -45,6 +48,9 @@ Representative direct calls (branches are not a timeline):
         |-- check descriptor size, id, array/count pairs and limits
         |-- read_plugin_used_config_keys()
         `-- read_plugin_defined_config_keys()
+
+    Plugin::validate_pipeline_interface()
+        `-- get_interface() [borrow a table and inspect its size, version and callbacks]
 
     Plugin::setup()
         |-- bind_run()
@@ -92,11 +98,9 @@ void validate_plugin_instance(const plugin_instance &c_api)
         throw std::runtime_error("Plugin vtable has an incompatible API major version.");
     if (c_api.vt->api_version.minor > SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR)
         throw std::runtime_error("Plugin vtable has a newer API minor version.");
-    if (c_api.vt->struct_size < offsetof(plugin_vtable, run) + sizeof(c_api.vt->run))
+    if (c_api.vt->struct_size < offsetof(plugin_vtable, get_interface) + sizeof(c_api.vt->get_interface))
         throw std::runtime_error("Plugin vtable has an incomplete required prefix.");
-    if (c_api.vt->get_plugin_data == nullptr ||
-        c_api.vt->initialize == nullptr || c_api.vt->setup == nullptr ||
-        c_api.vt->setup_run == nullptr || c_api.vt->run == nullptr)
+    if (c_api.vt->get_plugin_data == nullptr || c_api.vt->initialize == nullptr)
         throw std::runtime_error("Plugin vtable has missing callbacks.");
 }
 
@@ -157,7 +161,15 @@ Plugin::Plugin(plugin_instance c_api,
     , m_package_root(std::move(package_root))
 {
     validate_plugin_instance(c_api);
-    std::memcpy(&m_validated_vtable, c_api.vt, offsetof(plugin_vtable, run) + sizeof(c_api.vt->run));
+    std::memcpy(&m_validated_vtable, c_api.vt,
+                offsetof(plugin_vtable, get_interface) + sizeof(c_api.vt->get_interface));
+    // Copy the required prefix, then only complete optional pointer fields; a short table may end inside one.
+    if (c_api.vt->struct_size >= offsetof(plugin_vtable, setup) + sizeof(c_api.vt->setup))
+        m_validated_vtable.setup = c_api.vt->setup;
+    if (c_api.vt->struct_size >= offsetof(plugin_vtable, setup_run) + sizeof(c_api.vt->setup_run))
+        m_validated_vtable.setup_run = c_api.vt->setup_run;
+    if (c_api.vt->struct_size >= offsetof(plugin_vtable, run) + sizeof(c_api.vt->run))
+        m_validated_vtable.run = c_api.vt->run;
     if (c_api.vt->struct_size >= offsetof(plugin_vtable, clear) + sizeof(c_api.vt->clear))
         m_validated_vtable.clear = c_api.vt->clear;
     m_validated_vtable.struct_size = sizeof(plugin_vtable);
@@ -189,6 +201,9 @@ Plugin::Plugin(plugin_instance c_api,
     // An explicit empty group opts out of the generated selector for a service.
     this->m_exclusive_group = data->exclusive_group != nullptr ? data->exclusive_group : this->m_id;
     this->m_step = data->step;
+    if (!has_legacy_lifecycle() &&
+        (!Steps::step_uses_pipeline_runner(m_step) || m_validated_vtable.get_interface == nullptr))
+        throw std::runtime_error("Plugin '" + m_id + "' has no supported execution path.");
     // Service kinds have no checkpoint-owned execution lifetime to pair with a clear callback.
     if (m_validated_vtable.clear != nullptr &&
         Steps::execution_index(this->m_step) >= Steps::execution_order().size())
@@ -206,8 +221,42 @@ Plugin::Plugin(plugin_instance c_api,
     read_plugin_defined_config_keys(*data, m_used_config_keys, m_defined_config_keys);
 }
 
+const char *Plugin::validate_pipeline_interface() noexcept
+{
+    m_pipeline_interface = nullptr;
+    m_pipeline_interface_error = nullptr;
+    if (m_validated_vtable.get_interface == nullptr)
+        return nullptr;
+    const raw_interface_header *header;
+    try {
+        header = m_validated_vtable.get_interface(m_c_api.ctx, SLIC3R_PIPELINE_INTERFACE_ID);
+    } catch (...) {
+        return m_pipeline_interface_error = "get_interface threw an exception";
+    }
+    if (header == nullptr)
+        return has_legacy_lifecycle() ? nullptr : (m_pipeline_interface_error = "slic3r.pipeline is missing");
+    if (header->struct_size < sizeof(raw_interface_header))
+        return m_pipeline_interface_error = "slic3r.pipeline has an incomplete header";
+    if (header->major != SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR ||
+        header->minor > SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR)
+        return m_pipeline_interface_error = "slic3r.pipeline has an incompatible version";
+    if (header->struct_size < offsetof(raw_pipeline_interface, finalize) + sizeof(raw_pipeline_finalize_fn))
+        return m_pipeline_interface_error = "slic3r.pipeline has an incomplete table";
+    const raw_pipeline_interface *table = reinterpret_cast<const raw_pipeline_interface *>(header);
+    if (table->setup == nullptr || table->run == nullptr || table->finalize == nullptr)
+        return m_pipeline_interface_error = "slic3r.pipeline has missing callbacks";
+    if (Steps::step_uses_pipeline_runner(m_step)) {
+        if (has_clear())
+            return m_pipeline_interface_error = "slic3r.pipeline cannot use a legacy clear callback";
+        m_pipeline_interface = table;
+    }
+    return nullptr;
+}
+
 void Plugin::setup(const plugin_run_context &context, uint32_t run_count) const
 {
+    if (!has_legacy_lifecycle())
+        throw std::runtime_error("Plugin '" + m_id + "' does not support the legacy lifecycle.");
     Orchestrator::RunScope run_scope = Orchestrator::instance().bind_run(context.host_context);
     // Track before calling setup so partially created caches also receive checkpoint cleanup.
     note_plugin_setup(context.host_context, *this, context.step);
@@ -216,12 +265,16 @@ void Plugin::setup(const plugin_run_context &context, uint32_t run_count) const
 
 void Plugin::setup_run(const plugin_run_context &context) const
 {
+    if (!has_legacy_lifecycle())
+        throw std::runtime_error("Plugin '" + m_id + "' does not support the legacy lifecycle.");
     Orchestrator::RunScope run_scope = Orchestrator::instance().bind_run(context.host_context);
     m_c_api.vt->setup_run(m_c_api.ctx, &context);
 }
 
 void Plugin::run(const plugin_run_context &context) const
 {
+    if (!has_legacy_lifecycle())
+        throw std::runtime_error("Plugin '" + m_id + "' does not support the legacy lifecycle.");
     Orchestrator::RunScope run_scope = Orchestrator::instance().bind_run(context.host_context);
     m_run_count.value.fetch_add(1, std::memory_order_relaxed);
     m_c_api.vt->run(m_c_api.ctx, &context);

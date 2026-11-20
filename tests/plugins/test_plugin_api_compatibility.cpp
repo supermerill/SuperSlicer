@@ -205,7 +205,9 @@ TEST_CASE("Package ABI rejects missing invalid and conflicting requirements", "[
         std::string("[abi]\nslic3r_plugin_types.h=2.4\n"),
         std::string("[abi]\nslic3r_plugin_types.h=3.0\n"),
         std::string("[abi]\nslic3r_plugin_types.h=4.2\n"),
-        std::string("[abi]\nslic3r_plugin_types.h=6.0\n"),
+        std::string("[abi]\nslic3r_plugin_types.h=5.0\n"),
+        std::string("[abi]\nslic3r_plugin_types.h=5.1\n"),
+        std::string("[abi]\nslic3r_plugin_types.h=7.0\n"),
         "[abi]\nslic3r_plugin_types.h=" + std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR) + "." +
             std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR + 1) + "\n",
         plugin_types_abi + "future.h=1.0\n",
@@ -302,12 +304,12 @@ TEST_CASE("DLL and package validators share the same contract registry", "[plugi
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
     table.assign(1, {2, 4});
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
-    table.assign(1, {6, 0});
+    table.assign(1, {7, 0});
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
     table.assign(1, {5, 0});
-    CHECK(validate_plugin_api_table(table).compatible());
+    CHECK_FALSE(validate_plugin_api_table(table).compatible());
     table.assign(1, {5, 1});
-    CHECK(validate_plugin_api_table(table).compatible());
+    CHECK_FALSE(validate_plugin_api_table(table).compatible());
     table.assign(1, {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR + 1});
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
     CHECK(PluginPackageMetadata{}.compatibility.status == PluginApiCompatibilityStatus::NotChecked);
@@ -325,6 +327,25 @@ TEST_CASE("Plugin call context has an independent 1.0 ABI", "[plugins][abi]")
     std::string error;
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
         plugin_types_abi + "slic3r_plugin_call_context.h=1.0\n", metadata, error));
+    CHECK(metadata.compatibility.compatible());
+}
+
+TEST_CASE("Pipeline interface has an independent 1.0 ABI", "[plugins][abi][pipeline-v2]")
+{
+    static_assert(SLIC3R_PLUGIN_API_PIPELINE_INTERFACE == 63);
+    std::vector<slic3r_major_minor_version> table(SLIC3R_PLUGIN_API_COUNT);
+    table[SLIC3R_PLUGIN_API_PLUGIN_TYPES] = {
+        SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR};
+    table[SLIC3R_PLUGIN_API_PIPELINE_INTERFACE] = {1, 0};
+    CHECK(validate_plugin_api_table(table).compatible());
+    table[SLIC3R_PLUGIN_API_PIPELINE_INTERFACE] = {1, 1};
+    CHECK_FALSE(validate_plugin_api_table(table).compatible());
+    table[SLIC3R_PLUGIN_API_PIPELINE_INTERFACE] = {2, 0};
+    CHECK_FALSE(validate_plugin_api_table(table).compatible());
+    PluginPackageMetadata metadata;
+    std::string error;
+    REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
+        plugin_types_abi + "slic3r_pipeline_interface.h=1.0\n", metadata, error));
     CHECK(metadata.compatibility.compatible());
 }
 

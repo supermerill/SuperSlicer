@@ -83,9 +83,9 @@ Output reading is separate from slicing. Requested preview reads also fill
 Print statistics measured from generated commands. Command-line output reading
 occurs only when explicitly requested.
 
-run_slice() and run_gcode() reset stop state for their supplied Print.
-When that Print has a registered RunContext, the reset affects only that execution.
-Without one, the orchestrator uses its shared stop state.
+run_slice() and run_gcode() borrow the supplied Print's RunContext, or create
+a local context for the operation if none is associated. Both plugin
+lifecycles use that same stop state from reset through exception propagation.
 
 Operation notes:
 - run_step_if_requested
@@ -100,6 +100,8 @@ Representative direct calls (branches are not a timeline):
         `-- StepPipeline::run_gcode()
 
     StepPipeline::run_slice()
+        |-- find_run_context() / enter_run() [bind the borrowed or local context]
+        |-- reset_plugin_cancel() [reset only the bound Print]
         |-- print.prepare_checkpoint_resume()
         |-- run_layer_height_generation()
         |-- run_slicing()
@@ -107,6 +109,8 @@ Representative direct calls (branches are not a timeline):
         `-- run_remaining_steps()
 
     StepPipeline::run_gcode()
+        |-- find_run_context() / enter_run() [bind the borrowed or local context]
+        |-- reset_plugin_cancel() [reset only the bound Print]
         |-- print.prepare_checkpoint_resume()
         |-- initialize_pipeline_progress()
         `-- run_remaining_steps()
@@ -1372,6 +1376,11 @@ void StepPipeline::run_slice(Orchestrator &orchestrator, Print &print)
     assert(validate_execution_order_against_dependencies());
 #endif
 
+    std::optional<Orchestrator::RunContext> local_context;
+    Orchestrator::RunContext *context = orchestrator.find_run_context(&print);
+    if (context == nullptr)
+        context = &local_context.emplace();
+    Orchestrator::RunScope scope = orchestrator.enter_run(*context, &print);
     const std::string path;
     orchestrator.reset_plugin_cancel(&print);
     const Checkpoint checkpoint = print.current_checkpoint();
@@ -1404,6 +1413,11 @@ std::string StepPipeline::run_gcode(Orchestrator &orchestrator, Print &print,
     // Reject before cleanup can delete layers whose replacement this export entry point cannot build.
     if (print.current_checkpoint() == Checkpoint::None)
         throw SlicingError("G-code export requires slicing first: run_slice() must complete before run_gcode().");
+    std::optional<Orchestrator::RunContext> local_context;
+    Orchestrator::RunContext *context = orchestrator.find_run_context(&print);
+    if (context == nullptr)
+        context = &local_context.emplace();
+    Orchestrator::RunScope scope = orchestrator.enter_run(*context, &print);
     orchestrator.reset_plugin_cancel(&print);
     // A direct G-code invocation does not execute the three slice-prefix
     // steps. A continuation after run_slice() keeps the complete plan already

@@ -8,7 +8,7 @@ package_version = 1.0.0
 slicer_version = 2.7.63.0-alpha+UNKNOWN
 
 [abi]
-slic3r_plugin_types.h = 5.1
+slic3r_plugin_types.h = 6.0
 slic3r_orchestrator.h = 4.0
 slic3r_slicing_step.h = 2.4
 slic3r_config_def.h = 1.7
@@ -43,9 +43,26 @@ checked before the host can reach registration.
 An optional field added in a minor version starts at or beyond the previously
 published `sizeof` and may be read only if it fits within `struct_size`.
 
-Plugin-types 5.1 adds contract ID 62 for `slic3r_plugin_call_context.h` 1.0.
+Plugin-types includes contract ID 62 for `slic3r_plugin_call_context.h` 1.0.
 Packages using the explicit execution context must declare that header requirement.
-The plugin vtable is unchanged and the 5.1 host still accepts 5.0 requirements.
+
+Plugin-types 6.0 inserts the optional `get_interface` callback before the
+legacy job callbacks. The field must fit even when NULL. Packages requiring
+5.x must be rebuilt: the host rejects their package or exported versions
+before calling into a plugin instance.
+
+Native plugins using `slic3r.pipeline` declare `slic3r_pipeline_interface.h`
+1.0 (ID 63). The plugin supplies a constant table that the host borrows
+until unregistration. The host checks the fixed required prefix, exact
+major and supported minor before reading callbacks. A future minor may add
+optional fields after the published table size. Python bindings do not
+expose the pipeline table.
+
+A plugin for a step that uses the pipeline interface can register with
+`get_interface` and no legacy callbacks. The host checks the published table
+when preparing the active set, not at registration. An invalid table leaves
+the plugin registered but prevents it and its dependants from activating,
+even if the plugin also supplied the legacy callbacks.
 
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The

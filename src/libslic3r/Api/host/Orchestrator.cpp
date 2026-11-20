@@ -1428,7 +1428,8 @@ const Orchestrator::ExclusiveGroupDefinition *Orchestrator::active_member_group_
             candidates.push_back(plugin);
     if (candidates.empty())
         for (Plugin *plugin : registered_plugins())
-            if (plugin->get_step() == step && plugin->get_exclusive_group() == group &&
+            if (plugin->pipeline_interface_error() == nullptr &&
+                plugin->get_step() == step && plugin->get_exclusive_group() == group &&
                 definitions->second.find(plugin->get_id()) != definitions->second.end())
                 candidates.push_back(plugin);
     const Plugin *best = Steps::default_provider_from_group(candidates);
@@ -2484,7 +2485,7 @@ raw_plugin_execution_status Orchestrator::execute_plugin(
     if (reported_error != nullptr)
         reported_error->clear();
     if (!this->owns_plugin(&plugin) || (run_count != 0 && payloads == nullptr) ||
-        (reported_error != nullptr && run_count > 1))
+        (reported_error != nullptr && run_count > 1) || !plugin.has_legacy_lifecycle())
         return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
     if (plugin.has_clear() && print == nullptr)
         return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
@@ -3392,20 +3393,19 @@ bool Orchestrator::is_plugin_active(const std::string &plugin_id) const
     return this->is_plugin_active(this->get_plugin(plugin_id));
 }
 
-// Empty the active set and discard dependency-blocking diagnostics.
+// Empty the active set and discard dependency refusals, leaving interface refusals intact.
 void Orchestrator::clear_active_plugins()
 {
     m_active_plugins.clear();
     m_requested_plugin_ids.clear();
     m_resolved_plugin_contracts.clear();
     m_contract_activation_errors.clear();
-    m_blocked_plugin_activations.clear();
     resolve_active_plugin_contracts();
+    block_unsatisfied_plugin_dependencies();
 }
 
-// Insert or erase a non-null handle. This internal overload assumes that the
-// caller obtained the plugin from this orchestrator; it does not validate
-// ownership itself.
+// Activate a borrowed registered plugin only after its interface passes validation.
+// Record and log a refusal; deactivation needs no callback and transfers no ownership.
 bool Orchestrator::set_plugin_active(Plugin *plugin, bool active)
 {
     if (plugin == nullptr)
@@ -3414,17 +3414,21 @@ bool Orchestrator::set_plugin_active(Plugin *plugin, bool active)
     return set_plugin_active(plugin->get_id(), active);
 }
 
-// Retain activation intent for the ID and recompute executable membership.
+// Retain activation intent and recompute executable membership. Return false
+// for an unregistered ID or a plugin whose interface prevents activation.
 bool Orchestrator::set_plugin_active(const std::string &plugin_id, bool active)
 {
+    Plugin *plugin = get_plugin(plugin_id);
     if (active) {
         m_failed_plugin_ids.erase(plugin_id);
         m_blocked_plugin_activations.erase(plugin_id);
         m_requested_plugin_ids.insert(plugin_id);
+        if (plugin != nullptr)
+            plugin->validate_pipeline_interface();
     }
     else m_requested_plugin_ids.erase(plugin_id);
     resolve_active_plugin_contracts();
-    return get_plugin(plugin_id) != nullptr;
+    return plugin != nullptr && (!active || plugin->pipeline_interface_error() == nullptr);
 }
 
 // Copy persisted plugin-to-package associations for unavailable providers.
@@ -3496,14 +3500,24 @@ void Orchestrator::resolve_active_plugin_contracts()
     for (const std::string &id : m_requested_plugin_ids) {
         Plugin *plugin = get_plugin(id);
         if (plugin == nullptr) continue;
+        if (const char *reason = plugin->pipeline_interface_error()) {
+            m_active_plugins.erase(plugin);
+            const std::string diagnostic = "Plugin '" + id + "': " + reason + ".";
+            std::string &blocked = m_blocked_plugin_activations[id];
+            if (blocked != diagnostic)
+                BOOST_LOG_TRIVIAL(error) << "Activation blocked: " << diagnostic;
+            blocked = diagnostic;
+            continue;
+        }
         if (m_contract_activation_errors.count(id) || m_failed_plugin_ids.count(id) || m_blocked_plugin_activations.count(id))
             m_active_plugins.erase(plugin);
         else
             m_active_plugins.insert(plugin);
     }
     for (const auto &[id, message] : m_contract_activation_errors) {
-        m_blocked_plugin_activations[id] = message;
         const Plugin *plugin = get_plugin(id);
+        if (plugin == nullptr || plugin->pipeline_interface_error() == nullptr)
+            m_blocked_plugin_activations[id] = message;
         // Queue a message only when this plugin's diagnostic differs.
         const std::map<std::string, std::string>::const_iterator previous = previous_errors.find(id);
         if (plugin != nullptr && (previous == previous_errors.end() || previous->second != message))
@@ -3734,7 +3748,16 @@ Orchestrator::ActivationChange Orchestrator::propose_plugin_activation(
 
 void Orchestrator::block_unsatisfied_plugin_dependencies(const std::vector<std::string> &requested)
 {
-    m_blocked_plugin_activations.clear();
+    // Keep interface and shared-contract refusals from assembling this active set; recompute
+    // only dependency and group refusals against the accepted members.
+    for (auto it = m_blocked_plugin_activations.begin(); it != m_blocked_plugin_activations.end();) {
+        const Plugin *plugin = get_plugin(it->first);
+        if (m_contract_activation_errors.count(it->first) != 0 ||
+            (plugin != nullptr && plugin->pipeline_interface_error() != nullptr))
+            ++it;
+        else
+            it = m_blocked_plugin_activations.erase(it);
+    }
     // Missing requested members never entered m_active_plugins. Include them
     // once so an entirely absent but requested group still produces a notice.
     std::set<std::string> missing_requests;

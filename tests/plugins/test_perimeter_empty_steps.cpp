@@ -351,6 +351,7 @@ const plugin_vtable *recording_vtable()
         {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         &recording_data,
         &recording_initialize,
+        nullptr,
         &recording_setup,
         &recording_setup_run,
         &recording_run,

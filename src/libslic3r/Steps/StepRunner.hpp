@@ -19,6 +19,8 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/DataTreeFwd.hpp"
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/Print.hpp"
@@ -34,10 +36,11 @@ The helpers test cancellation and plugin failure between these phases. A host
 callback failure is contained before returning through C and is attributed to
 the owning Print rather than allowing an exception across the plugin interface.
 
-These helpers run pipeline plugins and handle failures from host callbacks.
-setup() prepares the plugin. setup_run() prepares each job. All preparation
-calls finish before run() starts those jobs. Each phase checks the owning
-Print's stop state before continuing.
+A pipeline table instead runs one session per plugin execution. Its setup
+may skip the work. Run is called only for a live session with no pending stop.
+Finalize is called once for every returned session. Print cancellation takes
+precedence over local failure and external stop. Only success or a normal
+skip advances progress, after the session and its execution storage are gone.
 
 Operation notes:
 - run_object_step_plugin
@@ -55,6 +58,13 @@ Representative direct calls (branches are not a timeline):
         |-- plugin.setup()
         |-- throw_if_plugin_stopped()
         `-- parallel_for()
+
+    run_pipeline_plugin()
+        |-- setup() [skip if stopped; NULL means no session]
+        |-- run() [only with a session and no stop]
+        |-- finalize() [once per returned session; cancellation, local failure, then external stop]
+        |-- throw_if_plugin_stopped() [propagate the saved failure or stop after finalization]
+        `-- complete_plugin() [only if nothing stopped the execution]
 
     parallel_for worker callback [not a direct call of the enclosing function]
         `-- plugin.setup_run()
@@ -185,8 +195,9 @@ inline plugin_host_context prepare_guarded_plugin_host_context(Orchestrator &orc
     return host_context;
 }
 
-// Check after setup(), setup_run() or run(). First rethrow user cancellation from Print.
-// The C++ plugin wrapper absorbs PluginCancelled, so the host must check Print again.
+// Check after a legacy phase or after pipeline finalize. First throw for either
+// user or internal Print cancellation. Use the supplied saved stop cause when
+// finalize could have changed the current cause.
 // A plugin error or execution stop then throws PluginStopped. Its text identifies
 // this plugin's error, another failing plugin, a host failure or an unknown stop cause.
 // A known cause already has a queued diagnostic; this error points to it instead of repeating it.
@@ -201,15 +212,14 @@ inline void throw_if_plugin_stopped(Orchestrator &orchestrator,
                                     slicing_step_t step,
                                     const Plugin &plugin,
                                     const std::atomic_bool &execution_error,
-                                    const char *phase)
+                                    const char *phase,
+                                    const Orchestrator::PluginStopCause *observed_cause = nullptr)
 {
-    // PluginCancelled is intentionally absorbed by the C++ ABI bridge. The
-    // host therefore restores the public cancellation contract at every phase
-    // boundary before considering plugin-specific failure state.
+    // The ABI bridge can absorb cancellation. Check the Print before plugin failures.
     print.throw_if_canceled();
 
     const bool has_error = execution_error.load(std::memory_order_relaxed);
-    if (!has_error && !orchestrator.is_plugin_cancelled(&print))
+    if (!has_error && observed_cause == nullptr && !orchestrator.is_plugin_cancelled(&print))
         return;
 
     const std::string step_name = step_name_for_diagnostic(orchestrator, step);
@@ -219,7 +229,8 @@ inline void throw_if_plugin_stopped(Orchestrator &orchestrator,
 
     // This plugin is healthy: name what stopped it, so the step error points to the real cause.
     const std::string prefix = step_name + " stopped during " + phase + " of plugin '" + plugin.get_id() + "' after ";
-    const Orchestrator::PluginStopCause cause = orchestrator.plugin_stop_cause(&print);
+    const Orchestrator::PluginStopCause cause = observed_cause != nullptr ? *observed_cause :
+        orchestrator.plugin_stop_cause(&print);
     switch (cause.kind) {
     case Orchestrator::PluginStopCause::Kind::Plugin:
         throw PluginStopped(prefix + "plugin '" + cause.plugin->get_id() + "' reported an error.");
@@ -228,6 +239,81 @@ inline void throw_if_plugin_stopped(Orchestrator &orchestrator,
     default:
         throw PluginStopped(prefix + "a stop was requested.");
     }
+}
+
+// Borrow this Print's run context, table and payload for one synchronous
+// execution. Release execution storage after finalizing a returned session.
+// Propagate cancellation or failure before advancing the Print's progress.
+// Throw std::logic_error if the Print has no bound run context.
+inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicing_step_t step,
+                                Plugin &plugin, const raw_pipeline_interface &table, void *payload)
+{
+    Orchestrator::RunContext *context = orchestrator.find_run_context(&print);
+    if (context == nullptr)
+        throw std::logic_error("Pipeline execution requires a Print run context.");
+    const char *phase = "setup";
+    bool cancelled;
+    bool failed;
+    bool stopped;
+    Orchestrator::PluginStopCause cause;
+    {
+        PluginExecution execution(orchestrator, plugin, print, step, *context);
+        void *session = nullptr;
+        if (!execution.stopped()) {
+            try {
+                session = table.setup(table.header.ctx, execution.handle(), payload);
+            } catch (...) {
+                if (!execution.failed())
+                    plugin_call_report_error(execution.handle(), "Pipeline setup threw an exception.");
+            }
+        }
+        raw_pipeline_status failure = RAW_PIPELINE_SETUP_FAILED;
+        if (session != nullptr && !execution.stopped()) {
+            phase = "run";
+            failure = RAW_PIPELINE_RUN_FAILED;
+            try {
+                if (table.run(table.header.ctx, execution.handle(), payload, session) != 0 &&
+                    !execution.failed())
+                    plugin_call_report_error(execution.handle(), "Pipeline run failed without a diagnostic.");
+            } catch (...) {
+                if (!execution.failed())
+                    plugin_call_report_error(execution.handle(), "Pipeline run threw an exception.");
+            }
+        }
+        // Print cancellation wins over a local failure, which wins over an
+        // external stop. If already stopped, keep the setup or run phase and the
+        // cause recorded then; only an execution not yet stopped can fail during finalize.
+        cancelled = print.canceled();
+        failed = execution.failed();
+        stopped = cancelled || failed || execution.stopped();
+        if (stopped && !cancelled && !failed)
+            cause = context->plugin_stop_cause();
+        if (session != nullptr) {
+            const raw_pipeline_status status = cancelled ? RAW_PIPELINE_CANCELLED :
+                failed ? failure : stopped ? RAW_PIPELINE_CANCELLED : RAW_PIPELINE_SUCCESS;
+            try {
+                table.finalize(table.header.ctx, execution.handle(), payload, session, status);
+            } catch (...) {
+                if (!execution.failed())
+                    plugin_call_report_error(execution.handle(), "Pipeline finalize threw an exception.");
+            }
+            if (!stopped) {
+                phase = "finalize";
+                cancelled = print.canceled();
+                failed = execution.failed();
+                stopped = cancelled || failed || execution.stopped();
+                if (stopped && !cancelled && !failed)
+                    cause = context->plugin_stop_cause();
+            }
+        }
+    }
+    if (cancelled)
+        throw CanceledException();
+    if (stopped)
+        throw_if_plugin_stopped(orchestrator, print, step, plugin, std::atomic_bool{failed}, phase,
+                                failed ? nullptr : &cause);
+    print.throw_if_canceled();
+    print.pipeline_progress().complete_plugin(step, plugin.get_id());
 }
 
 inline void validate_or_report(bool (*validator)(const Print &, std::string &),

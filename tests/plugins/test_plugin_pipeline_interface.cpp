@@ -1,0 +1,740 @@
+///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
+///|/
+///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
+///|/
+#include <catch2/catch.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+
+#include "gcode_test_helpers.hpp"
+#include "plugin_e2e_test_helpers.hpp"
+#include "plugin_test_helpers.hpp"
+#include "test_data.hpp"
+#include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_pre_perimeter.h"
+#include "libslic3r/GCodeReader.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/Steps/StepPipeline.hpp"
+#include "libslic3r/Steps/StepPrepareForPeriemters.hpp"
+#include "libslic3r/Steps/StepRunner.hpp"
+
+/* Exercise a native perimeter-preparation provider through the host.
+   The table is immutable; an observation record belongs to the test, while
+   the plugin owns each session from allocation through finalization.
+
+   TEST_CASE
+     Activation: register the probe and prepare the active set.
+     StepPrepareForPeriemters::run_step or Print::process: dispatch the probe.
+       setup: allocate a session and capture the borrowed work.
+       run: let workers count tasks or report a failure.
+       finalize: record the joined count and release the session.
+*/
+
+namespace {
+using namespace Slic3r;
+
+enum class Mode {
+    Success, CancelSetup, Skip, SetupNullError, SetupSessionError, SetupThrows,
+    RunError, RunCode, CancelRun, InternalCancel, InternalCancelError, ExternalStopThenFinalizeError,
+    RunThrows, FinalizeError, FinalizeThrows
+};
+
+struct Observation {
+    Mode mode = Mode::Success;
+    unsigned setups = 0;
+    unsigned runs = 0;
+    unsigned finalizations = 0;
+    unsigned joined_tasks = 0;
+    raw_pipeline_status status = RAW_PIPELINE_SUCCESS;
+    Print *print = nullptr;
+    struct Rendezvous *rendezvous = nullptr;
+    bool healthy_after_failure = false;
+    bool payload_verified = false;
+    bool storage_verified = false;
+    unsigned destroyed = 0;
+    bool finalized_at_destruction = false;
+};
+
+struct Rendezvous {
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool healthy_entered = false;
+    bool failure_reported = false;
+    bool cancellation_reported = false;
+};
+
+class TrackedExtrusion final : public ExtrusionEntity {
+public:
+    // Keep a reference to the test observation until the execution frees this allocation.
+    explicit TrackedExtrusion(Observation &observation) : ExtrusionEntity(true), observation(observation) {}
+    // Record destruction after the test observes finalization.
+    ~TrackedExtrusion() { ++observation.destroyed; observation.finalized_at_destruction = observation.finalizations == 1; }
+    unsigned marker = 17;
+private:
+    Observation &observation;
+};
+
+struct Session {
+    Observation &observation;
+    const plugin_call_context *call;
+    void *payload;
+    TrackedExtrusion *tracked;
+    std::atomic_uint tasks {0};
+};
+
+// Expose the probe's immutable perimeter-preparation descriptor.
+const raw_plugin_descriptor *descriptor(void *);
+// Accept initialization without retaining storage.
+int32_t initialize(void *, storage_handle *);
+// Allocate a session or skip; report the setup outcome requested by the test.
+void *setup(void *, const plugin_call_context *, void *);
+// Count one completed worker on the borrowed session.
+void task(const plugin_call_context *, uint32_t, storage_handle *, void *);
+// Check borrowed handles, wait for workers and optionally fail.
+int32_t run(void *, const plugin_call_context *, void *, void *);
+// Record the result and destroy the plugin-owned session.
+void finalize(void *, const plugin_call_context *, void *, void *, raw_pipeline_status);
+
+struct Probe {
+    Observation observation;
+    Observation *other = nullptr;
+    Observation *cancelled = nullptr;
+    raw_pipeline_interface table {
+        {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+         SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, this},
+        setup, run, finalize
+    };
+};
+
+// Borrow the configured table only for the exact pipeline identifier.
+const raw_interface_header *get_interface(void *, const char *);
+// Return the immutable descriptor stored by a legacy test provider.
+const raw_plugin_descriptor *legacy_descriptor(void *);
+// Borrow the test provider's table for the exact pipeline identifier.
+const raw_interface_header *legacy_interface(void *, const char *);
+// Accept cleanup without touching borrowed state.
+int32_t legacy_clear(void *, const print_handle *, storage_handle *);
+// Leave the borrowed context unchanged.
+void legacy_setup(void *, const plugin_run_context *, uint32_t);
+// Leave the borrowed per-object preparation context unchanged.
+void legacy_setup_run(void *, const plugin_run_context *);
+// Count the invocation in the test-owned provider state.
+void legacy_run(void *, const plugin_run_context *);
+
+struct LegacyProbe {
+    raw_plugin_descriptor data {};
+    unsigned calls = 0;
+    bool publishes_pipeline = true;
+    raw_pipeline_interface pipeline {
+        {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+         SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, nullptr}, setup, run, finalize
+    };
+
+    // Set the identity and borrow the static dependency list, if one is needed.
+    LegacyProbe(const char *id, const char *const *dependencies = nullptr)
+    {
+        data.struct_size = sizeof(data);
+        data.step = STEP_PRE_PERIMETER;
+        data.id = id;
+        data.exclusive_group = "";
+        if (dependencies != nullptr) {
+            data.dependencies.items = dependencies;
+            data.dependencies.size = 1;
+        }
+    }
+};
+
+const plugin_vtable legacy_table {
+    sizeof(plugin_vtable),
+    {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+    legacy_descriptor, initialize, nullptr, legacy_setup, legacy_setup_run, legacy_run, nullptr
+};
+
+const plugin_vtable probe_vtable {
+    uint32_t(offsetof(plugin_vtable, get_interface) + sizeof(plugin_get_interface_fn)),
+    {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+    descriptor, initialize, get_interface, nullptr, nullptr, nullptr, nullptr
+};
+
+// Register the native probe once and activate it for the lifetime of each test.
+class Activation {
+public:
+    explicit Activation(Mode mode) : host(Orchestrator::instance())
+    {
+        Test::Plugins::ensure_plugin_test_runtime_initialized();
+        static const bool registered = host.register_plugin({&probe, &probe_vtable});
+        if (!registered)
+            throw std::runtime_error("Could not register the pipeline test provider.");
+        probe.observation = Observation{mode};
+        probe.other = nullptr;
+        probe.cancelled = nullptr;
+        if (!host.set_plugin_active("test.pipeline.pre_perimeter", true))
+            throw std::runtime_error("Could not activate the pipeline test provider.");
+    }
+    // Remove the pilot from the active set and consume its diagnostics.
+    ~Activation()
+    {
+        host.set_plugin_active("test.pipeline.pre_perimeter", false);
+        host.consume_plugin_messages();
+    }
+    Orchestrator &host;
+    static Probe probe;
+};
+
+Probe Activation::probe;
+
+const raw_plugin_descriptor *descriptor(void *)
+{
+    static const raw_plugin_descriptor data = [] {
+        raw_plugin_descriptor result {};
+        result.struct_size = sizeof(raw_plugin_descriptor);
+        result.step = STEP_PRE_PERIMETER;
+        result.id = "test.pipeline.pre_perimeter";
+        result.exclusive_group = "";
+        return result;
+    }();
+    return &data;
+}
+
+int32_t initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
+
+void *setup(void *ctx, const plugin_call_context *call, void *payload)
+{
+    Probe &probe = *static_cast<Probe *>(ctx);
+    const pipeline_pre_perimeter_payload &work = *static_cast<pipeline_pre_perimeter_payload *>(payload);
+    Observation *selected = &probe.observation;
+    if (work.count != 0)
+        for (Observation *candidate : {probe.other, probe.cancelled})
+            if (candidate != nullptr && work.objects[0].print == reinterpret_cast<const print_handle *>(candidate->print))
+                selected = candidate;
+    Observation &observation = *selected;
+    ++observation.setups;
+    if (observation.mode == Mode::SetupThrows)
+        throw std::runtime_error("setup");
+    if (observation.mode == Mode::Skip)
+        return nullptr;
+    if (observation.mode == Mode::SetupNullError || observation.mode == Mode::SetupSessionError)
+        plugin_call_report_error(call, "probe setup failure");
+    if (observation.mode == Mode::SetupNullError)
+        return nullptr;
+    if (observation.mode == Mode::CancelSetup) {
+        observation.print->cancel();
+        if (Rendezvous *meeting = observation.rendezvous) {
+            const std::lock_guard<std::mutex> lock(meeting->mutex);
+            meeting->cancellation_reported = true;
+            meeting->ready.notify_all();
+        }
+    }
+    PluginStorage &storage = *reinterpret_cast<PluginStorage *>(plugin_call_execution_storage(call));
+    std::unique_ptr<TrackedExtrusion> tracked = std::make_unique<TrackedExtrusion>(observation);
+    TrackedExtrusion *allocation = tracked.get();
+    storage.store<ExtrusionEntity>(std::move(tracked));
+    return new Session{observation, call, payload, allocation};
+}
+
+void task(const plugin_call_context *, uint32_t, storage_handle *, void *session)
+{
+    static_cast<Session *>(session)->tasks.fetch_add(1, std::memory_order_relaxed);
+}
+
+int32_t run(void *, const plugin_call_context *call, void *payload, void *session)
+{
+    Session &execution = *static_cast<Session *>(session);
+    Observation &observation = execution.observation;
+    ++observation.runs;
+    execution.tracked->marker = 29;
+    if (Rendezvous *meeting = observation.rendezvous) {
+        std::unique_lock<std::mutex> lock(meeting->mutex);
+        if (observation.mode == Mode::RunError) {
+            if (!meeting->ready.wait_for(lock, std::chrono::seconds(30), [meeting] { return meeting->healthy_entered; })) {
+                plugin_call_report_error(call, "timed out waiting for the healthy Print to enter run");
+                return 1;
+            }
+            plugin_call_report_error(call, "probe run failure");
+            meeting->failure_reported = true;
+            meeting->ready.notify_all();
+            return 1;
+        }
+        meeting->healthy_entered = true;
+        meeting->ready.notify_all();
+        if (!meeting->ready.wait_for(lock, std::chrono::seconds(30), [meeting] {
+                return meeting->failure_reported && meeting->cancellation_reported;
+            })) {
+            plugin_call_report_error(call, "timed out waiting for both the failing Print and the cancelled Print");
+            return 1;
+        }
+        observation.healthy_after_failure = plugin_call_is_cancelled(call) == 0;
+    }
+    const pipeline_pre_perimeter_payload &work = *static_cast<pipeline_pre_perimeter_payload *>(payload);
+    for (uint32_t i = 0; i < work.count; ++i)
+        if (work.objects[i].print == nullptr || work.objects[i].object == nullptr) {
+            plugin_call_report_error(call, "probe received a missing object handle");
+            return 1;
+        }
+    if (observation.mode == Mode::RunError)
+        plugin_call_report_error(call, "probe run failure");
+    if (observation.mode == Mode::RunThrows)
+        throw std::runtime_error("run");
+    if (observation.mode == Mode::CancelRun) {
+        observation.print->cancel();
+        return 0;
+    }
+    if (observation.mode == Mode::InternalCancel || observation.mode == Mode::InternalCancelError) {
+        observation.print->cancel_internal();
+        if (observation.mode == Mode::InternalCancelError)
+            plugin_call_report_error(call, "internal cancellation with a run failure");
+        return 0;
+    }
+    if (observation.mode == Mode::ExternalStopThenFinalizeError) {
+        Orchestrator::instance().request_plugin_cancel(observation.print);
+        return 0;
+    }
+    if (observation.mode == Mode::RunCode || observation.mode == Mode::RunError)
+        return 1;
+    return plugin_call_parallel_for(call, 0, 16, task, session);
+}
+
+void finalize(void *, const plugin_call_context *call, void *payload, void *session, raw_pipeline_status status)
+{
+    const std::unique_ptr<Session> owned(static_cast<Session *>(session));
+    Observation &observation = owned->observation;
+    ++observation.finalizations;
+    observation.status = status;
+    observation.joined_tasks = owned->tasks.load(std::memory_order_relaxed);
+    const pipeline_pre_perimeter_payload &work = *static_cast<pipeline_pre_perimeter_payload *>(payload);
+    if (observation.print != nullptr) {
+        observation.payload_verified = work.count == observation.print->objects().size();
+        for (uint32_t i = 0; observation.payload_verified && i < work.count; ++i)
+            observation.payload_verified = work.objects[i].print == reinterpret_cast<const print_handle *>(observation.print) &&
+                work.objects[i].object == reinterpret_cast<const object_handle *>(&observation.print->object(i));
+    }
+    observation.storage_verified = observation.destroyed == 0 &&
+        storage_size(plugin_call_execution_storage(call)) == 1 &&
+        owned->tracked->marker == (observation.runs == 0 ? 17u : 29u);
+    if (owned->call != call || owned->payload != payload)
+        plugin_call_report_error(call, "probe callback handles changed");
+    if (observation.mode == Mode::FinalizeError || observation.mode == Mode::ExternalStopThenFinalizeError)
+        plugin_call_report_error(call, "probe finalize failure");
+    if (observation.mode == Mode::FinalizeThrows)
+        throw std::runtime_error("finalize");
+}
+
+const raw_interface_header *get_interface(void *ctx, const char *id)
+{
+    return std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ? &static_cast<Probe *>(ctx)->table.header : nullptr;
+}
+
+const raw_plugin_descriptor *legacy_descriptor(void *ctx) { return &static_cast<LegacyProbe *>(ctx)->data; }
+const raw_interface_header *legacy_interface(void *ctx, const char *id)
+{
+    const LegacyProbe &probe = *static_cast<LegacyProbe *>(ctx);
+    return probe.publishes_pipeline && std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ?
+        &probe.pipeline.header : nullptr;
+}
+void legacy_setup(void *, const plugin_run_context *, uint32_t) {}
+void legacy_setup_run(void *, const plugin_run_context *) {}
+void legacy_run(void *ctx, const plugin_run_context *) { ++static_cast<LegacyProbe *>(ctx)->calls; }
+int32_t legacy_clear(void *, const print_handle *, storage_handle *) { return PLUGIN_ERROR_OK; }
+}
+
+TEST_CASE("Activation rejects malformed pipeline tables before checking dependants", "[plugins][pipeline-v2][abi]")
+{
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static const char *legacy_dependencies[] = {"test.pipeline.bad_provider", nullptr};
+    static const char *pipeline_dependencies[] = {"test.pipeline.bad_pipeline_only", nullptr};
+    static LegacyProbe legacy_provider("test.pipeline.bad_provider");
+    static LegacyProbe legacy_consumer("test.pipeline.dependant", legacy_dependencies);
+    static LegacyProbe pipeline_provider("test.pipeline.bad_pipeline_only");
+    static LegacyProbe pipeline_consumer("test.pipeline.pipeline_dependant", pipeline_dependencies);
+    // Register invalid tables first to show that registration does not validate them.
+    static const bool registered = [&host] {
+        legacy_provider.data.exclusive_group = legacy_consumer.data.exclusive_group = "test.pipeline.legacy_selector";
+        pipeline_provider.data.exclusive_group = pipeline_consumer.data.exclusive_group = "test.pipeline.native_selector";
+        legacy_provider.pipeline.finalize = nullptr;
+        pipeline_provider.pipeline.finalize = nullptr;
+        plugin_vtable table = legacy_table;
+        table.get_interface = legacy_interface;
+        plugin_vtable pipeline_only = table;
+        pipeline_only.struct_size = probe_vtable.struct_size;
+        pipeline_only.setup = nullptr;
+        pipeline_only.setup_run = nullptr;
+        pipeline_only.run = nullptr;
+        return host.register_plugin({&legacy_provider, &table}) &&
+               host.register_plugin({&legacy_consumer, &legacy_table}) &&
+               host.register_plugin({&pipeline_provider, &pipeline_only}) &&
+               host.register_plugin({&pipeline_consumer, &legacy_table});
+    }();
+    REQUIRE(registered);
+    const bool has_legacy = GENERATE(false, true);
+    LegacyProbe &provider = has_legacy ? legacy_provider : pipeline_provider;
+    LegacyProbe &consumer = has_legacy ? legacy_consumer : pipeline_consumer;
+    provider.pipeline = Activation::probe.table;
+    const std::string reason = GENERATE("incomplete header", "incomplete table", "missing callbacks", "wrong major", "newer minor");
+    CAPTURE(has_legacy, reason);
+    if (reason == "incomplete header")
+        provider.pipeline.header.struct_size = sizeof(raw_interface_header) - 1;
+    if (reason == "incomplete table")
+        provider.pipeline.header.struct_size = sizeof(raw_pipeline_interface) - 1;
+    if (reason == "missing callbacks")
+        provider.pipeline.finalize = nullptr;
+    if (reason == "wrong major")
+        ++provider.pipeline.header.major;
+    if (reason == "newer minor")
+        ++provider.pipeline.header.minor;
+    CHECK(legacy_interface(&provider, "slic3r.pipeline-other") == nullptr);
+    REQUIRE(host.set_plugin_active(consumer.data.id, true));
+    // Observe the candidate groups through the same enumeration as selector creation.
+    const auto has_selector_candidates = [&host, &provider] {
+        const std::vector<Steps::StepExclusivePluginGroup> groups = Steps::active_exclusive_plugin_groups(host);
+        return std::any_of(groups.begin(), groups.end(), [&provider](const Steps::StepExclusivePluginGroup &group) {
+            return group.group.step == STEP_PRE_PERIMETER && group.group.group_id == provider.data.exclusive_group;
+        });
+    };
+    REQUIRE_FALSE(host.set_plugin_active(provider.data.id, true));
+    REQUIRE(host.blocked_plugin_activations().count(provider.data.id) == 1);
+    CHECK_FALSE(host.is_plugin_active(provider.data.id));
+    CHECK(host.is_plugin_active(consumer.data.id));
+    host.block_unsatisfied_plugin_dependencies();
+    CHECK_FALSE(has_selector_candidates());
+    CHECK_FALSE(host.is_plugin_active(provider.data.id));
+    CHECK_FALSE(host.is_plugin_active(consumer.data.id));
+    CHECK(host.get_plugin(provider.data.id) != nullptr);
+    const auto &blocked = host.blocked_plugin_activations();
+    REQUIRE(blocked.count(provider.data.id) == 1);
+    CHECK(blocked.at(provider.data.id).find("slic3r.pipeline") != std::string::npos);
+    REQUIRE(blocked.count(consumer.data.id) == 1);
+    CHECK(blocked.at(consumer.data.id).find(provider.data.id) != std::string::npos);
+    REQUIRE(host.set_plugin_active(provider.data.id, false));
+    CHECK(host.blocked_plugin_activations().count(provider.data.id) == 1);
+    // Restore a valid table and activate once to clear the recorded refusal.
+    provider.pipeline = Activation::probe.table;
+    REQUIRE(host.set_plugin_active(provider.data.id, true));
+    CHECK(host.blocked_plugin_activations().count(provider.data.id) == 0);
+    REQUIRE(host.set_plugin_active(provider.data.id, false));
+    REQUIRE(host.set_plugin_active(consumer.data.id, false));
+}
+
+TEST_CASE("Direct activation rejects invalid service tables and valid runner tables with legacy clear",
+          "[plugins][pipeline-v2]")
+{
+    const bool with_clear = GENERATE(false, true);
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static LegacyProbe unmigrated("test.pipeline.unmigrated");
+    static LegacyProbe cleanup("test.pipeline.clear");
+    static const bool registered = [&host] {
+        unmigrated.data.step = GCODE_THUMBNAIL;
+        unmigrated.pipeline.finalize = nullptr;
+        plugin_vtable table = legacy_table;
+        table.get_interface = legacy_interface;
+        const bool first = host.register_plugin({&unmigrated, &table});
+        table.clear = legacy_clear;
+        return first && host.register_plugin({&cleanup, &table});
+    }();
+    REQUIRE(registered);
+    LegacyProbe &provider = with_clear ? cleanup : unmigrated;
+    provider.publishes_pipeline = true;
+    unmigrated.pipeline.finalize = nullptr;
+    REQUIRE_FALSE(host.set_plugin_active(provider.data.id, true));
+    REQUIRE(host.blocked_plugin_activations().count(provider.data.id) == 1);
+    CHECK(host.blocked_plugin_activations().at(provider.data.id).find(
+        with_clear ? "legacy clear" : "missing callbacks") != std::string::npos);
+    CHECK_FALSE(host.is_plugin_active(provider.data.id));
+    // Restore a valid interface before clearing the activation diagnostic.
+    if (with_clear)
+        provider.publishes_pipeline = false;
+    else
+        provider.pipeline.finalize = finalize;
+    REQUIRE(host.set_plugin_active(provider.data.id, true));
+    REQUIRE(host.set_plugin_active(provider.data.id, false));
+}
+
+TEST_CASE("An unwired step keeps legacy execution and clear with a valid pipeline table", "[plugins][pipeline-v2]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static LegacyProbe provider("test.pipeline.unmigrated_with_clear");
+    static const bool registered = [&host] {
+        provider.data.step = STEP_LAYER_STICHING;
+        plugin_vtable table = legacy_table;
+        table.get_interface = legacy_interface;
+        table.clear = legacy_clear;
+        return host.register_plugin({&provider, &table});
+    }();
+    REQUIRE(registered);
+    REQUIRE(host.set_plugin_active(provider.data.id, true));
+    Plugin *plugin = host.get_plugin(provider.data.id);
+    REQUIRE(plugin != nullptr);
+    CHECK(plugin->has_clear());
+    CHECK(plugin->pipeline_interface() == nullptr);
+    Print print;
+    raw_plugin_run_payload payload {};
+    provider.calls = 0;
+    CHECK(host.execute_plugin(*plugin, &print, &payload, 1) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    CHECK(provider.calls == 1);
+    REQUIRE(host.set_plugin_active(provider.data.id, false));
+}
+
+TEST_CASE("A rejected interface cannot supply group metadata for a surviving provider", "[plugins][pipeline-v2]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static LegacyProbe declarer("test.pipeline.rejected_declarer");
+    static LegacyProbe survivor("test.pipeline.surviving_member");
+    static const char *group = "test.pipeline.metadata";
+    static const bool registered = [&host] {
+        Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope({}, false);
+        declarer.data.exclusive_group = survivor.data.exclusive_group = group;
+        declarer.pipeline.finalize = nullptr;
+        plugin_vtable table = legacy_table;
+        table.get_interface = legacy_interface;
+        if (!host.register_plugin({&declarer, &table}) || !host.register_plugin({&survivor, &legacy_table}))
+            return false;
+        raw_exclusive_group_def definition = raw_exclusive_group_def_init();
+        definition.exclusive_group = group;
+        definition.declaring_plugin_id = declarer.data.id;
+        definition.label = "Rejected provider's label";
+        definition.container_type = RAW_CONTAINER_TYPE_REGION;
+        return orchestrator_register_exclusive_group(host.handle(), STEP_PRE_PERIMETER, &definition) >= 0;
+    }();
+    REQUIRE(registered);
+    declarer.pipeline.finalize = nullptr;
+    REQUIRE(host.set_plugin_active(survivor.data.id, true));
+    host.elect_exclusive_group_definition(STEP_PRE_PERIMETER, group);
+    const Orchestrator::ExclusiveGroupDefinition *inactive = host.exclusive_group_definition(STEP_PRE_PERIMETER, group);
+    REQUIRE(inactive != nullptr);
+    CHECK(inactive->plugin_id == declarer.data.id);
+    CHECK(inactive->label == "Rejected provider's label");
+    REQUIRE_FALSE(host.set_plugin_active(declarer.data.id, true));
+    host.elect_exclusive_group_definition(STEP_PRE_PERIMETER, group);
+    CHECK(host.exclusive_group_definition(STEP_PRE_PERIMETER, group) == nullptr);
+    const Orchestrator::ExclusiveGroupDefinition fallback = host.exclusive_group_definition_or_default(STEP_PRE_PERIMETER, group);
+    CHECK(fallback.label == group);
+    CHECK(fallback.plugin_id.empty());
+    const Plugin *selected = Steps::selected_active_plugin_from_group(host, STEP_PRE_PERIMETER, group, nullptr);
+    REQUIRE(selected != nullptr);
+    CHECK(selected->get_id() == survivor.data.id);
+    host.set_plugin_active(survivor.data.id, false);
+    declarer.pipeline.finalize = finalize;
+    REQUIRE(host.set_plugin_active(declarer.data.id, true));
+    REQUIRE(host.set_plugin_active(declarer.data.id, false));
+}
+
+TEST_CASE("Perimeter preparation pipeline finalizes only returned sessions", "[plugins][pipeline-v2]")
+{
+    struct Transition {
+        Mode mode;
+        unsigned setups;
+        unsigned runs;
+        unsigned finalizations;
+        raw_pipeline_status status;
+        unsigned tasks;
+        bool stopped;
+    };
+    const Transition transition = GENERATE(
+        Transition{Mode::Success, 1, 1, 1, RAW_PIPELINE_SUCCESS, 16, false},
+        Transition{Mode::CancelSetup, 1, 0, 1, RAW_PIPELINE_CANCELLED, 0, true},
+        Transition{Mode::Skip, 1, 0, 0, RAW_PIPELINE_SUCCESS, 0, false},
+        Transition{Mode::SetupNullError, 1, 0, 0, RAW_PIPELINE_SUCCESS, 0, true},
+        Transition{Mode::SetupSessionError, 1, 0, 1, RAW_PIPELINE_SETUP_FAILED, 0, true},
+        Transition{Mode::SetupThrows, 1, 0, 0, RAW_PIPELINE_SUCCESS, 0, true},
+        Transition{Mode::RunError, 1, 1, 1, RAW_PIPELINE_RUN_FAILED, 0, true},
+        Transition{Mode::RunCode, 1, 1, 1, RAW_PIPELINE_RUN_FAILED, 0, true},
+        Transition{Mode::CancelRun, 1, 1, 1, RAW_PIPELINE_CANCELLED, 0, true},
+        Transition{Mode::InternalCancel, 1, 1, 1, RAW_PIPELINE_CANCELLED, 0, true},
+        Transition{Mode::InternalCancelError, 1, 1, 1, RAW_PIPELINE_CANCELLED, 0, true},
+        Transition{Mode::ExternalStopThenFinalizeError, 1, 1, 1, RAW_PIPELINE_CANCELLED, 0, true},
+        Transition{Mode::RunThrows, 1, 1, 1, RAW_PIPELINE_RUN_FAILED, 0, true},
+        Transition{Mode::FinalizeError, 1, 1, 1, RAW_PIPELINE_SUCCESS, 16, true},
+        Transition{Mode::FinalizeThrows, 1, 1, 1, RAW_PIPELINE_SUCCESS, 16, true});
+    CAPTURE(int(transition.mode));
+    const Activation active(transition.mode);
+    Model model;
+    Print print;
+    const TriangleMesh mesh = Slic3r::Test::PluginE2E::stl_fixture(false);
+    Slic3r::Test::init_print({mesh, mesh}, print, model);
+    REQUIRE(print.objects().size() == 2);
+    active.probe.observation.print = &print;
+    Orchestrator::RunContext context;
+    Orchestrator::RunScope scope = active.host.enter_run(context, &print);
+    print.pipeline_progress().initialize({{STEP_PRE_PERIMETER, {"test.pipeline.pre_perimeter"}}});
+    print.pipeline_progress().begin_step(STEP_PRE_PERIMETER, "Preparing perimeters");
+    REQUIRE(print.pipeline_progress().active());
+    if (transition.mode == Mode::CancelSetup || transition.mode == Mode::CancelRun ||
+        transition.mode == Mode::InternalCancel || transition.mode == Mode::InternalCancelError)
+        CHECK_THROWS_AS(Steps::StepPrepareForPeriemters::run_step(active.host, print), CanceledException);
+    else if (transition.mode == Mode::ExternalStopThenFinalizeError)
+        CHECK_THROWS_WITH(Steps::StepPrepareForPeriemters::run_step(active.host, print),
+                          Catch::Contains("during run") && Catch::Contains("after a stop was requested"));
+    else if (transition.stopped)
+        CHECK_THROWS_AS(Steps::StepPrepareForPeriemters::run_step(active.host, print), Steps::Detail::PluginStopped);
+    else
+        CHECK_NOTHROW(Steps::StepPrepareForPeriemters::run_step(active.host, print));
+    const Observation &result = active.probe.observation;
+    CHECK(result.setups == transition.setups);
+    CHECK(result.runs == transition.runs);
+    CHECK(result.finalizations == transition.finalizations);
+    CHECK(result.status == transition.status);
+    CHECK(result.joined_tasks == transition.tasks);
+    CHECK(print.pipeline_progress().percent() == (transition.stopped ? 0 : 100));
+    if (transition.finalizations != 0) {
+        CHECK(result.payload_verified);
+        CHECK(result.storage_verified);
+        CHECK(result.destroyed == 1);
+        CHECK(result.finalized_at_destruction);
+    }
+    if (transition.mode == Mode::RunCode) {
+        const std::vector<Orchestrator::PluginMessage> messages = active.host.consume_plugin_messages();
+        const auto found = std::find_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
+            return message.plugin_id == "test.pipeline.pre_perimeter" &&
+                   message.message == "Pipeline run failed without a diagnostic.";
+        });
+        CHECK(found != messages.end());
+    }
+}
+
+TEST_CASE("One native pipeline instance isolates overlapping Prints", "[plugins][pipeline-v2]")
+{
+    const Activation active(Mode::RunError);
+    Model first_model, second_model, cancelled_model;
+    Print first, second, cancelled;
+    const TriangleMesh mesh = Slic3r::Test::PluginE2E::stl_fixture(false);
+    const DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Slic3r::Test::init_print({mesh}, first, first_model, config);
+    Slic3r::Test::init_print({mesh}, second, second_model, config);
+    Slic3r::Test::init_print({mesh}, cancelled, cancelled_model, config);
+    Observation healthy;
+    Rendezvous meeting;
+    healthy.print = &second;
+    healthy.rendezvous = &meeting;
+    active.probe.observation.rendezvous = &meeting;
+    active.probe.other = &healthy;
+    Observation interrupted{Mode::CancelSetup};
+    interrupted.print = &cancelled;
+    interrupted.rendezvous = &meeting;
+    active.probe.cancelled = &interrupted;
+    std::promise<void> release;
+    const std::shared_future<void> start = release.get_future().share();
+    // Each thread dispatches the same provider but binds a different Print.
+    const auto invoke = [&active, &start](Print &print) {
+        Orchestrator::RunContext context;
+        Orchestrator::RunScope scope = active.host.enter_run(context, &print);
+        start.wait();
+        try {
+            Steps::StepPrepareForPeriemters::run_step(active.host, print);
+            return RAW_PIPELINE_SUCCESS;
+        } catch (const Steps::Detail::PluginStopped &) {
+            return RAW_PIPELINE_RUN_FAILED;
+        } catch (const CanceledException &) {
+            return RAW_PIPELINE_CANCELLED;
+        }
+    };
+    std::future<raw_pipeline_status> failed = std::async(std::launch::async, invoke, std::ref(first));
+    std::future<raw_pipeline_status> succeeded = std::async(std::launch::async, invoke, std::ref(second));
+    std::future<raw_pipeline_status> cancelled_worker = std::async(std::launch::async, invoke, std::ref(cancelled));
+    release.set_value();
+    CHECK(failed.get() == RAW_PIPELINE_RUN_FAILED);
+    CHECK(succeeded.get() == RAW_PIPELINE_SUCCESS);
+    CHECK(cancelled_worker.get() == RAW_PIPELINE_CANCELLED);
+    CHECK(interrupted.finalizations == 1);
+    CHECK(interrupted.runs == 0);
+    CHECK(interrupted.status == RAW_PIPELINE_CANCELLED);
+    CHECK(active.probe.observation.status == RAW_PIPELINE_RUN_FAILED);
+    CHECK(active.probe.observation.finalizations == 1);
+    CHECK(healthy.status == RAW_PIPELINE_SUCCESS);
+    CHECK(healthy.finalizations == 1);
+    CHECK(healthy.joined_tasks == 16);
+    CHECK(healthy.healthy_after_failure);
+}
+
+TEST_CASE("A preannulled Print does not enter the pipeline plugin", "[plugins][pipeline-v2]")
+{
+    const Activation active(Mode::Success);
+    Print print;
+    Orchestrator::RunContext context;
+    Orchestrator::RunScope scope = active.host.enter_run(context, &print);
+    print.cancel();
+    CHECK_THROWS_AS(Steps::StepPrepareForPeriemters::run_step(active.host, print), CanceledException);
+    CHECK(active.probe.observation.setups == 0);
+    CHECK(active.probe.observation.runs == 0);
+    CHECK(active.probe.observation.finalizations == 0);
+}
+
+TEST_CASE("The legacy service entry point refuses a pipeline-only provider", "[plugins][pipeline-v2]")
+{
+    const Activation active(Mode::Success);
+    Plugin *plugin = active.host.get_plugin("test.pipeline.pre_perimeter");
+    REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->pipeline_interface() != nullptr);
+    CHECK_FALSE(plugin->has_legacy_lifecycle());
+    CHECK(active.host.execute_plugin(*plugin, nullptr, nullptr, 0, false, nullptr) ==
+          RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
+    const orchestrator_plugin_handle *handle = orchestrator_find_plugin(active.host.handle(), plugin->get_id().c_str());
+    REQUIRE(handle != nullptr);
+    CHECK(orchestrator_execute_plugin(active.host.handle(), handle, nullptr, nullptr, 0) ==
+          RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
+    CHECK(active.probe.observation.setups == 0);
+    plugin_vtable no_path = probe_vtable;
+    no_path.get_interface = nullptr;
+    CHECK_THROWS_WITH(Plugin({&active.probe, &no_path}, "", ""), Catch::Contains("no supported execution path"));
+}
+
+TEST_CASE("Perimeter preparation pipeline exports a small STL without an injected run scope",
+          "[plugins][pipeline-v2][plugin-e2e]")
+{
+    namespace E2E = Slic3r::Test::PluginE2E;
+    const Activation active(Mode::Success);
+    static LegacyProbe legacy("test.pipeline.legacy");
+    static const bool registered = active.host.register_plugin({&legacy, &legacy_table});
+    REQUIRE(registered);
+    // Restore the active set even when exporting or a test assertion throws.
+    struct LegacyActivation {
+        Orchestrator &host;
+        // Remove the temporary legacy provider without changing its registration.
+        ~LegacyActivation() { host.set_plugin_active(legacy.data.id, false); }
+    } legacy_active {active.host};
+    REQUIRE(active.host.set_plugin_active(legacy.data.id, true));
+    legacy.calls = 0;
+    DynamicPrintConfig baseline = DynamicPrintConfig::full_print_config();
+    baseline.set_deserialize_strict({{"step_gcode_plugin", "gcode.printing_plan_file_writer"},
+                                    {"gcode_firmware_plugin", "gcode.firmware.marlin2"}});
+    const std::vector<E2E::Case> cases = E2E::linear_cases(active.host, {"test.pipeline.pre_perimeter"}, baseline, {});
+    REQUIRE(cases.size() == 1);
+    Model model;
+    Print print;
+    Slic3r::Test::init_print({E2E::stl_fixture(false)}, print, model, E2E::apply_case(baseline, cases.front()));
+    print.process();
+    REQUIRE(active.probe.observation.finalizations == 1);
+    REQUIRE(active.probe.observation.status == RAW_PIPELINE_SUCCESS);
+    CHECK(legacy.calls == 1);
+    const boost::filesystem::path path = Slic3r::Test::GCode::temporary_gcode_path();
+    std::string code;
+    try {
+        code = Slic3r::Test::GCode::read_text_file(active.host.export_gcode_cli(print, path.string()));
+    } catch (...) {
+        Slic3r::Test::GCode::remove_output_pair(path);
+        throw;
+    }
+    Slic3r::Test::GCode::remove_output_pair(path);
+    size_t extruding = 0;
+    GCodeReader reader;
+    reader.parse_buffer(code, [&extruding](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+        if (line.extruding(state) && line.dist_XY(state) > 0.)
+            ++extruding;
+    });
+    CHECK(extruding > 0);
+}

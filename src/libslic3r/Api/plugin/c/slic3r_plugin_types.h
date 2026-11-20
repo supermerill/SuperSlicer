@@ -12,15 +12,16 @@
    The object and its code must outlive all application calls. An optional function
    is available only when its whole field fits within the table's struct_size.
 
-   The application calls initialize, then setup, setup_run and run for jobs.
+   The host queries interfaces before initialization. For a job, the host
+   selects a published interface or calls setup, setup_run and run.
    Initialization and clear (cleanup) return diagnostic numbers. Use
    orchestrator_set_error_message() to store an explanation and obtain its number.
    The function-type comments describe result codes and argument lifetimes. */
 #ifndef slic3r_plugin_types_h_
 #define slic3r_plugin_types_h_
 
-#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR 5u
-#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR 1u
+#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR 6u
+#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR 0u
 
 /* Alternative preference used by the C++ and Python adapters when a plugin sets none. */
 #define RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY 100
@@ -45,6 +46,17 @@ extern "C" {
 
 typedef struct orchestrator_handle orchestrator_handle;
 
+/* Common prefix of a plugin-owned interface table. struct_size covers the
+   entire table in bytes. The host checks the version and size before using
+   the table's callbacks. ctx is the borrowed first argument of those callbacks
+   and may be NULL. */
+typedef struct raw_interface_header {
+    uint32_t struct_size;
+    uint16_t major;
+    uint16_t minor;
+    void *ctx;
+} raw_interface_header;
+
 /* ========================= PLUGIN CALLBACKS ========================= */
 
 /* Borrow the plugin context and application storage for initialization. Return 0
@@ -52,6 +64,14 @@ typedef struct orchestrator_handle orchestrator_handle;
    failure. No exception may escape; the application disables failed instances
    and preserves a rejection it already recorded instead of duplicating it. */
 typedef int32_t (*plugin_initialize_fn)(void *plugin_ctx, storage_handle *storage);
+
+/* Look up an exact, NUL-terminated interface identifier. Identifiers beginning
+   with slic3r. are reserved by the host. Return NULL for an unknown identifier;
+   otherwise return a constant, plugin-owned table that stays valid while registered.
+   The host may call this function before initialize. For a given identifier
+   and plugin context, return the same table pointer (or NULL) on every call.
+   The lookup must not allocate or have side effects, and no exception may escape it. */
+typedef const raw_interface_header *(*plugin_get_interface_fn)(void *plugin_ctx, const char *interface_id);
 
 /* This plugin_run_context is destroyed after each of these function return, so don't keep it, copy the data you want instead. */
 typedef void (*plugin_setup_fn)(void *plugin_ctx, const plugin_run_context *run_ctx, uint32_t run_count);
@@ -177,6 +197,7 @@ typedef enum slic3r_plugin_api_id {
     SLIC3R_PLUGIN_API_FAN_POLICY = 60,
     SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME = 61,
     SLIC3R_PLUGIN_API_PLUGIN_CALL_CONTEXT = 62,
+    SLIC3R_PLUGIN_API_PIPELINE_INTERFACE = 63,
     /* SLIC3R_PLUGIN_API_COUNT is always last and has its value auto-filled. */
     SLIC3R_PLUGIN_API_COUNT
 } slic3r_plugin_api_id;
@@ -239,7 +260,14 @@ typedef const raw_plugin_descriptor *(*plugin_get_plugin_data_fn)(void *plugin_c
    The host checks their size and version before making any call through this table.
    The host rejects any other major after checking this startup layout; package and
    exported API version checks may reject the library earlier.
-   The required prefix ends after run; all its callbacks must be non-NULL.
+   The required prefix ends after get_interface, which may be NULL. The
+   initialize and get_plugin_data callbacks must be non-NULL. A step that
+   does not use a published interface requires all three job callbacks: setup, setup_run and run.
+   Registration checks that the plugin declares an execution path for its
+   step. The host checks the published table when it prepares the active set,
+   before checking dependencies or calling initialize. An invalid table
+   prevents activation even when all three legacy callbacks are available.
+   The plugin remains registered, and plugins that depend on it cannot activate.
    Unknown trailing bytes are ignored. Added minor-version fields follow the same
    offset and size rules as raw_plugin_descriptor. */
 typedef struct plugin_vtable {
@@ -254,6 +282,9 @@ typedef struct plugin_vtable {
        the application disables a failed instance without duplicating a rejection
        already recorded while this callback was running. */
     plugin_initialize_fn initialize;
+
+    /* This field must be present. Use NULL if the plugin publishes no interfaces. */
+    plugin_get_interface_fn get_interface;
 
     /*
     Called once before any setup_run()/run() call for this step/plugin pair.
@@ -275,8 +306,9 @@ typedef struct plugin_vtable {
     plugin_run_fn run;
 
     /*
-    Optional notification that the host invalidated this plugin's state for one
+    Optional legacy notification that the host invalidated this plugin's state for one
     Print. The callback must release only plugin-owned state for that Print.
+    A plugin executed by the pipeline runner must not provide this callback.
     Missing bytes or NULL mean no cleanup notification. A partially covered
     pointer is absent and must not be read.
     */

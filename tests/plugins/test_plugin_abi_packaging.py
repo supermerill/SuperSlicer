@@ -136,7 +136,7 @@ class AbiPackagingTests(unittest.TestCase):
         catalog = json.loads(self.generator.generate_abi_catalog())
         for symbol in ("PLUGIN_ERROR_OK", "PLUGIN_ERROR_GENERAL"):
             self.assertEqual(catalog["python_symbols"][symbol], ["slic3r_plugin_types.h"])
-        self.assertEqual(catalog["headers"]["slic3r_plugin_types.h"]["version"], [5, 1])
+        self.assertEqual(catalog["headers"]["slic3r_plugin_types.h"]["version"], [6, 0])
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH"], 58)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT"], 59)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_FAN_POLICY"], 60)
@@ -145,6 +145,9 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertEqual(catalog["headers"]["slic3r_config_def.h"]["version"], [1, 7])
         self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [4, 0])
         self.assertEqual(catalog["headers"]["slic3r_def.h"]["version"], [1, 8])
+        self.assertEqual(namespace["SLIC3R_PLUGIN_API_PIPELINE_INTERFACE"], 63)
+        self.assertNotIn("slic3r_pipeline_interface.h", catalog["headers"])
+        self.assertNotIn("RawPipelineInterface", namespace)
         self.assertEqual(namespace["PLUGIN_INITIALIZE"]._restype_, ctypes.c_int32)
         self.assertEqual(self.generator.ctype_expr("raw_plugin_log_level", set(), {}), "ctypes.c_int")
         self.assertIn("RawExclusiveGroupDef", namespace)
@@ -201,7 +204,8 @@ class AbiPackagingTests(unittest.TestCase):
             output = Path(directory) / "abi.ini"
             output.write_text(self.generator.generate_abi_manifest(), encoding="utf-8")
             versions = manifest.read_ini_abi(output)
-            self.assertEqual(versions["slic3r_plugin_types.h"], (5, 1))
+            self.assertEqual(versions["slic3r_plugin_types.h"], (6, 0))
+            self.assertNotIn("slic3r_pipeline_interface.h", versions)
             for header in self.generator.header_paths():
                 if re.search(r"^#define SLIC3R_PLUGIN_API_\w+_MAJOR\s+\d+", header.read_text(encoding="utf-8"), re.MULTILINE):
                     self.assertIn(header.relative_to(self.generator.HEADER_ROOT).as_posix(), versions)

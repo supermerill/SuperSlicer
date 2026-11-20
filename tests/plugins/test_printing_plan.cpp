@@ -409,6 +409,7 @@ const plugin_vtable *plan_event_editor_vtable()
         {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         &plan_event_editor_data,
         &plan_event_editor_initialize,
+        nullptr,
         &plan_event_editor_setup,
         &plan_event_editor_setup_run,
         &plan_event_editor_run, nullptr

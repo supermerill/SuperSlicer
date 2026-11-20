@@ -482,6 +482,7 @@ const plugin_vtable *duplicate_option_plugin_vtable()
         {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         &duplicate_plugin_data,
         &duplicate_plugin_initialize,
+        nullptr,
         &duplicate_plugin_setup,
         &duplicate_plugin_setup_run,
         &duplicate_plugin_run, nullptr

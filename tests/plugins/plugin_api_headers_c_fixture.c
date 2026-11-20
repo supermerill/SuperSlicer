@@ -35,6 +35,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_call_context.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_types.h"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/slic3r_clipper.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
@@ -51,6 +52,10 @@ _Static_assert(SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_SURFACE) == 1,
 _Static_assert(offsetof(plugin_vtable, struct_size) == 0, "Table size offset");
 _Static_assert(offsetof(plugin_vtable, api_version) == 4, "Table version offset");
 _Static_assert(offsetof(plugin_vtable, get_plugin_data) == 8, "Table getter offset");
+_Static_assert(offsetof(plugin_vtable, get_interface) < offsetof(plugin_vtable, setup), "Interface precedes legacy callbacks");
+_Static_assert(SLIC3R_PLUGIN_API_PIPELINE_INTERFACE == 63, "Pipeline interface ABI ID");
+_Static_assert(RAW_PIPELINE_SUCCESS == 0 && RAW_PIPELINE_SETUP_FAILED == 1 &&
+               RAW_PIPELINE_RUN_FAILED == 2 && RAW_PIPELINE_CANCELLED == 3, "Pipeline status values");
 _Static_assert(offsetof(raw_plugin_descriptor, struct_size) == 0, "Descriptor size offset");
 _Static_assert(offsetof(raw_plugin_descriptor, step) == 4, "Descriptor step offset");
 _Static_assert(offsetof(raw_plugin_descriptor, id) == 8, "Descriptor id offset");
@@ -67,6 +72,54 @@ static void c_plugin_setup(void *ctx, const plugin_run_context *run_ctx, uint32_
 static void c_plugin_run(void *ctx, const plugin_run_context *run_ctx);
 /* Count any unexpected task invocation without using the borrowed handles. */
 static void c_plugin_call_task(const plugin_call_context *ctx, uint32_t index, storage_handle *scratch, void *data);
+/* Return a borrowed context as a session without touching the call or payload. */
+static void *c_pipeline_setup(void *ctx, const plugin_call_context *call, void *payload);
+/* Return success without reading or changing the borrowed arguments. */
+static int32_t c_pipeline_run(void *ctx, const plugin_call_context *call, void *payload, void *session);
+/* Ignore the borrowed arguments; the session contains no owned state. */
+static void c_pipeline_finalize(void *ctx, const plugin_call_context *call, void *payload,
+                                void *session, raw_pipeline_status status);
+/* Return the static table for the exact pipeline ID, otherwise NULL. */
+static const raw_interface_header *c_get_interface(void *ctx, const char *id);
+
+static void *c_pipeline_setup(void *ctx, const plugin_call_context *call, void *payload)
+{
+    (void)call;
+    (void)payload;
+    return ctx;
+}
+
+static int32_t c_pipeline_run(void *ctx, const plugin_call_context *call, void *payload, void *session)
+{
+    (void)ctx;
+    (void)call;
+    (void)payload;
+    (void)session;
+    return 0;
+}
+
+static void c_pipeline_finalize(void *ctx, const plugin_call_context *call, void *payload,
+                                void *session, raw_pipeline_status status)
+{
+    (void)ctx;
+    (void)call;
+    (void)payload;
+    (void)session;
+    (void)status;
+}
+
+static const raw_interface_header *c_get_interface(void *ctx, const char *id)
+{
+    static const raw_pipeline_interface table = {
+        .header = {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+                   SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, NULL},
+        .setup = c_pipeline_setup,
+        .run = c_pipeline_run,
+        .finalize = c_pipeline_finalize
+    };
+    (void)ctx;
+    return strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ? &table.header : NULL;
+}
 
 static void c_plugin_call_task(const plugin_call_context *ctx, uint32_t index, storage_handle *scratch, void *data)
 {
@@ -113,6 +166,7 @@ static const plugin_vtable c_plugin_table = {
     .api_version = {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
     .get_plugin_data = c_plugin_data,
     .initialize = c_plugin_initialize,
+    .get_interface = c_get_interface,
     .setup = c_plugin_setup,
     .setup_run = c_plugin_run,
     .run = c_plugin_run

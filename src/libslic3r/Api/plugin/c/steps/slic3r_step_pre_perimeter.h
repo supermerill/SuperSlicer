@@ -25,6 +25,14 @@ typedef struct run_ctx_prepare_for_perimeters {
     const object_handle *object;
 } run_ctx_prepare_for_perimeters;
 
+/* The work assigned to one slic3r.pipeline execution at STEP_PRE_PERIMETER.
+   The array holds count entries with borrowed Print and object handles.
+   The array and its handles are valid only for this execution. */
+typedef struct pipeline_pre_perimeter_payload {
+    uint32_t count;
+    const run_ctx_prepare_for_perimeters *objects;
+} pipeline_pre_perimeter_payload;
+
 static inline const run_ctx_prepare_for_perimeters *
 plugin_ctx_as_prepare_for_perimeters(const plugin_run_context *ctx)
 {

@@ -17,7 +17,8 @@
 /*
 Plugin copies a validated C function table and its metadata for the slicer application.
 The plugin object and its executable code remain owned by the plugin.
-Call initialize(), then setup(), setup_run() and run().
+Check a published pipeline table when preparing the active set, then call
+initialize(). A legacy call site uses setup(), setup_run() and run().
 These phases prepare the plugin before executing its jobs.
 These calls associate the host's execution state with their calling thread.
 clear() releases a Print's cached data at a saved pipeline boundary or during Print destruction.
@@ -29,6 +30,8 @@ code those addresses refer to. Keep both alive through every host callback.
 Cleanup at a saved pipeline boundary releases data for the supplied Print;
 it does not destroy the registered provider.
 */
+
+struct raw_pipeline_interface;
 
 namespace Slic3r {
 
@@ -66,6 +69,10 @@ public:
 protected:
     // The copied function table borrows plugin state; unavailable optional functions remain null.
     plugin_vtable m_validated_vtable = {};
+    // Borrowed table accepted by the last validation and the latest rejection reason;
+    // both are reset by validate_pipeline_interface().
+    const raw_pipeline_interface *m_pipeline_interface = nullptr;
+    const char *m_pipeline_interface_error = nullptr;
     plugin_instance m_c_api;
     std::string m_id;
     std::string m_translation_domain;
@@ -116,16 +123,34 @@ public:
     int32_t get_exclusive_group_priority() const noexcept { return m_exclusive_group_priority; }
     // True when the plugin opted into per-Print cleanup through clear().
     bool has_clear() const noexcept { return m_c_api.vt->clear != nullptr; }
+
+    // Check whether this plugin provides every callback of the legacy job lifecycle.
+    bool has_legacy_lifecycle() const noexcept
+    {
+        return m_c_api.vt->setup != nullptr && m_c_api.vt->setup_run != nullptr && m_c_api.vt->run != nullptr;
+    }
+
+    // On activation, cache the borrowed pipeline table and return NULL, or return a rejection reason.
+    // A step using the pipeline runner rejects a table whose plugin also provides clear.
+    const char *validate_pipeline_interface() noexcept;
+    // Borrow the most recent interface rejection reason, or NULL if not rejected.
+    const char *pipeline_interface_error() const noexcept { return m_pipeline_interface_error; }
+
+    // Borrow the pipeline table accepted at activation, or NULL for a legacy plugin.
+    const struct raw_pipeline_interface *pipeline_interface() const noexcept { return m_pipeline_interface; }
     // Initialize with borrowed storage and return the plugin's diagnostic id.
     int32_t initialize(storage_handle *storage) const {
         return m_c_api.vt->initialize(m_c_api.ctx, storage);
     }
-    // Select the execution on this thread, register Print cleanup, then call the plugin's setup().
+    // Select the execution on this thread, register Print cleanup, then call
+    // the plugin's setup(). Throw if the legacy callbacks are incomplete.
     void setup(const plugin_run_context &context, uint32_t run_count) const;
     // Select the supplied execution on this thread while the plugin prepares one job.
+    // Throw if the legacy callbacks are incomplete.
     void setup_run(const plugin_run_context &context) const;
     // Select the supplied execution on this thread while the plugin runs one job.
-    // Count every run() call, whatever its outcome.
+    // Count every invocation of the legacy callback, whatever its outcome.
+    // Throw if the legacy callbacks are incomplete.
     void run(const plugin_run_context &context) const;
     // Return how many times run() was called, whatever the outcome.
     uint64_t get_run_count() const noexcept { return m_run_count.value.load(std::memory_order_relaxed); }

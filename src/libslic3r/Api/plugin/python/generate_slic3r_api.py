@@ -71,7 +71,8 @@ HEADER_ORDER = [
 ]
 
 # The exporter service is exposed through the C++ plugin SDK, not the Python provider API.
-PYTHON_EXCLUDED_HEADERS = {"slic3r_step_gcode_export.h"}
+# Python does not expose the pipeline callback table or the native export step.
+PYTHON_EXCLUDED_HEADERS = {"slic3r_pipeline_interface.h", "slic3r_step_gcode_export.h"}
 
 
 TYPE_ALIASES = {

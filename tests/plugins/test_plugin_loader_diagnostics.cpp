@@ -633,7 +633,7 @@ TEST_CASE("Plugin loader rejects the former combined Speed fan ABI",
     }
 }
 
-TEST_CASE("Plugin loader refuses descriptor-free ABI 4.2", "[plugins][loader][diagnostics][abi]")
+TEST_CASE("Plugin loader refuses previous core ABI majors", "[plugins][loader][diagnostics][abi]")
 {
     using namespace Slic3r;
     SECTION("Export with a current manifest") {
@@ -645,6 +645,8 @@ TEST_CASE("Plugin loader refuses descriptor-free ABI 4.2", "[plugins][loader][di
         CHECK(report.registered_plugin_ids.empty());
     }
     SECTION("Manifest with an invalid binary") {
+        const std::string version_text = GENERATE("4.2", "5.0", "5.1");
+        CAPTURE(version_text);
         const boost::filesystem::path repository = boost::filesystem::temp_directory_path() /
             boost::filesystem::unique_path("slic3r-abi42-%%%%-%%%%");
         const std::string package_id = "diagnostic.abi42.manifest";
@@ -653,8 +655,7 @@ TEST_CASE("Plugin loader refuses descriptor-free ABI 4.2", "[plugins][loader][di
         {
             boost::nowide::ofstream version((package / "version.ini").string());
             version << "[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n"
-                       "[abi]\nslic3r_plugin_types.h=" << SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR
-                    << "." << SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR << "\n";
+                       "[abi]\nslic3r_plugin_types.h=" << version_text << "\n";
             boost::nowide::ofstream binary((package / plugin_library_filename()).string());
             binary << "not a library: opening this must never be attempted";
         }

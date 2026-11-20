@@ -241,6 +241,7 @@ const plugin_vtable *service_vtable()
         {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         &service_data,
         &service_initialize,
+        nullptr,
         &service_setup,
         &service_setup_run,
         &service_run,
@@ -633,8 +634,8 @@ TEST_CASE("PluginBase counts dependencies through the required terminator", "[pl
 TEST_CASE("Plugin table checks size and version before asking for metadata",
           "[plugins][orchestrator][abi][selector-group-priority]")
 {
-    static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR == 5u && SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR == 1u,
-                  "The host exposes the plugin_types 5.1 contract.");
+    static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR == 6u && SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR == 0u,
+                  "The host exposes the plugin_types 6.0 contract.");
     static_assert(SLIC3R_PLUGIN_API_CONFIG_DEF_MAJOR == 1u && SLIC3R_PLUGIN_API_CONFIG_DEF_MINOR == 7u,
                   "Group declarations, file paths and selector visibility use config_def 1.7.");
     static_assert(SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 4u && SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR == 0u,
@@ -655,9 +656,10 @@ TEST_CASE("Plugin table checks size and version before asking for metadata",
     state.group_priority = -3;
     prepare_service_data(state);
     const uint32_t bootstrap = uint32_t(offsetof(plugin_vtable, get_plugin_data) + sizeof(service_vtable()->get_plugin_data));
-    const uint32_t required = uint32_t(offsetof(plugin_vtable, run) + sizeof(service_vtable()->run));
+    const uint32_t required = uint32_t(offsetof(plugin_vtable, get_interface) + sizeof(service_vtable()->get_interface));
+    const uint32_t legacy_end = uint32_t(offsetof(plugin_vtable, run) + sizeof(service_vtable()->run));
     const uint32_t clear_end = uint32_t(offsetof(plugin_vtable, clear) + sizeof(service_vtable()->clear));
-    for (uint32_t size : {required, clear_end - 1, clear_end}) {
+    for (uint32_t size : {legacy_end, clear_end - 1, clear_end}) {
         INFO(size);
         plugin_vtable table = *service_vtable();
         table.struct_size = size;
@@ -684,6 +686,9 @@ TEST_CASE("Plugin table checks size and version before asking for metadata",
     CHECK_THROWS_WITH(Plugin({&state, &table}, "Slic3r", ""), Catch::Contains("incomplete required prefix"));
     table.struct_size = sizeof(table);
     CHECK_THROWS_WITH(Plugin({&state, &table}, "Slic3r", ""), Catch::Contains("missing callbacks"));
+    table = *service_vtable();
+    table.api_version = {5, 1};
+    CHECK_THROWS_WITH(Plugin({&state, &table}, "Slic3r", ""), Catch::Contains("incompatible API major"));
     table = *service_vtable();
     ++table.api_version.major;
     CHECK_THROWS_WITH(Plugin({&state, &table}, "Slic3r", ""), Catch::Contains("incompatible API major"));
