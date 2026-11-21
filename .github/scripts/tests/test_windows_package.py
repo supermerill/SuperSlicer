@@ -310,8 +310,13 @@ class WindowsWorkerWorkflowTests(unittest.TestCase):
         self.assertNotIn("pattern", download["with"])
         for step in steps:
             uses_secret = "secrets." in json.dumps(step)
-            if "signpath" in step.get("uses", "").lower() or uses_secret or step.get("name", "").startswith("upload unsigned"):
+            if "signpath" in step.get("uses", "").lower() or uses_secret or step.get("name") == "upload unsigned msi":
                 self.assertEqual("inputs.signing != 'none'", step.get("if"), step.get("name"))
+        # The five unsigned binaries are also kept 7 days by an unsigned nightly, for signpath_probe.yml.
+        binaries = steps[names.index("upload unsigned binaries")]
+        self.assertEqual("inputs.signing != 'none' || (inputs.mode == 'nightly' && github.event_name == 'push')", binaries["if"])
+        self.assertEqual("${{ inputs.signing == 'none' && 7 || 1 }}", binaries["with"]["retention-days"])
+        self.assertEqual("build/sign-input/", binaries["with"]["path"])
         order = ["Verify the package against this commit", "collect own binaries to sign", "sign binaries",
                  "verify and copy signed binaries into package", "Prepare license file for MSI",
                  "Render the installer source", "Harvest files for MSI", "Build MSI installer", "sign msi",
@@ -370,6 +375,74 @@ class WindowsWorkerWorkflowTests(unittest.TestCase):
                 result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", step["run"]],
                                         env=environment, capture_output=True, text=True)
                 self.assertEqual(accepted, result.returncode == 0, result.stdout + result.stderr)
+
+    def test_signpath_probe_only_test_signs_an_existing_nightly_artifact(self):
+        workflow = self.workflow("signpath_probe.yml")
+        self.assertEqual({"workflow_dispatch"}, set(workflow["on"]))
+        self.assertEqual({"source_run_id", "binaries_artifact_id"}, set(workflow["on"]["workflow_dispatch"]["inputs"]))
+        self.assertEqual({"contents": "read", "actions": "read"}, workflow["permissions"])
+        job = workflow["jobs"]["probe"]
+        # Test policy and pinned test certificate only; never the production policy.
+        self.assertEqual("${{ vars.SIGNPATH_TEST_SIGNING_POLICY_SLUG }}", job["env"]["SIGNPATH_SIGNING_POLICY_SLUG"])
+        self.assertNotIn("vars.SIGNPATH_SIGNING_POLICY_SLUG", json.dumps(workflow))
+        steps = job["steps"]
+        names = [step.get("name") for step in steps]
+        check = steps[names.index("Check the source run and artifact")]["run"]
+        for expected in ("DEFAULT_REF", ".github/workflows/ccpp_win.yml", "'push'", "'success'", "workflow_run.id",
+                         "unsigned-binaries-"):
+            self.assertIn(expected, check)
+        download = steps[names.index("Download the five binaries from the source run")]["with"]
+        self.assertEqual(("${{ inputs.binaries_artifact_id }}", "${{ inputs.source_run_id }}"),
+                         (download["artifact-ids"], download["run-id"]))
+        sign = steps[names.index("sign binaries of the source run")]
+        self.assertEqual("${{ inputs.binaries_artifact_id }}", sign["with"]["github-artifact-id"])
+        self.assertEqual("windows-binaries", sign["with"]["artifact-configuration-slug"])
+        self.assertLess(names.index("Check the source run and artifact"), names.index("check signing configuration"))
+        self.assertLess(names.index("Check the five binaries"), names.index("sign binaries of the source run"))
+        verify = steps[names.index("Verify the test signatures and that the same binaries were signed")]["run"]
+        self.assertIn("-TestCertificateThumbprint $env:SIGNPATH_TEST_CERTIFICATE_THUMBPRINT", verify)
+        self.assertIn("Get-AppLockerFileInformation", verify)
+        # Nothing is uploaded or published by the probe.
+        self.assertFalse(any("upload-artifact" in step.get("uses", "") for step in steps))
+
+    @unittest.skipUnless(shutil.which("pwsh") or shutil.which("powershell"), "PowerShell is required")
+    def test_signpath_probe_refuses_other_runs_and_artifacts(self):
+        step = next(step for step in self.workflow("signpath_probe.yml")["jobs"]["probe"]["steps"]
+                    if step.get("name") == "Check the source run and artifact")
+        # gh is replaced by canned GitHub API answers.
+        mock = ("function gh { $global:LASTEXITCODE = 0; "
+                "if ($args[1] -like '*/actions/runs/*') { $env:RUN_JSON } else { $env:ARTIFACT_JSON } }\n")
+        repository = {"full_name": "example/SuperSlicer"}
+        good_run = {"path": ".github/workflows/ccpp_win.yml", "event": "push", "conclusion": "success",
+                    "repository": repository, "head_repository": repository, "html_url": "https://example.invalid/run",
+                    "head_sha": SHA, "head_branch": "debug_win"}
+        good_artifact = {"workflow_run": {"id": 42}, "expired": False, "name": "unsigned-binaries-1"}
+        cases = {
+            "accepted": ({}, {}, {}, True),
+            "other branch": ({"REF": "refs/heads/debug_win"}, {}, {}, False),
+            "non-numeric ID": ({"ARTIFACT_ID": "7 OR 1"}, {}, {}, False),
+            "other workflow": ({}, {"path": ".github/workflows/ccpp_win_rc.yml"}, {}, False),
+            "manual run": ({}, {"event": "workflow_dispatch"}, {}, False),
+            "failed run": ({}, {"conclusion": "failure"}, {}, False),
+            "fork": ({}, {"head_repository": {"full_name": "someone/SuperSlicer"}}, {}, False),
+            "artifact of another run": ({}, {}, {"workflow_run": {"id": 43}}, False),
+            "expired artifact": ({}, {}, {"expired": True}, False),
+            "other artifact": ({}, {}, {"name": "windows-input-nightly-42-1"}, False),
+        }
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        approved_temp = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "Temp/opencode"
+        with tempfile.TemporaryDirectory(dir=approved_temp if approved_temp.is_dir() else None) as folder:
+            for name, (environ, run, artifact, accepted) in cases.items():
+                with self.subTest(case=name):
+                    environment = dict(os.environ, GH_TOKEN="unused", REPOSITORY="example/SuperSlicer",
+                                       REF="refs/heads/master_27", DEFAULT_REF="refs/heads/master_27",
+                                       SOURCE_RUN_ID="42", ARTIFACT_ID="7", GITHUB_STEP_SUMMARY=str(Path(folder) / "summary"),
+                                       RUN_JSON=json.dumps({**good_run, **run}),
+                                       ARTIFACT_JSON=json.dumps({**good_artifact, **artifact}))
+                    environment.update(environ)
+                    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", mock + step["run"]],
+                                            env=environment, capture_output=True, text=True)
+                    self.assertEqual(accepted, result.returncode == 0, result.stdout + result.stderr)
 
     def test_package_worker_keeps_existing_artifact_names_and_separate_policies(self):
         job = self.workflow("windows_package.yml")["jobs"]["package"]

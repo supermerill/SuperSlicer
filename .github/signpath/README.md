@@ -163,6 +163,19 @@ References: [GitHub integration](https://docs.signpath.io/trusted-build-systems/
 [artifact configuration](https://docs.signpath.io/artifact-configuration),
 [OSS requirements](https://signpath.org/terms).
 
+## Signing a nightly without recompiling (qualification)
+
+Every unsigned nightly push keeps its five binaries for 7 days as an `unsigned-binaries-*`
+artifact; the run summary shows the run ID and artifact ID. Only a fully successful run is
+accepted. `signpath_probe.yml`, run
+manually from the default branch, checks that the run is a successful nightly push of
+this repository and that the artifact belongs to it, then submits that artifact from
+another run to the **test** policy, verifies the pinned test signatures and that the signed
+files have the same Authenticode hash as the submitted ones. It publishes nothing. The
+repository token it uses must only be allowed to submit to the test policy. Its purpose is to learn whether SignPath accepts an artifact of another run and
+which run it records as the origin. Until that is confirmed, test signing stays with the
+nightly's manual `sign` option, which recompiles.
+
 ## Local verification
 
 On Windows with Visual Studio 2022, CMake, the Windows SDK and WiX v3 installed:

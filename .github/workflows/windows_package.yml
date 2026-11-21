@@ -147,15 +147,30 @@ jobs:
       shell: powershell
       run: |
         ./.github/signpath/Prepare-Binaries.ps1 -SourceDirectory build/package -OutputDirectory build/sign-input -ExpectedProductVersion $env:BINARY_VERSION
+    # An unsigned nightly push also keeps these five files 7 days, for signpath_probe.yml
+    # (can SignPath sign them later from another run, without recompiling?).
     - name: upload unsigned binaries
       id: upload-unsigned-binaries
-      if: inputs.signing != 'none'
+      if: inputs.signing != 'none' || (inputs.mode == 'nightly' && github.event_name == 'push')
       uses: actions/upload-artifact@v4
       with:
         name: unsigned-binaries-${{ github.run_attempt }}
         path: build/sign-input/
         if-no-files-found: error
-        retention-days: 1
+        retention-days: ${{ inputs.signing == 'none' && 7 || 1 }}
+    - name: Show the artifacts that can be signed later
+      if: inputs.signing == 'none' && inputs.mode == 'nightly' && github.event_name == 'push'
+      shell: powershell
+      env:
+        BINARIES_ARTIFACT_ID: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
+        PACKAGE_ARTIFACT_ID: ${{ inputs.artifact_id }}
+        RUN_ID: ${{ github.run_id }}
+      run: |
+        @("### Nightly artifacts for a later test signing", '',
+          "| Run | Five binaries (unsigned-binaries) | Package (windows-input) |", '| --- | --- | --- |',
+          "| $env:RUN_ID | $env:BINARIES_ARTIFACT_ID | $env:PACKAGE_ARTIFACT_ID |", '',
+          'Usable by signpath_probe.yml only if this whole run succeeds.') |
+          Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
     - name: sign binaries
       if: inputs.signing != 'none'
       uses: signpath/github-action-submit-signing-request@v3

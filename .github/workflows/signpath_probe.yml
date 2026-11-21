@@ -1,0 +1,123 @@
+name: SignPath inter-run probe (test signing)
+
+# Qualification only (plan step 7). Question: will SignPath sign, with the TEST policy, the
+# five binaries uploaded by an earlier nightly push run (unsigned-binaries-*, kept 7 days),
+# from this separate manual run, without recompiling? And which run does it record as the
+# origin? Nothing produced here is published; the signed files are only verified.
+# The repository secret must only allow submitting to the TEST policy: the default-branch
+# check below cannot protect a repository secret from a workflow changed on another branch.
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Run ID of a successful nightly push run (C/C++ Nightly windows x64)
+        type: string
+        required: true
+      binaries_artifact_id:
+        description: ID of its unsigned-binaries-* artifact (shown in that run's summary)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  probe:
+    name: Test-sign binaries of another run
+    runs-on: windows-2022
+    env:
+      SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+      SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG || 'superslicer' }}
+      SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_TEST_SIGNING_POLICY_SLUG }}
+      SIGNPATH_TEST_CERTIFICATE_THUMBPRINT: ${{ vars.SIGNPATH_TEST_CERTIFICATE_THUMBPRINT }}
+    steps:
+    - name: Check the source run and artifact
+      shell: powershell
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPOSITORY: ${{ github.repository }}
+        REF: ${{ github.ref }}
+        DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+        SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        ARTIFACT_ID: ${{ inputs.binaries_artifact_id }}
+      run: |
+        if ($env:REF -cne $env:DEFAULT_REF) { throw "Run this probe from the default branch ($env:DEFAULT_REF), not $env:REF" }
+        foreach ($value in $env:SOURCE_RUN_ID, $env:ARTIFACT_ID) {
+          if ($value -cnotmatch '^[1-9][0-9]*$') { throw 'source_run_id and binaries_artifact_id must be numeric IDs' }
+        }
+        $run = gh api "repos/$env:REPOSITORY/actions/runs/$env:SOURCE_RUN_ID" | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw 'Source run not found' }
+        if ($run.path -cne '.github/workflows/ccpp_win.yml' -or $run.event -cne 'push' -or $run.conclusion -cne 'success' -or
+            $run.repository.full_name -cne $env:REPOSITORY -or $run.head_repository.full_name -cne $env:REPOSITORY) {
+          throw "Not a successful nightly push run of this repository: $($run.path) $($run.event) $($run.conclusion)"
+        }
+        $artifact = gh api "repos/$env:REPOSITORY/actions/artifacts/$env:ARTIFACT_ID" | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw 'Artifact not found' }
+        if ($artifact.workflow_run.id -ne [int64]$env:SOURCE_RUN_ID -or $artifact.expired -or
+            $artifact.name -cnotmatch '^unsigned-binaries-[0-9]+$') {
+          throw "Artifact $env:ARTIFACT_ID is not an active unsigned-binaries artifact of run $env:SOURCE_RUN_ID"
+        }
+        @("### SignPath inter-run probe", '', "Source: [run $env:SOURCE_RUN_ID]($($run.html_url)), commit ``$($run.head_sha)``, branch ``$($run.head_branch)``",
+          "Artifact: ``$($artifact.name)`` ($env:ARTIFACT_ID)") | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: check signing configuration
+      shell: powershell
+      env:
+        SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+      run: |
+        foreach ($name in 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG', 'SIGNPATH_API_TOKEN', 'SIGNPATH_TEST_CERTIFICATE_THUMBPRINT') {
+          if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) { throw "Missing $name. See .github/signpath/README.md." }
+        }
+        if (($env:SIGNPATH_TEST_CERTIFICATE_THUMBPRINT -replace '\s', '') -notmatch '^[0-9a-fA-F]{40}$') {
+          throw 'SIGNPATH_TEST_CERTIFICATE_THUMBPRINT must be the SHA-1 thumbprint of the test certificate.'
+        }
+    - name: Download the five binaries from the source run
+      uses: actions/download-artifact@v4
+      with:
+        artifact-ids: ${{ inputs.binaries_artifact_id }}
+        run-id: ${{ inputs.source_run_id }}
+        github-token: ${{ github.token }}
+        merge-multiple: true
+        path: build/sign-input
+    - name: Check the five binaries
+      id: signing-input
+      shell: powershell
+      run: |
+        $items = @(Get-ChildItem -LiteralPath build/sign-input -Force)
+        if ($items.Count -ne 5 -or @($items | Where-Object PSIsContainer).Count -ne 0) { throw 'Expected exactly five files' }
+        ./.github/signpath/Prepare-Binaries.ps1 -SourceDirectory build/sign-input -OutputDirectory build/checked
+    - name: sign binaries of the source run
+      id: sign
+      uses: signpath/github-action-submit-signing-request@v3
+      with:
+        api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+        organization-id: ${{ env.SIGNPATH_ORGANIZATION_ID }}
+        project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+        signing-policy-slug: ${{ env.SIGNPATH_SIGNING_POLICY_SLUG }}
+        artifact-configuration-slug: windows-binaries
+        github-artifact-id: ${{ inputs.binaries_artifact_id }}
+        wait-for-completion: true
+        wait-for-completion-timeout-in-seconds: 1800
+        output-artifact-directory: build/signed-binaries
+        parameters: |
+          version: ${{ toJSON(steps.signing-input.outputs.product-version) }}
+    - name: Verify the test signatures and that the same binaries were signed
+      shell: powershell
+      env:
+        REQUEST_URL: ${{ steps.sign.outputs.signing-request-web-url }}
+      run: |
+        New-Item -ItemType Directory -Path build/verified | Out-Null
+        ./.github/signpath/Update-SignedArtifacts.ps1 -UnsignedDirectory build/sign-input -SignedDirectory build/signed-binaries -DestinationDirectory build/verified -TestCertificateThumbprint $env:SIGNPATH_TEST_CERTIFICATE_THUMBPRINT
+        # The Authenticode hash ignores the signature: equal hashes mean the same PE content.
+        foreach ($file in Get-ChildItem -LiteralPath build/sign-input) {
+          $before = (Get-AppLockerFileInformation -Path $file.FullName).Hash.HashDataString
+          $after = (Get-AppLockerFileInformation -Path "build/verified/$($file.Name)").Hash.HashDataString
+          if (-not $before -or $before -cne $after) { throw "The signed $($file.Name) is not the submitted binary" }
+          Write-Host "Same Authenticode hash: $($file.Name) $before"
+        }
+        @('', "SignPath signed these exact binaries: [signing request]($env:REQUEST_URL).",
+          'To conclude, read there the artifact ID, run, commit and branch recorded as origin.') |
+          Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
