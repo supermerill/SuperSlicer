@@ -1708,6 +1708,13 @@ TEST_CASE("Default skirt/brim plugins are active by default for plugin tests", "
     CHECK(found_default_brim);
     CHECK(found_default_skirt);
     CHECK(found_default_trim);
+    for (const char *id : {DEFAULT_BRIM_GENERATOR, DEFAULT_SKIRT_GENERATOR, DEFAULT_BRIM_SKIRT_TRIM}) {
+        CAPTURE(id);
+        const Plugin *plugin = Orchestrator::instance().get_plugin(id);
+        REQUIRE(plugin != nullptr);
+        CHECK(plugin->pipeline_interface() != nullptr);
+        CHECK_FALSE(plugin->has_legacy_lifecycle());
+    }
 }
 
 TEST_CASE("Default brim generator leaves output empty when brim is disabled", "[plugins][skirt-brim]")

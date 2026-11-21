@@ -68,6 +68,7 @@ Representative direct calls (branches are not a timeline):
 
     run_pipeline_plugin()
         |-- setup() [skip if stopped; NULL means no session]
+        |-- note_pipeline_run() [count only a run callback that is about to be invoked]
         |-- run() [only with a session and no stop]
         |-- finalize() [once per returned session; cancellation, local failure, then external stop]
         |-- throw_if_plugin_stopped() [propagate the saved failure or stop after finalization]
@@ -303,6 +304,7 @@ inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicin
             phase = "run";
             failure = RAW_PIPELINE_RUN_FAILED;
             try {
+                plugin.note_pipeline_run();
                 if (table.run(table.header.ctx, execution.handle(), payload, session) != 0 &&
                     !execution.failed())
                     plugin_call_report_error(execution.handle(), "Pipeline run failed without a diagnostic.");

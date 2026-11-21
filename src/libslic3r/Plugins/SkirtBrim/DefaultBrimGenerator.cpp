@@ -23,7 +23,7 @@
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/GuiRuleHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Brim.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ContainerUtils.hpp"
@@ -45,6 +45,12 @@ slices, brim settings and model patch volumes, builds temporary extrusion trees,
 and publishes them in auxiliary layers tagged as brim. Geometry is supplied by
 the helpers in Brim.hpp; the plugin decides which objects share a computation
 and which object owns the published result.
+
+pipeline_setup returns an empty session; the runner passes it to run and
+finalize, and the PluginPipeline helper destroys it after finalize, even on
+failure. The plugin checks for cancellation before generating. Execution
+storage holds temporary geometry; the Print owns the published auxiliary
+layers and extrusion trees.
 
 Objects with identical brim settings can share global output. With
 brim_per_object, each object owns its brim instead. Complete-object printing
@@ -73,6 +79,9 @@ Operation notes:
 - publish_object_brim() :  local geometry with its optional owner
 
 The generation and publication branches are:
+
+    pipeline_setup() [create the empty session]
+    pipeline_run() [check cancellation and call generate_default_brim()]
 
     generate_default_brim()
     |-- group_objects_by_brim_settings()
@@ -857,7 +866,7 @@ void generate_default_brim(storage_handle *storage,
     }
 }
 
-class DefaultBrimGenerator : public PluginBase
+class DefaultBrimGenerator : public PluginPipeline<run_ctx_skirt_brim, EmptySession>
 {
 public:
     static DefaultBrimGenerator &instance(orchestrator_handle *orchestrator)
@@ -866,7 +875,8 @@ public:
         return instance;
     }
 
-    explicit DefaultBrimGenerator(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Bind this plugin to the host that registers it.
+    explicit DefaultBrimGenerator(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return "skirt_brim.brim.default"; }
@@ -879,7 +889,6 @@ private:
     slicing_step_t step_impl() const noexcept override { return STEP_SKIRT_BRIM; }
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return 0; }
-    const char *progress_message_format_impl() const noexcept override { return "Generating brim"; }
 
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override
     {
@@ -902,19 +911,22 @@ private:
         initialize_default_brim_settings(m_orchestrator);
     }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Allocate a session without retaining any print data.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_skirt_brim &) const override
     {
-        throw_if_cancelled(run_ctx);
-        const run_ctx_skirt_brim *ctx = plugin_ctx_as_skirt_brim(run_ctx);
-        assert(ctx != nullptr);
-        assert(ctx->print != nullptr);
-        if (ctx == nullptr || ctx->print == nullptr)
-            return;
+        return std::make_unique<EmptySession>();
+    }
+
+    // Check for cancellation, then publish brim to the borrowed Print.
+    void pipeline_run(PluginCall call, run_ctx_skirt_brim &payload, EmptySession &) const override
+    {
+        call.throw_if_cancelled();
+        assert(payload.print != nullptr);
 
         generate_default_brim(
-            run_ctx->plugin_storage,
+            call.storage(),
             m_orchestrator,
-            *reinterpret_cast<Slic3r::Print *>(ctx->print));
+            *reinterpret_cast<Slic3r::Print *>(payload.print));
     }
 };
 

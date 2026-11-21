@@ -17,7 +17,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_skirt_brim.h"
 #include "libslic3r/Api/internal/PrintObjectAccess.hpp"
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/SkirtBrimStepViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -32,9 +32,10 @@ used by the final skirt. It consumes the brim and skirt extrusion trees
 published by earlier STEP_SKIRT_BRIM plugins; it does not generate either
 feature.
 
-The normal execution flow is:
-
-For the global trim operation, the helper functions perform the geometric work:
+pipeline_setup returns an empty session; the runner passes it to run and
+finalize, and the PluginPipeline helper destroys it after finalize, even on
+failure. Execution storage holds temporary geometry copied for clipping; the
+Print owns the published auxiliary layers and extrusion trees.
 
 Object-owned brim is clipped one source layer and instance at a time. Its mask
 stays in the same local coordinate system: a print-level fallback is copied and
@@ -49,7 +50,7 @@ producing final machine G-code.
 
 Operation notes:
 - trim_brim_against_skirt()
-- validate the step context and the trim setting
+- borrow the non-null Print handle and check whether trim and draft shield are enabled
 - collect print-level brim and skirt trees
 - trim the print-level brim when both trees exist
 - snapshot each object's brim layer identities and validate their owners
@@ -62,6 +63,9 @@ Operation notes:
 - remove and republish the brim auxiliary layer
 
 Representative direct calls (branches are not a timeline):
+
+    pipeline_setup() [create the empty session]
+    pipeline_run() [check cancellation and call trim_brim_against_skirt()]
 
     trim_brim_against_skirt()
         |-- collect_auxiliary_layer_extrusions()
@@ -131,8 +135,11 @@ bool publish_brim(storage_handle *storage,
                   StoredExtrusionEntity &brim,
                   std::optional<uint32_t> owner_instance = std::nullopt);
 
-// Borrow the print and storage, trim global brim in plate space and each object layer separately against a locally translated skirt mask. Republish instance-specific local roots before removing their sources, preserving provenance and propagating failures.
-void trim_brim_against_skirt(const plugin_run_context *run_ctx, orchestrator_handle *orchestrator);
+// Require a non-NULL payload.print and borrow the Print and storage. Trim global brim
+// in plate space and each object layer separately against a locally translated skirt mask.
+// Republish instance-specific local roots before removing their sources, preserving
+// provenance and propagating failures.
+void trim_brim_against_skirt(storage_handle *storage, const run_ctx_skirt_brim &payload, orchestrator_handle *orchestrator);
 
 void append_closed_leaf_polygons(storage_handle *storage,
                                  const ExtrusionEntity &entity,
@@ -323,20 +330,17 @@ bool trim_print_brim(storage_handle *storage,
     return true;
 }
 
-void trim_brim_against_skirt(const plugin_run_context *run_ctx, orchestrator_handle *orchestrator)
+void trim_brim_against_skirt(storage_handle *storage, const run_ctx_skirt_brim &payload, orchestrator_handle *orchestrator)
 {
-    const run_ctx_skirt_brim *ctx = plugin_ctx_as_skirt_brim(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr)
-        return;
+    assert(payload.print != nullptr);
 
-    const SkirtBrimStep step(ctx);
+    const SkirtBrimStep step(&payload);
     const Print print = step.print();
     if (!print.config().get(k_trim_enabled_key).get_bool())
         return;
     if (print.config().get("draft_shield").get_int() == 0)
         return;
 
-    storage_handle *storage = run_ctx->plugin_storage;
     const Object auxiliary_object = print.auxiliary_object();
     StoredExtrusionEntity print_brim =
         collect_auxiliary_layer_extrusions(storage, auxiliary_object, layer_is_brim_adhesion);
@@ -413,7 +417,7 @@ void translate_trim_tree(MutableExtrusionEntity entity, c_point shift)
         translate_trim_tree(entity.child_mutable(index), shift);
 }
 
-class DefaultBrimSkirtTrim : public PluginBase
+class DefaultBrimSkirtTrim : public PluginPipeline<run_ctx_skirt_brim, EmptySession>
 {
 public:
     static DefaultBrimSkirtTrim &instance(orchestrator_handle *orchestrator)
@@ -422,7 +426,8 @@ public:
         return instance;
     }
 
-    explicit DefaultBrimSkirtTrim(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Bind this plugin to the host that registers it.
+    explicit DefaultBrimSkirtTrim(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return "skirt_brim.brim_skirt_trim.default"; }
@@ -435,7 +440,6 @@ private:
     slicing_step_t step_impl() const noexcept override { return STEP_SKIRT_BRIM; }
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return 200; }
-    const char *progress_message_format_impl() const noexcept override { return "Trimming brim against skirt"; }
 
     int32_t defined_config_keys(const char **keys) const noexcept override
     {
@@ -481,10 +485,17 @@ private:
             0);
     }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Allocate a session without retaining any print data.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_skirt_brim &) const override
     {
-        throw_if_cancelled(run_ctx);
-        trim_brim_against_skirt(run_ctx, m_orchestrator);
+        return std::make_unique<EmptySession>();
+    }
+
+    // Check for cancellation and trim the borrowed Print's brim when enabled.
+    void pipeline_run(PluginCall call, run_ctx_skirt_brim &payload, EmptySession &) const override
+    {
+        call.throw_if_cancelled();
+        trim_brim_against_skirt(call.storage(), payload, m_orchestrator);
     }
 };
 

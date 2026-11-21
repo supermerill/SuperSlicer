@@ -20,17 +20,20 @@ namespace Steps::StepSkirtBrim {
 STEP_SKIRT_BRIM runs first-layer adhesion plugins.
 
 The step is a plugin chain, not one exclusive generator. A brim plugin and a
-future skirt plugin can both run in the same step, while each sub-feature may
-declare its own exclusive group for alternative implementations. The host owns
-the final Print/Object storage and exposes narrow callbacks so plugins can
-publish extrusion trees without reaching into private Print fields.
+skirt plugin can both run in the same step, while each sub-feature may declare
+its own exclusive group for alternative implementations. Both pipeline and
+legacy plugins receive run_ctx_skirt_brim from slic3r_step_skirt_brim.h.
+The host owns the final Print and object storage; plugins publish extrusion
+trees through the data-tree API.
 */
 
 void clear(Print &print);
 void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error = nullptr);
 bool validate_post(const Print &print, std::string *error = nullptr);
-// Append skirt and brim to the borrowed Print, then normalize directions and rebuild its hull. A plugin stop throws before that final work.
+// Run the selected plugins. Keep an Orchestrator::RunScope bound to the Print
+// (see Orchestrator::enter_run) while any pipeline plugin can be selected.
+// Normalize paths and rebuild the first-layer hull only after the whole chain succeeds.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 } // namespace Steps::StepSkirtBrim

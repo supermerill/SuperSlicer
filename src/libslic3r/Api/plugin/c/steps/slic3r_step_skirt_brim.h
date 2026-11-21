@@ -15,7 +15,10 @@ extern "C" {
 #endif
 
 /*
-Payload for STEP_SKIRT_BRIM.
+Payload for STEP_SKIRT_BRIM. Callbacks defined in slic3r_pipeline_interface.h
+borrow this payload until execution ends, including finalize. Do not retain it.
+The legacy setup, setup_run and run callbacks receive it through
+plugin_run_context::data. The legacy clear callback does not receive it.
 
 This step owns first-layer adhesion geometry such as brim and skirt. Plugins
 publish that geometry by creating auxiliary layers on either the print auxiliary
@@ -24,10 +27,11 @@ later plugins and compatibility readers can classify them without knowing which
 generator created them.
 Object-owned output is local: c_layer_instance_property restricts it to its indexed instance; without that property it is a common pattern for every instance.
 
-The payload stays deliberately small: it gives the plugin a mutable Print
+The payload stays deliberately small: it gives the plugin a non-NULL mutable Print
 handle, and the generic data-tree API provides the actual layer/extrusion
-mutations. The host normalizes directions and rebuilds the final first-layer
-convex hull after all active plugins have run.
+mutations. A pipeline setup that returns NULL skips run and finalize. The host normalizes
+directions and rebuilds the final first-layer convex hull only after the
+selected chain finishes without an error or stop.
 */
 typedef struct run_ctx_skirt_brim {
     print_handle *print;

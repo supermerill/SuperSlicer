@@ -21,7 +21,7 @@
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/GuiRuleHelpers.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/SkirtBrimStepViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -38,7 +38,11 @@ layer storage and adhesion metadata are published through the shared API
 helper. The skirt is generated after the brim so an option that places the
 skirt relative to the brim can use the brim geometry that was actually built.
 
-The normal execution flow is:
+pipeline_setup returns an empty session; the runner passes it to run and
+finalize, and the PluginPipeline helper destroys it after finalize, even on
+failure. Execution storage holds temporary geometry; the Print owns the
+published auxiliary layers and extrusion trees. The generator reports rejected
+local skirts to the runner before publishing the accepted skirts.
 
 The hull is object-local for per-object skirts and print-level for shared
 skirts. Draft-shield settings can extend the considered layer range, while
@@ -54,7 +58,7 @@ geometry; rejected instances produce plugin warnings instead of auxiliary layers
 STEP_WIPETOWER runs after STEP_SKIRT_BRIM, so its generated paths are not yet available.
 
 Operation notes:
-- validate the STEP_SKIRT_BRIM context and read print settings
+- borrow the non-null Print handle and read skirt and draft-shield settings
 - return when no skirt, skirt-brim, or draft-shield work is requested
 - choose per-object generation when complete-object mode requires it
 - otherwise collect all print objects for one shared envelope
@@ -67,6 +71,9 @@ Operation notes:
 - create tagged auxiliary layers through the common helper
 
 Representative direct calls (branches are not a timeline):
+
+    pipeline_setup() [create the empty session]
+    pipeline_run() [check cancellation and call generate_default_skirt()]
 
     generate_default_skirt()
         |-- make_skirt()
@@ -263,8 +270,10 @@ void publish_object_skirt(storage_handle *storage,
                           SkirtOutput &output,
                           std::optional<uint32_t> owner_instance = std::nullopt);
 
-// Generate shared skirts or validate local candidates; report rejected objects and instances in one warning.
-void generate_default_skirt(const plugin_run_context *run_ctx, orchestrator_handle *orchestrator);
+// Publish shared skirts or accepted local skirts on the borrowed Print.
+// Use the call for temporary storage, cancellation checks and one warning
+// listing all rejected local instances.
+void generate_default_skirt(PluginCall call, const run_ctx_skirt_brim &payload, orchestrator_handle *orchestrator);
 
 bool has_skirt_work(const Config &print_config)
 {
@@ -933,26 +942,24 @@ std::string local_skirt_conflict(const std::vector<std::vector<LocalSkirtGeometr
     return {};
 }
 
-void generate_default_skirt(const plugin_run_context *run_ctx, orchestrator_handle *orchestrator)
+void generate_default_skirt(PluginCall call, const run_ctx_skirt_brim &payload, orchestrator_handle *orchestrator)
 {
-    const run_ctx_skirt_brim *ctx = plugin_ctx_as_skirt_brim(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr)
-        return;
+    assert(payload.print != nullptr);
 
-    const SkirtBrimStep step(ctx);
+    const SkirtBrimStep step(&payload);
     const Print print = step.print();
     const Config print_config = print.config();
     if (!has_skirt_work(print_config))
         return;
 
-    storage_handle *storage = run_ctx->plugin_storage;
+    storage_handle *storage = call.storage();
     // The API exposes the stored selection; with one active builder it can differ from the effective selection.
     if (print_config.get("print_plan_builder").serialize() == "ordering.plan_builder.by_object" &&
         print_config.float_or_default("complete_objects_step", 0.) == 0. &&
         !print_config.get("complete_objects_one_skirt").get_bool()) {
         std::vector<std::vector<SkirtOutput>> outputs(print.object_count());
         for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             const Object object = print.object(object_idx);
             for (uint32_t instance = 0; instance < object.instance_count(); ++instance)
                 outputs[object_idx].push_back(make_skirt(storage, step, print, std::vector<Object>{ object }, true, instance));
@@ -964,7 +971,7 @@ void generate_default_skirt(const plugin_run_context *run_ctx, orchestrator_hand
         std::vector<std::vector<std::string>> reasons(print.object_count());
         for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx)
             for (uint32_t instance = 0; instance < print.object(object_idx).instance_count(); ++instance) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 reasons[object_idx].push_back(local_skirt_conflict(geometry, global, object_idx, instance));
                 accepted[object_idx].push_back(reasons[object_idx].back().empty());
             }
@@ -973,7 +980,7 @@ void generate_default_skirt(const plugin_run_context *run_ctx, orchestrator_hand
         for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
             const Object object = print.object(object_idx);
             for (uint32_t instance = 0; instance < object.instance_count(); ++instance) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 const std::string reason = reasons[object_idx][instance].empty() ?
                     local_skirt_conflict(geometry, global, object_idx, instance, &eligible) : reasons[object_idx][instance];
                 accepted[object_idx][instance] = reason.empty();
@@ -985,7 +992,7 @@ void generate_default_skirt(const plugin_run_context *run_ctx, orchestrator_hand
         }
         if (!warnings.empty()) {
             const std::string message = "Local skirt omitted:" + warnings;
-            report_warning(run_ctx, message.c_str());
+            call.warning(message.c_str());
         }
         for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
             const Object object = print.object(object_idx);
@@ -1005,14 +1012,14 @@ void generate_default_skirt(const plugin_run_context *run_ctx, orchestrator_hand
     std::vector<Object> objects;
     objects.reserve(print.object_count());
     for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         objects.push_back(print.object(object_idx));
     }
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     SkirtOutput output = make_skirt(storage, step, print, objects, false);
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     publish_print_skirt(storage, orchestrator, print, objects, output);
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
 }
 
 void initialize_default_skirt_generator_settings(orchestrator_handle *orchestrator)
@@ -1051,7 +1058,7 @@ void add_default_skirt_generator_gui_rules(orchestrator_handle *orchestrator)
         .add_to(orchestrator);
 }
 
-class DefaultSkirtGenerator : public PluginBase
+class DefaultSkirtGenerator : public PluginPipeline<run_ctx_skirt_brim, EmptySession>
 {
 public:
     static DefaultSkirtGenerator &instance(orchestrator_handle *orchestrator)
@@ -1060,7 +1067,8 @@ public:
         return instance;
     }
 
-    explicit DefaultSkirtGenerator(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Bind this plugin to the host that registers it.
+    explicit DefaultSkirtGenerator(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return "skirt_brim.skirt.default"; }
@@ -1073,7 +1081,6 @@ private:
     slicing_step_t step_impl() const noexcept override { return STEP_SKIRT_BRIM; }
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return 100; }
-    const char *progress_message_format_impl() const noexcept override { return "Generating skirt"; }
 
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override
     {
@@ -1097,10 +1104,17 @@ private:
         add_default_skirt_generator_gui_rules(m_orchestrator);
     }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Allocate a session without retaining any print data.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_skirt_brim &) const override
     {
-        throw_if_cancelled(run_ctx);
-        generate_default_skirt(run_ctx, m_orchestrator);
+        return std::make_unique<EmptySession>();
+    }
+
+    // Check for cancellation and generate the configured skirts on the borrowed Print.
+    void pipeline_run(PluginCall call, run_ctx_skirt_brim &payload, EmptySession &) const override
+    {
+        call.throw_if_cancelled();
+        generate_default_skirt(call, payload, m_orchestrator);
     }
 };
 

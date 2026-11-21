@@ -89,8 +89,8 @@ protected:
     int m_priority;
     // Preference among alternatives, copied from the required descriptor field; the smallest wins.
     int32_t m_exclusive_group_priority;
-    // Number of run() calls since registration; tests use it to prove that a service did not run.
-    // Copy construction starts at zero, copy assignment keeps the target's value, which keeps Plugin copyable.
+    // Number of legacy or pipeline run callback invocations since registration.
+    // Copy construction starts at zero, copy assignment keeps the target's value; both keep Plugin copyable.
     // The increment happens before the plugin callback, so a failing run is counted too.
     struct RunCounter
     {
@@ -152,7 +152,9 @@ public:
     // Count every invocation of the legacy callback, whatever its outcome.
     // Throw if the legacy callbacks are incomplete.
     void run(const plugin_run_context &context) const;
-    // Return how many times run() was called, whatever the outcome.
+    // Count an invocation immediately before entering the pipeline run callback.
+    void note_pipeline_run() const noexcept { m_run_count.value.fetch_add(1, std::memory_order_relaxed); }
+    // Return the number of legacy and pipeline run callback invocations, whatever their outcome.
     uint64_t get_run_count() const noexcept { return m_run_count.value.load(std::memory_order_relaxed); }
     // An absent callback succeeds without touching the plugin's storage.
     // Returns PLUGIN_ERROR_OK, or a diagnostic id the host resolves through
