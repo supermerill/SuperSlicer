@@ -10,7 +10,12 @@ inside a hole may return false. All paths use the target's local coordinates.
 prepare builds a base version and an offset version of the layer slices. For
 objects, when any region assigns a perimeter or infill role to another tool,
 preparation clips the slices to the selected tool's area so that tool does not
-ooze its material over another tool's area. It then insets the offset version by
+ooze its material over another tool's area. Perimeters occupy raw slices minus
+fill_expolygons() (the fill areas published by perimeter processing); sparse and
+solid fill contribute independently by their tool. Only when the infill tools
+differ is the split restricted to each region's raw slices; when they agree,
+their tool receives the whole, unrestricted fill_expolygons() area.
+It then insets the offset version by
 1.5 nozzle radii. Tops are removed from both versions. For support the base is the support
 layer's own slices; the offset version expands them by 1.5 radii, without tool
 clipping or top removal. Already printed object layers are not included in that
@@ -24,6 +29,7 @@ edges are tested. Large holes use boxes to avoid unnecessary edge scans.
     prepare: reuse or rebuild the two versions for a layer, tool and radius
     |-- object: union slices, clip if any region assigns a role to another tool,
     |           inset, then subtract regional tops
+    |   `-- tool_mask: union the selected tool's regional role areas
     `-- support: union own slices and union their expansion
         Both branches simplify rings and retain unsimplified contour boxes.
     can_cross_perimeter: choose base or offset version
@@ -58,32 +64,10 @@ void PerimeterCrossing::prepare(storage_handle *storage, const LayerInput &layer
     if (layer.support) {
         offset_slices = clipper::union_ex(storage, clipper::offset_ex(storage, layer.lslices, radius * 1.5f));
     } else {
-        bool multiple_extruders = false;
-        for (const RegionInput &region : layer.regions) {
-            multiple_extruders = multiple_extruders || region.perimeter_extruder != extruder + 1 ||
-                region.infill_extruder != extruder + 1 || region.solid_infill_extruder != extruder + 1;
-            if (multiple_extruders)
-                break;
-        }
+        const ToolMask mask = tool_mask(storage, layer, int(extruder));
         // Restrict this tool to its own material area before testing paths that could ooze over another tool's area.
-        if (multiple_extruders) {
-            pw::ExPolygons clip;
-            for (const RegionInput &region : layer.regions) {
-                const bool same = region.perimeter_extruder == region.infill_extruder &&
-                    region.infill_extruder == region.solid_infill_extruder;
-                if (same) {
-                    if (region.perimeter_extruder == extruder + 1)
-                        clip = clipper::union_ex(storage, clip, region.raw_slices);
-                } else if (region.perimeter_extruder == extruder + 1) {
-                    assert(region.infill_extruder != extruder + 1);
-                    clip = clipper::union_ex(storage, clip, clipper::diff_ex(storage, region.raw_slices, region.fill_expolygons));
-                } else {
-                    assert(region.infill_extruder == extruder + 1);
-                    clip = clipper::union_ex(storage, clip, region.fill_expolygons);
-                }
-            }
-            slices = clipper::intersection_ex(storage, slices, clipper::offset_ex(storage, clip, SCALED_EPSILON * 10));
-        }
+        if (mask.multiple_extruders)
+            slices = clipper::intersection_ex(storage, slices, clipper::offset_ex(storage, mask.area, SCALED_EPSILON * 10));
         offset_slices = clipper::offset_ex(storage, slices, -radius * 1.5f);
         // Tops are excluded even when no outer contour would be crossed, unless
         // the caller tests only real perimeter contours.

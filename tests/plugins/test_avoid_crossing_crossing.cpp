@@ -6,11 +6,14 @@
 #include "libslic3r/Api/plugin/cpp/AuxiliaryLayerHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/GCode/AvoidCrossingPerimeters.hpp"
+#include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintObject.hpp"
+#include "libslic3r/PrintRegion.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/AvoidCrossing/PerimeterCrossing.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/AvoidCrossing/TravelBoundary.hpp"
 #include "libslic3r/Plugins/Common/ClipperHelpers.hpp"
 
 /*
@@ -19,6 +22,8 @@ on sliced square and circular rings, regional tool splits and excluded tops.
 Deterministic lattice paths, source edges and multi-point excursions exercise
 both results with two tools and two nozzle radii. Base and offset versions are
 checked: object offsets are inset, but support offsets are expanded.
+A sliced cube assigns solid infill to a second tool and prepares each tool's
+crossing area separately in the plugin and core.
 
 Support is attached manually as a public auxiliary layer using a many-sided
 subject. For the core comparison, already_printed_object_layers contains the
@@ -55,6 +60,266 @@ size_t compare(const Print &print, const Layer &layer, port::LayerIdentity ident
 TriangleMesh ring();
 // Build a closed 24-sided annulus whose hole survives nozzle-radius simplification.
 TriangleMesh circular_ring();
+
+TEST_CASE("Shared-island role masks exclude neighbouring fill on a solid layer", "[plugins][avoid-crossing-crossing][tool-clip]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"skirts", "0"}, {"brim_width", "0"}, {"gap_fill_enabled", "0"}, {"thin_walls", "0"},
+        {"nozzle_diameter", "0.4,0.4"}, {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"perimeter_extruder", "1"}, {"infill_extruder", "1"}, {"solid_infill_extruder", "2"},
+        {"avoid_crossing_top", "0"}});
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(20., 20., 2.), ModelVolumeType::MODEL_PART, false);
+    ModelVolume *modifier = object->add_volume(make_cube(10., 20., 2.), ModelVolumeType::PARAMETER_MODIFIER, false);
+    DynamicPrintConfig regional;
+    regional.set_deserialize_strict({{"perimeter_extruder", "2"}, {"infill_extruder", "2"}, {"solid_infill_extruder", "2"}});
+    modifier->config.assign_config(regional);
+    object->add_instance();
+    object->ensure_on_bed();
+    Print print;
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+    const Layer &native = print.object(0).layers().front();
+    REQUIRE(native.islands().size() == 1);
+    REQUIRE(native.islands().front().regions().size() == 2);
+    PluginStorage storage;
+    storage_handle *handle = reinterpret_cast<storage_handle *>(&storage);
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    const port::Input input = port::build_input(handle, view, {0, 0, false});
+    ExPolygons expected[2];
+    const LayerRegion *other = nullptr;
+    // All bottom fill is solid: only the first region's perimeter belongs to tool one.
+    for (const LayerRegion &region : native.regions()) {
+        const ExPolygons local_fill = intersection_ex(region.fill_expolygons(), region.get_raw_slices());
+        REQUIRE_FALSE(local_fill.empty());
+        if (region.region().config().perimeter_extruder.value == 1) {
+            expected[0] = union_ex(expected[0], diff_ex(region.get_raw_slices(), local_fill));
+            expected[1] = union_ex(expected[1], local_fill);
+        } else {
+            expected[1] = union_ex(expected[1], region.get_raw_slices());
+            other = &region;
+        }
+    }
+    REQUIRE(other != nullptr);
+    const BoundingBox other_box = get_extents(other->get_raw_slices());
+    for (extruder_index_t tool : {extruder_index_t(0), extruder_index_t(1)}) {
+        const port::ToolMask mask = port::tool_mask(handle, *input.target, tool);
+        REQUIRE(mask.multiple_extruders);
+        const pw::ExPolygons area = clipper::from_expolygon_collection_view(slic3r_api::ExPolygonCollection(
+            reinterpret_cast<const expolygon_collection_handle *>(&expected[tool])));
+        CHECK(clipper::diff_ex(handle, mask.area, area).empty());
+        CHECK(clipper::diff_ex(handle, area, mask.area).empty());
+        port::PerimeterCrossing crossing;
+        crossing.prepare(handle, *input.target, tool, scale_i(0.2));
+        AvoidCrossingPerimeters oracle;
+        oracle.prepare_crossing_test({native, {}, 0, tool, scale_i(0.2), {}});
+        // Enter the second region from outside the object: tool one must see no fill boundary there.
+        Polyline path;
+        path.points = {Point(other_box.center().x(), other_box.min.y() - scale_i(1.)), other_box.center()};
+        work::Polyline copied;
+        for (const Point &point : path.points) copied.points.emplace_back(point.x(), point.y());
+        CHECK(crossing.can_cross_perimeter(copied, false) == (tool == 1));
+        CHECK(oracle.can_cross_perimeter(path, false) == (tool == 1));
+        port::TravelBoundary boundary;
+        boundary.init_layer(handle, *input.target);
+        boundary.build_internal(handle, input, tool);
+        const pw::ExPolygons routed_area = clipper::union_ex(handle, boundary.internal_boundary().boundaries);
+        CHECK(clipper::diff_ex(handle, routed_area, clipper::offset_ex(handle, area, SCALED_EPSILON * 10)).empty());
+        oracle.init_layer(native);
+        oracle.travel_to({native, path.front(), Point::Zero(), tool, 0., false}, path.back());
+        const ExPolygons core_area = union_ex(oracle.internal_boundary().boundaries);
+        CHECK(diff_ex(core_area, offset_ex(expected[tool], SCALED_EPSILON * 10)).empty());
+    }
+}
+
+TEST_CASE("Equal fill tools retain the exact previous role mask with mixed fill", "[plugins][avoid-crossing-crossing][tool-clip]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"skirts", "0"}, {"brim_width", "0"}, {"gap_fill_enabled", "0"}, {"thin_walls", "0"},
+        {"nozzle_diameter", "0.4,0.4"}, {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"perimeter_extruder", "1"}, {"infill_extruder", "2"}, {"solid_infill_extruder", "2"},
+        {"top_solid_layers", "1"}, {"bottom_solid_layers", "1"}, {"top_solid_min_thickness", "0"},
+        {"bottom_solid_min_thickness", "0"}, {"fill_density", "20%"}});
+    TriangleMesh mesh = make_cube(20., 20., 1.2);
+    TriangleMesh upper = make_cube(10., 20., 1.2);
+    upper.translate(0., 0., 1.2);
+    mesh.merge(upper);
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(mesh, ModelVolumeType::MODEL_PART, false);
+    ModelVolume *modifier = object->add_volume(make_cube(20., 10., 2.4), ModelVolumeType::PARAMETER_MODIFIER, false);
+    DynamicPrintConfig regional;
+    regional.set_deserialize_strict({{"infill_extruder", "1"}, {"solid_infill_extruder", "1"}});
+    modifier->config.assign_config(regional);
+    object->add_instance();
+    object->ensure_on_bed();
+    Print print;
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+    PluginStorage storage;
+    storage_handle *handle = reinterpret_cast<storage_handle *>(&storage);
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    size_t mixed = 0;
+    size_t unrestricted = 0;
+    for (uint32_t li = 0; li < view.object(0).layer_count(); ++li) {
+        const port::Input input = port::build_input(handle, view, {0, li, false});
+        REQUIRE(input.target->regions.size() == 2);
+        const port::RegionInput &region = input.target->regions[input.target->regions.front().infill_extruder == 2 ? 0 : 1];
+        REQUIRE(region.perimeter_extruder == 1);
+        REQUIRE(region.infill_extruder == 2);
+        REQUIRE(region.solid_infill_extruder == 2);
+        if (region.solid_fill_expolygons.empty() || clipper::diff_ex(handle, region.fill_expolygons, region.solid_fill_expolygons).empty())
+            continue;
+        ++mixed;
+        // A shared island publishes fill beyond this region; the equal-fill-tool path must retain it.
+        const Layer &native = print.object(0).layers()[li];
+        REQUIRE(native.islands().size() == 1);
+        REQUIRE(native.islands().front().regions().size() == 2);
+        CHECK_FALSE(clipper::diff_ex(handle, region.fill_expolygons, region.raw_slices).empty());
+        ++unrestricted;
+        for (int tool : {0, 1}) {
+            pw::ExPolygons previous;
+            for (const port::RegionInput &part : input.target->regions) {
+                if (part.perimeter_extruder == part.infill_extruder && part.infill_extruder == part.solid_infill_extruder) {
+                    if (part.perimeter_extruder == tool + 1)
+                        previous = clipper::union_ex(handle, previous, part.raw_slices);
+                } else if (part.perimeter_extruder == tool + 1) {
+                    previous = clipper::union_ex(handle, previous, clipper::diff_ex(handle, part.raw_slices, part.fill_expolygons));
+                } else {
+                    previous = clipper::union_ex(handle, previous, part.fill_expolygons);
+                }
+            }
+            const port::ToolMask mask = port::tool_mask(handle, *input.target, tool);
+            REQUIRE(mask.multiple_extruders);
+            REQUIRE(mask.area.size() == previous.size());
+            for (size_t i = 0; i < previous.size(); ++i) {
+                CHECK(mask.area[i].contour.points == previous[i].contour.points);
+                REQUIRE(mask.area[i].holes.size() == previous[i].holes.size());
+                for (size_t h = 0; h < previous[i].holes.size(); ++h)
+                    CHECK(mask.area[i].holes[h].points == previous[i].holes[h].points);
+            }
+        }
+    }
+    CHECK(mixed > 0);
+    CHECK(unrestricted > 0);
+}
+
+TEST_CASE("Split solid infill tools prepare crossing areas on a sliced object", "[plugins][avoid-crossing-crossing][tool-clip]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"skirts", "0"}, {"brim_width", "0"}, {"gap_fill_enabled", "0"}, {"thin_walls", "0"},
+        {"nozzle_diameter", "0.4,0.4"}, {"min_layer_height", "0.05,0.05"},
+        {"max_layer_height", "0.3,0.3"}, {"perimeter_extruder", "1"}, {"avoid_crossing_top", "0"},
+        {"top_solid_layers", "1"}, {"bottom_solid_layers", "1"}, {"fill_density", "20%"},
+        {"infill_extruder", "1"}, {"solid_infill_extruder", "2"}});
+    Model model;
+    Print print;
+    Slic3r::Test::init_print({make_cube(20., 20., 2.)}, print, model, config);
+    print.set_status_silent();
+    print.process();
+    PluginStorage storage;
+    storage_handle *handle = reinterpret_cast<storage_handle *>(&storage);
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    size_t solid_layers = 0, sparse_layers = 0;
+    for (uint32_t li = 0; li < view.object(0).layer_count(); ++li) {
+        const port::Input input = port::build_input(handle, view, {0, li, false});
+        REQUIRE(input.target->regions.size() == 1);
+        REQUIRE(input.target->regions.front().perimeter_extruder == 1);
+        REQUIRE(input.target->regions.front().infill_extruder == 1);
+        REQUIRE(input.target->regions.front().solid_infill_extruder == 2);
+        const port::RegionInput &region = input.target->regions.front();
+        const pw::ExPolygons sparse = clipper::diff_ex(handle, region.fill_expolygons, region.solid_fill_expolygons);
+        // The cube has one solid bottom and top layer; its middle fill remains sparse.
+        if (li == 0 || li + 1 == view.object(0).layer_count()) {
+            CHECK_FALSE(region.solid_fill_expolygons.empty());
+            CHECK(sparse.empty());
+        }
+        if (li == view.object(0).layer_count() / 2) {
+            CHECK(region.solid_fill_expolygons.empty());
+            CHECK_FALSE(sparse.empty());
+        }
+        if (!region.solid_fill_expolygons.empty()) ++solid_layers;
+        if (!sparse.empty()) ++sparse_layers;
+        // Check tool two first so its solid-only area cannot be mistaken for all fill.
+        for (extruder_index_t tool : {extruder_index_t(1), extruder_index_t(0)}) {
+            CAPTURE(li, tool);
+            pw::ExPolygons area = tool == 1 ? region.solid_fill_expolygons : clipper::union_ex(handle,
+                clipper::diff_ex(handle, region.raw_slices, region.fill_expolygons), sparse);
+            area = clipper::intersection_ex(handle, input.target->lslices,
+                clipper::offset_ex(handle, area, SCALED_EPSILON * 10));
+            // Feed the role union through the single-tool path, retaining the same top exclusions.
+            port::LayerInput independent = *input.target;
+            independent.lslices = area;
+            independent.regions.clear();
+            port::RegionInput tops;
+            tops.perimeter_extruder = tops.infill_extruder = tops.solid_infill_extruder = tool + 1;
+            tops.top_surfaces = region.top_surfaces;
+            independent.regions.push_back(std::move(tops));
+            port::PerimeterCrossing crossing, area_crossing;
+            crossing.prepare(handle, *input.target, tool, scale_i(0.2));
+            area_crossing.prepare(handle, independent, tool, scale_i(0.2));
+            const Layer &native = print.object(0).layers()[li];
+            AvoidCrossingPerimeters oracle;
+            oracle.prepare_crossing_test({native, {}, 0, tool, scale_i(0.2), {}});
+            const BoundingBox box = get_extents(native.lslices());
+            for (int x = -1; x <= 21; ++x) {
+                Polyline path;
+                path.points = {Point(box.min.x() + scale_i(x), box.min.y() - scale_i(1.)),
+                               Point(box.min.x() + scale_i(x), box.min.y() + scale_i(10.))};
+                work::Polyline copied;
+                for (const Point &point : path.points) copied.points.emplace_back(point.x(), point.y());
+                for (bool offset : {false, true}) {
+                    CHECK(crossing.can_cross_perimeter(copied, offset) == area_crossing.can_cross_perimeter(copied, offset));
+                    CHECK(crossing.can_cross_perimeter(copied, offset) == oracle.can_cross_perimeter(path, offset));
+                }
+            }
+            port::TravelBoundary boundary;
+            boundary.init_layer(handle, *input.target);
+            boundary.build_internal(handle, input, tool);
+            oracle.init_layer(native);
+            oracle.travel_to({native, box.min - Point(scale_i(1.), scale_i(1.)), Point::Zero(), tool, 0., false}, box.max);
+            const pw::Polygons &actual = boundary.internal_boundary().boundaries;
+            // Clip an unpartitioned routing boundary independently by the role union.
+            port::LayerInput unsplit = *input.target;
+            for (port::RegionInput &settings : unsplit.regions)
+                settings.perimeter_extruder = settings.infill_extruder = settings.solid_infill_extruder = tool + 1;
+            port::Input baseline;
+            baseline.target = std::make_unique<const port::LayerInput>(std::move(unsplit));
+            port::TravelBoundary whole_boundary;
+            whole_boundary.init_layer(handle, *baseline.target);
+            whole_boundary.build_internal(handle, baseline, tool);
+            const pw::ExPolygons expected_area = clipper::intersection_ex(handle,
+                clipper::union_ex(handle, whole_boundary.internal_boundary().boundaries), area);
+            const pw::ExPolygons actual_area = clipper::union_ex(handle, actual);
+            if (tool == 1 && !region.solid_fill_expolygons.empty()) {
+                CHECK_FALSE(actual.empty());
+                CHECK_FALSE(expected_area.empty());
+            }
+            CHECK(clipper::diff_ex(handle, actual_area, expected_area).empty());
+            CHECK(clipper::diff_ex(handle, expected_area, actual_area).empty());
+            const Polygons &expected = oracle.internal_boundary().boundaries;
+            REQUIRE(actual.size() == expected.size());
+            for (size_t i = 0; i < actual.size(); ++i) {
+                REQUIRE(actual[i].points.size() == expected[i].points.size());
+                for (size_t j = 0; j < actual[i].points.size(); ++j) {
+                    CHECK(actual[i].points[j].x() == expected[i].points[j].x());
+                    CHECK(actual[i].points[j].y() == expected[i].points[j].y());
+                }
+            }
+        }
+    }
+    CHECK(solid_layers > 0);
+    CHECK(sparse_layers > 0);
+}
 
 TEST_CASE("Plugin crossing queries match sliced core interiors", "[plugins][avoid-crossing-crossing]")
 {
