@@ -29,8 +29,9 @@ translation to scaled local geometry as documented in the service header.
 Dispatch returns 1 on success, or 0 for invalid arguments/indices, a prior service
 failure, cancellation, plugin error, or exception. No exception crosses this C
 callback. The host retains service failures for the enclosing step to report;
-the manager must stop when dispatch returns 0. Managers themselves receive
-data == NULL in setup and the whole-plan payload in setup_run/run.
+the manager must stop when dispatch returns 0. The pipeline interface receives
+run_ctx_generate_wipe_tower in setup, run and finalize. Only legacy managers
+receive data == NULL in setup and the whole-plan payload in setup_run/run.
 */
 #ifndef slic3r_step_wipetower_h_
 #define slic3r_step_wipetower_h_

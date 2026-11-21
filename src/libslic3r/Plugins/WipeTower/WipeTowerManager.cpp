@@ -13,11 +13,25 @@
    already reaches its Z; above the top it gets its own floating layer, without
    maintenance, which changes neither depth nor cone.
    A private tool-visit marker survives vector moves and permits removal of unused
-   manager-created visits after insertion, without moving any pending anchor. */
+   manager-created visits after insertion, without moving any pending anchor.
+   Each pipeline session borrows one Print and its plan. Working state is local
+   to the run; published roots move from execution storage into the plan.
+
+       pipeline_setup() [allocate an empty session]
+       pipeline_run()
+           |-- add_contour_visits() [mark visits before service edits]
+           |-- call_wipe_plugin() [EDIT the plan, then COLLECT anchors]
+           |-- tower_layers(), layout_tower() [reserve layers and bands]
+           |-- call_wipe_plugin() [GENERATE the reserved bands]
+           |-- maintenance_root() [fill tower layers between visits]
+           |-- transform_root() [place generated roots before transferring them]
+           `-- clean_contour_visits() [remove unused visits]
+*/
 #include "WipeTowerManager.hpp"
 #include "WipeTowerLayout.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <exception>
 #include <limits>
@@ -29,7 +43,7 @@
 #include <vector>
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_wipetower.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPropertyKey.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -109,9 +123,9 @@ struct GeneratedPart {
     StoredExtrusionEntity root;
 };
 
-class WipeTowerManager final : public PluginBase {
+class WipeTowerManager final : public PluginPipeline<run_ctx_generate_wipe_tower, EmptySession> {
 public:
-    // Borrow the orchestrator and register the private forced-visit marker.
+    // Borrow the orchestrator and register the private forced-visit marker; registration failures propagate.
     explicit WipeTowerManager(orchestrator_handle *orchestrator);
 private:
     // Return the stable manager activation identifier.
@@ -128,9 +142,20 @@ private:
     const char *exclusive_group_impl() const noexcept override;
     // Copy typed configuration dependencies into the optional caller array.
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    // Edit contour visits, dispatch services, lay out all towers and publish generated geometry.
-    void run_impl(const plugin_run_context *run) const override;
-    PluginPropertyKey<ForcedVisit> m_forced_visit;
+    // Assert that the borrowed payload has a Print and plan, then allocate an empty session.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_generate_wipe_tower &payload) const override;
+    // Edit visits and dispatch services using the borrowed Print and mutable plan.
+    // Bound contour visits by original tool changes, reserve layouts and catalog only
+    // nonempty towers before transferring generated roots to the plan. Bracket each
+    // request that printed something with one speed-ratio save and restore, so its
+    // tool change runs at 100%. Publish a floating request above the regular tower
+    // top on its own layer without maintenance. A stopped dispatch throws a silent
+    // PluginCancelled, an ordinary dispatch refusal throws runtime_error, and a
+    // collector failure rethrows its retained exception. Missing dispatch, invalid
+    // input, geometry, allocation or insertion failures throw without transferring
+    // source ownership.
+    void pipeline_run(PluginCall call, run_ctx_generate_wipe_tower &payload, EmptySession &) const override;
+    const PluginPropertyKey<ForcedVisit> m_forced_visit;
 };
 
 // Copy a service request into manager-owned storage and retain reporter failures.
@@ -173,8 +198,7 @@ void append_path(storage_handle *storage, MutableExtrusionEntity root, const Sli
 // Rotate then translate every local polyline recursively before ownership moves into the plan.
 void transform_root(MutableExtrusionEntity root, double angle, c_point origin);
 
-// Initialize borrowed plugin metadata and a movable tool marker; registration/layout failures propagate.
-WipeTowerManager::WipeTowerManager(orchestrator_handle *orchestrator) : PluginBase(orchestrator),
+WipeTowerManager::WipeTowerManager(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator),
     m_forced_visit(PluginPropertyKey<ForcedVisit>::register_dynamic(orchestrator, "wipe_tower.manager.forced_visit", FORCED_VISIT_PROPERTY_VERSION)) {}
 // Return constant module-owned metadata without allocation or failure.
 const char *WipeTowerManager::id_impl() const noexcept { return "wipe_tower.manager.default"; }
@@ -197,12 +221,16 @@ int32_t WipeTowerManager::used_config_keys(raw_used_config_key *keys) const noex
     return count;
 }
 
-// Borrow a valid whole-plan run, bound contour visits by original tool changes, reserve layouts and catalog only nonempty towers before moving generated roots into the plan; a request that printed something is bracketed by one speed-ratio save before its first leaf and one restore after its last, so its tool change runs at 100%; a floating request above the regular tower top is published on its own layer without maintenance; stopped dispatch throws silent PluginCancelled so the step rethrows the retained service cause, ordinary dispatch refusal throws runtime_error, and collector failures rethrow their retained exception; invalid input and allocation/insertion failures throw without transferring source ownership.
-void WipeTowerManager::run_impl(const plugin_run_context *run) const
+std::unique_ptr<EmptySession> WipeTowerManager::pipeline_setup(PluginCall, [[maybe_unused]] run_ctx_generate_wipe_tower &payload) const
 {
-    const run_ctx_generate_wipe_tower *ctx = plugin_ctx_as_generate_wipe_tower(run);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr)
-        throw std::invalid_argument("Wipe tower manager requires a Print and PrintingPlan.");
+    assert(payload.print != nullptr && payload.plan != nullptr);
+    return std::make_unique<EmptySession>();
+}
+
+void WipeTowerManager::pipeline_run(PluginCall call, run_ctx_generate_wipe_tower &payload, EmptySession &) const
+{
+    const run_ctx_generate_wipe_tower *ctx = &payload;
+    assert(payload.print != nullptr && payload.plan != nullptr);
     const Slic3r::Print &print = *reinterpret_cast<const Slic3r::Print *>(ctx->print);
     const std::vector<double> &nozzles = print.config().nozzle_diameter.get_values();
     const std::vector<Slic3r::WipeTowerFootprint> footprints = Slic3r::wipe_tower_footprints(print);
@@ -230,17 +258,17 @@ void WipeTowerManager::run_impl(const plugin_run_context *run) const
     add_contour_visits(plan, towers, m_forced_visit);
     RequestCollector collector;
     for (uint32_t idx = 0; idx < ctx->wipe_plugin_count; ++idx) {
-        throw_if_cancelled(run);
+        call.throw_if_cancelled();
         run_ctx_wipe_tower_wipe service = {};
         service.phase = C_WIPE_TOWER_EDIT;
         if (!ctx->call_wipe_plugin(ctx, idx, &service)) {
             // A stopped service has its cause retained by the step; only an ordinary refusal needs a manager error.
-            throw_if_cancelled(run);
+            call.throw_if_cancelled();
             throw std::runtime_error("Wipe service EDIT failed.");
         }
     }
     for (uint32_t idx = 0; idx < ctx->wipe_plugin_count; ++idx) {
-        throw_if_cancelled(run);
+        call.throw_if_cancelled();
         collector.plugin_index = idx;
         run_ctx_wipe_tower_wipe service = {};
         service.phase = C_WIPE_TOWER_COLLECT;
@@ -248,7 +276,7 @@ void WipeTowerManager::run_impl(const plugin_run_context *run) const
         service.report_request = &collect_request;
         if (!ctx->call_wipe_plugin(ctx, idx, &service)) {
             // A stopped service has its cause retained by the step; only an ordinary refusal needs a manager error.
-            throw_if_cancelled(run);
+            call.throw_if_cancelled();
             throw std::runtime_error("Wipe service COLLECT failed.");
         }
         if (collector.failure != nullptr)
@@ -312,7 +340,7 @@ void WipeTowerManager::run_impl(const plugin_run_context *run) const
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, c_vec2d> exits;
     // Dispatch in global plan order, not tower enumeration order; no source vector is mutated here.
     for (size_t r = 0; r < collector.requests.size(); ++r) {
-        throw_if_cancelled(run);
+        call.throw_if_cancelled();
         const CollectedRequest &collected = collector.requests[r];
         const c_wipe_tower_request &request = collected.request;
         const c_wipe_tower_anchor &anchor = request.has_incoming ? request.incoming : request.outgoing;
@@ -327,7 +355,7 @@ void WipeTowerManager::run_impl(const plugin_run_context *run) const
                 }
         if (reserved == nullptr)
             throw std::runtime_error("A wipe request has no owner tower layer.");
-        StoredExtrusionEntity outgoing(run->plugin_storage), incoming(run->plugin_storage);
+        StoredExtrusionEntity outgoing(call.storage()), incoming(call.storage());
         c_wipe_tower_band band = {};
         band.tower_catalog_id = tower.catalog_id;
         band.print_z = layer->print_z;
@@ -351,7 +379,7 @@ void WipeTowerManager::run_impl(const plugin_run_context *run) const
         service.exit = &exit;
         if (!ctx->call_wipe_plugin(ctx, collected.plugin_index, &service)) {
             // A stopped service has its cause retained by the step; only an ordinary refusal needs a manager error.
-            throw_if_cancelled(run);
+            call.throw_if_cancelled();
             throw std::runtime_error("Wipe service GENERATE failed.");
         }
         exits[visit] = exit;
@@ -367,7 +395,7 @@ void WipeTowerManager::run_impl(const plugin_run_context *run) const
                 insert_speed_command(outgoing.mutable_view(), OrderedLeafPosition::Before,
                     C_EXTRUSION_SPECIAL_COMMAND_SAVE_AND_RESET_SPEED_RATIO, 1.);
             else
-                append_visit_speed_command(run->plugin_storage,
+                append_visit_speed_command(call.storage(),
                     plan.group(request.incoming.group_idx).layer_group(request.incoming.layer_group_idx)
                         .tool_group(request.incoming.tool_group_idx),
                     C_EXTRUSION_SPECIAL_COMMAND_SAVE_AND_RESET_SPEED_RATIO, 1.);
@@ -387,14 +415,14 @@ void WipeTowerManager::run_impl(const plugin_run_context *run) const
     // a floating layer holds only its band and receives none.
     for (uint32_t t = 0; t < towers.size(); ++t)
         for (size_t l = 0; l < layouts[t].layers.size(); ++l) {
-            throw_if_cancelled(run);
+            call.throw_if_cancelled();
             if (layouts[t].layers[l].floating)
                 continue;
             const TowerLayer &candidate = candidates[t][layouts[t].layers[l].source_index];
             const c_wipe_tower_anchor anchor = maintenance_anchor(source, towers[t], candidate, collector.requests, t);
             const extruder_index_t tool = source.group(anchor.group_idx).layer_group(anchor.layer_group_idx).tool_group(anchor.tool_group_idx).extruder_id();
             parts.push_back({anchor, t, true, layouts[t].layers[l].print_z,
-                maintenance_root(run->plugin_storage, print, towers[t], layouts[t], l, tool)});
+                maintenance_root(call.storage(), print, towers[t], layouts[t], l, tool)});
         }
     std::stable_sort(parts.begin(), parts.end(), [](const GeneratedPart &left, const GeneratedPart &right) {
         const c_wipe_tower_anchor &a = left.anchor, &b = right.anchor;
@@ -402,7 +430,7 @@ void WipeTowerManager::run_impl(const plugin_run_context *run) const
                std::make_tuple(b.group_idx, b.layer_group_idx, b.tool_group_idx, b.extrusion_idx, !right.maintenance);
     });
     for (std::vector<GeneratedPart>::reverse_iterator it = parts.rbegin(); it != parts.rend(); ++it) {
-        throw_if_cancelled(run);
+        call.throw_if_cancelled();
         GeneratedPart &part = *it;
         const Tower &tower = towers[part.tower];
         transform_root(part.root.mutable_view(), Slic3r::Geometry::deg2rad(tower.footprint.rotation),

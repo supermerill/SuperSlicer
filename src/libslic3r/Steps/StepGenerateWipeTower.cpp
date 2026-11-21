@@ -1,7 +1,18 @@
 /*
-Whole-plan wipe dispatch. The host lends a priority-ordered service snapshot to
-each manager and keeps separate error and diagnostic contexts for each service.
+This step lets the selected manager add wipe roots to the whole printing plan.
+The host lends a priority-ordered service snapshot through the manager's
+pipeline session or legacy callbacks. Each service keeps its own legacy error
+and diagnostic context, bound to this Print. The host retains service failures
+until control returns from the manager, without throwing across the callback.
 Wipe roots are plan-owned synthetic geometry with fixed execution order.
+
+    run_step()
+        |-- Detail::run_pipeline_plugin() [finalize the session before propagating a stop]
+        |-- Plugin::setup(), setup_run(), run() [legacy manager, with null setup data]
+        |   Both paths lend call_wipe_plugin():
+        |       |-- Plugin::setup() [initialize each called service once]
+        |       `-- Plugin::setup_run(), run() [dispatch a borrowed phase payload]
+        `-- validate_post() [check origin and ordering after manager completion]
 */
 #include "StepGenerateWipeTower.hpp"
 
@@ -49,7 +60,9 @@ void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error);
 // Check synthetic provenance and execution flags, reporting the first path on failure.
 bool validate_post(const Print &print, std::string *error);
-// Run managers sequentially with run-scoped service state and throw on plugin or output failures.
+// Lend the Print and a service snapshot to the selected manager until its
+// pipeline session or legacy callbacks finish. The Print owns the output;
+// cancellation, plugin failures and malformed output throw.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 namespace {
@@ -64,13 +77,16 @@ struct WipeServiceState {
 struct WipeStepHostContext {
     Orchestrator &orchestrator;
     Print &print;
+    bool pipeline_manager;
     std::vector<std::unique_ptr<WipeServiceState>> services;
     std::exception_ptr failure;
 };
 
 // Inspect the borrowed tree recursively so wipe roles on descendants also require synthetic provenance.
 bool has_wipe_role(const ExtrusionEntity &entity);
-// Run an indexed borrowed service payload; preserve exceptions in the host and return zero on failure.
+// Initialize the indexed service with null data and lend it the phase payload.
+// Only EDIT gets a mutable plan. Retain exceptions and return zero on failure.
+// Stop a pipeline manager without another diagnostic.
 int32_t call_wipe_plugin(const run_ctx_generate_wipe_tower *ctx, uint32_t index,
                          run_ctx_wipe_tower_wipe *payload);
 
@@ -86,7 +102,6 @@ bool has_wipe_role(const ExtrusionEntity &entity)
     return false;
 }
 
-// Borrow an indexed phase payload, lend plan mutation only to EDIT, and initialize with null data; retain failures and return zero without transferring ownership.
 int32_t call_wipe_plugin(const run_ctx_generate_wipe_tower *ctx, const uint32_t index,
                          run_ctx_wipe_tower_wipe *payload)
 {
@@ -119,6 +134,11 @@ int32_t call_wipe_plugin(const run_ctx_generate_wipe_tower *ctx, const uint32_t 
         return 1;
     } catch (...) {
         host.failure = std::current_exception();
+        // A host exception can occur before any service reports an error.
+        // Stop the runner so the manager cannot finalize successfully or complete progress.
+        Orchestrator::RunContext *run = static_cast<Orchestrator::RunContext *>(service.host.run_context);
+        if (host.pipeline_manager && run != nullptr && !host.print.canceled() && !run->plugin_cancel_requested())
+            run->request_plugin_cancel_after_host_failure();
         return 0;
     }
 }
@@ -175,7 +195,6 @@ bool validate_post(const Print &print, std::string *error)
     return true;
 }
 
-// Borrow the Print, initialize managers with null data, and dispatch whole-plan runs with lent service state; output stays plan-owned and plugin or validation failures throw.
 void run_step(Orchestrator &orchestrator, Print &print)
 {
     Printing::PrintingPlan &plan = print.mutable_printing_plan();
@@ -186,7 +205,8 @@ void run_step(Orchestrator &orchestrator, Print &print)
         if (manager == nullptr)
             continue;
         last_plugin_id = manager->get_id();
-        WipeStepHostContext host { orchestrator, print, {}, nullptr };
+        const raw_pipeline_interface *table = manager->pipeline_interface();
+        WipeStepHostContext host { orchestrator, print, table != nullptr, {}, nullptr };
         for (Plugin *plugin : orchestrator.get_active_plugins_for_step(WIPE_TOWER_WIPE)) {
             std::unique_ptr<WipeServiceState> service = std::make_unique<WipeServiceState>();
             service->plugin = plugin;
@@ -200,6 +220,21 @@ void run_step(Orchestrator &orchestrator, Print &print)
         payload.host_context = &host;
         payload.wipe_plugin_count = static_cast<uint32_t>(host.services.size());
         payload.call_wipe_plugin = &call_wipe_plugin;
+
+        if (table != nullptr) {
+            try {
+                Detail::run_pipeline_plugin(orchestrator, print, STEP_WIPETOWER, *manager, *table, &payload);
+            } catch (const Detail::PluginStopped &) {
+                // The session is finalized. Prefer the retained service cause, but not over Print cancellation.
+                print.throw_if_canceled();
+                if (host.failure != nullptr)
+                    std::rethrow_exception(host.failure);
+                throw;
+            }
+            if (host.failure != nullptr)
+                std::rethrow_exception(host.failure);
+            continue;
+        }
 
         std::atomic_bool execution_error { false };
         plugin_host_context manager_host = Detail::prepare_guarded_plugin_host_context(

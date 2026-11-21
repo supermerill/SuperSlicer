@@ -72,6 +72,10 @@ the runner for that step rejects activation if the published table is
 invalid. Document the host
 requirement in the package changelog.
 
+`STEP_WIPETOWER` uses the pipeline runner with the existing
+`run_ctx_generate_wipe_tower` payload. This does not change the step version
+or the legacy dispatch of the `WIPE_TOWER_WIPE` services.
+
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The
 orchestrator 4.0 interface supplies versioned property registration and
