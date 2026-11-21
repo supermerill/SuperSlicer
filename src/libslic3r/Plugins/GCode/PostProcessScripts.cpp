@@ -5,13 +5,14 @@
 
 #include "PostProcessScripts.hpp"
 
+#include <cassert>
 #include <string>
 
 #include <boost/filesystem.hpp>
 #include <boost/log/trivial.hpp>
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/FilesystemTransaction.hpp"
 #include "libslic3r/GCode/PostProcessor.hpp"
 #include "libslic3r/libslic3r.h"
@@ -28,8 +29,6 @@ the host Reader consumes it. The viewer and the print statistics, which come fro
 that reading, therefore describe the post-processed text. The header, thumbnails
 and configuration block that an exporter adds later are not part of the file the
 scripts see.
-
-The normal execution flow is:
 
 The scripts never touch output_path itself: if one fails, the writer's file stays
 as it was and the step fails with the message of the script. The plugin does not
@@ -50,8 +49,11 @@ Operation notes:
 
 Representative direct calls (branches are not a timeline):
 
+    pipeline_setup() [return an empty session; no state is needed between calls]
+    pipeline_run()
+        `-- run_post_process()
     run_post_process()
-        |-- throw_if_cancelled()
+        |-- PluginCall::throw_if_cancelled()
         |-- Slic3r::run_post_process_scripts()
         `-- publish_processed_copy()
 */
@@ -68,8 +70,9 @@ const char *const k_dependencies[] = { k_writer_id, nullptr };
 // publication or restoration throws and so fails the step.
 void publish_processed_copy(const std::string &processed_path, const std::string &output_path);
 
-// Run the scripts on the file published by the writer, then publish the result.
-void run_post_process(const plugin_run_context &run_context, const run_ctx_generate_gcode &context);
+// Use the borrowed Print settings to run scripts on a copy of the writer's file.
+// Replace the file on success, do nothing without scripts, and propagate failure or cancellation.
+void run_post_process(PluginCall call, const run_ctx_generate_gcode &context);
 
 void publish_processed_copy(const std::string &processed_path, const std::string &output_path)
 {
@@ -88,10 +91,10 @@ void publish_processed_copy(const std::string &processed_path, const std::string
             Slic3r::format_filesystem_transaction_error(result));
 }
 
-void run_post_process(const plugin_run_context &run_context, const run_ctx_generate_gcode &context)
+void run_post_process(PluginCall call, const run_ctx_generate_gcode &context)
 {
-    throw_if_cancelled(&run_context);
-    if (context.print == nullptr || context.output_path == nullptr || context.output_path[0] == '\0')
+    call.throw_if_cancelled();
+    if (context.output_path[0] == '\0')
         throw Slic3r::RuntimeError("The post-processing plugin received an incomplete G-code context.");
 
     // Built-in plugins of the library read the host Print behind the handle, like the infill generator does.
@@ -103,10 +106,10 @@ void run_post_process(const plugin_run_context &run_context, const run_ctx_gener
 
     // The copy is handed to the transaction at once, so that no later check can leave it behind.
     publish_processed_copy(processed_path, output_path);
-    throw_if_cancelled(&run_context);
+    call.throw_if_cancelled();
 }
 
-class PostProcessScripts final : public PluginBase
+class PostProcessScripts final : public PluginPipeline<run_ctx_generate_gcode, EmptySession>
 {
 public:
     static PostProcessScripts &instance(orchestrator_handle *orchestrator)
@@ -115,7 +118,8 @@ public:
         return plugin;
     }
 
-    explicit PostProcessScripts(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Bind the provider to its host.
+    explicit PostProcessScripts(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return "gcode.post_process"; }
@@ -135,13 +139,18 @@ private:
         return 1;
     }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Assert the borrowed inputs and request one run with no saved state.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_generate_gcode &context) const override
     {
-        throw_if_cancelled(run_ctx);
-        const run_ctx_generate_gcode *context = plugin_ctx_as_generate_gcode(run_ctx);
-        if (context == nullptr)
-            throw Slic3r::RuntimeError("The post-processing plugin received the wrong step payload.");
-        run_post_process(*run_ctx, *context);
+        assert(context.print != nullptr && context.output_path != nullptr);
+        (void)context;
+        return std::make_unique<EmptySession>();
+    }
+
+    // Replace the writer's file if scripts are configured.
+    void pipeline_run(PluginCall call, run_ctx_generate_gcode &context, EmptySession &) const override
+    {
+        run_post_process(call, context);
     }
 };
 

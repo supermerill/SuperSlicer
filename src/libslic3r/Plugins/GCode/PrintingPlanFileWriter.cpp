@@ -5,6 +5,7 @@
 
 #include "PrintingPlanFileWriter.hpp"
 
+#include <cassert>
 #include <cstdint>
 #include <exception>
 #include <string>
@@ -17,7 +18,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode.h"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeFirmwareViews.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeWriterViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/FilesystemTransaction.hpp"
 #include "libslic3r/libslic3r.h"
@@ -34,8 +35,6 @@ chunks returned by the firmware session to one atomically published file. The
 plugin does not interpret extrusion geometry or assemble individual machine
 commands.
 
-The normal execution flow is:
-
 Every firmware result is written before the next firmware callback is called,
 because the returned string may be backed by state owned by the session. Empty
 groups and layers are still forwarded so firmware implementations can observe
@@ -45,7 +44,7 @@ guarantee. A cleanup warning after a successful commit is reported separately
 from an output-generation failure.
 
 Operation notes:
-- count all extrusion roots for progress reporting
+- count all extrusion roots in the execution session; report only changes in whole percent
 - validate the G-code context and output path
 - open a sibling temporary file
 - serialize the nested plan boundaries in order:
@@ -59,6 +58,12 @@ Operation notes:
 - remove the temporary file if serialization fails
 
 Representative direct calls (branches are not a timeline):
+
+    pipeline_setup()
+        `-- count_plan_extrusions()
+
+    pipeline_run()
+        `-- write_plan_file()
 
     write_plan_file()
         |-- serialize_plan()
@@ -79,48 +84,49 @@ namespace {
 
 const char *const k_no_dependencies[] = { nullptr };
 
-// Count the ordered work units once so progress stays stable while chunks are
-// produced sequentially.
-uint32_t count_plan_extrusions(const ConstPrintingPlan &plan,
-                               const plugin_run_context *run_context);
+// Count ordered extrusion roots without modifying the borrowed plan.
+// Throw PluginCancelled if the execution is cancelled while counting.
+uint32_t count_plan_extrusions(const ConstPrintingPlan &plan, PluginCall call);
 
 // Append one borrowed firmware result before another firmware callback can
-// invalidate its storage.
+// invalidate its storage. Skip empty results and throw on cancellation or stream failure.
 void write_firmware_chunk(boost::nowide::ofstream &stream,
-                          const plugin_run_context *run_context,
+                          PluginCall call,
                           std::string_view chunk);
 
 // Traverse every plan boundary in strict nesting order and forward it to the
-// stateful firmware session.
+// stateful firmware session. Append the borrowed results to the output stream
+// and update the execution's counts; propagate cancellation and write errors.
 void serialize_plan(boost::nowide::ofstream &stream,
-                    const plugin_run_context *run_context,
+                    PluginCall call,
                     const Print &print,
                     const ConstPrintingPlan &plan,
                     const GCodeFirmwareView &firmware,
-                    PluginProgress &progress);
+                    PluginCallProgress &progress);
 
 // Replace the final output only after the staging stream is fully closed.
 void publish_output_file(const boost::filesystem::path &temporary_path,
                          const boost::filesystem::path &final_path);
 
-// Own the complete staging, serialization, stream validation, and publication
-// lifecycle for one STEP_GCODE run.
-void write_plan_file(const plugin_run_context &run_context,
+// Stage the borrowed plan at a sibling of the destination, using the borrowed
+// firmware session. Replace the destination and publish the Reader path only
+// after writing succeeds. Attempt to remove the staging file if writing,
+// closing or publication fails after the stream is opened.
+void write_plan_file(PluginCall call,
                      const run_ctx_generate_gcode &context,
-                     PluginProgress &progress);
+                     PluginCallProgress &progress);
 
-uint32_t count_plan_extrusions(const ConstPrintingPlan &plan,
-                               const plugin_run_context *run_context)
+uint32_t count_plan_extrusions(const ConstPrintingPlan &plan, PluginCall call)
 {
     uint32_t count = 0;
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        throw_if_cancelled(run_context);
+        call.throw_if_cancelled();
         const ConstPrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
-            throw_if_cancelled(run_context);
+            call.throw_if_cancelled();
             const ConstPrintingLayerGroup layer = group.layer_group(layer_idx);
             for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
-                throw_if_cancelled(run_context);
+                call.throw_if_cancelled();
                 count += layer.tool_group(tool_idx).extrusion_count();
             }
         }
@@ -129,10 +135,10 @@ uint32_t count_plan_extrusions(const ConstPrintingPlan &plan,
 }
 
 void write_firmware_chunk(boost::nowide::ofstream &stream,
-                          const plugin_run_context *run_context,
+                          PluginCall call,
                           std::string_view chunk)
 {
-    throw_if_cancelled(run_context);
+    call.throw_if_cancelled();
     if (chunk.empty())
         return;
 
@@ -142,15 +148,14 @@ void write_firmware_chunk(boost::nowide::ofstream &stream,
 }
 
 void serialize_plan(boost::nowide::ofstream &stream,
-                    const plugin_run_context *run_context,
+                    PluginCall call,
                     const Print &print,
                     const ConstPrintingPlan &plan,
                     const GCodeFirmwareView &firmware,
-                    PluginProgress &progress)
+                    PluginCallProgress &progress)
 {
-    throw_if_cancelled(run_context);
-    throw_if_cancelled(run_context);
-    write_firmware_chunk(stream, run_context, firmware.begin_print(print, plan));
+    call.throw_if_cancelled();
+    write_firmware_chunk(stream, call, firmware.begin_print(print, plan));
     const ConstPrintingScopeEvents plan_events = plan.events();
     // begin_print consumes the plan before-events as part of its preamble.
 
@@ -158,77 +163,78 @@ void serialize_plan(boost::nowide::ofstream &stream,
     // groups and layers are still observable because a firmware may need their
     // boundaries even when they contain no extrusion.
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        throw_if_cancelled(run_context);
+        call.throw_if_cancelled();
         const ConstPrintingGroup group = plan.group(group_idx);
-        throw_if_cancelled(run_context);
-        write_firmware_chunk(stream, run_context, firmware.begin_group(group));
+        call.throw_if_cancelled();
+        write_firmware_chunk(stream, call, firmware.begin_group(group));
         const ConstPrintingScopeEvents group_events = group.events();
         if (group_events.has_before()) {
-            throw_if_cancelled(run_context);
-            write_firmware_chunk(stream, run_context, firmware.write_event(group_events.before()));
+            call.throw_if_cancelled();
+            write_firmware_chunk(stream, call, firmware.write_event(group_events.before()));
         }
 
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
-            throw_if_cancelled(run_context);
+            call.throw_if_cancelled();
             const ConstPrintingLayerGroup layer = group.layer_group(layer_idx);
-            throw_if_cancelled(run_context);
-            write_firmware_chunk(stream, run_context, firmware.begin_layer(layer));
+            call.throw_if_cancelled();
+            write_firmware_chunk(stream, call, firmware.begin_layer(layer));
             const ConstPrintingScopeEvents layer_events = layer.events();
             if (layer_events.has_before()) {
-                throw_if_cancelled(run_context);
-                write_firmware_chunk(stream, run_context, firmware.write_event(layer_events.before()));
+                call.throw_if_cancelled();
+                write_firmware_chunk(stream, call, firmware.write_event(layer_events.before()));
             }
 
             for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
-                throw_if_cancelled(run_context);
+                call.throw_if_cancelled();
                 const ConstPrintingToolGroup tool_group = layer.tool_group(tool_idx);
-                throw_if_cancelled(run_context);
-                write_firmware_chunk(stream, run_context, firmware.begin_tool_group(tool_group));
+                call.throw_if_cancelled();
+                write_firmware_chunk(stream, call, firmware.begin_tool_group(tool_group));
                 const ConstPrintingScopeEvents tool_events = tool_group.events();
                 if (tool_events.has_before()) {
-                    throw_if_cancelled(run_context);
-                    write_firmware_chunk(stream, run_context, firmware.write_event(tool_events.before()));
+                    call.throw_if_cancelled();
+                    write_firmware_chunk(stream, call, firmware.write_event(tool_events.before()));
                 }
 
                 for (uint32_t extrusion_idx = 0;
                      extrusion_idx < tool_group.extrusion_count();
                      ++extrusion_idx) {
-                    throw_if_cancelled(run_context);
+                    call.throw_if_cancelled();
                     const ConstPrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
-                    write_firmware_chunk(stream, run_context, firmware.write_extrusion(extrusion));
+                    write_firmware_chunk(stream, call, firmware.write_extrusion(extrusion));
+                    // The traversal visits exactly the roots counted during setup.
                     progress.increment();
                 }
 
                 if (tool_events.has_after()) {
-                    throw_if_cancelled(run_context);
-                    write_firmware_chunk(stream, run_context, firmware.write_event(tool_events.after()));
+                    call.throw_if_cancelled();
+                    write_firmware_chunk(stream, call, firmware.write_event(tool_events.after()));
                 }
-                throw_if_cancelled(run_context);
-                write_firmware_chunk(stream, run_context, firmware.end_tool_group());
+                call.throw_if_cancelled();
+                write_firmware_chunk(stream, call, firmware.end_tool_group());
             }
 
             if (layer_events.has_after()) {
-                throw_if_cancelled(run_context);
-                write_firmware_chunk(stream, run_context, firmware.write_event(layer_events.after()));
+                call.throw_if_cancelled();
+                write_firmware_chunk(stream, call, firmware.write_event(layer_events.after()));
             }
-            throw_if_cancelled(run_context);
-            write_firmware_chunk(stream, run_context, firmware.end_layer());
+            call.throw_if_cancelled();
+            write_firmware_chunk(stream, call, firmware.end_layer());
         }
 
         if (group_events.has_after()) {
-            throw_if_cancelled(run_context);
-            write_firmware_chunk(stream, run_context, firmware.write_event(group_events.after()));
+            call.throw_if_cancelled();
+            write_firmware_chunk(stream, call, firmware.write_event(group_events.after()));
         }
-        throw_if_cancelled(run_context);
-        write_firmware_chunk(stream, run_context, firmware.end_group());
+        call.throw_if_cancelled();
+        write_firmware_chunk(stream, call, firmware.end_group());
     }
 
     if (plan_events.has_after()) {
-        throw_if_cancelled(run_context);
-        write_firmware_chunk(stream, run_context, firmware.write_event(plan_events.after()));
+        call.throw_if_cancelled();
+        write_firmware_chunk(stream, call, firmware.write_event(plan_events.after()));
     }
-    throw_if_cancelled(run_context);
-    write_firmware_chunk(stream, run_context, firmware.end_print());
+    call.throw_if_cancelled();
+    write_firmware_chunk(stream, call, firmware.end_print());
 }
 
 void publish_output_file(const boost::filesystem::path &temporary_path,
@@ -251,13 +257,12 @@ void publish_output_file(const boost::filesystem::path &temporary_path,
             Slic3r::format_filesystem_transaction_error(result));
 }
 
-void write_plan_file(const plugin_run_context &run_context,
+void write_plan_file(PluginCall call,
                      const run_ctx_generate_gcode &context,
-                     PluginProgress &progress)
+                     PluginCallProgress &progress)
 {
-    throw_if_cancelled(&run_context);
-    if (context.print == nullptr || context.plan == nullptr || context.firmware == nullptr ||
-        context.output_path == nullptr || context.output_path[0] == '\0')
+    call.throw_if_cancelled();
+    if (context.output_path[0] == '\0')
         throw Slic3r::RuntimeError("PrintingPlan file writer received an incomplete G-code context.");
 
     const boost::filesystem::path final_path(context.output_path);
@@ -276,7 +281,7 @@ void write_plan_file(const plugin_run_context &run_context,
         const Print print(context.print);
         const ConstPrintingPlan plan(context.plan);
         const GCodeFirmwareView firmware(context.firmware);
-        serialize_plan(stream, &run_context, print, plan, firmware, progress);
+        serialize_plan(stream, call, print, plan, firmware, progress);
 
         // Individual writes may succeed while the operating system reports a
         // delayed error during flush or close. Validate both before publishing
@@ -288,7 +293,7 @@ void write_plan_file(const plugin_run_context &run_context,
         if (!stream)
             throw Slic3r::RuntimeError("Failed while closing the temporary G-code output file.");
 
-        throw_if_cancelled(&run_context);
+        call.throw_if_cancelled();
         publish_output_file(temporary_path, final_path);
         // The final text is now closed and atomically visible. Publish it only
         // after that point so the host Reader never observes partial output.
@@ -304,7 +309,7 @@ void write_plan_file(const plugin_run_context &run_context,
     }
 }
 
-class PrintingPlanFileWriter final : public PluginBase
+class PrintingPlanFileWriter final : public PluginPipeline<run_ctx_generate_gcode, PluginCallProgress>
 {
 public:
     static PrintingPlanFileWriter &instance(orchestrator_handle *orchestrator)
@@ -313,7 +318,8 @@ public:
         return plugin;
     }
 
-    explicit PrintingPlanFileWriter(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Bind the provider to its host.
+    explicit PrintingPlanFileWriter(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return "gcode.printing_plan_file_writer"; }
@@ -327,26 +333,22 @@ private:
     // Priority 0 runs before plugins with a higher value; a plugin with a lower value
     // runs before this writer, before any fresh file exists.
     int32_t priority_impl() const noexcept override { return 0; }
-    const char *progress_message_format_impl() const noexcept override
+    // Count the plan's extrusion roots for this execution without retaining the borrowed plan.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, run_ctx_generate_gcode &context) const override
     {
-        return "Writing G-code: %u / %u extrusions";
+        call.throw_if_cancelled();
+        assert(context.print != nullptr && context.plan != nullptr && context.firmware != nullptr &&
+               context.output_path != nullptr);
+        std::unique_ptr<PluginCallProgress> progress = std::make_unique<PluginCallProgress>(call);
+        progress->set_phase_format(PluginCallProgress::DefaultPhase, "Writing G-code: %u / %u extrusions");
+        progress->add_max(count_plan_extrusions(ConstPrintingPlan(context.plan), call));
+        return progress;
     }
 
-    void setup_run_impl(const plugin_run_context *run_ctx) const override
+    // Serialize and publish the G-code using the execution's progress counts.
+    void pipeline_run(PluginCall call, run_ctx_generate_gcode &context, PluginCallProgress &progress) const override
     {
-        throw_if_cancelled(run_ctx);
-        const run_ctx_generate_gcode *context = plugin_ctx_as_generate_gcode(run_ctx);
-        if (context != nullptr && context->plan != nullptr)
-            progress().add_max(count_plan_extrusions(ConstPrintingPlan(context->plan), run_ctx));
-    }
-
-    void run_impl(const plugin_run_context *run_ctx) const override
-    {
-        throw_if_cancelled(run_ctx);
-        const run_ctx_generate_gcode *context = plugin_ctx_as_generate_gcode(run_ctx);
-        if (context == nullptr)
-            throw Slic3r::RuntimeError("PrintingPlan file writer received the wrong step payload.");
-        write_plan_file(*run_ctx, *context, progress());
+        write_plan_file(call, context, progress);
     }
 };
 

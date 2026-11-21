@@ -392,12 +392,17 @@ std::string export_with_firmware(Print &print, const std::string &firmware_id)
     }
 }
 
+// Lend the plan and supplied firmware to the writer in a Print run scope.
+// Check the published Reader path on success and let writer failures propagate.
+void run_file_writer_with_firmware(Print &print,
+                                   const boost::filesystem::path &output_path,
+                                   const raw_gcode_firmware_instance &firmware);
+
 void run_file_writer_with_firmware(Print &print,
                                    const boost::filesystem::path &output_path,
                                    const raw_gcode_firmware_instance &firmware)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
-    orchestrator.reset_plugin_cancel();
     Plugin *writer = orchestrator.get_plugin("gcode.printing_plan_file_writer");
     REQUIRE(writer != nullptr);
 
@@ -418,20 +423,7 @@ void run_file_writer_with_firmware(Print &print,
         *static_cast<std::string *>(context) = path;
         return 1;
     };
-    plugin_host_context host_context =
-        orchestrator.prepare_plugin_host_context(STEP_GCODE, writer, &print);
-    plugin_run_context run_context =
-        orchestrator.prepare_plugin_run_context(STEP_GCODE, writer, &host_context);
-    run_context.data = &payload;
-
-    writer->setup(run_context, 1);
-    writer->setup_run(run_context);
-    writer->run(run_context);
-    if (run_context.is_cancelled != nullptr &&
-        run_context.is_cancelled(run_context.host_context)) {
-        orchestrator.reset_plugin_cancel();
-        throw RuntimeError("Direct PrintingPlan writer test failed.");
-    }
+    Plugins::run_pipeline_plugin(orchestrator, print, STEP_GCODE, *writer, &payload);
     REQUIRE(published_reader_source == output_path_string);
 }
 

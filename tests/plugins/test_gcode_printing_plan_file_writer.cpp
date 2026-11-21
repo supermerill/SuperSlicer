@@ -28,6 +28,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/DefaultGCodeFirmwareSession.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeFirmwareViews.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeScriptProcessorViews.hpp"
@@ -907,6 +908,51 @@ TEST_CASE("PrintingPlan scripts cannot replace a previously published file",
     CHECK_FALSE(boost::filesystem::exists(output_path.string() + ".tmp"));
     remove_output_pair(output_path);
 }
+// Observe the writer's secondary notifications while firmware serializes two tool groups.
+TEST_CASE("PrintingPlan file writer reports each extrusion percentage once",
+          "[plugins][gcode][firmware][step-gcode-pipeline]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    FirmwareRecorder recorder;
+    FirmwareInstanceOwner firmware(slic3r_api::make_gcode_firmware_instance(
+        std::make_unique<RecordingFirmwareSession>(recorder)));
+
+    std::vector<PrintBase::SlicingStatus> updates;
+    Print print;
+    print.set_status_callback([&updates](const PrintBase::SlicingStatus &status) {
+        if ((status.flags & PrintBase::SlicingStatus::SECONDARY_STATE) != 0 &&
+            status.main_text.rfind("Writing G-code: ", 0) == 0)
+            updates.push_back(status);
+    });
+    PrintingPlan &plan = print.mutable_printing_plan();
+    plan.groups.emplace_back();
+    plan.groups.front().layers.emplace_back();
+    PrintingLayerGroup &layer = plan.groups.front().layers.front();
+    for (const unsigned count : {103u, 98u}) {
+        layer.tool_groups.emplace_back();
+        for (unsigned index = 0; index < count; ++index)
+            append_empty_extrusion(layer.tool_groups.back());
+    }
+
+    const boost::filesystem::path output_path = temporary_gcode_path();
+    remove_output_pair(output_path);
+    try {
+        run_file_writer_with_firmware(print, output_path, firmware.instance());
+    } catch (...) {
+        remove_output_pair(output_path);
+        throw;
+    }
+    remove_output_pair(output_path);
+
+    REQUIRE(updates.size() == 101);
+    for (int percent = 0; percent <= 100; ++percent) {
+        CAPTURE(percent);
+        CHECK(updates[percent].percent == percent);
+        CHECK(updates[percent].main_text.find(" / 201 extrusions") != std::string::npos);
+    }
+    CHECK(updates.back().main_text == "Writing G-code: 201 / 201 extrusions");
+}
+
 TEST_CASE("Firmware exceptions prevent final output publication", "[plugins][gcode][firmware]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -1043,11 +1089,51 @@ struct ExtrusionEditProbeState : StepProbeState
 };
 
 StepGcodeModifierState g_step_gcode_modifier;
-ExtrusionEditProbeState g_extrusion_edit_probe_first("test.step_gcode.edit_probe.first", 1000);
-ExtrusionEditProbeState g_extrusion_edit_probe_second("test.step_gcode.edit_probe.second", 1001);
 
 // Text appended by the modifier: an absolute movement the Reader turns into a move.
 const char *const k_step_gcode_modifier_line = "G1 X10 Y10 F1000\n";
+
+// Observe a successful pipeline session after the legacy modifier has run.
+class PipelineGcodeProbe final :
+    public slic3r_api::PluginPipeline<run_ctx_generate_gcode, slic3r_api::EmptySession>
+{
+public:
+    static constexpr const char *id = "test.step_gcode.pipeline";
+    mutable raw_pipeline_status status = RAW_PIPELINE_CANCELLED;
+
+    // Bind the probe to the host that registers it.
+    explicit PipelineGcodeProbe(orchestrator_handle *host) : PluginPipeline(host) {}
+
+private:
+    // Identify the probe.
+    const char *id_impl() const noexcept override { return id; }
+    // Select the G-code generation step.
+    slicing_step_t step_impl() const noexcept override { return STEP_GCODE; }
+    // Declare no dependencies.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Run after the legacy modifier.
+    int32_t priority_impl() const noexcept override { return 101; }
+    // Request one execution without saving any of the borrowed inputs.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, run_ctx_generate_gcode &) const override
+    {
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Check that the legacy modifier already appended its movement.
+    void pipeline_run(slic3r_api::PluginCall, run_ctx_generate_gcode &payload, slic3r_api::EmptySession &) const override
+    {
+        REQUIRE(payload.output_path != nullptr);
+        REQUIRE(read_text_file(payload.output_path).find(k_step_gcode_modifier_line) != std::string::npos);
+    }
+    // Record the result before the runner releases the session.
+    void pipeline_finalize(slic3r_api::PluginCall, run_ctx_generate_gcode &, slic3r_api::EmptySession &,
+                           raw_pipeline_status outcome) const override
+    {
+        status = outcome;
+    }
+};
+
+ExtrusionEditProbeState g_extrusion_edit_probe_first("test.step_gcode.edit_probe.first", 1000);
+ExtrusionEditProbeState g_extrusion_edit_probe_second("test.step_gcode.edit_probe.second", 1001);
 
 using ProbeRunFn = void (*)(void *, const plugin_run_context *);
 
@@ -1190,6 +1276,57 @@ std::string export_gcode_error(Print &print, const boost::filesystem::path &path
 }
 
 } // namespace
+
+// Exercise writer -> legacy modifier -> pipeline probe with active progress.
+TEST_CASE("STEP_GCODE completes interleaved pipeline and legacy plugins",
+          "[plugins][gcode][step-gcode-pipeline]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    register_step_gcode_modifier();
+    static PipelineGcodeProbe probe(host.handle());
+    static const bool registered = host.register_plugin(probe.c_instance());
+    REQUIRE(registered);
+    const ScopedPluginActivation pipeline(host, PipelineGcodeProbe::id);
+    const ScopedPluginActivation legacy(host, g_step_gcode_modifier.id);
+    probe.status = RAW_PIPELINE_CANCELLED;
+    g_step_gcode_modifier.mode = StepGcodeModifierMode::Append;
+    g_step_gcode_modifier.run_count = 0;
+    g_step_gcode_modifier.file_existed = false;
+
+    Print print;
+    prepare_pending_step_gcode_print(print);
+    std::vector<std::string> ids;
+    for (const Plugin *plugin : Steps::selected_or_active_plugins_for_step(host, STEP_GCODE, &print.full_print_config()))
+        ids.push_back(plugin->get_id());
+    print.set_running_step(STEP_GCODE);
+    print.pipeline_progress().initialize({{STEP_GCODE, ids}});
+    print.pipeline_progress().begin_step(STEP_GCODE, "G-code generation");
+    const boost::filesystem::path path = temporary_gcode_path();
+    remove_output_pair(path);
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, host, print, path.string()));
+    CHECK(probe.status == RAW_PIPELINE_SUCCESS);
+    CHECK(g_step_gcode_modifier.run_count.load() == 1);
+    CHECK(g_step_gcode_modifier.file_existed.load());
+    CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_GCODE));
+    remove_output_pair(path);
+}
+
+// Both shipped G-code generation plugins publish a pipeline table and no legacy lifecycle.
+TEST_CASE("Shipped G-code generation plugins publish pipeline tables",
+          "[plugins][gcode][step-gcode-pipeline]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    for (const char *id : {"gcode.printing_plan_file_writer", "gcode.post_process"}) {
+        CAPTURE(id);
+        const ScopedPluginActivation active(host, id);
+        const Plugin *plugin = host.get_plugin(id);
+        REQUIRE(plugin != nullptr);
+        CHECK(plugin->pipeline_interface() != nullptr);
+        CHECK_FALSE(plugin->has_legacy_lifecycle());
+    }
+}
 
 TEST_CASE("STEP_GCODE plugins run by priority and the Reader sees the modified file",
           "[plugins][gcode][step-gcode]")

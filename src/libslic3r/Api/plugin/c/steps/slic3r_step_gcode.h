@@ -17,7 +17,10 @@ extern "C" {
 #endif
 
 /*
-Payload for STEP_GCODE.
+Payload for STEP_GCODE. The host passes run_ctx_generate_gcode to pipeline
+setup and run. For plugins without a pipeline table it is borrowed through
+plugin_run_context::data instead. All borrowed fields remain valid through
+finalization of the pipeline session.
 
 The selected STEP_GCODE plugins (one per exclusive group) run one after the
 other, by increasing priority, with the same payload and the same firmware
@@ -34,8 +37,8 @@ validated. The file already published stays in place and only a later
 successful attempt replaces it.
 
 The host computes the final path from the print settings before the plugins
-run, then passes it here as a borrowed UTF-8 string. The string is valid only
-during the current plugin run.
+run, then passes it here as a borrowed UTF-8 string. Do not retain the path or
+any other borrowed field after the plugin's execution ends.
 
 The final plan is read-only at this boundary. All ordering and plan editing
 finishes before the writer runs. The source Print remains the context for

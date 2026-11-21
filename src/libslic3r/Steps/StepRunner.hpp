@@ -45,9 +45,9 @@ skip advances progress, after the session and its execution storage are gone.
 For a legacy plugin that works once on an entire print, call
 run_single_run_plugin(orchestrator, print, step, plugin, &payload).
 Use it for chains whose three phases share one payload and whose progress
-advances immediately after each successful plugin. STEP_GCODE does not use it
-because it completes plugins after publishing plan facts. STEP_WIPETOWER
-selects a manager instead of running a chain.
+advances immediately after each successful plugin. STEP_GCODE completes each
+plugin before publishing plan facts. STEP_WIPETOWER selects a manager instead
+of running a chain.
 
 Operation notes:
 - run_object_step_plugin

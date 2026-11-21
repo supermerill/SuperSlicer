@@ -46,11 +46,13 @@ built-in writer (priority 0) creates and publishes that file; plugins of higher
 priority may then modify it before the host Reader consumes it.
 
 The first plugin error or cancellation aborts the step, which is not marked as
-done; the next attempt rebuilds the file. Progress units are recorded only after
-every plugin succeeded, and a failure of the step resets the whole progress table,
-so the next attempt starts from a fresh one. The Reader pass that follows this step
-is a further host progress unit (k_gcode_read_progress_unit), completed by the
-pipeline after the read.
+done; the next attempt rebuilds the file. Both runners complete each plugin's
+progress unit immediately after its successful execution, before the host
+publishes the plan facts. This keeps progress in execution order even when
+plugins with and without pipeline tables are interleaved. The pipeline driver
+(run_step_if_requested) resets the whole progress table if the step fails.
+The driver also completes the final Reader unit (k_gcode_read_progress_unit)
+after reading the file, or without reading if no Reader result was requested.
 
 Before crossing that plugin boundary, the step validates the process speed of
 every geometric leaf and explicit E-only extrusion command, including those in
@@ -72,14 +74,19 @@ Representative direct calls (branches are not a timeline):
 
     run_step()
         |-- validate_pre() [movement diagnostics, then canonical storage in Debug]
-        |-- create_firmware_session()
-        |-- Detail::prepare_guarded_plugin_host_context()
-        |-- plugin->setup()
-        |-- plugin->setup_run()
-        `-- plugin->run()
+        |-- create_firmware_session() [call the selected GCODE_FIRMWARE plugin's legacy callbacks]
+        |-- GCodeReaderService::validated_reader_id() [check the firmware's Reader choice]
+        |-- Detail::run_pipeline_plugin() [run and finalize one session, then complete its unit]
+        |-- Detail::run_single_run_plugin() [call setup, setup_run and run, then complete the unit]
+        `-- publish_plan_facts() [populate Print statistics from the plan]
 */
 
 namespace Slic3r::Steps::StepGenerateGcode {
+
+// Validate the plan before touching the output path, then lend it and one
+// firmware session in run_ctx_generate_gcode to each selected plugin in
+// priority order. Return the Reader ID; propagate errors and cancellation.
+std::string run_step(Orchestrator &orchestrator, Print &print, const std::string &path);
 
 // Copy producer, firmware and thumbnail selection rules into the borrowed host; thumbnails are encoded only during export.
 // Firmware and declared writer groups show their selectors even with one provider.
@@ -1164,11 +1171,6 @@ bool validate_post(const Print &, std::string *)
     return true;
 }
 
-// Validate the plan, build the firmware session and the Reader association once,
-// then run every selected STEP_GCODE plugin in priority order on one payload.
-// Returns the Reader plugin ID chosen by the firmware. Any validation, plugin
-// error or cancellation throws; no plugin is then recorded as completed. The host
-// Reader unit is not completed here: the pipeline does it after the read.
 std::string run_step(Orchestrator &orchestrator, Print &print, const std::string &path)
 {
     if (path.empty())
@@ -1216,27 +1218,12 @@ std::string run_step(Orchestrator &orchestrator, Print &print, const std::string
     for (Plugin *plugin : plugins) {
         if (plugin == nullptr)
             continue;
-
-        std::atomic_bool execution_error { false };
-        plugin_host_context host_context =
-            Detail::prepare_guarded_plugin_host_context(orchestrator, STEP_GCODE, *plugin, print, execution_error);
-        plugin_run_context run_context = orchestrator.prepare_plugin_run_context(STEP_GCODE, plugin, &host_context);
-        run_context.data = &payload;
-
-        plugin->setup(run_context, 1);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_GCODE, *plugin, execution_error, "setup");
-        plugin->setup_run(run_context);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_GCODE, *plugin, execution_error, "setup_run");
-        plugin->run(run_context);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_GCODE, *plugin, execution_error, "run");
+        if (const raw_pipeline_interface *table = plugin->pipeline_interface())
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_GCODE, *plugin, *table, &payload);
+        else
+            Detail::run_single_run_plugin(orchestrator, print, STEP_GCODE, *plugin, &payload);
     }
-    // Everything that can still fail runs before the progress units are recorded;
-    // the units are then marked in plan order. A failure of the step resets the whole
-    // progress table (see run_step_if_requested), so no unit stays half consumed.
     publish_plan_facts(print);
-    for (const Plugin *plugin : plugins)
-        if (plugin != nullptr)
-            print.pipeline_progress().complete_plugin(STEP_GCODE, plugin->get_id());
     return reader_plugin_id;
 }
 
