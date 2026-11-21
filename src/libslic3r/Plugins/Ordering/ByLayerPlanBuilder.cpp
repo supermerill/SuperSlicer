@@ -13,15 +13,16 @@
 #include <vector>
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 
 /*
 ByLayerPlanBuilder creates the initial mutable PrintingPlan for the ordering chain
 from read-only Print views and PlanBuilderCommon helpers. Each printable role
-bucket is cloned and shifted to its instance placement; later orderers own and
-edit those clones without changing the sliced source geometry.
+bucket is cloned and shifted to its instance placement. The plan owns those
+clones; later orderers edit them without taking ownership or changing the
+sliced source geometry. The ordering runner creates an empty session; the
+builder keeps no data between calls.
 
 One PrintingGroup contains the whole print. Its layer groups are keyed by scaled
 print_z and their tool groups by extruder ID; each extrusion owns a cloned role
@@ -33,7 +34,7 @@ STEP_ORDERING rather than calling native plan builders.
 
 Representative direct calls (branches are not a timeline):
 
-    build_plan_by_layer()
+    pipeline_run() -> build_plan_by_layer()
         |-- append_by_layer_object_layers() -> clone object layers at instance placements
         |       `-- append_layer_instance_extrusions()
         |               `-- layer_instance_projections() -> validate owners and choose shifts
@@ -64,30 +65,30 @@ owns new roots; cancellation, invalid-owner and allocation failures propagate.
 void build_plan_by_layer(
     const Print &print,
     PrintingPlan &plan,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 void build_plan_by_layer(
     const Print &print,
     PrintingPlan &plan,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     /* Cancellation before clear prevents discarding a previously valid plan. */
     plan.clear();
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     PrintingGroup group = plan.append_group();
     if (!group.valid())
         return;
 
     std::map<coord_t, uint32_t> layer_index_by_print_z;
-    append_by_layer_object_layers(print, plan, group, layer_index_by_print_z, run_ctx);
+    append_by_layer_object_layers(print, plan, group, layer_index_by_print_z, call);
 
     append_print_auxiliary_layers_to_group(
-        print, plan, group, layer_index_by_print_z, run_ctx);
-    sort_layer_groups_by_print_z(group, run_ctx);
+        print, plan, group, layer_index_by_print_z, call);
+    sort_layer_groups_by_print_z(group, call);
 }
 
-class ByLayerPlanBuilder : public PluginBase
+class ByLayerPlanBuilder : public PluginPipeline<run_ctx_extrusion_ordering, EmptySession>
 {
 public:
     // Borrow the permanent builder associated with the application orchestrator; initialization failures propagate.
@@ -98,7 +99,7 @@ public:
     }
 
     // Bind the borrowed orchestrator without changing print data.
-    explicit ByLayerPlanBuilder(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit ByLayerPlanBuilder(orchestrator_handle *orch) : PluginPipeline(orch) {}
 
 private:
     // Return the permanent provider id without changing state or transferring ownership.
@@ -116,24 +117,24 @@ private:
     // Prefer this builder by default without changing its execution order or application state.
     int32_t exclusive_group_priority_impl() const noexcept override { return 0; }
 
-    // Replace the plan with owned by-layer geometry; cancellation and invalid source failures propagate.
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Allocate a session without retaining any print data.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_ordering &) const override
     {
-        const run_ctx_extrusion_ordering *ctx = plugin_ctx_as_extrusion_ordering(run_ctx);
-        assert(ctx != nullptr);
-        assert(ctx->print != nullptr);
-        assert(ctx->plan != nullptr);
-        if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr)
-            return;
+        return std::make_unique<EmptySession>();
+    }
 
-        throw_if_cancelled(run_ctx);
-        PrintingPlan plan(ctx->plan);
-        const Print print(ctx->print);
+    // Replace the plan with owned by-layer geometry; cancellation and invalid source failures propagate.
+    void pipeline_run(PluginCall call, run_ctx_extrusion_ordering &payload, EmptySession &) const override
+    {
+        assert(payload.print != nullptr && payload.plan != nullptr);
+        call.throw_if_cancelled();
+        PrintingPlan plan(payload.plan);
+        const Print print(payload.print);
         /*
         The builder is the only default ordering plugin that clears the plan.
         Later plugins must preserve the plan and only reorder or annotate it.
         */
-        build_plan_by_layer(print, plan, run_ctx);
+        build_plan_by_layer(print, plan, call);
     }
 };
 

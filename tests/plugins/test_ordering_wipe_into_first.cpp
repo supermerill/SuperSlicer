@@ -137,26 +137,23 @@ void classify_infill_children(const ExtrusionEntity &root, size_t &sparse, size_
     }
 }
 
-// Invoke only the registered wipe-into-first ordering plugin on the plan owned by print, with
-// invocation-local error tracking; callback failures and cancellation fail the test.
+// Run the registered provider on this Print's plan. A missing provider fails
+// REQUIRE; a stop from the runner fails the test.
+void run_wipe_into_first(Print &print);
+
 void run_wipe_into_first(Print &print)
 {
     Orchestrator &host = Orchestrator::instance();
     Plugin *plugin = host.get_plugin(plugin_id);
     REQUIRE(plugin != nullptr);
-    host.reset_plugin_cancel();
-    plugin_host_context context = host.prepare_plugin_host_context(STEP_ORDERING, plugin, &print);
-    std::atomic_bool error{false};
-    context.execution_error = &error;
-    plugin_run_context run = host.prepare_plugin_run_context(STEP_ORDERING, plugin, &context);
     run_ctx_extrusion_ordering payload = {};
     payload.print = reinterpret_cast<const print_handle *>(&print);
     payload.plan = reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan());
-    run.data = &payload;
-    plugin->setup(run, 1);
-    plugin->setup_run(run);
-    plugin->run(run);
-    REQUIRE_FALSE(error.load());
+    // This direct invocation is not part of the earlier slicing progress plan.
+    print.pipeline_progress().initialize({{STEP_ORDERING, {plugin->get_id()}}});
+    REQUIRE_NOTHROW(Test::Plugins::run_pipeline_plugin(host, print, STEP_ORDERING, *plugin, &payload));
+    print.pipeline_progress().verify_step_complete(STEP_ORDERING);
+    print.pipeline_progress().reset();
     REQUIRE_FALSE(host.is_plugin_cancelled());
 }
 

@@ -149,8 +149,11 @@ TEST_CASE("Every built-in ordering keeps split bridges continuous and correctly 
                 tool.region_islands.push_back(&source);tool.extrusions.push_back(std::move(extrusion));
                 run_ctx_extrusion_ordering context={};context.print=reinterpret_cast<const print_handle *>(&fixture.print);
                 context.plan=reinterpret_cast<printing_plan_handle *>(&plan);
-                slic3r_api::OrchestratorView orch(reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
-                REQUIRE(orch.execute(orch.find_plugin(provider),context.print,context)==RAW_PLUGIN_EXECUTION_SUCCESS);
+                Orchestrator &host = Orchestrator::instance();
+                Plugin *plugin = host.get_plugin(provider);
+                REQUIRE(plugin != nullptr);
+                REQUIRE(host.is_plugin_active(plugin));
+                REQUIRE_NOTHROW(Test::Plugins::run_pipeline_plugin(host, fixture.print, STEP_ORDERING, *plugin, &context));
                 const ExtrusionEntity &result=tool.extrusions.front().root->child(1);
                 REQUIRE(result.child_count()==2);
                 CHECK(result.child(0).last_point()==result.child(1).first_point());

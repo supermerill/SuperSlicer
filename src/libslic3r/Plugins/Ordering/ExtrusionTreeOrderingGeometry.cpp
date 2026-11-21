@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionSeamPlanning.hpp"
 
@@ -57,14 +56,15 @@ Representative direct calls:
             `-- split a direct leaf only when no event would be duplicated
 
 Scratch storage owns temporary paths; input trees remain borrowed during each
-call. Cancellation and invalid loop geometry propagate to the ordering provider.
+call. The PluginCall lets these operations unwind if ordering stops. Invalid
+loop geometry and allocation failures also propagate to the ordering provider.
 */
 
 /* Rotate a loop stored as one local polyline by splitting at its seam. */
 void rotate_local_loop_to_seam(storage_handle *scratch_storage,
                                MutableExtrusionEntity loop,
                                c_point seam,
-                               const plugin_run_context *run_ctx);
+                               PluginCall call);
 
 /* Compare two points without converting their scaled coordinates. */
 double squared_distance(c_point lhs, c_point rhs);
@@ -83,9 +83,9 @@ bool entity_intersects_region(storage_handle *scratch_storage,
 void rotate_local_loop_to_seam(storage_handle *scratch_storage,
                                MutableExtrusionEntity loop,
                                const c_point seam,
-                               const plugin_run_context *run_ctx)
+                               PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     StoredExtrusionEntity before(scratch_storage, loop.readonly());
     StoredExtrusionEntity after(scratch_storage, loop.readonly());
     if (extrusion_polyline_split_at_point(
@@ -175,6 +175,27 @@ bool entity_intersects_region(storage_handle *scratch_storage,
 
 } // namespace
 
+// Return the legal entry without editing the borrowed loop. Invalid geometry
+// or permissions throw; the call can interrupt before or after planning.
+c_point legal_seam_point(const ExtrusionEntity &loop, c_point requested,
+                         bool ancestors_allow_seams, PluginCall call);
+
+// Apply the legal rotation to a borrowed loop using temporary paths in scratch
+// storage. Reject invalid requests before mutation; later failures do not undo moves.
+void rotate_loop_to_legal_seam(storage_handle *scratch_storage, MutableExtrusionEntity loop,
+                              c_point requested, bool ancestors_allow_seams, PluginCall call);
+
+// Clear the rotation flag on each node in the borrowed tree, stopping on cancellation.
+void disable_rotation_recursively(MutableExtrusionEntity entity, PluginCall call);
+
+// Apply the same guarded rotation when the loop's ancestors allow it.
+void rotate_loop_to_seam(storage_handle *scratch_storage, MutableExtrusionEntity loop,
+                         c_point seam, PluginCall call);
+
+// Clear rotation, reversal and sorting on the borrowed tree. A stop leaves
+// flags already cleared unchanged.
+void disable_ordering_flags_recursively(MutableExtrusionEntity entity, PluginCall call);
+
 bool atomic_strand(const ExtrusionEntity &entity)
 {
     const BridgeAtomicStrand *property=entity.get(BridgeAtomicStrand::key);
@@ -184,9 +205,9 @@ bool atomic_strand(const ExtrusionEntity &entity)
 c_point legal_seam_point(const ExtrusionEntity &loop,
                          const c_point requested,
                          const bool ancestors_allow_seams,
-                         const plugin_run_context *run_ctx)
+                         PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (!loop.valid())
         throw std::invalid_argument("Seam planning needs a valid extrusion tree.");
     const Slic3r::ExtrusionEntity *core = reinterpret_cast<const Slic3r::ExtrusionEntity *>(loop.handle());
@@ -194,7 +215,7 @@ c_point legal_seam_point(const ExtrusionEntity &loop,
         Slic3r::legal_seam_entry(*core, Slic3r::Point(requested.x, requested.y), ancestors_allow_seams);
     if (!plan)
         throw std::runtime_error("The seam request is outside the contour or its rotation permissions.");
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     return {plan->point.x(), plan->point.y()};
 }
 
@@ -202,9 +223,9 @@ void rotate_loop_to_legal_seam(storage_handle *scratch_storage,
                               MutableExtrusionEntity loop,
                               const c_point requested,
                               const bool ancestors_allow_seams,
-                              const plugin_run_context *run_ctx)
+                              PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (!loop.valid())
         throw std::invalid_argument("Seam materialization needs a valid extrusion tree.");
     const Slic3r::ExtrusionEntity *core = reinterpret_cast<const Slic3r::ExtrusionEntity *>(loop.handle());
@@ -215,18 +236,18 @@ void rotate_loop_to_legal_seam(storage_handle *scratch_storage,
 
     MutableExtrusionEntity target = loop;
     for (const size_t index : plan->delegation) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         target = target.child_mutable(uint32_t(index));
     }
     const c_point seam{plan->point.x(), plan->point.y()};
     const c_point split_point{plan->split_point.x(), plan->split_point.y()};
     using Operation = Slic3r::ExtrusionSeamPlan::Operation;
     if (plan->operation == Operation::RotateLocal) {
-        rotate_local_loop_to_seam(scratch_storage, target, split_point, run_ctx);
+        rotate_local_loop_to_seam(scratch_storage, target, split_point, call);
     } else if (plan->operation != Operation::KeepStart) {
         std::unique_ptr<StoredExtrusionEntity> closing_piece;
         if (plan->operation == Operation::SplitChild) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             MutableExtrusionEntity child = target.child_mutable(uint32_t(plan->child_index));
             const Slic3r::ExtrusionEntity *child_core = reinterpret_cast<const Slic3r::ExtrusionEntity *>(child.handle());
             if (Slic3r::has_one_shot_extrusion_event(*child_core))
@@ -237,17 +258,17 @@ void rotate_loop_to_legal_seam(storage_handle *scratch_storage,
                 before.point_count() < 2 || after.point_count() < 2 ||
                 !points_equal(before.local_back(), seam) || !points_equal(after.local_front(), seam))
                 throw std::runtime_error("The seam split did not materialize the planned entry.");
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             if (extrusion_move_from(child.mutable_handle(), after.mutable_handle()) == 0)
                 throw std::runtime_error("The seam suffix could not retain the source handle.");
             closing_piece.reset(new StoredExtrusionEntity(std::move(before)));
         }
         for (size_t index = 0; index < plan->child_index; ++index) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             if (target.move_child_from(target.child_count(), target, 0) == EXTRUSION_INDEX_INVALID)
                 throw std::runtime_error("The extrusion loop rejected its planned child rotation.");
         }
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (closing_piece && target.append_child_move(closing_piece->mutable_view()) == EXTRUSION_INDEX_INVALID)
             throw std::runtime_error("The extrusion loop rejected its planned closing fragment.");
     }
@@ -265,33 +286,33 @@ bool can_choose_child_seam(const ExtrusionEntity &parent,
         Slic3r::can_choose_child_seam(*core_parent, *core_child, ancestors_allow_seams);
 }
 
-void disable_rotation_recursively(MutableExtrusionEntity entity, const plugin_run_context *run_ctx)
+void disable_rotation_recursively(MutableExtrusionEntity entity, PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     for (uint32_t index = 0; index < entity.child_count(); ++index)
-        disable_rotation_recursively(entity.child_mutable(index), run_ctx);
+        disable_rotation_recursively(entity.child_mutable(index), call);
     entity.set_can_rotate(false);
 }
 
 void rotate_loop_to_seam(storage_handle *scratch_storage,
                          MutableExtrusionEntity loop,
                          const c_point seam,
-                         const plugin_run_context *run_ctx)
+                         PluginCall call)
 {
     // Keep the internal compatibility entry point, not a second unguarded algorithm.
-    rotate_loop_to_legal_seam(scratch_storage, loop, seam, true, run_ctx);
+    rotate_loop_to_legal_seam(scratch_storage, loop, seam, true, call);
 }
 
 void disable_ordering_flags_recursively(
     MutableExtrusionEntity entity,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
-        disable_ordering_flags_recursively(entity.child_mutable(child_idx), run_ctx);
+        call.throw_if_cancelled();
+        disable_ordering_flags_recursively(entity.child_mutable(child_idx), call);
     }
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     entity.disable_sort();
     entity.disable_reverse();
     entity.set_can_rotate(false);

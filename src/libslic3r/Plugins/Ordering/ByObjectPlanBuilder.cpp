@@ -18,8 +18,7 @@
 #include <vector>
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/GuiRuleHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Plugins/GCode/CustomGCodePerPrintZRecord.hpp"
@@ -56,7 +55,8 @@ Their activation rules keep them editable only for the selected By object mode.
 
     register_by_object_plan_builder_plugin() -> register the alternative provider
         ByObjectPlanBuilder::inilialize_impl() -> define settings and activation rules
-        ByObjectPlanBuilder::run_impl() -> replace the plan
+        ByObjectPlanBuilder::pipeline_setup() -> allocate an empty session
+        ByObjectPlanBuilder::pipeline_run() -> replace the plan
             build_plan_by_object() -> order instances and visit event bands
                 append_shared_band() -> clone prefix and tail intersections by Z
                     append_by_layer_object_layers() -> merge selected instance layers
@@ -91,14 +91,14 @@ GCodeGeneration::CustomGCodePerPrintZPlugin::CustomGCodeTable read_barrier_event
 // to the highest first object layer. Height events split all parts into bands;
 // a positive height limit merges the remainder by Z. Invalid records, auxiliary owners, cancellation
 // and allocation failures propagate; the borrowed print is unchanged.
-void build_plan_by_object(const Print &print, PrintingPlan &plan, const plugin_run_context *run_ctx);
+void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall call);
 
 // Clone selected object and global auxiliary layers in one half-open Z band.
 // Scan before appending so an empty band adds no group. Supplied instances retain
 // the configured copy order for shared prefixes; tails use model order. Sources remain borrowed;
 // cancellation, invalid owners and allocation failures propagate.
 void append_shared_band(const Print &print, PrintingPlan &plan, coord_t lo, coord_t hi,
-    const plugin_run_context *run_ctx, const std::vector<SourceInstance> *instances = nullptr);
+    PluginCall call, const std::vector<SourceInstance> *instances = nullptr);
 
 // Build plate-wide stacks from selected layers in a half-open Z band,
 // including each copy's owned auxiliaries, then clone their selected islands into
@@ -107,11 +107,11 @@ void append_shared_band(const Print &print, PrintingPlan &plan, coord_t lo, coor
 // cancellation, invalid owners and allocation failures propagate.
 void append_island_groups(const Print &print, PrintingPlan &plan,
     const std::vector<SourceInstance> &instances, coord_t height_step_range,
-    coord_t lo, coord_t hi, extruder_index_t clearance_tool, const plugin_run_context *run_ctx);
+    coord_t lo, coord_t hi, extruder_index_t clearance_tool, PluginCall call);
 
-void build_plan_by_object(const Print &print, PrintingPlan &plan, const plugin_run_context *run_ctx)
+void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     using namespace GCodeGeneration::CustomGCodePerPrintZPlugin;
     const CustomGCodeTable events = read_barrier_events(print);
     const uint32_t extruder_count = print.config().get("nozzle_diameter").size();
@@ -135,9 +135,9 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, const plugin_r
         effective_record_mode(events) == Slic3r::CustomGCode::MultiAsSingle;
     /* Do not clear a usable plan after cancellation has already been requested. */
     plan.clear();
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     const std::vector<SourceInstance> instances =
-        ordered_source_instances_for_object_plan(print, run_ctx);
+        ordered_source_instances_for_object_plan(print, call);
 
     const double object_step = print.config().float_or_default("complete_objects_step", 0.);
     const double clearance_height = print.config().float_or_default("extruder_clearance_height", 0.);
@@ -163,7 +163,7 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, const plugin_r
     size_t next_row = 0;
     extruder_index_t clearance_tool = EXTRUDER_ID_UNKNOWN;
     for (size_t band = 1; band < boundaries.size(); ++band) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const coord_t lo = boundaries[band - 1], hi = boundaries[band];
         // Events remain distinct in the record; only their geometric boundaries
         // are deduplicated. The last same-Z ToolChange supplies the extra profile.
@@ -173,21 +173,21 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, const plugin_r
                 clearance_tool = extruder_index_t(row.extruder - 1);
         }
         if (first_layer_group)
-            append_shared_band(print, plan, lo, std::min(hi, prefix_end), run_ctx, &instances);
+            append_shared_band(print, plan, lo, std::min(hi, prefix_end), call, &instances);
         const coord_t stack_lo = std::max(lo, prefix_end), stack_hi = std::min(hi, stack_end);
         if (stack_lo < stack_hi) {
             LayerExtrusionFilter filter;
             filter.print_z_interval = std::make_pair(stack_lo, stack_hi);
-            append_print_auxiliary_group(print, plan, run_ctx, filter);
-            append_island_groups(print, plan, instances, height_step_range, stack_lo, stack_hi, clearance_tool, run_ctx);
+            append_print_auxiliary_group(print, plan, call, filter);
+            append_island_groups(print, plan, instances, height_step_range, stack_lo, stack_hi, clearance_tool, call);
         }
         if (object_step_max_z > 0)
-            append_shared_band(print, plan, std::max({lo, prefix_end, object_step_max_z}), hi, run_ctx);
+            append_shared_band(print, plan, std::max({lo, prefix_end, object_step_max_z}), hi, call);
     }
 }
 
 void append_shared_band(const Print &print, PrintingPlan &plan, coord_t lo, coord_t hi,
-    const plugin_run_context *run_ctx, const std::vector<SourceInstance> *instances)
+    PluginCall call, const std::vector<SourceInstance> *instances)
 {
     if (lo >= hi)
         return;
@@ -212,7 +212,7 @@ void append_shared_band(const Print &print, PrintingPlan &plan, coord_t lo, coor
     filter.print_z_interval = std::make_pair(lo, hi);
     if (instances) {
         for (const SourceInstance &source : *instances) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             uint32_t catalog_id = UINT32_MAX;
             bool added_instance = false;
             for (uint32_t kind = 0; kind < 2; ++kind) {
@@ -231,17 +231,17 @@ void append_shared_band(const Print &print, PrintingPlan &plan, coord_t lo, coor
                         group.append_printing_catalog_id(plan, catalog_id);
                         added_instance = true;
                     }
-                    PrintingLayerGroup layer_group = layer_group_for_print_z(group, indices, layer.print_z(), run_ctx);
-                    append_layer_once(layer_group, layer, run_ctx);
-                    append_layer_instance_extrusions(plan, layer_group, layer, source.shift, catalog_id, run_ctx);
+                    PrintingLayerGroup layer_group = layer_group_for_print_z(group, indices, layer.print_z(), call);
+                    append_layer_once(layer_group, layer, call);
+                    append_layer_instance_extrusions(plan, layer_group, layer, source.shift, catalog_id, call);
                 }
             }
         }
     } else {
-        append_by_layer_object_layers(print, plan, group, indices, run_ctx, filter, false);
+        append_by_layer_object_layers(print, plan, group, indices, call, filter, false);
     }
-    append_print_auxiliary_layers_to_group(print, plan, group, indices, run_ctx, filter);
-    sort_layer_groups_by_print_z(group, run_ctx);
+    append_print_auxiliary_layers_to_group(print, plan, group, indices, call, filter);
+    sort_layer_groups_by_print_z(group, call);
 }
 
 GCodeGeneration::CustomGCodePerPrintZPlugin::CustomGCodeTable read_barrier_events(const Print &print)
@@ -274,7 +274,7 @@ GCodeGeneration::CustomGCodePerPrintZPlugin::CustomGCodeTable read_barrier_event
 
 void append_island_groups(const Print &print, PrintingPlan &plan,
     const std::vector<SourceInstance> &instances, coord_t height_step_range,
-    coord_t lo, coord_t hi, extruder_index_t clearance_tool, const plugin_run_context *run_ctx)
+    coord_t lo, coord_t hi, extruder_index_t clearance_tool, PluginCall call)
 {
     using IslandStacks::ObjectLayerToPrint;
     using IslandStacks::ObjectsLayerToPrint;
@@ -298,7 +298,7 @@ void append_island_groups(const Print &print, PrintingPlan &plan,
     std::map<uint32_t, const SourceInstance *> sources;
     for (uint32_t rank = 0; rank < instances.size(); ++rank) {
         const SourceInstance &source = instances[rank];
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const Object object = source.object;
         const uint32_t catalog_id = plan.find_or_add_object_instance(object, source.object_instance_idx);
         sources.emplace(catalog_id, &source);
@@ -342,9 +342,9 @@ void append_island_groups(const Print &print, PrintingPlan &plan,
     }
     const std::vector<ObjectsLayerToPrint> stacks = IslandStacks::separate_islands(
         object_and_support_layers, height_step_range, extruder_clearance,
-        previous_tool, run_ctx->plugin_storage, print.config().bool_or_default("complete_islands", false), clearance_tool);
+        previous_tool, call.storage(), print.config().bool_or_default("complete_islands", false), clearance_tool);
     for (const ObjectsLayerToPrint &stack : stacks) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingGroup group = plan.append_group();
         if (!group.valid())
             continue;
@@ -364,9 +364,9 @@ void append_island_groups(const Print &print, PrintingPlan &plan,
                         island_indices.push_back(idx);
                 LayerExtrusionFilter filter;
                 filter.island_indices = &island_indices;
-                PrintingLayerGroup layers = layer_group_for_print_z(group, indices, layer.print_z(), run_ctx);
-                append_layer_once(layers, layer, run_ctx);
-                append_layer_instance_extrusions(plan, layers, layer, source.shift, catalog_id, run_ctx, filter);
+                PrintingLayerGroup layers = layer_group_for_print_z(group, indices, layer.print_z(), call);
+                append_layer_once(layers, layer, call);
+                append_layer_instance_extrusions(plan, layers, layer, source.shift, catalog_id, call, filter);
             }
         }
         // IslandStacks supplies the shared tool order for every selected Z.
@@ -383,7 +383,7 @@ void append_island_groups(const Print &print, PrintingPlan &plan,
                         break;
                     }
         }
-        sort_layer_groups_by_print_z(group, run_ctx);
+        sort_layer_groups_by_print_z(group, call);
     }
 }
 
@@ -489,7 +489,7 @@ void initialize_by_object_settings(orchestrator_handle *orch)
         GuiRule::activate(key).when(by_object).scope(RAW_PRESET_TYPE_FFF_PRINT).add_to(orch);
 }
 
-class ByObjectPlanBuilder : public PluginBase
+class ByObjectPlanBuilder : public PluginPipeline<run_ctx_extrusion_ordering, EmptySession>
 {
 public:
     // Borrow the permanent provider; initialization failures propagate.
@@ -499,7 +499,7 @@ public:
         return s_instance;
     }
     // Bind the borrowed orchestrator without modifying print data.
-    explicit ByObjectPlanBuilder(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit ByObjectPlanBuilder(orchestrator_handle *orch) : PluginPipeline(orch) {}
 
 private:
     // Return permanent registration strings without changing state.
@@ -546,19 +546,20 @@ private:
     {
         initialize_by_object_settings(m_orchestrator);
     }
-    // Replace the plan from borrowed ordering context; source and cancellation failures propagate.
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Allocate a session without retaining any print data.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_ordering &) const override
     {
-        const run_ctx_extrusion_ordering *ctx = plugin_ctx_as_extrusion_ordering(run_ctx);
-        assert(ctx != nullptr);
-        assert(ctx->print != nullptr);
-        assert(ctx->plan != nullptr);
-        if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr)
-            return;
-        throw_if_cancelled(run_ctx);
-        PrintingPlan plan(ctx->plan);
-        const Print print(ctx->print);
-        build_plan_by_object(print, plan, run_ctx);
+        return std::make_unique<EmptySession>();
+    }
+
+    // Replace the plan from borrowed ordering context; source and cancellation failures propagate.
+    void pipeline_run(PluginCall call, run_ctx_extrusion_ordering &payload, EmptySession &) const override
+    {
+        assert(payload.print != nullptr && payload.plan != nullptr);
+        call.throw_if_cancelled();
+        PrintingPlan plan(payload.plan);
+        const Print print(payload.print);
+        build_plan_by_object(print, plan, call);
     }
 };
 } // namespace

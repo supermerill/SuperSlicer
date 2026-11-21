@@ -17,7 +17,7 @@
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/GeometryViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/VolumeViews.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_def.h"
@@ -34,8 +34,9 @@ After filling missing metadata, it resolves collisions between physical-copy
 names. Every original name is reserved before colliding copies receive catalog-ID
 suffixes, so already unique names remain unchanged, including suffix-like names.
 The plan owns all names and outlines; IDs and source associations never change.
+Temporary outline storage belongs to the call, not to the empty session.
 
-    populate_object_instance_catalog()
+    pipeline_run() -> populate_object_instance_catalog()
         |-- object_instance_name() -> apply label-style and firmware sanitization
         |-- project_object_instance_outline() -> copy the placed footprint
         `-- reserve names and disambiguate colliding physical copies
@@ -129,7 +130,7 @@ StoredPolygon project_object_instance_outline(
     return outline;
 }
 
-class ObjectInstanceCatalog final : public PluginBase
+class ObjectInstanceCatalog final : public PluginPipeline<run_ctx_extrusion_ordering, EmptySession>
 {
 public:
     static ObjectInstanceCatalog &instance(orchestrator_handle *orchestrator)
@@ -138,8 +139,9 @@ public:
         return instance;
     }
 
+    // Bind this plugin to the host that registers it.
     explicit ObjectInstanceCatalog(orchestrator_handle *orchestrator) :
-        PluginBase(orchestrator)
+        PluginPipeline(orchestrator)
     {}
 
 private:
@@ -178,16 +180,18 @@ private:
         return 3;
     }
 
-    void run_impl(const plugin_run_context *run_context) const override
+    // Allocate a session without retaining any print data.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_ordering &) const override
     {
-        const run_ctx_extrusion_ordering *context =
-            plugin_ctx_as_extrusion_ordering(run_context);
-        if (run_context == nullptr || context == nullptr || context->print == nullptr ||
-            context->plan == nullptr || run_context->plugin_storage == nullptr)
-            throw std::invalid_argument(
-                "The object-instance catalog requires Print, PrintingPlan and storage.");
+        return std::make_unique<EmptySession>();
+    }
+
+    // Populate the borrowed plan with source object and instance information.
+    void pipeline_run(PluginCall call, run_ctx_extrusion_ordering &payload, EmptySession &) const override
+    {
+        assert(payload.print != nullptr && payload.plan != nullptr && call.storage() != nullptr);
         populate_object_instance_catalog(
-            context->print, context->plan, run_context->plugin_storage);
+            payload.print, payload.plan, call.storage());
     }
 };
 

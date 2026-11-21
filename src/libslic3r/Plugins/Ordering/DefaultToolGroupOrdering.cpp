@@ -15,8 +15,7 @@
 #include <vector>
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Plugins/GCode/CustomGCodePerPrintZRecord.hpp"
@@ -50,9 +49,10 @@ Groups retain their boundaries, but each group starts with the preceding group's
 resolved end tool as its preference. Empty groups do not erase that preference.
 When the color-event consumer is active, its mapped targets constrain each
 layer's first tool during candidate selection. Missing color visits are created
-before ordering, so the end tool is not changed later by color placement.
+before ordering, so the end tool is not changed later by color placement. The
+session is empty; tool preferences are local to the run and the plan is borrowed.
 
-    run_impl() -> visit groups in plan order and carry the last resolved tool
+    pipeline_run() -> visit groups in plan order and carry the last resolved tool
         order_tool_groups_in_plugin() -> choose and apply layer tool orders
         resolve_unassigned_tool_groups() -> assign concrete tools before carrying the end tool
 */
@@ -85,7 +85,7 @@ void order_tool_groups_in_plugin(
     PrintingGroup &printing_group,
     extruder_index_t first_extruder,
     const std::vector<std::optional<extruder_index_t>> &color_targets,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 bool is_unassigned_extruder(extruder_index_t extruder_id);
 
@@ -98,7 +98,7 @@ each extruder id once; the later reordering keeps same-extruder groups stable.
 */
 std::vector<extruder_index_t> unique_layer_extruders(
     const ConstPrintingLayerGroup &layer_group,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /*
 Generate every first/last tool choice for one printable layer.
@@ -109,7 +109,7 @@ layer can start with fewer tool changes.
 */
 std::vector<ToolOrderCandidate> tool_order_candidates_for_extruders(
     const std::vector<extruder_index_t> &extruders,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Return true when lhs is a better dynamic-programming score than rhs. */
 bool tool_order_score_less(const ToolOrderScore &lhs, const ToolOrderScore &rhs);
@@ -126,7 +126,7 @@ after color-event placement. The caller creates any required missing tool visits
 std::vector<ToolOrderCandidate> select_tool_order_candidates(const PrintingGroup &printing_group,
                                                               extruder_index_t first_extruder,
                                                               const std::vector<std::optional<extruder_index_t>> &color_targets,
-                                                             const plugin_run_context *run_ctx);
+                                                             PluginCall call);
 
 /*
 Apply a selected first/last tool choice by moving tool groups in place.
@@ -138,16 +138,20 @@ keeps its relative order in the middle.
 void apply_tool_order_candidate(
     PrintingLayerGroup &layer_group,
     const ToolOrderCandidate &candidate,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
+// Find the first assigned tool at or after the supplied indices in the
+// borrowed group. Return tool 0 if none is found; cancellation interrupts the search.
 extruder_index_t next_concrete_extruder(const PrintingGroup &printing_group,
                                uint32_t start_layer_idx,
                                uint32_t start_tool_idx,
-                               const plugin_run_context *run_ctx);
+                               PluginCall call);
 
+// Assign visits in place, preferring the last assigned tool and otherwise
+// searching ahead. Cancellation may leave earlier assignments in place.
 void resolve_unassigned_tool_groups(
     PrintingGroup &printing_group,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 bool is_unassigned_extruder(const extruder_index_t extruder_id)
 {
@@ -159,10 +163,10 @@ void order_tool_groups_in_plugin(
     PrintingGroup &printing_group,
     const extruder_index_t first_extruder,
     const std::vector<std::optional<extruder_index_t>> &color_targets,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     const std::vector<ToolOrderCandidate> candidates =
-        select_tool_order_candidates(printing_group, first_extruder, color_targets, run_ctx);
+        select_tool_order_candidates(printing_group, first_extruder, color_targets, call);
     assert(candidates.size() == printing_group.layer_group_count());
 
     /*
@@ -170,19 +174,19 @@ void order_tool_groups_in_plugin(
     layer is moved. Applying moves afterwards keeps the DP input stable.
     */
     for (uint32_t layer_idx = 0; layer_idx < printing_group.layer_group_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingLayerGroup layer_group = printing_group.layer_group(layer_idx);
-        apply_tool_order_candidate(layer_group, candidates[layer_idx], run_ctx);
+        apply_tool_order_candidate(layer_group, candidates[layer_idx], call);
     }
 }
 
 std::vector<extruder_index_t> unique_layer_extruders(
     const ConstPrintingLayerGroup &layer_group,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     std::vector<extruder_index_t> out;
     for (uint32_t idx = 0; idx < layer_group.tool_group_count(); ++idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const extruder_index_t extruder_id = layer_group.tool_group(idx).extruder_id();
         if (is_unassigned_extruder(extruder_id))
             continue;
@@ -203,9 +207,9 @@ std::vector<extruder_index_t> unique_layer_extruders(
 
 std::vector<ToolOrderCandidate> tool_order_candidates_for_extruders(
     const std::vector<extruder_index_t> &extruders,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     std::vector<ToolOrderCandidate> candidates;
     if (extruders.empty())
         return candidates;
@@ -221,10 +225,10 @@ std::vector<ToolOrderCandidate> tool_order_candidates_for_extruders(
     tend to preserve the existing layer order.
     */
     for (extruder_index_t first_extruder : extruders) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         for (std::vector<extruder_index_t>::const_reverse_iterator it = extruders.rbegin();
              it != extruders.rend(); ++it) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             if (*it != first_extruder)
                 candidates.push_back(ToolOrderCandidate{first_extruder, *it, true});
         }
@@ -242,18 +246,18 @@ bool tool_order_score_less(const ToolOrderScore &lhs, const ToolOrderScore &rhs)
 std::vector<ToolOrderCandidate> select_tool_order_candidates(const PrintingGroup &printing_group,
                                                               const extruder_index_t first_extruder,
                                                               const std::vector<std::optional<extruder_index_t>> &color_targets,
-                                                             const plugin_run_context *run_ctx)
+                                                             PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     std::vector<ToolOrderCandidate> selected(printing_group.layer_group_count());
     std::vector<uint32_t> active_layers;
     std::vector<std::vector<extruder_index_t>> active_extruders;
     std::vector<std::vector<ToolOrderCandidate>> active_candidates;
 
     for (uint32_t layer_idx = 0; layer_idx < printing_group.layer_group_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const ConstPrintingLayerGroup layer_group = printing_group.layer_group(layer_idx);
-        std::vector<extruder_index_t> extruders = unique_layer_extruders(layer_group, run_ctx);
+        std::vector<extruder_index_t> extruders = unique_layer_extruders(layer_group, call);
         if (extruders.empty())
             continue;
 
@@ -264,7 +268,7 @@ std::vector<ToolOrderCandidate> select_tool_order_candidates(const PrintingGroup
         */
         active_layers.push_back(layer_idx);
         active_candidates.push_back(
-            tool_order_candidates_for_extruders(extruders, run_ctx));
+            tool_order_candidates_for_extruders(extruders, call));
         if (color_targets[layer_idx]) {
             const extruder_index_t pinned = *color_targets[layer_idx];
             std::vector<ToolOrderCandidate> &candidates = active_candidates.back();
@@ -282,7 +286,7 @@ std::vector<ToolOrderCandidate> select_tool_order_candidates(const PrintingGroup
     std::vector<std::vector<size_t>> previous(active_layers.size());
 
     for (size_t layer_idx = 0; layer_idx < active_layers.size(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         dp[layer_idx].resize(active_candidates[layer_idx].size());
         previous[layer_idx].assign(active_candidates[layer_idx].size(), size_t(-1));
 
@@ -298,7 +302,7 @@ std::vector<ToolOrderCandidate> select_tool_order_candidates(const PrintingGroup
             extruder so ties are deterministic.
             */
             for (size_t candidate_idx = 0; candidate_idx < active_candidates[layer_idx].size(); ++candidate_idx) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 ToolOrderScore score;
                 score.tool_changes = 0;
                 score.initial_penalty =
@@ -309,9 +313,9 @@ std::vector<ToolOrderCandidate> select_tool_order_candidates(const PrintingGroup
         }
 
         for (size_t candidate_idx = 0; candidate_idx < active_candidates[layer_idx].size(); ++candidate_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             for (size_t previous_idx = 0; previous_idx < active_candidates[layer_idx - 1].size(); ++previous_idx) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 ToolOrderScore score = dp[layer_idx - 1][previous_idx];
                 if (active_candidates[layer_idx - 1][previous_idx].last_extruder !=
                     active_candidates[layer_idx][candidate_idx].first_extruder)
@@ -334,7 +338,7 @@ std::vector<ToolOrderCandidate> select_tool_order_candidates(const PrintingGroup
     size_t best_idx = 0;
     const size_t last_layer = active_layers.size() - 1;
     for (size_t candidate_idx = 1; candidate_idx < dp[last_layer].size(); ++candidate_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (tool_order_score_less(dp[last_layer][candidate_idx], dp[last_layer][best_idx]))
             best_idx = candidate_idx;
     }
@@ -344,7 +348,7 @@ std::vector<ToolOrderCandidate> select_tool_order_candidates(const PrintingGroup
     back to the real PrintingLayerGroup indices, leaving empty layers untouched.
     */
     for (size_t layer_offset = active_layers.size(); layer_offset > 0; --layer_offset) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const size_t layer_idx = layer_offset - 1;
         selected[active_layers[layer_idx]] = active_candidates[layer_idx][best_idx];
         best_idx = layer_idx == 0 ? size_t(-1) : previous[layer_idx][best_idx];
@@ -356,9 +360,9 @@ std::vector<ToolOrderCandidate> select_tool_order_candidates(const PrintingGroup
 void apply_tool_order_candidate(
     PrintingLayerGroup &layer_group,
     const ToolOrderCandidate &candidate,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (!candidate.valid || candidate.first_extruder == candidate.last_extruder ||
         layer_group.tool_group_count() < 2)
         return;
@@ -375,14 +379,14 @@ void apply_tool_order_candidate(
         */
         uint32_t scan_idx = dst_idx;
         while (scan_idx < layer_group.tool_group_count()) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             const extruder_index_t extruder_id = layer_group.tool_group(scan_idx).extruder_id();
             const uint32_t group_category =
                 extruder_id == candidate.first_extruder ? 0u :
                 extruder_id == candidate.last_extruder ? 2u :
                 1u;
             if (group_category == category) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 layer_group.move_tool_group(scan_idx, dst_idx);
                 ++dst_idx;
                 scan_idx = dst_idx;
@@ -396,14 +400,14 @@ void apply_tool_order_candidate(
 extruder_index_t next_concrete_extruder(const PrintingGroup &printing_group,
                                 const uint32_t start_layer_idx,
                                 const uint32_t start_tool_idx,
-                                const plugin_run_context *run_ctx)
+                                PluginCall call)
 {
     for (uint32_t layer_idx = start_layer_idx; layer_idx < printing_group.layer_group_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const ConstPrintingLayerGroup layer_group = printing_group.layer_group(layer_idx);
         const uint32_t first_tool_idx = layer_idx == start_layer_idx ? start_tool_idx : 0;
         for (uint32_t tool_idx = first_tool_idx; tool_idx < layer_group.tool_group_count(); ++tool_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             const extruder_index_t extruder_id = layer_group.tool_group(tool_idx).extruder_id();
             if (!is_unassigned_extruder(extruder_id))
                 return extruder_id;
@@ -415,14 +419,14 @@ extruder_index_t next_concrete_extruder(const PrintingGroup &printing_group,
 
 void resolve_unassigned_tool_groups(
     PrintingGroup &printing_group,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     extruder_index_t previous_extruder = EXTRUDER_ID_UNKNOWN;
     for (uint32_t layer_idx = 0; layer_idx < printing_group.layer_group_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingLayerGroup layer_group = printing_group.layer_group(layer_idx);
         for (uint32_t tool_idx = 0; tool_idx < layer_group.tool_group_count(); ++tool_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             PrintingToolGroup tool_group = layer_group.tool_group(tool_idx);
             const extruder_index_t extruder_id = tool_group.extruder_id();
             if (!is_unassigned_extruder(extruder_id)) {
@@ -434,15 +438,15 @@ void resolve_unassigned_tool_groups(
                 !is_unassigned_extruder(previous_extruder) ?
                     previous_extruder :
                     next_concrete_extruder(
-                        printing_group, layer_idx, tool_idx + 1, run_ctx);
-            throw_if_cancelled(run_ctx);
+                        printing_group, layer_idx, tool_idx + 1, call);
+            call.throw_if_cancelled();
             tool_group.set_extruder_id(resolved_extruder);
             previous_extruder = resolved_extruder;
         }
     }
 }
 
-class DefaultToolGroupOrdering : public PluginBase
+class DefaultToolGroupOrdering : public PluginPipeline<run_ctx_extrusion_ordering, EmptySession>
 {
 public:
     static DefaultToolGroupOrdering &instance(orchestrator_handle *orch)
@@ -451,7 +455,8 @@ public:
         return s_instance;
     }
 
-    explicit DefaultToolGroupOrdering(orchestrator_handle *orch) : PluginBase(orch) {}
+    // Bind this plugin to the host that registers it.
+    explicit DefaultToolGroupOrdering(orchestrator_handle *orch) : PluginPipeline(orch) {}
 
 private:
     const char *id_impl() const noexcept override { return "ordering.tool_groups.default"; }
@@ -473,25 +478,26 @@ private:
         return 1;
     }
 
+    // Allocate a session without retaining any print data.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_ordering &) const override
+    {
+        return std::make_unique<EmptySession>();
+    }
+
     // Reorder each borrowed group with the preceding group's end-tool preference,
     // pinning mapped color tools first, then resolve unknown tool visits. Empty
     // groups preserve the preference. Invalid records, conflicting color tools,
     // cancellation and API failures propagate; completed in-place moves remain.
-    void run_impl(const plugin_run_context *run_ctx) const override
+    void pipeline_run(PluginCall call, run_ctx_extrusion_ordering &payload, EmptySession &) const override
     {
-        const run_ctx_extrusion_ordering *ctx = plugin_ctx_as_extrusion_ordering(run_ctx);
-        assert(ctx != nullptr);
-        assert(ctx == nullptr || ctx->plan != nullptr);
-        if (ctx == nullptr || ctx->plan == nullptr || run_ctx == nullptr)
-            return;
-
-        throw_if_cancelled(run_ctx);
-        PrintingPlan plan(ctx->plan);
+        assert(payload.print != nullptr && payload.plan != nullptr);
+        call.throw_if_cancelled();
+        PrintingPlan plan(payload.plan);
         using namespace GCodeGeneration::CustomGCodePerPrintZPlugin;
         CustomGCodeColorTargets color_targets(plan.group_count());
         // Disabled height-event consumers must not make stale tables affect ordering.
-        if (ctx->print != nullptr && orchestrator_find_plugin(m_orchestrator, "ordering.custom_gcode_event_tools") != nullptr) {
-            const Print print(ctx->print);
+        if (orchestrator_find_plugin(m_orchestrator, "ordering.custom_gcode_event_tools") != nullptr) {
+            const Print print(payload.print);
             const std::optional<CustomGCodeTable> table = read_custom_gcode_per_print_z(print);
             if (table)
                 color_targets = color_event_targets(*table, plan, printing_plan_mode(print, plan),
@@ -499,7 +505,7 @@ private:
         }
         extruder_index_t previous_tool = EXTRUDER_ID_UNKNOWN;
         for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             PrintingGroup group = plan.group(group_idx);
             std::vector<std::optional<extruder_index_t>> &targets = color_targets[group_idx];
             targets.resize(group.layer_group_count());
@@ -513,9 +519,9 @@ private:
                 if (!found && !layer.append_tool_group(*targets[layer_idx]).valid())
                     throw std::runtime_error("Cannot create the tool visit required by a color change.");
             }
-            order_tool_groups_in_plugin(group, previous_tool, targets, run_ctx);
-            throw_if_cancelled(run_ctx);
-            resolve_unassigned_tool_groups(group, run_ctx);
+            order_tool_groups_in_plugin(group, previous_tool, targets, call);
+            call.throw_if_cancelled();
+            resolve_unassigned_tool_groups(group, call);
             for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
                 const ConstPrintingLayerGroup layer = group.layer_group(layer_idx);
                 if (layer.tool_group_count() > 0)

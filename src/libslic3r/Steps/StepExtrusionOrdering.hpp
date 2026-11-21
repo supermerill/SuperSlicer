@@ -12,7 +12,9 @@
 
 /* This interface lets StepPipeline order extrusion paths and choose where closed loops start.
    Register the settings metadata defined by StepSelectorTraits.hpp with register_selector_traits()
-   at host startup. For a print, use prepare(), validate_pre(), run_step() and validate_post().
+   at host startup. For a print, call prepare() then run_step(), which validates
+   the input and output itself. Keep a RunScope (Orchestrator.hpp) on the Print
+   while pipeline providers can be selected.
    Seam settings apply per region; changing them requires ordering to run again. */
 namespace Slic3r {
 class Orchestrator;
@@ -27,8 +29,9 @@ void clear(Print &print);
 void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error = nullptr);
 bool validate_post(const Print &print, std::string *error = nullptr);
-// Order the borrowed Print's extrusion plan, then lock its trees and validate the result.
-// Reject incompatible providers before running them; propagate a stop before locking.
+// Order the borrowed Print's plan with pipeline and legacy providers, then lock its
+// trees and validate the result. Reject incompatible providers before running them;
+// propagate a stop before locking.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 } // namespace Steps::StepExtrusionOrdering

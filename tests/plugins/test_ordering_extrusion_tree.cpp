@@ -616,7 +616,7 @@ TEST_CASE("Rotating a composed loop to a seam next to a fragment end keeps its f
         REQUIRE(loop.readonly().is_loop());
         const distf_t length = loop.readonly().length();
 
-        slic3r_api::Ordering::TreeOrderingGeometry::rotate_loop_to_seam(handle, loop.mutable_view(), seam, nullptr);
+        slic3r_api::Ordering::TreeOrderingGeometry::rotate_loop_to_seam(handle, loop.mutable_view(), seam);
 
         CHECK(loop.readonly().is_loop());
         CHECK(loop.readonly().length() == length);

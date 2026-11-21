@@ -502,6 +502,10 @@ void append_test_layer(slic3r_api::PrintingGroup group,
         layer.append_tool_group(extruder_id);
 }
 
+// Order the supplied Print's existing tool visits. The test fails if the
+// provider is missing, and a runner stop propagates.
+void run_default_tool_group_ordering_plugin(Print &print);
+
 void run_default_tool_group_ordering_plugin(Print &print)
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -515,15 +519,7 @@ void run_default_tool_group_ordering_plugin(Print &print)
     payload.print = reinterpret_cast<const print_handle *>(&print);
     payload.plan = reinterpret_cast<printing_plan_handle *>(&native_plan);
 
-    plugin_host_context host_context =
-        orchestrator.prepare_plugin_host_context(STEP_ORDERING, plugin, &print);
-    plugin_run_context run_context =
-        orchestrator.prepare_plugin_run_context(STEP_ORDERING, plugin, &host_context);
-    run_context.data = &payload;
-
-    plugin->setup(run_context, 1);
-    plugin->setup_run(run_context);
-    plugin->run(run_context);
+    Test::Plugins::run_pipeline_plugin(orchestrator, print, STEP_ORDERING, *plugin, &payload);
 }
 
 std::vector<std::vector<extruder_index_t>> default_plugin_extruder_order(
@@ -2719,9 +2715,11 @@ TEST_CASE("Common plan builder filters layer extrusions for one instance",
     slic3r_api::PrintingGroup group = plan.append_group();
     slic3r_api::PrintingLayerGroup layer_group = group.append_layer_group(source.print_z());
     if (use_default)
-        append_layer_instance_extrusions(plan, layer_group, source, object.instance_shift(0), catalog_id, nullptr);
+        append_layer_instance_extrusions(plan, layer_group, source, object.instance_shift(0), catalog_id,
+            slic3r_api::PluginCall(nullptr));
     else
-        append_layer_instance_extrusions(plan, layer_group, source, object.instance_shift(0), catalog_id, nullptr, filter);
+        append_layer_instance_extrusions(plan, layer_group, source, object.instance_shift(0), catalog_id,
+            slic3r_api::PluginCall(nullptr), filter);
 
     const PrintingLayerGroup &result = native_plan.groups.front().layers.front();
     if (expected.empty()) {
@@ -3113,9 +3111,10 @@ PrintingPlan island_stack_test_plan(const std::vector<slic3r_api::Ordering::Isla
                         islands.push_back(idx);
                 LayerExtrusionFilter filter;
                 filter.island_indices = &islands;
-                slic3r_api::PrintingLayerGroup layer = layer_group_for_print_z(group, indices, source.print_z(), nullptr);
-                append_layer_once(layer, source, nullptr);
-                append_layer_instance_extrusions(plan, layer, source, selection.shift, selection.instance_id, nullptr, filter);
+                const slic3r_api::PluginCall no_execution(nullptr);
+                slic3r_api::PrintingLayerGroup layer = layer_group_for_print_z(group, indices, source.print_z(), no_execution);
+                append_layer_once(layer, source, no_execution);
+                append_layer_instance_extrusions(plan, layer, source, selection.shift, selection.instance_id, no_execution, filter);
             }
         }
         std::set<coord_t> ordered_z;
@@ -3131,7 +3130,7 @@ PrintingPlan island_stack_test_plan(const std::vector<slic3r_api::Ordering::Isla
                         break;
                     }
         }
-        sort_layer_groups_by_print_z(group, nullptr);
+        sort_layer_groups_by_print_z(group, slic3r_api::PluginCall(nullptr));
     }
     return native;
 }
@@ -4102,12 +4101,11 @@ void run_island_plan_builder(Print &print)
     run_ctx_extrusion_ordering payload = {};
     payload.print = reinterpret_cast<const print_handle *>(&print);
     payload.plan = reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan());
-    plugin_host_context context = host.prepare_plugin_host_context(STEP_ORDERING, plugin, &print);
-    plugin_run_context run = host.prepare_plugin_run_context(STEP_ORDERING, plugin, &context);
-    run.data = &payload;
-    plugin->setup(run, 1);
-    plugin->setup_run(run);
-    plugin->run(run);
+    // Account for this isolated invocation, not the earlier slicing run.
+    print.pipeline_progress().initialize({{STEP_ORDERING, {plugin->get_id()}}});
+    Test::Plugins::run_pipeline_plugin(host, print, STEP_ORDERING, *plugin, &payload);
+    print.pipeline_progress().verify_step_complete(STEP_ORDERING);
+    print.pipeline_progress().reset();
 }
 
 void check_island_plan_oracles(const Print &print, const DynamicPrintConfig &config,

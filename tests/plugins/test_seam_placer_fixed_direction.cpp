@@ -1977,11 +1977,14 @@ TEST_CASE("Random ordering routes the marked child of a protected event wrapper"
     slic3r_api::SeamPlacer reference=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     const c_point expected=reference.place_seam(loop,fixture.view(),{0,0});
     REQUIRE_FALSE(same_point(expected,loop.front()));
-    slic3r_api::OrchestratorView orchestrator(reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
     run_ctx_extrusion_ordering context{};
     context.print=reinterpret_cast<const print_handle *>(&fixture.prepared.print);
     context.plan=reinterpret_cast<printing_plan_handle *>(&fixture.prepared.print.mutable_printing_plan());
-    REQUIRE(orchestrator.execute(orchestrator.find_plugin("ordering.extrusion_tree.xy_serpentine"),context.print,context)==RAW_PLUGIN_EXECUTION_SUCCESS);
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("ordering.extrusion_tree.xy_serpentine");
+    REQUIRE(plugin != nullptr);
+    REQUIRE(host.is_plugin_active(plugin));
+    REQUIRE_NOTHROW(Test::Plugins::run_pipeline_plugin(host, fixture.prepared.print, STEP_ORDERING, *plugin, &context));
     CHECK(same_point(loop.front(),expected));
     CHECK(extrusion.root().child_count()==2);
     CHECK(extrusion.root().child(0).handle()==event);

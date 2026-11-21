@@ -1,5 +1,6 @@
 #include <catch2/catch.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <fstream>
@@ -51,8 +52,8 @@
    Call graph:
      TEST_CASE
        run_advanced_ordering
-         OrchestratorView::execute
-           Orchestrator::execute_plugin */
+         Test::Plugins::run_pipeline_plugin [bind the prepared source Print]
+           Advanced ordering setup, run and finalize */
 
 /*
 Advanced extrusion-tree ordering tests
@@ -69,9 +70,13 @@ is not used as test-only identity metadata.
 */
 
 namespace {
-// Execute the advanced provider on the borrowed print's mutable plan using prepared source regions; return the execution status.
-// Missing providers fail REQUIRE, and the plan remains print-owned.
-raw_plugin_execution_status run_advanced_ordering(Slic3r::Print &print);
+// Run the advanced provider on the borrowed plan with the prepared source
+// Print. A missing provider fails REQUIRE; runner errors propagate.
+void run_advanced_ordering(Slic3r::Print &print);
+
+// Drain the diagnostics produced by the call and check for the expected
+// ordering error. Match all fields on the same message.
+void check_advanced_diagnostic(const char *cause);
 
 using namespace Slic3r;
 using namespace Slic3r::Printing;
@@ -490,20 +495,31 @@ void check_ordering_disabled_recursively(const ExtrusionEntity &entity)
         check_ordering_disabled_recursively(*child);
 }
 
-raw_plugin_execution_status run_advanced_ordering(Print &print)
+void run_advanced_ordering(Print &print)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
-    slic3r_api::OrchestratorView view(
-        reinterpret_cast<orchestrator_handle *>(&orchestrator));
-    const slic3r_api::PluginView plugin = view.find_plugin(k_advanced_plugin);
-    REQUIRE(plugin.valid());
+    Plugin *plugin = orchestrator.get_plugin(k_advanced_plugin);
+    REQUIRE(plugin != nullptr);
+    REQUIRE(orchestrator.is_plugin_active(plugin));
     PrintingPlan &plan = print.mutable_printing_plan();
     run_ctx_extrusion_ordering context = {};
     // Regional routing reads PrintRegions from the real prepared Print while
     // the ordering provider mutates the deliberately synthetic plan below.
-    context.print = reinterpret_cast<const print_handle *>(&broad_source_print());
+    Print &source_print = broad_source_print();
+    context.print = reinterpret_cast<const print_handle *>(&source_print);
     context.plan = reinterpret_cast<printing_plan_handle *>(&plan);
-    return view.execute(plugin, context.print, context);
+    Test::Plugins::run_pipeline_plugin(orchestrator, source_print, STEP_ORDERING, *plugin, &context);
+}
+
+void check_advanced_diagnostic(const char *cause)
+{
+    const std::vector<Orchestrator::PluginMessage> messages = Orchestrator::instance().consume_plugin_messages();
+    CAPTURE(cause);
+    CHECK(std::any_of(messages.begin(), messages.end(), [cause](const Orchestrator::PluginMessage &message) {
+        return message.level == Orchestrator::PluginMessageLevel::Error &&
+            message.plugin_id == k_advanced_plugin && message.step == STEP_ORDERING &&
+            message.message.find(cause) != std::string::npos;
+    }));
 }
 
 } // namespace
@@ -561,7 +577,7 @@ TEST_CASE("Advanced ordering retains routed child identities when provisional se
         if (!provider)
             REQUIRE(extrusion_property_remove(mutable_root(extrusion).mutable_handle(), EXTRUSION_PROPERTY_TYPE_PERIMETER) != 0);
         publish_entry_points(extrusion, mm_point(0, 0), mm_point(10, 0));
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_advanced_ordering(print));
         REQUIRE(extrusion.root->child_count() == 2);
         CHECK(&extrusion.root->child(0) == first);
         CHECK(&extrusion.root->child(1) == second);
@@ -599,7 +615,7 @@ TEST_CASE("Advanced ordering respects fixed contour context and keeps structural
         const ExtrusionEntity *event = wrapper ? &root->child(0) : nullptr;
         PrintingExtrusion &extrusion = append_extrusion(tool, std::move(root), 1);
         publish_entry_points(extrusion, mm_point(0, 0), mm_point(0, 0));
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_advanced_ordering(print));
         CHECK(contour->ExtrusionEntity::first_point() == (wrapper ? Point::new_scale(5, 0) : Point::new_scale(0, 0)));
         CHECK(g_seam_state.place_count.load(std::memory_order_relaxed) == (wrapper ? 6 : 0));
         CHECK(&extrusion.root->child(contour_index) == contour);
@@ -632,7 +648,7 @@ TEST_CASE("Advanced ordering does not move a closed subloop anchored by a contin
     const ExtrusionEntity *contour = &root->child(1);
     PrintingExtrusion &extrusion = append_extrusion(tool, std::move(root), 1);
     publish_entry_points(extrusion, mm_point(-5, 0), mm_point(15, 0));
-    REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(run_advanced_ordering(print));
     CHECK(extrusion.root->is_continuous());
     CHECK(contour->ExtrusionEntity::first_point() == Point::new_scale(0, 0));
     CHECK(g_seam_state.place_count.load(std::memory_order_relaxed) == 0);
@@ -702,7 +718,10 @@ TEST_CASE("Advanced ordering diagnoses routed units emptied between coarse and f
         }
         g_seam_state.empty_victim = victim;
         g_seam_state.empty_trigger = reinterpret_cast<const extrusion_entity_handle *>(trigger);
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_PLUGIN_ERROR);
+        Orchestrator::instance().consume_plugin_messages();
+        REQUIRE_THROWS_WITH(run_advanced_ordering(print), Catch::Matchers::Contains(
+            "plugin 'ordering.extrusion_tree.advanced' reported an error during run."));
+        check_advanced_diagnostic("A precomputed seam unit became empty");
         CHECK(g_seam_state.trigger_count.load(std::memory_order_relaxed) == 5);
         CHECK(victim->ExtrusionEntity::empty());
         CHECK(victim->can_rotate()); // The invalidated unit was diagnosed, not silently consumed.
@@ -732,7 +751,7 @@ TEST_CASE("Advanced ordering shares one seam session across both parallel passes
     append_extrusion(third_tool, make_open_path(9.0, 0.0, 10.0, 0.0, true), 3);
     publish_entry_points(third_tool.extrusions[0], mm_point(9.0, 0.0), mm_point(10.0, 0.0));
 
-    REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(run_advanced_ordering(print));
     CHECK(g_seam_state.initialize_count.load(std::memory_order_relaxed) == 1);
     CHECK(g_seam_state.destroy_count.load(std::memory_order_relaxed) == 1);
     CHECK(g_seam_state.place_count.load(std::memory_order_relaxed) == 12);
@@ -774,7 +793,7 @@ TEST_CASE("Advanced ordering uses its sequential barrier before final refinement
 
     publish_entry_points(find_extrusion(second_tool, 30), mm_point(0.0, 5.0), mm_point(201.0, 5.0));
 
-    REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(run_advanced_ordering(print));
     PrintingToolGroup &ordered_first_tool = plan.groups[0].layers[0].tool_groups[0];
     PrintingToolGroup &ordered_second_tool = plan.groups[0].layers[0].tool_groups[1];
     REQUIRE(ordered_first_tool.extrusions.size() == 3);
@@ -809,7 +828,7 @@ TEST_CASE("Advanced ordering fixes reversible and nested trees",
         PrintingToolGroup &tool = append_tool(append_layer(plan.groups.back()), 0);
         append_extrusion(tool, make_open_path(10.0, 0.0, 1.0, 0.0, true), 1);
         publish_entry_points(tool.extrusions[0], mm_point(10.0, 0.0), mm_point(1.0, 0.0));
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_advanced_ordering(print));
         CHECK(tool.extrusions[0].root->first_point() == Point::new_scale(1.0, 0.0));
         CHECK(tool.extrusions[0].root->last_point() == Point::new_scale(10.0, 0.0));
         check_ordering_disabled_recursively(*tool.extrusions[0].root);
@@ -822,7 +841,7 @@ TEST_CASE("Advanced ordering fixes reversible and nested trees",
         PrintingToolGroup &tool = append_tool(append_layer(plan.groups.back()), 0);
         append_extrusion(tool, make_open_path(-1.0, 0.0, 1.0, 0.0, true), 2);
         publish_entry_points(tool.extrusions[0], mm_point(-1.0, 0.0), mm_point(1.0, 0.0));
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_advanced_ordering(print));
         CHECK(tool.extrusions[0].root->first_point() == Point::new_scale(-1.0, 0.0));
         CHECK(tool.extrusions[0].root->last_point() == Point::new_scale(1.0, 0.0));
     }
@@ -837,7 +856,7 @@ TEST_CASE("Advanced ordering fixes reversible and nested trees",
         append_extrusion(tool, make_collection(std::move(children), false, false), 3);
         publish_entry_points(tool.extrusions[0], mm_point(10.0, 0.0), mm_point(1.0, 0.0));
 
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_advanced_ordering(print));
         CHECK(tool.extrusions[0].root->first_point() == Point::new_scale(10.0, 0.0));
         CHECK(tool.extrusions[0].root->last_point() == Point::new_scale(1.0, 0.0));
         CHECK_FALSE(tool.extrusions[0].root->can_reverse());
@@ -863,7 +882,7 @@ TEST_CASE("Advanced ordering fixes reversible and nested trees",
         const ExtrusionEntity *second_handle = root->children()[1].get();
         append_extrusion(tool, std::move(root), 3);
         publish_entry_points(tool.extrusions[0], mm_point(10.0, 0.0), mm_point(30.0, 0.0));
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_advanced_ordering(print));
         CHECK(tool.extrusions[0].root->children()[0].get() == second_handle);
         CHECK(tool.extrusions[0].root->children()[1].get() == first_handle);
         CHECK(tool.extrusions[0].root->first_point() == Point::new_scale(30.0, 0.0));
@@ -887,7 +906,7 @@ TEST_CASE("Advanced ordering fixes reversible and nested trees",
         root_children.push_back(std::move(nested));
         append_extrusion(tool, make_collection(std::move(root_children), true, true), 4);
         publish_entry_points(tool.extrusions[0], mm_point(2.0, 0.0), mm_point(41.0, 0.0));
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_advanced_ordering(print));
         check_ordering_disabled_recursively(*tool.extrusions[0].root);
         Points points;
         tool.extrusions[0].root->collect_points(points);
@@ -922,7 +941,7 @@ TEST_CASE("Advanced ordering materializes seams on straight and arc loops",
         PrintingToolGroup &tool = append_tool(append_layer(plan.groups.back()), 0);
         append_extrusion(tool, make_rectangular_loop(0.0, 10.0), 1);
         publish_entry_points(tool.extrusions[0], mm_point(0.0, 0.0), mm_point(0.0, 0.0));
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_advanced_ordering(print));
         const ExtrusionEntity &loop = *tool.extrusions[0].root;
         CHECK(loop.first_point() == Point::new_scale(5.0, 0.0));
         CHECK(loop.last_point() == loop.first_point());
@@ -945,7 +964,7 @@ TEST_CASE("Advanced ordering materializes seams on straight and arc loops",
         append_extrusion(tool, make_arc_loop(true), 2);
         mutable_root(tool.extrusions[0]).get_or_add(slic3r_api::EPropertyZOffset::key).set(scale_i(0.3));
         publish_entry_points(tool.extrusions[0], mm_point(15.0, 10.0), mm_point(15.0, 10.0));
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_advanced_ordering(print));
         const ExtrusionEntity &loop = *tool.extrusions[0].root;
         CHECK(loop.first_point() == Point::new_scale(13.0, 6.0));
         CHECK(loop.last_point() == loop.first_point());
@@ -990,7 +1009,7 @@ TEST_CASE("Advanced ordering materializes seams on straight and arc loops",
         append_extrusion(tool, std::move(wrapper), 3);
         publish_entry_points(
             tool.extrusions[0], mm_point(0.0, 0.0), mm_point(0.0, 0.0));
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_advanced_ordering(print));
 
         const ExtrusionEntity &result = *tool.extrusions[0].root;
         REQUIRE(result.child_count() == 3);
@@ -1025,7 +1044,7 @@ TEST_CASE("Advanced ordering rotates a composed loop without replacing its child
     split_view.get_or_add(slic3r_api::EPropertyZOffset::key).set(scale_i(0.4));
     publish_entry_points(tool.extrusions[0], mm_point(0.0, 0.0), mm_point(0.0, 0.0));
 
-    REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(run_advanced_ordering(print));
     const ExtrusionEntity &result = *tool.extrusions[0].root;
     REQUIRE(result.child_count() == 4);
     CHECK(result.first_point() == Point::new_scale(5.0, 0.0));
@@ -1055,7 +1074,10 @@ TEST_CASE("Advanced ordering validates metadata and seam services",
         PrintingToolGroup &tool = append_tool(append_layer(plan.groups.back()), 0);
         append_extrusion(tool, std::make_unique<ExtrusionEntity>(false), 0);
         append_extrusion(tool, make_open_path(0.0, 0.0, 1.0, 0.0, false), 1);
-        CHECK(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_PLUGIN_ERROR);
+        Orchestrator::instance().consume_plugin_messages();
+        CHECK_THROWS_WITH(run_advanced_ordering(print), Catch::Matchers::Contains(
+            "plugin 'ordering.extrusion_tree.advanced' reported an error during run."));
+        check_advanced_diagnostic("missing the EntryPointProperty");
         CHECK(g_seam_state.initialize_count.load(std::memory_order_relaxed) == 1);
         CHECK(g_seam_state.destroy_count.load(std::memory_order_relaxed) == 1);
     }
@@ -1067,14 +1089,17 @@ TEST_CASE("Advanced ordering validates metadata and seam services",
         plan.groups.emplace_back();
         PrintingToolGroup &tool = append_tool(append_layer(plan.groups.back()), 0);
         append_extrusion(tool, std::make_unique<ExtrusionEntity>(false), 0);
-        REQUIRE(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_advanced_ordering(print));
         CHECK(g_seam_state.initialize_count.load(std::memory_order_relaxed) == 1);
     }
 
     SECTION("no active provider") {
         ScopedActivePlugins active{k_advanced_plugin};
         Print print;
-        CHECK(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_PLUGIN_ERROR);
+        Orchestrator::instance().consume_plugin_messages();
+        CHECK_THROWS_WITH(run_advanced_ordering(print), Catch::Matchers::Contains(
+            "plugin 'ordering.extrusion_tree.advanced' reported an error during run."));
+        check_advanced_diagnostic("does not identify an active provider");
         CHECK(g_seam_state.initialize_count.load(std::memory_order_relaxed) == 0);
     }
 
@@ -1082,7 +1107,10 @@ TEST_CASE("Advanced ordering validates metadata and seam services",
         ScopedActivePlugins active{k_advanced_plugin, k_seam_plugin};
         g_seam_state.mode = SeamPublishMode::Empty;
         Print print;
-        CHECK(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_PLUGIN_ERROR);
+        Orchestrator::instance().consume_plugin_messages();
+        CHECK_THROWS_WITH(run_advanced_ordering(print), Catch::Matchers::Contains(
+            "plugin 'ordering.extrusion_tree.advanced' reported an error during run."));
+        check_advanced_diagnostic("published an invalid session");
         CHECK(g_seam_state.destroy_count.load(std::memory_order_relaxed) == 0);
     }
 
@@ -1090,7 +1118,10 @@ TEST_CASE("Advanced ordering validates metadata and seam services",
         ScopedActivePlugins active{k_advanced_plugin, k_seam_plugin};
         g_seam_state.mode = SeamPublishMode::ThrowDuringInitialization;
         Print print;
-        CHECK(run_advanced_ordering(print) == RAW_PLUGIN_EXECUTION_PLUGIN_ERROR);
+        Orchestrator::instance().consume_plugin_messages();
+        CHECK_THROWS_WITH(run_advanced_ordering(print), Catch::Matchers::Contains(
+            "plugin 'ordering.extrusion_tree.advanced' reported an error during run."));
+        check_advanced_diagnostic("could not initialize its regional session");
         CHECK(g_seam_state.initialize_count.load(std::memory_order_relaxed) == 1);
         CHECK(g_seam_state.destroy_count.load(std::memory_order_relaxed) == 1);
     }

@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 
 /*
@@ -27,10 +28,10 @@ by their caller.
 
 Typical use after obtaining a plan, group, source layer and instance placement:
     std::map<coord_t, uint32_t> indices;
-    PrintingLayerGroup layers = layer_group_for_print_z(group, indices, layer.print_z(), ctx);
-    append_layer_once(layers, layer, ctx);
-    append_layer_instance_extrusions(plan, layers, layer, shift, catalog_id, ctx);
-    sort_layer_groups_by_print_z(group, ctx);
+    PrintingLayerGroup layers = layer_group_for_print_z(group, indices, layer.print_z(), call);
+    append_layer_once(layers, layer, call);
+    append_layer_instance_extrusions(plan, layers, layer, shift, catalog_id, call);
+    sort_layer_groups_by_print_z(group, call);
 The optional LayerExtrusionFilter restricts only the extrusion traversal; callers
 still choose which layer groups and source-layer context entries to create.
 The by-layer object and global auxiliary helpers also select layer context by the
@@ -66,13 +67,13 @@ struct LayerExtrusionFilter
 // Append object and local auxiliary layers selected by Z to a shared by-layer group.
 // Optionally omit layer zero and its auxiliaries already emitted by the first pass.
 void append_by_layer_object_layers(const Print &print, PrintingPlan &plan, PrintingGroup &group,
-    std::map<coord_t, uint32_t> &indices, const plugin_run_context *run_ctx,
+    std::map<coord_t, uint32_t> &indices, PluginCall call,
     const LayerExtrusionFilter &filter = {}, bool omit_first_layers = false);
 
 /* Return all object instances in model/source order with their shift cached. */
 std::vector<SourceInstance> source_instances(
     const Print &print,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /*
 Return the object-instance order for a complete-object plan.
@@ -83,7 +84,7 @@ nearest-neighbor walk over instance shifts depending on complete_objects_sort.
 */
 std::vector<SourceInstance> ordered_source_instances_for_object_plan(
     const Print &print,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /*
 Find or create the PrintingLayerGroup for print_z.
@@ -94,25 +95,25 @@ indices in the map and request a fresh view for each use.
 PrintingLayerGroup layer_group_for_print_z(PrintingGroup &group,
                                            std::map<coord_t, uint32_t> &layer_index_by_print_z,
                                            coord_t print_z,
-                                           const plugin_run_context *run_ctx);
+                                           PluginCall call);
 
 /* Store each source Layer pointer once in a PrintingLayerGroup. */
 void append_layer_once(
     PrintingLayerGroup &layer_group,
     const Layer &layer,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Find or create the tool bucket for one extruder inside one layer group. */
 PrintingToolGroup tool_group_for_extruder(
     PrintingLayerGroup &layer_group,
     extruder_index_t extruder_id,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Store each source LayerRegionIsland pointer once in a tool group. */
 void append_region_island_once(
     PrintingToolGroup &tool_group,
     const LayerRegionIsland &region_island,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /*
 Clone every printable role bucket of region_island for one object instance.
@@ -126,7 +127,7 @@ void append_region_island_instance_extrusions(PrintingPlan &plan,
                                               const LayerRegionIsland &region_island,
                                               c_point instance_shift,
                                               uint32_t printing_catalog_id,
-                                              const plugin_run_context *run_ctx);
+                                              PluginCall call);
 
 /*
 Append printable LayerRegionIslands selected from one Layer. The default filter
@@ -143,7 +144,7 @@ void append_layer_instance_extrusions(PrintingPlan &plan,
                                       const Layer &layer,
                                       c_point instance_shift,
                                       uint32_t printing_catalog_id,
-                                      const plugin_run_context *run_ctx,
+                                      PluginCall call,
                                       const LayerExtrusionFilter &filter = {});
 
 /*
@@ -158,7 +159,7 @@ void append_print_auxiliary_layers_to_group(const Print &print,
                                             PrintingPlan &plan,
                                             PrintingGroup &group,
                                             std::map<coord_t, uint32_t> &layer_index_by_print_z,
-                                             const plugin_run_context *run_ctx,
+                                             PluginCall call,
                                              const LayerExtrusionFilter &filter = {});
 
 /*
@@ -169,7 +170,7 @@ The optional filter selects source layers by its half-open Z interval.
 bool append_print_auxiliary_group(
     const Print &print,
     PrintingPlan &plan,
-    const plugin_run_context *run_ctx,
+    PluginCall call,
     const LayerExtrusionFilter &filter = {});
 
 /*
@@ -180,12 +181,12 @@ current position; the source tree and public ABI remain unchanged.
 void translate_extrusion_tree(
     MutableExtrusionEntity entity,
     c_point shift,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Sort the layer groups after a construction walk that discovered them object by object. */
 void sort_layer_groups_by_print_z(
     PrintingGroup &group,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 }}} // namespace slic3r_api::Ordering::PlanBuilderCommon
 

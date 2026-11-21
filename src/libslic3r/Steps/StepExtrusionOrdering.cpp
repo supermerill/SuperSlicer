@@ -14,14 +14,15 @@
    plugins clone or reorder it into PrintingPlan, the output movement plan.
    run_step() rejects unrecognized tree orderers when source trees carry atomic
    bridge strands, before any provider setup or run can change them. It then
-    invokes enabled ordering plugins sequentially. Only after all have succeeded,
-    finalization disables sorting, reversal and rotation on every stored tree,
-    including empty nodes and event descendants at every scope. Provider failures
-    propagate before this boundary. validate_post() checks the resulting plan and
-    reports any remaining permission with its storage path. clear() releases this
-    step's results before recomputation. The Print owns the plan throughout;
-    finalization changes no geometry, properties, identities or ownership.
-    Debug validation also rejects legacy node types at the canonical plan boundary.
+   invokes enabled ordering plugins sequentially, with one runner session per
+   plugin that publishes a pipeline table. Only after all have succeeded,
+   finalization disables sorting, reversal and rotation on every stored tree,
+   including empty nodes and event descendants at every scope. Provider failures
+   propagate before this boundary. validate_post() checks the resulting plan and
+   reports any remaining permission with its storage path. clear() releases this
+   step's results before recomputation. The Print owns the plan throughout;
+   finalization changes no geometry, properties, identities or ownership.
+   Debug validation also rejects legacy node types at the canonical plan boundary.
 
    Representative direct calls:
 
@@ -33,15 +34,16 @@
            |   `-- validate_layer_perimeters()
            |       `-- validate_perimeter_entity()
            |-- selected_or_active_plugins_for_step()
-           |-- run_single_run_plugin() [run each provider and complete progress]
+           |-- run_pipeline_plugin() [borrow the payload through session finalization]
+           |-- run_single_run_plugin() [pass the same payload to legacy providers]
            |-- finalize_ordering_plan()
            |   |-- lock_ordering_events() [every plan/group/layer/tool scope]
            |   `-- lock_ordering_tree() [disable permissions without changing content]
            `-- validate_post()
 
-   Provider lifecycle calls occur only after the atomic-strand compatibility
-   check. Their order is setup, setup_run, then run; tree branches show callers,
-   not an additional processing pipeline. */
+   Both lifecycles start only after the atomic-strand compatibility check.
+   A pipeline session runs setup, run and finalize; a legacy provider runs
+   setup, setup_run and run. Each provider finishes before the next starts. */
 #include "StepExtrusionOrdering.hpp"
 
 #include <algorithm>
@@ -559,7 +561,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
                         requires_atomic=requires_atomic || contains_atomic(root);
     if (requires_atomic)
         for (const Plugin *plugin : plugins)
-            if (plugin->get_exclusive_group()=="ordering.extrusion_tree" &&
+            if (plugin != nullptr && plugin->get_exclusive_group()=="ordering.extrusion_tree" &&
                 plugin->get_id()!="ordering.extrusion_tree.advanced" &&
                 plugin->get_id()!="ordering.extrusion_tree.xy_serpentine" &&
                 plugin->get_id()!="ordering.extrusion_tree.default")
@@ -570,7 +572,10 @@ void run_step(Orchestrator &orchestrator, Print &print)
             continue;
         last_plugin_id = plugin->get_id();
 
-        Detail::run_single_run_plugin(orchestrator, print, STEP_ORDERING, *plugin, &payload);
+        if (const raw_pipeline_interface *table = plugin->pipeline_interface())
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_ORDERING, *plugin, *table, &payload);
+        else
+            Detail::run_single_run_plugin(orchestrator, print, STEP_ORDERING, *plugin, &payload);
     }
 
     finalize_ordering_plan(plan, print);

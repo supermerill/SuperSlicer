@@ -10,7 +10,6 @@
 #include <string>
 #include <utility>
 
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 
 /*
@@ -51,15 +50,15 @@ namespace slic3r_api { namespace Ordering { namespace PlanBuilderCommon {
 // and allocation failures propagate. The optional interval is half-open in scaled Z.
 // Omitting first layers excludes object layer zero and auxiliaries at or below it.
 void append_by_layer_object_layers(const Print &print, PrintingPlan &plan, PrintingGroup &group,
-    std::map<coord_t, uint32_t> &indices, const plugin_run_context *run_ctx,
+    std::map<coord_t, uint32_t> &indices, PluginCall call,
     const LayerExtrusionFilter &filter, bool omit_first_layers);
 
 void append_by_layer_object_layers(const Print &print, PrintingPlan &plan, PrintingGroup &group,
-    std::map<coord_t, uint32_t> &indices, const plugin_run_context *run_ctx,
+    std::map<coord_t, uint32_t> &indices, PluginCall call,
     const LayerExtrusionFilter &filter, bool omit_first_layers)
 {
     for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const Object object = print.object(object_idx);
         for (uint32_t instance_idx = 0; instance_idx < object.instance_count(); ++instance_idx)
             group.append_printing_catalog_id(plan, plan.find_or_add_object_instance(object, instance_idx));
@@ -67,19 +66,19 @@ void append_by_layer_object_layers(const Print &print, PrintingPlan &plan, Print
         for (uint32_t kind = 0; kind < 2; ++kind) {
             const uint32_t count = kind == 0 ? object.layer_count() : object.auxiliary_layer_count();
             for (uint32_t idx = 0; idx < count; ++idx) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 const Layer layer = kind == 0 ? object.layer(idx) : object.auxiliary_layer(idx);
                 if (omit_first_layers && (kind == 0 ? idx == 0 : layer.print_z() <= first_z))
                     continue;
                 if (filter.print_z_interval && (layer.print_z() < filter.print_z_interval->first ||
                     layer.print_z() >= filter.print_z_interval->second))
                     continue;
-                PrintingLayerGroup layers = layer_group_for_print_z(group, indices, layer.print_z(), run_ctx);
-                append_layer_once(layers, layer, run_ctx);
+                PrintingLayerGroup layers = layer_group_for_print_z(group, indices, layer.print_z(), call);
+                append_layer_once(layers, layer, call);
                 for (const std::pair<uint32_t, c_point> &projection : layer_instance_projections(object, layer)) {
-                    throw_if_cancelled(run_ctx);
+                    call.throw_if_cancelled();
                     const uint32_t catalog = plan.find_or_add_object_instance(object, projection.first);
-                    append_layer_instance_extrusions(plan, layers, layer, projection.second, catalog, run_ctx, filter);
+                    append_layer_instance_extrusions(plan, layers, layer, projection.second, catalog, call, filter);
                 }
             }
         }
@@ -106,17 +105,17 @@ nearest-neighbor walk over instance shifts depending on complete_objects_sort.
 */
 std::vector<SourceInstance> ordered_source_instances_for_object_plan(
     const Print &print,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Return all object instances in model/source order with their shift cached. */
 std::vector<SourceInstance> source_instances(
     const Print &print,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Greedy nearest-neighbor ordering used for complete_objects_sort=nearest. */
 static void order_instances_by_nearest(
     std::vector<SourceInstance> &instances,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 // Serialize an optional enum setting; missing settings produce an empty value.
 static std::string config_string_value(const Config &config, const char *key);
@@ -130,7 +129,7 @@ owns copies; cancellation and allocation failures propagate without changing sou
 bool append_print_auxiliary_group(
     const Print &print,
     PrintingPlan &plan,
-    const plugin_run_context *run_ctx,
+    PluginCall call,
     const LayerExtrusionFilter &filter);
 
 /*
@@ -146,7 +145,7 @@ void append_print_auxiliary_layers_to_group(const Print &print,
                                             PrintingPlan &plan,
                                             PrintingGroup &group,
                                             std::map<coord_t, uint32_t> &layer_index_by_print_z,
-                                             const plugin_run_context *run_ctx,
+                                             PluginCall call,
                                              const LayerExtrusionFilter &filter);
 
 /*
@@ -158,13 +157,13 @@ indices in the map and request a fresh view for each use.
 PrintingLayerGroup layer_group_for_print_z(PrintingGroup &group,
                                            std::map<coord_t, uint32_t> &layer_index_by_print_z,
                                            coord_t print_z,
-                                           const plugin_run_context *run_ctx);
+                                           PluginCall call);
 
 /* Store each source Layer pointer once in a PrintingLayerGroup. */
 void append_layer_once(
     PrintingLayerGroup &layer_group,
     const Layer &layer,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /*
 Append printable LayerRegionIslands selected from one Layer. The default filter
@@ -181,7 +180,7 @@ void append_layer_instance_extrusions(PrintingPlan &plan,
                                       const Layer &layer,
                                       c_point instance_shift,
                                       uint32_t printing_catalog_id,
-                                      const plugin_run_context *run_ctx,
+                                      PluginCall call,
                                       const LayerExtrusionFilter &filter);
 
 /*
@@ -196,18 +195,18 @@ void append_region_island_instance_extrusions(PrintingPlan &plan,
                                               const LayerRegionIsland &region_island,
                                               c_point instance_shift,
                                               uint32_t printing_catalog_id,
-                                              const plugin_run_context *run_ctx);
+                                              PluginCall call);
 
 /* Return true when at least one ordering role bucket contains printable work. */
 static bool region_island_has_printable_extrusions(
     const LayerRegionIsland &region_island,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Find or create the tool bucket for one extruder inside one layer group. */
 PrintingToolGroup tool_group_for_extruder(
     PrintingLayerGroup &layer_group,
     extruder_index_t extruder_id,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /*
 Translate stored geometry in the owned canonical clone through the core bridge
@@ -217,24 +216,24 @@ current position; the source tree and public ABI remain unchanged.
 void translate_extrusion_tree(
     MutableExtrusionEntity entity,
     c_point shift,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Store each source LayerRegionIsland pointer once in a tool group. */
 void append_region_island_once(
     PrintingToolGroup &tool_group,
     const LayerRegionIsland &region_island,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Sort the layer groups after a construction walk that discovered them object by object. */
 void sort_layer_groups_by_print_z(
     PrintingGroup &group,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 std::vector<SourceInstance> ordered_source_instances_for_object_plan(
     const Print &print,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    std::vector<SourceInstance> out = source_instances(print, run_ctx);
+    std::vector<SourceInstance> out = source_instances(print, call);
     const std::string sort_mode = config_string_value(print.config(), "complete_objects_sort");
 
     if (sort_mode == "lowz") {
@@ -271,7 +270,7 @@ std::vector<SourceInstance> ordered_source_instances_for_object_plan(
         the closest remaining instance center. A later plugin can replace this
         builder if it wants a richer route optimizer.
         */
-        order_instances_by_nearest(out, run_ctx);
+        order_instances_by_nearest(out, call);
     }
 
     return out;
@@ -279,11 +278,11 @@ std::vector<SourceInstance> ordered_source_instances_for_object_plan(
 
 std::vector<SourceInstance> source_instances(
     const Print &print,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     std::vector<SourceInstance> out;
     for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const Object object = print.object(object_idx);
         /*
         The data tree stores layers once per PrintObject, not once per physical
@@ -292,7 +291,7 @@ std::vector<SourceInstance> source_instances(
         the correct instance shift.
         */
         for (uint32_t object_instance_idx = 0; object_instance_idx < object.instance_count(); ++object_instance_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             SourceInstance source;
             source.object = object;
             source.object_idx = object_idx;
@@ -307,16 +306,16 @@ std::vector<SourceInstance> source_instances(
 
 static void order_instances_by_nearest(
     std::vector<SourceInstance> &instances,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     std::vector<SourceInstance> remaining = std::move(instances);
     c_point current = {};
     instances.clear();
     instances.reserve(remaining.size());
 
     while (!remaining.empty()) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         /*
         Each iteration fixes exactly one instance in the output order. We keep
         the selected instance position as the next start point, which makes the
@@ -326,7 +325,7 @@ static void order_instances_by_nearest(
         distsqrf_t selected_distance = norm_square(remaining.front().shift - current);
 
         for (size_t idx = 1; idx < remaining.size(); ++idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             const distsqrf_t candidate_distance = norm_square(remaining[idx].shift - current);
             if (candidate_distance < selected_distance ||
                 (candidate_distance == selected_distance && remaining[idx].object_idx < remaining[selected_idx].object_idx)) {
@@ -340,7 +339,7 @@ static void order_instances_by_nearest(
         }
 
         current = remaining[selected_idx].shift;
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         instances.push_back(remaining[selected_idx]);
         remaining.erase(remaining.begin() + selected_idx);
     }
@@ -355,10 +354,10 @@ static std::string config_string_value(const Config &config, const char *key)
 bool append_print_auxiliary_group(
     const Print &print,
     PrintingPlan &plan,
-    const plugin_run_context *run_ctx,
+    PluginCall call,
     const LayerExtrusionFilter &filter)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     const Object auxiliary_object = print.auxiliary_object();
     bool has_layers = false;
     for (uint32_t idx = 0; idx < auxiliary_object.auxiliary_layer_count(); ++idx) {
@@ -374,15 +373,15 @@ bool append_print_auxiliary_group(
     print-level helper layers do not belong to any model object, so they get a
     deterministic leading group of their own.
     */
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     PrintingGroup group = plan.append_group();
     if (!group.valid())
         return false;
 
     std::map<coord_t, uint32_t> layer_index_by_print_z;
     append_print_auxiliary_layers_to_group(
-        print, plan, group, layer_index_by_print_z, run_ctx, filter);
-    sort_layer_groups_by_print_z(group, run_ctx);
+        print, plan, group, layer_index_by_print_z, call, filter);
+    sort_layer_groups_by_print_z(group, call);
     return true;
 }
 
@@ -390,10 +389,10 @@ void append_print_auxiliary_layers_to_group(const Print &print,
                                             PrintingPlan &plan,
                                             PrintingGroup &group,
                                             std::map<coord_t, uint32_t> &layer_index_by_print_z,
-                                             const plugin_run_context *run_ctx,
+                                             PluginCall call,
                                              const LayerExtrusionFilter &filter)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     const Object auxiliary_object = print.auxiliary_object();
     if (auxiliary_object.auxiliary_layer_count() == 0)
         return;
@@ -404,26 +403,26 @@ void append_print_auxiliary_layers_to_group(const Print &print,
     shift.
     */
     for (uint32_t layer_idx = 0; layer_idx < auxiliary_object.auxiliary_layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const Layer layer = auxiliary_object.auxiliary_layer(layer_idx);
         if (filter.print_z_interval && (layer.print_z() < filter.print_z_interval->first ||
             layer.print_z() >= filter.print_z_interval->second))
             continue;
         PrintingLayerGroup layer_group =
             layer_group_for_print_z(
-                group, layer_index_by_print_z, layer.print_z(), run_ctx);
-        append_layer_once(layer_group, layer, run_ctx);
+                group, layer_index_by_print_z, layer.print_z(), call);
+        append_layer_once(layer_group, layer, call);
         append_layer_instance_extrusions(
-            plan, layer_group, layer, c_point{}, UINT32_MAX, run_ctx, filter);
+            plan, layer_group, layer, c_point{}, UINT32_MAX, call, filter);
     }
 }
 
 PrintingLayerGroup layer_group_for_print_z(PrintingGroup &group,
                                            std::map<coord_t, uint32_t> &layer_index_by_print_z,
                                            const coord_t print_z,
-                                           const plugin_run_context *run_ctx)
+                                           PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     const std::map<coord_t, uint32_t>::iterator existing = layer_index_by_print_z.find(print_z);
     if (existing != layer_index_by_print_z.end())
         return group.layer_group(existing->second);
@@ -434,7 +433,7 @@ PrintingLayerGroup layer_group_for_print_z(PrintingGroup &group,
     parent every time the caller asks for this print_z again.
     */
     const uint32_t layer_idx = group.layer_group_count();
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     PrintingLayerGroup layer_group = group.append_layer_group(print_z);
     layer_index_by_print_z.emplace(print_z, layer_idx);
     return layer_group;
@@ -443,7 +442,7 @@ PrintingLayerGroup layer_group_for_print_z(PrintingGroup &group,
 void append_layer_once(
     PrintingLayerGroup &layer_group,
     const Layer &layer,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     /*
     Several object instances may copy extrusions from the same source Layer into
@@ -451,11 +450,11 @@ void append_layer_once(
     once avoids repeated later scans over the same layer.
     */
     for (uint32_t idx = 0; idx < layer_group.layer_count(); ++idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (layer_group.layer(idx).same_handle(layer))
             return;
     }
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     layer_group.append_layer(layer);
 }
 
@@ -464,21 +463,21 @@ void append_layer_instance_extrusions(PrintingPlan &plan,
                                       const Layer &layer,
                                       const c_point instance_shift,
                                       const uint32_t printing_catalog_id,
-                                      const plugin_run_context *run_ctx,
+                                      PluginCall call,
                                       const LayerExtrusionFilter &filter)
 {
     if (filter.print_z_interval &&
         (layer.print_z() < filter.print_z_interval->first || layer.print_z() >= filter.print_z_interval->second))
         return;
     for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (filter.island_indices != nullptr &&
             std::find(filter.island_indices->begin(), filter.island_indices->end(), island_idx) == filter.island_indices->end())
             continue;
         const LayerIsland island = layer.island(island_idx);
         for (uint32_t region_island_idx = 0; region_island_idx < island.region_island_count();
              ++region_island_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             /*
             The layer tree already encodes the region/extruder split. The plan
             only clones the printable role buckets and applies the caller's
@@ -488,7 +487,7 @@ void append_layer_instance_extrusions(PrintingPlan &plan,
                                                      island.region_island(region_island_idx),
                                                      instance_shift,
                                                      printing_catalog_id,
-                                                     run_ctx);
+                                                     call);
         }
     }
 }
@@ -498,18 +497,18 @@ void append_region_island_instance_extrusions(PrintingPlan &plan,
                                               const LayerRegionIsland &region_island,
                                               const c_point instance_shift,
                                               const uint32_t printing_catalog_id,
-                                              const plugin_run_context *run_ctx)
+                                              PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
-    if (!region_island_has_printable_extrusions(region_island, run_ctx))
+    call.throw_if_cancelled();
+    if (!region_island_has_printable_extrusions(region_island, call))
         return;
 
     const extruder_index_t extruder_id = region_island.extruder_id();
     PrintingToolGroup tool_group = tool_group_for_extruder(
-        layer_group, extruder_id, run_ctx);
+        layer_group, extruder_id, call);
 
     for (const raw_extrusion_role role : k_region_island_roles) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (!region_island.has_extrusion(role))
             continue;
 
@@ -522,7 +521,7 @@ void append_region_island_instance_extrusions(PrintingPlan &plan,
         role boundary here lets later ordering still distinguish perimeters,
         infill, support, ironing and other buckets without flattening the tree.
         */
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingExtrusion extrusion =
             tool_group.append_extrusion_clone_from_region_island(
                 plan, region_island, role, printing_catalog_id);
@@ -533,18 +532,18 @@ void append_region_island_instance_extrusions(PrintingPlan &plan,
         Source roots are object-local. The plan owns this clone, so translating
         it here makes the plan self-contained in platter coordinates.
         */
-        translate_extrusion_tree(extrusion.mutable_root(), instance_shift, run_ctx);
+        translate_extrusion_tree(extrusion.mutable_root(), instance_shift, call);
     }
 
-    append_region_island_once(tool_group, region_island, run_ctx);
+    append_region_island_once(tool_group, region_island, call);
 }
 
 static bool region_island_has_printable_extrusions(
     const LayerRegionIsland &region_island,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     for (const raw_extrusion_role role : k_region_island_roles) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (!region_island.has_extrusion(role))
             continue;
         /*
@@ -561,7 +560,7 @@ static bool region_island_has_printable_extrusions(
 PrintingToolGroup tool_group_for_extruder(
     PrintingLayerGroup &layer_group,
     const extruder_index_t extruder_id,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     /*
     Tool groups are local to one print Z. Reusing the existing group keeps all
@@ -569,21 +568,21 @@ PrintingToolGroup tool_group_for_extruder(
     decides whether that group should move.
     */
     for (uint32_t idx = 0; idx < layer_group.tool_group_count(); ++idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingToolGroup tool_group = layer_group.tool_group(idx);
         if (tool_group.extruder_id() == extruder_id)
             return tool_group;
     }
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     return layer_group.append_tool_group(extruder_id);
 }
 
 void translate_extrusion_tree(
     MutableExtrusionEntity entity,
     const c_point shift,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (!entity.valid())
         return;
     // Translate the owned geometry without manufacturing points for commands
@@ -595,7 +594,7 @@ void translate_extrusion_tree(
 void append_region_island_once(
     PrintingToolGroup &tool_group,
     const LayerRegionIsland &region_island,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     /*
     A single LayerRegionIsland may contribute several role buckets to the same
@@ -603,20 +602,20 @@ void append_region_island_once(
     while PrintingExtrusion entries carry the per-role cloned roots.
     */
     for (uint32_t idx = 0; idx < tool_group.region_island_count(); ++idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (tool_group.region_island(idx).same_handle(region_island))
             return;
     }
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     tool_group.append_region_island(region_island);
 }
 
 void sort_layer_groups_by_print_z(
     PrintingGroup &group,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     for (uint32_t target_idx = 0; target_idx < group.layer_group_count(); ++target_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         /*
         Use selection sort over the ABI move primitive. It is not the shortest
         C++ code, but it avoids storing child handles across moves and keeps the
@@ -625,7 +624,7 @@ void sort_layer_groups_by_print_z(
         uint32_t selected_idx = target_idx;
         coord_t selected_z = group.layer_group(target_idx).print_z();
         for (uint32_t candidate_idx = target_idx + 1; candidate_idx < group.layer_group_count(); ++candidate_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             const coord_t candidate_z = group.layer_group(candidate_idx).print_z();
             if (candidate_z < selected_z) {
                 selected_idx = candidate_idx;
@@ -633,7 +632,7 @@ void sort_layer_groups_by_print_z(
             }
         }
         if (selected_idx != target_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             group.move_layer_group(selected_idx, target_idx);
         }
     }

@@ -14,7 +14,7 @@
 
 #include "CustomGCodePerPrintZRecord.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 
 /*
@@ -27,9 +27,12 @@ priority order: normal object extrusions are assigned to the selected tool
 first, then the tool required by a color-change event is placed first on its
 layer.
 
+Each ordering run borrows the Print and its plan. Both plugins allocate an empty
+session; each reads the height marker table when it runs and retains no copy.
+
 The normal execution flow is:
 
-    CustomGCodeToolOverrides (priority 50)
+    CustomGCodeToolOverrides::pipeline_run() (priority 50)
     |-- index ToolChange rows by their scaled Z
     |-- keep each group's first object tool below all effective ToolChanges
     |-- select the last MultiAsSingle ToolChange at or below each layer's Z
@@ -39,7 +42,7 @@ The normal execution flow is:
     default ordering plugins
     `-- order the resulting tool and extrusion groups
 
-    CustomGCodeEventTools (priority 150)
+    CustomGCodeEventTools::pipeline_run() (priority 150)
     |-- resolve every ColorChange or converted ToolChange target in advance
     |-- reject conflicting targets on the same layer before mutation
     |-- create the target tool group when it is absent
@@ -228,7 +231,7 @@ void apply_color_event_tools(const CustomGCodeTable &table,
     }
 }
 
-class CustomGCodeToolOverrides final : public PluginBase
+class CustomGCodeToolOverrides final : public PluginPipeline<run_ctx_extrusion_ordering, EmptySession>
 {
 public:
     static CustomGCodeToolOverrides &instance(orchestrator_handle *orchestrator)
@@ -236,7 +239,8 @@ public:
         static CustomGCodeToolOverrides plugin(orchestrator);
         return plugin;
     }
-    explicit CustomGCodeToolOverrides(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Bind this plugin to the host that registers it.
+    explicit CustomGCodeToolOverrides(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return "ordering.custom_gcode_tool_overrides"; }
@@ -253,13 +257,18 @@ private:
                                           RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE};
         return 1;
     }
-    void run_impl(const plugin_run_context *run_context) const override {
-        const run_ctx_extrusion_ordering *context = plugin_ctx_as_extrusion_ordering(run_context);
-        assert(context != nullptr && context->print != nullptr && context->plan != nullptr);
-        if (context == nullptr || context->print == nullptr || context->plan == nullptr)
-            return;
-        const Print print(context->print);
-        PrintingPlan plan(context->plan);
+    // Allocate a session without retaining any print data.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_ordering &) const override
+    {
+        return std::make_unique<EmptySession>();
+    }
+
+    // Apply configured tool overrides at the corresponding plan heights.
+    void pipeline_run(PluginCall, run_ctx_extrusion_ordering &payload, EmptySession &) const override
+    {
+        assert(payload.print != nullptr && payload.plan != nullptr);
+        const Print print(payload.print);
+        PrintingPlan plan(payload.plan);
         const uint32_t extruder_count = print.config().get("nozzle_diameter").size();
         const std::optional<CustomGCodeTable> table = read_custom_gcode_per_print_z(print);
         if (table)
@@ -267,7 +276,7 @@ private:
     }
 };
 
-class CustomGCodeEventTools final : public PluginBase
+class CustomGCodeEventTools final : public PluginPipeline<run_ctx_extrusion_ordering, EmptySession>
 {
 public:
     static CustomGCodeEventTools &instance(orchestrator_handle *orchestrator)
@@ -275,7 +284,8 @@ public:
         static CustomGCodeEventTools plugin(orchestrator);
         return plugin;
     }
-    explicit CustomGCodeEventTools(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Bind this plugin to the host that registers it.
+    explicit CustomGCodeEventTools(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return "ordering.custom_gcode_event_tools"; }
@@ -292,13 +302,18 @@ private:
                                           RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE};
         return 1;
     }
-    void run_impl(const plugin_run_context *run_context) const override {
-        const run_ctx_extrusion_ordering *context = plugin_ctx_as_extrusion_ordering(run_context);
-        assert(context != nullptr && context->print != nullptr && context->plan != nullptr);
-        if (context == nullptr || context->print == nullptr || context->plan == nullptr)
-            return;
-        const Print print(context->print);
-        PrintingPlan plan(context->plan);
+    // Allocate a session without retaining any print data.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_ordering &) const override
+    {
+        return std::make_unique<EmptySession>();
+    }
+
+    // Record the tool visits required by color-change events at plan heights.
+    void pipeline_run(PluginCall, run_ctx_extrusion_ordering &payload, EmptySession &) const override
+    {
+        assert(payload.print != nullptr && payload.plan != nullptr);
+        const Print print(payload.print);
+        PrintingPlan plan(payload.plan);
         const uint32_t extruder_count = print.config().get("nozzle_diameter").size();
         const std::optional<CustomGCodeTable> table = read_custom_gcode_per_print_z(print);
         if (table)

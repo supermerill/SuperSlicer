@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Plugins/Common/ExtrusionTreeReverse.hpp"
 
@@ -23,11 +24,12 @@ which seam, direction, or ordering should be selected.
 A marked bridge strand is one continuous unit even when splitting gave it child
 paths. Test atomic_strand() before descending into a tree; any permitted reversal
 uses ExtrusionTree::reverse_tree_keeping_loops() on the complete strand, then final
-ordering can lock its flags.
+ordering can lock its flags. Pass the current PluginCall so a stopped ordering
+execution can unwind. Without a host call, these helpers do not check for a stop.
 
 Example after choosing to reverse a MutableExtrusionEntity strand:
     if (atomic_strand(strand.readonly()) && strand.readonly().reversible())
-        ExtrusionTree::reverse_tree_keeping_loops(strand, CancellationToken(run_ctx));
+        ExtrusionTree::reverse_tree_keeping_loops(strand, CancellationToken(call));
 */
 
 namespace slic3r_api { namespace Ordering { namespace TreeOrderingGeometry {
@@ -42,7 +44,7 @@ bool atomic_strand(const ExtrusionEntity &entity);
 void rotate_loop_to_seam(storage_handle *scratch_storage,
                          MutableExtrusionEntity loop,
                          c_point seam,
-                         const plugin_run_context *run_ctx = nullptr);
+                         PluginCall call = PluginCall(nullptr));
 
 /* Borrow loop, validate the original provider point, then return a legal entry
    without mutation or consumption. No scratch storage is retained. Invalid
@@ -51,7 +53,7 @@ void rotate_loop_to_seam(storage_handle *scratch_storage,
 c_point legal_seam_point(const ExtrusionEntity &loop,
                          c_point requested,
                          bool ancestors_allow_seams,
-                         const plugin_run_context *run_ctx = nullptr);
+                         PluginCall call = PluginCall(nullptr));
 
 /* Recompute and materialize the legal description immediately before mutation;
    retain rotation permission for further geometry passes. Scratch storage owns
@@ -62,7 +64,7 @@ void rotate_loop_to_legal_seam(storage_handle *scratch_storage,
                               MutableExtrusionEntity loop,
                               c_point requested,
                               bool ancestors_allow_seams,
-                              const plugin_run_context *run_ctx = nullptr);
+                              PluginCall call = PluginCall(nullptr));
 
 /* Borrow direct parent/child views and read the shared continuity rule. Carry
    the result through nested wrappers for provider binding and route creation. */
@@ -73,12 +75,13 @@ bool can_choose_child_seam(const ExtrusionEntity &parent,
 /* Consume only rotation on a borrowed finalized subtree without allocation or
    geometry edits. Cancellation may stop consumption between nodes. */
 void disable_rotation_recursively(MutableExtrusionEntity entity,
-                                  const plugin_run_context *run_ctx = nullptr);
+                                  PluginCall call = PluginCall(nullptr));
 
-/* Remove sorting, reversal and rotation permissions from finalized descendants. */
+/* Remove sorting, reversal and rotation permissions from finalized descendants.
+   A stop can leave the tree partly processed. */
 void disable_ordering_flags_recursively(
     MutableExtrusionEntity entity,
-    const plugin_run_context *run_ctx = nullptr);
+    PluginCall call = PluginCall(nullptr));
 
 /*
 Resolve the first source LayerRegion touched by a PrintingExtrusion.

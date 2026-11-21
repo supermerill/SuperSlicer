@@ -1,5 +1,6 @@
 #include <catch2/catch.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <fstream>
 #include <initializer_list>
@@ -46,8 +47,8 @@
    Call graph:
      TEST_CASE
        run_serpentine
-         OrchestratorView::execute
-           Orchestrator::execute_plugin */
+         Test::Plugins::run_pipeline_plugin [bind the prepared source Print]
+           XY-serpentine setup, run and finalize */
 
 /*
 XY-serpentine ordering tests
@@ -60,9 +61,13 @@ policy while test-only identity remains beside the stable extrusion root.
 */
 
 namespace {
-// Execute the serpentine provider on the borrowed print's mutable plan using prepared source regions; return the execution status.
-// Missing providers fail REQUIRE, and the plan remains print-owned.
-raw_plugin_execution_status run_serpentine(Slic3r::Print &print);
+// Run the serpentine provider on the borrowed plan with the prepared source
+// Print. A missing provider fails REQUIRE; runner errors propagate.
+void run_serpentine(Slic3r::Print &print);
+
+// Drain the diagnostics produced by the call and check for the expected
+// ordering error. Match all fields on the same message.
+void check_serpentine_diagnostic(const char *cause);
 
 using namespace Slic3r;
 using namespace Slic3r::Printing;
@@ -398,20 +403,31 @@ void check_fixed(const ExtrusionEntity &entity)
         check_fixed(*child);
 }
 
-raw_plugin_execution_status run_serpentine(Print &print)
+void run_serpentine(Print &print)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
-    slic3r_api::OrchestratorView view(
-        reinterpret_cast<orchestrator_handle *>(&orchestrator));
-    const slic3r_api::PluginView provider = view.find_plugin(k_serpentine_plugin);
-    REQUIRE(provider.valid());
+    Plugin *plugin = orchestrator.get_plugin(k_serpentine_plugin);
+    REQUIRE(plugin != nullptr);
+    REQUIRE(orchestrator.is_plugin_active(plugin));
     PrintingPlan &plan = print.mutable_printing_plan();
     run_ctx_extrusion_ordering context = {};
     // Regional routing reads PrintRegions from the real prepared Print while
     // the ordering provider mutates the deliberately synthetic plan below.
-    context.print = reinterpret_cast<const print_handle *>(&broad_source_print());
+    Print &source_print = broad_source_print();
+    context.print = reinterpret_cast<const print_handle *>(&source_print);
     context.plan = reinterpret_cast<printing_plan_handle *>(&plan);
-    return view.execute(provider, context.print, context);
+    Test::Plugins::run_pipeline_plugin(orchestrator, source_print, STEP_ORDERING, *plugin, &context);
+}
+
+void check_serpentine_diagnostic(const char *cause)
+{
+    const std::vector<Orchestrator::PluginMessage> messages = Orchestrator::instance().consume_plugin_messages();
+    CAPTURE(cause);
+    CHECK(std::any_of(messages.begin(), messages.end(), [cause](const Orchestrator::PluginMessage &message) {
+        return message.level == Orchestrator::PluginMessageLevel::Error &&
+            message.plugin_id == k_serpentine_plugin && message.step == STEP_ORDERING &&
+            message.message.find(cause) != std::string::npos;
+    }));
 }
 
 } // namespace
@@ -453,7 +469,7 @@ TEST_CASE("XY-serpentine ordering follows its directed weighted sweep",
     append_extrusion(tool, make_open_path(9.5, 2.0, 10.5, 2.0), 10);
     append_extrusion(tool, make_open_path(-0.5, 0.0, 0.5, 0.0), 0);
 
-    REQUIRE(run_serpentine(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(run_serpentine(print));
     REQUIRE(tool.extrusions.size() == 4);
     CHECK(extrusion_identity(tool.extrusions[0]) == 0);
     CHECK(extrusion_identity(tool.extrusions[1]) == 10);
@@ -481,7 +497,7 @@ TEST_CASE("XY-serpentine ordering uses bounding-box centres",
         50);
     append_extrusion(tool, make_open_path(69.5, 0.0, 70.5, 0.0), 70);
 
-    REQUIRE(run_serpentine(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(run_serpentine(print));
     CHECK(extrusion_identity(tool.extrusions[0]) == 0);
     CHECK(extrusion_identity(tool.extrusions[1]) == 50);
     CHECK(extrusion_identity(tool.extrusions[2]) == 70);
@@ -510,7 +526,7 @@ TEST_CASE("XY-serpentine ordering respects ownership and empty slots",
     append_extrusion(second, make_open_path(19.5, 0.0, 20.5, 0.0), 20);
     append_extrusion(second, make_open_path(9.5, 0.0, 10.5, 0.0), 10);
 
-    REQUIRE(run_serpentine(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(run_serpentine(print));
     CHECK(extrusion_identity(first.extrusions[0]) == 0);
     CHECK(extrusion_identity(first.extrusions[1]) == 99);
     CHECK(extrusion_identity(first.extrusions[2]) == 50);
@@ -542,7 +558,7 @@ TEST_CASE("XY-serpentine ordering recursively fixes sortable trees",
     children.push_back(std::move(nested));
     append_extrusion(tool, make_collection(std::move(children), true, false), 1);
 
-    REQUIRE(run_serpentine(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(run_serpentine(print));
     const ExtrusionEntity &root = *tool.extrusions[0].root;
     REQUIRE(root.child_count() == 4);
     CHECK(root.child(0).first_point() == Point::new_scale(0.0, 0.0));
@@ -566,7 +582,7 @@ TEST_CASE("XY-serpentine ordering chooses strict reversible orientations",
         Print print;
         PrintingToolGroup &tool = make_plan_with_tool(print);
         append_extrusion(tool, make_open_path(10.0, 0.0, 1.0, 0.0, true), 1);
-        REQUIRE(run_serpentine(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_serpentine(print));
         CHECK(tool.extrusions[0].root->first_point() == Point::new_scale(1.0, 0.0));
         CHECK(tool.extrusions[0].root->last_point() == Point::new_scale(10.0, 0.0));
     }
@@ -575,7 +591,7 @@ TEST_CASE("XY-serpentine ordering chooses strict reversible orientations",
         Print print;
         PrintingToolGroup &tool = make_plan_with_tool(print);
         append_extrusion(tool, make_open_path(-1.0, 0.0, 1.0, 0.0, true), 2);
-        REQUIRE(run_serpentine(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_serpentine(print));
         CHECK(tool.extrusions[0].root->first_point() == Point::new_scale(-1.0, 0.0));
         CHECK(tool.extrusions[0].root->last_point() == Point::new_scale(1.0, 0.0));
     }
@@ -593,7 +609,7 @@ TEST_CASE("XY-serpentine ordering chooses strict reversible orientations",
         ExtrusionEntity *second = collection->children()[1].get();
         append_extrusion(tool, std::move(collection), 2);
 
-        REQUIRE(run_serpentine(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_serpentine(print));
         REQUIRE(extrusion_identity(tool.extrusions[1]) == 2);
         CHECK(tool.extrusions[1].root->children()[0].get() == second);
         CHECK(tool.extrusions[1].root->children()[1].get() == first);
@@ -614,7 +630,7 @@ TEST_CASE("XY-serpentine ordering materializes line and arc seams",
         Print print;
         PrintingToolGroup &tool = make_plan_with_tool(print);
         append_extrusion(tool, make_rectangular_loop(), 1);
-        REQUIRE(run_serpentine(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_serpentine(print));
         CHECK(tool.extrusions[0].root->first_point() == Point::new_scale(5.0, 0.0));
         CHECK(tool.extrusions[0].root->last_point() == Point::new_scale(5.0, 0.0));
         CHECK(same_point(entry_points(tool.extrusions[0]).entry, mm_point(5.0, 0.0)));
@@ -627,7 +643,7 @@ TEST_CASE("XY-serpentine ordering materializes line and arc seams",
         append_extrusion(tool, make_arc_loop(), 2);
         slic3r_api::MutableExtrusionEntity root = mutable_root(tool.extrusions[0]);
         root.get_or_add(slic3r_api::EPropertyZOffset::key).set(scale_i(0.3));
-        REQUIRE(run_serpentine(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+        REQUIRE_NOTHROW(run_serpentine(print));
         CHECK(tool.extrusions[0].root->first_point() == Point::new_scale(13.0, 6.0));
         CHECK(tool.extrusions[0].root->polyline_ref().has_arc());
         CHECK(tool.extrusions[0].root->polyline_ref().has_z_offset());
@@ -654,7 +670,7 @@ TEST_CASE("XY-serpentine ordering rotates a composed loop in place",
         reinterpret_cast<extrusion_entity_handle *>(split));
     split_view.get_or_add(slic3r_api::EPropertyZOffset::key).set(scale_i(0.4));
 
-    REQUIRE(run_serpentine(print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(run_serpentine(print));
     const ExtrusionEntity &result = *tool.extrusions[0].root;
     REQUIRE(result.child_count() == 4);
     CHECK(result.children()[0].get() == split);
@@ -676,7 +692,10 @@ TEST_CASE("XY-serpentine ordering reports an unavailable seam service",
         ScopedActivePlugins active{k_serpentine_plugin};
         Print print;
         make_plan_with_tool(print);
-        CHECK(run_serpentine(print) == RAW_PLUGIN_EXECUTION_PLUGIN_ERROR);
+        Orchestrator::instance().consume_plugin_messages();
+        CHECK_THROWS_WITH(run_serpentine(print), Catch::Matchers::Contains(
+            "plugin 'ordering.extrusion_tree.xy_serpentine' reported an error during run."));
+        check_serpentine_diagnostic("does not identify an active provider");
     }
 
     SECTION("provider publishes no instance") {
@@ -684,6 +703,9 @@ TEST_CASE("XY-serpentine ordering reports an unavailable seam service",
         g_seam.mode = SeamMode::Empty;
         Print print;
         make_plan_with_tool(print);
-        CHECK(run_serpentine(print) == RAW_PLUGIN_EXECUTION_PLUGIN_ERROR);
+        Orchestrator::instance().consume_plugin_messages();
+        CHECK_THROWS_WITH(run_serpentine(print), Catch::Matchers::Contains(
+            "plugin 'ordering.extrusion_tree.xy_serpentine' reported an error during run."));
+        check_serpentine_diagnostic("published an invalid session");
     }
 }

@@ -432,14 +432,7 @@ TEST_CASE("SEMM counts tools introduced only by a height color marker",
     run_ctx_extrusion_ordering payload = {};
     payload.print = reinterpret_cast<const print_handle *>(&print);
     payload.plan = reinterpret_cast<printing_plan_handle *>(&native_plan);
-    plugin_host_context host_context =
-        orchestrator.prepare_plugin_host_context(STEP_ORDERING, plugin, &print);
-    plugin_run_context run_context =
-        orchestrator.prepare_plugin_run_context(STEP_ORDERING, plugin, &host_context);
-    run_context.data = &payload;
-    plugin->setup(run_context, 1);
-    plugin->setup_run(run_context);
-    plugin->run(run_context);
+    Test::Plugins::run_pipeline_plugin(orchestrator, print, STEP_ORDERING, *plugin, &payload);
 
     const PrintingLayerGroup &changed_layer = native_plan.groups.back().layers.back();
     REQUIRE(changed_layer.tool_groups.size() == (marker_tool == 2 ? 2 : 1));
@@ -488,14 +481,7 @@ TEST_CASE("SEMM counts a second tool selected only by a height tool change",
     run_ctx_extrusion_ordering payload = {};
     payload.print = reinterpret_cast<const print_handle *>(&print);
     payload.plan = reinterpret_cast<printing_plan_handle *>(&native_plan);
-    plugin_host_context host_context =
-        orchestrator.prepare_plugin_host_context(STEP_ORDERING, plugin, &print);
-    plugin_run_context run_context =
-        orchestrator.prepare_plugin_run_context(STEP_ORDERING, plugin, &host_context);
-    run_context.data = &payload;
-    plugin->setup(run_context, 1);
-    plugin->setup_run(run_context);
-    plugin->run(run_context);
+    Test::Plugins::run_pipeline_plugin(orchestrator, print, STEP_ORDERING, *plugin, &payload);
     const slic3r_api::ConstPrintingPlan plan(
         reinterpret_cast<const printing_plan_handle *>(print.printing_plan()));
     CHECK(plan.uses_single_extruder_multi_material(true));

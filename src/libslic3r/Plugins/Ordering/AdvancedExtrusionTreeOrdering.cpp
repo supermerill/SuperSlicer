@@ -16,8 +16,7 @@
 #include <vector>
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
-#include "libslic3r/Api/plugin/cpp/ParallelFor.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Plugins/Ordering/ExtrusionTreeOrderingGeometry.hpp"
 #include "libslic3r/Plugins/Ordering/KDTreeOrderingEngine.hpp"
@@ -42,9 +41,10 @@ real seams and orientations inside every PrintingExtrusion, but deliberately
 keeps all ordering flags available. A sequential barrier then orders each
 tool-group's PrintingExtrusion vector from those newly published endpoints and
 rebuilds the start position of every tool-group job. The final parallel pass
-refines each tree and fixes all remaining ordering flags. Workers share only
-the const, thread-safe SeamPlacerRouter and OrderingEngine instances; each
-worker receives an independent scratch storage.
+refines each tree and fixes all remaining ordering flags. Workers use the same
+read-only SeamPlacerRouter and OrderingEngine, but edit different tool groups
+using private scratch storage from PluginCall. Each finished job increments the
+execution's shared counter; publication is serialized at whole-percent changes.
 
 Ordering one PrintingExtrusion has two complementary passes. The post-order
 analysis does not mutate the tree. A loop is one atomic seam-placement unit,
@@ -73,8 +73,9 @@ non-sortable and non-reversible while the recursion unwinds.
 
 The normal call flow is:
 
-    AdvancedExtrusionTreeOrdering::run_impl()
-    |-- parallel_for_storage_with_progress(): coarse jobs
+    AdvancedExtrusionTreeOrdering::pipeline_setup() [allocate per-call progress counters]
+    AdvancedExtrusionTreeOrdering::pipeline_run() [bind one regional seam router for both passes]
+    |-- PluginCall::parallel_for(): coarse jobs with private scratch storage
     |   `-- coarsely_order_tool_group_job()
     |       `-- coarsely_order_printing_extrusion()
                 |-- build_entry_exit_estimates(root)
@@ -86,7 +87,7 @@ The normal call flow is:
                 |       `-- fixed node: recurse, then propagate boundaries
                 `-- coarsely_order_entity_descending(root)
                     |-- loop: SeamPlacerRouter::place_seam()
-                    |   `-- rotate_loop_to_seam()
+                    |   `-- rotate_loop_to_legal_seam()
                     |-- open or fixed reversible entity:
                     |   `-- reverse_entity_tree()
                     `-- sortable node:
@@ -96,7 +97,7 @@ The normal call flow is:
                         `-- coarsely_order_entity_descending() for each child
     |-- reorder_printing_extrusions_and_make_jobs()
     |   `-- OrderingEngine::order() once per PrintingToolGroup
-    `-- parallel_for_storage_with_progress(): final jobs
+    `-- PluginCall::parallel_for(): final jobs with private scratch storage
         `-- finalize_tool_group_job()
             `-- finalize_printing_extrusion()
                 `-- finalize_entity_descending(root)
@@ -153,7 +154,7 @@ std::vector<ToolGroupOrderingJob> make_tool_group_jobs(
     PrintingPlan &plan,
     c_point initial_position,
     const PluginPropertyKey<EntryPointProperty> &entry_point_key,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Return the configured print start in scaled PrintingPlan coordinates. */
 c_point initial_print_position(const Print &print);
@@ -169,7 +170,7 @@ std::vector<ToolGroupOrderingJob> reorder_printing_extrusions_and_make_jobs(
     c_point initial_position,
     const OrderingEngine &ordering_engine,
     const PluginPropertyKey<EntryPointProperty> &entry_point_key,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Order one tool-group vector from its published concrete root endpoints. */
 c_point reorder_printing_extrusions(
@@ -177,26 +178,26 @@ c_point reorder_printing_extrusions(
     c_point start_position,
     const OrderingEngine &ordering_engine,
     const PluginPropertyKey<EntryPointProperty> &entry_point_key,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Apply an index permutation while keeping empty extrusions in their slots. */
 void apply_printing_extrusion_permutation(
     PrintingToolGroup tool_group,
     const std::vector<uint32_t> &target_original_indices,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Analyze one complete tree and require a usable estimate for its root. */
 EntryExitEstimateCache build_entry_exit_estimates(
     const ExtrusionEntity &root,
     const SeamPlacement::SeamPlacerRouter &seam_router,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Populate estimates below entity, then publish entity's own post-order result. */
 void estimate_entity_entry_exit(
     const ExtrusionEntity &entity,
     const SeamPlacement::SeamPlacerRouter &seam_router,
     EntryExitEstimateCache &estimates,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /*
 Ask the seam service for up to four distinct entries of one atomic loop.
@@ -207,7 +208,7 @@ a fixed provider may intentionally collapse all four probes to one seam.
 EntryExitEstimates estimate_loop_entry_exit(
     const ExtrusionEntity &loop,
     const SeamPlacement::SeamPlacerRouter &seam_router,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Describe the current direction alternatives of one open leaf. */
 EntryExitEstimates estimate_leaf_entry_exit(const ExtrusionEntity &leaf);
@@ -217,26 +218,26 @@ EntryExitEstimates estimate_fixed_node_entry_exit(
     const ExtrusionEntity &node,
     const ExtremePoints &extremes,
     const EntryExitEstimateCache &estimates,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Reduce every child endpoint of a sortable node to one cardinal point set. */
 EntryExitEstimates estimate_sortable_node_entry_exit(
     const ExtrusionEntity &node,
     const ExtremePoints &extremes,
     const EntryExitEstimateCache &estimates,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Keep at most four candidates representing the entity's cardinal directions. */
 void reduce_to_cardinal_points(
     const ExtremePoints &extremes,
     std::vector<c_point> &points,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Read all local vertices recursively without allocating a flattened point list. */
 void collect_extreme_points(
     const ExtrusionEntity &entity,
     ExtremePoints &extremes,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Merge one vertex into the deterministic left/right/bottom/top extrema. */
 void include_extreme_point(c_point point, ExtremePoints &extremes);
@@ -268,27 +269,27 @@ c_point coarsely_order_entity_descending(
     const OrderingEngine &ordering_engine,
     const SeamPlacement::SeamPlacerRouter &seam_router,
     storage_handle *scratch_storage,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Build at most sixteen approximate entry/exit pairs for each non-empty child. */
 std::vector<OrderingItem> build_child_ordering_items(
     const MutableExtrusionEntity &parent,
     const EntryExitEstimateCache &estimates,
     std::vector<const extrusion_entity_handle *> &ordered_handles,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Reject a partial or duplicated engine result before changing the child list. */
 void validate_child_order(
     const std::vector<OrderedItem> &order,
     uint32_t item_count,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Reorder child handles while restoring empty children to their original slots. */
 void apply_child_permutation(
     MutableExtrusionEntity parent,
     const std::vector<const extrusion_entity_handle *> &non_empty_handles,
     const std::vector<OrderedItem> &order,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /*
 Reverse one complete subtree.
@@ -299,13 +300,13 @@ final pass passes null because it no longer consumes speculative estimates.
 void reverse_entity_tree(
     MutableExtrusionEntity entity,
     EntryExitEstimateCache *estimates,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Exchange cached entry/exit lists after the corresponding tree was reversed. */
 void reverse_cached_estimates(
     const ExtrusionEntity &entity,
     EntryExitEstimateCache &estimates,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /*
 Fix one subtree using its current concrete endpoints and return its final exit.
@@ -319,7 +320,7 @@ c_point finalize_entity_descending(
     const OrderingEngine &ordering_engine,
     const SeamPlacement::SeamPlacerRouter &seam_router,
     storage_handle *scratch_storage,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Reorder direct children from current endpoints and optionally apply reversal. */
 void reorder_children_with_current_endpoints(
@@ -327,14 +328,14 @@ void reorder_children_with_current_endpoints(
     c_point start_position,
     bool allow_reverse,
     const OrderingEngine &ordering_engine,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Describe each non-empty direct child with its current legal orientations. */
 std::vector<OrderingItem> build_current_endpoint_items(
     const MutableExtrusionEntity &parent,
     bool allow_reverse,
     std::vector<const extrusion_entity_handle *> &ordered_handles,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Return whether an engine selection chose the child's reversed endpoints. */
 bool selected_candidate_reverses(
@@ -357,7 +358,7 @@ void coarsely_order_printing_extrusion(
     const OrderingEngine &ordering_engine,
     const SeamPlacement::SeamPlacerRouter &seam_router,
     storage_handle *scratch_storage,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Process one pre-described tool visit without accessing another job. */
 void coarsely_order_tool_group_job(
@@ -367,7 +368,7 @@ void coarsely_order_tool_group_job(
     const PluginPropertyKey<EntryPointProperty> *entry_point_key,
     const OrderingEngine *ordering_engine,
     const SeamPlacement::SeamPlacerRouter *seam_router,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Finalize one root and publish the exact entry and exit left by that pass. */
 void finalize_printing_extrusion(
@@ -377,7 +378,7 @@ void finalize_printing_extrusion(
     const OrderingEngine &ordering_engine,
     const SeamPlacement::SeamPlacerRouter &seam_router,
     storage_handle *scratch_storage,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Process one rebuilt tool-group job during the final parallel pass. */
 void finalize_tool_group_job(
@@ -387,13 +388,13 @@ void finalize_tool_group_job(
     const PluginPropertyKey<EntryPointProperty> *entry_point_key,
     const OrderingEngine *ordering_engine,
     const SeamPlacement::SeamPlacerRouter *seam_router,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 std::vector<ToolGroupOrderingJob> make_tool_group_jobs(
     PrintingPlan &plan,
     const c_point initial_position,
     const PluginPropertyKey<EntryPointProperty> &entry_point_key,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     std::vector<ToolGroupOrderingJob> jobs;
     c_point current_position = initial_position;
@@ -405,19 +406,19 @@ std::vector<ToolGroupOrderingJob> make_tool_group_jobs(
     mirrors the PrintingPlan exactly.
     */
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             PrintingLayerGroup layer = group.layer_group(layer_idx);
             for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 PrintingToolGroup tool_group = layer.tool_group(tool_idx);
                 jobs.push_back(ToolGroupOrderingJob{tool_group, current_position});
 
                 for (uint32_t extrusion_idx = tool_group.extrusion_count();
                      extrusion_idx > 0; --extrusion_idx) {
-                    throw_if_cancelled(run_ctx);
+                    call.throw_if_cancelled();
                     const ExtrusionEntity root =
                         tool_group.extrusion(extrusion_idx - 1).root();
                     if (root.empty())
@@ -451,7 +452,7 @@ std::vector<ToolGroupOrderingJob> reorder_printing_extrusions_and_make_jobs(
     const c_point initial_position,
     const OrderingEngine &ordering_engine,
     const PluginPropertyKey<EntryPointProperty> &entry_point_key,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     std::vector<ToolGroupOrderingJob> jobs;
     c_point current_position = initial_position;
@@ -462,18 +463,18 @@ std::vector<ToolGroupOrderingJob> reorder_printing_extrusions_and_make_jobs(
     before the preceding vector has selected its final root order.
     */
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             PrintingLayerGroup layer = group.layer_group(layer_idx);
             for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 PrintingToolGroup tool_group = layer.tool_group(tool_idx);
                 jobs.push_back(ToolGroupOrderingJob{tool_group, current_position});
                 current_position = reorder_printing_extrusions(
                     tool_group, current_position, ordering_engine,
-                    entry_point_key, run_ctx);
+                    entry_point_key, call);
             }
         }
     }
@@ -485,7 +486,7 @@ c_point reorder_printing_extrusions(
     const c_point start_position,
     const OrderingEngine &ordering_engine,
     const PluginPropertyKey<EntryPointProperty> &entry_point_key,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     const uint32_t extrusion_count = tool_group.extrusion_count();
     std::vector<OrderingItem> items;
@@ -495,7 +496,7 @@ c_point reorder_printing_extrusions(
 
     /* Every candidate now describes one concrete root traversal. */
     for (uint32_t extrusion_idx = 0; extrusion_idx < extrusion_count; ++extrusion_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const ExtrusionEntity root = tool_group.extrusion(extrusion_idx).root();
         if (root.empty())
             continue;
@@ -518,8 +519,8 @@ c_point reorder_printing_extrusions(
 
     const std::vector<OrderedItem> order = ordering_engine.order(
         items, start_position);
-    throw_if_cancelled(run_ctx);
-    validate_child_order(order, uint32_t(items.size()), run_ctx);
+    call.throw_if_cancelled();
+    validate_child_order(order, uint32_t(items.size()), call);
 
     std::vector<uint32_t> target_original_indices(extrusion_count);
     for (uint32_t extrusion_idx = 0; extrusion_idx < extrusion_count; ++extrusion_idx)
@@ -529,14 +530,14 @@ c_point reorder_printing_extrusions(
             non_empty_slots[order[ordered_idx].item_index];
 
     apply_printing_extrusion_permutation(
-        tool_group, target_original_indices, run_ctx);
+        tool_group, target_original_indices, call);
     return order.back().selected_candidate.estimated_exit;
 }
 
 void apply_printing_extrusion_permutation(
     PrintingToolGroup tool_group,
     const std::vector<uint32_t> &target_original_indices,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     if (target_original_indices.size() != tool_group.extrusion_count())
         throw std::invalid_argument(
@@ -547,7 +548,7 @@ void apply_printing_extrusion_permutation(
     for (uint32_t extrusion_idx = 0;
          extrusion_idx < current_original_indices.size(); ++extrusion_idx)
     {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         current_original_indices[extrusion_idx] = extrusion_idx;
     }
 
@@ -557,13 +558,13 @@ void apply_printing_extrusion_permutation(
     */
     for (uint32_t target_idx = 0;
          target_idx < target_original_indices.size(); ++target_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         uint32_t source_idx = target_idx;
         while (source_idx < current_original_indices.size() &&
                current_original_indices[source_idx] !=
                target_original_indices[target_idx])
         {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             ++source_idx;
         }
         if (source_idx == current_original_indices.size())
@@ -571,7 +572,7 @@ void apply_printing_extrusion_permutation(
                 "Cannot reconstruct the PrintingExtrusion permutation.");
         if (source_idx == target_idx)
             continue;
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (!tool_group.move_extrusion(source_idx, target_idx))
             throw std::runtime_error(
                 "The PrintingToolGroup rejected its extrusion permutation.");
@@ -587,11 +588,11 @@ void apply_printing_extrusion_permutation(
 EntryExitEstimateCache build_entry_exit_estimates(
     const ExtrusionEntity &root,
     const SeamPlacement::SeamPlacerRouter &seam_router,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     EntryExitEstimateCache estimates;
-    throw_if_cancelled(run_ctx);
-    estimate_entity_entry_exit(root, seam_router, estimates, run_ctx);
+    call.throw_if_cancelled();
+    estimate_entity_entry_exit(root, seam_router, estimates, call);
 
     const EntryExitEstimateCache::const_iterator root_estimate =
         estimates.find(root.handle());
@@ -607,9 +608,9 @@ void estimate_entity_entry_exit(
     const ExtrusionEntity &entity,
     const SeamPlacement::SeamPlacerRouter &seam_router,
     EntryExitEstimateCache &estimates,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (entity.empty()) {
         seam_router.validate_empty_subtree(entity);
         return;
@@ -618,7 +619,7 @@ void estimate_entity_entry_exit(
     // A continuous split strand offers whole-strand endpoints, never child candidates.
     if (TreeOrderingGeometry::atomic_strand(entity)) {
         EntryExitEstimates result=estimate_leaf_entry_exit(entity);
-        collect_extreme_points(entity,result.extremes,run_ctx);
+        collect_extreme_points(entity,result.extremes,call);
         estimates.emplace(entity.handle(),std::move(result));
         return;
     }
@@ -631,7 +632,7 @@ void estimate_entity_entry_exit(
     if (seam_router.has_loop_route(entity)) {
         estimates.emplace(
             entity.handle(), estimate_loop_entry_exit(
-                entity, seam_router, run_ctx));
+                entity, seam_router, call));
         return;
     }
 
@@ -640,9 +641,9 @@ void estimate_entity_entry_exit(
     the post-order invariant that lets a parent read only small bounded lists.
     */
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         estimate_entity_entry_exit(
-            entity.child(child_idx), seam_router, estimates, run_ctx);
+            entity.child(child_idx), seam_router, estimates, call);
     }
 
     /*
@@ -652,11 +653,11 @@ void estimate_entity_entry_exit(
     */
     ExtremePoints entity_extremes;
     for (uint32_t point_idx = 0; point_idx < entity.point_count(); ++point_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         include_extreme_point(entity.point(point_idx), entity_extremes);
     }
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const ExtrusionEntity child = entity.child(child_idx);
         const EntryExitEstimateCache::const_iterator found =
             estimates.find(child.handle());
@@ -672,10 +673,10 @@ void estimate_entity_entry_exit(
         entity_estimates = estimate_leaf_entry_exit(entity);
     else if (entity.sortable())
         entity_estimates = estimate_sortable_node_entry_exit(
-            entity, entity_extremes, estimates, run_ctx);
+            entity, entity_extremes, estimates, call);
     else
         entity_estimates = estimate_fixed_node_entry_exit(
-            entity, entity_extremes, estimates, run_ctx);
+            entity, entity_extremes, estimates, call);
 
     if (entity_estimates.entries.empty() || entity_estimates.exits.empty())
         throw std::runtime_error(
@@ -687,10 +688,10 @@ void estimate_entity_entry_exit(
 EntryExitEstimates estimate_loop_entry_exit(
     const ExtrusionEntity &loop,
     const SeamPlacement::SeamPlacerRouter &seam_router,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     ExtremePoints extremes;
-    collect_extreme_points(loop, extremes, run_ctx);
+    collect_extreme_points(loop, extremes, call);
     if (!extremes.valid)
         throw std::runtime_error(
             "A non-empty extrusion loop contains no geometric point.");
@@ -699,11 +700,11 @@ EntryExitEstimates estimate_loop_entry_exit(
     result.entries.reserve(4);
     const std::array<c_point, 4> probes = cardinal_probe_points(extremes);
     for (const c_point probe : probes) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const c_point seam = seam_router.place_seam(loop, probe);
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         append_distinct_point(result.entries,
-            TreeOrderingGeometry::legal_seam_point(loop, seam, true, run_ctx));
+            TreeOrderingGeometry::legal_seam_point(loop, seam, true, call));
     }
 
     /* A closed loop exits at the selected seam, so both bounded sets match. */
@@ -732,14 +733,14 @@ EntryExitEstimates estimate_fixed_node_entry_exit(
     const ExtrusionEntity &node,
     const ExtremePoints &extremes,
     const EntryExitEstimateCache &estimates,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     const EntryExitEstimates *first = nullptr;
     const EntryExitEstimates *last = nullptr;
 
     /* Empty children do not contribute to the physical beginning or end. */
     for (uint32_t child_idx = 0; child_idx < node.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const ExtrusionEntity child = node.child(child_idx);
         const EntryExitEstimateCache::const_iterator found =
             estimates.find(child.handle());
@@ -759,15 +760,15 @@ EntryExitEstimates estimate_fixed_node_entry_exit(
     /* Whole-node reversal exchanges the possibilities at the two boundaries. */
     if (node.reversible()) {
         for (const c_point point : last->exits) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             append_distinct_point(result.entries, point);
         }
         for (const c_point point : first->entries) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             append_distinct_point(result.exits, point);
         }
-        reduce_to_cardinal_points(extremes, result.entries, run_ctx);
-        reduce_to_cardinal_points(extremes, result.exits, run_ctx);
+        reduce_to_cardinal_points(extremes, result.entries, call);
+        reduce_to_cardinal_points(extremes, result.exits, call);
     }
     return result;
 }
@@ -776,7 +777,7 @@ EntryExitEstimates estimate_sortable_node_entry_exit(
     const ExtrusionEntity &node,
     const ExtremePoints &extremes,
     const EntryExitEstimateCache &estimates,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     std::vector<c_point> child_points;
     child_points.reserve(size_t(node.child_count()) * 8u);
@@ -787,23 +788,23 @@ EntryExitEstimates estimate_sortable_node_entry_exit(
     deferred until the coarse ordering phase.
     */
     for (uint32_t child_idx = 0; child_idx < node.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const ExtrusionEntity child = node.child(child_idx);
         const EntryExitEstimateCache::const_iterator found =
             estimates.find(child.handle());
         if (found == estimates.end())
             continue;
         for (const c_point point : found->second.entries) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             append_distinct_point(child_points, point);
         }
         for (const c_point point : found->second.exits) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             append_distinct_point(child_points, point);
         }
     }
 
-    reduce_to_cardinal_points(extremes, child_points, run_ctx);
+    reduce_to_cardinal_points(extremes, child_points, call);
     EntryExitEstimates result;
     result.entries = child_points;
     result.exits = std::move(child_points);
@@ -813,7 +814,7 @@ EntryExitEstimates estimate_sortable_node_entry_exit(
 void reduce_to_cardinal_points(
     const ExtremePoints &extremes,
     std::vector<c_point> &points,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     if (points.size() <= 4)
         return;
@@ -825,11 +826,11 @@ void reduce_to_cardinal_points(
     std::vector<c_point> selected;
     selected.reserve(4);
     for (const c_point probe : probes) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         uint32_t best_idx = 0;
         double best_distance = (std::numeric_limits<double>::max)();
         for (uint32_t point_idx = 0; point_idx < points.size(); ++point_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             const double distance = squared_distance(points[point_idx], probe);
             const bool deterministic_tie =
                 distance == best_distance &&
@@ -849,16 +850,16 @@ void reduce_to_cardinal_points(
 void collect_extreme_points(
     const ExtrusionEntity &entity,
     ExtremePoints &extremes,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     for (uint32_t point_idx = 0; point_idx < entity.point_count(); ++point_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         include_extreme_point(entity.point(point_idx), extremes);
     }
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
-        collect_extreme_points(entity.child(child_idx), extremes, run_ctx);
+        call.throw_if_cancelled();
+        collect_extreme_points(entity.child(child_idx), extremes, call);
     }
 }
 
@@ -939,9 +940,9 @@ c_point coarsely_order_entity_descending(
     const OrderingEngine &ordering_engine,
     const SeamPlacement::SeamPlacerRouter &seam_router,
     storage_handle *scratch_storage,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (entity.empty()) {
         seam_router.validate_empty_subtree(entity.readonly());
         return current_position;
@@ -953,12 +954,12 @@ c_point coarsely_order_entity_descending(
     seams used by the post-order pass with the seam that will actually print.
     */
     if (seam_router.has_loop_route(entity.readonly())) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const c_point seam = seam_router.place_seam(
             entity.readonly(), current_position);
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         TreeOrderingGeometry::rotate_loop_to_legal_seam(
-            scratch_storage, entity, seam, true, run_ctx);
+            scratch_storage, entity, seam, true, call);
         return entity.back();
     }
 
@@ -969,8 +970,8 @@ c_point coarsely_order_entity_descending(
             squared_distance(current_position, entity.back()) <
                 squared_distance(current_position, entity.front()))
         {
-            throw_if_cancelled(run_ctx);
-            reverse_entity_tree(entity, &estimates, run_ctx);
+            call.throw_if_cancelled();
+            reverse_entity_tree(entity, &estimates, call);
         }
         return entity.back();
     }
@@ -985,16 +986,16 @@ c_point coarsely_order_entity_descending(
             squared_distance(current_position, entity.back()) <
                 squared_distance(current_position, entity.front()))
         {
-            throw_if_cancelled(run_ctx);
-            reverse_entity_tree(entity, &estimates, run_ctx);
+            call.throw_if_cancelled();
+            reverse_entity_tree(entity, &estimates, call);
         }
 
         c_point child_position = current_position;
         for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             child_position = coarsely_order_entity_descending(
                 entity.child_mutable(child_idx), child_position, estimates,
-                ordering_engine, seam_router, scratch_storage, run_ctx);
+                ordering_engine, seam_router, scratch_storage, call);
         }
         return child_position;
     }
@@ -1006,23 +1007,23 @@ c_point coarsely_order_entity_descending(
     */
     std::vector<const extrusion_entity_handle *> non_empty_handles;
     const std::vector<OrderingItem> items = build_child_ordering_items(
-        entity, estimates, non_empty_handles, run_ctx);
+        entity, estimates, non_empty_handles, call);
     if (!items.empty()) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const std::vector<OrderedItem> order = ordering_engine.order(
             items, current_position);
-        throw_if_cancelled(run_ctx);
-        validate_child_order(order, uint32_t(items.size()), run_ctx);
-        throw_if_cancelled(run_ctx);
-        apply_child_permutation(entity, non_empty_handles, order, run_ctx);
+        call.throw_if_cancelled();
+        validate_child_order(order, uint32_t(items.size()), call);
+        call.throw_if_cancelled();
+        apply_child_permutation(entity, non_empty_handles, order, call);
     }
 
     c_point child_position = current_position;
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         child_position = coarsely_order_entity_descending(
             entity.child_mutable(child_idx), child_position, estimates,
-            ordering_engine, seam_router, scratch_storage, run_ctx);
+            ordering_engine, seam_router, scratch_storage, call);
     }
     return child_position;
 }
@@ -1031,7 +1032,7 @@ std::vector<OrderingItem> build_child_ordering_items(
     const MutableExtrusionEntity &parent,
     const EntryExitEstimateCache &estimates,
     std::vector<const extrusion_entity_handle *> &ordered_handles,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     std::vector<OrderingItem> items;
     items.reserve(parent.child_count());
@@ -1039,7 +1040,7 @@ std::vector<OrderingItem> build_child_ordering_items(
     ordered_handles.reserve(parent.child_count());
 
     for (uint32_t child_idx = 0; child_idx < parent.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const ExtrusionEntity child = parent.child(child_idx);
         if (child.empty())
             continue;
@@ -1055,12 +1056,12 @@ std::vector<OrderingItem> build_child_ordering_items(
         item.candidates.reserve(
             found->second.entries.size() * found->second.exits.size());
         for (const c_point entry : found->second.entries) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             for (const c_point exit : found->second.exits) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 bool duplicate = false;
                 for (const OrderingCandidate &candidate : item.candidates) {
-                    throw_if_cancelled(run_ctx);
+                    call.throw_if_cancelled();
                     if (points_equal(candidate.estimated_entry, entry) &&
                         points_equal(candidate.estimated_exit, exit)) {
                         duplicate = true;
@@ -1088,7 +1089,7 @@ std::vector<OrderingItem> build_child_ordering_items(
 void validate_child_order(
     const std::vector<OrderedItem> &order,
     const uint32_t item_count,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     if (order.size() != item_count)
         throw std::runtime_error(
@@ -1096,7 +1097,7 @@ void validate_child_order(
 
     std::vector<uint8_t> seen(item_count, uint8_t(0));
     for (const OrderedItem &ordered : order) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (ordered.item_index >= item_count || seen[ordered.item_index] != 0)
             throw std::runtime_error(
                 "The ordering engine returned an invalid child permutation.");
@@ -1108,7 +1109,7 @@ void apply_child_permutation(
     MutableExtrusionEntity parent,
     const std::vector<const extrusion_entity_handle *> &non_empty_handles,
     const std::vector<OrderedItem> &order,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     const uint32_t child_count = parent.child_count();
     std::vector<const extrusion_entity_handle *> current_handles;
@@ -1124,7 +1125,7 @@ void apply_child_permutation(
     that every empty child returns to its original final index.
     */
     for (uint32_t child_idx = 0; child_idx < child_count; ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const ExtrusionEntity child = parent.child(child_idx);
         current_handles.push_back(child.handle());
         target_handles.push_back(child.handle());
@@ -1137,7 +1138,7 @@ void apply_child_permutation(
             "The child permutation does not match the sortable node.");
 
     for (uint32_t ordered_idx = 0; ordered_idx < order.size(); ++ordered_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         target_handles[non_empty_slots[ordered_idx]] =
             non_empty_handles[order[ordered_idx].item_index];
     }
@@ -1147,7 +1148,7 @@ void apply_child_permutation(
     the wanted handle for the next slot must be in the remaining suffix.
     */
     for (uint32_t target_idx = 0; target_idx < child_count; ++target_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (current_handles[target_idx] == target_handles[target_idx])
             continue;
 
@@ -1155,14 +1156,14 @@ void apply_child_permutation(
         while (source_idx < child_count &&
                current_handles[source_idx] != target_handles[target_idx])
         {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             ++source_idx;
         }
         if (source_idx == child_count)
             throw std::runtime_error(
                 "A child handle disappeared while applying its permutation.");
 
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const uint32_t moved_idx = parent.move_child_from(
             target_idx, parent, source_idx);
         if (moved_idx != target_idx)
@@ -1178,24 +1179,24 @@ void apply_child_permutation(
 void reverse_entity_tree(
     MutableExtrusionEntity entity,
     EntryExitEstimateCache *estimates,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
-    ExtrusionTree::reverse_tree_keeping_loops(entity, CancellationToken(run_ctx));
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
+    ExtrusionTree::reverse_tree_keeping_loops(entity, CancellationToken(call));
+    call.throw_if_cancelled();
     if (estimates != nullptr)
-        reverse_cached_estimates(entity.readonly(), *estimates, run_ctx);
+        reverse_cached_estimates(entity.readonly(), *estimates, call);
 }
 
 void reverse_cached_estimates(
     const ExtrusionEntity &entity,
     EntryExitEstimateCache &estimates,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
-        reverse_cached_estimates(entity.child(child_idx), estimates, run_ctx);
+        call.throw_if_cancelled();
+        reverse_cached_estimates(entity.child(child_idx), estimates, call);
     }
     const EntryExitEstimateCache::iterator found = estimates.find(entity.handle());
     if (found != estimates.end())
@@ -1208,12 +1209,12 @@ c_point finalize_entity_descending(
     const OrderingEngine &ordering_engine,
     const SeamPlacement::SeamPlacerRouter &seam_router,
     storage_handle *scratch_storage,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (entity.empty()) {
         seam_router.validate_empty_subtree(entity.readonly());
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         entity.disable_sort();
         entity.disable_reverse();
         entity.set_can_rotate(false);
@@ -1226,14 +1227,14 @@ c_point finalize_entity_descending(
     produced the complete final subtree.
     */
     if (seam_router.has_loop_route(entity.readonly())) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const c_point seam = seam_router.place_seam(
             entity.readonly(), current_position);
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         TreeOrderingGeometry::rotate_loop_to_legal_seam(
-            scratch_storage, entity, seam, true, run_ctx);
-        throw_if_cancelled(run_ctx);
-        TreeOrderingGeometry::disable_ordering_flags_recursively(entity, run_ctx);
+            scratch_storage, entity, seam, true, call);
+        call.throw_if_cancelled();
+        TreeOrderingGeometry::disable_ordering_flags_recursively(entity, call);
         return entity.back();
     }
 
@@ -1243,11 +1244,11 @@ c_point finalize_entity_descending(
             squared_distance(current_position, entity.back()) <
                 squared_distance(current_position, entity.front()))
         {
-            throw_if_cancelled(run_ctx);
-            reverse_entity_tree(entity, nullptr, run_ctx);
+            call.throw_if_cancelled();
+            reverse_entity_tree(entity, nullptr, call);
         }
-        throw_if_cancelled(run_ctx);
-        TreeOrderingGeometry::disable_ordering_flags_recursively(entity,run_ctx);
+        call.throw_if_cancelled();
+        TreeOrderingGeometry::disable_ordering_flags_recursively(entity,call);
         return entity.back();
     }
 
@@ -1260,18 +1261,18 @@ c_point finalize_entity_descending(
             squared_distance(current_position, entity.back()) <
                 squared_distance(current_position, entity.front()))
         {
-            throw_if_cancelled(run_ctx);
-            reverse_entity_tree(entity, nullptr, run_ctx);
+            call.throw_if_cancelled();
+            reverse_entity_tree(entity, nullptr, call);
         }
 
         c_point child_position = current_position;
         for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             child_position = finalize_entity_descending(
                 entity.child_mutable(child_idx), child_position,
-                ordering_engine, seam_router, scratch_storage, run_ctx);
+                ordering_engine, seam_router, scratch_storage, call);
         }
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         entity.disable_sort();
         entity.disable_reverse();
         entity.set_can_rotate(false);
@@ -1283,13 +1284,13 @@ c_point finalize_entity_descending(
     Recursion then replaces provisional seams and orientations with real ones.
     */
     reorder_children_with_current_endpoints(
-        entity, current_position, true, ordering_engine, run_ctx);
+        entity, current_position, true, ordering_engine, call);
     c_point child_position = current_position;
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         child_position = finalize_entity_descending(
             entity.child_mutable(child_idx), child_position,
-            ordering_engine, seam_router, scratch_storage, run_ctx);
+            ordering_engine, seam_router, scratch_storage, call);
     }
 
     /*
@@ -1298,8 +1299,8 @@ c_point finalize_entity_descending(
     preserved even when the local route changes once more.
     */
     reorder_children_with_current_endpoints(
-        entity, current_position, false, ordering_engine, run_ctx);
-    throw_if_cancelled(run_ctx);
+        entity, current_position, false, ordering_engine, call);
+    call.throw_if_cancelled();
     entity.disable_sort();
     entity.disable_reverse();
     entity.set_can_rotate(false);
@@ -1311,20 +1312,20 @@ void reorder_children_with_current_endpoints(
     const c_point start_position,
     const bool allow_reverse,
     const OrderingEngine &ordering_engine,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     std::vector<const extrusion_entity_handle *> non_empty_handles;
     const std::vector<OrderingItem> items = build_current_endpoint_items(
-        parent, allow_reverse, non_empty_handles, run_ctx);
+        parent, allow_reverse, non_empty_handles, call);
     if (items.empty())
         return;
 
     const std::vector<OrderedItem> order = ordering_engine.order(
         items, start_position);
-    throw_if_cancelled(run_ctx);
-    validate_child_order(order, uint32_t(items.size()), run_ctx);
-    throw_if_cancelled(run_ctx);
-    apply_child_permutation(parent, non_empty_handles, order, run_ctx);
+    call.throw_if_cancelled();
+    validate_child_order(order, uint32_t(items.size()), call);
+    call.throw_if_cancelled();
+    apply_child_permutation(parent, non_empty_handles, order, call);
 
     /*
     Empty slots remain fixed, so the Nth non-empty child after permutation
@@ -1332,7 +1333,7 @@ void reorder_children_with_current_endpoints(
     */
     uint32_t ordered_idx = 0;
     for (uint32_t child_idx = 0; child_idx < parent.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         MutableExtrusionEntity child = parent.child_mutable(child_idx);
         if (child.empty())
             continue;
@@ -1340,8 +1341,8 @@ void reorder_children_with_current_endpoints(
                 child.readonly(), order[ordered_idx].selected_candidate,
                 allow_reverse))
         {
-            throw_if_cancelled(run_ctx);
-            reverse_entity_tree(child, nullptr, run_ctx);
+            call.throw_if_cancelled();
+            reverse_entity_tree(child, nullptr, call);
         }
         ++ordered_idx;
     }
@@ -1354,7 +1355,7 @@ std::vector<OrderingItem> build_current_endpoint_items(
     const MutableExtrusionEntity &parent,
     const bool allow_reverse,
     std::vector<const extrusion_entity_handle *> &ordered_handles,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     std::vector<OrderingItem> items;
     items.reserve(parent.child_count());
@@ -1362,7 +1363,7 @@ std::vector<OrderingItem> build_current_endpoint_items(
     ordered_handles.reserve(parent.child_count());
 
     for (uint32_t child_idx = 0; child_idx < parent.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const ExtrusionEntity child = parent.child(child_idx);
         if (child.empty())
             continue;
@@ -1416,23 +1417,23 @@ void coarsely_order_printing_extrusion(
     const OrderingEngine &ordering_engine,
     const SeamPlacement::SeamPlacerRouter &seam_router,
     storage_handle *scratch_storage,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     /*
     Keep this cache local to the independent PrintingExtrusion job. The router
     has already associated every atomic loop with its own source LayerRegion,
     so this pass retains only estimates and borrowed entity handles.
     */
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     EntryExitEstimateCache estimates = build_entry_exit_estimates(
-        extrusion.root(), seam_router, run_ctx);
+        extrusion.root(), seam_router, call);
     MutableExtrusionEntity root = extrusion.mutable_root();
     coarsely_order_entity_descending(
         root, start_position, estimates, ordering_engine,
-        seam_router, scratch_storage, run_ctx);
+        seam_router, scratch_storage, call);
 
     /* Publish only endpoints that now exist in the mutated root geometry. */
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     entry_points.entry = root.front();
     entry_points.exit = root.back();
 }
@@ -1444,7 +1445,7 @@ void coarsely_order_tool_group_job(
     const PluginPropertyKey<EntryPointProperty> *entry_point_key,
     const OrderingEngine *ordering_engine,
     const SeamPlacement::SeamPlacerRouter *seam_router,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     assert(jobs != nullptr);
     assert(entry_point_key != nullptr);
@@ -1462,7 +1463,7 @@ void coarsely_order_tool_group_job(
     */
     for (uint32_t extrusion_idx = 0;
          extrusion_idx < job.tool_group.extrusion_count(); ++extrusion_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingExtrusion extrusion =
             job.tool_group.extrusion(extrusion_idx);
         MutableExtrusionEntity root = extrusion.mutable_root();
@@ -1478,8 +1479,8 @@ void coarsely_order_tool_group_job(
 
         coarsely_order_printing_extrusion(
             extrusion, *entry_points, current_position,
-            *ordering_engine, *seam_router, scratch_storage, run_ctx);
-        throw_if_cancelled(run_ctx);
+            *ordering_engine, *seam_router, scratch_storage, call);
+        call.throw_if_cancelled();
         current_position = entry_points->exit;
     }
 }
@@ -1491,15 +1492,15 @@ void finalize_printing_extrusion(
     const OrderingEngine &ordering_engine,
     const SeamPlacement::SeamPlacerRouter &seam_router,
     storage_handle *scratch_storage,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     MutableExtrusionEntity root = extrusion.mutable_root();
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     finalize_entity_descending(
-        root, start_position, ordering_engine, seam_router, scratch_storage, run_ctx);
+        root, start_position, ordering_engine, seam_router, scratch_storage, call);
 
     /* The barrier estimates are replaced by the completely fixed root ends. */
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     entry_points.entry = root.front();
     entry_points.exit = root.back();
 }
@@ -1511,7 +1512,7 @@ void finalize_tool_group_job(
     const PluginPropertyKey<EntryPointProperty> *entry_point_key,
     const OrderingEngine *ordering_engine,
     const SeamPlacement::SeamPlacerRouter *seam_router,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     assert(jobs != nullptr);
     assert(entry_point_key != nullptr);
@@ -1528,7 +1529,7 @@ void finalize_tool_group_job(
     */
     for (uint32_t extrusion_idx = 0;
          extrusion_idx < job.tool_group.extrusion_count(); ++extrusion_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingExtrusion extrusion =
             job.tool_group.extrusion(extrusion_idx);
         MutableExtrusionEntity root = extrusion.mutable_root();
@@ -1544,13 +1545,13 @@ void finalize_tool_group_job(
 
         finalize_printing_extrusion(
             extrusion, *entry_points, current_position,
-            *ordering_engine, *seam_router, scratch_storage, run_ctx);
-        throw_if_cancelled(run_ctx);
+            *ordering_engine, *seam_router, scratch_storage, call);
+        call.throw_if_cancelled();
         current_position = entry_points->exit;
     }
 }
 
-class AdvancedExtrusionTreeOrdering final : public PluginBase
+class AdvancedExtrusionTreeOrdering final : public PluginPipeline<run_ctx_extrusion_ordering, PluginCallProgress>
 {
 public:
     static AdvancedExtrusionTreeOrdering &instance(orchestrator_handle *orchestrator)
@@ -1559,8 +1560,9 @@ public:
         return instance;
     }
 
+    // Bind to the host and resolve the key used to read and write plan endpoints.
     explicit AdvancedExtrusionTreeOrdering(orchestrator_handle *orchestrator) :
-        PluginBase(orchestrator),
+        PluginPipeline(orchestrator),
         m_entry_point_key(entry_point_property_key(orchestrator))
     {
     }
@@ -1591,55 +1593,55 @@ private:
     int32_t priority_impl() const noexcept override { return 1050; }
     // Return the advanced algorithm's preference. Nothing is changed or transferred, and the call cannot fail.
     int32_t exclusive_group_priority_impl() const noexcept override { return 0; }
-    const char *progress_message_format_impl() const noexcept override
+    // Create a shared progress counter for both ordering passes.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, run_ctx_extrusion_ordering &) const override
     {
-        return "Preparing seam-aware extrusion ordering: %u / %u tool groups";
+        std::unique_ptr<PluginCallProgress> progress = std::make_unique<PluginCallProgress>(call);
+        progress->set_phase_format(PluginCallProgress::DefaultPhase, "Preparing seam-aware extrusion ordering: %u / %u tool groups");
+        return progress;
     }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Prepare and finalize tool groups around a single shared seam router, counting both passes together.
+    void pipeline_run(PluginCall call, run_ctx_extrusion_ordering &payload, PluginCallProgress &progress) const override
     {
-        const run_ctx_extrusion_ordering *ctx =
-            plugin_ctx_as_extrusion_ordering(run_ctx);
-        if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr ||
-            run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
-            throw std::invalid_argument(
-                "Advanced extrusion-tree ordering needs a Print and PrintingPlan.");
-
-        throw_if_cancelled(run_ctx);
-        const Print print(ctx->print);
-        PrintingPlan plan(ctx->plan);
-        throw_if_cancelled(run_ctx);
+        assert(payload.print != nullptr && payload.plan != nullptr && call.storage() != nullptr);
+        call.throw_if_cancelled();
+        const Print print(payload.print);
+        PrintingPlan plan(payload.plan);
+        call.throw_if_cancelled();
         const SeamPlacement::SeamPlacerRouter seam_router(
-            m_orchestrator, print, plan, run_ctx->plugin_storage);
-        throw_if_cancelled(run_ctx);
+            m_orchestrator, print, plan, call.storage());
+        call.throw_if_cancelled();
         const KDTreeOrderingEngine ordering_engine;
         const c_point print_start = initial_print_position(print);
         std::vector<ToolGroupOrderingJob> coarse_jobs =
-            make_tool_group_jobs(plan, print_start, m_entry_point_key, run_ctx);
+            make_tool_group_jobs(plan, print_start, m_entry_point_key, call);
 
         /*
         Each parallel helper is a barrier: it returns only after every worker
         has completed. The sequential vector ordering therefore observes all
         coarse properties before it constructs the final immutable job seeds.
         */
-        progress().add_max(uint32_t(coarse_jobs.size()) * 2u);
-        parallel_for_storage_with_progress(
-            0, uint32_t(coarse_jobs.size()), run_ctx, &progress(),
-            coarsely_order_tool_group_job, &coarse_jobs, &m_entry_point_key,
-            &ordering_engine, &seam_router, run_ctx);
+        progress.add_max(uint32_t(coarse_jobs.size()) * 2u);
+        call.parallel_for(0, uint32_t(coarse_jobs.size()), [&](PluginCall worker, uint32_t index, storage_handle *scratch) {
+            coarsely_order_tool_group_job(index, scratch, &coarse_jobs, &m_entry_point_key,
+                &ordering_engine, &seam_router, worker);
+            progress.increment();
+        });
 
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         std::vector<ToolGroupOrderingJob> final_jobs =
             reorder_printing_extrusions_and_make_jobs(
-                plan, print_start, ordering_engine, m_entry_point_key, run_ctx);
+                plan, print_start, ordering_engine, m_entry_point_key, call);
         if (final_jobs.size() != coarse_jobs.size())
             throw std::runtime_error(
                 "The PrintingPlan tool-group count changed during advanced ordering.");
 
-        parallel_for_storage_with_progress(
-            0, uint32_t(final_jobs.size()), run_ctx, &progress(),
-            finalize_tool_group_job, &final_jobs, &m_entry_point_key,
-            &ordering_engine, &seam_router, run_ctx);
+        call.parallel_for(0, uint32_t(final_jobs.size()), [&](PluginCall worker, uint32_t index, storage_handle *scratch) {
+            finalize_tool_group_job(index, scratch, &final_jobs, &m_entry_point_key,
+                &ordering_engine, &seam_router, worker);
+            progress.increment();
+        });
     }
 
     PluginPropertyKey<EntryPointProperty> m_entry_point_key;

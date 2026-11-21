@@ -16,11 +16,13 @@ extern "C" {
 #endif
 
 /*
-Payload for STEP_ORDERING.
+Payload for STEP_ORDERING, borrowed through finalize by the pipeline interface
+(slic3r_pipeline_interface.h) or passed as the data of a legacy run context.
 
 Ordering plugins run sequentially on one mutable PrintingPlan. The Print is
 read-only source context; the plan is the work copy that builder and ordering
-plugins fill or reorder before later pipeline steps consume it.
+plugins fill or reorder before later pipeline steps consume it. The host keeps
+both handles alive during the call; plugins do not take ownership.
 */
 typedef struct run_ctx_extrusion_ordering {
     const print_handle *print;

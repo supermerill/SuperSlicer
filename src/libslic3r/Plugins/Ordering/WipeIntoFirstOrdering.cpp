@@ -14,14 +14,19 @@
    entry points published by the tree ordering stay correct because they describe one root, not its
    position. A visit without a tool change is never touched, and so is a change with a soluble
    outgoing or incoming filament. The plugin only orders; the tower measurement and the wipe
-   themselves stay in the wipe-tower service. */
+   themselves stay in the wipe-tower service. The runner lends the Print and
+   plan to the plugin; its empty session retains neither.
+
+    pipeline_run() [visit the plan and find non-soluble tool changes]
+        order_visit() [put eligible object and infill roots first]
+            move_sparse_children_first() [group direct sparse infill children] */
 #include "DefaultOrdering.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Print.hpp"
@@ -108,13 +113,21 @@ bool all_leaves_sparse_infill(const Slic3r::ExtrusionEntity &entity, const Slic3
     return true;
 }
 
-// Move the direct children of one root whose printable leaves are all sparse infill to its front,
-// keeping their relative order. Reads and moves borrowed children only.
-void move_sparse_children_first(MutableExtrusionEntity root, const plugin_run_context *run)
+// Move children with only sparse infill to the front of the borrowed root in
+// their original order. Failed moves and cancellation propagate.
+void move_sparse_children_first(MutableExtrusionEntity root, PluginCall call);
+
+// Move eligible object extrusions and the first island's sparse infill
+// within the borrowed visit. A visit without an eligible island remains
+// unchanged. Failed moves and cancellation propagate.
+void order_visit(PrintingToolGroup visit, const ConstPrintingLayerGroup &layer, uint32_t visit_index,
+                 extruder_index_t incoming, PluginCall call);
+
+void move_sparse_children_first(MutableExtrusionEntity root, PluginCall call)
 {
     uint32_t fixed = 0;
     for (uint32_t idx = 0; idx < root.child_count(); ++idx) {
-        throw_if_cancelled(run);
+        call.throw_if_cancelled();
         const MutableExtrusionEntity child = root.child_mutable(idx);
         bool has_leaf = false;
         if (!all_leaves_sparse_infill(
@@ -127,12 +140,10 @@ void move_sparse_children_first(MutableExtrusionEntity root, const plugin_run_co
     }
 }
 
-// Order one visit: the wipe-into objects block first, then the sparse infill of the first island
-// that wipe_into_infill can use; a visit without such an island stays untouched.
 void order_visit(PrintingToolGroup visit, const ConstPrintingLayerGroup &layer, const uint32_t visit_index,
-                 const extruder_index_t incoming, const plugin_run_context *run)
+                 const extruder_index_t incoming, PluginCall call)
 {
-    throw_if_cancelled(run);
+    call.throw_if_cancelled();
     uint32_t fixed = 0;
     for (uint32_t e = 0; e < visit.extrusion_count(); ++e) {
         const LayerRegionIsland island = visit.extrusion(e).region_island();
@@ -155,17 +166,17 @@ void order_visit(PrintingToolGroup visit, const ConstPrintingLayerGroup &layer, 
         if (extrusion.role() != uint16_t(RAW_EXTRUSION_ROLE_INTERNAL_INFILL) ||
             extrusion.region_island().handle() != island.handle())
             continue;
-        throw_if_cancelled(run);
+        call.throw_if_cancelled();
         if (e != fixed && !visit.move_extrusion(e, fixed))
             throw std::runtime_error("Cannot move the infill bucket to the front of the visit.");
         // Moving an extrusion moves its PrintingExtrusion object inside the visit vector, so the
         // bucket view taken above is stale: fetch the bucket again at its new index.
-        move_sparse_children_first(visit.extrusion(fixed).mutable_root(), run);
+        move_sparse_children_first(visit.extrusion(fixed).mutable_root(), call);
         return;
     }
 }
 
-class WipeIntoFirstOrdering final : public PluginBase
+class WipeIntoFirstOrdering final : public PluginPipeline<run_ctx_extrusion_ordering, EmptySession>
 {
 public:
     static WipeIntoFirstOrdering &instance(orchestrator_handle *orchestrator)
@@ -174,7 +185,8 @@ public:
         return instance;
     }
 
-    explicit WipeIntoFirstOrdering(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Bind this plugin to the host that registers it.
+    explicit WipeIntoFirstOrdering(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return "ordering.wipe_into_first.default"; }
@@ -196,22 +208,27 @@ private:
         return count;
     }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Allocate a session without retaining any print data.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_ordering &) const override
     {
-        const run_ctx_extrusion_ordering *ctx = plugin_ctx_as_extrusion_ordering(run_ctx);
-        if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr)
-            return;
-        const Slic3r::Print &print = *reinterpret_cast<const Slic3r::Print *>(ctx->print);
+        return std::make_unique<EmptySession>();
+    }
+
+    // Move eligible sparse infill ahead of other extrusions for tool changes.
+    void pipeline_run(PluginCall call, run_ctx_extrusion_ordering &payload, EmptySession &) const override
+    {
+        assert(payload.print != nullptr && payload.plan != nullptr);
+        const Slic3r::Print &print = *reinterpret_cast<const Slic3r::Print *>(payload.print);
         // Without a wipe tower there is nothing to purge into the objects.
         if (Slic3r::wipe_tower_footprints(print).empty())
             return;
         const Slic3r::PrintConfig &print_config = print.config();
         const size_t tool_count = print_config.nozzle_diameter.size();
-        PrintingPlan plan(ctx->plan);
+        PrintingPlan plan(payload.plan);
         extruder_index_t previous = EXTRUDER_ID_UNKNOWN;
         for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx)
             for (uint32_t layer_idx = 0; layer_idx < plan.group(group_idx).layer_group_count(); ++layer_idx) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 PrintingLayerGroup layer = plan.group(group_idx).layer_group(layer_idx);
                 for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
                     PrintingToolGroup visit = layer.tool_group(tool_idx);
@@ -225,7 +242,7 @@ private:
                     if (previous != EXTRUDER_ID_UNKNOWN && previous != tool &&
                         !print_config.filament_soluble.get_at(size_t(previous)) &&
                         !print_config.filament_soluble.get_at(size_t(tool)))
-                        order_visit(visit, layer, tool_idx, tool, run_ctx);
+                        order_visit(visit, layer, tool_idx, tool, call);
                     previous = tool;
                 }
             }

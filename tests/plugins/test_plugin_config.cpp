@@ -2748,12 +2748,11 @@ void check_sequence_builder(Slic3r::Print &print, bool object_mode)
     run_ctx_extrusion_ordering payload = {};
     payload.print = reinterpret_cast<const print_handle *>(&print);
     payload.plan = reinterpret_cast<printing_plan_handle *>(&actual);
-    plugin_host_context context = host.prepare_plugin_host_context(STEP_ORDERING, plugin, &print);
-    plugin_run_context run = host.prepare_plugin_run_context(STEP_ORDERING, plugin, &context);
-    run.data = &payload;
-    plugin->setup(run, 1);
-    plugin->setup_run(run);
-    plugin->run(run);
+    // The preceding slice does not account for this isolated builder call.
+    print.pipeline_progress().initialize({{STEP_ORDERING, {plugin->get_id()}}});
+    Test::Plugins::run_pipeline_plugin(host, print, STEP_ORDERING, *plugin, &payload);
+    print.pipeline_progress().verify_step_complete(STEP_ORDERING);
+    print.pipeline_progress().reset();
 
     const PrintObject *global = print.auxiliary_object();
     const size_t leading = object_mode && global != nullptr && std::any_of(global->auxiliary_layers().begin(), global->auxiliary_layers().end(),
@@ -2908,12 +2907,10 @@ void check_stack_sequence_sources(Slic3r::Print &print)
     run_ctx_extrusion_ordering payload = {};
     payload.print = reinterpret_cast<const print_handle *>(&print);
     payload.plan = reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan());
-    plugin_host_context context = host.prepare_plugin_host_context(STEP_ORDERING, builder, &print);
-    plugin_run_context run = host.prepare_plugin_run_context(STEP_ORDERING, builder, &context);
-    run.data = &payload;
-    builder->setup(run, 1);
-    builder->setup_run(run);
-    builder->run(run);
+    print.pipeline_progress().initialize({{STEP_ORDERING, {builder->get_id()}}});
+    Test::Plugins::run_pipeline_plugin(host, print, STEP_ORDERING, *builder, &payload);
+    print.pipeline_progress().verify_step_complete(STEP_ORDERING);
+    print.pipeline_progress().reset();
     REQUIRE(print.printing_plan() != nullptr);
     const Printing::PrintingPlan &plan = *print.printing_plan();
     std::set<Key> visited;
@@ -3062,12 +3059,10 @@ TEST_CASE("By object builder preserves source plans through the STL export catal
             run_ctx_extrusion_ordering payload = {};
             payload.print = reinterpret_cast<const print_handle *>(&print);
             payload.plan = reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan());
-            plugin_host_context context = host.prepare_plugin_host_context(STEP_ORDERING, builder, &print);
-            plugin_run_context run = host.prepare_plugin_run_context(STEP_ORDERING, builder, &context);
-            run.data = &payload;
-            builder->setup(run, 1);
-            builder->setup_run(run);
-            builder->run(run);
+            print.pipeline_progress().initialize({{STEP_ORDERING, {builder->get_id()}}});
+            Test::Plugins::run_pipeline_plugin(host, print, STEP_ORDERING, *builder, &payload);
+            print.pipeline_progress().verify_step_complete(STEP_ORDERING);
+            print.pipeline_progress().reset();
             REQUIRE(print.printing_plan() != nullptr);
             const Printing::PrintingPlan &actual = *print.printing_plan();
             std::set<Key> visits;
