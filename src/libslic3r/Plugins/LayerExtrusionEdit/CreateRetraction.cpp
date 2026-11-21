@@ -15,7 +15,8 @@ small scalar cache so parallel workers never inspect or mutate another layer.
 
     CreateRetraction::setup_run_impl() / run_impl()
         `-- boundary_state() [summarize the first or last side of a scope]
-    CreateTerminalRetraction::run_impl()
+    CreateTerminalRetraction::pipeline_setup() [allocate an empty session]
+    CreateTerminalRetraction::pipeline_run()
         |-- boundary_state() [read the final scope]
         `-- append_terminal_retraction() [add the final request to the plan]
     boundary_state()
@@ -27,6 +28,7 @@ small scalar cache so parallel workers never inspect or mutate another layer.
 #include "CreateRetraction.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <iterator>
 #include <limits>
@@ -43,6 +45,7 @@ small scalar cache so parallel workers never inspect or mutate another layer.
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingEntityPropertyTraversal.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/RegionSettingsViews.hpp"
@@ -312,10 +315,11 @@ private:
 };
 
 /* Sequential provider that owns the explicit end-of-print boundary. */
-class CreateTerminalRetraction final : public PluginBase
+class CreateTerminalRetraction final : public PluginPipeline<run_ctx_extrusion_edition, EmptySession>
 {
 public:
     static CreateTerminalRetraction &instance(orchestrator_handle *orchestrator);
+    // Bind the registering host and resolve the key that marks extrusion scopes.
     explicit CreateTerminalRetraction(orchestrator_handle *orchestrator);
 
 private:
@@ -327,7 +331,11 @@ private:
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Allocate an empty session for this plan.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_edition &) const override;
+    // Append an owned end-of-print retraction to the borrowed plan when enabled.
+    // Propagate cancellation, insertion failures or duplicate terminal scopes.
+    void pipeline_run(PluginCall call, run_ctx_extrusion_edition &payload, EmptySession &) const override;
 
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
 };
@@ -1032,7 +1040,7 @@ CreateTerminalRetraction &CreateTerminalRetraction::instance(
 
 CreateTerminalRetraction::CreateTerminalRetraction(
     orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator),
+    PluginPipeline(orchestrator),
     m_scope_property(printing_extrusion_scope_property_key(orchestrator))
 {}
 
@@ -1083,31 +1091,31 @@ int32_t CreateTerminalRetraction::used_config_keys(
     return int32_t(sizeof(used_keys) / sizeof(used_keys[0]));
 }
 
-void CreateTerminalRetraction::run_impl(
-    const plugin_run_context *run_ctx) const
+std::unique_ptr<EmptySession> CreateTerminalRetraction::pipeline_setup(PluginCall, run_ctx_extrusion_edition &) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_extrusion_edition *ctx =
-        plugin_ctx_as_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr ||
-        run_ctx->plugin_storage == nullptr)
-        return;
+    return std::make_unique<EmptySession>();
+}
 
-    PrintingPlan plan(ctx->plan);
-    const Config print_config = Print(ctx->print).config();
+void CreateTerminalRetraction::pipeline_run(PluginCall call, run_ctx_extrusion_edition &payload, EmptySession &) const
+{
+    call.throw_if_cancelled();
+    assert(payload.print != nullptr && payload.plan != nullptr);
+
+    PrintingPlan plan(payload.plan);
+    const Config print_config = Print(payload.print).config();
     bool found_terminal = false;
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             PrintingLayerGroup layer = group.layer_group(layer_idx);
             PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
                 m_scope_property,
                 retraction_state_definition(),
-                [this, &found_terminal, &print_config, &plan, run_ctx]
+                [this, &found_terminal, &print_config, &plan, call]
                 (ScopeEntity *, ScopeEntity *next) {
-                    throw_if_cancelled(run_ctx);
+                    call.throw_if_cancelled();
                     if (next == nullptr || !printing_extrusion_scope_has_flag(
                             *next->property, PRINTING_EXTRUSION_SCOPE_TERMINAL))
                         return;
@@ -1116,16 +1124,16 @@ void CreateTerminalRetraction::run_impl(
                             "The PrintingPlan contains several terminal extrusion scopes.");
                     found_terminal = true;
                     const BoundaryState source = boundary_state(
-                        *next, print_config, plan, m_scope_property, false, true, CancellationToken(run_ctx));
+                        *next, print_config, plan, m_scope_property, false, true, CancellationToken(call));
                     if (source.modifier.disable_retraction == 0)
                         append_terminal_retraction(
-                            run_ctx->plugin_storage, plan,
-                            source.normal_retract_target, CancellationToken(run_ctx));
+                            call.storage(), plan,
+                            source.normal_retract_target, CancellationToken(call));
                 },
                 MatchingEntityDescendants::Skip);
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             traversal.process(layer);
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         }
     }
 }

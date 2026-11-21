@@ -16,12 +16,18 @@ class Print;
 
 namespace Steps::StepExtrusionEdition {
 
+// StepPipeline calls prepare then run_step. Callers can use clear to remove
+// prior events. validate_pre checks only that a plan is present;
+// validate_post always returns true.
+// Both plugin paths receive run_ctx_extrusion_edition from slic3r_step_extrusion_edit.h.
+
 void clear(Print &print);
 void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error = nullptr);
 bool validate_post(const Print &print, std::string *error = nullptr);
-// Let each selected plugin append events to the borrowed Print's plan in priority order.
-// Propagate a stop before calling later plugins.
+// Do nothing without a plan; otherwise run the selected plugins on the borrowed plan in
+// priority order. Keep an Orchestrator::RunScope bound to the Print while pipeline plugins
+// can run. Propagate a failure or stop before calling later plugins.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 } // namespace Steps::StepExtrusionEdition

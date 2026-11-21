@@ -18,7 +18,7 @@
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/ExtrusionProperties.hpp"
@@ -43,9 +43,11 @@ scope's before phase, after its incoming travel and before printable content.
 Groups without an incoming scope keep group-level placement, after the firmware
 group-start approach when one exists.
 
-The normal execution flow is:
+The session owns the source ranks for one plan, without retaining Print or
+plan views. The pipeline helper releases the session after finalization.
 
-    run_impl()
+    pipeline_setup() [calculate and store source ranks before inserting scripts]
+    pipeline_run()
     |-- summarize the plan's layers, Z positions, tools, and objects
     |-- append `start_gcode` before the plan
     |-- for each printing group:
@@ -130,13 +132,13 @@ struct PlanSummary
 // scalar summary data without owning plan data, and propagate cancellation or
 // invalid-view failures.
 PlanSummary summarize_plan(const ConstPrintingPlan &plan,
-                           const plugin_run_context *run_ctx);
+                           PluginCall call);
 // Map one physical copy to its Print object-list index; multi-copy sets have no
 // scalar index. Borrowed owners are unchanged; invalid views or cancellation throw.
 std::optional<uint32_t> group_object_index(const Print &print,
                                            const ConstPrintingPlan &plan,
                                            const std::vector<int32_t> &copies,
-                                           const plugin_run_context *run_ctx);
+                                           PluginCall call);
 // Register the option definitions owned by this plugin; it runs once from
 // inilialize_impl().
 void initialize_settings_gcode_scripts_settings(orchestrator_handle *orchestrator);
@@ -163,26 +165,26 @@ void append_script_event(storage_handle *storage,
 // Find the first marked scope in execution order without entering its content.
 MutableExtrusionEntity first_scope_in_entity(MutableExtrusionEntity entity,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 // Append a frozen between-group script after incoming travel and before content.
 // Return false when the first scope has no incoming phase or the group has no scopes;
 // borrowed trees stay owned by the plan, and rejected edits/cancellation throw.
 bool append_between_after_travel(PrintingGroup group,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const std::string &script, const Config &arguments, const plugin_run_context *run_ctx);
+    const std::string &script, const Config &arguments, PluginCall call);
 // Search one tree for the first scope whose incoming boundary selects a tool.
 MutableExtrusionEntity first_toolchange_scope_in_entity(
     MutableExtrusionEntity entity,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 // Return the first tool-change scope owned by one tool visit.
 MutableExtrusionEntity first_toolchange_scope(
     PrintingToolGroup tool_group,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 // Find the semantic Unretract event in one phase subtree.
 MutableExtrusionEntity find_unretract(MutableExtrusionEntity entity,
-                                      const plugin_run_context *run_ctx);
+                                      PluginCall call);
 // Insert start-filament immediately before Unretract, or first in before.
 void append_start_filament_script(
     MutableExtrusionEntity scope_root,
@@ -190,24 +192,24 @@ void append_start_filament_script(
     const std::string &script,
     const Config &arguments,
     extruder_index_t processing_extruder_id,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 // Scan borrowed plan groups and layers in print order, recording each layer's
 // first source height or Z gap. Return scalar summary data without mutating or
 // retaining the plan, and propagate cancellation or invalid-view failures.
 PlanSummary summarize_plan(const ConstPrintingPlan &plan,
-                           const plugin_run_context *run_ctx)
+                           PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     PlanSummary summary;
     int32_t layer_number = 0;
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
         if ((group_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         const ConstPrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
             if ((layer_idx & 63u) == 0)
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
             const ConstPrintingLayerGroup layer = group.layer_group(layer_idx);
             summary.max_print_z = std::max(summary.max_print_z, layer.print_z());
             const coord_t previous_print_z = summary.last_layer ? summary.last_layer->print_z : 0;
@@ -221,7 +223,7 @@ PlanSummary summarize_plan(const ConstPrintingPlan &plan,
             summary.last_layer = current_layer;
             for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
                 if ((tool_idx & 63u) == 0)
-                    throw_if_cancelled(run_ctx);
+                    call.throw_if_cancelled();
                 const ConstPrintingToolGroup tool_group = layer.tool_group(tool_idx);
                 const extruder_index_t extruder_id = tool_group.extruder_id();
                 if (extruder_id == EXTRUDER_ID_UNKNOWN)
@@ -238,9 +240,9 @@ PlanSummary summarize_plan(const ConstPrintingPlan &plan,
 std::optional<uint32_t> group_object_index(const Print &print,
                                            const ConstPrintingPlan &plan,
                                             const std::vector<int32_t> &copies,
-                                           const plugin_run_context *run_ctx)
+                                           PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (copies.size() != 1)
         return std::nullopt;
     const uint32_t printing_catalog_id = uint32_t(copies.front());
@@ -253,7 +255,7 @@ std::optional<uint32_t> group_object_index(const Print &print,
     const Object object = instance.object();
     for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
         if ((object_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         if (print.object(object_idx).handle() == object.handle())
             return object_idx;
     }
@@ -325,9 +327,9 @@ void append_script_event(storage_handle *storage,
 MutableExtrusionEntity first_toolchange_scope_in_entity(
     MutableExtrusionEntity entity,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (LayerExtrusionEdit::ExtrusionScope::is_scope(
             entity.readonly(), scope_key)) {
         const PrintingExtrusionScopeProperty *property = entity.get(scope_key);
@@ -340,9 +342,9 @@ MutableExtrusionEntity first_toolchange_scope_in_entity(
     }
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
         if ((child_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         MutableExtrusionEntity found = first_toolchange_scope_in_entity(
-            entity.child_mutable(child_idx), scope_key, run_ctx);
+            entity.child_mutable(child_idx), scope_key, call);
         if (found.valid())
             return found;
     }
@@ -352,15 +354,15 @@ MutableExtrusionEntity first_toolchange_scope_in_entity(
 MutableExtrusionEntity first_toolchange_scope(
     PrintingToolGroup tool_group,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     for (uint32_t extrusion_idx = 0;
          extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
         if ((extrusion_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         MutableExtrusionEntity found = first_toolchange_scope_in_entity(
-            tool_group.extrusion(extrusion_idx).mutable_root(), scope_key, run_ctx);
+            tool_group.extrusion(extrusion_idx).mutable_root(), scope_key, call);
         if (found.valid())
             return found;
     }
@@ -368,18 +370,18 @@ MutableExtrusionEntity first_toolchange_scope(
 }
 
 MutableExtrusionEntity find_unretract(MutableExtrusionEntity entity,
-                                      const plugin_run_context *run_ctx)
+                                      PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     const EPropertyAttributes *attributes = entity.get(EPropertyAttributes::key);
     if (attributes != nullptr &&
         RAW_EXTRUSION_ROLE_IS_UNRETRACT(attributes->extrusion_role()))
         return entity;
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
         if ((child_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         MutableExtrusionEntity found = find_unretract(
-            entity.child_mutable(child_idx), run_ctx);
+            entity.child_mutable(child_idx), call);
         if (found.valid())
             return found;
     }
@@ -392,9 +394,9 @@ void append_start_filament_script(
     const std::string &script,
     const Config &arguments,
     const extruder_index_t processing_extruder_id,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (script.empty())
         return;
     const LayerExtrusionEdit::ExtrusionScope::OrderedExtrusionScope scope(
@@ -408,7 +410,7 @@ void append_start_filament_script(
     // script remains the last operation before restoring E. Otherwise place
     // it at the beginning of the target's before phase; tool selection lives
     // outside the scope in PrintingToolGroup::events().before.
-    MutableExtrusionEntity unretract = find_unretract(before, run_ctx);
+    MutableExtrusionEntity unretract = find_unretract(before, call);
     MutableExtrusionEntity event;
     if (unretract.valid()) {
         event = unretract.emplace_ordered_leaf(
@@ -566,7 +568,13 @@ void initialize_settings_gcode_scripts_settings(orchestrator_handle *orchestrato
     orchestrator_create_option_def(orchestrator, &def);
 }
 
-class SettingsGCodeScripts final : public PluginBase
+// Each plan layer uses the minimum rank among its source layers, or its rank
+// among distinct plan heights when it has only global work.
+struct ScriptSession {
+    SourceLayerIndices source_indices;
+};
+
+class SettingsGCodeScripts final : public PluginPipeline<run_ctx_extrusion_edition, ScriptSession>
 {
 public:
     static SettingsGCodeScripts &instance(orchestrator_handle *orchestrator) {
@@ -574,8 +582,9 @@ public:
         return plugin;
     }
 
+    // Bind the plugin to its registering host.
     explicit SettingsGCodeScripts(orchestrator_handle *orchestrator) :
-        PluginBase(orchestrator),
+        PluginPipeline(orchestrator),
         m_scope_property(printing_extrusion_scope_property_key(orchestrator))
     {}
 
@@ -612,43 +621,38 @@ private:
     void inilialize_impl(storage_handle *) const override {
         initialize_settings_gcode_scripts_settings(m_orchestrator);
     }
-    // Cache source ranks before script insertion; the table retains no borrowed views.
-    void setup_impl(const plugin_run_context *run, uint32_t) const override {
-        m_source_indices.clear();
-        const run_ctx_extrusion_edition *ctx = plugin_ctx_as_extrusion_edition(run);
-        if (ctx && ctx->print && ctx->plan)
-            m_source_indices = source_layer_indices(Print(ctx->print), ConstPrintingPlan(ctx->plan));
+    // Compute source ranks from the borrowed Print and plan before inserting scripts.
+    // Return a session with no borrowed views; the pipeline helper destroys it
+    // after finalization.
+    std::unique_ptr<ScriptSession> pipeline_setup(PluginCall, run_ctx_extrusion_edition &payload) const override {
+        assert(payload.print != nullptr && payload.plan != nullptr);
+        return std::make_unique<ScriptSession>(ScriptSession{
+            source_layer_indices(Print(payload.print), ConstPrintingPlan(payload.plan))});
     }
-    mutable SourceLayerIndices m_source_indices;
 
-    // Read print, plan and storage from the run context and append owned events
-    // to fixed scopes. Incomplete contexts leave the plan unchanged; cancellation
+    // Read the borrowed Print, plan and execution storage, then append plan-owned
+    // events to fixed scopes using the session's source ranks. Cancellation
     // or storage/plan failures propagate without rolling back earlier appends,
     // and borrowed views are not retained.
-    void run_impl(const plugin_run_context *run_context) const override {
-        throw_if_cancelled(run_context);
-        const run_ctx_extrusion_edition *context = plugin_ctx_as_extrusion_edition(run_context);
-        assert(context != nullptr && context->print != nullptr && context->plan != nullptr);
-        if (context == nullptr || context->print == nullptr || context->plan == nullptr ||
-            run_context->plugin_storage == nullptr)
-            return;
-
-        const Print print(context->print);
+    void pipeline_run(PluginCall call, run_ctx_extrusion_edition &payload, ScriptSession &session) const override {
+        call.throw_if_cancelled();
+        assert(payload.print != nullptr && payload.plan != nullptr);
+        const Print print(payload.print);
         const Config config = print.config();
-        PrintingPlan plan(context->plan);
+        PrintingPlan plan(payload.plan);
         const ConstPrintingPlan read_only_plan(plan);
         PrintingScopeEvents plan_events = plan.events();
-        const PlanSummary summary = summarize_plan(read_only_plan, run_context);
+        const PlanSummary summary = summarize_plan(read_only_plan, call);
 
         const LayerContext first_layer = summary.first_layer.value_or(LayerContext{});
         StoredConfig start_arguments = layer_arguments(
-            run_context->plugin_storage, first_layer, std::nullopt, summary.max_print_z);
+            call.storage(), first_layer, std::nullopt, summary.max_print_z);
         set_int_argument(start_arguments, "previous_extruder", -1);
         set_int_argument(start_arguments, "next_extruder",
                          summary.first_extruder ? int32_t(*summary.first_extruder) : -1);
         set_int_argument(start_arguments, "filament_extruder_id",
                          summary.first_extruder ? int32_t(*summary.first_extruder) : 0);
-        append_script_event(run_context->plugin_storage, plan_events,
+        append_script_event(call.storage(), plan_events,
                             config.string_or_default("start_gcode", std::string()),
                             GCODE_SCRIPT_TYPE_START_GCODE, start_arguments,
                             ScopeEventPosition::Before,
@@ -674,7 +678,7 @@ private:
         // roots therefore remain valid while scripts are appended to them.
         for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
             if ((group_idx & 63u) == 0)
-                throw_if_cancelled(run_context);
+                call.throw_if_cancelled();
             PrintingGroup group = plan.group(group_idx);
             PrintingScopeEvents group_events = group.events();
             std::vector<int32_t> current_copies;
@@ -686,9 +690,9 @@ private:
             std::sort(current_copies.begin(), current_copies.end());
             current_copies.erase(std::unique(current_copies.begin(), current_copies.end()), current_copies.end());
             const std::optional<uint32_t> current_object =
-                group_object_index(print, read_only_plan, current_copies, run_context);
+                group_object_index(print, read_only_plan, current_copies, call);
             if (!current_copies.empty() && !previous_copies.empty() && current_copies != previous_copies && !between_objects.empty()) {
-                StoredConfig arguments(run_context->plugin_storage);
+                StoredConfig arguments(call.storage());
                 const LayerContext object_layer = previous_layer.value_or(LayerContext{});
                 set_int_argument(arguments, "layer_num", object_layer.number);
                 set_float_argument(arguments, "layer_z", unscaled(object_layer.print_z));
@@ -698,11 +702,11 @@ private:
                 set_instance_arguments(arguments, "next_instances_id", current_copies);
                 if (between_before_move) {
                     assert(previous_object_events.has_value());
-                    append_script_event(run_context->plugin_storage, *previous_object_events,
+                    append_script_event(call.storage(), *previous_object_events,
                                         between_objects, GCODE_SCRIPT_TYPE_BETWEEN_OBJECTS_GCODE,
                                         arguments, ScopeEventPosition::After);
-                } else if (!append_between_after_travel(group, m_scope_property, between_objects, arguments, run_context)) {
-                    append_script_event(run_context->plugin_storage, group_events,
+                } else if (!append_between_after_travel(group, m_scope_property, between_objects, arguments, call)) {
+                    append_script_event(call.storage(), group_events,
                                         between_objects, GCODE_SCRIPT_TYPE_BETWEEN_OBJECTS_GCODE,
                                         arguments, ScopeEventPosition::Before);
                 }
@@ -716,7 +720,7 @@ private:
             std::optional<PrintingScopeEvents> previous_layer_events;
             for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
                 if ((layer_idx & 63u) == 0)
-                    throw_if_cancelled(run_context);
+                    call.throw_if_cancelled();
                 PrintingLayerGroup layer = group.layer_group(layer_idx);
                 PrintingScopeEvents layer_events = layer.events();
                 const coord_t previous_print_z = previous_layer ? previous_layer->print_z : 0;
@@ -726,23 +730,23 @@ private:
                     layer_number++, layer.print_z(),
                     source_height.value_or(layer.print_z() - previous_print_z)};
                 const StoredConfig current_layer_arguments = layer_arguments(
-                    run_context->plugin_storage, current_layer, previous_layer, summary.max_print_z);
+                    call.storage(), current_layer, previous_layer, summary.max_print_z);
 
                 PrintingScopeEvents before_layer_events = previous_layer_events ?
                     *previous_layer_events : group_events;
                 const ScopeEventPosition before_layer_position = previous_layer_events ?
                     ScopeEventPosition::After : ScopeEventPosition::Before;
-                append_script_event(run_context->plugin_storage, before_layer_events, before_layer,
+                append_script_event(call.storage(), before_layer_events, before_layer,
                                     GCODE_SCRIPT_TYPE_BEFORE_LAYER_GCODE, current_layer_arguments,
                                     before_layer_position);
-                if (m_source_indices.at(group_idx).at(layer_idx).index > 0)
-                    append_script_event(run_context->plugin_storage, layer_events, after_layer,
+                if (session.source_indices.at(group_idx).at(layer_idx).index > 0)
+                    append_script_event(call.storage(), layer_events, after_layer,
                                         GCODE_SCRIPT_TYPE_LAYER_GCODE, current_layer_arguments,
                                         ScopeEventPosition::Before);
 
                 for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
                     if ((tool_idx & 63u) == 0)
-                        throw_if_cancelled(run_context);
+                        call.throw_if_cancelled();
                     PrintingToolGroup tool_group = layer.tool_group(tool_idx);
                     PrintingScopeEvents tool_events = tool_group.events();
                     const extruder_index_t target_tool = tool_group.extruder_id();
@@ -752,7 +756,7 @@ private:
                         continue;
                     }
 
-                    StoredConfig tool_arguments(run_context->plugin_storage);
+                    StoredConfig tool_arguments(call.storage());
                     set_float_argument(tool_arguments, "previous_layer_z",
                                        previous_layer ? unscaled(previous_layer->print_z) : 0.0);
                     set_float_argument(tool_arguments, "max_layer_z",
@@ -763,19 +767,19 @@ private:
                     if (current_tool != EXTRUDER_ID_UNKNOWN) {
                         assert(previous_tool_events.has_value());
                         StoredConfig end_filament_arguments = copy_arguments(
-                            run_context->plugin_storage, tool_arguments);
+                            call.storage(), tool_arguments);
                         set_int_argument(end_filament_arguments, "filament_extruder_id", current_tool);
                         append_script_event(
-                            run_context->plugin_storage, *previous_tool_events,
+                            call.storage(), *previous_tool_events,
                             config.vector_string_or_default("end_filament_gcode", uint32_t(current_tool), std::string()),
                             GCODE_SCRIPT_TYPE_END_FILAMENT_GCODE, end_filament_arguments,
                             ScopeEventPosition::After, current_tool);
                     }
                     const MutableExtrusionEntity transition_scope = current_tool != EXTRUDER_ID_UNKNOWN ?
-                        first_toolchange_scope(tool_group, m_scope_property, run_context) :
+                        first_toolchange_scope(tool_group, m_scope_property, call) :
                         MutableExtrusionEntity();
                     StoredConfig start_filament_arguments = copy_arguments(
-                        run_context->plugin_storage, tool_arguments);
+                        call.storage(), tool_arguments);
                     set_int_argument(start_filament_arguments, "layer_num", current_layer.number);
                     set_float_argument(start_filament_arguments, "layer_z",
                                        unscaled(current_layer.print_z));
@@ -788,10 +792,10 @@ private:
                             transition_scope, m_scope_property, start_filament,
                             start_filament_arguments,
                             target_tool,
-                            run_context);
+                            call);
                     else
                         append_script_event(
-                            run_context->plugin_storage, tool_events,
+                            call.storage(), tool_events,
                             start_filament,
                             GCODE_SCRIPT_TYPE_START_FILAMENT_GCODE,
                             start_filament_arguments,
@@ -808,8 +812,8 @@ private:
             const std::set<extruder_index_t> final_tools = single_extruder_multi_material ?
                 std::set<extruder_index_t>{extruder_index_t(current_tool)} : used_tools;
             for (extruder_index_t tool_id : final_tools) {
-                throw_if_cancelled(run_context);
-                StoredConfig arguments(run_context->plugin_storage);
+                call.throw_if_cancelled();
+                StoredConfig arguments(call.storage());
                 set_float_argument(arguments, "previous_layer_z",
                                    summary.previous_layer ?
                                        unscaled(summary.previous_layer->print_z) : 0.0);
@@ -821,14 +825,14 @@ private:
                 set_int_argument(arguments, "previous_extruder", current_tool);
                 set_int_argument(arguments, "next_extruder", -1);
                 append_script_event(
-                    run_context->plugin_storage, plan_events,
+                    call.storage(), plan_events,
                     config.vector_string_or_default("end_filament_gcode", tool_id, std::string()),
                     GCODE_SCRIPT_TYPE_END_FILAMENT_GCODE, arguments,
                     ScopeEventPosition::After, tool_id);
             }
         }
 
-        StoredConfig end_arguments(run_context->plugin_storage);
+        StoredConfig end_arguments(call.storage());
         set_float_argument(end_arguments, "previous_layer_z",
                            summary.previous_layer ?
                                unscaled(summary.previous_layer->print_z) : 0.0);
@@ -838,28 +842,29 @@ private:
         set_int_argument(end_arguments, "next_extruder", -1);
         set_int_argument(end_arguments, "filament_extruder_id",
                          summary.last_extruder ? int32_t(*summary.last_extruder) : 0);
-        append_script_event(run_context->plugin_storage, plan_events,
+        append_script_event(call.storage(), plan_events,
                             config.string_or_default("end_gcode", std::string()),
                             GCODE_SCRIPT_TYPE_END_GCODE, end_arguments,
                             ScopeEventPosition::After,
                             summary.last_extruder.value_or(EXTRUDER_ID_UNKNOWN));
     }
 
+    // Shared extrusion-scope key resolved once for this orchestrator.
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
 };
 
 bool append_between_after_travel(PrintingGroup group,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const std::string &script, const Config &arguments, const plugin_run_context *run_ctx)
+    const std::string &script, const Config &arguments, PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     for (uint32_t l = 0; l < group.layer_group_count(); ++l) {
-        if ((l & 63u) == 0) throw_if_cancelled(run_ctx);
+        if ((l & 63u) == 0) call.throw_if_cancelled();
         PrintingLayerGroup layer = group.layer_group(l);
         for (uint32_t t = 0; t < layer.tool_group_count(); ++t) {
             PrintingToolGroup tool = layer.tool_group(t);
             for (uint32_t e = 0; e < tool.extrusion_count(); ++e) {
-                MutableExtrusionEntity root = first_scope_in_entity(tool.extrusion(e).mutable_root(), scope_key, run_ctx);
+                MutableExtrusionEntity root = first_scope_in_entity(tool.extrusion(e).mutable_root(), scope_key, call);
                 if (!root.valid()) continue;
                 const LayerExtrusionEdit::ExtrusionScope::OrderedExtrusionScope scope(root, scope_key);
                 // The before phase follows travel and precedes content, even without retraction.
@@ -880,12 +885,12 @@ bool append_between_after_travel(PrintingGroup group,
 
 MutableExtrusionEntity first_scope_in_entity(MutableExtrusionEntity entity,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (LayerExtrusionEdit::ExtrusionScope::is_scope(entity.readonly(), scope_key)) return entity;
     for (uint32_t i = 0; i < entity.child_count(); ++i) {
-        MutableExtrusionEntity found = first_scope_in_entity(entity.child_mutable(i), scope_key, run_ctx);
+        MutableExtrusionEntity found = first_scope_in_entity(entity.child_mutable(i), scope_key, call);
         if (found.valid()) return found;
     }
     return MutableExtrusionEntity();

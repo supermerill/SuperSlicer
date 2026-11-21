@@ -282,7 +282,8 @@ public:
 // Return whether this step dispatches a published pipeline table.
 inline bool step_uses_pipeline_runner(slicing_step_t step) noexcept
 {
-    return step == STEP_PRE_PERIMETER || step == STEP_SUPPORT_DEMAND || step == STEP_SKIRT_BRIM;
+    return step == STEP_PRE_PERIMETER || step == STEP_SUPPORT_DEMAND || step == STEP_SKIRT_BRIM ||
+           step == STEP_EXTRUSION_EDIT;
 }
 
 } // namespace Steps

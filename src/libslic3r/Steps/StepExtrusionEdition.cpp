@@ -14,15 +14,19 @@
 Global PrintingPlan event edition
 =================================
 
-STEP_EXTRUSION_EDIT is the sequential plan-wide editing stage. It rebuilds all
-scope events, then lets each active plugin append its event trees in priority
+STEP_EXTRUSION_EDIT is the sequential plan-wide editing stage. StepPipeline
+calls prepare and then lets each selected plugin edit the plan in priority
 order. Unlike STEP_LAYER_EXTRUSION_EDIT, this stage never runs layer groups in
 parallel because plan, group, layer, and tool boundaries share one hierarchy.
 
-  clear() [remove previous events from the Print's plan]
-  run_step()
+  clear() [caller utility to remove previous events from the Print's plan]
+  validate_pre() [check only that a plan exists]
+  validate_post() [always return true]
+  prepare() [no additional preparation]
+  run_step() [do nothing without a plan]
     Select plugins from the Print configuration.
-    run_single_run_plugin() [append events and complete each plugin]
+    run_pipeline_plugin() [lend the Print and plan through session finalization]
+    run_single_run_plugin() [lend the same payload to a plugin without a pipeline table]
 */
 
 namespace Slic3r::Steps::StepExtrusionEdition {
@@ -88,7 +92,10 @@ void run_step(Orchestrator &orchestrator, Print &print)
         if (plugin == nullptr)
             continue;
 
-        Detail::run_single_run_plugin(orchestrator, print, STEP_EXTRUSION_EDIT, *plugin, &payload);
+        if (const raw_pipeline_interface *table = plugin->pipeline_interface())
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_EXTRUSION_EDIT, *plugin, *table, &payload);
+        else
+            Detail::run_single_run_plugin(orchestrator, print, STEP_EXTRUSION_EDIT, *plugin, &payload);
     }
 }
 

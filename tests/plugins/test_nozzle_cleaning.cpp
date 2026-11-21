@@ -11,17 +11,26 @@ These focused tests build small ordered PrintingPlans and run the production
 STEP_EXTRUSION_EDIT plugin. They inspect typed script properties rather than
 firmware-specific output, covering per-tool state, allowed transition timing,
 retraction-cycle coalescing, and cleanup before a repeated plugin run.
+An export test slices two STL objects and checks that the cleaning command
+appears exactly once in the G-code.
+
+    Export test -> stl_fixture() -> init_print() -> Print::process()
+      -> export_gcode_cli() -> inspect complete G-code lines
 */
 
 #include <catch2/catch.hpp>
 
 #include <cstdint>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "gcode_test_helpers.hpp"
 #include "layer_extrusion_edit_transition_test_helpers.hpp"
+#include "plugin_e2e_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
+#include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
@@ -29,6 +38,8 @@ retraction-cycle coalescing, and cleanup before a repeated plugin run.
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/ExtrusionProperty.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/Print.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Steps/StepExtrusionEdition.hpp"
 #include "plugins_cpp/NozzleCleaning/NozzleCleaning.hpp"
@@ -183,6 +194,49 @@ void append_axis_event(ExtrusionEntityCollection &sequence,
 }
 
 } // namespace
+
+// Verify that the exported G-code contains exactly one cleaning command.
+TEST_CASE("Nozzle cleaning exports its command exactly once for two STL objects",
+          "[plugins][nozzle-cleaning][plugin-e2e]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    REQUIRE(host.is_plugin_active(NOZZLE_CLEANING_PLUGIN));
+    constexpr const char *command = "M117 NOZZLE_CLEAN_E2E";
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        {"print_plan_builder", "ordering.plan_builder.by_object"},
+        {"complete_objects_step", "0"}, {"skirts", "0"}, {"brim_width", "0"},
+        {"binary_gcode", "0"}, {"gcode_firmware_plugin", "gcode.firmware.marlin2"},
+        {"gcode_exporter_plugin", "gcode.exporter.simple"},
+        {"nozzle_cleaning_gcode", command}, {"nozzle_cleaning_interval_layers", "1"},
+        {"nozzle_cleaning_interval_volume", "0"}, {"nozzle_cleaning_interval_retractions", "0"},
+        {"nozzle_cleaning_interval_toolchanges", "0"}, {"nozzle_cleaning_when", "object"}});
+    const TriangleMesh mesh = Test::PluginE2E::stl_fixture(false);
+    Print print;
+    Model model;
+    Test::init_print({mesh, mesh}, print, model, config);
+    print.process();
+
+    const boost::filesystem::path path = Test::GCode::temporary_gcode_path();
+    std::string output;
+    try {
+        output = Test::GCode::read_text_file(host.export_gcode_cli(print, path.string()));
+        Test::GCode::remove_output_pair(path);
+    } catch (...) {
+        Test::GCode::remove_output_pair(path);
+        throw;
+    }
+    std::istringstream gcode(output);
+    size_t insertions = 0;
+    for (std::string line; std::getline(gcode, line);) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line == command)
+            ++insertions;
+    }
+    CHECK(insertions == 1);
+}
 
 TEST_CASE("Nozzle cleaning counters are independent per tool and idempotent",
           "[plugins][nozzle-cleaning][toolchange][idempotence]")

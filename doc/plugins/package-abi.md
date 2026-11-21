@@ -64,6 +64,14 @@ when preparing the active set, not at registration. An invalid table leaves
 the plugin registered but prevents it and its dependants from activating,
 even if the plugin also supplied the legacy callbacks.
 
+A package that migrates a plugin to the pipeline runner requires a host that
+uses that runner for the plugin's step. The manifest cannot declare which
+steps the host runs this way. A host that does not use the runner for that
+step rejects a pipeline-only plugin at registration. A host that does use
+the runner for that step rejects activation if the published table is
+invalid. Document the host
+requirement in the package changelog.
+
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The
 orchestrator 4.0 interface supplies versioned property registration and

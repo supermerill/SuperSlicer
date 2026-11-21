@@ -28,6 +28,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
 #include "libslic3r/Api/plugin/cpp/AuxiliaryLayerHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/VolumeViews.hpp"
 #include "libslic3r/Config/ConfigOption.hpp"
@@ -59,6 +60,8 @@
 PrintingPlan tests build small ordered trees and source layers to verify cloning,
 scope events and plugin ordering. A deposit's one stored position follows the
 same instance translation as segmented leaves while the source stays unchanged.
+The mixed plan editor test checks that a legacy editor sees the event from an
+earlier pipeline editor in the same run.
 Finalization probes run each tree orderer, inspect every event scope and restore
 checkpoints. A late provider observes live permissions, appends work and can fail;
 only a successful complete chain freezes the resulting plan. Reversal probes
@@ -78,6 +81,9 @@ height when lower work is printed. No stack algorithm state is used by these che
 History scenes replace sliced layers with rectangular source graphs after releasing
 the original plan, then invoke the same registered builder and independent checks.
 
+    Mixed plan editor test -> run STEP_EXTRUSION_EDIT with two editors
+        PipelineEventEditor::pipeline_run() -> append a plan-wide event
+        plan_event_editor_run() -> check that event and append its own
     Island-stack tests -> build synthetic layers and clearance graphs
         add_stack_test_extrusion() -> give selected islands printable tool buckets
         IslandStacks::separate_islands() -> inspect borrowed stack membership
@@ -307,12 +313,20 @@ public:
 class ScopedActivePlugins
 {
 public:
-    explicit ScopedActivePlugins(std::initializer_list<const char *> plugin_ids)
+    // Save and clear the active set so the destructor can restore it.
+    ScopedActivePlugins()
         : m_orchestrator(Orchestrator::instance())
     {
         for (Plugin *plugin : m_orchestrator.active_plugins())
             m_previous.push_back(plugin);
         m_orchestrator.clear_active_plugins();
+        m_orchestrator.reset_plugin_cancel();
+    }
+
+    // Activate only the requested plugins after the object that restores the active set is constructed.
+    explicit ScopedActivePlugins(std::initializer_list<const char *> plugin_ids)
+        : ScopedActivePlugins()
+    {
         for (const char *plugin_id : plugin_ids)
             REQUIRE(m_orchestrator.set_plugin_active(plugin_id, true));
         m_orchestrator.reset_plugin_cancel();
@@ -347,6 +361,47 @@ PlanEventEditorState g_first_plan_event_editor{"test.extrusion_edit.events.first
 PlanEventEditorState g_second_plan_event_editor{"test.extrusion_edit.events.second", 10, 1};
 PlanEventEditorState g_ordering_boundary_probe{"test.ordering.boundary.probe", 20000, 0};
 bool g_ordering_boundary_fail = false;
+
+// Publish one event before the legacy editor checks the plan's event count.
+class PipelineEventEditor final : public slic3r_api::PluginPipeline<run_ctx_extrusion_edition, slic3r_api::EmptySession>
+{
+public:
+    static constexpr const char *id = "test.extrusion_edit.events.pipeline";
+    mutable raw_pipeline_status status = RAW_PIPELINE_CANCELLED;
+    // Bind the probe to the host that registers it.
+    explicit PipelineEventEditor(orchestrator_handle *host) : PluginPipeline(host) {}
+
+private:
+    // Identify the probe.
+    const char *id_impl() const noexcept override { return id; }
+    // Select the print-wide editing step.
+    slicing_step_t step_impl() const noexcept override { return STEP_EXTRUSION_EDIT; }
+    // Declare no dependencies.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Run before the legacy editor that expects an event.
+    int32_t priority_impl() const noexcept override { return -10; }
+    // Start a session without retaining the borrowed handles.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, run_ctx_extrusion_edition &) const override
+    {
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Validate the borrowed handles and append a plan-owned copy of the event.
+    void pipeline_run(slic3r_api::PluginCall, run_ctx_extrusion_edition &payload, slic3r_api::EmptySession &) const override
+    {
+        REQUIRE(payload.print != nullptr);
+        REQUIRE(payload.plan != nullptr);
+        ExtrusionEntity event(true);
+        REQUIRE(printing_scope_events_append_before_clone(printing_plan_get_events_mutable(payload.plan),
+            reinterpret_cast<const extrusion_entity_handle *>(&event)) != nullptr);
+    }
+
+    // Record the runner's outcome before the session is released.
+    void pipeline_finalize(slic3r_api::PluginCall, run_ctx_extrusion_edition &, slic3r_api::EmptySession &,
+                           raw_pipeline_status outcome) const override
+    {
+        status = outcome;
+    }
+};
 
 // Borrow the metadata prepared for this editor without changing it.
 const raw_plugin_descriptor *plan_event_editor_data(void *ctx);
@@ -1896,6 +1951,59 @@ TEST_CASE("STEP_EXTRUSION_EDIT rebuilds scope events in plugin priority order",
     CHECK_FALSE(plan.events.after().can_sort());
     CHECK_FALSE(plan.events.after().can_reverse());
     CHECK_FALSE(plan.events.after().can_rotate());
+}
+
+// Dispatch pipeline and legacy editors on the same plan and verify the legacy
+// editor sees the earlier pipeline event.
+TEST_CASE("STEP_EXTRUSION_EDIT mixes pipeline and legacy plan editors", "[plugins][extrusion-edit-pipeline]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    register_plan_event_editors();
+    reset_plan_event_editor(g_second_plan_event_editor);
+    Orchestrator &host = Orchestrator::instance();
+    static PipelineEventEditor editor(host.handle());
+    static const bool registered = host.register_plugin(editor.c_instance());
+    REQUIRE(registered);
+    const Plugin *pipeline = host.get_plugin(PipelineEventEditor::id);
+    REQUIRE(pipeline != nullptr);
+    const uint64_t prior_runs = pipeline->get_run_count();
+
+    Print print;
+    PrintingPlan &plan = print.mutable_printing_plan();
+    ScopedActivePlugins active({g_second_plan_event_editor.id, PipelineEventEditor::id});
+    editor.status = RAW_PIPELINE_CANCELLED;
+    std::vector<std::string> ids;
+    for (const Plugin *plugin : Steps::selected_or_active_plugins_for_step(host, STEP_EXTRUSION_EDIT, &print.full_print_config()))
+        ids.push_back(plugin->get_id());
+    print.set_running_step(STEP_EXTRUSION_EDIT);
+    print.pipeline_progress().initialize({{STEP_EXTRUSION_EDIT, ids}});
+    print.pipeline_progress().begin_step(STEP_EXTRUSION_EDIT, "Extrusion editing");
+    Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, host, print);
+    CHECK(editor.status == RAW_PIPELINE_SUCCESS);
+    CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_EXTRUSION_EDIT));
+    CHECK(pipeline->get_run_count() == prior_runs + 1);
+    CHECK(g_second_plan_event_editor.run_count.load() == 1);
+    CHECK(g_second_plan_event_editor.payload_valid.load());
+    CHECK(plan.events.before().child_count() == 2);
+}
+
+// Check that every shipped editor exposes only the pipeline lifecycle.
+TEST_CASE("Shipped extrusion editors publish pipeline tables", "[plugins][extrusion-edit-pipeline]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const std::initializer_list<const char *> editors = {
+        "extrusion_edit.terminal_retraction.default", "gcode.settings_scripts",
+        "extrusion_edit.startup_temperature.default", "gcode.custom_gcode_per_print_z",
+        "nozzle_cleaning", "gcode.feature_gcode"};
+    // The host validates and caches the table on activation, not registration.
+    const ScopedActivePlugins active(editors);
+    for (const char *id : editors) {
+        CAPTURE(id);
+        const Plugin *plugin = Orchestrator::instance().get_plugin(id);
+        REQUIRE(plugin != nullptr);
+        CHECK(plugin->pipeline_interface() != nullptr);
+        CHECK_FALSE(plugin->has_legacy_lifecycle());
+    }
 }
 
 // The real default builder clones the source support bucket and translates its

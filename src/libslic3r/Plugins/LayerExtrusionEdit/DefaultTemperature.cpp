@@ -8,6 +8,7 @@
 #include "libslic3r/Plugins/Common/SourceLayerIndices.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -28,6 +29,7 @@
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/TemperatureTargets.hpp"
@@ -64,7 +66,9 @@ first nonzero-rank pass, one plan-wide switch requests normal bed temperature
 and, without SEMM or ooze prevention, normal temperatures for idle used tools.
 Later copies do not repeat that switch.
 
-    startup_heating() -> TemperatureTargets::filament_target(): select startup targets
+    StartupTemperature::pipeline_setup(): allocate an empty session
+    StartupTemperature::pipeline_run(): append startup events to the borrowed plan
+        `-- startup_heating() -> TemperatureTargets::filament_target(): select startup targets
     LayerTemperature::setup_impl(): walk visits and retain sequential decisions
         `-- visit_target() / TemperatureTargets::extrusion_target(): select source targets
     LayerTemperature::run_impl(): materialize only the cached layer decisions
@@ -211,7 +215,7 @@ void append_heater_event(storage_handle *storage,
                          const HeaterRequest &request,
                          bool before);
 
-class StartupTemperature final : public PluginBase
+class StartupTemperature final : public PluginPipeline<run_ctx_extrusion_edition, EmptySession>
 {
 public:
     // Return the singleton startup provider registered in the current orchestrator.
@@ -241,10 +245,11 @@ private:
     int32_t defined_config_keys(const char **keys) const noexcept override;
     // Initialize without creating dynamic options.
     void inilialize_impl(storage_handle *) const override;
-    // Describe plan-level startup progress.
-    const char *progress_message_format_impl() const noexcept override;
-    // Append startup heater events to the plan's before sequence.
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Allocate an empty session without modifying the plan.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_edition &) const override;
+    // Compute startup requests and append owned heater events after start G-code.
+    // Propagate cancellation or insertion failures.
+    void pipeline_run(PluginCall call, run_ctx_extrusion_edition &payload, EmptySession &) const override;
 };
 
 class LayerTemperature final : public PluginBase
@@ -483,7 +488,7 @@ StartupTemperature &StartupTemperature::instance(orchestrator_handle *orchestrat
 
 // Construct the startup plugin facade without taking ownership of the orchestrator handle.
 StartupTemperature::StartupTemperature(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator)
+    PluginPipeline(orchestrator)
 {
 }
 
@@ -561,22 +566,17 @@ void StartupTemperature::inilialize_impl(storage_handle *) const
 {
 }
 
-// Return the progress format used while startup heater events are appended.
-const char *StartupTemperature::progress_message_format_impl() const noexcept
+std::unique_ptr<EmptySession> StartupTemperature::pipeline_setup(PluginCall, run_ctx_extrusion_edition &) const
 {
-    return "Adding startup temperatures: %u / %u requests";
+    return std::make_unique<EmptySession>();
 }
 
-// Compute startup requests from the plan and append owned events after start_gcode; invalid context is ignored and append/storage failures propagate.
-void StartupTemperature::run_impl(const plugin_run_context *run_ctx) const
+void StartupTemperature::pipeline_run(PluginCall call, run_ctx_extrusion_edition &payload, EmptySession &) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_extrusion_edition *ctx = plugin_ctx_as_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr ||
-        run_ctx->plugin_storage == nullptr)
-        return;
-    const Print print(ctx->print);
-    PrintingPlan plan(ctx->plan);
+    call.throw_if_cancelled();
+    assert(payload.print != nullptr && payload.plan != nullptr);
+    const Print print(payload.print);
+    PrintingPlan plan(payload.plan);
     const StartupHeating heating = startup_heating(print.config(), plan);
     // A startup request is materialized only when at least one positive heater operation was planned.
     if (!heating.bed && !heating.chamber && !heating.initial_tool_temperature &&
@@ -584,17 +584,17 @@ void StartupTemperature::run_impl(const plugin_run_context *run_ctx) const
         return;
     PrintingScopeEvents events = plan.events();
     if (heating.bed)
-        append_heater_event(run_ctx->plugin_storage, events,
+        append_heater_event(call.storage(), events,
                             HeaterRequest{HeaterKind::Bed, EXTRUDER_ID_UNKNOWN, *heating.bed, true}, true);
     if (heating.chamber)
-        append_heater_event(run_ctx->plugin_storage, events,
+        append_heater_event(call.storage(), events,
                             HeaterRequest{HeaterKind::Chamber, EXTRUDER_ID_UNKNOWN, *heating.chamber, true}, true);
     if (heating.initial_tool_temperature)
-        append_heater_event(run_ctx->plugin_storage, events,
+        append_heater_event(call.storage(), events,
                             HeaterRequest{HeaterKind::Tool, heating.initial_tool,
                                           *heating.initial_tool_temperature, true}, true);
     for (const StartupToolTarget &target : heating.other_tools)
-        append_heater_event(run_ctx->plugin_storage, events,
+        append_heater_event(call.storage(), events,
                             HeaterRequest{HeaterKind::Tool, target.tool, target.temperature, false}, true);
 }
 

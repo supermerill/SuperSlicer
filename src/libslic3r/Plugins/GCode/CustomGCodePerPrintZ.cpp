@@ -16,7 +16,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_extrusion_edit.h"
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 
@@ -29,9 +29,11 @@ into executable events in the PrintingPlan. It runs at STEP_EXTRUSION_EDIT,
 after the plan and its tool groups exist, and keeps each marker in the order in
 which it appears in the model data.
 
-The normal execution flow is:
+The pipeline helper releases the empty session after finalization. The plan owns the inserted events;
+the plugin borrows execution storage to construct their script arguments.
 
-    run_impl()
+    pipeline_setup() [allocate the empty session]
+    pipeline_run()
     |-- read the marker table and the effective printing-plan mode
     |-- map each marker once to its first qualifying layer across the entire plan
     |-- choose the first tool group's event scope, or the layer scope when no
@@ -298,7 +300,7 @@ void initialize_custom_gcode_per_print_z_settings(orchestrator_handle *orchestra
     orchestrator_create_option_def(orchestrator, &def);
 }
 
-class CustomGCodePerPrintZ final : public PluginBase
+class CustomGCodePerPrintZ final : public PluginPipeline<run_ctx_extrusion_edition, EmptySession>
 {
 public:
     static CustomGCodePerPrintZ &instance(orchestrator_handle *orchestrator)
@@ -306,7 +308,8 @@ public:
         static CustomGCodePerPrintZ plugin(orchestrator);
         return plugin;
     }
-    explicit CustomGCodePerPrintZ(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Bind the plugin to its registering host.
+    explicit CustomGCodePerPrintZ(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return "gcode.custom_gcode_per_print_z"; }
@@ -340,20 +343,22 @@ private:
         initialize_custom_gcode_per_print_z_settings(m_orchestrator);
     }
 
-    // Append each mapped row to its target layer's first-tool before events, or
-    // layer before events when no tool exists. The plan owns cloned scripts;
-    // invalid records, missing color tools, cancellation and API failures propagate.
-    void run_impl(const plugin_run_context *run_context) const override
+    // Allocate a session without retaining borrowed views.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_edition &) const override
     {
-        throw_if_cancelled(run_context);
-        const run_ctx_extrusion_edition *context = plugin_ctx_as_extrusion_edition(run_context);
-        assert(context != nullptr && context->print != nullptr && context->plan != nullptr);
-        if (context == nullptr || context->print == nullptr || context->plan == nullptr ||
-            run_context->plugin_storage == nullptr)
-            return;
+        return std::make_unique<EmptySession>();
+    }
 
-        const Print print(context->print);
-        PrintingPlan plan(context->plan);
+    // Append each mapped row to its target layer's first-tool before events, or
+    // layer before events when no tool exists. Ignore ordinary tool-change
+    // rows. The plan owns cloned scripts;
+    // invalid records, missing color tools, cancellation and API failures propagate.
+    void pipeline_run(PluginCall call, run_ctx_extrusion_edition &payload, EmptySession &) const override
+    {
+        call.throw_if_cancelled();
+        assert(payload.print != nullptr && payload.plan != nullptr);
+        const Print print(payload.print);
+        PrintingPlan plan(payload.plan);
         const std::optional<CustomGCodeTable> table_optional = read_custom_gcode_per_print_z(print);
         if (!table_optional || table_optional->rows.empty())
             return;
@@ -369,12 +374,12 @@ private:
 
         for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
             if ((group_idx & 63u) == 0)
-                throw_if_cancelled(run_context);
+                call.throw_if_cancelled();
             PrintingGroup group = plan.group(group_idx);
             const std::vector<std::vector<const CustomGCodeRow *>> &layer_rows = mapped[group_idx];
             for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
                 if ((layer_idx & 63u) == 0)
-                    throw_if_cancelled(run_context);
+                    call.throw_if_cancelled();
                 PrintingLayerGroup layer = group.layer_group(layer_idx);
                 if (layer_rows[layer_idx].empty()) {
                     if (layer.tool_group_count() > 0)
@@ -391,7 +396,7 @@ private:
 
                 for (uint32_t row_idx = 0; row_idx < layer_rows[layer_idx].size(); ++row_idx) {
                     if ((row_idx & 63u) == 0)
-                        throw_if_cancelled(run_context);
+                        call.throw_if_cancelled();
                     const CustomGCodeRow *row = layer_rows[layer_idx][row_idx];
                     mapped_rows[row->source_row] = true;
                     const std::optional<extruder_index_t> color_tool =
@@ -399,12 +404,12 @@ private:
                     if (color_tool) {
                         if (!has_tool_group)
                             throw std::runtime_error("A color change has no tool group on its target layer.");
-                        StoredConfig arguments(run_context->plugin_storage);
+                        StoredConfig arguments(call.storage());
                         set_int_argument(arguments, "color_change_extruder", int32_t(*color_tool));
                         set_string_argument(arguments, "next_color", row->color);
                         set_string_argument(arguments, "next_colour", row->color);
                         append_tagged_script(
-                            run_context->plugin_storage, destination_events,
+                            call.storage(), destination_events,
                             processor_tag(*row, *color_tool),
                             config.string_or_default("color_change_gcode", std::string()),
                             GCODE_SCRIPT_TYPE_COLOR_CHANGE_GCODE, arguments, *color_tool);
@@ -414,7 +419,7 @@ private:
                     if (row->type == Slic3r::CustomGCode::ToolChange)
                         continue;
                     if (row->type == Slic3r::CustomGCode::PausePrint) {
-                        StoredConfig arguments(run_context->plugin_storage);
+                        StoredConfig arguments(call.storage());
                         set_int_argument(arguments, "color_change_extruder",
                                          current_tool == EXTRUDER_ID_UNKNOWN ?
                                              0 : int32_t(current_tool));
@@ -422,19 +427,19 @@ private:
                         set_string_argument(arguments, "next_colour", std::string());
                         set_string_argument(arguments, "pause_message", row->extra);
                         append_tagged_script(
-                            run_context->plugin_storage, destination_events,
+                            call.storage(), destination_events,
                             processor_tag(*row, 0),
                             config.string_or_default("pause_print_gcode", std::string()),
                             GCODE_SCRIPT_TYPE_PAUSE_PRINT_GCODE, arguments, current_tool);
                     } else if (row->type == Slic3r::CustomGCode::Template) {
-                        StoredConfig arguments(run_context->plugin_storage);
+                        StoredConfig arguments(call.storage());
                         append_tagged_script(
-                            run_context->plugin_storage, destination_events,
+                            call.storage(), destination_events,
                             processor_tag(*row, 0),
                             config.string_or_default("template_custom_gcode", std::string()),
                             GCODE_SCRIPT_TYPE_TEMPLATE_CUSTOM_GCODE, arguments, current_tool);
                     } else {
-                        append_tagged_raw_gcode(run_context->plugin_storage, destination_events,
+                        append_tagged_raw_gcode(call.storage(), destination_events,
                                                 processor_tag(*row, 0), row->extra);
                     }
                 }
@@ -445,11 +450,11 @@ private:
 
         for (uint32_t row_idx = 0; row_idx < mapped_rows.size(); ++row_idx) {
             if ((row_idx & 63u) == 0)
-                throw_if_cancelled(run_context);
+                call.throw_if_cancelled();
             if (!mapped_rows[row_idx]) {
                 const std::string warning = "Ignoring custom G-code marker above the last printing-plan layer (row " +
                     std::to_string(row_idx) + ").";
-                report_warning(run_context, warning.c_str());
+                call.warning(warning.c_str());
             }
         }
     }

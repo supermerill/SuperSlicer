@@ -19,7 +19,7 @@
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionTreeVisitors.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/ExtrusionRole.hpp"
 
@@ -32,9 +32,11 @@ between effective extrusion roles in the ordered PrintingPlan. It runs at
 STEP_EXTRUSION_EDIT and prepares role-change events for the final G-code
 writer; it does not emit machine G-code itself.
 
-The normal execution flow is:
+The pipeline helper releases the empty session after finalization. The plugin borrows execution storage for
+temporary arguments and updates the plan's own extrusion trees.
 
-    run_impl()
+    pipeline_setup() [allocate the empty session]
+    pipeline_run()
     |-- remove feature scripts and generated wrappers from an earlier run
     |-- create one FeatureRoleVisitor with a reusable script Config
     |-- traverse every tool group's extrusion tree in plan order
@@ -42,7 +44,7 @@ The normal execution flow is:
     |   |-- read the effective EPropertyAttributes role
     |   |-- compare it with the previous printable role
     |   `-- insert a feature event when the role changes
-    `-- leave the plan unchanged when `feature_gcode` is empty
+    `-- skip new insertions when `feature_gcode` is empty; still remove old annotations
 
 When a movement leaf has no custom-G-code property, the script is attached
 directly to that leaf. If another custom-G-code property is already present, a
@@ -86,17 +88,17 @@ bool is_feature_wrapper(const MutableExtrusionEntity &entity);
 // copying their geometry or stored property data.
 void clear_feature_scripts(storage_handle *storage,
                           MutableExtrusionEntity root,
-                          const plugin_run_context *run_ctx);
+                          PluginCall call);
 // Clear every cloned extrusion tree before recomputing transitions.
 void clear_plan_feature_scripts(storage_handle *storage,
-                                const PrintingPlan &plan,
-                                const plugin_run_context *run_ctx);
+                                PrintingPlan &plan,
+                                PluginCall call);
 // Annotate every role transition while preserving one previous role across the
 // complete ordered plan.
 void add_plan_feature_scripts(storage_handle *storage,
-                              const PrintingPlan &plan,
+                              PrintingPlan &plan,
                               const std::string &script,
-                              const plugin_run_context *run_ctx);
+                              PluginCall call);
 
 class FeatureRoleVisitor final : public ExtrusionTreeVisitor<>
 {
@@ -197,14 +199,14 @@ bool is_feature_wrapper(const MutableExtrusionEntity &entity)
 
 void clear_feature_scripts(storage_handle *storage,
                           MutableExtrusionEntity root,
-                          const plugin_run_context *run_ctx)
+                          PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     std::vector<MutableExtrusionEntity> pending;
     pending.push_back(root);
 
     while (!pending.empty()) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         MutableExtrusionEntity entity = pending.back();
         pending.pop_back();
 
@@ -224,7 +226,7 @@ void clear_feature_scripts(storage_handle *storage,
         // though cleanup itself does not depend on traversal order.
         for (uint32_t child_idx = entity.child_count(); child_idx > 0; --child_idx) {
             if ((child_idx & 63u) == 0)
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
             pending.push_back(entity.child_mutable(child_idx - 1));
         }
     }
@@ -232,25 +234,25 @@ void clear_feature_scripts(storage_handle *storage,
 
 void clear_plan_feature_scripts(storage_handle *storage,
                                 PrintingPlan &plan,
-                                const plugin_run_context *run_ctx)
+                                PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
         if ((group_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         PrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
             if ((layer_idx & 63u) == 0)
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
             PrintingLayerGroup layer = group.layer_group(layer_idx);
             for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
                 if ((tool_idx & 63u) == 0)
-                    throw_if_cancelled(run_ctx);
+                    call.throw_if_cancelled();
                 PrintingToolGroup tool_group = layer.tool_group(tool_idx);
                 for (uint32_t extrusion_idx = 0; extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
                     if ((extrusion_idx & 63u) == 0)
-                        throw_if_cancelled(run_ctx);
-                    clear_feature_scripts(storage, tool_group.extrusion(extrusion_idx).mutable_root(), run_ctx);
+                        call.throw_if_cancelled();
+                    clear_feature_scripts(storage, tool_group.extrusion(extrusion_idx).mutable_root(), call);
                 }
             }
         }
@@ -323,25 +325,25 @@ void FeatureRoleVisitor::add_transition(MutableExtrusionEntity entity,
 void add_plan_feature_scripts(storage_handle *storage,
                               PrintingPlan &plan,
                               const std::string &script,
-                              const plugin_run_context *run_ctx)
+                              PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     FeatureRoleVisitor visitor(storage, script);
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
         if ((group_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         PrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
             if ((layer_idx & 63u) == 0)
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
             PrintingLayerGroup layer = group.layer_group(layer_idx);
             for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
                 if ((tool_idx & 63u) == 0)
-                    throw_if_cancelled(run_ctx);
+                    call.throw_if_cancelled();
                 PrintingToolGroup tool_group = layer.tool_group(tool_idx);
                 for (uint32_t extrusion_idx = 0; extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
                     if ((extrusion_idx & 63u) == 0)
-                        throw_if_cancelled(run_ctx);
+                        call.throw_if_cancelled();
                     visitor.traverse(tool_group.extrusion(extrusion_idx).mutable_root());
                 }
             }
@@ -381,7 +383,7 @@ void initialize_feature_gcode_settings(orchestrator_handle *orchestrator)
     orchestrator_create_option_def(orchestrator, &def);
 }
 
-class FeatureGCode final : public PluginBase
+class FeatureGCode final : public PluginPipeline<run_ctx_extrusion_edition, EmptySession>
 {
 public:
     static FeatureGCode &instance(orchestrator_handle *orchestrator)
@@ -390,7 +392,8 @@ public:
         return plugin;
     }
 
-    explicit FeatureGCode(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Bind the plugin to its registering host.
+    explicit FeatureGCode(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return "gcode.feature_gcode"; }
@@ -420,22 +423,24 @@ private:
     {
         initialize_feature_gcode_settings(m_orchestrator);
     }
-    void run_impl(const plugin_run_context *run_context) const override
+    // Allocate a session without retaining borrowed views.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_edition &) const override
     {
-        throw_if_cancelled(run_context);
-        const run_ctx_extrusion_edition *context = plugin_ctx_as_extrusion_edition(run_context);
-        assert(context != nullptr && context->print != nullptr && context->plan != nullptr);
-        if (context == nullptr || context->print == nullptr || context->plan == nullptr ||
-            run_context->plugin_storage == nullptr)
-            return;
+        return std::make_unique<EmptySession>();
+    }
 
-        const Print print(context->print);
-        PrintingPlan plan(context->plan);
-        clear_plan_feature_scripts(run_context->plugin_storage, plan, run_context);
+    // Edit the borrowed plan; cancellation and insertion errors stop the run.
+    void pipeline_run(PluginCall call, run_ctx_extrusion_edition &payload, EmptySession &) const override
+    {
+        call.throw_if_cancelled();
+        assert(payload.print != nullptr && payload.plan != nullptr);
+        const Print print(payload.print);
+        PrintingPlan plan(payload.plan);
+        clear_plan_feature_scripts(call.storage(), plan, call);
 
         const std::string script = print.config().string_or_default("feature_gcode", std::string());
         if (!script.empty())
-            add_plan_feature_scripts(run_context->plugin_storage, plan, script, run_context);
+            add_plan_feature_scripts(call.storage(), plan, script, call);
     }
 };
 

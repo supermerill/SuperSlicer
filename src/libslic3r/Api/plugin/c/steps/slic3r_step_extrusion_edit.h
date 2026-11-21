@@ -16,11 +16,16 @@ extern "C" {
 #endif
 
 /*
-Payload for STEP_EXTRUSION_EDIT.
+Payload for STEP_EXTRUSION_EDIT. Callbacks defined in slic3r_pipeline_interface.h
+borrow this payload through finalization. A NULL setup result skips run and
+finalize. Legacy setup, setup_run and run receive it through
+plugin_run_context::data; clear does not receive it.
 
 Plugins run sequentially after layer-local extrusion editing. They may inspect
 the complete ordered PrintingPlan and append scope events before final
-simplification and G-code generation.
+simplification and G-code generation. The Print and plan handles are both
+non-NULL and borrowed; their ownership remains with the host. Do not retain
+either handle.
 */
 typedef struct run_ctx_extrusion_edition {
     const print_handle *print;

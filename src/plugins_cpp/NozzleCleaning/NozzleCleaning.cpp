@@ -18,11 +18,16 @@ Generated scripts carry a namespaced dynamic marker. The next run removes only
 marked insertions and unwraps their ordered leaves before rebuilding counters,
 which keeps repeated pipeline execution idempotent without retaining state in
 the plugin singleton.
+
+    pipeline_setup() [allocate an empty session]
+    pipeline_run() [read settings and borrow the mutable plan]
+        `-- process_plan() [remove marked events, scan transitions, then insert scripts]
 */
 
 #include "NozzleCleaning.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -182,23 +187,23 @@ void unwrap_generated_child(
 
 /* Build a lookup from each region-specific island to its physical LayerIsland. */
 IslandOwnerMap island_owners_for_layer_group(const PrintingLayerGroup &layer_group,
-                                              const plugin_run_context *run_ctx);
+                                              PluginCall call);
 
 /* Find the first prepared scope in one extrusion tree. */
 MutableExtrusionEntity first_scope_in_tree(
     MutableExtrusionEntity entity,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Find one semantic Unretract in the named before phase. */
 MutableExtrusionEntity first_unretract_in_tree(
     MutableExtrusionEntity entity,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Find the earliest depositing leaf used when no incoming scope phase exists. */
 MutableExtrusionEntity first_printable_leaf(
     MutableExtrusionEntity entity,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Create a transition anchor that runs after start-filament and before resumption. */
 EntryOpportunity make_entry_opportunity(
@@ -206,7 +211,7 @@ EntryOpportunity make_entry_opportunity(
     extruder_index_t extruder_id,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
     bool due_when_opened,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Store one script on an entity or append a standalone event to a phase. */
 void apply_insertion(
@@ -254,12 +259,12 @@ void reset_tool_counters_after_cleaning(ToolCounters &tool,
 /* Decrement a signed interval without allowing an integer underflow. */
 void decrement_interval(int64_t &remaining);
 
-/* Process all groups, layers, tools and extrusion roots in serializer order. */
+// Remove previous cleaning insertions, then scan the borrowed plan in print
+// order and insert due scripts. Use execution storage for temporary events.
 void process_plan(
-    const plugin_run_context *run_ctx,
+    PluginCall call,
     const CleaningSettings &settings,
     PrintingPlan &plan,
-    storage_handle *storage,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
     const PluginPropertyKey<NozzleCleaningGeneratedProperty> &generated_key);
 
@@ -267,12 +272,13 @@ void process_plan(
 class CleaningTreeVisitor final : public ExtrusionTreeVisitor<>
 {
 public:
+    // Borrow the call context only while this extrusion tree is traversed.
     CleaningTreeVisitor(const CleaningSettings &settings,
                         ToolCounters &tool,
                         extruder_index_t extruder_id,
                         EntryOpportunity &entry_opportunity,
                         std::vector<CleaningInsertion> &insertions,
-                        const plugin_run_context *run_ctx);
+                        PluginCall call);
 
 protected:
     void enter_node(MutableExtrusionEntity entity) override;
@@ -295,7 +301,7 @@ private:
     extruder_index_t m_extruder_id;
     EntryOpportunity &m_entry_opportunity;
     std::vector<CleaningInsertion> &m_insertions;
-    const plugin_run_context *m_run_ctx;
+    PluginCall m_call;
 };
 
 CleaningSettings load_settings(const Config &config)
@@ -458,19 +464,19 @@ void unwrap_generated_child(
 
 IslandOwnerMap island_owners_for_layer_group(
     const PrintingLayerGroup &layer_group,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     IslandOwnerMap owners;
     // Each PrintingExtrusion names its source LayerRegionIsland, but island
     // transitions are physical LayerIsland changes. Build this reverse lookup
     // once per layer group so several regions of one island compare equal.
     for (uint32_t layer_idx = 0; layer_idx < layer_group.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const Layer layer = layer_group.layer(layer_idx);
         if (!layer.valid())
             continue;
         for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             const LayerIsland island = layer.island(island_idx);
             for (uint32_t region_idx = 0;
                  region_idx < island.region_island_count(); ++region_idx) {
@@ -486,16 +492,16 @@ IslandOwnerMap island_owners_for_layer_group(
 MutableExtrusionEntity first_scope_in_tree(
     MutableExtrusionEntity entity,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     // Scope roots are marked directly and never nest. Stop at the first marker
     // so this lookup returns the entry scope, not a later scope inside content.
     if (is_printing_extrusion_scope(entity.readonly(), scope_key))
         return entity;
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
         MutableExtrusionEntity scope = first_scope_in_tree(
-            entity.child_mutable(child_idx), scope_key, run_ctx);
+            entity.child_mutable(child_idx), scope_key, call);
         if (scope.valid())
             return scope;
     }
@@ -504,9 +510,9 @@ MutableExtrusionEntity first_scope_in_tree(
 
 MutableExtrusionEntity first_unretract_in_tree(
     MutableExtrusionEntity entity,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     // The custom script must run after retract/wipe travel but before E is
     // restored. EPropertyExtrusionAxis gives that boundary a firmware-neutral
     // identity even when the actual command is G10/G11 or explicit E motion.
@@ -515,7 +521,7 @@ MutableExtrusionEntity first_unretract_in_tree(
         return entity;
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
         MutableExtrusionEntity unretract = first_unretract_in_tree(
-            entity.child_mutable(child_idx), run_ctx);
+            entity.child_mutable(child_idx), call);
         if (unretract.valid())
             return unretract;
     }
@@ -525,8 +531,8 @@ MutableExtrusionEntity first_unretract_in_tree(
 class FirstPrintableLeafVisitor final : public ExtrusionTreeConstVisitor<>
 {
 public:
-    explicit FirstPrintableLeafVisitor(const plugin_run_context *run_ctx) :
-        m_run_ctx(run_ctx)
+    explicit FirstPrintableLeafVisitor(PluginCall call) :
+        m_call(call)
     {}
 
     MutableExtrusionEntity first(MutableExtrusionEntity root)
@@ -544,7 +550,7 @@ protected:
         // attributes have identified material flow and excluded process moves.
         if (m_first.valid() || entity.segment_count() == 0)
             return;
-        throw_if_cancelled(m_run_ctx);
+        m_call.throw_if_cancelled();
         const EPropertyAttributes *attributes = current_property(EPropertyAttributes::key);
         if (attributes == nullptr || attributes->mm3_per_mm() <= 0.0)
             return;
@@ -557,15 +563,15 @@ protected:
     }
 
 private:
-    const plugin_run_context *m_run_ctx;
+    PluginCall m_call;
     MutableExtrusionEntity m_first;
 };
 
 MutableExtrusionEntity first_printable_leaf(
     MutableExtrusionEntity entity,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    FirstPrintableLeafVisitor visitor(run_ctx);
+    FirstPrintableLeafVisitor visitor(call);
     return visitor.first(entity);
 }
 
@@ -574,19 +580,19 @@ EntryOpportunity make_entry_opportunity(
     const extruder_index_t extruder_id,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
     const bool due_when_opened,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     EntryOpportunity opportunity;
     // Prefer the named incoming phase: its order is travel, preparation/start
     // scripts, then Unretract/content. This keeps cleaning after setup but before
     // extrusion resumes without relying on private child indexes.
     const MutableExtrusionEntity scope_root = first_scope_in_tree(
-        extrusion_root, scope_key, run_ctx);
+        extrusion_root, scope_key, call);
     if (scope_root.valid()) {
         const PrintingExtrusionScopeView scope(scope_root, scope_key);
         MutableExtrusionEntity before = scope.before();
         if (before.valid()) {
-            MutableExtrusionEntity unretract = first_unretract_in_tree(before, run_ctx);
+            MutableExtrusionEntity unretract = first_unretract_in_tree(before, call);
             opportunity.active = true;
             opportunity.due_when_opened = due_when_opened;
             opportunity.insertion.anchor = unretract.valid() ? unretract : before;
@@ -600,7 +606,7 @@ EntryOpportunity make_entry_opportunity(
 
     // Without an incoming phase, attach to the first material path. Its tree
     // position is still after preceding travel/events and before deposited flow.
-    const MutableExtrusionEntity first_path = first_printable_leaf(extrusion_root, run_ctx);
+    const MutableExtrusionEntity first_path = first_printable_leaf(extrusion_root, call);
     if (!first_path.valid())
         return opportunity;
     opportunity.active = true;
@@ -685,18 +691,18 @@ CleaningTreeVisitor::CleaningTreeVisitor(
     const extruder_index_t extruder_id,
     EntryOpportunity &entry_opportunity,
     std::vector<CleaningInsertion> &insertions,
-    const plugin_run_context *run_ctx) :
+    PluginCall call) :
     m_settings(settings),
     m_tool(tool),
     m_extruder_id(extruder_id),
     m_entry_opportunity(entry_opportunity),
     m_insertions(insertions),
-    m_run_ctx(run_ctx)
+    m_call(call)
 {}
 
 void CleaningTreeVisitor::enter_node(MutableExtrusionEntity entity)
 {
-    throw_if_cancelled(m_run_ctx);
+    m_call.throw_if_cancelled();
     // Tree entry is plan execution order. Process axis events here because one
     // event may live on a parent; inherited properties must not count it once
     // per descendant leaf.
@@ -737,7 +743,7 @@ void CleaningTreeVisitor::process_unretract(
     MutableExtrusionEntity entity,
     const bool completed_retraction_cycle)
 {
-    throw_if_cancelled(m_run_ctx);
+    m_call.throw_if_cancelled();
     // A boundary opened at extrusion entry may point exactly at this Unretract.
     // Independently, retraction mode permits a clean at the end of any complete
     // cycle. These conditions are combined before queuing, so one Unretract can
@@ -764,7 +770,7 @@ void CleaningTreeVisitor::process_unretract(
 
 void CleaningTreeVisitor::visit_leaf(MutableExtrusionEntity entity)
 {
-    throw_if_cancelled(m_run_ctx);
+    m_call.throw_if_cancelled();
     // Only leaves contain one local path to measure. current_property() resolves
     // flow attributes inherited from ancestors without counting the same tree
     // geometry at both parent and child levels.
@@ -800,7 +806,7 @@ void CleaningTreeVisitor::leave_node(MutableExtrusionEntity entity)
         m_entry_opportunity.insertion.position != CleaningInsertion::Position::AppendToPhase ||
         entity.handle() != m_entry_opportunity.insertion.anchor.handle())
         return;
-    throw_if_cancelled(m_run_ctx);
+    m_call.throw_if_cancelled();
     if (m_entry_opportunity.due_when_opened || cleaning_is_due(m_tool, m_settings))
         clean_after_phase(entity);
 }
@@ -880,13 +886,13 @@ void apply_insertion(
 }
 
 void process_plan(
-    const plugin_run_context *run_ctx,
+    PluginCall call,
     const CleaningSettings &settings,
     PrintingPlan &plan,
-    storage_handle *storage,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
     const PluginPropertyKey<NozzleCleaningGeneratedProperty> &generated_key)
 {
+    storage_handle *storage = call.storage();
     // Remove marked tree insertions from an earlier execution before inspecting
     // this plan. This gives the counter scan the original, unmodified work.
     remove_generated_insertions(plan, generated_key);
@@ -910,17 +916,17 @@ void process_plan(
     // Match PrintingPlanFileWriter's nesting order: group, layer, tool, then
     // each extrusion tree. Tool groups are visited even when they are empty.
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             PrintingLayerGroup layer = group.layer_group(layer_idx);
             // Convert source region-island handles to physical island identity
             // once for this layer group. Several regions may share one island.
-            const IslandOwnerMap island_owners = island_owners_for_layer_group(layer, run_ctx);
+            const IslandOwnerMap island_owners = island_owners_for_layer_group(layer, call);
 
             for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 PrintingToolGroup tool_group = layer.tool_group(tool_idx);
                 const extruder_index_t extruder_id = tool_group.extruder_id();
                 if (extruder_id == EXTRUDER_ID_UNKNOWN)
@@ -963,7 +969,7 @@ void process_plan(
                 // the same source object.
                 for (uint32_t extrusion_idx = 0;
                      extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
-                    throw_if_cancelled(run_ctx);
+                    call.throw_if_cancelled();
                     PrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
                     const uint32_t object_instance_id = extrusion.printing_catalog_id();
                     bool object_changed = false;
@@ -1015,7 +1021,7 @@ void process_plan(
                         // wait through travel/retraction until it reaches that
                         // anchor, where it queues the script and resets counters.
                         entry_opportunity = make_entry_opportunity(
-                            root, extruder_id, scope_key, true, run_ctx);
+                            root, extruder_id, scope_key, true, call);
                         if (entry_opportunity.active) {
                             // The outstanding tool-change opportunity is now
                             // carried by entry_opportunity until its anchor.
@@ -1026,7 +1032,7 @@ void process_plan(
                     // One visitor both measures material/retraction work and
                     // detects the exact in-tree point where a clean is allowed.
                     CleaningTreeVisitor visitor(settings, tool, extruder_id,
-                        entry_opportunity, insertions, run_ctx);
+                        entry_opportunity, insertions, call);
                     visitor.traverse(root);
                 }
 
@@ -1057,13 +1063,13 @@ void process_plan(
     // Apply tree edits only after traversal has finished, so every borrowed
     // entity handle collected above remains valid throughout the scan.
     for (const CleaningInsertion &insertion : insertions) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         apply_insertion(storage, insertion, settings, generated_key);
     }
     // Empty-visit scripts target separate tool event vectors and are appended
     // after all extrusion-tree changes have completed.
     for (const ToolEventInsertion &insertion : tool_event_insertions) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         apply_tool_event_insertion(storage, insertion, settings, generated_key);
     }
 }
@@ -1129,9 +1135,10 @@ NozzleCleaning &NozzleCleaning::instance(orchestrator_handle *orchestrator)
 }
 
 NozzleCleaning::NozzleCleaning(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator),
+    PluginPipeline(orchestrator),
     m_generated_property(PluginPropertyKey<NozzleCleaningGeneratedProperty>::register_dynamic(
-        orchestrator, k_generated_property_name, k_generated_property_version))
+        orchestrator, k_generated_property_name, k_generated_property_version)),
+    m_scope_property(printing_extrusion_scope_property_key(orchestrator))
 {}
 
 const char *NozzleCleaning::id_impl() const noexcept
@@ -1182,11 +1189,6 @@ int32_t NozzleCleaning::defined_config_keys(const char **keys) const noexcept
         for (int32_t idx = 0; idx < count; ++idx)
             keys[idx] = k_defined_config_keys[idx];
     return count;
-}
-
-const char *NozzleCleaning::progress_message_format_impl() const noexcept
-{
-    return "Preparing nozzle cleaning: %u / %u insertions";
 }
 
 const char *NozzleCleaning::print_ui_fragment() noexcept
@@ -1299,26 +1301,20 @@ void NozzleCleaning::inilialize_impl(storage_handle *storage) const
                                  print_ui_fragment(), 0);
 }
 
-void NozzleCleaning::run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<EmptySession> NozzleCleaning::pipeline_setup(PluginCall, run_ctx_extrusion_edition &) const
 {
-    throw_if_cancelled(run_ctx);
-    // STEP_EXTRUSION_EDIT provides both the print configuration and the final
-    // mutable PrintingPlan. Reject an incomplete payload before taking views.
-    const run_ctx_extrusion_edition *context =
-        plugin_ctx_as_extrusion_edition(run_ctx);
-    if (context == nullptr || context->print == nullptr || context->plan == nullptr)
-        throw std::runtime_error("Nozzle cleaning received an incomplete extrusion-edit context.");
+    return std::make_unique<EmptySession>();
+}
 
-    const Print print(context->print);
-    PrintingPlan plan(context->plan);
+void NozzleCleaning::pipeline_run(PluginCall call, run_ctx_extrusion_edition &payload, EmptySession &) const
+{
+    call.throw_if_cancelled();
+    assert(payload.print != nullptr && payload.plan != nullptr);
+
+    const Print print(payload.print);
+    PrintingPlan plan(payload.plan);
     const CleaningSettings settings = load_settings(print.config());
-    // Dynamic property IDs are scoped to this orchestrator. Reacquire the shared
-    // transition key for the scope view and pass our owned-insertions key into
-    // the single run-local plan traversal.
-    const PluginPropertyKey<PrintingExtrusionScopeProperty> scope_key =
-        printing_extrusion_scope_property_key(m_orchestrator);
-    process_plan(run_ctx, settings, plan, run_ctx->plugin_storage,
-                 scope_key, m_generated_property);
+    process_plan(call, settings, plan, m_scope_property, m_generated_property);
 }
 
 void register_nozzle_cleaning_plugin(orchestrator_handle *orchestrator)
