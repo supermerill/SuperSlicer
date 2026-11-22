@@ -107,6 +107,10 @@ finalization. FlatAreaLayerHeight 2.7.63.2 uses the pipeline interface.
 The volume ABI stays at 2.1. The C++ mesh slicing helper adapts the pipeline
 call to the existing volume cancellation callback.
 
+`STEP_SUPPORT_TOOLPATH` 2.1 adds a borrowed batch of the unchanged object
+records, their indices in the Print and the total number of objects.
+The batch includes only objects that selected the receiving provider.
+
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The
 orchestrator 4.0 interface supplies versioned property registration and

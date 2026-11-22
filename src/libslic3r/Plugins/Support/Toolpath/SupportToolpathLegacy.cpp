@@ -10,10 +10,11 @@
    Their setting list is the shared support geometry list of the Common
    library plus the path list (patterns, angles and the region settings passed
    to Fill). Registration copies each member's selector description into the host.
-   Exceptions from calculation or publication
-   are reported by PluginBase, rather than escaping the plugin C ABI.
+   The pipeline bridge contains calculation and publication exceptions.
+   The host completes progress after the joined workers finish.
    Registration -> orchestrator_register_plugin -> register_exclusive_group.
-   run_impl -> generate_paths -> progress completion. */
+   pipeline_setup [empty session].
+   pipeline_run -> generate_paths [one joined job per selected object]. */
 
 namespace slic3r_api::Support::Toolpath {
 // Read the fixed role and return fallback rank 0 for sparse or 100 otherwise; no state changes, ownership transfers or failures.
@@ -47,12 +48,16 @@ int32_t SupportToolpathLegacy::used_config_keys(raw_used_config_key *keys) const
     return Common::append_used_config_keys(keys, count, Common::support_path_keys());
 }
 
-// Run this role with callback-local calculation state and finish its progress; calculation and API errors are reported by PluginBase.
-void SupportToolpathLegacy::run_impl(const plugin_run_context *context) const
+std::unique_ptr<EmptySession> SupportToolpathLegacy::pipeline_setup(PluginCall, pipeline_support_toolpath_payload &) const
 {
-    throw_if_cancelled(context);
-    generate_paths(context, m_role);
-    progress().finish_run();
+    return std::make_unique<EmptySession>();
+}
+
+void SupportToolpathLegacy::pipeline_run(PluginCall call, pipeline_support_toolpath_payload &payload, EmptySession &) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *scratch) {
+        generate_paths(worker, payload.objects[index], scratch, m_role);
+    });
 }
 
 void register_support_toolpath_sparse_plugin(orchestrator_handle *orchestrator)

@@ -10,14 +10,13 @@
 
 /* The host registers the branch provider as an ordinary built-in plugin. Its settings are the shared support geometry
    and path lists, plus the branch diameter that sets the double-wall threshold. Exceptions from calculation or
-   publication are reported by PluginBase, rather than escaping the plugin C ABI.
-   Registration copies the member's object-scoped selector description into the host. */
+   publication are contained by the pipeline bridge at the C ABI.
+   Registration copies the member's object-scoped selector description into the host.
+       pipeline_run() -> generate_branch_paths() [one joined job per selected object] */
 
 namespace slic3r_api::Support::Toolpath {
 // Return fallback rank 10, behind legacy sparse when no family preference matches; no state changes, ownership transfers or failures.
 // int32_t SupportToolpathBranch::exclusive_group_priority_impl() const noexcept;
-// Borrow the run context to generate sparse support paths and finish progress; cancellation and calculation/API failures propagate to PluginBase.
-// void SupportToolpathBranch::run_impl(const plugin_run_context *context) const;
 
 int32_t SupportToolpathBranch::exclusive_group_priority_impl() const noexcept
 {
@@ -43,11 +42,16 @@ int32_t SupportToolpathBranch::used_config_keys(raw_used_config_key *keys) const
     return Common::append_used_config_keys(keys, path_count, Common::UsedKeyList{k_branch_keys, std::size(k_branch_keys)});
 }
 
-void SupportToolpathBranch::run_impl(const plugin_run_context *context) const
+std::unique_ptr<EmptySession> SupportToolpathBranch::pipeline_setup(PluginCall, pipeline_support_toolpath_payload &) const
 {
-    throw_if_cancelled(context);
-    generate_branch_paths(context);
-    progress().finish_run();
+    return std::make_unique<EmptySession>();
+}
+
+void SupportToolpathBranch::pipeline_run(PluginCall call, pipeline_support_toolpath_payload &payload, EmptySession &) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *scratch) {
+        generate_branch_paths(worker, payload.objects[index], scratch);
+    });
 }
 
 void register_support_toolpath_branch_plugin(orchestrator_handle *orchestrator)

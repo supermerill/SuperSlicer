@@ -44,7 +44,8 @@
    Every geometric operation goes through the plugin API: Clipper views for the
    booleans and offsets, data-tree views for the layers, the pattern service for
    the fills and extrusion views for the trees. Temporary geometry lives in the
-   plugin storage of the run. */
+   per-task storage supplied by PluginCall::parallel_for; published paths are
+   moved into layer-owned destinations. */
 
 namespace slic3r_api::Support::Toolpath {
 namespace {
@@ -93,7 +94,7 @@ Polys layer_polygons(storage_handle *storage, const layer_handle *layer, Surface
 bool should_fuse_contact(const Common::SupportParams &geometry, SurfaceRole role, bool bridge, const ExPolygon &area, storage_handle *storage);
 // Copy each changed region before clearing contact only; replacements move to the layer and invalidate source handles.
 // Rejection checks cancellation then throws runtime_error; allocation and geometry failures propagate without a silent result.
-void hand_back_contacts(const plugin_run_context *context, storage_handle *storage, layer_handle *layer, SurfaceRole role, const Common::SupportParams &geometry);
+void hand_back_contacts(PluginCall context, storage_handle *storage, layer_handle *layer, SurfaceRole role, const Common::SupportParams &geometry);
 // Whether any of the polylines crosses the area.
 bool crosses(storage_handle *storage, const PointLists &lines, const ExPolygonCollection &area);
 // Convert point lists to a storage-owned polyline collection, and back.
@@ -129,17 +130,18 @@ std::vector<Internal::Overlap> overlaps(storage_handle *storage, const SupportLa
 // Callers apply an inclusive tolerance window starting at this index.
 uint32_t first_layer_at(const Object &object, coord_t z, bool bottom);
 // Return fused contacts then generate this role's paths with borrowed object-local Z indices and storage-owned temporaries.
-// Layers own the published paths; cancellation and pattern/assignment failures propagate to PluginBase.
-void process_layer(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const PathParams &params,
+// Layers own the published paths. Pattern and assignment failures reach the
+// pipeline bridge, which reports errors but keeps cancellation silent.
+void process_layer(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const PathParams &params,
                    const std::vector<coord_t> &support_z, const SupportLayerIndex &support_layers, SurfaceRole role, layer_handle *layer);
 // Fill one role/bridge pass and modulate against lower slabs; pass polygons lose loop footprints, temporaries belong to storage
 // until publication moves paths into layers, and pattern/assignment/cancellation failures propagate.
-void fill_layer_pass(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage,
+void fill_layer_pass(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage,
                       const Object &object, const Common::SupportParams &geometry, const SupportLayerIndex &support_layers,
                       SurfaceRole role, layer_handle *layer, coord_t z, coord_t height, coord_t bottom,
                        float base_angle, float angle, const std::string &contact_pattern, Pass &pass, bool lower_slabs);
 // Moves generated children to the first intersecting island, using the role's bucket and tool.
-void publish_layer_paths(const plugin_run_context *context, storage_handle *storage, layer_handle *layer,
+void publish_layer_paths(PluginCall context, storage_handle *storage, layer_handle *layer,
                          StoredExtrusionEntity &out, const Common::SupportParams &geometry, bool as_base);
 
 Polys as_polygons(ClipperOperand &&result)
@@ -195,7 +197,7 @@ bool should_fuse_contact(const Common::SupportParams &geometry, SurfaceRole role
     return clipper_offset(clipper(area), -double(geometry.interface_flow.width) / 2.).to_expolygon_collection().empty();
 }
 
-void hand_back_contacts(const plugin_run_context *context, storage_handle *storage, layer_handle *layer, SurfaceRole role, const Common::SupportParams &geometry)
+void hand_back_contacts(PluginCall context, storage_handle *storage, layer_handle *layer, SurfaceRole role, const Common::SupportParams &geometry)
 {
     for (uint32_t island_index = 0; island_index < layer_count_island(layer); ++island_index) {
         layer_island_handle *island = layer_get_island_mutable(layer, island_index);
@@ -568,7 +570,7 @@ std::vector<Internal::Overlap> overlaps(storage_handle *storage, const SupportLa
     return result;
 }
 
-void process_layer(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const PathParams &params,
+void process_layer(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const PathParams &params,
                    const std::vector<coord_t> &support_z, const SupportLayerIndex &support_layers, SurfaceRole role, layer_handle *layer)
 {
     Common::Counters::add(Common::Counters::totals.modulation_layers);
@@ -604,7 +606,7 @@ void process_layer(const plugin_run_context *context, const run_ctx_support_tool
     }
 }
 
-void fill_layer_pass(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage,
+void fill_layer_pass(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage,
                      const Object &object, const Common::SupportParams &geometry, const SupportLayerIndex &support_layers,
                      SurfaceRole role, layer_handle *layer, coord_t z, coord_t height, coord_t bottom,
                      float base_angle, float angle, const std::string &contact_pattern, Pass &pass, bool lower_slabs)
@@ -671,7 +673,7 @@ void fill_layer_pass(const plugin_run_context *context, const run_ctx_support_to
 // Moves borrowed generated children into layer-owned extrusion destinations in child order, choosing the first crossing island;
 // as_base selects the bucket/tool, storage owns slice temporaries, and failed assignment/destination access checks cancellation
 // before throwing runtime_error; failed insertion throws runtime_error, and geometry/allocation failures propagate.
-void publish_layer_paths(const plugin_run_context *context, storage_handle *storage, layer_handle *layer,
+void publish_layer_paths(PluginCall context, storage_handle *storage, layer_handle *layer,
                          StoredExtrusionEntity &out, const Common::SupportParams &geometry, bool as_base)
 {
     const raw_extrusion_role bucket = as_base ? RAW_EXTRUSION_ROLE_SUPPORT : RAW_EXTRUSION_ROLE_SUPPORT_MATERIAL_INTERFACE;
@@ -748,15 +750,15 @@ std::string Internal::surface_pattern(bool as_base, bool contact, bool bridge, b
 // Borrow context only during this call; layers own published paths. Stopping propagates silent PluginCancelled
 // (the cause has its message, the step names it, or the runner rethrows the print cancellation); ordinary refusals
 // propagate std::runtime_error.
-void generate_paths(const plugin_run_context *context, SurfaceRole role)
+void generate_paths(PluginCall context, const run_ctx_support_toolpath &record, storage_handle *scratch, SurfaceRole role)
 {
     std::vector<coord_t> support_z;
     SupportLayerIndex support_layers;
-    Common::for_support_layers(context, false,
+    Common::for_support_layers(context, record, false,
         // Builds unique support-Z ranks and a print-Z-ordered index of borrowed marked layers with auxiliary-list positions once
         // per object on its first marked layer. The index and handles live through this synchronous for_support_layers call;
         // process_layer publishes paths into layer-owned islands, and allocation/generation failures propagate.
-        [context, role, &support_z, &support_layers](const run_ctx_support_toolpath &payload, const Object &object, const Common::ToolpathParams &params, layer_handle *layer) {
+        [context, scratch, role, &support_z, &support_layers](const run_ctx_support_toolpath &payload, const Object &object, const Common::ToolpathParams &params, layer_handle *layer) {
             if (support_z.empty()) {
                 for (uint32_t index = 0; index < object_count_auxiliary_layer(payload.object); ++index) {
                     const layer_handle *support_layer = object_get_auxiliary_layer(payload.object, index);
@@ -768,7 +770,7 @@ void generate_paths(const plugin_run_context *context, SurfaceRole role)
                 std::sort(support_z.begin(), support_z.end());
                 support_z.erase(std::unique(support_z.begin(), support_z.end()), support_z.end());
             }
-            process_layer(context, payload, context->plugin_storage, object, params, support_z, support_layers, role, layer);
+            process_layer(context, payload, scratch, object, params, support_z, support_layers, role, layer);
         });
 }
 } // namespace slic3r_api::Support::Toolpath

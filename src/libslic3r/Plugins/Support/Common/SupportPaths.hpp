@@ -16,9 +16,9 @@
    area is first wrapped in a perimeter loop and the pattern fills its inset, as the native FillWithPerimeter does
    (see PerimeterFill.hpp).
 
-       // context is the borrowed plugin_run_context * received by the calling plugin's run callback.
-       const raw_infill_pattern_params recipe = base_fill_recipe(*payload, "rectilinear", role, flow, spacing, density, angle, 0.);
-       fill_base_areas(context, *payload, storage, out, areas, layer, recipe, true); */
+       // call and record are borrowed from the pipeline worker.
+       const raw_infill_pattern_params recipe = base_fill_recipe(record, "rectilinear", role, flow, spacing, density, angle, 0.);
+       fill_base_areas(call, record, scratch, out, areas, layer, recipe, true); */
 #ifndef plugins_support_common_paths_hpp_
 #define plugins_support_common_paths_hpp_
 
@@ -30,6 +30,7 @@
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/GeometryViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/ExtrusionProperties.hpp"
 #include "SupportParams.hpp"
 
@@ -47,7 +48,7 @@ struct ToolpathParams {
 // Synchronously generates paths for one borrowed support layer with one execution's shared parameters.
 using SupportLayerPaths = std::function<void(const run_ctx_support_toolpath &, const Object &, const ToolpathParams &, layer_handle *)>;
 // Validates the toolpath payload and visits marked auxiliary layers in host order with one parameter object.
-void for_support_layers(const plugin_run_context *context, bool sheaths, const SupportLayerPaths &generate);
+void for_support_layers(PluginCall context, const run_ctx_support_toolpath &payload, bool sheaths, const SupportLayerPaths &generate);
 
 // Degrees to radians in float, as the native Geometry::deg2rad<float>().
 float radians(float degrees);
@@ -69,14 +70,14 @@ raw_infill_pattern_params base_fill_recipe(const run_ctx_support_toolpath &paylo
 // Fill the areas with the recipe and append the paths to out. With perimeter, each area gets a perimeter loop and its
 // inset is filled with the recipe pattern; otherwise the pattern fills each area alone. Stopping exits through silent
 // PluginCancelled (the cause has its message, the step names it, or the runner rethrows the print cancellation);
-// ordinary refusals throw std::runtime_error. context is the calling plugin's borrowed run context, used only after
-// a host callback failure to exit through PluginCancelled when stopping; nullptr is accepted and disables this check.
-void fill_base_areas(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage, MutableExtrusionEntity out,
+// ordinary refusals throw std::runtime_error. context is the worker's borrowed PluginCall view,
+// used to check whether the execution stopped when the pattern refuses to fill.
+void fill_base_areas(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage, MutableExtrusionEntity out,
                      const ExPolygonCollection &areas, const layer_handle *layer, const raw_infill_pattern_params &recipe,
                      bool perimeter);
 
 // Appends the bed flange with first-layer flow, raft density and rectilinear fill inside a perimeter.
-void append_base_flange(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage,
+void append_base_flange(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage,
                         MutableExtrusionEntity out, const ExPolygonCollection &areas, const layer_handle *layer,
                         const SupportParams &params);
 

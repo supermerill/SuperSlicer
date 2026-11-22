@@ -1,6 +1,7 @@
 #include "support_grid_test_helpers.hpp"
 #include "probe_pattern_plugin.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/cpp/AuxiliaryLayerHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
@@ -953,6 +954,12 @@ TEST_CASE("Native support toolpath providers are active in role order", "[plugin
     for (size_t index = 0; index < 7; ++index) {
         CHECK(providers[index]->get_id() == ids[index]);
         CHECK(providers[index]->get_priority() == priorities[index]);
+        CHECK_FALSE(providers[index]->has_legacy_lifecycle());
+        const raw_pipeline_interface *table = providers[index]->pipeline_interface();
+        REQUIRE(table != nullptr);
+        CHECK(table->setup != nullptr);
+        CHECK(table->run != nullptr);
+        CHECK(table->finalize != nullptr);
     }
     std::ifstream stream(std::string(TEST_DATA_DIR) + "/../../src/plugins/default_activated.ini.in");
     REQUIRE(stream.good());

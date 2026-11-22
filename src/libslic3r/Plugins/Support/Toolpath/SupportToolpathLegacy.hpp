@@ -10,15 +10,16 @@
    lives inside the object callback and may run concurrently for other objects. */
 #ifndef plugins_support_toolpath_legacy_hpp_
 #define plugins_support_toolpath_legacy_hpp_
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 namespace slic3r_api::Support::Toolpath {
 enum class SurfaceRole { Sparse, BottomInterface, TopInterface, BottomContact, TopContact };
-class SupportToolpathLegacy final : public PluginBase {
+class SupportToolpathLegacy final : public PluginPipeline<pipeline_support_toolpath_payload, EmptySession> {
 public:
     // Connect one support-surface role to its stable plugin metadata.
     SupportToolpathLegacy(orchestrator_handle *orchestrator, SurfaceRole role, const char *id, const char *group, int32_t priority)
-        : PluginBase(orchestrator), m_role(role), m_id(id), m_group(group), m_priority(priority) {}
+        : PluginPipeline(orchestrator), m_role(role), m_id(id), m_group(group), m_priority(priority) {}
 private:
     // Return the stable activation identifier.
     const char *id_impl() const noexcept override { return m_id; }
@@ -38,8 +39,10 @@ private:
     int32_t exclusive_group_priority_impl() const noexcept override;
     // Declare direct settings and settings used by native flows and fillers.
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    // Generate this role's paths in the support surface's region island.
-    void run_impl(const plugin_run_context *context) const override;
+    // Start a session with no shared work state.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, pipeline_support_toolpath_payload &) const override;
+    // Generate this role's paths on the selected objects and join their workers.
+    void pipeline_run(PluginCall call, pipeline_support_toolpath_payload &payload, EmptySession &) const override;
     SurfaceRole m_role;
     const char *m_id;
     const char *m_group;

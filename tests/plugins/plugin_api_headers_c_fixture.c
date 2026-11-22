@@ -61,6 +61,15 @@ _Static_assert(offsetof(plugin_vtable, api_version) == 4, "Table version offset"
 _Static_assert(offsetof(plugin_vtable, get_plugin_data) == 8, "Table getter offset");
 _Static_assert(offsetof(plugin_vtable, get_interface) < offsetof(plugin_vtable, setup), "Interface precedes legacy callbacks");
 _Static_assert(SLIC3R_PLUGIN_API_PIPELINE_INTERFACE == 63, "Pipeline interface ABI ID");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MAJOR == 2u &&
+               SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR == 1u, "Support toolpath batch ABI");
+_Static_assert(offsetof(pipeline_support_toolpath_payload, count) == 0 &&
+               sizeof(((pipeline_support_toolpath_payload *)0)->count) == sizeof(uint32_t) &&
+               sizeof(((pipeline_support_toolpath_payload *)0)->total_object_count) == sizeof(uint32_t),
+               "Support toolpath counts are 32-bit");
+_Static_assert(_Generic(((pipeline_support_toolpath_payload *)0)->objects, const run_ctx_support_toolpath *: 1, default: 0) &&
+               _Generic(((pipeline_support_toolpath_payload *)0)->object_indices, const uint32_t *: 1, default: 0),
+               "Support toolpath batches borrow object records and matched Print indices");
 _Static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR == 1u && SLIC3R_PLUGIN_API_STEP_SLICING_MINOR == 1u,
                "Slicing 1.1 adds a batch of object records");
 _Static_assert(offsetof(pipeline_slicing_payload, count) == 0 &&

@@ -127,13 +127,15 @@ private:
 // rethrows it internally, so it must only be called from an active catch block): a print cancellation is
 // left to the runner; a PluginStopped (a stop already requested, see Detail::PluginStopped) adds no message; any
 // other exception is logged and added as an error message of the step, and the plugin stop is requested as
-// a host failure (see Detail::contain_callback_failure in StepRunner.hpp). A non-null output is
+// a host failure on the supplied Print (or the bound run when null). A non-null output is
 // then left as an empty collection. Never throws.
 void contain_pattern_callback_failure(Orchestrator &orchestrator,
                                       slicing_step_t step,
-                                      extrusion_entity_handle *output) noexcept;
+                                      extrusion_entity_handle *output,
+                                      const Print *print = nullptr) noexcept;
 
-// Leave output as an empty collection: remove its children, and a polyline written directly on it. Never throws.
+// Remove children and any direct path without allocating or changing the root identity.
+// The borrowed output becomes an empty collection. Never throws.
 void empty_output(extrusion_entity_handle *output) noexcept;
 
 } // namespace Steps

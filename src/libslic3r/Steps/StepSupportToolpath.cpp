@@ -34,8 +34,8 @@ and shared by every object run, which may be concurrent: the service is
 read-only after construction (see InfillPatternService.hpp).
 
 run_step() first derives required role groups from published support surfaces.
-After each selected provider returns successfully, it records that provider's
-group. Material completion requires the matching surface family and every
+After each selected provider returns and its progress is completed, the host
+records that provider's group only for its selected objects. Material completion requires the matching surface family and every
 required group, unless no material is expected. clear() resets that completion
 flag, not geometry; a Slicing replay destroys the auxiliary support paths.
 Empty results may still be complete.
@@ -59,8 +59,9 @@ Representative direct calls (branches are not a timeline):
         |-- Detail::validate_or_report()
         |-- orchestrator.get_active_plugins_for_step()
         |-- selected_plugins_per_object()
-        |-- Detail::run_object_step_plugin()
-        `-- complete_plugin()
+        |-- pipeline: Detail::run_pipeline_plugin() [dispatch one selected subset and complete progress]
+        |-- legacy: Detail::run_object_step_plugin() -> complete_plugin()
+        `-- record provided role groups for the selected objects
 
 The providers call PatternCallbacks through payload function pointers, not
 directly from run_step(). The shared service outlives the joined object runs.
@@ -184,14 +185,8 @@ void run_step(Orchestrator &orchestrator, Print &print)
                             surface.has_pos_bottom() ? (contact ? k_bottom_contact_role : k_bottom_interface_role) : k_sparse_role);
                     }
     for (const ObjectStepPlugin &entry : selected) {
-        Detail::run_object_step_plugin(orchestrator,
-                                       print,
-                                       STEP_SUPPORT_TOOLPATH,
-                                       *entry.plugin,
-                                       entry.object_indices,
-                                       print.objects().size(),
-                                        // Builds a borrowed payload for a valid selected object index; the joined run owns its lifetime, and no geometry is copied.
-                                        [&print, &host_context](const size_t object_idx) {
+        // Both runners borrow records for valid Print indices and join before they return.
+        const auto make_record = [&print, &host_context](const size_t object_idx) {
             run_ctx_support_toolpath context = {};
             context.print = reinterpret_cast<const print_handle *>(&print);
             context.object = reinterpret_cast<const object_handle *>(&print.object(object_idx));
@@ -199,8 +194,24 @@ void run_step(Orchestrator &orchestrator, Print &print)
             context.resolve_pattern_id = &PatternCallbacks::resolve;
             context.generate_pattern = &PatternCallbacks::generate;
             return context;
-        });
-        print.pipeline_progress().complete_plugin(STEP_SUPPORT_TOOLPATH, entry.plugin->get_id());
+        };
+        if (const raw_pipeline_interface *table = entry.plugin->pipeline_interface()) {
+            std::vector<run_ctx_support_toolpath> objects;
+            std::vector<uint32_t> object_indices;
+            objects.reserve(entry.object_indices.size());
+            object_indices.reserve(entry.object_indices.size());
+            for (size_t idx : entry.object_indices) {
+                objects.push_back(make_record(idx));
+                object_indices.push_back(uint32_t(idx));
+            }
+            pipeline_support_toolpath_payload payload{uint32_t(objects.size()), objects.data(), object_indices.data(),
+                                                       uint32_t(print.objects().size())};
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT_TOOLPATH, *entry.plugin, *table, &payload);
+        } else {
+            Detail::run_object_step_plugin(orchestrator, print, STEP_SUPPORT_TOOLPATH, *entry.plugin,
+                                           entry.object_indices, print.objects().size(), make_record);
+            print.pipeline_progress().complete_plugin(STEP_SUPPORT_TOOLPATH, entry.plugin->get_id());
+        }
         // Only a joined, successful provider contributes its exclusive role group.
         for (const size_t idx : entry.object_indices)
             provided[idx].insert(entry.plugin->get_exclusive_group());

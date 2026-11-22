@@ -30,12 +30,12 @@
 
        register_support_interface_gap_fill_plugin -> instance: host metadata
        inilialize_impl -> option, print.ui fragment and GUI activation rule
-       run_impl -> process: select dense passes and nominal flows
+       pipeline_run -> process (joined object jobs): select dense passes and nominal flows
            surfaces / existing_coverage -> residuals -> GapFill::generate
            overlaps -> Internal::modulate: only new paths
            stage -> GapFill::ordered_boundary / append_additions: publish last
 
-   PluginBase contains exceptions and propagates cancellation at the C ABI. */
+   The pipeline bridge contains exceptions and passes stop status to the host. */
 namespace slic3r_api::Support::Toolpath {
 namespace {
 constexpr const char *k_option = "support_material_interface_gap_fill";
@@ -48,7 +48,7 @@ const Role roles[] = {
 // Owned staged paths grouped by borrowed destination layer, island and tool.
 struct Addition { layer_handle *layer; uint32_t island; extruder_index_t tool; StoredExtrusionEntity paths; };
 // Resolve dense passes, generate nominal paths, modulate new paths, then stage and publish them; failures propagate.
-void process(const plugin_run_context *);
+void process(PluginCall, const run_ctx_support_toolpath &, storage_handle *);
 // Copy pass surfaces into borrowed storage; bridge -1 includes both bridge classifications.
 StoredPolygonCollection surfaces(storage_handle *, const layer_handle *, const Role &, int bridge = -1);
 // Offset same-Z buckets; only related non-bridged pieces inside the domain use spacing.
@@ -120,18 +120,24 @@ void SupportInterfaceGapFill::inilialize_impl(storage_handle *) const
         GuiCondition::float_equals("support_material_interface_spacing", 0.)})).add_to(m_orchestrator);
 }
 
-void SupportInterfaceGapFill::run_impl(const plugin_run_context *context) const
+std::unique_ptr<EmptySession> SupportInterfaceGapFill::pipeline_setup(PluginCall, pipeline_support_toolpath_payload &) const
 {
-    process(context);
-    progress().finish_run();
+    return std::make_unique<EmptySession>();
+}
+
+void SupportInterfaceGapFill::pipeline_run(PluginCall call, pipeline_support_toolpath_payload &payload, EmptySession &) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *scratch) {
+        process(worker, payload.objects[index], scratch);
+    });
 }
 
 namespace {
-void process(const plugin_run_context *context)
+void process(PluginCall context, const run_ctx_support_toolpath &record, storage_handle *storage)
 {
     throw_if_cancelled(context);
-    const run_ctx_support_toolpath *payload = plugin_ctx_as_support_toolpath(context);
-    if (!payload || !payload->object || !payload->print) throw std::runtime_error("Missing support gap fill object");
+    const run_ctx_support_toolpath *payload = &record;
+    if (!payload->object || !payload->print) throw std::runtime_error("Missing support gap fill object");
     const Object object(payload->object);
     const Config config = object.config();
     // Spaced interfaces deliberately leave room between paths.
@@ -139,7 +145,6 @@ void process(const plugin_run_context *context)
     const Print print(payload->print);
     const Common::SupportParams geometry(print, object);
     const Config region = object.default_region_config(print);
-    storage_handle *storage = context->plugin_storage;
     const ClipperContext clipper(storage);
     std::vector<layer_handle *> layers;
     for (uint32_t i = 0; i < object_count_auxiliary_layer(payload->object); ++i) {
@@ -175,7 +180,7 @@ void process(const plugin_run_context *context)
             occupied.append_move_from(staged);
             StoredExPolygonCollection residual = clipper_diff(clipper(domain), clipper(occupied)).to_expolygon_collection();
             StoredExtrusionEntity generated = GapFill::generate(storage, residual, domain, flow, limits,
-                RAW_EXTRUSION_ROLE_SUPPORT_MATERIAL_INTERFACE, context);
+                RAW_EXTRUSION_ROLE_SUPPORT_MATERIAL_INTERFACE, CancellationToken(context));
             if (generated.readonly().empty()) continue;
             // Only new paths are lowered above overlapping support slabs.
             Internal::modulate(storage, generated.mutable_view(), layer_get_print_z(layer),

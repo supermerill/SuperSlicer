@@ -123,9 +123,10 @@ private:
                 throw std::runtime_error("probe pattern run failure");
             }
             if (line == 1 && pattern_fail_run == 2) {
-                // Fail after writing a path directly on the output, which becomes a leaf.
-                slic3r_api::StoredExtrusionEntity leaf(run_ctx->plugin_storage, std::vector<c_point>{{box.min.x, y}, {box.max.x, y}});
-                extrusion_move_from(ctx->output, leaf.mutable_handle());
+                // Write a leaf without replacing the root identity the caller is testing.
+                const c_point points[] = {{box.min.x, y}, {box.max.x, y}};
+                if (!extrusion_clear_content(ctx->output) || !extrusion_polyline_set_points(ctx->output, points, 2))
+                    throw std::runtime_error("Cannot write the failing pattern's test path");
                 pattern_wrote_before_failure = true;
                 throw std::runtime_error("probe pattern run failure");
             }

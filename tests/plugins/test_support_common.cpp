@@ -13,6 +13,7 @@
 
 #include "libslic3r/Api/host/ApiHostUtils.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
 #include "libslic3r/Api/plugin/cpp/LayerHeightLimits.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
@@ -667,6 +668,39 @@ void compare_perimeter_fill(PatternServiceFixture &fixture, const ExPolygon &sur
                                 settings, Common::pattern_service_fill(nullptr, fixture.payload, recipe.pattern_id, recipe, nullptr, nullptr, nullptr, nullptr),
                                 out.mutable_view());
     const ExtrusionEntity &api_out = *reinterpret_cast<const ExtrusionEntity *>(out.handle());
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *toolpath = host.get_plugin("support.toolpath.legacy_sparse");
+    REQUIRE(toolpath != nullptr);
+    Orchestrator::RunContext run;
+    PluginExecution execution(host, *toolpath, fixture.print, STEP_SUPPORT_TOOLPATH, run);
+    slic3r_api::StoredExtrusionEntity pipeline_out(storage_value);
+    Common::fill_with_perimeter(storage_value, slic3r_api::Surface(area, raw_surface_type(stPosInternal | stDensSparse)),
+        settings, Common::pattern_service_fill(slic3r_api::PluginCall(execution.handle()), fixture.payload, recipe.pattern_id,
+                                               recipe, nullptr, nullptr, nullptr, nullptr),
+        pipeline_out.mutable_view());
+    const ExtrusionEntity &pipeline = *reinterpret_cast<const ExtrusionEntity *>(pipeline_out.handle());
+    CHECK(pipeline.empty() == api_out.empty());
+    // Compare the two API trees without assuming the native builder's grouping.
+    std::vector<PrintedPath> pipeline_paths, legacy_paths;
+    collect_printed_paths(pipeline, pipeline_paths);
+    collect_printed_paths(api_out, legacy_paths);
+    REQUIRE(pipeline_paths.size() == legacy_paths.size());
+    for (size_t idx = 0; idx < legacy_paths.size(); ++idx) {
+        CAPTURE(idx);
+        const PrintedPath &a = pipeline_paths[idx], &b = legacy_paths[idx];
+        CHECK(same_path_attributes(a, b));
+        CHECK(a.points == b.points);
+        CHECK(a.loop == b.loop);
+        CHECK(a.sortable == b.sortable);
+        CHECK(a.reversible == b.reversible);
+        CHECK(a.loop_locked == b.loop_locked);
+        REQUIRE(a.ancestors.size() == b.ancestors.size());
+        for (size_t depth = 0; depth < b.ancestors.size(); ++depth) {
+            CHECK(a.ancestors[depth].second == b.ancestors[depth].second);
+            CHECK(a.ancestors[depth].first->can_sort() == b.ancestors[depth].first->can_sort());
+            CHECK(a.ancestors[depth].first->can_reverse() == b.ancestors[depth].first->can_reverse());
+        }
+    }
     REQUIRE(api_out.empty() == native_roots.empty());
     if (native_roots.empty())
         return;

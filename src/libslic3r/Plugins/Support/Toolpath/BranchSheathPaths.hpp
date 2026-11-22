@@ -7,11 +7,12 @@
 #ifndef plugins_support_toolpath_branch_sheath_paths_hpp_
 #define plugins_support_toolpath_branch_sheath_paths_hpp_
 
-#include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 namespace slic3r_api::Support::Toolpath {
 // Generate sparse support sheaths, centrelines or stationary deposits in each support layer's base-tool support bucket.
-void generate_branch_paths(const plugin_run_context *context);
+void generate_branch_paths(PluginCall call, const run_ctx_support_toolpath &payload, storage_handle *scratch);
 } // namespace slic3r_api::Support::Toolpath
 
 #endif // plugins_support_toolpath_branch_sheath_paths_hpp_

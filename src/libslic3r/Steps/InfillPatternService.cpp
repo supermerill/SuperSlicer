@@ -206,28 +206,20 @@ InfillPatternService::Pattern *InfillPatternService::pattern_for_generation(infi
 // result into it. Nothing escapes.
 void contain_pattern_callback_failure(Orchestrator &orchestrator,
                                       slicing_step_t step,
-                                      extrusion_entity_handle *output) noexcept
+                                      extrusion_entity_handle *output, const Print *print) noexcept
 {
-    Detail::contain_callback_failure(orchestrator, step);
+    Detail::contain_callback_failure(orchestrator, step, print);
     if (output != nullptr)
         empty_output(output);
 }
 
-// output is an ExtrusionEntity of the host (the C++ API is used on purpose: the extrusion_entity_* C
-// functions are extern "C" and must not be relied on to propagate exceptions under /EHsc). A leaf, a path
-// written directly on output, first becomes a collection with that path as a child, because clearing its
-// content instead would leave an entity that collection code rejects; then every child is removed. An
-// allocation failure while doing so is swallowed: nothing more can be done for such an output.
 void empty_output(extrusion_entity_handle *output) noexcept
 {
-    try {
-        ExtrusionEntity &entity = *reinterpret_cast<ExtrusionEntity *>(output);
-        if (entity.is_leaf())
-            entity.append_child(ExtrusionEntity(true));
-        while (entity.child_count() > 0)
-            entity.remove_child(entity.child_count() - 1);
-    } catch (...) {
-    }
+    ExtrusionEntity &entity = *reinterpret_cast<ExtrusionEntity *>(output);
+    // Clear a direct path first so mutable child access cannot allocate a child to preserve it.
+    if (ArcPolyline *path = entity.polyline_or_null())
+        path->clear();
+    entity.children().clear();
 }
 
 } // namespace Slic3r::Steps

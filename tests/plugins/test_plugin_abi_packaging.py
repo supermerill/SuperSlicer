@@ -214,7 +214,7 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertEqual(first, self.generator.generate_abi_catalog())
             catalog = json.loads(first)
             self.assertEqual(catalog["headers"]["steps/slic3r_step_support.h"]["version"], [1, 3])
-            self.assertEqual(catalog["headers"]["steps/slic3r_step_support_toolpath.h"]["version"], [2, 0])
+            self.assertEqual(catalog["headers"]["steps/slic3r_step_support_toolpath.h"]["version"], [2, 1])
             self.assertIn("steps/slic3r_step_support_toolpath.h", catalog["python_symbols"]["RunCtxSupportToolpath"])
             self.assertIn("slic3r_extrusion_entity.h", catalog["c_functions"]["extrusion_is_loop"])
             self.assertIn("slic3r_geometry.h", catalog["python_symbols"]["CPoint"])

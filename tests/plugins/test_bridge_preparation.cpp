@@ -1635,20 +1635,20 @@ TEST_CASE("Support completeness separates unavailable producers from computed em
         const slic3r_api::SupportPipelineInfo *state=object.get_property<slic3r_api::SupportPipelineInfo>();
         REQUIRE(state!=nullptr);CHECK(state->demand_computed==1);
         Steps::StepGenerateSupport::run_step(orch,print);
-        Steps::StepSupportToolpath::run_step(orch,print);
+        Test::Plugins::run_print_step(Steps::StepSupportToolpath::run_step, orch, print);
         CHECK(object.get_property<slic3r_api::SupportPipelineInfo>()->material_generated==0);
     }
     {
         Active active({"support.family.tree"});
         Steps::StepGenerateSupport::run_step(orch,print);
-        Steps::StepSupportToolpath::run_step(orch,print);
+        Test::Plugins::run_print_step(Steps::StepSupportToolpath::run_step, orch, print);
         CHECK(object.get_property<slic3r_api::SupportPipelineInfo>()->surfaces_generated==0);
         CHECK(object.get_property<slic3r_api::SupportPipelineInfo>()->material_generated==0);
     }
     {
         Active active({"support.family.grid"});
         Steps::StepGenerateSupport::run_step(orch,print);
-        Steps::StepSupportToolpath::run_step(orch,print);
+        Test::Plugins::run_print_step(Steps::StepSupportToolpath::run_step, orch, print);
         CHECK(object.get_property<slic3r_api::SupportPipelineInfo>()->surfaces_generated==1);
         CHECK(object.get_property<slic3r_api::SupportPipelineInfo>()->material_generated==1);
     }
@@ -1695,7 +1695,7 @@ TEST_CASE("Forced layers and explicit local demand require a real support produc
         }
         if (kind==1)
             ApiInternal::LayerIslandAccess::support_demand_mutable(fixture.island())=ExPolygons{rectangle_expolygon(-2,-1,2,1)};
-        Steps::StepSupportToolpath::run_step(Orchestrator::instance(),print);
+        Test::Plugins::run_print_step(Steps::StepSupportToolpath::run_step, Orchestrator::instance(), print);
         const slic3r_api::SupportPipelineInfo *state=print.object(0).get_property<slic3r_api::SupportPipelineInfo>();
         REQUIRE(state!=nullptr);
         CHECK(state->material_generated==uint32_t(kind==2));

@@ -20,7 +20,7 @@ class Object;
 
 namespace slic3r_api::Support::Toolpath {
 // Generate one surface role with the pattern plugins and publish paths through the data tree.
-void generate_paths(const plugin_run_context *context, SurfaceRole role);
+void generate_paths(PluginCall call, const run_ctx_support_toolpath &payload, storage_handle *scratch, SurfaceRole role);
 
 namespace Internal {
 // One support slab below the current one: its top Z and its footprint.

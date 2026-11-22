@@ -159,7 +159,7 @@ inline void toolpaths(Print &print)
     const Idle reset{print};
     print.set_running_step(STEP_SUPPORT_TOOLPATH);
     Steps::StepSupportToolpath::prepare(print);
-    Steps::StepSupportToolpath::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepSupportToolpath::run_step, Orchestrator::instance(), print);
 }
 // The plugin API views of a sliced print and of its first object.
 inline slic3r_api::Print print_view(const Print &print) { return slic3r_api::Print(reinterpret_cast<const print_handle *>(&print)); }

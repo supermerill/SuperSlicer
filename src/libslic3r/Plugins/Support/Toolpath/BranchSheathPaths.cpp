@@ -95,14 +95,14 @@ struct SeamFoot {
 };
 
 // Generate the paths of each object island of one support layer and publish them into the island's base-tool region.
-void process_layer(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const BranchParams &params, layer_handle *layer);
+void process_layer(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const BranchParams &params, layer_handle *layer);
 // Append the paths of one region island's internal sparse support surfaces (bases and branch bodies) to out: the first-layer flange, or the paths of its fused islands.
-void append_region_paths(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const BranchParams &params,
+void append_region_paths(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const BranchParams &params,
                          const layer_handle *layer, const layer_region_island_handle *region, MutableExtrusionEntity out);
 // Collect internal sparse support from the borrowed region island into the supplied storage; API/allocation failures propagate.
 StoredExPolygonCollection branch_surfaces(storage_handle *storage, const layer_region_island_handle *region);
 // The first-layer flange of the surfaces: the base flange recipe of LegacySupportPaths over their closing, appended to out.
-void append_flange(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage, const layer_handle *layer,
+void append_flange(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage, const layer_handle *layer,
                    const StoredExPolygonCollection &surfaces, const BranchParams &params, MutableExtrusionEntity out);
 // Append island methods in closed-piece order, replacing the first thin-island piece or appending when no piece survives.
 void append_island_paths(storage_handle *storage, const StoredExPolygonCollection &fused, const StoredExPolygonCollection &closed,
@@ -138,12 +138,12 @@ void extend_with_anchor(const CandidateRing &ring, const SeamFoot &foot, double 
 // The points of a polyline cut by distance at its end, through the host polyline clipping.
 Points clip_end(storage_handle *storage, const Points &points, double distance);
 // Publish the paths of one object island into the support bucket of its base-tool region island.
-void publish_paths(const plugin_run_context *context, layer_handle *layer, uint32_t island_index, MutableExtrusionEntity paths, int32_t tool);
+void publish_paths(PluginCall context, layer_handle *layer, uint32_t island_index, MutableExtrusionEntity paths, int32_t tool);
 
 // Borrow inputs and context for synchronous generation, moving temporary paths into layer-owned regions. Stopping
 // propagates silent PluginCancelled (the cause has its message, the step names it, or the runner rethrows the print
 // cancellation); ordinary refusals throw std::runtime_error.
-void process_layer(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const BranchParams &params, layer_handle *layer)
+void process_layer(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const BranchParams &params, layer_handle *layer)
 {
     for (uint32_t island_index = 0; island_index < layer_count_island(layer); ++island_index) {
         const layer_island_handle *island = layer_get_island(layer, island_index);
@@ -157,7 +157,7 @@ void process_layer(const plugin_run_context *context, const run_ctx_support_tool
 // Borrow the region and run inputs, appending storage-owned sparse support paths to out; empty surfaces add nothing.
 // Stopping propagates silent PluginCancelled (the cause has its message, the step names it, or the runner rethrows the
 // print cancellation); ordinary pattern refusals throw std::runtime_error.
-void append_region_paths(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const BranchParams &params,
+void append_region_paths(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage, const Object &object, const BranchParams &params,
                          const layer_handle *layer, const layer_region_island_handle *region, MutableExtrusionEntity out)
 {
     const StoredExPolygonCollection surfaces = branch_surfaces(storage, region);
@@ -220,7 +220,7 @@ StoredExPolygonCollection branch_surfaces(storage_handle *storage, const layer_r
 // Close borrowed surfaces and append their perimeter-wrapped fill to out; storage owns temporary geometry and the
 // borrowed context outlives the fill. Stopping propagates silent PluginCancelled (the cause has its message, the step
 // names it, or the runner rethrows the print cancellation); ordinary pattern refusals throw std::runtime_error.
-void append_flange(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage, const layer_handle *layer,
+void append_flange(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage, const layer_handle *layer,
                    const StoredExPolygonCollection &surfaces, const BranchParams &params, MutableExtrusionEntity out)
 {
     const ClipperContext clipper(storage);
@@ -517,7 +517,7 @@ Points clip_end(storage_handle *storage, const Points &points, double distance)
 // exits through silent PluginCancelled when stopping (the cause has its message, the step names it, or the runner
 // rethrows the print cancellation), otherwise
 // std::runtime_error; insertion failures throw std::runtime_error.
-void publish_paths(const plugin_run_context *context, layer_handle *layer, uint32_t island_index, MutableExtrusionEntity paths, int32_t tool)
+void publish_paths(PluginCall context, layer_handle *layer, uint32_t island_index, MutableExtrusionEntity paths, int32_t tool)
 {
     if (paths.readonly().child_count() == 0)
         return;
@@ -542,12 +542,12 @@ void publish_paths(const plugin_run_context *context, layer_handle *layer, uint3
 // missing payload, cancellation, geometry, pattern-service and publication errors propagate to the caller.
 // The borrowed context outlives all synchronous fills; stopping propagates silent PluginCancelled (the cause has its
 // message, the step names it, or the runner rethrows the print cancellation), while ordinary refusals propagate std::runtime_error.
-void generate_branch_paths(const plugin_run_context *context)
+void generate_branch_paths(PluginCall context, const run_ctx_support_toolpath &record, storage_handle *scratch)
 {
-    Common::for_support_layers(context, true,
+    Common::for_support_layers(context, record, true,
         // Borrows matching layer/run inputs synchronously and publishes branch methods; generation failures propagate.
-        [context](const run_ctx_support_toolpath &payload, const Object &object, const Common::ToolpathParams &params, layer_handle *layer) {
-            process_layer(context, payload, context->plugin_storage, object, params, layer);
+        [context, scratch](const run_ctx_support_toolpath &payload, const Object &object, const Common::ToolpathParams &params, layer_handle *layer) {
+            process_layer(context, payload, scratch, object, params, layer);
         });
 }
 

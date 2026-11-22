@@ -12,11 +12,14 @@
 #include "probe_pattern_plugin.hpp"
 #include "test_data.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
 #include "libslic3r/Api/plugin/cpp/AuxiliaryLayerHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
+#include "libslic3r/Api/plugin/cpp/properties/BridgeProperties.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/Layer.hpp"
@@ -24,10 +27,12 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportToolpathRoles.hpp"
+#include "libslic3r/Plugins/Support/Common/PerimeterFill.hpp"
 #include "support_grid_test_helpers.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
 #include "libslic3r/Steps/StepRunner.hpp"
 #include "libslic3r/Steps/StepSupportToolpath.hpp"
+#include "libslic3r/Steps/SupportPatternCallbacks.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
 /* Support toolpath tests register process-lifetime recording providers before
@@ -114,6 +119,49 @@ private:
     const char *m_id;
     const char *m_group;
     int32_t m_priority;
+};
+
+// Record which objects the host gives to a batched sparse provider.
+class BatchedToolpathProbe final : public slic3r_api::PluginPipeline<pipeline_support_toolpath_payload, slic3r_api::EmptySession>
+{
+public:
+    // Bind the recorder to the process host.
+    explicit BatchedToolpathProbe(orchestrator_handle *host) : PluginPipeline(host) {}
+    static constexpr const char *k_id = "test.support_toolpath.batch";
+    mutable std::vector<uint32_t> indices;
+    mutable std::vector<raw_pipeline_status> statuses;
+private:
+    // Share the sparse role and priority with the legacy provider.
+    const char *id_impl() const noexcept override { return k_id; }
+    slicing_step_t step_impl() const noexcept override { return STEP_SUPPORT_TOOLPATH; }
+    const char *exclusive_group_impl() const noexcept override { return "support_toolpath_sparse"; }
+    int32_t priority_impl() const noexcept override { return 0; }
+    // Make auto selection choose the batch, without depending on a support family.
+    int32_t exclusive_group_priority_impl() const noexcept override { return 0; }
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Record the subset and full Print counts once.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        pipeline_support_toolpath_payload &payload) const override
+    {
+        setup_records.push_back({k_id, payload.count, payload.total_object_count});
+        indices.assign(payload.object_indices, payload.object_indices + payload.count);
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Record the host's session outcome after the workers have joined.
+    void pipeline_finalize(slic3r_api::PluginCall, pipeline_support_toolpath_payload &,
+                           slic3r_api::EmptySession &, raw_pipeline_status status) const override
+    {
+        statuses.push_back(status);
+    }
+    // Record the Print index and object received by each joined worker.
+    void pipeline_run(slic3r_api::PluginCall call, pipeline_support_toolpath_payload &payload,
+                      slic3r_api::EmptySession &) const override
+    {
+        call.parallel_for(0, payload.count, [&](slic3r_api::PluginCall, uint32_t i, storage_handle *) {
+            const std::lock_guard<std::mutex> lock(call_mutex);
+            run_records.push_back({k_id, payload.object_indices[i], payload.objects[i].object});
+        });
+    }
 };
 
 // Test providers shared by registration and scoped activation.
@@ -233,7 +281,7 @@ void run_toolpaths(Print &print)
     const RunningStep reset {print};
     print.set_running_step(STEP_SUPPORT_TOOLPATH);
     Steps::StepSupportToolpath::prepare(print);
-    Steps::StepSupportToolpath::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepSupportToolpath::run_step, Orchestrator::instance(), print);
 }
 
 // Number of generated paths and their total length, used to compare two fills.
@@ -1018,6 +1066,89 @@ TEST_CASE("Per-object support toolpath selectors complete the pipeline progress 
     CHECK(count_calls(probes()[3]->id(), second) == 1);
 }
 
+// A pipeline subset and a legacy subset each complete one progress unit.
+TEST_CASE("Mixed toolpath dispatch completes progress before marking support material", "[plugins][support-toolpath]")
+{
+    const ScopedToolpathProbes activation;
+    Orchestrator &host = Orchestrator::instance();
+    for (size_t i = 1; i < probes().size(); ++i)
+        REQUIRE(host.set_plugin_active(probes()[i]->id(), false));
+    const bool gap_active = host.is_plugin_active("support.toolpath.interface_gap_fill");
+    static BatchedToolpathProbe probe(host.handle());
+    probe.indices.clear();
+    probe.statuses.clear();
+    REQUIRE(host.register_plugin(probe.c_instance()));
+    struct RestoreDispatch {
+        Orchestrator &host;
+        bool gap_active;
+        // Keep the new probe out of all other tests.
+        ~RestoreDispatch() {
+            host.set_plugin_active(BatchedToolpathProbe::k_id, false);
+            host.set_plugin_active("support.toolpath.interface_gap_fill", gap_active);
+        }
+    } restore{host, gap_active};
+    REQUIRE(host.set_plugin_active("support.toolpath.interface_gap_fill", false));
+    REQUIRE(host.set_plugin_active(BatchedToolpathProbe::k_id, true));
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Print print;
+    Model model;
+    Test::init_print({make_cube(4., 4., 4.), make_cube(6., 6., 6.), make_cube(8., 8., 8.)}, print, model, config);
+    const std::string key = Steps::plugin_exclusive_group_option_key(host, STEP_SUPPORT_TOOLPATH, "support_toolpath_sparse");
+    model.objects()[1].config.set_deserialize_strict(key, std::string(probes().front()->id()));
+    print.apply(model, config);
+    REQUIRE(print.objects().size() == 3);
+    PluginStorage storage;
+    const ExPolygon area(Polygon({Point(0, 0), Point(scale_i(4.), 0), Point(scale_i(4.), scale_i(4.)), Point(0, scale_i(4.))}));
+    for (PrintObject &object : print.objects()) {
+        add_sparse_support_surface(object, storage, area);
+        object.get_or_add_property<slic3r_api::SupportPipelineInfo>().surfaces_generated = 1;
+    }
+    std::vector<std::string> plan;
+    for (const Steps::ObjectStepPlugin &entry : Steps::selected_plugins_per_object(host, STEP_SUPPORT_TOOLPATH, print))
+        plan.push_back(entry.plugin->get_id());
+    REQUIRE(plan == std::vector<std::string>{probes().front()->id(), BatchedToolpathProbe::k_id});
+    print.pipeline_progress().initialize({{STEP_SUPPORT_TOOLPATH, plan}});
+    print.pipeline_progress().begin_step(STEP_SUPPORT_TOOLPATH, "Support toolpaths");
+    std::vector<int> progress;
+    bool marked_before_completion = false;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if ((status.flags & PrintBase::SlicingStatus::MAIN_STATE) && status.percent > 0) {
+            progress.push_back(status.percent);
+            for (const PrintObject &object : print.objects())
+                marked_before_completion |= object.get_property<slic3r_api::SupportPipelineInfo>()->material_generated != 0;
+        }
+    });
+    REQUIRE_NOTHROW(run_toolpaths(print));
+    print.set_status_silent();
+    CHECK(progress == std::vector<int>{50, 100});
+    CHECK_FALSE(marked_before_completion);
+    CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_SUPPORT_TOOLPATH));
+    const std::vector<SetupRecord> batch_setup = records_of(setup_records, BatchedToolpathProbe::k_id);
+    REQUIRE(batch_setup.size() == 1);
+    CHECK(batch_setup.front().run_count == 2);
+    CHECK(batch_setup.front().object_count == 3);
+    CHECK(probe.indices == std::vector<uint32_t>{0, 2});
+    REQUIRE(probe.statuses.size() == 1);
+    CHECK(probe.statuses.front() == RAW_PIPELINE_SUCCESS);
+    REQUIRE(run_records.size() == 3);
+    CHECK(run_records.front().id == probes().front()->id());
+    CHECK(run_records.front().object_idx == 1);
+    CHECK(run_records.front().object == reinterpret_cast<const object_handle *>(&print.object(1)));
+    std::vector<ObjectRecord> batch_runs = records_of(run_records, BatchedToolpathProbe::k_id);
+    REQUIRE(batch_runs.size() == 2);
+    // Joined workers need not finish in payload order.
+    std::sort(batch_runs.begin(), batch_runs.end(), [](const ObjectRecord &a, const ObjectRecord &b) {
+        return a.object_idx < b.object_idx;
+    });
+    CHECK(batch_runs[0].object_idx == 0);
+    CHECK(batch_runs[0].object == reinterpret_cast<const object_handle *>(&print.object(0)));
+    CHECK(batch_runs[1].object_idx == 2);
+    CHECK(batch_runs[1].object == reinterpret_cast<const object_handle *>(&print.object(2)));
+    for (const PrintObject &object : print.objects())
+        CHECK(object.get_property<slic3r_api::SupportPipelineInfo>()->material_generated == 1);
+}
+
 // Publish typed auxiliary surfaces through the API before checking the sparse algorithm's extrusion.
 TEST_CASE("Sparse support toolpath reads its surface and publishes a source extrusion", "[plugins][support-toolpath]")
 {
@@ -1172,6 +1303,63 @@ TEST_CASE("Support toolpath pattern callbacks contain a failing pattern", "[plug
     CHECK(count_messages(messages, Orchestrator::PluginMessageLevel::Error, "") == 1);
 }
 
+// Exercise pattern failure through the pipeline PerimeterFill overload.
+TEST_CASE("A failing pattern clears the pipeline worker's perimeter fill output",
+          "[plugins][support-toolpath][support-pattern-service]")
+{
+    const ScopedPatternProbe activation;
+    const int mode = GENERATE(1, 2);
+    const ScopedFailingPattern failing(mode, nullptr);
+    SupportedPrint supported;
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *toolpath = host.get_plugin(SupportPatternProbe::k_id);
+    REQUIRE(toolpath != nullptr);
+    Orchestrator::RunContext run;
+    const Orchestrator::RunScope scope = host.enter_run(run, &supported.print);
+    Steps::InfillPatternService service(host, supported.print, 1, Steps::InfillPatternService::SetupPatterns::Refuse);
+    struct PatternAccess {
+        Orchestrator &host;
+        Steps::InfillPatternService &service;
+        // Lend the prebuilt service unless the payload's Print has stopped.
+        bool available() const noexcept { return true; }
+        Steps::InfillPatternService &get() const noexcept { return service; }
+        Orchestrator &orchestrator() const noexcept { return host; }
+        bool stop_requested(const print_handle *handle) const noexcept {
+            const Print *print = reinterpret_cast<const Print *>(handle);
+            return host.is_plugin_cancelled(print) || print->canceled();
+        }
+    } access{host, service};
+    using Callback = Steps::SupportPatternCallbacks<run_ctx_support_toolpath, PatternAccess, STEP_SUPPORT_TOOLPATH>;
+    const run_ctx_support_toolpath payload{reinterpret_cast<const print_handle *>(&supported.print),
+        reinterpret_cast<const object_handle *>(&supported.print.object(0)), &access, &Callback::resolve, &Callback::generate};
+    const SupportSurface surface = find_support_surface(payload.object);
+    REQUIRE(surface.surface != nullptr);
+    namespace Probe = Test::ProbePatternPlugin;
+    const infill_pattern_runtime_id id = payload.resolve_pattern_id(&payload, Probe::probe_pattern_id);
+    REQUIRE(id != INFILL_PATTERN_RUNTIME_ID_INVALID);
+    const raw_infill_pattern_params recipe = support_params(payload.object, id);
+    PluginExecution execution(host, *toolpath, supported.print, STEP_SUPPORT_TOOLPATH, run);
+    ExtrusionEntityCollection output;
+    const uint64_t root_id = output.get_id();
+    using slic3r_api::PluginCall;
+    CHECK_THROWS_AS(PluginCall(execution.handle()).parallel_for(0, 1,
+        [&](PluginCall worker, uint32_t, storage_handle *) {
+            const auto fill = slic3r_api::Support::Common::pattern_service_fill(worker, payload, id, recipe,
+                surface.layer, surface.island, surface.region_island, nullptr);
+            fill(surface.surface, slic3r_api::MutableExtrusionEntity(reinterpret_cast<extrusion_entity_handle *>(&output)));
+        }), slic3r_api::PluginCancelled);
+    CHECK(Probe::pattern_wrote_before_failure);
+    CHECK_FALSE(output.is_leaf());
+    CHECK(output.child_count() == 0);
+    CHECK(output.get_id() == root_id);
+    CHECK(run.plugin_cancel_requested());
+    CHECK(run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Plugin);
+    CHECK(run.plugin_stop_cause().plugin == host.get_plugin(Probe::probe_pattern_id));
+    const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+    CHECK(count_messages(messages, Orchestrator::PluginMessageLevel::Error, "probe pattern run failure", Probe::probe_pattern_id) == 1);
+    CHECK(count_messages(messages, Orchestrator::PluginMessageLevel::Error, "") == 1);
+}
+
 // A cancellation of the print inside a pattern is not an error: the callbacks return the failure value
 // like for any failure, but record nothing and request no plugin cancellation; the runner rethrows the
 // cancellation when the algorithm returns.
@@ -1195,6 +1383,42 @@ TEST_CASE("Support toolpath pattern callbacks leave a print cancellation to the 
     CHECK(record.resolve_after == INFILL_PATTERN_RUNTIME_ID_INVALID);
     CHECK_FALSE(host.is_plugin_cancelled());
     CHECK(count_messages(messages, Orchestrator::PluginMessageLevel::Error, "") == 0);
+}
+
+// Exercise the relay when the calling thread is bound to a different Print.
+TEST_CASE("Support pattern relay attributes a host failure to the payload Print", "[plugins][support-toolpath][support-pattern-service]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Print target, other;
+    Orchestrator::RunContext target_run, other_run;
+    const Orchestrator::RunScope target_scope = host.enter_run(target_run, &target);
+    const Orchestrator::RunScope other_scope = host.enter_run(other_run, &other);
+    struct FailingAccess {
+        Orchestrator &host;
+        // Make the relay attempt to borrow the service.
+        bool available() const noexcept { return true; }
+        bool stop_requested(const print_handle *) const noexcept { return false; }
+        Orchestrator &orchestrator() const noexcept { return host; }
+        // Simulate failure while obtaining the service, before it can record a diagnostic.
+        Steps::InfillPatternService &get() const { throw std::runtime_error("support pattern service unavailable"); }
+    } policy{host};
+    using Callback = Steps::SupportPatternCallbacks<run_ctx_support_toolpath, FailingAccess, STEP_SUPPORT_TOOLPATH>;
+    run_ctx_support_toolpath record{};
+    record.print = reinterpret_cast<const print_handle *>(&target);
+    record.host_context = &policy;
+    ExtrusionEntityCollection output;
+    output.append_child(ExtrusionEntity(true));
+    raw_infill_pattern_params params{};
+    (void) host.consume_plugin_messages();
+    CHECK(Callback::generate(&record, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &params,
+                             reinterpret_cast<extrusion_entity_handle *>(&output)) == 0);
+    CHECK(output.child_count() == 0);
+    CHECK(target_run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host);
+    CHECK_FALSE(other_run.plugin_cancel_requested());
+    const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+    CHECK(count_messages(messages, Orchestrator::PluginMessageLevel::Error, "support pattern service unavailable") == 1);
+    CHECK(count_messages(messages, Orchestrator::PluginMessageLevel::Error, "") == 1);
 }
 
 TEST_CASE("Support toolpath dispatch without active providers does nothing", "[plugins][support-toolpath]")

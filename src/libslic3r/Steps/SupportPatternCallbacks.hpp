@@ -15,7 +15,7 @@
 
    Ordinary service refusals retain the service's diagnostics and result. Exceptions from service construction,
    lookup or generation are contained with contain_pattern_callback_failure: generation output is emptied,
-   failure is recorded according to that helper's rules and no exception crosses the noexcept C boundary.
+   failure is recorded for the payload's Print according to that helper's rules and no exception crosses the noexcept C boundary.
    Policy availability/stop checks are noexcept; all borrowed inputs must outlive the synchronous callback. */
 #ifndef steps_supportpatterncallbacks_hpp_
 #define steps_supportpatterncallbacks_hpp_
@@ -39,7 +39,7 @@ struct SupportPatternCallbacks
         try {
             return host.get().resolve_pattern_id(pattern_plugin_id);
         } catch (...) {
-            contain_pattern_callback_failure(host.orchestrator(), Step, nullptr);
+            contain_pattern_callback_failure(host.orchestrator(), Step, nullptr, reinterpret_cast<const Print *>(ctx->print));
             return INFILL_PATTERN_RUNTIME_ID_INVALID;
         }
     }
@@ -74,7 +74,7 @@ struct SupportPatternCallbacks
             payload.output = output;
             return host.get().generate_pattern(pattern_id, payload);
         } catch (...) {
-            contain_pattern_callback_failure(host.orchestrator(), Step, output);
+            contain_pattern_callback_failure(host.orchestrator(), Step, output, reinterpret_cast<const Print *>(ctx->print));
             return 0;
         }
     }

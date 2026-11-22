@@ -4,7 +4,8 @@
 ///|/
 #ifndef slic3r_support_interface_gap_fill_hpp_
 #define slic3r_support_interface_gap_fill_hpp_
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 /* Complete narrow uncovered areas after dense support providers publish paths.
    Register and activate this ordinary provider before plugin initialization so
@@ -12,12 +13,12 @@
    The process-lifetime instance retains no per-print state; object callbacks
    borrow host storage and build additions before changing destination trees. */
 namespace slic3r_api::Support::Toolpath {
-class SupportInterfaceGapFill final : public PluginBase {
+class SupportInterfaceGapFill final : public PluginPipeline<pipeline_support_toolpath_payload, EmptySession> {
 public:
     // Return one process-lifetime provider; the first host supplies its orchestrator.
     static SupportInterfaceGapFill &instance(orchestrator_handle *);
     // Connect the provider to its host without retaining print data.
-    explicit SupportInterfaceGapFill(orchestrator_handle *host) : PluginBase(host) {}
+    explicit SupportInterfaceGapFill(orchestrator_handle *host) : PluginPipeline(host) {}
 private:
     // Return the stable activation identifier.
     const char *id_impl() const noexcept override { return "support.toolpath.interface_gap_fill"; }
@@ -37,8 +38,10 @@ private:
     int32_t defined_config_keys(const char **) const noexcept override;
     // Create the disabled object option and UI rule; host registration failures throw.
     void inilialize_impl(storage_handle *) const override;
-    // Run object-local processing and finish progress; exceptions reach PluginBase's C ABI boundary.
-    void run_impl(const plugin_run_context *) const override;
+    // Start a session with no shared work state.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, pipeline_support_toolpath_payload &) const override;
+    // Fill residual interface gaps on the selected objects and join their workers.
+    void pipeline_run(PluginCall call, pipeline_support_toolpath_payload &payload, EmptySession &) const override;
 };
 // Register the process-lifetime provider with the host.
 void register_support_interface_gap_fill_plugin(orchestrator_handle *);

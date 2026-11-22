@@ -32,10 +32,10 @@ ToolpathParams::ToolpathParams(const Print &print, const Object &object, bool sh
 }
 
 // Validates a borrowed payload, constructs one owned parameter set when auxiliary layers exist, and calls generate for marked layers in host order; layers own published paths, missing payload throws, and cancellation/callback failures propagate.
-void for_support_layers(const plugin_run_context *context, bool sheaths, const SupportLayerPaths &generate)
+void for_support_layers(PluginCall context, const run_ctx_support_toolpath &record, bool sheaths, const SupportLayerPaths &generate)
 {
-    const run_ctx_support_toolpath *payload = plugin_ctx_as_support_toolpath(context);
-    if (!payload || !payload->object || !payload->print)
+    const run_ctx_support_toolpath *payload = &record;
+    if (!payload->object || !payload->print)
         throw std::runtime_error("Missing support toolpath payload");
     if (object_count_auxiliary_layer(payload->object) == 0)
         return;
@@ -111,7 +111,7 @@ raw_infill_pattern_params base_fill_recipe(const run_ctx_support_toolpath &paylo
 // Stopping exits through silent PluginCancelled (the cause has its message, the step names it, or the runner rethrows
 // the print cancellation); ordinary refusals
 // throw std::runtime_error.
-void fill_base_areas(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage, MutableExtrusionEntity out,
+void fill_base_areas(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage, MutableExtrusionEntity out,
                      const ExPolygonCollection &areas, const layer_handle *layer, const raw_infill_pattern_params &recipe,
                      bool perimeter)
 {
@@ -136,7 +136,7 @@ void fill_base_areas(const plugin_run_context *context, const run_ctx_support_to
 }
 
 // Builds a rectilinear recipe at phase zero and base angle plus 90 degrees, then appends perimeter-wrapped paths for borrowed fused bed areas; storage owns temporaries, out receives paths, and pattern failures/cancellation propagate.
-void append_base_flange(const plugin_run_context *context, const run_ctx_support_toolpath &payload, storage_handle *storage,
+void append_base_flange(PluginCall context, const run_ctx_support_toolpath &payload, storage_handle *storage,
                         MutableExtrusionEntity out, const ExPolygonCollection &areas, const layer_handle *layer,
                         const SupportParams &params)
 {

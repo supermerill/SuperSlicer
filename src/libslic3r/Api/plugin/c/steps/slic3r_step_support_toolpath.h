@@ -6,7 +6,7 @@
 #define slic3r_step_support_toolpath_h_
 
 #define SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MAJOR 2u
-#define SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR 0u
+#define SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR 1u
 
 #include "slic3r_step_common.h"
 #include "slic3r_step_infill.h"
@@ -83,7 +83,7 @@ typedef int32_t (*support_toolpath_generate_pattern_fn)(
     extrusion_entity_handle *output);
 
 /*
-Payload for STEP_SUPPORT_TOOLPATH, run once per object after STEP_SUPPORT and
+Object record for STEP_SUPPORT_TOOLPATH, after STEP_SUPPORT and
 before STEP_SKIRT_BRIM. With no active plugin the step does nothing.
 
 Support families publish auxiliary layers marked with the support layer
@@ -115,7 +115,8 @@ object, and only the plugin selected for that object runs on it. Selected
 plugins run sequentially by priority (legacy: sparse 0, bottom contact 90, bottom
 interface 100, top contact 190, top interface 200), each on the objects that selected it. A later
 role can read earlier extrusions. setup() of an algorithm receives the number of
-objects it runs on, so its progress counts only those runs.
+objects it runs on, so its progress counts only those runs. Pipeline providers
+receive those same objects together in pipeline_support_toolpath_payload.
 
 The sparse role prints both base slabs and branch bodies. Its automatic selector
 uses the active support family's style preference; an explicit object choice
@@ -141,7 +142,8 @@ interfaces both roles use base settings and bucket. Disabling a contact provider
 leaves its marked areas unprinted, without a forced fallback.
 It writes extrusions into the support-layer region islands through data-tree
 mutators. Auxiliary layers remain editable through STEP_FINALIZE_SLICING.
-Use the print and object handles only during the callback; never free them.
+Legacy callbacks borrow the print and object handles for the callback.
+Pipeline providers borrow them until the session ends. Never free them.
 
 Infill patterns: an algorithm may fill a surface with any active INFILL_PATTERN
 plugin through resolve_pattern_id() and generate_pattern(), passing this
@@ -179,8 +181,6 @@ typedef struct run_ctx_support_toolpath {
     const print_handle *print;
     const object_handle *object;
 
-    /* Fields below were added in minor version 1. */
-
     /*
     Opaque host state behind the callbacks. Pass the original
     run_ctx_support_toolpath pointer back to the callbacks; never inspect or
@@ -190,6 +190,16 @@ typedef struct run_ctx_support_toolpath {
     support_toolpath_resolve_pattern_id_fn resolve_pattern_id;
     support_toolpath_generate_pattern_fn generate_pattern;
 } run_ctx_support_toolpath;
+
+/* Borrow the selected object records and their matching zero-based Print
+   indices until the session ends. total_object_count includes unselected
+   objects. Joined workers may publish paths only for their assigned object. */
+typedef struct pipeline_support_toolpath_payload {
+    uint32_t count;
+    const run_ctx_support_toolpath *objects;
+    const uint32_t *object_indices;
+    uint32_t total_object_count;
+} pipeline_support_toolpath_payload;
 
 /* Support toolpath payload, or NULL for a null context, wrong step, or null data. */
 static inline const run_ctx_support_toolpath *
