@@ -14,6 +14,8 @@
 // Drive the C++ bridges with the host runner. Each payload owns observations
 // and supplies a test action; the shared plugin owns no execution state.
 //   run_pipeline_plugin -> create session -> run workers -> finalize -> destroy
+//       -> run the optional host check before marking progress complete
+//   run_single_run_plugin -> run a legacy callback -> check then complete
 //   tests -> read the payload and host diagnostics after all work has joined
 
 namespace {
@@ -38,7 +40,8 @@ struct Rendezvous {
 
 struct Work {
     enum Action { Normal, SetupError, WorkerError, FinalizeError, PrintCancel, ExternalStop,
-                  ExternalStopThenThrow, ExternalStopThenSetupThrow, ExternalStopThenFinalizeThrow, JoinedWorkerError };
+                  ExternalStopThenThrow, ExternalStopThenSetupThrow, ExternalStopThenFinalizeThrow, JoinedWorkerError,
+                  Skip, StopThenSkip, CancelThenSkip };
     Action action = Normal;
     Print *print = nullptr;
     Orchestrator::RunContext *run = nullptr;
@@ -75,13 +78,19 @@ private:
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Use normal plugin ordering.
     int32_t priority_impl() const noexcept override { return 0; }
-    // Borrow the observations in a session, unless testing a setup exception.
+    // Borrow the observations in a session, unless testing a skip or setup exception.
     std::unique_ptr<Session> pipeline_setup(PluginCall, Work &work) const override
     {
         if (work.action == Work::ExternalStopThenSetupThrow)
             work.run->request_plugin_cancel_after_host_failure();
         if (work.action == Work::SetupError || work.action == Work::ExternalStopThenSetupThrow)
             throw std::runtime_error("setup probe");
+        if (work.action == Work::StopThenSkip)
+            work.run->request_plugin_cancel_after_host_failure();
+        if (work.action == Work::CancelThenSkip)
+            work.print->cancel();
+        if (work.action == Work::Skip || work.action == Work::StopThenSkip || work.action == Work::CancelThenSkip)
+            return nullptr;
         std::unique_ptr<Session> session(new Session{work});
         if (work.concurrent_sessions != nullptr && !work.concurrent_sessions->meet())
             throw std::runtime_error("Second session did not start");
@@ -143,6 +152,32 @@ private:
     }
 
     slicing_step_t m_step;
+};
+
+class LegacyProbe final : public slic3r_api::PluginBase {
+public:
+    // Bind the probe to its registration host.
+    explicit LegacyProbe(orchestrator_handle *host) : PluginBase(host) {}
+private:
+    // Identify the probe in the progress plan and plugin diagnostics.
+    const char *id_impl() const noexcept override { return "test.pipeline.cpp.legacy"; }
+    // Register for the same step as the pipeline probe.
+    slicing_step_t step_impl() const noexcept override { return STEP_PRE_PERIMETER; }
+    // Declare no dependencies.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Use normal plugin ordering.
+    int32_t priority_impl() const noexcept override { return 0; }
+    // Record one run, optionally reporting a plugin failure or an external stop.
+    void run_impl(const plugin_run_context *ctx) const override
+    {
+        Work &work = *static_cast<Work *>(ctx->data);
+        ++work.workers;
+        ++work.sequence;
+        if (work.action == Work::WorkerError)
+            slic3r_api::report_error(ctx, "legacy run probe");
+        if (work.action == Work::ExternalStop)
+            work.run->request_plugin_cancel_after_host_failure();
+    }
 };
 
 // Register a process-lifetime probe without activating it in other slicing tests.
@@ -277,6 +312,158 @@ TEST_CASE("C++ call progress stays monotone across workers", "[plugins][pipeline
     CHECK(progress.back() == 100);
 }
 
+// Observe finalization and unfinished progress from the host check itself.
+TEST_CASE("Pipeline runs the host check after finalizing and before completing progress", "[plugins][pipeline-cpp]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin &plugin = register_probe(host);
+    const tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
+    Print print;
+    Orchestrator::RunContext run;
+    const Orchestrator::RunScope scope = host.enter_run(run, &print);
+    print.pipeline_progress().initialize({{STEP_PRE_PERIMETER, {plugin.get_id()}}});
+    Work work{Work::Normal, &print, &run};
+    struct HostCheckError {};
+    bool throw_from_check = false;
+    bool cancel_in_check = false;
+    SECTION("A finalizer succeeds") {}
+    SECTION("Setup skips work without stopping") { work.action = Work::Skip; }
+    SECTION("The host check fails after finalization") { throw_from_check = true; }
+    SECTION("The host check cancels Print and returns normally") { cancel_in_check = true; }
+    SECTION("Print cancellation takes priority over the host check's exception") {
+        cancel_in_check = true;
+        throw_from_check = true;
+    }
+
+    unsigned check_order = 0;
+    const auto execute = [&] {
+        Steps::Detail::run_pipeline_plugin(host, print, STEP_PRE_PERIMETER, plugin, *plugin.pipeline_interface(), &work, [&] {
+            CHECK(check_order == 0);
+            check_order = ++work.sequence;
+            CHECK(print.pipeline_progress().percent() == 0);
+            if (cancel_in_check)
+                print.cancel();
+            if (throw_from_check)
+                throw HostCheckError{};
+        });
+    };
+    if (cancel_in_check)
+        CHECK_THROWS_AS(execute(), CanceledException);
+    else if (throw_from_check)
+        CHECK_THROWS_AS(execute(), HostCheckError);
+    else
+        CHECK_NOTHROW(execute());
+
+    if (work.action == Work::Skip) {
+        CHECK(work.workers == 0);
+        CHECK(work.finalized == 0);
+        CHECK_FALSE(work.destroyed);
+        CHECK(check_order == 1);
+    } else {
+        CHECK(work.finalized == 1);
+        CHECK(work.status == RAW_PIPELINE_SUCCESS);
+        CHECK(work.finalize_order == 1);
+        CHECK(work.destruction_order == 2);
+        CHECK(check_order == 3);
+    }
+    if (throw_from_check || cancel_in_check) {
+        CHECK(print.pipeline_progress().percent() == 0);
+        CHECK_THROWS_AS(print.pipeline_progress().verify_step_complete(STEP_PRE_PERIMETER), std::logic_error);
+    } else {
+        CHECK(print.pipeline_progress().percent() == 100);
+        CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_PRE_PERIMETER));
+    }
+}
+
+// A null setup result is not a successful skip when setup requested a stop.
+TEST_CASE("Pipeline omits the host check when setup stops without a session", "[plugins][pipeline-cpp]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin &plugin = register_probe(host);
+    Print print;
+    Orchestrator::RunContext run;
+    const Orchestrator::RunScope scope = host.enter_run(run, &print);
+    print.pipeline_progress().initialize({{STEP_PRE_PERIMETER, {plugin.get_id()}}});
+    const Work::Action action = GENERATE(Work::StopThenSkip, Work::CancelThenSkip);
+    Work work{action, &print, &run};
+    unsigned checks = 0;
+    const auto execute = [&] {
+        Steps::Detail::run_pipeline_plugin(host, print, STEP_PRE_PERIMETER, plugin, *plugin.pipeline_interface(), &work,
+                                          [&] { ++checks; });
+    };
+    if (action == Work::CancelThenSkip) {
+        CHECK_THROWS_AS(execute(), CanceledException);
+    } else {
+        CHECK_THROWS_AS(execute(), Steps::Detail::PluginStopped);
+        CHECK(run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host);
+    }
+    CHECK(work.workers == 0);
+    CHECK(work.finalized == 0);
+    CHECK(checks == 0);
+    CHECK(print.pipeline_progress().percent() == 0);
+    CHECK_THROWS_AS(print.pipeline_progress().verify_step_complete(STEP_PRE_PERIMETER), std::logic_error);
+}
+
+// Verify the legacy runner orders the same host check after run and before progress completion.
+TEST_CASE("Single-run legacy plugins run the host check only after success", "[plugins][pipeline-cpp]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static LegacyProbe probe(host.handle());
+    static const bool registered = host.register_plugin(probe.c_instance());
+    REQUIRE(registered);
+    Plugin *plugin = host.get_plugin("test.pipeline.cpp.legacy");
+    REQUIRE(plugin != nullptr);
+    Print print;
+    Orchestrator::RunContext run;
+    const Orchestrator::RunScope scope = host.enter_run(run, &print);
+    print.pipeline_progress().initialize({{STEP_PRE_PERIMETER, {plugin->get_id()}}});
+    Work work{Work::Normal, &print, &run};
+    struct HostCheckError {};
+    bool throw_from_check = false;
+    SECTION("Run and host check succeed") {}
+    SECTION("The plugin reports a failure") { work.action = Work::WorkerError; }
+    SECTION("The plugin observes an external stop") { work.action = Work::ExternalStop; }
+    SECTION("The host check throws") { throw_from_check = true; }
+
+    unsigned check_order = 0;
+    host.consume_plugin_messages();
+    const auto execute = [&] {
+        Steps::Detail::run_single_run_plugin(host, print, STEP_PRE_PERIMETER, *plugin, &work, [&] {
+            CHECK(check_order == 0);
+            check_order = ++work.sequence;
+            CHECK(print.pipeline_progress().percent() == 0);
+            if (throw_from_check)
+                throw HostCheckError{};
+        });
+    };
+    if (throw_from_check)
+        CHECK_THROWS_AS(execute(), HostCheckError);
+    else if (work.action != Work::Normal)
+        CHECK_THROWS_AS(execute(), Steps::Detail::PluginStopped);
+    else
+        CHECK_NOTHROW(execute());
+    const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+    if (work.action == Work::WorkerError) {
+        REQUIRE(messages.size() == 1);
+        CHECK(messages.front().message == "legacy run probe");
+    } else {
+        CHECK(messages.empty());
+    }
+    CHECK(work.workers == 1);
+    CHECK(check_order == (work.action == Work::Normal ? 2u : 0u));
+    if (work.action == Work::Normal && !throw_from_check) {
+        CHECK(print.pipeline_progress().percent() == 100);
+        CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_PRE_PERIMETER));
+    } else {
+        CHECK(print.pipeline_progress().percent() == 0);
+        CHECK_THROWS_AS(print.pipeline_progress().verify_step_complete(STEP_PRE_PERIMETER), std::logic_error);
+    }
+}
+
+// Check the outcome of failed and stopped callbacks and whether host work may run.
 TEST_CASE("C++ pipeline confines exceptions and unwinds stopped workers", "[plugins][pipeline-cpp]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -297,8 +484,10 @@ TEST_CASE("C++ pipeline confines exceptions and unwinds stopped workers", "[plug
     std::vector<int> progress;
     print.set_status_callback([&](const PrintBase::SlicingStatus &status) { progress.push_back(status.percent); });
     host.consume_plugin_messages();
+    unsigned checks = 0;
     const auto execute = [&] {
-        Steps::Detail::run_pipeline_plugin(host, print, STEP_PRE_PERIMETER, plugin, *plugin.pipeline_interface(), &work);
+        Steps::Detail::run_pipeline_plugin(host, print, STEP_PRE_PERIMETER, plugin, *plugin.pipeline_interface(), &work,
+                                          [&] { ++checks; });
     };
     if (action == Work::Normal)
         CHECK_NOTHROW(execute());
@@ -306,6 +495,7 @@ TEST_CASE("C++ pipeline confines exceptions and unwinds stopped workers", "[plug
         CHECK_THROWS_AS(execute(), CanceledException);
     else
         CHECK_THROWS_AS(execute(), Steps::Detail::PluginStopped);
+    CHECK(checks == (action == Work::Normal ? 1u : 0u));
 
     const bool setup_failed = action == Work::SetupError || action == Work::ExternalStopThenSetupThrow;
     CHECK(work.destroyed == !setup_failed);

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -41,13 +42,18 @@ may skip the work. Run is called only for a live session with no pending stop.
 Finalize is called once for every returned session. Print cancellation takes
 precedence over local failure and external stop. Only success or a normal
 skip advances progress, after the session and its execution storage are gone.
+Pass an optional after_run callable to run a host check or cleanup on the
+calling thread before advancing progress. A successful skip still runs this
+check because the host's output must be valid even when a plugin does no work.
+The callable runs outside the plugin interface and may throw without advancing
+progress. Print cancellation takes precedence over its exception.
 
 For a legacy plugin that works once on an entire print, call
 run_single_run_plugin(orchestrator, print, step, plugin, &payload).
 Use it for chains whose three phases share one payload and whose progress
-advances immediately after each successful plugin. STEP_GCODE completes each
-plugin before publishing plan facts. STEP_WIPETOWER selects a manager instead
-of running a chain.
+advances after each successful plugin and its optional after_run check.
+STEP_GCODE completes each plugin before publishing plan facts. STEP_WIPETOWER
+selects a manager instead of running a chain.
 
 Operation notes:
 - run_object_step_plugin
@@ -72,7 +78,9 @@ Representative direct calls (branches are not a timeline):
         |-- run() [only with a session and no stop]
         |-- finalize() [once per returned session; cancellation, local failure, then external stop]
         |-- throw_if_plugin_stopped() [propagate the saved failure or stop after finalization]
-        `-- complete_plugin() [only if nothing stopped the execution]
+        `-- complete_plugin_after_run()
+            |-- after_run() [optional host work after success, including a normal skip]
+            `-- complete_plugin() [only if the host work also succeeds]
 
     parallel_for worker callback [not a direct call of the enclosing function]
         `-- plugin.setup_run()
@@ -249,12 +257,30 @@ inline void throw_if_plugin_stopped(Orchestrator &orchestrator,
     }
 }
 
+// Run the optional after_run callable, then mark the plugin complete.
+// Check Print cancellation even without a callable; cancellation takes
+// precedence over an exception from the callable.
+inline void complete_plugin_after_run(Print &print, slicing_step_t step, const Plugin &plugin,
+                                      const std::function<void()> &after_run)
+{
+    if (after_run) {
+        try {
+            after_run();
+        } catch (...) {
+            print.throw_if_canceled();
+            throw;
+        }
+    }
+    print.throw_if_canceled();
+    print.pipeline_progress().complete_plugin(step, plugin.get_id());
+}
+
 // Run the three legacy phases once with borrowed data, checking for a stop after
 // each phase. Only STEP_SKIRT_BRIM sets host_context.object_count; other
 // steps leave it unset.
-// Complete progress only after all phases succeed.
+// On success, run the optional host callable before completing progress.
 inline void run_single_run_plugin(Orchestrator &orchestrator, Print &print, slicing_step_t step,
-                                  Plugin &plugin, void *payload)
+                                  Plugin &plugin, void *payload, const std::function<void()> &after_run = {})
 {
     std::atomic_bool execution_error{false};
     plugin_host_context host_context =
@@ -270,15 +296,17 @@ inline void run_single_run_plugin(Orchestrator &orchestrator, Print &print, slic
     throw_if_plugin_stopped(orchestrator, print, step, plugin, execution_error, "setup_run");
     plugin.run(run_context);
     throw_if_plugin_stopped(orchestrator, print, step, plugin, execution_error, "run");
-    print.pipeline_progress().complete_plugin(step, plugin.get_id());
+    complete_plugin_after_run(print, step, plugin, after_run);
 }
 
 // Borrow this Print's run context, table and payload for one synchronous
 // execution. Release execution storage after finalizing a returned session.
-// Propagate cancellation or failure before advancing the Print's progress.
+// On success or a null session without a stop, run the optional host callable
+// before completing progress. Propagate cancellation or failure instead.
 // Throw std::logic_error if the Print has no bound run context.
 inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicing_step_t step,
-                                Plugin &plugin, const raw_pipeline_interface &table, void *payload)
+                                Plugin &plugin, const raw_pipeline_interface &table, void *payload,
+                                const std::function<void()> &after_run = {})
 {
     Orchestrator::RunContext *context = orchestrator.find_run_context(&print);
     if (context == nullptr)
@@ -346,7 +374,7 @@ inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicin
         throw_if_plugin_stopped(orchestrator, print, step, plugin, std::atomic_bool{failed}, phase,
                                 failed ? nullptr : &cause);
     print.throw_if_canceled();
-    print.pipeline_progress().complete_plugin(step, plugin.get_id());
+    complete_plugin_after_run(print, step, plugin, after_run);
 }
 
 inline void validate_or_report(bool (*validator)(const Print &, std::string &),
