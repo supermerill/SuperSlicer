@@ -61,119 +61,19 @@ namespace {
 using namespace Slic3r;
 
 constexpr const char *ServiceStepName = "slic3r.test.generic_service";
-constexpr const char *ServiceGroup = "slic3r.test.generic_service.provider";
-constexpr const char *MetadataOnlyIds[] = {"slic3r.test.metadata_only.dynamic", "slic3r.test.metadata_only.private"};
-
-struct ServicePluginState
-{
-    const char *id = nullptr;
-    std::vector<const char *> dependencies;
-    slicing_step_t step = STEP_NONE;
-    int32_t priority = 0;
-    int32_t group_priority = 100;
-    const char *exclusive_group = ServiceGroup;
-    const char *option_key = nullptr;
-    bool reject_auto_during_initialize = false;
-    raw_plugin_descriptor descriptor = {};
-    unsigned descriptor_calls = 0;
-    bool null_descriptor = false;
-};
+using Test::Plugins::ServiceGroup;
+using Test::Plugins::ServicePluginState;
+using Test::Plugins::prepare_service_data;
+using Test::Plugins::register_service_plugin;
+using Test::Plugins::service_vtable;
 
 ServicePluginState g_service_low;
 ServicePluginState g_service_high;
 ServicePluginState g_private_numeric;
 ServicePluginState g_private_numeric_alt;
-ServicePluginState g_metadata_only[2];
 // Register dynamic/private-stage service alternatives with equal execution priorities and distinct group priorities.
 // Permanent test objects remain borrowed; failed stage allocation/registration fails REQUIRE or propagates allocation errors.
 void ensure_service_plugins_registered();
-// Register a permanent borrowed test plugin and copy its group text as application data; private numeric stages keep default rules.
-// Slicing data is unchanged; registration and allocation failures throw.
-void register_service_plugin(Orchestrator &orchestrator, ServicePluginState &state);
-// Borrow the function table without changing state.
-const plugin_vtable *service_vtable();
-// Count a read and borrow the descriptor, unless this test requests a NULL result.
-const raw_plugin_descriptor *service_data(void *context);
-// Populate the descriptor from test-owned values before registration, without allocation.
-void prepare_service_data(ServicePluginState &state);
-// Register the requested setting or deliberately submit an invalid selector rule.
-// The state stays borrowed; the host copies setting metadata and records any refusal.
-int32_t service_initialize(void *context);
-
-const raw_plugin_descriptor *service_data(void *context)
-{
-    ServicePluginState &state = *static_cast<ServicePluginState *>(context);
-    ++state.descriptor_calls;
-    return state.null_descriptor ? nullptr : &state.descriptor;
-}
-
-void prepare_service_data(ServicePluginState &state)
-{
-    state.descriptor = {sizeof(raw_plugin_descriptor), state.step, state.id, state.id,
-        "Test provider for selector metadata.", state.exclusive_group, state.priority,
-        state.group_priority, {state.dependencies.data(), uint32_t(state.dependencies.size())},
-        0, 0, nullptr, nullptr};
-}
-
-int32_t service_initialize(void *context)
-{
-    ServicePluginState &state = *static_cast<ServicePluginState *>(context);
-    if (state.reject_auto_during_initialize)
-        orchestrator_register_selector_auto_choice(reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()),
-            state.step, state.exclusive_group, nullptr, "organic", state.id);
-    if (state.option_key != nullptr) {
-        raw_config_option_def definition = raw_config_option_def_init();
-        definition.opt_key = state.option_key;
-        definition.type = RAW_CO_BOOL;
-        definition.container_type = RAW_CONTAINER_TYPE_PROJECT;
-        definition.option_preset_type = RAW_PRESET_TYPE_FFF_PRINT;
-        definition.printer_technology = RAW_PT_FFF;
-        definition.category = RAW_OPTION_CATEGORY_SLICING;
-        definition.invalidates_step = STEP_POST_SLICING;
-        definition.default_serialized_value = "0";
-        definition.label = "Metadata-only step option";
-        definition.full_label = definition.label;
-        definition.mode = RAW_CONFIG_OPTION_MODE_ADV_EXP | RAW_CONFIG_OPTION_MODE_SUSI;
-        if (orchestrator_create_option_def(Orchestrator::instance().handle(), &definition) != OPTION_DEF_ERROR_OK)
-            return PLUGIN_ERROR_GENERAL;
-    }
-    return PLUGIN_ERROR_OK;
-}
-
-const plugin_vtable *service_vtable()
-{
-    static const plugin_vtable table = {
-        sizeof(plugin_vtable),
-        {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
-        &service_data,
-        &service_initialize,
-        nullptr
-    };
-    return &table;
-}
-
-void register_service_plugin(Orchestrator &orchestrator, ServicePluginState &state)
-{
-    if (orchestrator.get_plugin(state.id) != nullptr)
-        return;
-    prepare_service_data(state);
-    plugin_instance instance = {};
-    instance.ctx = &state;
-    instance.vt = service_vtable();
-    Orchestrator::PluginRegistrationScope scope = orchestrator.plugin_registration_scope({}, false);
-    if (!orchestrator.register_plugin(instance))
-        throw std::runtime_error(std::string("Cannot register selector test provider: ") + state.id);
-    if (Steps::selector_step_is_registered(orchestrator, state.step)) {
-        raw_exclusive_group_def definition = raw_exclusive_group_def_init();
-        definition.exclusive_group = ServiceGroup;
-        definition.declaring_plugin_id = state.id;
-        definition.label = "Selector test provider";
-        definition.tooltip = "Choose the provider used by the selector test.";
-        if (orchestrator_register_exclusive_group(orchestrator.handle(), state.step, &definition) != 1)
-            throw std::runtime_error(std::string("Cannot register selector test group for: ") + state.id);
-    }
-}
-
 void ensure_service_plugins_registered()
 {
     Orchestrator &orchestrator = Orchestrator::instance();
@@ -273,32 +173,6 @@ private:
 };
 
 } // namespace
-
-namespace Slic3r::Test::Plugins {
-
-// Register permanent providers before option definitions are frozen, then toggle
-// their activation around startup. Throw on failure before Catch starts test cases.
-void activate_metadata_only_providers(Orchestrator &host, bool active);
-
-void activate_metadata_only_providers(Orchestrator &host, bool active)
-{
-    for (size_t i = 0; i < 2; ++i) {
-        ServicePluginState &state = g_metadata_only[i];
-        if (active) {
-            state.step = i == 0 ? host.register_step("slic3r.test.metadata_only", STEP_POST_SLICING)
-                                 : static_cast<slicing_step_t>(12004);
-            if (state.step == STEP_NONE)
-                throw std::runtime_error("Cannot register metadata-only test step.");
-            state.id = MetadataOnlyIds[i];
-            state.option_key = i == 0 ? "test_metadata_only_dynamic" : "test_metadata_only_private";
-            register_service_plugin(host, state);
-        }
-        if (!host.set_plugin_active(state.id, active))
-            throw std::runtime_error(std::string("Cannot change activation of metadata-only test provider: ") + state.id);
-    }
-}
-
-} // namespace Slic3r::Test::Plugins
 
 // Initialize one permanent C++ test plugin and require one attributed failure, with no exception escaping its C adapter.
 // Temporary activation is restored, and a rejected choice must keep its first explanation without duplicates.
@@ -1174,7 +1048,7 @@ TEST_CASE("Dynamic and private steps initialize and select providers without sch
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
-    const ServicePluginState &state = g_metadata_only[GENERATE(0u, 1u)];
+    const Test::Plugins::MetadataOnlyProvider state = Test::Plugins::metadata_only_provider(GENERATE(0u, 1u));
     const Plugin *plugin = host.get_plugin(state.id);
     REQUIRE(plugin != nullptr);
     CHECK(plugin->get_name() == state.id);

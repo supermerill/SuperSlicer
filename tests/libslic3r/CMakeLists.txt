@@ -5,8 +5,21 @@ add_executable(${_TEST_NAME}_tests
 	../../src/plugins_cpp/DenseInfill/DenseInfill.cpp
 	../../src/plugins_cpp/ExtraPerimeterOverhangWave/ExtraPerimeterOverhangWave.cpp
 	../../src/plugins_cpp/FlatAreaLayerHeight/FlatAreaLayerHeight.cpp
+	../../src/plugins_cpp/NozzleCleaning/NozzleCleaning.cpp
 	../../src/plugins_cpp/Polyholes/Polyholes.cpp
+	../plugins/gcode_test_helpers.cpp
+	../plugins/perimeter_test_helpers.cpp
 	../plugins/plugin_test_helpers.cpp
+	../plugins/support_pattern_c_fixture.c
+	# Test providers registered by plugin_test_helpers.cpp.
+	../plugins/test_gcode_exporter.cpp
+	../plugins/test_gcode_reader.cpp
+	../plugins/test_plugin_storage.cpp
+	../plugins/test_plugin_translation_catalogs.cpp
+	../plugins/test_seam_placer_fixed_direction.cpp
+	../plugins/test_support_pattern_service.cpp
+	../plugins/test_support_step.cpp
+	../plugins/test_support_toolpath_step.cpp
 	test_amf.cpp
     test_line.cpp
     test_point.cpp

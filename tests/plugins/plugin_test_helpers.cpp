@@ -191,9 +191,111 @@ namespace Slic3r::Test::Plugins {
 void run_pipeline_plugin(Orchestrator &host, Print &print, slicing_step_t step, Plugin &plugin, void *payload);
 // Fail with instructions if this process has disabled the linked provider for the DLL test.
 void require_linked_flat_area_layer_height();
+namespace {
+constexpr const char *MetadataOnlyIds[] = {"slic3r.test.metadata_only.dynamic", "slic3r.test.metadata_only.private"};
+ServicePluginState g_metadata_only[2];
+
+// Count descriptor reads and lend the test descriptor unless the probe requests null.
+const raw_plugin_descriptor *service_data(void *context)
+{
+    ServicePluginState &state = *static_cast<ServicePluginState *>(context);
+    ++state.descriptor_calls;
+    return state.null_descriptor ? nullptr : &state.descriptor;
+}
+
+// Register the requested setting or submit the probe's invalid selector rule.
+// The host copies metadata and records a refusal; the provider state stays borrowed.
+int32_t service_initialize(void *context)
+{
+    ServicePluginState &state = *static_cast<ServicePluginState *>(context);
+    if (state.reject_auto_during_initialize)
+        orchestrator_register_selector_auto_choice(Orchestrator::instance().handle(),
+            state.step, state.exclusive_group, nullptr, "organic", state.id);
+    if (state.option_key != nullptr) {
+        raw_config_option_def definition = raw_config_option_def_init();
+        definition.opt_key = state.option_key;
+        definition.type = RAW_CO_BOOL;
+        definition.container_type = RAW_CONTAINER_TYPE_PROJECT;
+        definition.option_preset_type = RAW_PRESET_TYPE_FFF_PRINT;
+        definition.printer_technology = RAW_PT_FFF;
+        definition.category = RAW_OPTION_CATEGORY_SLICING;
+        definition.invalidates_step = STEP_POST_SLICING;
+        definition.default_serialized_value = "0";
+        definition.label = "Metadata-only step option";
+        definition.full_label = definition.label;
+        definition.mode = RAW_CONFIG_OPTION_MODE_ADV_EXP | RAW_CONFIG_OPTION_MODE_SUSI;
+        if (orchestrator_create_option_def(Orchestrator::instance().handle(), &definition) != OPTION_DEF_ERROR_OK)
+            return PLUGIN_ERROR_GENERAL;
+    }
+    return PLUGIN_ERROR_OK;
+}
+} // namespace
+
+void prepare_service_data(ServicePluginState &state)
+{
+    state.descriptor = {sizeof(raw_plugin_descriptor), state.step, state.id, state.id,
+        "Test provider for selector metadata.", state.exclusive_group, state.priority,
+        state.group_priority, {state.dependencies.data(), uint32_t(state.dependencies.size())},
+        0, 0, nullptr, nullptr};
+}
+
+const plugin_vtable *service_vtable()
+{
+    static const plugin_vtable table = {
+        sizeof(plugin_vtable),
+        {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        &service_data,
+        &service_initialize,
+        nullptr
+    };
+    return &table;
+}
+
+void register_service_plugin(Orchestrator &orchestrator, ServicePluginState &state)
+{
+    if (orchestrator.get_plugin(state.id) != nullptr)
+        return;
+    prepare_service_data(state);
+    Orchestrator::PluginRegistrationScope scope = orchestrator.plugin_registration_scope({}, false);
+    if (!orchestrator.register_plugin({&state, service_vtable()}))
+        throw std::runtime_error(std::string("Cannot register selector test provider: ") + state.id);
+    if (Steps::selector_step_is_registered(orchestrator, state.step)) {
+        raw_exclusive_group_def definition = raw_exclusive_group_def_init();
+        definition.exclusive_group = ServiceGroup;
+        definition.declaring_plugin_id = state.id;
+        definition.label = "Selector test provider";
+        definition.tooltip = "Choose the provider used by the selector test.";
+        if (orchestrator_register_exclusive_group(orchestrator.handle(), state.step, &definition) != 1)
+            throw std::runtime_error(std::string("Cannot register selector test group for: ") + state.id);
+    }
+}
+
+MetadataOnlyProvider metadata_only_provider(size_t index)
+{
+    const ServicePluginState &state = g_metadata_only[index];
+    return {state.id, state.step, state.option_key};
+}
+
 // Register and activate the metadata providers before option initialization,
 // or deactivate them after it; failed registration or activation throws.
-void activate_metadata_only_providers(Orchestrator &host, bool active);
+static void activate_metadata_only_providers(Orchestrator &host, bool active)
+{
+    for (size_t i = 0; i < 2; ++i) {
+        ServicePluginState &state = g_metadata_only[i];
+        if (active) {
+            state.step = i == 0 ? host.register_step("slic3r.test.metadata_only", STEP_POST_SLICING)
+                                 : static_cast<slicing_step_t>(12004);
+            if (state.step == STEP_NONE)
+                throw std::runtime_error("Cannot register metadata-only test step.");
+            state.id = MetadataOnlyIds[i];
+            state.option_key = i == 0 ? "test_metadata_only_dynamic" : "test_metadata_only_private";
+            register_service_plugin(host, state);
+        }
+        if (!host.set_plugin_active(state.id, active))
+            throw std::runtime_error(std::string("Cannot change activation of metadata-only test provider: ") + state.id);
+    }
+}
+
 ScopedPrintRun::ScopedPrintRun(Orchestrator &host, Print &print)
     : m_scope(host.register_run(print, [&]() -> Orchestrator::RunContext & {
         if (Orchestrator::RunContext *existing = host.find_run_context(&print))

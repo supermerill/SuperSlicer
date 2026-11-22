@@ -5,6 +5,7 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 
@@ -33,6 +34,40 @@ struct orchestrator_handle;
 namespace Slic3r { struct PluginPackageLoadReport; }
 
 namespace Slic3r::Test::Plugins {
+
+// Shared selector probes lend this state to the host for their registered lifetime.
+inline constexpr const char *ServiceGroup = "slic3r.test.generic_service.provider";
+struct ServicePluginState
+{
+    const char *id = nullptr;
+    std::vector<const char *> dependencies;
+    slicing_step_t step = STEP_NONE;
+    int32_t priority = 0;
+    int32_t group_priority = 100;
+    const char *exclusive_group = ServiceGroup;
+    const char *option_key = nullptr;
+    bool reject_auto_during_initialize = false;
+    raw_plugin_descriptor descriptor = {};
+    unsigned descriptor_calls = 0;
+    bool null_descriptor = false;
+};
+
+// Populate the descriptor from test-owned values before registration, without allocation.
+void prepare_service_data(ServicePluginState &state);
+// Borrow the service callback table without changing state.
+const plugin_vtable *service_vtable();
+// Register a borrowed lifetime-stable provider and copy its selector text. Throw on failure.
+void register_service_plugin(Orchestrator &host, ServicePluginState &state);
+// Identity of a metadata-only provider. Its strings have process lifetime.
+struct MetadataOnlyProvider
+{
+    const char *id;
+    slicing_step_t step;
+    const char *option_key;
+};
+
+// Copy the provider's identity after shared startup (index 0 or 1).
+MetadataOnlyProvider metadata_only_provider(size_t index);
 
 class ScopedPrintRun
 {
