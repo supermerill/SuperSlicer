@@ -706,22 +706,44 @@ void run_surface_marker_monothread(const plugin_run_context *run_ctx,
     }
 }
 
+struct DensePostInfillWork;
+
+// Read the marked surface IDs and priorities from a borrowed island, checking cancellation during traversal.
+std::map<uint64_t, uint16_t> dense_priorities_for_island(
+    const LayerIsland &island, const PluginPropertyKey<SurfaceDenseInfillHint> &hint_property, PluginCall call);
+// Add borrowed region handles to the destination list in encounter order, ignoring duplicates.
+void append_destination_regions(DensePostInfillWork &work, const LayerRegionIsland &region_island, PluginCall call);
+// Return the only infill extruder shared by all collected regions, or EXTRUDER_ID_UNKNOWN if no valid common tool exists.
+extruder_index_t destination_infill_extruder_id(const DensePostInfillWork &work, uint32_t extruder_count, PluginCall call);
+// Copy dense children into temporary priority buckets and leave only normal infill in the borrowed root.
+// Return false without editing if no child matches a marked surface.
+bool extract_dense_children_from_root(storage_handle *storage, MutableExtrusionEntity root,
+    const std::map<uint64_t, uint16_t> &priorities, DensePostInfillWork &work, PluginCall call);
+// Find or create the destination region island and borrow its infill root.
+// Return without editing when the tool is unresolved or the host refuses the bucket.
+// Disable sorting on the root, then move each unsortable, non-reversible temporary group into the host tree in priority order.
+void publish_dense_children_by_priority(const run_ctx_post_infill_generation &ctx, storage_handle *storage,
+    const LayerIsland &island, DensePostInfillWork &work, uint32_t extruder_count, PluginCall call);
+// Reorder marked infill on one assigned layer using worker storage. Check cancellation before borrowing and editing the layer's trees.
+void process_post_infill_layer(uint32_t layer_idx, storage_handle *scratch_storage,
+    const run_ctx_post_infill_generation *ctx, const PluginPropertyKey<SurfaceDenseInfillHint> *hint_property, PluginCall call);
+
 std::map<uint64_t, uint16_t> dense_priorities_for_island(
     const LayerIsland &island,
     const PluginPropertyKey<SurfaceDenseInfillHint> &hint_property,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     std::map<uint64_t, uint16_t> out;
 
     for (uint32_t region_island_idx = 0; region_island_idx < island.region_island_count(); ++region_island_idx) {
         if ((region_island_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         const LayerRegionIsland region_island = island.region_island(region_island_idx);
         uint32_t surface_idx = 0;
         for (const Surface surface : region_island.fill_surfaces_collection()) {
             if ((surface_idx++ & 63u) == 0)
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
             const SurfaceDenseInfillHint *hint = hint_property.get(surface.properties());
             if (hint != nullptr)
                 out.emplace(surface.id(), hint->priority);
@@ -738,15 +760,15 @@ struct DensePostInfillWork
 
 void append_destination_regions(DensePostInfillWork &work,
                                 const LayerRegionIsland &region_island,
-                                const plugin_run_context *run_ctx)
+                                PluginCall call)
 {
     // The destination LayerRegionIsland must be compatible with every dense
     // subtree that will be moved into it. The step callback accepts a list of
     // LayerRegion handles, so this helper builds the union while keeping the
     // order deterministic for tests and debug output.
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     for (const LayerRegion region : region_island.regions()) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const layer_region_handle *handle = region.handle();
         if (std::find(work.destination_regions.begin(), work.destination_regions.end(), handle) ==
             work.destination_regions.end())
@@ -768,14 +790,14 @@ extruder_index_t normalized_infill_extruder(const int32_t one_based, uint32_t ex
 
 extruder_index_t destination_infill_extruder_id(const DensePostInfillWork &work,
                                                 uint32_t extruder_count,
-                                                const plugin_run_context *run_ctx)
+                                                PluginCall call)
 {
     // The generic data-tree API receives an explicit extruder id. Dense infill
     // moves internal-infill subtrees, so the destination group must resolve to
     // one unique infill_extruder across every region it collected.
     extruder_index_t destination_extruder_id = EXTRUDER_ID_UNKNOWN;
     for (const layer_region_handle *handle : work.destination_regions) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (handle == nullptr)
             return EXTRUDER_ID_UNKNOWN;
 
@@ -802,9 +824,9 @@ bool extract_dense_children_from_root(storage_handle *storage,
                                       MutableExtrusionEntity root,
                                       const std::map<uint64_t, uint16_t> &priorities,
                                       DensePostInfillWork &work,
-                                      const plugin_run_context *run_ctx)
+                                      PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (priorities.empty() || root.child_count() == 0)
         return false;
 
@@ -812,7 +834,7 @@ bool extract_dense_children_from_root(storage_handle *storage,
     std::map<uint16_t, std::vector<uint32_t>> dense_indices_by_priority;
     for (uint32_t child_idx = 0; child_idx < root.child_count(); ++child_idx) {
         if ((child_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         const ExtrusionEntity child = root.child(child_idx);
         const EPropertyInfill *infill = child.get(EPropertyInfill::key);
         if (infill == nullptr) {
@@ -836,9 +858,9 @@ bool extract_dense_children_from_root(storage_handle *storage,
     // while copying dense subtrees into the cross-region priority buckets.
     StoredExtrusionEntity original(storage, root.readonly());
     for (const auto &[priority, child_indices] : dense_indices_by_priority) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         for (uint32_t child_idx : child_indices) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             work.dense_children_by_priority[priority].emplace_back(storage, original.child(child_idx));
         }
     }
@@ -858,7 +880,7 @@ bool extract_dense_children_from_root(storage_handle *storage,
         root.clear_content();
         for (uint32_t child_idx : normal_children) {
             if ((child_idx & 63u) == 0)
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
             root.append_child_copy(original.child(child_idx));
         }
     }
@@ -871,15 +893,15 @@ void publish_dense_children_by_priority(const run_ctx_post_infill_generation &ct
                                         const LayerIsland &island,
                                         DensePostInfillWork &work,
                                         uint32_t extruder_count,
-                                        const plugin_run_context *run_ctx)
+                                        PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (work.dense_children_by_priority.empty() ||
         ctx.get_region_island_mutable_extrusion == nullptr)
         return;
 
     const extruder_index_t destination_extruder_id =
-        destination_infill_extruder_id(work, extruder_count, run_ctx);
+        destination_infill_extruder_id(work, extruder_count, call);
     if (destination_extruder_id == EXTRUDER_ID_UNKNOWN)
         return;
 
@@ -907,11 +929,11 @@ void publish_dense_children_by_priority(const run_ctx_post_infill_generation &ct
     // are appended their internal order must stay exactly as the surface pass
     // computed it: lower priority first, then higher priority.
     for (const auto &[priority, dense_children] : work.dense_children_by_priority) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         (void)priority;
         StoredExtrusionEntity group(storage);
         for (const StoredExtrusionEntity &child : dense_children) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             group.append_child_copy(child.readonly());
         }
         group.disable_sort();
@@ -924,30 +946,30 @@ void process_post_infill_layer(uint32_t layer_idx,
                                storage_handle *scratch_storage,
                                const run_ctx_post_infill_generation *ctx,
                                const PluginPropertyKey<SurfaceDenseInfillHint> *hint_property,
-                               const plugin_run_context *run_ctx)
+                               PluginCall call)
 {
     assert(ctx != nullptr);
     assert(hint_property != nullptr);
     assert(ctx->object != nullptr);
     assert(ctx->get_region_island_mutable_extrusion != nullptr);
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
 
     const Object object(ctx->object);
     const uint32_t extruder_count = Print(ctx->print).config().get(k_nozzle_diameter_key).size();
     const Layer layer = object.layer(layer_idx);
     for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
         if ((island_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         const LayerIsland island = layer.island(island_idx);
         const std::map<uint64_t, uint16_t> priorities =
-            dense_priorities_for_island(island, *hint_property, run_ctx);
+            dense_priorities_for_island(island, *hint_property, call);
         if (priorities.empty())
             continue;
 
         DensePostInfillWork work;
         for (uint32_t region_island_idx = 0; region_island_idx < island.region_island_count(); ++region_island_idx) {
             if ((region_island_idx & 63u) == 0)
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
             const LayerRegionIsland region_island = island.region_island(region_island_idx);
             if (!region_island.has_extrusion(RAW_EXTRUSION_ROLE_INTERNAL_INFILL))
                 continue;
@@ -963,10 +985,10 @@ void process_post_infill_layer(uint32_t layer_idx,
                     MutableExtrusionEntity(root_handle),
                     priorities,
                     work,
-                    run_ctx))
-                append_destination_regions(work, region_island, run_ctx);
+                    call))
+                append_destination_regions(work, region_island, call);
         }
-        publish_dense_children_by_priority(*ctx, scratch_storage, island, work, extruder_count, run_ctx);
+        publish_dense_children_by_priority(*ctx, scratch_storage, island, work, extruder_count, call);
     }
 }
 
@@ -1076,7 +1098,7 @@ DenseInfillPostInfillOrder &DenseInfillPostInfillOrder::instance(orchestrator_ha
 }
 
 DenseInfillPostInfillOrder::DenseInfillPostInfillOrder(orchestrator_handle *orch) :
-    PluginBase(orch),
+    PluginPipeline(orch),
     m_hint_property(PluginPropertyKey<SurfaceDenseInfillHint>::register_dynamic(
         orch, DENSE_INFILL_HINT_PROPERTY_NAME, DENSE_INFILL_HINT_PROPERTY_VERSION))
 {
@@ -1091,38 +1113,28 @@ const char *DenseInfillPostInfillOrder::description_impl() const noexcept
 slicing_step_t DenseInfillPostInfillOrder::step_impl() const noexcept { return STEP_POST_INFILL; }
 const char *const *DenseInfillPostInfillOrder::dependencies_impl() const noexcept { return k_order_dependencies; }
 int32_t DenseInfillPostInfillOrder::priority_impl() const noexcept { return 10; }
-const char *DenseInfillPostInfillOrder::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> DenseInfillPostInfillOrder::pipeline_setup(
+    PluginCall call, pipeline_post_infill_payload &payload) const
 {
-    return "Ordering dense infill: %u / %u layers";
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Ordering dense infill: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
+    }
+    return progress;
 }
 
-void DenseInfillPostInfillOrder::setup_run_impl(const plugin_run_context *run_ctx) const
+void DenseInfillPostInfillOrder::pipeline_run(
+    PluginCall call, pipeline_post_infill_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_infill_generation *ctx = plugin_ctx_as_post_infill_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-    progress().add_max(Object(ctx->object).layer_count());
-}
-
-void DenseInfillPostInfillOrder::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_infill_generation *ctx = plugin_ctx_as_post_infill_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || ctx->print == nullptr ||
-        ctx->get_region_island_mutable_extrusion == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    parallel_for_storage_with_progress(
-        0,
-        object.layer_count(),
-        run_ctx,
-        &progress(),
-        process_post_infill_layer,
-        ctx,
-        &m_hint_property,
-        run_ctx);
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_post_infill_generation &ctx = payload.objects[index];
+        worker.parallel_for(0, Object(ctx.object).layer_count(), [&](PluginCall layer_call, uint32_t layer, storage_handle *scratch) {
+            process_post_infill_layer(layer, scratch, &ctx, &m_hint_property, layer_call);
+            progress.increment();
+        });
+    });
 }
 
 void register_dense_infill_plugins(orchestrator_handle *orch)

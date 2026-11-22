@@ -1033,7 +1033,7 @@ TEST_CASE("Real bridge patterns generate and finalize the new peripheral rows","
         Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells",
             "infill.generator.default","rectilinear","monotonic","infill.post_process.full_fill_volume","infill.post_process.gap_fill"});
         Steps::StepGenerateInfill::run_step(Orchestrator::instance(),fixture.prepared.print);
-        Steps::StepPostInfillGeneration::run_step(Orchestrator::instance(),fixture.prepared.print);
+        Test::Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, Orchestrator::instance(), fixture.prepared.print);
         size_t peripheral=0;
         for (const LayerRegionIsland &region : fixture.island().regions_islands()) if (region.has_extrusion(LayerRegionIsland::INFILLS))
             visit_leaves(region.extrusion(LayerRegionIsland::INFILLS),[&](const ExtrusionEntity &leaf,const ExtrusionAttributes &attributes) {
@@ -1204,7 +1204,7 @@ TEST_CASE("Prepared bridge recipes generate actual parallel rectilinear and mono
         Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells",
             "infill.generator.default","rectilinear","monotonic","infill.post_process.full_fill_volume","infill.post_process.gap_fill"});
         Steps::StepGenerateInfill::run_step(Orchestrator::instance(),fixture.prepared.print);
-        Steps::StepPostInfillGeneration::run_step(Orchestrator::instance(),fixture.prepared.print);
+        Test::Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, Orchestrator::instance(), fixture.prepared.print);
         size_t strands=0;
         for (const LayerRegionIsland &region : fixture.island().regions_islands())
             if (region.has_extrusion(LayerRegionIsland::INFILLS))

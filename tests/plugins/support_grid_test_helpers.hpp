@@ -133,7 +133,7 @@ inline void prefix(Print &print)
     Steps::StepGenerateInfill::prepare(print);
     Steps::StepGenerateInfill::run_step(host, print);
     Steps::StepPostInfillGeneration::prepare(print);
-    Steps::StepPostInfillGeneration::run_step(host, print);
+    Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, host, print);
 }
 // Run the registered support families under their real editing step and restore idle access even if generation fails.
 inline void family(Print &print)

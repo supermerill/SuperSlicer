@@ -21,6 +21,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_pre_perimeter.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
@@ -78,6 +79,7 @@ struct RecordingPluginState
     bool saw_mutable_extrusion = false;
     bool saw_post_infill_region_island = false;
     bool created_empty_gap_fill_root = false;
+    size_t post_infill_initial_region_count = 0;
     bool changed_fill_areas = false;
     bool rejected_perimeter_bucket = false;
     int32_t group_priority = 100;
@@ -132,6 +134,55 @@ RecordingPluginState g_post_infill_first = {"test.post_infill.first", STEP_POST_
 RecordingPluginState g_post_infill_second = {"test.post_infill.second", STEP_POST_INFILL, 20};
 RecordingPluginState g_post_infill_inactive = {"test.post_infill.inactive", STEP_POST_INFILL, 0};
 RecordingPluginState g_post_infill_mutator = {"test.post_infill.mutator", STEP_POST_INFILL, 0};
+
+// Create an empty group before the legacy mutator, or observe the result after it.
+class PostInfillProbe final : public slic3r_api::PluginPipeline<pipeline_post_infill_payload, slic3r_api::EmptySession>
+{
+public:
+    // Bind an observer on one side of the legacy mutator's priority zero.
+    PostInfillProbe(orchestrator_handle *host, bool writer) : PluginPipeline(host), m_writer(writer) {}
+    mutable bool saw_expected_state = false;
+    mutable raw_pipeline_status status = RAW_PIPELINE_CANCELLED;
+private:
+    // Identify the two probes independently.
+    const char *id_impl() const noexcept override { return m_writer ? "test.post_infill.pipeline_writer" : "test.post_infill.pipeline_reader"; }
+    // Place the writer before the legacy mutator, and the reader after it.
+    int32_t priority_impl() const noexcept override { return m_writer ? -10 : 10; }
+    // Dispatch through the post-infill runner.
+    slicing_step_t step_impl() const noexcept override { return STEP_POST_INFILL; }
+    // The probes do not require any plugin to register.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Open a session without retaining scene handles.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, pipeline_post_infill_payload &) const override
+    { return std::make_unique<slic3r_api::EmptySession>(); }
+    // Exercise the borrowed worker callback and check cleanup across both dispatch paths.
+    void pipeline_run(slic3r_api::PluginCall call, pipeline_post_infill_payload &payload, slic3r_api::EmptySession &) const override
+    {
+        if (payload.count != 1)
+            throw std::runtime_error("Expected one post-infill object");
+        call.parallel_for(0, payload.count, [&](slic3r_api::PluginCall worker, uint32_t i, storage_handle *) {
+            const run_ctx_post_infill_generation &ctx = payload.objects[i];
+            PrintObject &object = *const_cast<PrintObject *>(reinterpret_cast<const PrintObject *>(ctx.object));
+            LayerSliceIsland &island = object.layer(0).island(0);
+            if (m_writer) {
+                LayerRegionIsland &empty = island.get_or_add_region_island(island.regions(), 1);
+                saw_expected_state =
+                    ctx.get_region_island_mutable_extrusion(reinterpret_cast<const layer_region_island_handle *>(&empty),
+                                                           RAW_EXTRUSION_ROLE_GAP_FILL) != nullptr;
+                worker.progress(0.5, "Post-infill pipeline probe");
+            } else {
+                saw_expected_state =
+                    g_post_infill_mutator.saw_mutable_extrusion && island.regions_islands().size() == 1 &&
+                    island.regions_islands().front().extrusion_buckets().count(LayerRegionIsland::GAP_FILLS) == 0;
+            }
+        });
+    }
+    // Retain the outcome, not the payload or session.
+    void pipeline_finalize(slic3r_api::PluginCall, pipeline_post_infill_payload &, slic3r_api::EmptySession &,
+                           raw_pipeline_status outcome) const override
+    { status = outcome; }
+    const bool m_writer;
+};
 
 RecordingPluginState *const g_recording_plugins[] = {
     &g_pre_first,
@@ -257,6 +308,8 @@ void mutate_post_infill_outputs(RecordingPluginState &state, const plugin_run_co
             const layer_island_handle *island = layer_get_island(layer, island_idx);
 
             std::vector<const layer_region_handle *> region_handles;
+            if (layer_idx == 0 && island_idx == 0)
+                state.post_infill_initial_region_count = layer_island_count_region_island(island);
             const uint32_t region_count = layer_island_count_region(island);
             region_handles.reserve(region_count);
             for (uint32_t region_idx = 0; region_idx < region_count; ++region_idx) {
@@ -637,7 +690,7 @@ void run_and_check_object_step(slicing_step_t step,
     ScopedRecordingEvents event_scope(events);
     ScopedActivePlugins active_scope({second_plugin_id, first_plugin_id});
 
-    run_step(Orchestrator::instance(), prepared.print);
+    Test::Plugins::run_print_step(run_step, Orchestrator::instance(), prepared.print);
 
     require_no_event_for_plugin(events, inactive_plugin_id);
     require_setup_counts(events, 2);
@@ -859,6 +912,14 @@ TEST_CASE("Post-infill step exposes mutable infill outputs", "[plugins][infill][
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     register_recording_plugins();
+    Orchestrator &host = Orchestrator::instance();
+    static PostInfillProbe writer(host.handle(), true), reader(host.handle(), false);
+    static const bool registered = host.register_plugin(writer.c_instance()) && host.register_plugin(reader.c_instance());
+    REQUIRE(registered);
+    for (PostInfillProbe *probe : {&writer, &reader}) {
+        probe->saw_expected_state = false;
+        probe->status = RAW_PIPELINE_CANCELLED;
+    }
 
     PreparedPerimeterPrint prepared;
     const DynamicPrintConfig config = perimeter_config({});
@@ -894,20 +955,68 @@ TEST_CASE("Post-infill step exposes mutable infill outputs", "[plugins][infill][
     g_post_infill_mutator.saw_mutable_extrusion = false;
     g_post_infill_mutator.saw_post_infill_region_island = false;
     g_post_infill_mutator.created_empty_gap_fill_root = false;
+    g_post_infill_mutator.post_infill_initial_region_count = 0;
     g_post_infill_mutator.rejected_perimeter_bucket = false;
+    bool saw_progress = false;
+    std::vector<int> completion_percentages;
+    prepared.print.pipeline_progress().initialize({{STEP_POST_INFILL,
+        {"test.post_infill.pipeline_writer", g_post_infill_mutator.id, "test.post_infill.pipeline_reader"}}});
+    prepared.print.pipeline_progress().begin_step(STEP_POST_INFILL, "Post-infill");
+    prepared.print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text == "Post-infill pipeline probe" && status.percent == 50)
+            saw_progress = true;
+        if ((status.flags & PrintBase::SlicingStatus::MAIN_STATE) && status.percent > 0 &&
+            status.main_text.empty()) {
+            completion_percentages.push_back(status.percent);
+            // Cleanup must already be visible before the next provider runs.
+            CHECK(island.regions_islands().size() == 1);
+            CHECK(region_island.extrusion_buckets().count(LayerRegionIsland::GAP_FILLS) == 0);
+        }
+    });
     {
-        ScopedActivePlugins active_scope({g_post_infill_mutator.id});
-        Steps::StepPostInfillGeneration::run_step(Orchestrator::instance(), prepared.print);
+        ScopedActivePlugins active_scope({"test.post_infill.pipeline_writer", g_post_infill_mutator.id,
+                                         "test.post_infill.pipeline_reader"});
+        Test::Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, host, prepared.print);
     }
     g_post_infill_mutator.mutate_post_infill_outputs = false;
 
     CHECK(g_post_infill_mutator.saw_mutable_extrusion);
     CHECK(g_post_infill_mutator.saw_post_infill_region_island);
     CHECK(g_post_infill_mutator.created_empty_gap_fill_root);
+    CHECK(g_post_infill_mutator.post_infill_initial_region_count == 1);
     CHECK(g_post_infill_mutator.rejected_perimeter_bucket);
+    CHECK(saw_progress);
+    CHECK(completion_percentages == std::vector<int>{33, 66, 100});
+    CHECK_NOTHROW(prepared.print.pipeline_progress().verify_step_complete(STEP_POST_INFILL));
+    CHECK(writer.status == RAW_PIPELINE_SUCCESS);
+    CHECK(writer.saw_expected_state);
+    CHECK(reader.status == RAW_PIPELINE_SUCCESS);
+    CHECK(reader.saw_expected_state);
     CHECK(region_island.extrusion(LayerRegionIsland::INFILLS).is_continuous());
     CHECK_FALSE(region_island.has_extrusion(LayerRegionIsland::GAP_FILLS));
     CHECK_FALSE(region_island.extrusion(LayerRegionIsland::PERIMETERS).is_continuous());
+}
+
+// Check that the built-in providers publish all pipeline callbacks and no legacy lifecycle.
+TEST_CASE("Built-in post-infill providers use the pipeline lifecycle", "[plugins][infill][steps]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    for (const char *id : {"infill.post_process.gap_fill", "infill.post_process.full_fill_volume",
+                           "support.demand.bridge_infill_removal"}) {
+        CAPTURE(id);
+        Plugin *plugin = host.get_plugin(id);
+        REQUIRE(plugin != nullptr);
+        REQUIRE(plugin->validate_pipeline_interface() == nullptr);
+        CHECK(plugin->get_step() == STEP_POST_INFILL);
+        CHECK_FALSE(plugin->has_legacy_lifecycle());
+        CHECK_FALSE(plugin->has_clear());
+        const raw_pipeline_interface *table = plugin->pipeline_interface();
+        REQUIRE(table != nullptr);
+        CHECK(table->setup != nullptr);
+        CHECK(table->run != nullptr);
+        CHECK(table->finalize != nullptr);
+    }
 }
 
 TEST_CASE("Explicit exclusive groups select one object-step plugin", "[plugins][perimeter][steps]")

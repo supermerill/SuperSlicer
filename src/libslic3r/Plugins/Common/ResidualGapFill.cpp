@@ -40,6 +40,9 @@ StoredPolygonCollection coverage(storage_handle *, const std::vector<Path> &, fl
 // Open residuals, check cancellation before area filtering, and move generated paths into storage.
 // Optional extension stays inside the first allowed bound crossing the component; insertion failure throws.
 StoredExtrusionEntity generate(storage_handle *, const ExPolygonCollection &, const ExPolygonCollection &,
+    const c_flow &, const Limits &, raw_extrusion_role, CancellationToken);
+// Adapt cancellation from a legacy callback to the shared generator.
+StoredExtrusionEntity generate(storage_handle *, const ExPolygonCollection &, const ExPolygonCollection &,
     const c_flow &, const Limits &, raw_extrusion_role, const plugin_run_context *);
 // Move existing content and its properties into an ordered leaf; invalid insertion throws.
 MutableExtrusionEntity ordered_boundary(MutableExtrusionEntity tree);
@@ -99,7 +102,7 @@ StoredPolygonCollection coverage(storage_handle *storage, const std::vector<Path
 
 StoredExtrusionEntity generate(storage_handle *storage, const ExPolygonCollection &residual,
     const ExPolygonCollection &allowed, const c_flow &flow, const Limits &limits,
-    raw_extrusion_role role, const plugin_run_context *run_ctx)
+    raw_extrusion_role role, CancellationToken cancel)
 {
     const WidthRange range = width_range(flow, limits);
     StoredExtrusionEntity output(storage);
@@ -111,7 +114,7 @@ StoredExtrusionEntity generate(storage_handle *storage, const ExPolygonCollectio
     StoredExPolygonCollection areas = clipper_intersection(clip(opened), clip(allowed)).to_expolygon_collection();
     areas.ensure_valid(limits.resolution);
     for (const ExPolygon area : areas) {
-        throw_if_cancelled(run_ctx);
+        cancel.throw_if_cancelled();
         if (unscaled(unscaled(area.area())) <= limits.min_area)
             continue;
         MedialAxisExtrusionFactory factory(role, flow);
@@ -135,6 +138,13 @@ StoredExtrusionEntity generate(storage_handle *storage, const ExPolygonCollectio
             throw std::runtime_error("Cannot collect residual gap fill");
     }
     return output;
+}
+
+StoredExtrusionEntity generate(storage_handle *storage, const ExPolygonCollection &residual,
+    const ExPolygonCollection &allowed, const c_flow &flow, const Limits &limits,
+    raw_extrusion_role role, const plugin_run_context *run_ctx)
+{
+    return generate(storage, residual, allowed, flow, limits, role, CancellationToken(run_ctx));
 }
 
 WidthRange width_range(const c_flow &flow, const Limits &limits)

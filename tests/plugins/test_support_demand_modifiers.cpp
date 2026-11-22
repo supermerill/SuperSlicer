@@ -8,6 +8,7 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/internal/LayerIslandAccess.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
 #include "libslic3r/Plugins/Support/Common/SupportBridgeStrokes.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
@@ -580,7 +581,7 @@ ThinStrip run_with_thin_strip(const Scene &scene, const double strip_width_in_li
     demand = union_ex(demand);
 
     Steps::StepPostInfillGeneration::prepare(print);
-    Steps::StepPostInfillGeneration::run_step(host, print);
+    Test::Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, host, print);
 
     result.added_mm2 = unscaled(unscaled(area(added)));
     result.kept_mm2 = unscaled(unscaled(area(intersection_ex(bridge_island->support_demand(), added))));
@@ -1347,6 +1348,45 @@ TEST_CASE("SupportDemandBridgeInfillRemoval removes a thin demand that touches t
     REQUIRE(strip.gap <= contact_tolerance);
     REQUIRE(strip.added_mm2 > 1.);
     CHECK(strip.kept_mm2 <= 0.1 * strip.added_mm2);
+}
+
+// Measure the enabled object's layer work while a disabled object also participates in the batch.
+TEST_CASE("SupportDemandBridgeInfillRemoval counts only enabled layers in a two-object batch",
+          "[plugins][support-demand]")
+{
+    DynamicPrintConfig config = Test::SupportGrid::config();
+    config.set_deserialize_strict("dont_support_bridges", "0");
+    Print print;
+    Model model;
+    Test::init_print({make_cube(8., 8., 3.), make_cube(8., 8., 4.)}, print, model, config);
+    model.objects()[0].config.set_deserialize_strict("dont_support_bridges", "1");
+    print.apply(model, config);
+    Orchestrator &host = Orchestrator::instance();
+    run_until_support_demand_input(host, print);
+    REQUIRE(print.objects().size() == 2);
+    const PrintObject &enabled = print.object(0);
+    REQUIRE(enabled.layer_count() > 1);
+    REQUIRE(enabled.config().option<ConfigOptionBool>("dont_support_bridges")->value);
+    REQUIRE_FALSE(print.object(1).config().option<ConfigOptionBool>("dont_support_bridges")->value);
+
+    const std::string count = std::to_string(enabled.layer_count() - 1);
+    const std::string prefix = "Support demand bridge infill removal: ";
+    std::string last_message;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text.rfind(prefix, 0) == 0)
+            last_message = status.main_text;
+    });
+    const object_handle *objects[] = {reinterpret_cast<const object_handle *>(&enabled),
+                                      reinterpret_cast<const object_handle *>(&print.object(1))};
+    const run_ctx_post_infill_generation records[] = {
+        {reinterpret_cast<const print_handle *>(&print), objects[0], nullptr},
+        {reinterpret_cast<const print_handle *>(&print), objects[1], nullptr}};
+    pipeline_post_infill_payload payload{2, records};
+    Plugin *provider = host.get_plugin("support.demand.bridge_infill_removal");
+    REQUIRE(provider != nullptr);
+    Test::Plugins::run_pipeline_plugin(host, print, STEP_POST_INFILL, *provider, &payload);
+    CHECK(last_message == prefix + count + " / " + count + " layers");
+    print.set_status_silent();
 }
 
 TEST_CASE("SupportDemandBridgeInfillRemoval leaves the demand unchanged without dont_support_bridges", "[plugins][support-demand]")

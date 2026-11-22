@@ -3,15 +3,15 @@
 // A plugin borrows the mutable extrusion root of an infill-owned bucket of a region island and appends its
 // generated subtrees to it. The callback may create the root, so it can throw (bad_alloc): it is noexcept,
 // hands a failure to Detail::contain_callback_failure() (which stops the step) and returns NULL. Once a
-// stop is requested it returns NULL at once. After the plugins finish, empty roots are removed.
+// stop is requested it returns NULL at once. After each plugin finishes, empty roots are removed before its progress is completed.
 
 /* StepSelectorTraits.hpp defines the selector metadata this module registers with Orchestrator, the plugin manager.
    Call graph:
      register_selector_traits
        Orchestrator::register_builtin_step_selector
      run_step
-       Detail::run_object_step_plugin
-       remove_empty_region_islands
+       Detail::run_pipeline_plugin or Detail::run_object_step_plugin
+       remove_empty_region_islands before completing each provider
    Plugins edit infill extrusion roots through the callback described above; empty results are removed afterward. */
 #include "StepPostInfillGeneration.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
@@ -154,25 +154,25 @@ void run_step(Orchestrator &orchestrator, Print &print)
     // They all receive the same object-level payload and run in priority order.
     std::vector<Plugin *> plugins =
         selected_or_active_plugins_for_step(orchestrator, STEP_POST_INFILL, &print.full_print_config());
+    std::vector<run_ctx_post_infill_generation> objects;
+    objects.reserve(print.objects().size());
+    for (const PrintObject &object : print.objects())
+        objects.push_back({reinterpret_cast<const print_handle *>(&print),
+                           reinterpret_cast<const object_handle *>(&object), &get_region_island_mutable_extrusion_callback});
+    const auto after_run = [&print] { remove_empty_region_islands(print); };
     for (Plugin *plugin : plugins) {
         if (plugin == nullptr)
             continue;
 
-        Detail::run_object_step_plugin(
-            orchestrator,
-            print,
-            STEP_POST_INFILL,
-            *plugin,
-            print.objects().size(),
-            [&print](const size_t object_idx) {
-            run_ctx_post_infill_generation context = {};
-            context.print = reinterpret_cast<const print_handle *>(&print);
-            context.object = reinterpret_cast<const object_handle *>(&print.object(object_idx));
-            context.get_region_island_mutable_extrusion = &get_region_island_mutable_extrusion_callback;
-            return context;
-        });
-        remove_empty_region_islands(print);
-        print.pipeline_progress().complete_plugin(STEP_POST_INFILL, plugin->get_id());
+        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
+            pipeline_post_infill_payload payload{uint32_t(objects.size()), objects.data()};
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_POST_INFILL, *plugin, *table, &payload, after_run);
+        } else {
+            Detail::run_object_step_plugin(orchestrator, print, STEP_POST_INFILL, *plugin, objects.size(),
+                [&objects](size_t object_idx) { return objects[object_idx]; });
+            remove_empty_region_islands(print);
+            print.pipeline_progress().complete_plugin(STEP_POST_INFILL, plugin->get_id());
+        }
     }
 }
 

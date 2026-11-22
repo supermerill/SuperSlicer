@@ -1,6 +1,9 @@
 {
   "format_version": 1,
   "versions": {
+    "1.0.3": [
+      "Order generated dense infill in a pipeline session. This package requires a host that executes STEP_POST_INFILL with the pipeline runner and supports the post-infill 1.1 payload."
+    ],
     "1.0.2": [
       "Declare dependencies between surface marking, recipe modification and dense infill ordering."
     ],

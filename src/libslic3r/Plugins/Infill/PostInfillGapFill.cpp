@@ -26,7 +26,7 @@
    by the SDK medial-axis factory. Regional clips apply activation and thresholds
    even when several modifier regions share one surface subtree.
 
-       run_impl -> fill_layer: independent layer trees and scratch storage
+       pipeline_run -> fill_layer: independent layer trees and scratch storage
            fill_region -> fill_surface: recover the stamped source and recipe
                GapFill::collect_paths / coverage: measure paths before insertion
                GapFill::generate: open residuals and build variable-width paths
@@ -63,12 +63,12 @@ const char *activation_key(raw_surface_type type);
 c_flow recipe_flow(const EPropertyInfill &recipe, const LayerRegion &region);
 // Complete one stamped subtree, keeping its recipe on the direct bucket child.
 void fill_surface(storage_handle *, MutableExtrusionEntity, const Surface &, const LayerIsland &,
-    const RegionSettings &, const LayerRegion &, coord_t, const plugin_run_context *);
+    const RegionSettings &, const LayerRegion &, coord_t, PluginCall);
 // Resolve regional clips once, then borrow the bucket even when it has no geometry.
 void fill_region(storage_handle *, const run_ctx_post_infill_generation &, const LayerIsland &,
-    const LayerRegionIsland &, coord_t, const plugin_run_context *);
+    const LayerRegionIsland &, coord_t, PluginCall);
 // Parallel worker: layers own disjoint extrusion trees and temporary storage.
-void fill_layer(uint32_t, storage_handle *, const run_ctx_post_infill_generation *, const plugin_run_context *);
+void fill_layer(uint32_t, storage_handle *, const run_ctx_post_infill_generation *, PluginCall);
 
 // Apply the recipe multiplier exactly once, only to newly generated attributes.
 class MultiplyFlowVisitor : public ExtrusionTreeVisitor<>
@@ -121,7 +121,7 @@ c_flow recipe_flow(const EPropertyInfill &recipe, const LayerRegion &region)
 
 void fill_surface(storage_handle *storage, MutableExtrusionEntity tree, const Surface &surface,
     const LayerIsland &island, const RegionSettings &settings, const LayerRegion &region,
-    coord_t resolution, const plugin_run_context *run_ctx)
+    coord_t resolution, PluginCall call)
 {
     const EPropertyInfill recipe = *tree.get(EPropertyInfill::key);
     const char *key = activation_key(recipe.surface_type());
@@ -156,7 +156,7 @@ void fill_surface(storage_handle *storage, MutableExtrusionEntity tree, const Su
             return entry.first.get_effective_value(base, name);
         }, unscaled(flow.width), resolution);
         StoredExtrusionEntity gaps = GapFill::generate(storage, remaining, allowed, flow,
-            limits, RAW_EXTRUSION_ROLE_GAP_FILL, run_ctx);
+            limits, RAW_EXTRUSION_ROLE_GAP_FILL, CancellationToken(call));
         if (!gaps.readonly().empty() && additions.append_child_move(gaps.mutable_view()) == EXTRUSION_INDEX_INVALID)
             throw std::runtime_error("Cannot stage infill gap fill");
     }
@@ -176,7 +176,7 @@ void fill_surface(storage_handle *storage, MutableExtrusionEntity tree, const Su
 
 void fill_region(storage_handle *storage, const run_ctx_post_infill_generation &ctx,
     const LayerIsland &island, const LayerRegionIsland &region, coord_t resolution,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     if (region.region_count() == 0 || region.fill_surface_count() == 0)
         return;
@@ -199,28 +199,28 @@ void fill_region(storage_handle *storage, const run_ctx_post_infill_generation &
     if (!root.valid())
         return;
     for (uint32_t c = 0; c < root.child_count(); ++c) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         MutableExtrusionEntity tree = root.child_mutable(c);
         const EPropertyInfill *recipe = tree.get(EPropertyInfill::key);
         if (!recipe || !activation_key(recipe->surface_type()))
             continue;
         const auto source = sources.find(recipe->surface_id());
         if (source != sources.end())
-            fill_surface(storage, tree, source->second, island, settings, region.region(0), resolution, run_ctx);
+            fill_surface(storage, tree, source->second, island, settings, region.region(0), resolution, call);
     }
 }
 
 void fill_layer(uint32_t idx, storage_handle *storage, const run_ctx_post_infill_generation *ctx,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
     const Layer layer = Object(ctx->object).layer(idx);
     const coord_t resolution = std::max<coord_t>(SCALED_EPSILON,
         scale_i(Print(ctx->print).config().get("resolution").get_float()));
     for (uint32_t i = 0; i < layer.island_count(); ++i) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const LayerIsland island = layer.island(i);
         for (uint32_t r = 0; r < island.region_island_count(); ++r)
-            fill_region(storage, *ctx, island, island.region_island(r), resolution, run_ctx);
+            fill_region(storage, *ctx, island, island.region_island(r), resolution, call);
     }
 }
 
@@ -247,13 +247,19 @@ int32_t PostInfillGapFill::used_config_keys(raw_used_config_key *keys) const noe
     return int32_t(std::size(k_used_keys));
 }
 
-void PostInfillGapFill::run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<EmptySession> PostInfillGapFill::pipeline_setup(PluginCall, pipeline_post_infill_payload &) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_infill_generation *ctx = plugin_ctx_as_post_infill_generation(run_ctx);
-    if (!ctx || !ctx->object || !ctx->print || !ctx->get_region_island_mutable_extrusion)
-        return;
-    parallel_for_storage_with_progress(0, Object(ctx->object).layer_count(), run_ctx, nullptr, fill_layer, ctx, run_ctx);
+    return std::make_unique<EmptySession>();
+}
+
+void PostInfillGapFill::pipeline_run(PluginCall call, pipeline_post_infill_payload &payload, EmptySession &) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_post_infill_generation &ctx = payload.objects[index];
+        worker.parallel_for(0, Object(ctx.object).layer_count(), [&](PluginCall layer_call, uint32_t layer, storage_handle *scratch) {
+            fill_layer(layer, scratch, &ctx, layer_call);
+        });
+    });
 }
 
 void register_post_infill_gap_fill_plugin(orchestrator_handle *orch)

@@ -117,7 +117,7 @@ struct GapFixture {
         ActiveGapPlugins active({k_gap});
         if (correct_volume)
             REQUIRE(Orchestrator::instance().set_plugin_active("infill.post_process.full_fill_volume", true));
-        Steps::StepPostInfillGeneration::run_step(Orchestrator::instance(), prepared.print);
+        Test::Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, Orchestrator::instance(), prepared.print);
     }
 };
 
@@ -268,7 +268,7 @@ TEST_CASE("Full fill correction measures the pattern and its added gaps together
     const double ratio = std::max(.8, std::min(1.3, target / before));
     const double old_volume = inherited_volume(completed.child(0));
     ActiveGapPlugins active({"infill.post_process.full_fill_volume"});
-    Steps::StepPostInfillGeneration::run_step(Orchestrator::instance(), f.prepared.print);
+    Test::Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, Orchestrator::instance(), f.prepared.print);
     CHECK(inherited_volume(completed) == Approx(before * ratio).epsilon(1e-6));
     CHECK(inherited_volume(completed.child(0)) == Approx(old_volume * ratio).epsilon(1e-6));
 }

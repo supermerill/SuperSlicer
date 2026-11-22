@@ -79,10 +79,10 @@ enforced area under a bridge line loses its demand too (known limit of this vers
 
 The normal call flow is:
 
-    SupportDemandBridgeInfillRemoval::setup_run_impl()
+    SupportDemandBridgeInfillRemoval::pipeline_setup()
     `-- reserve progress for the object layers after layer zero
 
-    SupportDemandBridgeInfillRemoval::run_impl()
+    SupportDemandBridgeInfillRemoval::pipeline_run()
     `-- dont_support_bridges disabled?
         |-- yes: leave support demand unchanged
         `-- no: one parallel job per object layer after the first
@@ -182,7 +182,7 @@ ClipperOperand bridge_infill_strokes(storage_handle *storage,
 }
 
 // Subtract the bridge strokes of the island from its demand, then the leftovers along them, and publish the result.
-void remove_bridged_infill_from_island_demand(const plugin_run_context *run_ctx,
+void remove_bridged_infill_from_island_demand(PluginCall call,
                                               storage_handle *storage,
                                               const Layer &lower_layer,
                                               const LayerIsland &island,
@@ -201,13 +201,13 @@ void remove_bridged_infill_from_island_demand(const plugin_run_context *run_ctx,
     ClipperOperand remaining = clipper_diff_with_safety_offset(clipper(existing), strokes);
     Common::remove_leftovers_along_strokes(clipper, strokes, line_width, remaining);
     StoredExPolygonCollection cleaned_demand = remaining.to_expolygon_collection();
-    expolygons_move(support_demand_get_island_mutable(run_ctx, island.handle()), cleaned_demand.mutable_handle());
+    expolygons_move(support_demand_get_island_mutable_v2(call.context(), island.handle()), cleaned_demand.mutable_handle());
 }
 
 // One parallel job: the islands of one object layer. The scratch storage holds the temporary geometry of the job; the new demand is moved into the islands.
 void remove_bridged_infill_from_layer(uint32_t layer_idx,
                                       storage_handle *scratch_storage,
-                                      const plugin_run_context *run_ctx,
+                                      PluginCall call,
                                       const Object *object)
 {
     ClipperContext clipper(scratch_storage);
@@ -215,8 +215,8 @@ void remove_bridged_infill_from_layer(uint32_t layer_idx,
     const Layer layer = object->layer(layer_idx);
     const Layer lower_layer = object->layer(layer_idx - 1);
     for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
-        throw_if_cancelled(run_ctx);
-        remove_bridged_infill_from_island_demand(run_ctx, scratch_storage, lower_layer, layer.island(island_idx), clipper,
+        call.throw_if_cancelled();
+        remove_bridged_infill_from_island_demand(call, scratch_storage, lower_layer, layer.island(island_idx), clipper,
                                                  lower_supports);
     }
 }
@@ -272,47 +272,32 @@ int32_t SupportDemandBridgeInfillRemoval::defined_config_keys(const char **) con
     return 0;
 }
 
-const char *SupportDemandBridgeInfillRemoval::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> SupportDemandBridgeInfillRemoval::pipeline_setup(
+    PluginCall call, pipeline_post_infill_payload &payload) const
 {
-    return "Support demand bridge infill removal: %u / %u layers";
-}
-
-// Borrows a post-infill payload and reserves progress for the layers above layer zero when bridge infill removal is enabled; missing payload does nothing and cancellation propagates.
-void SupportDemandBridgeInfillRemoval::setup_run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_infill_generation *ctx = plugin_ctx_as_post_infill_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    if (read_dont_support_bridges(object) && object.layer_count() > 1)
-        progress().add_max(object.layer_count() - 1);
-}
-
-// Runs one parallel job per object layer above the first when dont_support_bridges is on; otherwise it leaves the demand untouched.
-// Cancellation and the first failure of a job propagate after the jobs end; a missing payload does nothing.
-void SupportDemandBridgeInfillRemoval::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_infill_generation *ctx = plugin_ctx_as_post_infill_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    if (!read_dont_support_bridges(object) || object.layer_count() <= 1) {
-        progress().finish_run();
-        return;
+    auto progress = std::make_unique<PluginCallProgress>(call, payload.count);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Support demand bridge infill removal: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        const Object object(payload.objects[index].object);
+        if (read_dont_support_bridges(object) && object.layer_count() > 1)
+            progress->add_max(object.layer_count() - 1);
     }
+    return progress;
+}
 
-    parallel_for_storage_with_progress(1,
-                                       object.layer_count(),
-                                       run_ctx,
-                                       &progress(),
-                                       remove_bridged_infill_from_layer,
-                                       run_ctx,
-                                       &object);
-    progress().finish_run();
+void SupportDemandBridgeInfillRemoval::pipeline_run(
+    PluginCall call, pipeline_post_infill_payload &payload, PluginCallProgress &progress) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const Object object(payload.objects[index].object);
+        if (read_dont_support_bridges(object) && object.layer_count() > 1)
+            worker.parallel_for(1, object.layer_count(), [&](PluginCall layer_call, uint32_t layer, storage_handle *scratch) {
+                remove_bridged_infill_from_layer(layer, scratch, layer_call, &object);
+                progress.increment();
+            });
+        progress.finish_run();
+    });
 }
 
 // Registers the process-wide instance with the orchestrator (the loader and the tests call it).

@@ -7,6 +7,8 @@
 #define plugins_cpp_denseinfill_hpp_
 
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
 #include "libslic3r/Api/plugin/cpp/PluginPropertyKey.hpp"
 
 namespace slic3r_api { namespace DenseInfillPlugin {
@@ -72,7 +74,7 @@ private:
     PluginPropertyKey<SurfaceDenseInfillHint> m_hint_property;
 };
 
-class DenseInfillPostInfillOrder : public PluginBase
+class DenseInfillPostInfillOrder : public PluginPipeline<pipeline_post_infill_payload, PluginCallProgress>
 {
 public:
     static DenseInfillPostInfillOrder &instance(orchestrator_handle *orch);
@@ -86,9 +88,10 @@ private:
     slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Count layers for the ordering progress.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall, pipeline_post_infill_payload &) const override;
+    // Reorder generated dense infill in independent object layers.
+    void pipeline_run(PluginCall, pipeline_post_infill_payload &, PluginCallProgress &) const override;
 
     PluginPropertyKey<SurfaceDenseInfillHint> m_hint_property;
 };

@@ -6,7 +6,7 @@
 #define slic3r_step_post_infill_h_
 
 #define SLIC3R_PLUGIN_API_STEP_POST_INFILL_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_POST_INFILL_MINOR 0u
+#define SLIC3R_PLUGIN_API_STEP_POST_INFILL_MINOR 1u
 
 #include "slic3r_step_common.h"
 
@@ -17,13 +17,14 @@ extern "C" {
 /*
 Payload for STEP_POST_INFILL.
 
-STEP_POST_INFILL runs once per object after STEP_INFILL has generated the
+STEP_POST_INFILL runs after STEP_INFILL has generated the
 normal infill extrusion trees. At this point the plugin can inspect the object,
 its layers, islands, and LayerRegionIslands, then adjust the extrusion buckets
 that belong to infill work.
 
 Normal usage:
-- cast plugin_run_context with plugin_ctx_as_post_infill_generation();
+- for legacy execution, cast plugin_run_context with plugin_ctx_as_post_infill_generation();
+- for pipeline execution, visit the object records in pipeline_post_infill_payload;
 - iterate object -> layers -> islands -> region islands with the data-tree API;
 - call layer_island_get_or_create_region_island() from the data-tree API when
   the plugin has to publish infill into a LayerRegionIsland matching a
@@ -39,8 +40,9 @@ must ask the host for exactly that bucket through the callback below. This keeps
 the ownership rule simple for plugin authors: normal traversal is read-only,
 and every writable part of the host data tree is exposed by an explicit function
 in the step payload. The support demand of the layer islands is the one other
-writable part: support_demand_get_island_mutable() accepts it in this step (the
-demand is editable from STEP_SUPPORT_DEMAND through STEP_SUPPORT), so a plugin
+writable part. Use support_demand_get_island_mutable() during legacy execution
+or support_demand_get_island_mutable_v2() with the pipeline call context.
+Demand is editable from STEP_SUPPORT_DEMAND through STEP_SUPPORT, so a plugin
 can refine it from the printed infill lines, which are final here (for example the
 bridge infill lines that are anchored on the layer below).
 */
@@ -78,6 +80,16 @@ typedef struct run_ctx_post_infill_generation {
     */
     post_infill_get_region_island_mutable_extrusion_fn get_region_island_mutable_extrusion;
 } run_ctx_post_infill_generation;
+
+/* Pipeline callbacks borrow the host-owned, read-only objects[0..count)
+   records until the execution ends (objects may be NULL when count is 0).
+   Do not retain or modify the array. Call the mutation callback on the step
+   thread or during a joined worker task bound to the execution. A worker may
+   edit only islands on its assigned layer. */
+typedef struct pipeline_post_infill_payload {
+    uint32_t count;
+    const run_ctx_post_infill_generation *objects;
+} pipeline_post_infill_payload;
 
 static inline const run_ctx_post_infill_generation *
 plugin_ctx_as_post_infill_generation(const plugin_run_context *ctx)

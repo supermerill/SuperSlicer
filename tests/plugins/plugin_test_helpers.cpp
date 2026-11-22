@@ -880,7 +880,10 @@ void ensure_plugin_test_runtime_initialized()
             orchestrator_handle_value);
         slic3r_api::Infill::PostFullFillVolumePlugin::register_post_full_fill_volume_plugin(
             orchestrator_handle_value);
-        slic3r_api::DenseInfillPlugin::register_dense_infill_plugins(orchestrator_handle_value);
+        if (const char *repository = std::getenv("SLIC3R_TEST_DENSE_INFILL_REPOSITORY"))
+            load_plugin_packages_from_repository(boost::filesystem::path(repository), orchestrator);
+        else
+            slic3r_api::DenseInfillPlugin::register_dense_infill_plugins(orchestrator_handle_value);
         slic3r_api::Ordering::DefaultOrderingPlugin::register_default_ordering_plugins(orchestrator_handle_value);
         slic3r_api::WipeTower::register_wipe_tower_manager_plugin(orchestrator_handle_value);
         slic3r_api::WipeTower::register_tool_change_wipe_plugin(orchestrator_handle_value);

@@ -250,7 +250,7 @@ void run_until_post_infill(PreparedPerimeterPrint &prepared)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepPostInfillGeneration::clear(prepared.print);
-    Steps::StepPostInfillGeneration::run_step(orchestrator, prepared.print);
+    Test::Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, orchestrator, prepared.print);
 }
 
 // Prepare one print and run the infill step only.
@@ -328,7 +328,20 @@ std::pair<FullFillVolumeRun, FullFillVolumeRun> run_full_fill_volume_twice(const
         k_full_fill_volume_corrector
     });
     run_until_infill(prepared);
+    const std::string count = std::to_string(prepared.print.object(0).layer_count());
+    const std::string prefix = "Correcting full fill volume: ";
+    bool saw_intermediate = false;
+    std::string last_message;
+    prepared.print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text.rfind(prefix, 0) == 0) {
+            saw_intermediate |= status.percent > 0 && status.percent < 100;
+            last_message = status.main_text;
+        }
+    });
     run_until_post_infill(prepared);
+    CHECK(saw_intermediate);
+    CHECK(last_message == prefix + count + " / " + count + " layers");
+    prepared.print.set_status_silent();
     const FullFillVolumeRun first = collect_full_fill_volume_run(prepared.print);
     run_until_post_infill(prepared);
     const FullFillVolumeRun second = collect_full_fill_volume_run(prepared.print);

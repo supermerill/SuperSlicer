@@ -54,11 +54,14 @@ The normal call flow is:
     register_post_full_fill_volume_plugin()
     `-- PostFullFillVolume::instance()
         `-- orchestrator_register_plugin()
-            `-- PostFullFillVolume::run_impl()
-                |-- walk object -> layers -> islands -> region islands
-                |-- borrow the infill bucket of each region island
-                |-- measure every stamped subtree and scale its flow attributes
-                `-- leave unstamped subtrees unchanged
+
+    PostFullFillVolume::pipeline_setup() [count layers across all objects]
+    PostFullFillVolume::pipeline_run()
+    `-- PluginCall::parallel_for() -> correct_layer()
+        |-- walk islands -> region islands
+        |-- borrow the infill bucket of each region island
+        |-- measure every stamped subtree and scale its flow attributes
+        `-- leave unstamped subtrees unchanged
 */
 
 namespace slic3r_api { namespace Infill { namespace PostFullFillVolumePlugin {
@@ -75,6 +78,13 @@ const double k_max_flow_mult = 1.3;
 
 // Ratios this close to 1 are floating point noise, not a real correction.
 const double k_flow_mult_epsilon = 1e-6;
+
+// Adjust stamped infill subtrees in the borrowed tree, checking cancellation as children are visited.
+void correct_stamped_subtrees(MutableExtrusionEntity root, PluginCall call);
+// Borrow the infill bucket through the host callback and correct it in place if available.
+void correct_region_island(const run_ctx_post_infill_generation &ctx, const LayerRegionIsland &island, PluginCall call);
+// Correct the disjoint extrusion trees of the assigned layer in place. No temporary geometry is allocated.
+void correct_layer(uint32_t layer_idx, const run_ctx_post_infill_generation &ctx, PluginCall call);
 
 // Sum the material volume the leaves of one subtree would extrude.
 class SubtreeVolumeVisitor : public ExtrusionTreeVisitor<>
@@ -124,11 +134,11 @@ private:
     double m_mult = 1.;
 };
 
-void correct_stamped_subtrees(MutableExtrusionEntity root, const plugin_run_context *run_ctx)
+void correct_stamped_subtrees(MutableExtrusionEntity root, PluginCall call)
 {
     for (uint32_t child_idx = 0; child_idx < root.child_count(); ++child_idx) {
         if ((child_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
 
         // The stamp lives on the direct child of the bucket because the host
         // keeps property-carrying collections as semantic subtree roots. Only
@@ -176,7 +186,7 @@ void correct_stamped_subtrees(MutableExtrusionEntity root, const plugin_run_cont
 
 void correct_region_island(const run_ctx_post_infill_generation &ctx,
                            const LayerRegionIsland &region_island,
-                           const plugin_run_context *run_ctx)
+                           PluginCall call)
 {
     // Every infill role resolves to the same bucket, so one lookup covers the
     // sparse, solid, top-solid and bridge subtrees of this region island.
@@ -188,26 +198,22 @@ void correct_region_island(const run_ctx_post_infill_generation &ctx,
     if (root_handle == nullptr)
         return;
 
-    correct_stamped_subtrees(MutableExtrusionEntity(root_handle), run_ctx);
+    correct_stamped_subtrees(MutableExtrusionEntity(root_handle), call);
 }
 
-// Worker of the per-layer parallel loop. Layers own disjoint extrusion trees,
-// so the correction can run once per layer; scratch_storage stays unused
-// because this pass only mutates existing flow attributes.
 void correct_layer(uint32_t layer_idx,
-                   storage_handle * /*scratch_storage*/,
-                   const run_ctx_post_infill_generation *ctx,
-                   const plugin_run_context *run_ctx)
+                   const run_ctx_post_infill_generation &ctx,
+                   PluginCall call)
 {
-    const Layer layer = Object(ctx->object).layer(layer_idx);
+    const Layer layer = Object(ctx.object).layer(layer_idx);
     for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
         if ((island_idx & 63u) == 0)
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         const LayerIsland island = layer.island(island_idx);
         for (uint32_t region_island_idx = 0; region_island_idx < island.region_island_count(); ++region_island_idx) {
             if ((region_island_idx & 63u) == 0)
-                throw_if_cancelled(run_ctx);
-            correct_region_island(*ctx, island.region_island(region_island_idx), run_ctx);
+                call.throw_if_cancelled();
+            correct_region_island(ctx, island.region_island(region_island_idx), call);
         }
     }
 }
@@ -256,36 +262,26 @@ int32_t PostFullFillVolume::priority_impl() const noexcept
     return 11;
 }
 
-const char *PostFullFillVolume::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> PostFullFillVolume::pipeline_setup(PluginCall call, pipeline_post_infill_payload &payload) const
 {
-    return "Correcting full fill volume: %u / %u layers";
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Correcting full fill volume: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
+    }
+    return progress;
 }
 
-void PostFullFillVolume::setup_run_impl(const plugin_run_context *run_ctx) const
+void PostFullFillVolume::pipeline_run(PluginCall call, pipeline_post_infill_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_infill_generation *ctx = plugin_ctx_as_post_infill_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-    progress().add_max(Object(ctx->object).layer_count());
-}
-
-void PostFullFillVolume::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_infill_generation *ctx = plugin_ctx_as_post_infill_generation(run_ctx);
-    assert(ctx != nullptr);
-    if (ctx == nullptr || ctx->object == nullptr || ctx->get_region_island_mutable_extrusion == nullptr)
-        return;
-
-    const uint32_t layer_count = Object(ctx->object).layer_count();
-    parallel_for_storage_with_progress(0,
-                                       layer_count,
-                                       run_ctx,
-                                       &progress(),
-                                       correct_layer,
-                                       ctx,
-                                       run_ctx);
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_post_infill_generation &ctx = payload.objects[index];
+        worker.parallel_for(0, Object(ctx.object).layer_count(), [&](PluginCall layer_call, uint32_t layer, storage_handle *) {
+            correct_layer(layer, ctx, layer_call);
+            progress.increment();
+        });
+    });
 }
 
 void register_post_full_fill_volume_plugin(orchestrator_handle *orch)

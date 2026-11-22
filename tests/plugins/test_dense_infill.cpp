@@ -255,6 +255,15 @@ TEST_CASE("Dense infill declares its processing dependencies",
     REQUIRE(marker != nullptr);
     REQUIRE(recipe != nullptr);
     REQUIRE(order != nullptr);
+    CHECK(marker->has_legacy_lifecycle());
+    CHECK(recipe->has_legacy_lifecycle());
+    CHECK_FALSE(order->has_legacy_lifecycle());
+    REQUIRE(order->pipeline_interface() != nullptr);
+    if (std::getenv("SLIC3R_TEST_DENSE_INFILL_REPOSITORY")) {
+        REQUIRE_FALSE(order->get_package_root().empty());
+        CHECK(marker->get_package_root() == order->get_package_root());
+        CHECK(recipe->get_package_root() == order->get_package_root());
+    }
     CHECK(marker->get_dependencies().empty());
     CHECK(recipe->get_dependencies() == std::vector<std::string>{"dense_infill.surface_marker"});
     CHECK(order->get_dependencies() == std::vector<std::string>{
@@ -516,10 +525,18 @@ TEST_CASE("Dense infill post-process prints dense surface buckets in priority or
         secondary_region_island.mutable_extrusion(LayerRegionIsland::INFILLS);
     secondary_root.append(post_infill_test_path(high_priority_id, 0.));
 
+    const std::string count = std::to_string(prepared.print.object(0).layer_count());
+    std::string last_message;
+    prepared.print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text.rfind("Ordering dense infill: ", 0) == 0)
+            last_message = status.main_text;
+    });
     {
         ScopedActivePlugins active({DENSE_INFILL_POST_INFILL_ORDER});
-        Steps::StepPostInfillGeneration::run_step(Orchestrator::instance(), prepared.print);
+        Test::Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, Orchestrator::instance(), prepared.print);
     }
+    CHECK(last_message == "Ordering dense infill: " + count + " / " + count + " layers");
+    prepared.print.set_status_silent();
 
     REQUIRE(destination_region_island.has_extrusion(LayerRegionIsland::INFILLS));
     const ExtrusionEntityCollection &rebuilt_root =

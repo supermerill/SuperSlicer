@@ -8,6 +8,7 @@
 #include <functional>
 #include <vector>
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 /* Residual gap filling for SDK toolpath providers. Snapshot existing paths with
    collect_paths(), subtract coverage() from the permitted domain, then generate()
@@ -56,6 +57,10 @@ enum class Footprint { Spacing, Physical };
 StoredPolygonCollection coverage(storage_handle *, const std::vector<Path> &,
                                  float spacing_ratio, Footprint);
 // Open and filter residual areas, then build nominal paths within allowed geometry.
+StoredExtrusionEntity generate(storage_handle *, const ExPolygonCollection &residual,
+                               const ExPolygonCollection &allowed, const c_flow &flow,
+                               const Limits &, raw_extrusion_role role, CancellationToken cancel);
+// Use the same gap generator from a legacy callback.
 StoredExtrusionEntity generate(storage_handle *, const ExPolygonCollection &residual,
                                const ExPolygonCollection &allowed, const c_flow &flow,
                                const Limits &, raw_extrusion_role role,
