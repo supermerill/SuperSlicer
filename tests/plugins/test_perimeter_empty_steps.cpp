@@ -6,6 +6,7 @@
 #include "test_data.hpp"
 
 #include <array>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -29,9 +30,11 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/Steps/StepGeneratePerimeter.hpp"
+#include "libslic3r/Steps/StepLayerHeightGeneration.hpp"
 #include "libslic3r/Steps/StepPostInfillGeneration.hpp"
 #include "libslic3r/Steps/StepPostPerimeterGeneration.hpp"
 #include "libslic3r/Steps/StepPrepareForPeriemters.hpp"
+#include "libslic3r/Steps/StepSlicing.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
 
 /* Exercise plugin lifecycle, mutable step outputs and direct perimeter publication.
@@ -182,6 +185,35 @@ private:
                            raw_pipeline_status outcome) const override
     { status = outcome; }
     const bool m_writer;
+};
+
+// Observe the batch after the legacy writer has edited its perimeter tree.
+class PostPerimeterProbe final : public slic3r_api::PluginPipeline<pipeline_post_perimeter_payload, slic3r_api::EmptySession>
+{
+public:
+    // Bind the probe to the host that registers it.
+    explicit PostPerimeterProbe(orchestrator_handle *host) : PluginPipeline(host) {}
+    mutable bool saw_legacy_edit = false;
+    mutable raw_pipeline_status status = RAW_PIPELINE_CANCELLED;
+private:
+    // Register a post-perimeter observer after the priority-zero legacy writer.
+    const char *id_impl() const noexcept override { return "test.post_perimeter.pipeline"; }
+    slicing_step_t step_impl() const noexcept override { return STEP_POST_PERIMETER; }
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    int32_t priority_impl() const noexcept override { return 10; }
+    // Borrow no data across phases.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, pipeline_post_perimeter_payload &) const override
+    { return std::make_unique<slic3r_api::EmptySession>(); }
+    // Confirm the legacy writer ran before this probe and publish local progress.
+    void pipeline_run(slic3r_api::PluginCall call, pipeline_post_perimeter_payload &payload, slic3r_api::EmptySession &) const override
+    {
+        saw_legacy_edit = payload.count == 1 && g_post_mutator.saw_mutable_extrusion;
+        call.progress(0.5, "Post-perimeter pipeline probe");
+    }
+    // Record whether dispatch completed successfully.
+    void pipeline_finalize(slic3r_api::PluginCall, pipeline_post_perimeter_payload &, slic3r_api::EmptySession &,
+                           raw_pipeline_status outcome) const override
+    { status = outcome; }
 };
 
 RecordingPluginState *const g_recording_plugins[] = {
@@ -814,18 +846,145 @@ TEST_CASE("Post-perimeter step exposes mutable perimeter outputs", "[plugins][pe
     g_post_mutator.mutate_post_perimeter_outputs = true;
     g_post_mutator.saw_mutable_extrusion = false;
     g_post_mutator.changed_fill_areas = false;
+    Orchestrator &host = Orchestrator::instance();
+    static PostPerimeterProbe probe(host.handle());
+    static const bool registered = host.register_plugin(probe.c_instance());
+    REQUIRE(registered);
+    probe.saw_legacy_edit = false;
+    probe.status = RAW_PIPELINE_CANCELLED;
+    bool saw_progress = false;
+    std::vector<int> completion;
+    prepared.print.pipeline_progress().initialize({{STEP_POST_PERIMETER,
+        {g_post_mutator.id, "test.post_perimeter.pipeline"}}});
+    prepared.print.pipeline_progress().begin_step(STEP_POST_PERIMETER, "Post-perimeter");
+    prepared.print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text == "Post-perimeter pipeline probe" && status.percent == 50)
+            saw_progress = true;
+        if ((status.flags & PrintBase::SlicingStatus::MAIN_STATE) && status.percent > 0 && status.main_text.empty())
+            completion.push_back(status.percent);
+    });
     {
-        ScopedActivePlugins active_scope({g_post_mutator.id});
-        Steps::StepPostPerimeterGeneration::run_step(Orchestrator::instance(), prepared.print);
+        ScopedActivePlugins active_scope({g_post_mutator.id, "test.post_perimeter.pipeline"});
+        Test::Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, host, prepared.print);
     }
     g_post_mutator.mutate_post_perimeter_outputs = false;
 
     CHECK(g_post_mutator.saw_mutable_extrusion);
     CHECK(g_post_mutator.changed_fill_areas);
+    CHECK(probe.saw_legacy_edit);
+    CHECK(probe.status == RAW_PIPELINE_SUCCESS);
+    CHECK(saw_progress);
+    CHECK(completion == std::vector<int>{50, 100});
+    CHECK_NOTHROW(prepared.print.pipeline_progress().verify_step_complete(STEP_POST_PERIMETER));
     const LayerSliceIsland &mutated_island = layer.island(0);
     CHECK(mutated_island.infill_areas().empty());
     CHECK(mutated_island.infill_free_areas().empty());
     CHECK(mutated_island.infill_areas_bboxes().empty());
+}
+
+// The built-in providers must publish a complete pipeline table and count their assigned work.
+TEST_CASE("Built-in post-perimeter providers report their completed work", "[plugins][perimeter][steps]")
+{
+    const int provider_index = GENERATE(0, 1, 2, 3, 4);
+    const char *ids[] = {"perimeter.post_process.detect_overhang", "perimeter.post_process.fuzzy_skin",
+                         "perimeter.post_process.loop_direction", "perimeter.post_process.extra_perimeters_on_overhangs",
+                         "support.demand.bridge_removal"};
+    const char *prefixes[] = {"Detecting overhangs: ", "Fuzzy skin: ", "Perimeter loop direction: ",
+                              "Extra overhang perimeters: ", "Support demand bridge removal: "};
+    CAPTURE(ids[provider_index]);
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    PreparedPerimeterPrint prepared;
+    prepare_cube_print(prepared, perimeter_config({{"dont_support_bridges", "1"}}));
+    Plugin *plugin = host.get_plugin(ids[provider_index]);
+    REQUIRE(plugin != nullptr);
+    CHECK(plugin->get_step() == STEP_POST_PERIMETER);
+    CHECK_FALSE(plugin->has_legacy_lifecycle());
+    CHECK_FALSE(plugin->has_clear());
+    REQUIRE(plugin->validate_pipeline_interface() == nullptr);
+    const raw_pipeline_interface *table = plugin->pipeline_interface();
+    REQUIRE(table != nullptr);
+    CHECK(table->setup != nullptr);
+    CHECK(table->run != nullptr);
+    CHECK(table->finalize != nullptr);
+
+    const PrintObject &object = prepared.print.object(0);
+    size_t total = object.layer_count();
+    const bool count_islands = provider_index == 4;
+    if (count_islands) {
+        total = 0;
+        for (size_t i = 1; i < object.layer_count(); ++i)
+            total += object.layer(i).islands().size();
+    }
+    REQUIRE(total > 1);
+    const std::string prefix = prefixes[provider_index], count = std::to_string(total);
+    std::string terminal;
+    bool saw_intermediate = false;
+    prepared.print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text.rfind(prefix, 0) == 0) {
+            saw_intermediate |= status.percent > 0 && status.percent < 100;
+            terminal = status.main_text;
+        }
+    });
+    {
+        ScopedActivePlugins active_scope({ids[provider_index]});
+        Test::Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, host, prepared.print);
+    }
+    CHECK(saw_intermediate);
+    CHECK(terminal == prefix + count + " / " + count + (count_islands ? " islands" : " layers"));
+    prepared.print.set_status_silent();
+}
+
+// Validate the Wave package pipeline table from the configured repository without running geometry.
+TEST_CASE("The native Wave package registers its post-perimeter pipeline table", "[.][wave-package-table]")
+{
+    REQUIRE(std::getenv("SLIC3R_TEST_OVERHANG_WAVE_REPOSITORY") != nullptr);
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const Orchestrator &host = Orchestrator::instance();
+    const Plugin *plugin = host.get_plugin("perimeter.post_process.extra_perimeter_overhang_wave");
+    REQUIRE(plugin != nullptr);
+    REQUIRE_FALSE(plugin->get_package_root().empty());
+    REQUIRE(host.is_plugin_active(plugin));
+    CHECK(plugin->get_step() == STEP_POST_PERIMETER);
+    CHECK_FALSE(plugin->has_legacy_lifecycle());
+    CHECK_FALSE(plugin->has_clear());
+    const raw_pipeline_interface *table = plugin->pipeline_interface();
+    REQUIRE(table != nullptr);
+    CHECK(table->setup != nullptr);
+    CHECK(table->run != nullptr);
+    CHECK(table->finalize != nullptr);
+}
+
+// Count all layers across two differently sized objects in one pipeline dispatch.
+TEST_CASE("Post-perimeter pipeline completes both objects in its progress total", "[plugins][perimeter][steps]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    PreparedPerimeterPrint prepared;
+    Test::init_print({make_cube(6., 6., 3.), make_cube(6., 6., 5.)}, prepared.print, prepared.model, perimeter_config({}));
+    Steps::StepLayerHeightGeneration::run_step(host, prepared.print);
+    Steps::StepSlicing::run_step(host, prepared.print);
+    REQUIRE(prepared.print.objects().size() == 2);
+    const size_t first = prepared.print.object(0).layer_count();
+    const size_t second = prepared.print.object(1).layer_count();
+    REQUIRE(first > 0);
+    REQUIRE(second > 0);
+    REQUIRE(first != second);
+    const std::string total = std::to_string(first + second);
+    std::string terminal;
+    prepared.print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.percent == 100 && status.main_text.rfind("Detecting overhangs: ", 0) == 0)
+            terminal = status.main_text;
+    });
+    const char *id = "perimeter.post_process.detect_overhang";
+    ScopedActivePlugins active({id});
+    const Plugin *plugin = host.get_plugin(id);
+    REQUIRE(plugin != nullptr);
+    const auto before = plugin->get_run_count();
+    Test::Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, host, prepared.print);
+    CHECK(plugin->get_run_count() == before + 1);
+    CHECK(terminal == "Detecting overhangs: " + total + " / " + total + " layers");
+    prepared.print.set_status_silent();
 }
 
 TEST_CASE("Perimeter clear resets retained region fill caches", "[plugins][perimeter][steps][cache]")

@@ -20,7 +20,6 @@
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/LineDistancer.hpp"
-#include "libslic3r/Api/plugin/cpp/ParallelFor.hpp"
 #include "libslic3r/Api/plugin/cpp/RegionSettingsViews.hpp"
 
 /* This plugin grows extra overhang perimeters and registers their selection setting.
@@ -35,10 +34,11 @@
    this feature. Execution ordering is separate from preference among alternatives.
 
    The application calls inilialize_impl() to install settings-window layout, then
-   setup_run_impl() to estimate work and run_impl() to modify perimeter results.
-   Run data is supplied in plugin_run_context, a borrowed description of one
-   call. Layers are processed in parallel, using lower-layer support to grow
-   and clip the extra paths.
+   pipeline_setup() to estimate work and pipeline_run() to modify perimeter results.
+   pipeline_run() receives a pipeline_post_perimeter_payload whose array of
+   records describes each object of this execution. The array and its callbacks
+   are borrowed until the execution ends. Layers are processed in
+   parallel, using lower-layer support to grow and clip the extra paths.
 
    Main calls:
      register_plugin
@@ -46,10 +46,10 @@
          register_exclusive_group
      inilialize_impl
        orchestrator_add_ui_fragment
-     setup_run_impl
-       progress().add_max
-     run_impl
-       parallel_for_storage_with_progress
+     pipeline_setup
+       count layers for progress
+     pipeline_run
+       call.parallel_for joins object and layer workers
          process_layer */
 
 namespace slic3r_api { namespace Perimeter { namespace ExtraPerimeterOverhangWavePlugin {
@@ -271,7 +271,7 @@ StoredPolylineCollection reconnect_polylines(storage_handle *storage,
                                              const PolylineCollection &polylines,
                                              double limit_distance,
                                              coord_t resolution,
-                                             const plugin_run_context *run_ctx)
+                                             PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (polylines.empty())
@@ -334,7 +334,7 @@ StoredPolylineCollection reconnect_polylines(storage_handle *storage,
 StoredPolylineCollection order_wave_polylines_from_current_point(storage_handle *storage,
                                                                  const PolylineCollection &polylines,
                                                                  const c_point *current_point,
-                                                                 const plugin_run_context *run_ctx)
+                                                                 PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (current_point == nullptr || polylines.size() < 2)
@@ -579,7 +579,7 @@ StoredExPolygonCollection coverage_for_extra_perimeters(storage_handle *storage,
                                                         const std::vector<StoredExtrusionEntity> &extra_perimeters,
                                                         const ExPolygonCollection &clip_area,
                                                         const OverhangGenerationInput &input,
-                                                        const plugin_run_context *run_ctx)
+                                                        PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     StoredExPolygonCollection coverage(storage);
@@ -655,7 +655,7 @@ void append_residual_gap_fill_paths(storage_handle *storage,
                                     const ExPolygonCollection &residual_overhangs,
                                     const OverhangGenerationInput &input,
                                     const LineDistancer &lower_layer_distancer,
-                                    const plugin_run_context *run_ctx)
+                                    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (residual_overhangs.empty())
@@ -698,7 +698,7 @@ void append_residual_gap_fill_paths(storage_handle *storage,
 OverhangGenerationOutput generate_extra_perimeters_over_overhangs_wave(storage_handle *storage,
                                                                        const ExPolygonCollection &infill_area,
                                                                        const OverhangGenerationInput &input,
-                                                                       const plugin_run_context *run_ctx)
+                                                                       PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     OverhangGenerationOutput out(storage);
@@ -966,7 +966,7 @@ void process_island(const run_ctx_post_perimeter_generation &ctx,
                     const Object &object,
                     const LayerIsland &island,
                     uint32_t layer_idx,
-                    const plugin_run_context *run_ctx)
+                    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (island.region_count() == 0 || island.region_island_count() == 0 ||
@@ -1020,7 +1020,7 @@ void process_layer(uint32_t layer_idx,
                    storage_handle *scratch_storage,
                    const run_ctx_post_perimeter_generation *ctx,
                    const Object *object,
-                   const plugin_run_context *run_ctx)
+                   PluginCall run_ctx)
 {
     assert(scratch_storage != nullptr);
     assert(ctx != nullptr);
@@ -1090,11 +1090,6 @@ int32_t ExtraPerimeterOverhangWave::used_config_keys(raw_used_config_key *keys) 
     return int32_t(sizeof(k_used_config_keys) / sizeof(k_used_config_keys[0]));
 }
 
-const char *ExtraPerimeterOverhangWave::progress_message_format_impl() const noexcept
-{
-    return "Extra overhang wave perimeters: %u / %u layers";
-}
-
 const char *ExtraPerimeterOverhangWave::exclusive_group_ui_fragment() noexcept
 {
     // The selector key is generated by the host from STEP_POST_PERIMETER and
@@ -1118,35 +1113,27 @@ void ExtraPerimeterOverhangWave::inilialize_impl(storage_handle *) const
                                  1);
 }
 
-void ExtraPerimeterOverhangWave::setup_run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<PluginCallProgress> ExtraPerimeterOverhangWave::pipeline_setup(PluginCall call, pipeline_post_perimeter_payload &payload) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx != nullptr && ctx->object != nullptr)
-        progress().add_max(Object(ctx->object).layer_count());
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Extra overhang wave perimeters: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
+    }
+    return progress;
 }
 
-void ExtraPerimeterOverhangWave::run_impl(const plugin_run_context *run_ctx) const
+void ExtraPerimeterOverhangWave::pipeline_run(PluginCall call, pipeline_post_perimeter_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx == nullptr || run_ctx == nullptr || run_ctx->plugin_storage == nullptr ||
-        ctx->object == nullptr ||
-        ctx->get_region_island_mutable_extrusion == nullptr ||
-        ctx->set_island_fill_areas == nullptr ||
-        ctx->set_island_fill_free_areas == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    parallel_for_storage_with_progress(
-        0,
-        object.layer_count(),
-        run_ctx,
-        &progress(),
-        process_layer,
-        ctx,
-        &object,
-        run_ctx);
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_post_perimeter_generation &ctx = payload.objects[index];
+        const Object object(ctx.object);
+        worker.parallel_for(0, object.layer_count(), [&](PluginCall layer_call, uint32_t layer, storage_handle *scratch) {
+            process_layer(layer, scratch, &ctx, &object, layer_call);
+            progress.increment();
+        });
+    });
 }
 
 void register_extra_perimeter_overhang_wave_plugin(orchestrator_handle *orch)

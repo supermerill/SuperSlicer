@@ -81,6 +81,10 @@ borrowed array of the unchanged per-object records. DenseInfill 1.0.3
 requires this payload and the runner for `STEP_POST_INFILL`; its surface
 marker and recipe modifier still use legacy dispatch.
 
+`STEP_POST_PERIMETER` 1.1 adds a count and borrowed array of its unchanged
+per-object records. ExtraPerimeterOverhangWave 1.0.2 requires this payload and
+the runner for `STEP_POST_PERIMETER`.
+
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The
 orchestrator 4.0 interface supplies versioned property registration and

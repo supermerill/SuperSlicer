@@ -763,7 +763,7 @@ PerimeterRunCapture run_perimeter_and_post_case(
 
     {
         ScopedActivePlugins active_scope(post_plugins);
-        Steps::StepPostPerimeterGeneration::run_step(Orchestrator::instance(), prepared.print);
+        Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, Orchestrator::instance(), prepared.print);
     }
 
     return capture_perimeter_outputs(layer.island(0));
@@ -796,7 +796,7 @@ PerimeterRunCapture run_perimeter_and_post_case_with_regions(
 
     {
         ScopedActivePlugins active_scope(post_plugins);
-        Steps::StepPostPerimeterGeneration::run_step(Orchestrator::instance(), prepared.print);
+        Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, Orchestrator::instance(), prepared.print);
     }
 
     return capture_perimeter_outputs(layer.island(0));
@@ -873,7 +873,7 @@ PerimeterRunCapture run_perimeter_and_post_case_with_lower_area(
 
     {
         ScopedActivePlugins active_scope(post_plugins);
-        Steps::StepPostPerimeterGeneration::run_step(Orchestrator::instance(), prepared.print);
+        Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, Orchestrator::instance(), prepared.print);
     }
 
     return capture_perimeter_outputs(layer.island(0));
@@ -905,7 +905,7 @@ PerimeterRunCapture run_perimeter_and_post_case_with_generic_facet_painting(
 
     {
         ScopedActivePlugins active_scope(post_plugins);
-        Steps::StepPostPerimeterGeneration::run_step(Orchestrator::instance(), prepared.print);
+        Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, Orchestrator::instance(), prepared.print);
     }
 
     return capture_perimeter_outputs(layer.island(0));

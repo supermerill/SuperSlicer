@@ -5,12 +5,15 @@
 #include <boost/nowide/fstream.hpp>
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
 
 using namespace Slic3r;
 
 extern "C" int test_plugin_api_headers_c(void);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MAJOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MINOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MAJOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MINOR == 1u);
 
 namespace {
 const std::string plugin_types_abi = "[abi]\nslic3r_plugin_types.h=" +

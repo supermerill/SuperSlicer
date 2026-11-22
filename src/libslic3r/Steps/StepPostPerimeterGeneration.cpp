@@ -11,12 +11,14 @@
      register_selector_traits
        Orchestrator::register_builtin_step_selector
      run_step
-       Detail::run_object_step_plugins
+       Detail::run_pipeline_plugin or Detail::run_object_step_plugin followed by completion
    Plugins read print settings and edit island extrusion roots and infill areas through the callbacks described above. */
 #include "StepPostPerimeterGeneration.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/host/Plugin.hpp"
 
 #include <utility>
+#include <vector>
 
 #include "libslic3r/Api/internal/LayerIslandAccess.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
@@ -163,20 +165,25 @@ bool validate_post(const Print &, std::string &)
 
 void run_step(Orchestrator &orchestrator, Print &print)
 {
-    Detail::run_object_step_plugins(orchestrator,
-                                    print,
-                                    STEP_POST_PERIMETER,
-                                    &print.full_print_config(),
-                                    print.objects().size(),
-                                    [&print](const size_t object_idx) {
-        run_ctx_post_perimeter_generation context = {};
-        context.print = reinterpret_cast<const print_handle *>(&print);
-        context.object = reinterpret_cast<const object_handle *>(&print.object(object_idx));
-        context.get_region_island_mutable_extrusion = &get_region_island_mutable_extrusion_callback;
-        context.set_island_fill_areas = &set_island_fill_areas_callback;
-        context.set_island_fill_free_areas = &set_island_fill_free_areas_callback;
-        return context;
-    });
+    std::vector<run_ctx_post_perimeter_generation> objects;
+    objects.reserve(print.objects().size());
+    for (const PrintObject &object : print.objects())
+        objects.push_back({reinterpret_cast<const print_handle *>(&print),
+                           reinterpret_cast<const object_handle *>(&object),
+                           &get_region_island_mutable_extrusion_callback, &set_island_fill_areas_callback,
+                           &set_island_fill_free_areas_callback});
+    for (Plugin *plugin : selected_or_active_plugins_for_step(orchestrator, STEP_POST_PERIMETER, &print.full_print_config())) {
+        if (plugin == nullptr)
+            continue;
+        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
+            pipeline_post_perimeter_payload payload{uint32_t(objects.size()), objects.data()};
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_POST_PERIMETER, *plugin, *table, &payload);
+        } else {
+            Detail::run_object_step_plugin(orchestrator, print, STEP_POST_PERIMETER, *plugin, objects.size(),
+                [&objects](size_t index) { return objects[index]; });
+            print.pipeline_progress().complete_plugin(STEP_POST_PERIMETER, plugin->get_id());
+        }
+    }
 }
 
 } // namespace Slic3r::Steps::StepPostPerimeterGeneration

@@ -44,7 +44,7 @@ longer reversible, so ordering may still choose its seam but not its direction.
 The settings are read from the first region of each region island: generators
 never group regions that disagree on them.
 
-    LoopDirection::run_impl()
+    LoopDirection::pipeline_run()
     `-- walk object layers, islands and region islands
         |-- read the direction settings of the region island
         |-- odd layer with overhangs_reverse: has_steep_overhang()
@@ -180,9 +180,9 @@ void forbid_reversal(MutableExtrusionEntity entity)
         forbid_reversal(entity.child_mutable(idx));
 }
 
-void orient_loops(MutableExtrusionEntity entity, const Directions &directions, const plugin_run_context *run_ctx)
+void orient_loops(MutableExtrusionEntity entity, const Directions &directions, PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     const ExtrusionEntity view = entity.readonly();
     const EPropertyPerimeter *perimeter = view.get(EPropertyPerimeter::key);
     if (perimeter != nullptr && (perimeter->perimeter_flags() & k_loop_flag) != 0 && view.is_closed()) {
@@ -193,12 +193,12 @@ void orient_loops(MutableExtrusionEntity entity, const Directions &directions, c
         if (directions.reverse_all || (directions.reverse_overhangs && has_overhang_path(view)))
             want_ccw = !want_ccw;
         if (is_counter_clockwise(view.collect_points()) != want_ccw)
-            ExtrusionTree::reverse_tree(entity, CancellationToken(run_ctx));
+            ExtrusionTree::reverse_tree(entity, CancellationToken(call));
         forbid_reversal(entity);
         return;
     }
     for (uint32_t idx = 0; idx < entity.child_count(); ++idx)
-        orient_loops(entity.child_mutable(idx), directions, run_ctx);
+        orient_loops(entity.child_mutable(idx), directions, call);
 }
 
 // Whether the island area outside the layer below survives a shrink by half of the threshold.
@@ -286,41 +286,35 @@ int32_t LoopDirection::defined_config_keys(const char **keys) const noexcept
     return int32_t(std::size(k_defined_config_keys));
 }
 
-const char *LoopDirection::progress_message_format_impl() const noexcept
-{
-    return "Perimeter loop direction: %u / %u layers";
-}
-
 void LoopDirection::inilialize_impl(storage_handle *) const
 {
     initialize_loop_direction_settings(m_orchestrator);
     add_loop_direction_gui_rules(m_orchestrator);
 }
 
-void LoopDirection::setup_run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<PluginCallProgress> LoopDirection::pipeline_setup(PluginCall call, pipeline_post_perimeter_payload &payload) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx != nullptr && ctx->object != nullptr)
-        progress().add_max(Object(ctx->object).layer_count());
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Perimeter loop direction: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
+    }
+    return progress;
 }
 
-void LoopDirection::run_impl(const plugin_run_context *run_ctx) const
+void LoopDirection::pipeline_run(PluginCall call, pipeline_post_perimeter_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || run_ctx == nullptr || run_ctx->plugin_storage == nullptr ||
-        ctx->get_region_island_mutable_extrusion == nullptr)
-        return;
-
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+    const run_ctx_post_perimeter_generation *ctx = &payload.objects[index];
     const Object object(ctx->object);
     for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        worker.throw_if_cancelled();
         const Layer layer = object.layer(layer_idx);
         for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
             const LayerIsland island = layer.island(island_idx);
             for (uint32_t region_island_idx = 0; region_island_idx < island.region_island_count(); ++region_island_idx) {
-                throw_if_cancelled(run_ctx);
+                worker.throw_if_cancelled();
                 const LayerRegionIsland region_island = island.region_island(region_island_idx);
                 if (region_island.region_count() == 0)
                     continue;
@@ -329,12 +323,13 @@ void LoopDirection::run_impl(const plugin_run_context *run_ctx) const
                 if (root == nullptr)
                     continue;
                 const Directions directions =
-                    directions_for(run_ctx->plugin_storage, island, region_island, layer_idx, object);
-                orient_loops(MutableExtrusionEntity(root), directions, run_ctx);
+                    directions_for(worker.storage(), island, region_island, layer_idx, object);
+                orient_loops(MutableExtrusionEntity(root), directions, worker);
             }
         }
-        progress().increment();
+        progress.increment();
     }
+    });
 }
 
 void register_loop_direction_plugin(orchestrator_handle *orch)

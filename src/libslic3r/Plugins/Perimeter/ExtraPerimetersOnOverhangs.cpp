@@ -70,10 +70,10 @@ boundary when one island contains several region configurations.
 
 The normal call flow is:
 
-    ExtraPerimetersOnOverhangs::setup_run_impl()
+    ExtraPerimetersOnOverhangs::pipeline_setup()
     `-- reserve one progress unit per object layer
 
-    ExtraPerimetersOnOverhangs::run_impl()
+    ExtraPerimetersOnOverhangs::pipeline_run()
     `-- walk object layers and layer islands
         `-- process_island()
             |-- reject islands without usable perimeter/infill/lower data
@@ -374,7 +374,7 @@ void collapse_tiny_segments(StoredPolyline &polyline, coord_t min_length)
 StoredPolylineCollection collapse_tiny_segments(storage_handle *storage,
                                                 const PolylineCollection &polylines,
                                                 coord_t min_length,
-                                                const plugin_run_context *run_ctx)
+                                                PluginCall run_ctx)
 {
     StoredPolylineCollection out(storage);
     for (Polyline polyline : polylines) {
@@ -390,7 +390,7 @@ StoredPolylineCollection collapse_tiny_segments(storage_handle *storage,
 
 StoredExPolygonCollection lower_slices_for_island(storage_handle *storage,
                                                   const LayerIsland &island,
-                                                  const plugin_run_context *run_ctx)
+                                                  PluginCall run_ctx)
 {
     StoredExPolygonCollection lower_slices(storage);
     const std::vector<LayerIsland> lower_islands = island.lower_islands();
@@ -412,7 +412,7 @@ StoredExPolygonCollection lower_slices_for_island(storage_handle *storage,
 StoredExPolygonCollection enabled_infill_area(storage_handle *storage,
                                              const ExPolygonCollection &candidate,
                                              const RegionSettings &settings,
-                                             const plugin_run_context *run_ctx)
+                                             PluginCall run_ctx)
 {
     // RegionSettings may describe one value for the whole island or several
     // non-overlapping clips. Convert that setting state into the part of the
@@ -445,7 +445,7 @@ StoredExPolygonCollection enabled_infill_area(storage_handle *storage,
 StoredExPolygonCollection disabled_infill_area(storage_handle *storage,
                                               const ExPolygonCollection &candidate,
                                               const ExPolygonCollection &enabled,
-                                              const plugin_run_context *run_ctx)
+                                              PluginCall run_ctx)
 {
     // Disabled clips are not processed, but they still belong to the island's
     // infill domain. They are unioned back into the unfilled area so later
@@ -546,7 +546,7 @@ bool paths_touch(const GeneratedPath &path_one,
 StoredPolylineCollection reconnect_polylines(storage_handle *storage,
                                              const PolylineCollection &polylines,
                                              coordf_t limit_distance,
-                                             const plugin_run_context *run_ctx)
+                                             PluginCall run_ctx)
 {
     if (polylines.empty())
         return StoredPolylineCollection(storage);
@@ -647,7 +647,7 @@ void orient_extra_perimeter_from_support(GeneratedPath &path,
 std::vector<GeneratedPath> sort_extra_perimeters(std::vector<GeneratedPath> extra_perims,
                                                  int index_of_first_unanchored,
                                                  coordf_t extrusion_spacing,
-                                                 const plugin_run_context *run_ctx)
+                                                 PluginCall run_ctx)
 {
     if (extra_perims.empty())
         return {};
@@ -813,7 +813,7 @@ void append_overhang_paths(storage_handle *storage,
                            std::vector<GeneratedPath> &dst,
                            const PolylineCollection &polylines,
                            const OverhangGenerationInput &input,
-                           const plugin_run_context *run_ctx)
+                           PluginCall run_ctx)
 {
     const coord_t min_split_length = minimum_printable_split_length(input.overhang_spacing);
     throw_if_cancelled(run_ctx);
@@ -831,7 +831,7 @@ void append_overhang_paths(storage_handle *storage,
 StoredPolylineCollection clipped_polylines(storage_handle *storage,
                                            const PolylineCollection &polylines,
                                            const ExPolygonCollection &clip_area,
-                                           const plugin_run_context *run_ctx)
+                                           PluginCall run_ctx)
 {
     StoredPolylineCollection out(storage);
     for (Polyline polyline : polylines) {
@@ -861,7 +861,7 @@ void append_medial_axis_paths(storage_handle *storage,
                               std::vector<GeneratedPath> &dst,
                               const ExPolygonCollection &areas,
                               const OverhangGenerationInput &input,
-                              const plugin_run_context *run_ctx)
+                              PluginCall run_ctx)
 {
     /*
     Gap fill is optional for each area: tiny or degenerate shapes may produce no
@@ -896,7 +896,7 @@ bool bridgeable_overhang_area(storage_handle *storage,
                               const ExPolygonCollection &real_overhang,
                               const ExPolygonCollection &anchors,
                               const OverhangGenerationInput &input,
-                              const plugin_run_context *run_ctx)
+                              PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (real_overhang.empty() || anchors.empty())
@@ -966,7 +966,7 @@ OverhangGenerationOutput generate_extra_perimeters_over_overhangs(storage_handle
                                                                   const ExPolygon &island,
                                                                   const ExPolygonCollection &infill_area,
                                                                   const OverhangGenerationInput &input,
-                                                                  const plugin_run_context *run_ctx)
+                                                                  PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     OverhangGenerationOutput out(storage);
@@ -1199,7 +1199,7 @@ OverhangGenerationInput generation_input_for_island(storage_handle *storage,
                                                     uint32_t layer_idx,
                                                     const c_flow &perimeter_flow,
                                                     const c_flow &external_flow,
-                                                    const plugin_run_context *run_ctx)
+                                                    PluginCall run_ctx)
 {
     // Gather the small immutable bundle needed by the overhang-anchor
     // algorithm. Geometry still uses the configured overhang spacing so the
@@ -1257,7 +1257,7 @@ coord_t infill_overlap_for_island(const LayerIsland &island,
 
 void prepend_extra_perimeters_to_root(MutableExtrusionEntity root,
                                       std::vector<std::vector<GeneratedPath>> &extra_perimeters,
-                                      const plugin_run_context *run_ctx)
+                                      PluginCall run_ctx)
 {
     const bool original_was_collection = root.child_count() > 0;
     const bool original_was_fixed_collection =
@@ -1309,7 +1309,7 @@ void publish_fill_areas(const run_ctx_post_perimeter_generation &ctx,
                         const LayerIsland &island,
                         const ExPolygonCollection &fill_areas,
                         const ExPolygonCollection &free_areas,
-                        const plugin_run_context *run_ctx)
+                        PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const int32_t fill_ok = ctx.set_island_fill_areas(island.handle(), fill_areas.handle());
@@ -1327,7 +1327,7 @@ void update_fill_areas(storage_handle *storage,
                        const LayerIsland &island,
                        const OverhangGenerationOutput &generated,
                        coord_t infill_overlap,
-                       const plugin_run_context *run_ctx)
+                       PluginCall run_ctx)
 {
     // Extra perimeter paths consume part of the planned infill area. The strict
     // free area loses the generated extrusion coverage; the wider fill/anchor
@@ -1362,7 +1362,7 @@ void update_fill_areas(storage_handle *storage,
 
 MutableExtrusionEntity first_mutable_perimeter_root(const run_ctx_post_perimeter_generation &ctx,
                                                     const LayerIsland &island,
-                                                    const plugin_run_context *run_ctx)
+                                                    PluginCall run_ctx)
 {
     for (uint32_t idx = 0; idx < island.region_island_count(); ++idx) {
         throw_if_cancelled(run_ctx);
@@ -1382,7 +1382,7 @@ void process_island(const run_ctx_post_perimeter_generation &ctx,
                     const Object &object,
                     const LayerIsland &island,
                     uint32_t layer_idx,
-                    const plugin_run_context *run_ctx)
+                    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     // The module is an island-level post-process. It needs a generated
@@ -1510,41 +1510,33 @@ void ExtraPerimetersOnOverhangs::inilialize_impl(storage_handle *) const
     add_extra_perimeters_on_overhangs_gui_rules(m_orchestrator);
 }
 
-const char *ExtraPerimetersOnOverhangs::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> ExtraPerimetersOnOverhangs::pipeline_setup(PluginCall call, pipeline_post_perimeter_payload &payload) const
 {
-    return "Extra overhang perimeters: %u / %u layers";
-}
-
-void ExtraPerimetersOnOverhangs::setup_run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx != nullptr && ctx->object != nullptr)
-        progress().add_max(Object(ctx->object).layer_count());
-}
-
-void ExtraPerimetersOnOverhangs::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx == nullptr || run_ctx == nullptr || run_ctx->plugin_storage == nullptr ||
-        ctx->print == nullptr || ctx->object == nullptr ||
-        ctx->get_region_island_mutable_extrusion == nullptr ||
-        ctx->set_island_fill_areas == nullptr ||
-        ctx->set_island_fill_free_areas == nullptr)
-        return;
-
-    const Print print(ctx->print);
-    const Object object(ctx->object);
-    for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
-        const Layer layer = object.layer(layer_idx);
-        for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
-            throw_if_cancelled(run_ctx);
-            process_island(*ctx, run_ctx->plugin_storage, print, object, layer.island(island_idx), layer_idx, run_ctx);
-        }
-        progress().increment();
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Extra overhang perimeters: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
     }
+    return progress;
+}
+
+void ExtraPerimetersOnOverhangs::pipeline_run(PluginCall call, pipeline_post_perimeter_payload &payload, PluginCallProgress &progress) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_post_perimeter_generation &ctx = payload.objects[index];
+        const Print print(ctx.print);
+        const Object object(ctx.object);
+        for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
+            worker.throw_if_cancelled();
+            const Layer layer = object.layer(layer_idx);
+            for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
+                worker.throw_if_cancelled();
+                process_island(ctx, worker.storage(), print, object, layer.island(island_idx), layer_idx, worker);
+            }
+            progress.increment();
+        }
+    });
 }
 
 void register_extra_perimeters_on_overhangs_plugin(orchestrator_handle *orch)

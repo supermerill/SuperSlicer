@@ -287,11 +287,12 @@ public:
 
     private:
         friend class Orchestrator;
-        // Borrow context for this thread. A non-null print also registers that Print with the context.
-        RunScope(Orchestrator &orchestrator, RunContext *context, Print *print);
+        // Borrow the execution and Print on this thread. Register the association only for enter_run.
+        RunScope(Orchestrator &orchestrator, RunContext *context, Print *print, bool register_print);
         Orchestrator *orchestrator_;
         RunContext *context_;
         RunContext *previous_context_;
+        Print *previous_print_;
         Print *print_;
         bool owns_registration_ = false;
     };
@@ -855,6 +856,8 @@ public:
     const std::vector<GenericFacetsAnnotationDefinition> &generic_facets_annotations() const { return m_generic_facets_annotations; }
 
 private:
+    // Borrow the Print bound to this thread for the current run, if any.
+    Print *active_run_print() const noexcept;
     mutable std::mutex m_run_contexts_mutex;
     std::map<const Print *, RunContext *> m_run_contexts;
     // Protect access to the map of plugin storages during execution. Startup is serialized separately.

@@ -47,10 +47,10 @@ The normal call flow is:
     SupportDemandBridgeRemoval::inilialize_impl()
     `-- create dont_support_bridges and its GUI activation rules
 
-    SupportDemandBridgeRemoval::setup_run_impl()
+    SupportDemandBridgeRemoval::pipeline_setup()
     `-- reserve progress for object islands after layer zero
 
-    SupportDemandBridgeRemoval::run_impl()
+    SupportDemandBridgeRemoval::pipeline_run()
     `-- read the object setting
         |-- disabled?
         |   `-- leave support demand unchanged
@@ -112,7 +112,7 @@ ClipperOperand bridge_areas_for_island(storage_handle *storage,
                                       const ClipperContext &clipper,
                                       double &line_width);
 // Replace the island's demand only after stroke subtraction and bounded thin-leftover cleanup have succeeded.
-void remove_bridges_from_island_demand(const plugin_run_context *run_ctx,
+void remove_bridges_from_island_demand(PluginCall call,
                                       storage_handle *storage,
                                       const Layer &lower_layer,
                                       const LayerIsland &island,
@@ -163,7 +163,7 @@ ClipperOperand bridge_areas_for_island(storage_handle *storage,
     return bridges.empty() ? std::move(bridges) : clipper_union(bridges);
 }
 
-void remove_bridges_from_island_demand(const plugin_run_context *run_ctx,
+void remove_bridges_from_island_demand(PluginCall call,
                                        storage_handle *storage,
                                        const Layer &lower_layer,
                                        const LayerIsland &island,
@@ -181,7 +181,7 @@ void remove_bridges_from_island_demand(const plugin_run_context *run_ctx,
     ClipperOperand remaining = clipper_diff_with_safety_offset(clipper(existing), bridges);
     Common::remove_leftovers_along_strokes(clipper, bridges, line_width, remaining);
     StoredExPolygonCollection cleaned_demand = remaining.to_expolygon_collection();
-    expolygons_move(support_demand_get_island_mutable(run_ctx, island.handle()), cleaned_demand.mutable_handle());
+    expolygons_move(support_demand_get_island_mutable_v2(call.context(), island.handle()), cleaned_demand.mutable_handle());
 }
 
 } // namespace
@@ -239,11 +239,6 @@ int32_t SupportDemandBridgeRemoval::defined_config_keys(const char **keys) const
     return 1;
 }
 
-const char *SupportDemandBridgeRemoval::progress_message_format_impl() const noexcept
-{
-    return "Support demand bridge removal: %u / %u islands";
-}
-
 const char *SupportDemandBridgeRemoval::print_ui_fragment() noexcept
 {
     return "page:Support material\n"
@@ -278,51 +273,38 @@ void SupportDemandBridgeRemoval::inilialize_impl(storage_handle *) const
         .add_to(m_orchestrator);
 }
 
-// Borrows a post-perimeter payload and reserves progress above layer zero when bridge removal is enabled; missing payload does nothing and cancellation propagates.
-void SupportDemandBridgeRemoval::setup_run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<PluginCallProgress> SupportDemandBridgeRemoval::pipeline_setup(PluginCall call, pipeline_post_perimeter_payload &payload) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    const BridgeRemovalConfig config = read_object_config(object);
-    if (config.dont_support_bridges)
-        progress().add_max(Common::island_work_count(object, 1));
+    auto progress = std::make_unique<PluginCallProgress>(call, payload.count);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Support demand bridge removal: %u / %u islands");
+    call.parallel_for(0, payload.count, [&](PluginCall, uint32_t index, storage_handle *) {
+        const Object object(payload.objects[index].object);
+        if (read_object_config(object).dont_support_bridges)
+            progress->add_max(Common::island_work_count(object, 1));
+    });
+    return progress;
 }
 
-void SupportDemandBridgeRemoval::run_impl(const plugin_run_context *run_ctx) const
+void SupportDemandBridgeRemoval::pipeline_run(PluginCall call, pipeline_post_perimeter_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    const BridgeRemovalConfig config = read_object_config(object);
-    if (!config.dont_support_bridges) {
-        progress().finish_run();
-        return;
-    }
-
-    storage_handle *storage = run_ctx->plugin_storage;
-    ClipperContext clipper(storage);
-    for (uint32_t layer_idx = 1; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
-
-        const Layer layer = object.layer(layer_idx);
-        const Layer lower_layer = object.layer(layer_idx - 1);
-        for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
-            throw_if_cancelled(run_ctx);
-
-            const LayerIsland island = layer.island(island_idx);
-            remove_bridges_from_island_demand(run_ctx, storage, lower_layer, island, clipper);
-            progress().increment();
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const Object object(payload.objects[index].object);
+        if (read_object_config(object).dont_support_bridges) {
+            storage_handle *storage = worker.storage();
+            ClipperContext clipper(storage);
+            for (uint32_t layer_idx = 1; layer_idx < object.layer_count(); ++layer_idx) {
+                worker.throw_if_cancelled();
+                const Layer layer = object.layer(layer_idx);
+                const Layer lower_layer = object.layer(layer_idx - 1);
+                for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
+                    worker.throw_if_cancelled();
+                    remove_bridges_from_island_demand(worker, storage, lower_layer, layer.island(island_idx), clipper);
+                    progress.increment();
+                }
+            }
         }
-    }
-
-    progress().finish_run();
+        progress.finish_run();
+    });
 }
 
 void register_support_demand_bridge_removal_plugin(orchestrator_handle *orch)

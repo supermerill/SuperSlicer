@@ -6,7 +6,8 @@
 #ifndef plugins_perimeter_loopdirection_hpp_
 #define plugins_perimeter_loopdirection_hpp_
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 namespace slic3r_api { namespace Perimeter { namespace LoopDirectionPlugin {
 
@@ -15,13 +16,14 @@ namespace slic3r_api { namespace Perimeter { namespace LoopDirectionPlugin {
 // perimeter_reverse, or for the overhanging loops of a steep overhang by
 // overhangs_reverse. It runs after overhang detection, whatever generator made the
 // loops, and forbids later steps to reverse them. It defines perimeter_reverse.
-class LoopDirection : public PluginBase
+class LoopDirection : public PluginPipeline<pipeline_post_perimeter_payload, PluginCallProgress>
 {
 public:
     static LoopDirection &instance(orchestrator_handle *orch);
 
 private:
-    LoopDirection(orchestrator_handle *orch) : PluginBase(orch) {}
+    // Bind the loop-direction provider to the host.
+    LoopDirection(orchestrator_handle *orch) : PluginPipeline(orch) {}
 
     const char *id_impl() const noexcept override;
     const char *name_impl() const noexcept override;
@@ -31,10 +33,11 @@ private:
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
-    const char *progress_message_format_impl() const noexcept override;
     void inilialize_impl(storage_handle *storage) const override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Count layers across the print before publishing progress.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall, pipeline_post_perimeter_payload &) const override;
+    // Set loop direction on each object and count completed layers.
+    void pipeline_run(PluginCall, pipeline_post_perimeter_payload &, PluginCallProgress &) const override;
 };
 
 void register_loop_direction_plugin(orchestrator_handle *orch);

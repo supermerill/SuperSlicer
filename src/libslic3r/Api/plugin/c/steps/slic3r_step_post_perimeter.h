@@ -6,7 +6,7 @@
 #define slic3r_step_post_perimeter_h_
 
 #define SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MINOR 0u
+#define SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MINOR 1u
 
 #include "slic3r_step_common.h"
 
@@ -27,7 +27,8 @@ bridge/overhang tagging, fuzzy skin, seam/vase annotations, or any operation
 that clips/remaps the area that will later be filled.
 
 Normal usage:
-- cast plugin_run_context with plugin_ctx_as_post_perimeter_generation();
+- for legacy execution, cast plugin_run_context with plugin_ctx_as_post_perimeter_generation();
+- for pipeline execution, visit the object records in pipeline_post_perimeter_payload;
 - iterate object -> layers -> islands -> region islands with the data-tree API;
 - call get_region_island_mutable_extrusion() when an extrusion bucket has to be
   edited even though the traversal uses const LayerRegionIsland handles;
@@ -39,6 +40,11 @@ and are valid only for the current callback. Returned mutable extrusion roots
 are also borrowed; do not free them. The fill-area setters copy the source
 collection immediately, so the plugin may discard or reuse its source storage
 after the callback returns.
+
+Support demand is writable from STEP_SUPPORT_DEMAND through STEP_SUPPORT.
+Use support_demand_get_island_mutable() in a legacy callback or
+support_demand_get_island_mutable_v2() with the pipeline call context
+(PluginCall::context() in C++).
 */
 typedef extrusion_entity_handle *(*post_perimeter_get_region_island_mutable_extrusion_fn)(
     const layer_region_island_handle *region_island,
@@ -97,6 +103,16 @@ typedef struct run_ctx_post_perimeter_generation {
     post_perimeter_set_island_fill_areas_fn set_island_fill_areas;
     post_perimeter_set_island_fill_free_areas_fn set_island_fill_free_areas;
 } run_ctx_post_perimeter_generation;
+
+/* Pipeline callbacks borrow the host-owned, read-only objects[0..count)
+   records and their callbacks until the execution ends (objects may be NULL
+   when count is 0). Do not retain or modify the array. Write only during a
+   callback bound to the execution; in a joined worker, edit only that worker's
+   assigned object and layer. */
+typedef struct pipeline_post_perimeter_payload {
+    uint32_t count;
+    const run_ctx_post_perimeter_generation *objects;
+} pipeline_post_perimeter_payload;
 
 static inline const run_ctx_post_perimeter_generation *
 plugin_ctx_as_post_perimeter_generation(const plugin_run_context *ctx)

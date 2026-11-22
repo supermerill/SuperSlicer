@@ -977,8 +977,11 @@ void ensure_plugin_test_runtime_initialized()
         slic3r_api::Perimeter::MarkFirstLoopPlugin::register_mark_first_loop_plugin(orchestrator_handle_value);
         slic3r_api::Perimeter::ExtraPerimetersOnOverhangsPlugin::register_extra_perimeters_on_overhangs_plugin(
             orchestrator_handle_value);
-        slic3r_api::Perimeter::ExtraPerimeterOverhangWavePlugin::register_extra_perimeter_overhang_wave_plugin(
-            orchestrator_handle_value);
+        if (const char *repository = std::getenv("SLIC3R_TEST_OVERHANG_WAVE_REPOSITORY"))
+            load_plugin_packages_from_repository(boost::filesystem::path(repository), orchestrator);
+        else
+            slic3r_api::Perimeter::ExtraPerimeterOverhangWavePlugin::register_extra_perimeter_overhang_wave_plugin(
+                orchestrator_handle_value);
         slic3r_api::Perimeter::DetectOverhangPlugin::register_detect_overhang_plugin(orchestrator_handle_value);
         slic3r_api::Perimeter::FuzzySkinPlugin::register_fuzzy_skin_plugin(orchestrator_handle_value);
         slic3r_api::Perimeter::LoopDirectionPlugin::register_loop_direction_plugin(orchestrator_handle_value);

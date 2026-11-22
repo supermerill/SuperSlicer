@@ -16,6 +16,7 @@
 
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_bridge.h"
+#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/PrintingExtrusionScopeProperty.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_extrusion_property.h"
@@ -25,6 +26,7 @@
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
+#include "libslic3r/Steps/StepRunner.hpp"
 
 #include "Orchestrator.hpp"
 #include "Plugin.hpp"
@@ -625,9 +627,18 @@ bridge_detector_instance orchestrator_create_bridge_detector(orchestrator_handle
     bridge_detector_instance out = {};
     if (input == nullptr)
         return out;
-    Slic3r::Orchestrator *orchestrator = orch == nullptr ? &Slic3r::Orchestrator::instance() :
-                                                           reinterpret_cast<Slic3r::Orchestrator *>(orch);
-    return orchestrator == nullptr ? out : orchestrator->create_bridge_detector(*input);
+    Slic3r::Orchestrator *orchestrator = reinterpret_cast<Slic3r::Orchestrator *>(orch);
+    try {
+        if (orchestrator == nullptr)
+            orchestrator = &Slic3r::Orchestrator::instance();
+        return orchestrator->create_bridge_detector(*input);
+    } catch (const slic3r_api::PluginCancelled &) {
+        // The bound execution already owns the stop.
+    } catch (...) {
+        if (orchestrator != nullptr && orchestrator->find_run_context(nullptr) != nullptr)
+            Slic3r::Steps::Detail::contain_callback_failure(*orchestrator, BRIDGE_DETECTOR);
+    }
+    return out;
 }
 
 slic3r_property_type orchestrator_register_property(orchestrator_handle *orch,

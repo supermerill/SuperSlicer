@@ -21,6 +21,7 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_geometry.h"
+#include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -97,6 +98,34 @@ private:
     void run_impl(const plugin_run_context *) const override {}
 };
 
+// Record the Print and cancellation value supplied by the bridge service factory.
+class BridgeCallProbe final : public slic3r_api::PluginBase
+{
+public:
+    // Bind the probe to the host used to dispatch the service.
+    explicit BridgeCallProbe(orchestrator_handle *host) : PluginBase(host) {}
+    mutable const print_handle *print = nullptr;
+    mutable bool cancelled = false;
+    bool fail = false;
+private:
+    // Select the probe over the native bridge detector while it is active.
+    const char *id_impl() const noexcept override { return "test.bridge_detector.call_context"; }
+    slicing_step_t step_impl() const noexcept override { return BRIDGE_DETECTOR; }
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    int32_t priority_impl() const noexcept override { return 10000; }
+    // Only observe the caller; no detector or geometry is created.
+    void run_impl(const plugin_run_context *ctx) const override
+    {
+        print = ctx->print;
+        cancelled = slic3r_api::is_cancelled(ctx);
+        if (fail)
+            slic3r_api::report_error(ctx, "bridge probe failure");
+    }
+};
+
+// Register a raw service without the C++ plugin wrapper that normally catches callback exceptions.
+void register_throwing_bridge_probe(Orchestrator &host);
+
 // Return the process-lifetime probe; fail the case if registration fails.
 Plugin &call_probe(Orchestrator &host);
 
@@ -149,7 +178,142 @@ Plugin &call_probe(Orchestrator &host)
     REQUIRE(registered);
     return *host.get_plugin("test.plugin_call_context");
 }
+
+void register_throwing_bridge_probe(Orchestrator &host)
+{
+    static const raw_plugin_descriptor descriptor{
+        sizeof(raw_plugin_descriptor), BRIDGE_DETECTOR, "test.bridge_detector.throwing", "Throwing bridge probe",
+        "Tests factory failure containment.", "", 10000, RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY,
+        {}, 0, 0, nullptr, nullptr};
+    static const plugin_vtable table{
+        sizeof(plugin_vtable),
+        {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        [](void *) { return &descriptor; },
+        [](void *, storage_handle *) -> int32_t { return PLUGIN_ERROR_OK; },
+        nullptr,
+        [](void *, const plugin_run_context *, uint32_t) {},
+        [](void *, const plugin_run_context *) {},
+        [](void *, const plugin_run_context *) { throw std::runtime_error("intentional bridge factory failure"); },
+        nullptr};
+    static int probe = 0;
+    static const bool registered = host.register_plugin({&probe, &table});
+    REQUIRE(registered);
+}
 } // namespace
+
+// Run the bridge factory from a worker bound to one Print while another Print is active.
+TEST_CASE("Bridge detector factory borrows the worker's Print and observes its cancellation",
+          "[plugins][plugin-call-context][bridge-detector]")
+{
+    Orchestrator &host = Orchestrator::instance();
+    Plugin &plugin = call_probe(host);
+    static BridgeCallProbe detector(host.handle());
+    static const bool registered = host.register_plugin(detector.c_instance());
+    REQUIRE(registered);
+    struct Deactivate {
+        Orchestrator &host;
+        // Restore the bridge service selection at scope exit.
+        ~Deactivate() { host.set_plugin_active("test.bridge_detector.call_context", false); }
+    } deactivate{host};
+    REQUIRE(host.set_plugin_active("test.bridge_detector.call_context", true));
+    const bridge_detector_create_input input{};
+    REQUIRE(host.find_run_context(nullptr) == nullptr);
+    orchestrator_create_bridge_detector(nullptr, &input);
+    CHECK(detector.print == nullptr);
+    CHECK_FALSE(detector.cancelled);
+    const bool service_error = GENERATE(false, true);
+    const bool global_before = host.is_plugin_cancelled();
+    Print print;
+    Orchestrator::RunContext run;
+    REQUIRE(host.find_run_context(&print) == nullptr);
+    Print other;
+    Orchestrator::RunContext other_run;
+    Orchestrator::RunScope other_scope = host.enter_run(other_run, &other);
+    other.cancel();
+    PluginExecution execution(host, plugin, print, STEP_POST_PERIMETER, run);
+    bool ignored_foreign_cancellation = false, saw_own_cancellation = false;
+    const print_handle *first_print = nullptr, *second_print = nullptr;
+    const std::thread::id caller = std::this_thread::get_id();
+    std::thread::id worker_thread;
+    bool stopped = false;
+    detector.fail = service_error;
+    std::thread worker([&] {
+        const Orchestrator::RunScope binding = execution.bind_run();
+        worker_thread = std::this_thread::get_id();
+        orchestrator_create_bridge_detector(nullptr, &input);
+        first_print = detector.print;
+        ignored_foreign_cancellation = !detector.cancelled;
+        if (!service_error) {
+            print.cancel();
+            orchestrator_create_bridge_detector(nullptr, &input);
+            second_print = detector.print;
+            saw_own_cancellation = detector.cancelled;
+        }
+        stopped = execution.stopped();
+    });
+    worker.join();
+    detector.fail = false;
+    CHECK(worker_thread != caller);
+    CHECK(stopped);
+    CHECK(first_print == reinterpret_cast<const print_handle *>(&print));
+    CHECK(ignored_foreign_cancellation);
+    if (service_error) {
+        CHECK(run.plugin_cancel_requested());
+        CHECK_FALSE(other_run.plugin_cancel_requested());
+        CHECK_FALSE(print.canceled());
+        host.consume_plugin_messages();
+    } else {
+        CHECK(second_print == first_print);
+        CHECK(saw_own_cancellation);
+    }
+    CHECK(host.find_run_context(&print) == nullptr);
+    orchestrator_create_bridge_detector(nullptr, &input);
+    CHECK(detector.print == reinterpret_cast<const print_handle *>(&other));
+    CHECK(detector.cancelled);
+    // A fresh thread sees neither Print's binding, and can check the global stop flag.
+    bool global_after = !global_before;
+    std::thread unbound([&] { global_after = host.is_plugin_cancelled(); });
+    unbound.join();
+    CHECK(global_after == global_before);
+}
+
+// Verify a raw factory exception returns no detector and stops only a bound execution.
+TEST_CASE("Bridge detector factory contains exceptions from the native callback",
+          "[plugins][plugin-call-context][bridge-detector]")
+{
+    Orchestrator &host = Orchestrator::instance();
+    Plugin &plugin = call_probe(host);
+    register_throwing_bridge_probe(host);
+    struct Deactivate {
+        Orchestrator &host;
+        // Restore the native provider selection at scope exit.
+        ~Deactivate() { host.set_plugin_active("test.bridge_detector.throwing", false); }
+    } deactivate{host};
+    REQUIRE(host.set_plugin_active("test.bridge_detector.throwing", true));
+    const bridge_detector_create_input input{};
+    REQUIRE(host.find_run_context(nullptr) == nullptr);
+    const bool global_before = host.is_plugin_cancelled();
+    bridge_detector_instance result{};
+    CHECK_NOTHROW(result = orchestrator_create_bridge_detector(nullptr, &input));
+    CHECK(result.ctx == nullptr);
+    CHECK(result.vt == nullptr);
+    CHECK(host.is_plugin_cancelled() == global_before);
+
+    Print print;
+    Orchestrator::RunContext run;
+    PluginExecution execution(host, plugin, print, STEP_POST_PERIMETER, run);
+    REQUIRE(host.find_run_context(&print) == nullptr);
+    {
+        const Orchestrator::RunScope binding = execution.bind_run();
+        CHECK_NOTHROW(result = orchestrator_create_bridge_detector(nullptr, &input));
+        CHECK(result.ctx == nullptr);
+        CHECK(result.vt == nullptr);
+    }
+    CHECK(execution.stopped());
+    CHECK(run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host);
+    CHECK(host.is_plugin_cancelled() == global_before);
+    host.consume_plugin_messages();
+}
 
 // Verify cancellation and diagnostics are bound to the supplied execution.
 TEST_CASE_METHOD(ExecutionFixture, "Call context uses the supplied Print and run", "[plugins][plugin-call-context]")

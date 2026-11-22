@@ -381,6 +381,16 @@ SLIC3R_HOST_API int32_t orchestrator_register_translation_catalog(
     const char *locale_directory
 );
 
+/* Borrow the calling thread's bound Print and cancellation context only during
+   creation. Without a binding the detector has no Print or execution
+   attribution. A provider's report_error may still request a global stop in
+   that case, as in legacy execution.
+
+   If the factory throws, this function catches the exception and returns an
+   empty instance. A host failure stops the bound execution if there
+   is one, but does not request a global stop without a binding.
+   The caller owns a valid returned instance and releases it with
+   bridge_detector_destroy(). */
 SLIC3R_HOST_API bridge_detector_instance orchestrator_create_bridge_detector(
     orchestrator_handle *orch,
     const bridge_detector_create_input *input

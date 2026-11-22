@@ -51,10 +51,10 @@ fragments remain continuous loops for the ordering step.
 
 The normal call flow is:
 
-    DetectOverhang::setup_run_impl()
+    DetectOverhang::pipeline_setup()
     `-- reserve one progress unit per object layer
 
-    DetectOverhang::run_impl()
+    DetectOverhang::pipeline_run()
     `-- walk object layers (skip layer 0)
         `-- process_island()
             |-- segregate overhang settings by region
@@ -162,10 +162,13 @@ struct Fragment
 // Replace a leaf with its classified fragments while retaining their fixed order.
 void replace_root_leaf_with_fragments(MutableExtrusionEntity root, std::vector<Fragment> &fragments);
 
-// Return an owned subdivision of borrowed points with exact original vertices; non-positive limits leave the path unchanged, and cancellation or allocation failures propagate.
+// Subdivide borrowed segments to measure their support. Return an owned copy for
+// fewer than two points or a nonpositive limit. Otherwise interpolate between
+// intact original vertices so rounding cannot open a closed loop.
+// Cancellation and allocation failures propagate to the caller.
 std::vector<c_point> densify_points(const std::vector<c_point> &points,
                                    coord_t max_segment_length,
-                                   const plugin_run_context *run_ctx);
+                                   PluginCall run_ctx);
 
 StoredPolyline polyline_from_points(storage_handle *storage, const std::vector<c_point> &points)
 {
@@ -370,15 +373,9 @@ void merge_tiny_fragments(std::vector<Fragment> &fragments)
     }
 }
 
-// Return owned measuring spans from borrowed path points without changing the
-// input. Positive max_segment_length determines the subdivision count; paths with
-// fewer than two points or non-positive limits are copied unchanged. Intermediate
-// points are interpolated, but original vertices are copied exactly: point_at()
-// truncates to integer coordinates, and a shifted vertex would open a closed loop.
-// Cancellation through run_ctx and allocation failures propagate to the caller.
 std::vector<c_point> densify_points(const std::vector<c_point> &points,
                                    coord_t max_segment_length,
-                                   const plugin_run_context *run_ctx)
+                                   PluginCall run_ctx)
 {
     // Dynamic overhang flow/speed depends on the distance to support along the
     // path. Long straight segments would hide that variation if only endpoints
@@ -406,7 +403,7 @@ std::vector<c_point> densify_points(const std::vector<c_point> &points,
 StoredExPolygonCollection supported_centerline_area(storage_handle *storage,
                                                     const LayerIsland &island,
                                                     coord_t external_perimeter_width,
-                                                    const plugin_run_context *run_ctx)
+                                                    PluginCall run_ctx)
 {
     StoredExPolygonCollection lower_slices(storage);
     for (uint32_t idx = 0; idx < island.lower_island_count(); ++idx) {
@@ -666,7 +663,7 @@ void append_overhang_fragments(storage_handle *storage,
                                const LineDistancer &support_distancer,
                                const CurledLineProximity &curled_lines,
                                std::vector<Fragment> &fragments,
-                               const plugin_run_context *run_ctx)
+                               PluginCall run_ctx)
 {
     if (polyline.size() < 2)
         return;
@@ -734,7 +731,7 @@ void append_region_fragments(storage_handle *storage,
                              const LineDistancer &support_distancer,
                              const CurledLineProximity &curled_lines,
                              std::vector<Fragment> &fragments,
-                             const plugin_run_context *run_ctx)
+                             PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     StoredPolylineCollection region_polylines = setting_clip.intersections(source_polyline);
@@ -776,7 +773,7 @@ std::vector<Fragment> split_leaf(storage_handle *storage,
                                  const CurledLineProximity &curled_lines,
                                  MutableExtrusionEntity entity,
                                  const EPropertyAttributes &effective_attributes,
-                                 const plugin_run_context *run_ctx)
+                                 PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     std::vector<Fragment> fragments;
@@ -859,7 +856,7 @@ public:
                           const LineDistancer &support_distancer,
                           const ExPolygonCollection &supported_area,
                           const CurledLineProximity &curled_lines,
-                          const plugin_run_context *run_ctx) :
+                          PluginCall run_ctx) :
         m_storage(storage),
         m_settings(settings),
         m_region_island(region_island),
@@ -902,7 +899,7 @@ private:
     const LineDistancer &m_support_distancer;
     const ExPolygonCollection &m_supported_area;
     const CurledLineProximity &m_curled_lines;
-    const plugin_run_context *m_run_ctx = nullptr;
+    PluginCall m_run_ctx;
 };
 
 void process_region_island(const run_ctx_post_perimeter_generation &ctx,
@@ -912,7 +909,7 @@ void process_region_island(const run_ctx_post_perimeter_generation &ctx,
                            const ExPolygonCollection &supported_area,
                            const LineDistancer &support_distancer,
                            const CurledLineProximity &curled_lines,
-                           const plugin_run_context *run_ctx)
+                           PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (ctx.get_region_island_mutable_extrusion == nullptr ||
@@ -944,7 +941,7 @@ coord_t external_perimeter_width(const LayerIsland &island)
 void process_island(const run_ctx_post_perimeter_generation &ctx,
                     storage_handle *storage,
                     const LayerIsland &island,
-                    const plugin_run_context *run_ctx)
+                    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (island.region_count() == 0 || island.region_island_count() == 0)
@@ -1023,38 +1020,34 @@ int32_t DetectOverhang::used_config_keys(raw_used_config_key *keys) const noexce
     return int32_t(sizeof(k_used_config_keys) / sizeof(k_used_config_keys[0]));
 }
 
-const char *DetectOverhang::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> DetectOverhang::pipeline_setup(PluginCall call, pipeline_post_perimeter_payload &payload) const
 {
-    return "Detecting overhangs: %u / %u layers";
-}
-
-void DetectOverhang::setup_run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx != nullptr && ctx->object != nullptr)
-        progress().add_max(Object(ctx->object).layer_count());
-}
-
-void DetectOverhang::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
-        const Layer layer = object.layer(layer_idx);
-        if (layer_idx > 0) {
-            for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
-                throw_if_cancelled(run_ctx);
-                process_island(*ctx, run_ctx->plugin_storage, layer.island(island_idx), run_ctx);
-            }
-        }
-        progress().increment();
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Detecting overhangs: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
     }
+    return progress;
+}
+
+void DetectOverhang::pipeline_run(PluginCall call, pipeline_post_perimeter_payload &payload, PluginCallProgress &progress) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_post_perimeter_generation &ctx = payload.objects[index];
+        const Object object(ctx.object);
+        for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
+            worker.throw_if_cancelled();
+            const Layer layer = object.layer(layer_idx);
+            if (layer_idx > 0) {
+                for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
+                    worker.throw_if_cancelled();
+                    process_island(ctx, worker.storage(), layer.island(island_idx), worker);
+                }
+            }
+            progress.increment();
+        }
+    });
 }
 
 void register_detect_overhang_plugin(orchestrator_handle *orch)

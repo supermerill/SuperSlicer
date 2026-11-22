@@ -20,6 +20,9 @@ exposed through the C plugin ABI. It owns the returned
 the service. The built-in provider copies the geometry it needs when the
 instance is created.
 
+The factory uses the Print and cancellation context bound to the calling thread.
+Without a binding the service is not attributed to a Print or execution.
+
 The usual consumer-side sequence is:
 
     create bridge_detector_create_input

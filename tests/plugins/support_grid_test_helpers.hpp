@@ -123,7 +123,7 @@ inline void prefix(Print &print)
     Steps::StepGeneratePerimeter::prepare(print);
     Steps::StepGeneratePerimeter::run_step(host, print);
     Steps::StepPostPerimeterGeneration::prepare(print);
-    Steps::StepPostPerimeterGeneration::run_step(host, print);
+    Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, host, print);
     Steps::StepSurfaceGeneration::prepare(print);
     Steps::StepSurfaceGeneration::run_step(host, print);
     Steps::StepPrepareInfill::prepare(print);

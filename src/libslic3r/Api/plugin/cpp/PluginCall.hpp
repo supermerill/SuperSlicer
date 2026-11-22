@@ -101,6 +101,9 @@ private:
 
 static_assert(std::is_trivially_copyable_v<PluginCall>);
 
+// Check for a stop through the borrowed pipeline execution.
+inline void throw_if_cancelled(PluginCall call) { call.throw_if_cancelled(); }
+
 // Use this value in code shared by legacy callbacks that receive
 // plugin_run_context and pipeline callbacks that receive PluginCall.
 // Use PluginCall directly in code that only serves pipeline callbacks.

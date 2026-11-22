@@ -20,7 +20,8 @@ rule, in the .cpp.
 #ifndef plugins_perimeter_extraperimetersonoverhangs_hpp_
 #define plugins_perimeter_extraperimetersonoverhangs_hpp_
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 namespace slic3r_api { namespace Perimeter { namespace ExtraPerimetersOnOverhangsPlugin {
 
@@ -28,13 +29,14 @@ namespace slic3r_api { namespace Perimeter { namespace ExtraPerimetersOnOverhang
 // the main perimeter generator has produced the normal perimeter tree. The
 // generated paths are inserted before the normal perimeters so they can anchor
 // into supported plastic before the rest of the island is printed.
-class ExtraPerimetersOnOverhangs : public PluginBase
+class ExtraPerimetersOnOverhangs : public PluginPipeline<pipeline_post_perimeter_payload, PluginCallProgress>
 {
 public:
     static ExtraPerimetersOnOverhangs &instance(orchestrator_handle *orch);
 
 private:
-    ExtraPerimetersOnOverhangs(orchestrator_handle *orch) : PluginBase(orch) {}
+    // Bind the overhang perimeter generator to the host.
+    ExtraPerimetersOnOverhangs(orchestrator_handle *orch) : PluginPipeline(orch) {}
 
     const char *id_impl() const noexcept override;
     const char *name_impl() const noexcept override;
@@ -47,9 +49,10 @@ private:
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *) const override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Reserve one progress unit per layer.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall, pipeline_post_perimeter_payload &) const override;
+    // Generate and publish extra perimeters independently per object.
+    void pipeline_run(PluginCall, pipeline_post_perimeter_payload &, PluginCallProgress &) const override;
 };
 
 void register_extra_perimeters_on_overhangs_plugin(orchestrator_handle *orch);

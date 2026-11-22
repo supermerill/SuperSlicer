@@ -26,7 +26,9 @@ bridge_detector_instance Orchestrator::create_bridge_detector(const bridge_detec
         return lhs->get_priority() < rhs->get_priority();
     });
 
+    // A bound worker can carry an execution that is not registered by Print.
     plugin_host_context host_context = this->prepare_plugin_host_context(BRIDGE_DETECTOR, plugin);
+    host_context.print = this->active_run_print();
     plugin_run_context context = this->prepare_plugin_run_context(BRIDGE_DETECTOR, plugin, &host_context);
 
     run_ctx_bridge_detector context_bd = {};

@@ -48,7 +48,7 @@ are written back.
 
 The normal call flow is:
 
-    FuzzySkin::run_impl()
+    FuzzySkin::pipeline_run()
     `-- walk object layers and layer islands
         `-- process_island()
             |-- segregate fuzzy-skin settings by region
@@ -296,7 +296,7 @@ FuzzyPartition build_fuzzy_partition(storage_handle *storage,
                                      double nozzle_diameter,
                                      raw_extrusion_role role,
                                      const InheritedExtrusionState &state,
-                                     const plugin_run_context *run_ctx)
+                                     PluginCall run_ctx)
 {
     std::vector<FuzzyClip> fuzzy_clips;
 
@@ -394,7 +394,7 @@ void split_leaf_and_collect_targets(storage_handle *storage,
                                     raw_extrusion_role role,
                                     const InheritedExtrusionState &state,
                                     std::vector<FuzzyTarget> &targets,
-                                    const plugin_run_context *run_ctx)
+                                    PluginCall run_ctx)
 {
     FuzzyPartition partition = build_fuzzy_partition(storage, island_slice, areas, painting,
                                                      nozzle_diameter, role, state, run_ctx);
@@ -433,7 +433,7 @@ void process_entity(storage_handle *storage,
                     raw_extrusion_role role,
                     const InheritedExtrusionState &parent_state,
                     std::vector<FuzzyTarget> &targets,
-                    const plugin_run_context *run_ctx)
+                    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     // Walk the extrusion tree directly instead of flattening it. The generic
@@ -492,7 +492,7 @@ uint32_t seed_from_points(const std::vector<c_point> &points)
 
 std::vector<c_point> remove_fuzzy_self_crossings(std::vector<c_point> points,
                                                 bool closed,
-                                                const plugin_run_context *run_ctx)
+                                                PluginCall run_ctx)
 {
     // Fuzzy offsets are random enough that a local back-and-forth can sometimes
     // fold over itself. The repair keeps the first and last point of the folded
@@ -604,15 +604,15 @@ std::vector<c_point> remove_fuzzy_self_crossings(std::vector<c_point> points,
 // are declared here and implemented immediately below it.
 void fuzzy_polygon(std::vector<c_point> &points,
                    const FuzzyParameters &params,
-                   const plugin_run_context *run_ctx);
+                   PluginCall run_ctx);
 void fuzzy_extrusion_line(std::vector<c_point> &points,
                           const FuzzyParameters &params,
-                          const plugin_run_context *run_ctx);
+                          PluginCall run_ctx);
 
 // Thanks Cura developers for this function.
 void fuzzy_paths(MutableExtrusionEntity entity,
                  const FuzzyParameters &params,
-                 const plugin_run_context *run_ctx)
+                 PluginCall run_ctx)
 {
     // This is the compact entry point for the Cura-derived fuzzy algorithm:
     // read the current centerline, perturb it as either a closed polygon or an
@@ -643,7 +643,7 @@ void fuzzy_paths(MutableExtrusionEntity entity,
 // Thanks Cura developers for this function.
 void fuzzy_polygon(std::vector<c_point> &points,
                    const FuzzyParameters &params,
-                   const plugin_run_context *run_ctx)
+                   PluginCall run_ctx)
 {
     // Closed paths are processed as a ring, then explicitly closed again. This
     // keeps loop semantics intact even when the first randomized point moves.
@@ -721,7 +721,7 @@ void fuzzy_polygon(std::vector<c_point> &points,
 // This plugin variant keeps the same point-placement idea for an open polyline.
 void fuzzy_extrusion_line(std::vector<c_point> &points,
                           const FuzzyParameters &params,
-                          const plugin_run_context *run_ctx)
+                          PluginCall run_ctx)
 {
     // Open paths keep their original endpoints. Only intermediate randomized
     // points are inserted, otherwise travel planning may see a changed start or
@@ -816,7 +816,7 @@ StoredExPolygonCollection painting_polygons_for_island(storage_handle *storage,
                                                        const std::vector<StoredPolygonCollection> *by_layer,
                                                        uint32_t layer_idx,
                                                        coordf_t painting_margin,
-                                                       const plugin_run_context *run_ctx)
+                                                       PluginCall run_ctx)
 {
     StoredExPolygonCollection out(storage);
     if (by_layer == nullptr || layer_idx >= by_layer->size() || (*by_layer)[layer_idx].empty())
@@ -845,7 +845,7 @@ FuzzyPaintingClip painting_clip_for_island(storage_handle *storage,
                                            const std::vector<StoredPolygonCollection> *blockers,
                                            uint32_t layer_idx,
                                            coordf_t painting_margin,
-                                           const plugin_run_context *run_ctx)
+                                           PluginCall run_ctx)
 {
     // Facets are projected per layer for the whole object. Clip them to the
     // current island before mixing them with RegionSettings so nearby islands
@@ -870,7 +870,7 @@ void process_region_island_role(const run_ctx_post_perimeter_generation &ctx,
                                 double nozzle_diameter,
                                 raw_extrusion_role role,
                                 std::vector<FuzzyTarget> &targets,
-                                const plugin_run_context *run_ctx)
+                                PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     // Each role bucket has its own extrusion root. Perimeters and gap fill use
@@ -910,7 +910,7 @@ void process_island(const run_ctx_post_perimeter_generation &ctx,
                     const std::vector<StoredPolygonCollection> *painted_enforcers,
                     const std::vector<StoredPolygonCollection> *painted_blockers,
                     uint32_t layer_idx,
-                    const plugin_run_context *run_ctx)
+                    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     // Build the region-setting map once per island. Every region island inside
@@ -995,11 +995,6 @@ int32_t FuzzySkin::used_config_keys(raw_used_config_key *keys) const noexcept
     return int32_t(sizeof(k_used_config_keys) / sizeof(k_used_config_keys[0]));
 }
 
-const char *FuzzySkin::progress_message_format_impl() const noexcept
-{
-    return "Fuzzy skin: %u / %u layers";
-}
-
 void FuzzySkin::inilialize_impl(storage_handle *) const
 {
     raw_generic_facets_annotation_def def = {};
@@ -1011,53 +1006,51 @@ void FuzzySkin::inilialize_impl(storage_handle *) const
     orchestrator_register_generic_facets_annotation(m_orchestrator, &def);
 }
 
-void FuzzySkin::setup_run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<PluginCallProgress> FuzzySkin::pipeline_setup(PluginCall call, pipeline_post_perimeter_payload &payload) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx != nullptr && ctx->object != nullptr)
-        progress().add_max(Object(ctx->object).layer_count());
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Fuzzy skin: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
+    }
+    return progress;
 }
 
-void FuzzySkin::run_impl(const plugin_run_context *run_ctx) const
+void FuzzySkin::pipeline_run(PluginCall call, pipeline_post_perimeter_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_perimeter_generation *ctx = plugin_ctx_as_post_perimeter_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || run_ctx == nullptr || run_ctx->plugin_storage == nullptr ||
-        ctx->get_region_island_mutable_extrusion == nullptr)
-        return;
-
-    throw_if_cancelled(run_ctx);
-
-    const Object object(ctx->object);
-    throw_if_cancelled(run_ctx);
-    const bool has_painting = object_has_fuzzy_skin_painting(object);
-    std::vector<StoredPolygonCollection> painted_enforcers;
-    std::vector<StoredPolygonCollection> painted_blockers;
-    if (has_painting) {
-        throw_if_cancelled(run_ctx);
-        painted_enforcers = project_painting_to_polygons(
-            run_ctx->plugin_storage, object, k_fuzzy_skin_painting_key, RAW_FACET_PAINTING_ENFORCER);
-        throw_if_cancelled(run_ctx);
-        painted_blockers = project_painting_to_polygons(
-            run_ctx->plugin_storage, object, k_fuzzy_skin_painting_key, RAW_FACET_PAINTING_BLOCKER);
-        throw_if_cancelled(run_ctx);
-    }
-
-    for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
-        const Layer layer = object.layer(layer_idx);
-        if (layer_idx > 0) {
-            for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
-                throw_if_cancelled(run_ctx);
-                process_island(*ctx, run_ctx->plugin_storage, layer.island(island_idx),
-                               has_painting ? &painted_enforcers : nullptr,
-                               has_painting ? &painted_blockers : nullptr,
-                               layer_idx, run_ctx);
-            }
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_post_perimeter_generation &ctx = payload.objects[index];
+        const Object object(ctx.object);
+        storage_handle *storage = worker.storage();
+        const bool has_painting = object_has_fuzzy_skin_painting(object);
+        std::vector<StoredPolygonCollection> painted_enforcers;
+        std::vector<StoredPolygonCollection> painted_blockers;
+        if (has_painting) {
+            worker.throw_if_cancelled();
+            painted_enforcers = project_painting_to_polygons(
+                storage, object, k_fuzzy_skin_painting_key, RAW_FACET_PAINTING_ENFORCER);
+            worker.throw_if_cancelled();
+            painted_blockers = project_painting_to_polygons(
+                storage, object, k_fuzzy_skin_painting_key, RAW_FACET_PAINTING_BLOCKER);
+            worker.throw_if_cancelled();
         }
-        progress().increment();
-    }
+
+        for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
+            worker.throw_if_cancelled();
+            const Layer layer = object.layer(layer_idx);
+            if (layer_idx > 0) {
+                for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
+                    worker.throw_if_cancelled();
+                    process_island(ctx, storage, layer.island(island_idx),
+                                   has_painting ? &painted_enforcers : nullptr,
+                                   has_painting ? &painted_blockers : nullptr,
+                                   layer_idx, worker);
+                }
+            }
+            progress.increment();
+        }
+    });
 }
 
 void register_fuzzy_skin_plugin(orchestrator_handle *orch)

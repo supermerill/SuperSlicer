@@ -154,8 +154,10 @@ struct Orchestrator::RunContext::State
 };
 
 namespace {
-// Host callbacks without a Print use the innermost binding of their calling thread.
+// RunScope borrows and restores both parts of this thread's innermost binding.
+// A worker can carry both even if its Print is not registered in the host map.
 thread_local Orchestrator::RunContext *g_active_run_context = nullptr;
+thread_local Print *g_active_run_print = nullptr;
 }
 
 // Return whether every field of the two selector declarations is equal.
@@ -1567,10 +1569,11 @@ void Orchestrator::RunContext::reset_plugin_cancel()
     state_->plugin_cancel_requested.store(false, std::memory_order_release);
 }
 
-Orchestrator::RunScope::RunScope(Orchestrator &orchestrator, RunContext *context, Print *print)
-    : orchestrator_(&orchestrator), context_(context), previous_context_(g_active_run_context), print_(print)
+Orchestrator::RunScope::RunScope(Orchestrator &orchestrator, RunContext *context, Print *print, bool register_print)
+    : orchestrator_(&orchestrator), context_(context), previous_context_(g_active_run_context),
+      previous_print_(g_active_run_print), print_(print)
 {
-    if (print_ != nullptr) {
+    if (register_print && print_ != nullptr) {
         std::lock_guard<std::mutex> lock(orchestrator_->m_run_contexts_mutex);
         const std::pair<std::map<const Print *, RunContext *>::iterator, bool> inserted =
             orchestrator_->m_run_contexts.emplace(print_, context_);
@@ -1579,6 +1582,7 @@ Orchestrator::RunScope::RunScope(Orchestrator &orchestrator, RunContext *context
         owns_registration_ = inserted.second;
     }
     g_active_run_context = context_;
+    g_active_run_print = context_ == nullptr ? nullptr : print_;
 }
 
 Orchestrator::RunScope::~RunScope()
@@ -1588,16 +1592,18 @@ Orchestrator::RunScope::~RunScope()
         orchestrator_->m_run_contexts.erase(print_);
     }
     g_active_run_context = previous_context_;
+    g_active_run_print = previous_print_;
 }
 
 Orchestrator::RunScope Orchestrator::enter_run(RunContext &context, Print *print)
 {
-    return RunScope(*this, &context, print);
+    return RunScope(*this, &context, print, true);
 }
 
 Orchestrator::RunScope Orchestrator::bind_run(const plugin_host_context *host_context)
 {
-    return RunScope(*this, host_context != nullptr ? static_cast<RunContext *>(host_context->run_context) : nullptr, nullptr);
+    return RunScope(*this, host_context != nullptr ? static_cast<RunContext *>(host_context->run_context) : nullptr,
+                    host_context != nullptr ? host_context->print : nullptr, false);
 }
 
 Orchestrator::RunContext *Orchestrator::find_run_context(const Print *print) const
@@ -1607,6 +1613,11 @@ Orchestrator::RunContext *Orchestrator::find_run_context(const Print *print) con
     std::lock_guard<std::mutex> lock(m_run_contexts_mutex);
     const std::map<const Print *, RunContext *>::const_iterator found = m_run_contexts.find(print);
     return found != m_run_contexts.end() ? found->second : nullptr;
+}
+
+Print *Orchestrator::active_run_print() const noexcept
+{
+    return g_active_run_print;
 }
 
 bool Orchestrator::register_plugin(plugin_instance plugin) {

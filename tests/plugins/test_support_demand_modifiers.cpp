@@ -256,7 +256,7 @@ void run_perimeter_steps(Orchestrator &orchestrator, Print &print)
     Steps::StepGeneratePerimeter::prepare(print);
     Steps::StepGeneratePerimeter::run_step(orchestrator, print);
     Steps::StepPostPerimeterGeneration::prepare(print);
-    Steps::StepPostPerimeterGeneration::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, orchestrator, print);
     bool has_perimeters = false;
     for (const PrintObject &object : print.objects())
         for (const Layer &layer : object.layers())
@@ -535,7 +535,7 @@ ThinStrip run_with_thin_strip(const Scene &scene, const double strip_width_in_li
     Steps::StepGeneratePerimeter::prepare(print);
     Steps::StepGeneratePerimeter::run_step(host, print);
     Steps::StepPostPerimeterGeneration::prepare(print);
-    Steps::StepPostPerimeterGeneration::run_step(host, print);
+    Test::Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, host, print);
     Steps::StepSurfaceGeneration::prepare(print);
     Steps::StepSurfaceGeneration::run_step(host, print);
     Steps::StepPrepareInfill::prepare(print);
