@@ -95,6 +95,10 @@ per-object records. DenseInfill 1.0.4 requires the surface-generation pipeline
 runner for its surface marker. The DenseInfill recipe modifier still uses legacy
 dispatch.
 
+`STEP_FINALIZE_SLICING` 2.1 adds a borrowed array of object records and
+`replace_infill_buckets_v2` for execution-owned donors. Legacy finalizers
+continue to publish through the per-object callback with their plugin storage.
+
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The
 orchestrator 4.0 interface supplies versioned property registration and

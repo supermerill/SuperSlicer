@@ -17,7 +17,8 @@
 
    A certificate here is a fingerprint of the correction records and the data
    they depend on, not independent proof that a bridge can be printed physically.
-   run_step() compares those fingerprints before and after each joined plugin run.
+   run_step() captures those fingerprints before dispatch and checks them after
+   each joined plugin has completed its progress unit.
 
    Selected direct calls, not a timeline:
 
@@ -25,13 +26,14 @@
            |-- object_certificates() [before dispatch and after each provider]
            |   `-- collect_certificates() [validate records and hash path data]
            |       `-- collect_certificates() [recursive children]
-           `-- Detail::run_object_step_plugin() [joined object dispatch]
+           `-- run_object_step_plugin() or run_pipeline_plugin() [joined dispatch]
 
        validate_post()
            `-- object_certificates()
 
    A dispatched plugin can call payload.replace_infill_buckets(), whose host
-   implementation is replace_infill(). This optional callback validates storage
+   implementation is replace_infill(), or call replace_infill_buckets_v2() with
+   its execution and object. Both validate storage
    ownership and every destination/donor before its nonthrowing content swaps;
    rejection or cancellation leaves both sides unchanged and no exception crosses C.
    It is not a direct call from run_step().
@@ -39,7 +41,8 @@
    clear() and prepare() retain no state; validate_pre() accepts the incoming tree.
 
    Plugins run in sequence and their object runs may be concurrent. Run contexts
-   borrow the print, object and plugin storage until all object runs return.
+   borrow the Print and objects until all workers return. Legacy callbacks
+   use the plugin's storage; pipeline workers use storage owned by their execution.
    Replacing tree contents keeps the original roots' identities. The copied roots
    then own the old contents. A failed later plugin does not undo earlier replacements.
 */
@@ -53,6 +56,7 @@
 #include <vector>
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
 #include "libslic3r/Api/plugin/cpp/properties/BridgeProperties.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -78,6 +82,11 @@ struct FinalHostContext {
 // Refusal/cancellation returns 0 unchanged; caught failures request stop, never cross C.
 int32_t replace_infill(const run_ctx_finalize_slicing *ctx, storage_handle *storage,
     const raw_final_infill_replacement *entries, uint32_t count) noexcept;
+// Collect valid destination/donor pairs without changing any roots. Invalid
+// entries reject the whole batch; allocation failures propagate to the caller.
+bool collect_infill_swaps(const PrintObject &object, const PluginStorage &storage,
+    const raw_final_infill_replacement *entries, uint32_t count,
+    std::vector<std::pair<ExtrusionEntity *, ExtrusionEntity *>> &swaps);
 // Check paths carrying BridgeVolumeInfo against their recorded flow and geometry,
 // updating signature/count. Return false with an optional error on a mismatch.
 bool collect_certificates(const ExtrusionEntity &entity, const ExtrusionAttributes *inherited,
@@ -95,27 +104,9 @@ int32_t replace_infill(const run_ctx_finalize_slicing *ctx, storage_handle *stor
     try {
         if (reinterpret_cast<PluginStorage *>(storage) != &host.storage)
             return 0;
-        std::set<const ExtrusionEntity *> allowed, destinations, donors;
-        const std::vector<const ExtrusionEntity *> stored = host.storage.stored_extrusions();
-        const std::set<const ExtrusionEntity *> owned(stored.begin(), stored.end());
-        // Only existing object infill roots may receive content; support and
-        // perimeter roots are inputs to the finalizer, not publication targets.
-        for (Layer &layer : host.object.layers())
-            for (LayerSliceIsland &island : layer.islands())
-                for (LayerRegionIsland &region : island.regions_islands())
-                    for (const auto &[role, root] : region.extrusion_buckets())
-                        if (role.is_infill() || role == LayerRegionIsland::GAP_FILLS)
-                            allowed.insert(&root);
         std::vector<std::pair<ExtrusionEntity *, ExtrusionEntity *>> swaps;
-        swaps.reserve(count);
-        for (uint32_t idx = 0; idx < count; ++idx) {
-            const ExtrusionEntity *destination = reinterpret_cast<const ExtrusionEntity *>(entries[idx].destination);
-            ExtrusionEntity *donor = reinterpret_cast<ExtrusionEntity *>(entries[idx].prepared);
-            if (allowed.count(destination) == 0 || donor == nullptr || owned.count(donor) == 0 ||
-                !destinations.insert(destination).second || !donors.insert(donor).second || allowed.count(donor) != 0)
-                return 0;
-            swaps.emplace_back(const_cast<ExtrusionEntity *>(destination), donor);
-        }
+        if (!collect_infill_swaps(host.object, host.storage, entries, count, swaps))
+            return 0;
         host.print.throw_if_canceled();
         if (host.orchestrator.is_plugin_cancelled())
             return 0;
@@ -128,6 +119,30 @@ int32_t replace_infill(const run_ctx_finalize_slicing *ctx, storage_handle *stor
         Detail::contain_callback_failure(host.orchestrator, STEP_FINALIZE_SLICING);
         return 0;
     }
+}
+
+bool collect_infill_swaps(const PrintObject &object, const PluginStorage &storage,
+    const raw_final_infill_replacement *entries, uint32_t count,
+    std::vector<std::pair<ExtrusionEntity *, ExtrusionEntity *>> &swaps)
+{
+    std::set<const ExtrusionEntity *> allowed, destinations, donors;
+    // Model infill and gap-fill roots are the only destinations; support and perimeter roots are inputs.
+    for (const Layer &layer : object.layers())
+        for (const LayerSliceIsland &island : layer.islands())
+            for (const LayerRegionIsland &region : island.regions_islands())
+                for (const auto &[role, root] : region.extrusion_buckets())
+                    if (role.is_infill() || role == LayerRegionIsland::GAP_FILLS)
+                        allowed.insert(&root);
+    swaps.reserve(count);
+    for (uint32_t idx = 0; idx < count; ++idx) {
+        const ExtrusionEntity *destination = reinterpret_cast<const ExtrusionEntity *>(entries[idx].destination);
+        ExtrusionEntity *donor = reinterpret_cast<ExtrusionEntity *>(entries[idx].prepared);
+        if (allowed.count(destination) == 0 || donor == nullptr ||
+            !destinations.insert(destination).second || !donors.insert(donor).second || allowed.count(donor) != 0)
+            return false;
+        swaps.emplace_back(const_cast<ExtrusionEntity *>(destination), donor);
+    }
+    return storage.owns_extrusion_roots(donors);
 }
 
 bool collect_certificates(const ExtrusionEntity &entity, const ExtrusionAttributes *inherited,
@@ -258,26 +273,41 @@ void run_step(Orchestrator &orchestrator, Print &print)
     if (!object_certificates(print, certificates, &error))
         throw std::runtime_error(error);
     for (Plugin *plugin : selected_or_active_plugins_for_step(orchestrator, STEP_FINALIZE_SLICING, &print.full_print_config())) {
-        // Finish building stable callback records before any object receives
-        // their addresses; the dispatcher joins all uses before destruction.
-        std::vector<FinalHostContext> contexts;
-        contexts.reserve(print.objects().size());
-        for (PrintObject &object : print.objects())
-            contexts.push_back({orchestrator, print, object, orchestrator.plugin_storage()[plugin]});
-        Detail::run_object_step_plugin(orchestrator, print, STEP_FINALIZE_SLICING, *plugin,
-            print.objects().size(), [&print, &contexts](size_t idx) {
-                run_ctx_finalize_slicing payload = {};
-                payload.print = reinterpret_cast<const print_handle *>(&print);
-                payload.object = reinterpret_cast<const object_handle *>(&print.object(idx));
-                payload.host_context = &contexts[idx];
-                const slic3r_api::SupportPipelineInfo *state = print.object(idx).get_property<slic3r_api::SupportPipelineInfo>();
-                payload.support_demand_computed = state == nullptr ? 0 : state->demand_computed;
-                payload.support_material_generated = state == nullptr ? 0 : state->material_generated;
-                payload.get_requested_support_areas = &layer_island_get_support_demand;
-                payload.replace_infill_buckets = &replace_infill;
-                return payload;
-            });
-        print.pipeline_progress().complete_plugin(STEP_FINALIZE_SLICING, plugin->get_id());
+        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
+            std::vector<run_ctx_finalize_slicing> objects;
+            objects.reserve(print.objects().size());
+            for (const PrintObject &object : print.objects()) {
+                const slic3r_api::SupportPipelineInfo *state = object.get_property<slic3r_api::SupportPipelineInfo>();
+                objects.push_back({reinterpret_cast<const print_handle *>(&print),
+                    reinterpret_cast<const object_handle *>(&object), nullptr,
+                    state == nullptr ? 0u : uint32_t(state->demand_computed),
+                    state == nullptr ? 0u : uint32_t(state->material_generated),
+                    &layer_island_get_support_demand, nullptr});
+            }
+            pipeline_finalize_slicing_payload payload{uint32_t(objects.size()), objects.data()};
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_FINALIZE_SLICING, *plugin, *table, &payload);
+        } else {
+            // Finish building stable callback records before any object receives
+            // their addresses; the dispatcher joins all uses before destruction.
+            std::vector<FinalHostContext> contexts;
+            contexts.reserve(print.objects().size());
+            for (PrintObject &object : print.objects())
+                contexts.push_back({orchestrator, print, object, orchestrator.plugin_storage()[plugin]});
+            Detail::run_object_step_plugin(orchestrator, print, STEP_FINALIZE_SLICING, *plugin,
+                print.objects().size(), [&print, &contexts](size_t idx) {
+                    run_ctx_finalize_slicing payload = {};
+                    payload.print = reinterpret_cast<const print_handle *>(&print);
+                    payload.object = reinterpret_cast<const object_handle *>(&print.object(idx));
+                    payload.host_context = &contexts[idx];
+                    const slic3r_api::SupportPipelineInfo *state = print.object(idx).get_property<slic3r_api::SupportPipelineInfo>();
+                    payload.support_demand_computed = state == nullptr ? 0 : state->demand_computed;
+                    payload.support_material_generated = state == nullptr ? 0 : state->material_generated;
+                    payload.get_requested_support_areas = &layer_island_get_support_demand;
+                    payload.replace_infill_buckets = &replace_infill;
+                    return payload;
+                });
+            print.pipeline_progress().complete_plugin(STEP_FINALIZE_SLICING, plugin->get_id());
+        }
         std::map<const PrintObject *, uint64_t> after;
         if (!object_certificates(print, after, &error))
             throw std::runtime_error(error);
@@ -291,4 +321,39 @@ void run_step(Orchestrator &orchestrator, Print &print)
         certificates.swap(after);
     }
 }
+}
+
+extern "C" int32_t replace_infill_buckets_v2(const plugin_call_context *call, const object_handle *object,
+    const raw_final_infill_replacement *entries, uint32_t count)
+{
+    using namespace Slic3r;
+    using Steps::StepFinalizeSlicing::collect_infill_swaps;
+    if (call == nullptr || object == nullptr || (count > 0 && entries == nullptr))
+        return 0;
+    const PluginExecution &execution = *reinterpret_cast<const PluginExecution *>(call);
+    if (execution.step() != STEP_FINALIZE_SLICING)
+        return 0;
+    const PrintObject *target = reinterpret_cast<const PrintObject *>(object);
+    try {
+        const Orchestrator::RunScope scope = execution.bind_run();
+        try {
+            for (const PrintObject &candidate : execution.print().objects()) {
+                if (&candidate != target)
+                    continue;
+                const PluginStorage &storage = *reinterpret_cast<const PluginStorage *>(execution.execution_storage());
+                std::vector<std::pair<ExtrusionEntity *, ExtrusionEntity *>> swaps;
+                if (!collect_infill_swaps(candidate, storage, entries, count, swaps) || execution.stopped())
+                    return 0;
+                for (const auto &entry : swaps)
+                    entry.first->swap_content(*entry.second);
+                return 1;
+            }
+        } catch (...) {
+            Steps::Detail::contain_callback_failure(Orchestrator::instance(), STEP_FINALIZE_SLICING);
+        }
+    } catch (...) {
+        // Binding does not allocate; it only installs the existing execution.
+        // Keep the C boundary closed even if acquiring the binding ever fails.
+    }
+    return 0;
 }

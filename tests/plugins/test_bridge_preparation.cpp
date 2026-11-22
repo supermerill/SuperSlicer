@@ -57,9 +57,13 @@
 */
 #include <catch2/catch.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include "perimeter_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
@@ -70,7 +74,9 @@
 #include "libslic3r/Api/internal/LayerIslandAccess.hpp"
 #include "libslic3r/Api/internal/LayerRegionAccess.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_data_tree.h"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/cpp/properties/BridgeProperties.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
@@ -351,7 +357,7 @@ TEST_CASE("Bridge finalizers accept integer-rounded short rows in either directi
             path.get_or_add_property<ExtrusionPropertyInfill>().source_surface_id=fixture.bridge().id();
             fixture.island().regions_islands().front().mutable_extrusion(LayerRegionIsland::INFILLS).append_child(std::move(path));
             Active active({provider,"surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
-            REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+            REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
             size_t leaves=0;
             for (const LayerRegionIsland &region : fixture.island().regions_islands())
                 if (region.has_extrusion(LayerRegionIsland::INFILLS))
@@ -394,7 +400,7 @@ TEST_CASE("Bridge finalizers still reject malformed rows beyond endpoint roundin
             }
             fixture.island().regions_islands().front().mutable_extrusion(LayerRegionIsland::INFILLS).append_child(std::move(path));
             Active active({provider,"surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
-            REQUIRE_THROWS(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+            REQUIRE_THROWS(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
         }
 }
 
@@ -517,7 +523,7 @@ TEST_CASE("Surface volume searches the requested excess below variable layers an
     second.append(full,stPosInternal|stDensSparse);
     ProbeScope scope;
     scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,const plugin_run_context &run) {
-        slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,&run);
+        slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,run.plugin_storage,slic3r_api::CancellationToken(&run));
         // A=.128, pitch=.4 and h=.2 means 160% deposition: .12 mm extra.
         // The 30% sparse band gives .07, leaving .05 to seek in the older band.
         const std::vector<Clearance::SectionPiece> pieces=index.sections({scale_i(-4.),0},{scale_i(4.),0},.2,.2,.128,.4,.5,.02);
@@ -534,12 +540,12 @@ TEST_CASE("Surface volume searches the requested excess below variable layers an
             path.add_property(ExtrusionAttributes(ExtrusionRole::InternalInfill,ExtrusionFlow(.08,.4f,.2f)));
             object.layer(1).island(0).regions_islands().front().mutable_extrusion(LayerRegionIsland::INFILLS).append_child(std::move(path));
         }
-        slic3r_api::BridgeSurfaceVolume::Index changed(slic3r_api::Object(ctx.object),ctx,&run);
+        slic3r_api::BridgeSurfaceVolume::Index changed(slic3r_api::Object(ctx.object),ctx,run.plugin_storage,slic3r_api::CancellationToken(&run));
         const std::vector<Clearance::SectionPiece> repeated=changed.sections({scale_i(-4.),0},{scale_i(4.),0},.2,.2,.128,.4,.5,.02);
         REQUIRE(repeated.size()==pieces.size());CHECK(changed.signature()==signature);
         for (size_t i=0;i<pieces.size();++i) { CHECK(repeated[i].area==pieces[i].area);CHECK(repeated[i].clearance==pieces[i].clearance); }
     };
-    Active active({"test.bridge.final_probe"});REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+    Active active({"test.bridge.final_probe"});REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
 }
 
 TEST_CASE("Surface volume treats perimeter as a barrier and never credits void below the platform","[plugins][bridge-surface-volume]")
@@ -552,13 +558,13 @@ TEST_CASE("Surface volume treats perimeter as a barrier and never credits void b
     surfaces.clear();surfaces.append(lower.infill_areas(),stPosInternal|stDensVoid);
     ProbeScope scope;
     scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,const plugin_run_context &run) {
-        const slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,&run);
+        const slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,run.plugin_storage,slic3r_api::CancellationToken(&run));
         const std::vector<Clearance::SectionPiece> pieces=index.sections({scale_i(-4.),0},{scale_i(4.),0},.2,.2,.18,.4,.6,.02);
         REQUIRE(pieces.size()==3);
         CHECK(pieces[0].area==Approx(.08));CHECK(pieces[1].area==Approx(.16));CHECK(pieces[2].area==Approx(.08));
         CHECK(pieces[1].clearance==Approx(.4));
     };
-    Active active({"test.bridge.final_probe"});REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+    Active active({"test.bridge.final_probe"});REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
 }
 
 TEST_CASE("Surface volume stops once sufficient and keeps only unusable support portions unknown","[plugins][bridge-surface-volume]")
@@ -570,7 +576,7 @@ TEST_CASE("Surface volume stops once sufficient and keeps only unusable support 
     ApiInternal::LayerAccess::set_islands(support,ExPolygons{rectangle_expolygon(-2,-2,0,2)});
     ProbeScope scope;
     scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,const plugin_run_context &run) {
-        const slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,&run);
+        const slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,run.plugin_storage,slic3r_api::CancellationToken(&run));
         // .04 mm excess is satisfied in the .1 mm air gap above the unknown
         // support; the search must stop without consulting that lower material.
         const std::vector<Clearance::SectionPiece> enough=index.sections({scale_i(-1.5),0},{scale_i(1.5),0},.2,.2,.096,.4,.5,.02);
@@ -579,7 +585,7 @@ TEST_CASE("Surface volume stops once sufficient and keeps only unusable support 
         REQUIRE(more.size()==2);CHECK(more[0].confidence==BRIDGE_CONFIDENCE_UNKNOWN);CHECK(more[0].area==.15);
         CHECK(more[1].confidence==BRIDGE_CONFIDENCE_DENSITY_ESTIMATE);CHECK(more[1].area==.15);
     };
-    Active active({"test.bridge.final_probe"});REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+    Active active({"test.bridge.final_probe"});REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
 }
 
 TEST_CASE("Surface finalization stays coarse and independent of experimental activation","[plugins][bridge-surface-volume][bridge-internal]")
@@ -599,7 +605,7 @@ TEST_CASE("Surface finalization stays coarse and independent of experimental act
         REQUIRE(rows>0);
         Active active({"bridge.finalize_surface_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
         REQUIRE(Orchestrator::instance().set_plugin_active("bridge.finalize_volume",experimental));
-        REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+        REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
         size_t pieces=0;
         for (const LayerRegionIsland &group : fixture.island().regions_islands()) if (group.has_extrusion(LayerRegionIsland::INFILLS))
             visit_leaves(group.extrusion(LayerRegionIsland::INFILLS),[&](const ExtrusionEntity &leaf,const ExtrusionAttributes &attr) {
@@ -608,7 +614,7 @@ TEST_CASE("Surface finalization stays coarse and independent of experimental act
                 CHECK(stamp->confidence==BRIDGE_CONFIDENCE_DENSITY_ESTIMATE);CHECK(attr.width==stamp->nominal.width);
                 CHECK(attr.mm3_per_mm<=stamp->nominal.mm3_per_mm);++pieces;
             });
-        CHECK(pieces==rows);REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+        CHECK(pieces==rows);REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
     }
 }
 
@@ -938,11 +944,11 @@ TEST_CASE("Peripheral bridge rows use actual lower contacts and local requests i
         if (scenario==5) fixture.prepared.print.object(0).get_or_add_property<slic3r_api::SupportPipelineInfo>().material_generated=0;
         Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
         if (scenario==2 || scenario==3) {
-            CHECK_THROWS(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+            CHECK_THROWS(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
             CHECK(upper.extrusion(LayerRegionIsland::INFILLS).child(0).get_property<slic3r_api::BridgeVolumeInfo>()==nullptr);
             continue;
         }
-        REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+        REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
         size_t reduced=0,nominal=0;
         visit_leaves(upper.extrusion(LayerRegionIsland::INFILLS),[&](const ExtrusionEntity &leaf,const ExtrusionAttributes &attributes) {
             CHECK(attributes.width==Approx(.4));CHECK(leaf.first_point().y()==scale_i(1.5));CHECK(leaf.last_point().y()==scale_i(1.5));
@@ -953,7 +959,7 @@ TEST_CASE("Peripheral bridge rows use actual lower contacts and local requests i
         });
         CHECK((reduced>0)==(enabled && (scenario<2 || scenario==6)));
         CHECK((nominal>0)==(!enabled || scenario!=0));
-        REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+        REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
     }
 }
 
@@ -973,7 +979,7 @@ TEST_CASE("A peripheral bridge row must stay in its surface and cross the unifor
         owner.mutable_extrusion(LayerRegionIsland::INFILLS).append_child(std::move(path));
         ApiInternal::LayerIslandAccess::support_demand_mutable(fixture.island())=ExPolygons{rectangle_expolygon(-8,-4,8,4)};
         Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
-        CHECK_THROWS(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+        CHECK_THROWS(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
         CHECK(owner.extrusion(LayerRegionIsland::INFILLS).child(0).get_property<slic3r_api::BridgeVolumeInfo>()==nullptr);
     }
 }
@@ -1040,7 +1046,7 @@ TEST_CASE("Real bridge patterns generate and finalize the new peripheral rows","
                 if (attributes.role==ExtrusionRole::BridgeInfill && std::abs(leaf.first_point().y())>scale_i(1.)) ++peripheral;
             });
         REQUIRE(peripheral>0);
-        REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+        REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
         size_t corrected=0;
         for (const LayerRegionIsland &region : fixture.island().regions_islands()) if (region.has_extrusion(LayerRegionIsland::INFILLS))
             visit_leaves(region.extrusion(LayerRegionIsland::INFILLS),[&](const ExtrusionEntity &leaf,const ExtrusionAttributes &attributes) {
@@ -1159,7 +1165,7 @@ TEST_CASE("Bridge finalization is local coherent and idempotent","[plugins][brid
 {
     Fixture fixture;fixture.prepare();fixture.add_paths();
     Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
-    Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print);
+    Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print);
     double first_volume=0.;size_t count=0,corrected=0,nominal=0;
     for (const LayerRegionIsland &ri : fixture.island().regions_islands()) if (ri.has_extrusion(LayerRegionIsland::INFILLS))
         visit_leaves(ri.extrusion(LayerRegionIsland::INFILLS),[&](const ExtrusionEntity &leaf,const ExtrusionAttributes &attr) {
@@ -1171,7 +1177,7 @@ TEST_CASE("Bridge finalization is local coherent and idempotent","[plugins][brid
             if (attr.height<.399) ++corrected;else ++nominal;
         });
     CHECK(count>3);CHECK(corrected>0);CHECK(nominal>0);
-    Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print);
+    Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print);
     double repeated=0.;
     for (const LayerRegionIsland &ri : fixture.island().regions_islands()) if (ri.has_extrusion(LayerRegionIsland::INFILLS))
         visit_leaves(ri.extrusion(LayerRegionIsland::INFILLS),[&](const ExtrusionEntity &leaf,const ExtrusionAttributes &attr) { repeated+=unscaled(leaf.length())*attr.mm3_per_mm; });
@@ -1183,7 +1189,7 @@ TEST_CASE("Bridge local support requests suppress missing-anchor diagnostics wit
     Fixture fixture;fixture.prepare();fixture.add_paths(false);
     ApiInternal::LayerIslandAccess::support_demand_mutable(fixture.island())=ExPolygons{fixture.bridge().expolygon};
     Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
-    REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
     for (const LayerRegionIsland &ri : fixture.island().regions_islands()) if (ri.has_extrusion(LayerRegionIsland::INFILLS))
         visit_leaves(ri.extrusion(LayerRegionIsland::INFILLS),[](const ExtrusionEntity &,const ExtrusionAttributes &attr) { CHECK(attr.height==Approx(.4)); });
 }
@@ -1216,7 +1222,7 @@ TEST_CASE("Prepared bridge recipes generate actual parallel rectilinear and mono
                     ++strands;
                 });
         CHECK(strands>1);
-        REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+        REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
         size_t pieces=0;
         for (const LayerRegionIsland &region : fixture.island().regions_islands())
             if (region.has_extrusion(LayerRegionIsland::INFILLS))
@@ -1242,7 +1248,7 @@ TEST_CASE("A local support request never hides an uncovered missing anchor","[pl
             if (region.has_extrusion(LayerRegionIsland::INFILLS)) root=&region.extrusion(LayerRegionIsland::INFILLS);
         REQUIRE(root!=nullptr);
         Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
-        REQUIRE_THROWS(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+        REQUIRE_THROWS(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
         REQUIRE(root->child_count()==1);
         CHECK(root->child(0).is_leaf());
         CHECK(root->child(0).get_property<slic3r_api::BridgeVolumeInfo>()==nullptr);
@@ -1256,7 +1262,7 @@ TEST_CASE("Unavailable supports retain nominal bridge pieces and invalidate stal
     object.get_or_add_property<slic3r_api::SupportPipelineInfo>().material_generated=0;
     Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
     for (int repeat=0;repeat<2;++repeat) {
-        REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+        REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
         for (const LayerRegionIsland &region : fixture.island().regions_islands()) if (region.has_extrusion(LayerRegionIsland::INFILLS))
             visit_leaves(region.extrusion(LayerRegionIsland::INFILLS),[](const ExtrusionEntity &leaf,const ExtrusionAttributes &attr) {
                 const slic3r_api::BridgeVolumeInfo *stamp=leaf.get_property<slic3r_api::BridgeVolumeInfo>();REQUIRE(stamp!=nullptr);
@@ -1267,7 +1273,7 @@ TEST_CASE("Unavailable supports retain nominal bridge pieces and invalidate stal
             });
     }
     object.get_or_add_property<slic3r_api::SupportPipelineInfo>().material_generated=1;
-    REQUIRE_THROWS(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+    REQUIRE_THROWS(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
 }
 
 TEST_CASE("The finalization host refuses foreign duplicate and non-extrusion donors atomically","[plugins][bridge-volume][bridge-api]")
@@ -1300,7 +1306,7 @@ TEST_CASE("The finalization host refuses foreign duplicate and non-extrusion don
         CHECK(donor.readonly().child(0).get(slic3r_api::EPropertyAttributes::key)->mm3_per_mm()==amount);
     };
     Active active({"test.bridge.final_probe"});
-    REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
 }
 
 TEST_CASE("Later finalization plugins cannot change or remove bridge certificates","[plugins][bridge-volume]")
@@ -1309,7 +1315,17 @@ TEST_CASE("Later finalization plugins cannot change or remove bridge certificate
         Fixture fixture({{"bridge_volume_compensation",surface_model ? "bridge.finalize_surface_volume" : "bridge.finalize_volume"}});
         fixture.prepare();fixture.add_paths();
         ProbeScope scope;
+        const char *id = surface_model ? "bridge.finalize_surface_volume" : "bridge.finalize_volume";
+        std::vector<int> completed;
+        Print &print = fixture.prepared.print;
+        print.pipeline_progress().initialize({{STEP_FINALIZE_SLICING, {id, "test.bridge.final_probe"}}});
+        print.pipeline_progress().begin_step(STEP_FINALIZE_SLICING, "Finalizing slicing");
+        print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+            if ((status.flags & PrintBase::SlicingStatus::MAIN_STATE) && status.percent > 0 && status.main_text.empty())
+                completed.push_back(status.percent);
+        });
         scope.probe.action=[&](const run_ctx_finalize_slicing &,const plugin_run_context &) {
+            CHECK(completed == std::vector<int>{50});
             for (LayerRegionIsland &region : fixture.island().regions_islands())
                 if (region.has_extrusion(LayerRegionIsland::INFILLS)) {
                     ExtrusionEntity *leaf=&region.mutable_extrusion(LayerRegionIsland::INFILLS);
@@ -1318,9 +1334,13 @@ TEST_CASE("Later finalization plugins cannot change or remove bridge certificate
                     else leaf->get_or_add_property<ExtrusionAttributes>().mm3_per_mm*=2.;
                 }
         };
-        Active active({surface_model ? "bridge.finalize_surface_volume" : "bridge.finalize_volume",
+        Active active({id,
             "surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells","test.bridge.final_probe"});
-        REQUIRE_THROWS(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+        REQUIRE_THROWS_WITH(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), print),
+            Catch::Matchers::Contains("finalized bridge"));
+        print.set_status_silent();
+        CHECK(completed == std::vector<int>{50, 100});
+        CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_FINALIZE_SLICING));
     }
 }
 
@@ -1360,7 +1380,7 @@ TEST_CASE("A real auxiliary support layer supplies its own actual Z to bridge cl
     region.mutable_extrusion(LayerRegionIsland::SUPPORT_INTERFACE).append_child(std::move(path));
     ApiInternal::LayerIslandAccess::support_demand_mutable(fixture.island())=ExPolygons{fixture.bridge().expolygon};
     Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
-    REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
     for (const LayerRegionIsland &ri : fixture.island().regions_islands()) if (ri.has_extrusion(LayerRegionIsland::INFILLS))
         visit_leaves(ri.extrusion(LayerRegionIsland::INFILLS),[](const ExtrusionEntity &leaf,const ExtrusionAttributes &attr) {
             CHECK(attr.height==Approx(.1));
@@ -1648,7 +1668,7 @@ TEST_CASE("Actual gap-fill buckets are occupied material below a bridge","[plugi
     owner.mutable_extrusion(LayerRegionIsland::GAP_FILLS).append_child(std::move(gap));
     ApiInternal::LayerIslandAccess::support_demand_mutable(fixture.island())=ExPolygons{fixture.bridge().expolygon};
     Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
-    REQUIRE_NOTHROW(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
     bool gap_corrected=false,core_nominal=false;
     for (const LayerRegionIsland &region : fixture.island().regions_islands()) if (region.has_extrusion(LayerRegionIsland::INFILLS))
         visit_leaves(region.extrusion(LayerRegionIsland::INFILLS),[&](const ExtrusionEntity &leaf,const ExtrusionAttributes &attr) {
@@ -1692,7 +1712,7 @@ TEST_CASE("A post-infill producer cannot bypass the prepared bridge role contrac
     gap.get_or_add_property<ExtrusionPropertyInfill>().source_surface_id=source_id;
     owner.mutable_extrusion(LayerRegionIsland::GAP_FILLS).append_child(std::move(gap));
     Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells"});
-    REQUIRE_THROWS(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+    REQUIRE_THROWS(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
     for (const LayerRegionIsland &region : fixture.island().regions_islands()) if (region.has_extrusion(LayerRegionIsland::INFILLS))
         visit_leaves(region.extrusion(LayerRegionIsland::INFILLS),[](const ExtrusionEntity &leaf,const ExtrusionAttributes &) {
             CHECK(leaf.get_property<slic3r_api::BridgeVolumeInfo>()==nullptr);
@@ -1716,8 +1736,187 @@ TEST_CASE("Cancellation is observed before publishing a final infill batch","[pl
         checked=true;
     };
     Active active({"test.bridge.final_probe"});
-    REQUIRE_THROWS(Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(),fixture.prepared.print));
+    REQUIRE_THROWS(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), fixture.prepared.print));
     CHECK(checked);
+}
+
+// Exchange one valid root and reject whole batches with an unrelated target or donor.
+TEST_CASE("Pipeline finalization only exchanges roots from its object and execution",
+          "[plugins][bridge-volume][bridge-api]")
+{
+    Fixture fixture;
+    fixture.prepare();
+    fixture.add_paths();
+    Fixture foreign;
+    foreign.prepare();
+    foreign.add_paths();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("bridge.finalize_surface_volume");
+    REQUIRE(plugin != nullptr);
+    Print &print = fixture.prepared.print;
+    PrintObject &object = print.object(0);
+    const object_handle *target = reinterpret_cast<const object_handle *>(&object);
+    const object_handle *other_target = reinterpret_cast<const object_handle *>(&foreign.prepared.print.object(0));
+    ExtrusionEntity &a = object.layer(0).island(0).regions_islands().front().mutable_extrusion(LayerRegionIsland::INFILLS);
+    ExtrusionEntity &b = fixture.island().regions_islands().front().mutable_extrusion(LayerRegionIsland::INFILLS);
+    ExtrusionEntity &unrelated = foreign.island().regions_islands().front().mutable_extrusion(LayerRegionIsland::INFILLS);
+    const auto flow = [](const ExtrusionEntity &root) {
+        return root.child(0).get_property<ExtrusionAttributes>()->mm3_per_mm;
+    };
+    const double original_a = flow(a), original_b = flow(b), original_foreign = flow(unrelated);
+    const uint64_t stable_id = a.get_id();
+    Orchestrator::RunContext run, other_run;
+    PluginExecution execution(host, *plugin, print, STEP_FINALIZE_SLICING, run);
+    PluginExecution other(host, *plugin, print, STEP_FINALIZE_SLICING, other_run);
+    const auto handle = [](const ExtrusionEntity &entity) {
+        return reinterpret_cast<const extrusion_entity_handle *>(&entity);
+    };
+    slic3r_api::StoredExtrusionEntity donor = slic3r_api::ExtrusionEntity(handle(a)).clone(execution.execution_storage());
+    slic3r_api::StoredExtrusionEntity second = slic3r_api::ExtrusionEntity(handle(b)).clone(execution.execution_storage());
+    slic3r_api::StoredExtrusionEntity foreign_donor = slic3r_api::ExtrusionEntity(handle(b)).clone(other.execution_storage());
+    donor.mutable_view().child_mutable(0).get_or_add(slic3r_api::EPropertyAttributes::key).mm3_per_mm(.01);
+    const raw_final_infill_replacement good{handle(a), donor.mutable_handle()};
+    const auto unchanged = [&] {
+        CHECK(flow(a) == original_a);
+        CHECK(flow(b) == original_b);
+        CHECK(flow(unrelated) == original_foreign);
+        CHECK(donor.readonly().child(0).get(slic3r_api::EPropertyAttributes::key)->mm3_per_mm() == .01);
+    };
+    raw_final_infill_replacement batch[]{good, {handle(unrelated), second.mutable_handle()}};
+    CHECK_FALSE(replace_infill_buckets_v2(execution.handle(), target, batch, 2));
+    CHECK_FALSE(replace_infill_buckets_v2(execution.handle(), other_target, batch + 1, 1));
+    unchanged();
+    batch[1] = {handle(b), foreign_donor.mutable_handle()};
+    CHECK_FALSE(replace_infill_buckets_v2(execution.handle(), target, batch, 2));
+    unchanged();
+    int32_t scratch_result = -1;
+    slic3r_api::PluginCall(execution.handle()).parallel_for(0, 1,
+        [&](slic3r_api::PluginCall worker, uint32_t, storage_handle *scratch) {
+            slic3r_api::StoredExtrusionEntity scratch_donor = slic3r_api::ExtrusionEntity(handle(b)).clone(scratch);
+            const raw_final_infill_replacement entries[]{good, {handle(b), scratch_donor.mutable_handle()}};
+            scratch_result = replace_infill_buckets_v2(worker.context(), target, entries, 2);
+        });
+    CHECK(scratch_result == 0);
+    unchanged();
+    CHECK_FALSE(execution.stopped());
+
+    SECTION("The complete valid batch can exchange content") {
+        CHECK(replace_infill_buckets_v2(execution.handle(), target, &good, 1) == 1);
+        CHECK(a.get_id() == stable_id);
+        CHECK(flow(a) == .01);
+        CHECK(donor.readonly().child(0).get(slic3r_api::EPropertyAttributes::key)->mm3_per_mm() == original_a);
+    }
+    SECTION("A stop applies to this call even while another run is bound") {
+        execution.request_stop();
+        const Orchestrator::RunScope scope = other.bind_run();
+        CHECK_FALSE(replace_infill_buckets_v2(execution.handle(), target, &good, 1));
+        CHECK_FALSE(other.stopped());
+        CHECK(host.find_run_context(nullptr) == &other_run);
+        unchanged();
+    }
+}
+
+// Confirm both providers expose pipeline tables and run once for a two-object Print.
+TEST_CASE("Bridge finalization completes a two-object payload once", "[plugins][bridge-volume][bridge-api]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const char *id = GENERATE("bridge.finalize_surface_volume", "bridge.finalize_volume");
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin(id);
+    REQUIRE(plugin != nullptr);
+    CHECK_FALSE(plugin->has_legacy_lifecycle());
+    REQUIRE(plugin->validate_pipeline_interface() == nullptr);
+    const raw_pipeline_interface *table = plugin->pipeline_interface();
+    REQUIRE(table != nullptr);
+    CHECK(table->setup != nullptr);
+    CHECK(table->run != nullptr);
+    CHECK(table->finalize != nullptr);
+
+    PreparedPerimeterPrint prepared;
+    prepare_objects_print(prepared.print, prepared.model, {make_cube(6., 6., 3.), make_cube(6., 6., 5.)},
+                          perimeter_config({{"bridge_volume_compensation", id}}));
+    Print &print = prepared.print;
+    REQUIRE(print.objects().size() == 2);
+    REQUIRE(print.object(0).layer_count() != print.object(1).layer_count());
+    Active active({id});
+    print.pipeline_progress().initialize({{STEP_FINALIZE_SLICING, {id}}});
+    print.pipeline_progress().begin_step(STEP_FINALIZE_SLICING, "Finalizing slicing");
+    const auto runs_before = plugin->get_run_count();
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, host, print));
+    CHECK(plugin->get_run_count() == runs_before + 1);
+    CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_FINALIZE_SLICING));
+    std::string error;
+    CHECK(Steps::StepFinalizeSlicing::validate_post(print, &error));
+}
+
+// Publish disjoint batches in one execution while both workers hold their own donors.
+TEST_CASE("Finalization workers exchange disjoint roots of the same Print", "[plugins][bridge-volume][bridge-api]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    PreparedPerimeterPrint prepared;
+    prepare_objects_print(prepared.print, prepared.model, {make_cube(6., 6., 3.), make_cube(6., 6., 5.)},
+                          perimeter_config({}));
+    Print &print = prepared.print;
+    REQUIRE(print.objects().size() == 2);
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("bridge.finalize_volume");
+    REQUIRE(plugin != nullptr);
+    Orchestrator::RunContext run;
+    PluginExecution execution(host, *plugin, print, STEP_FINALIZE_SLICING, run);
+    std::array<ExtrusionEntity *, 2> roots{};
+    std::array<const object_handle *, 2> objects{};
+    std::array<uint64_t, 2> ids{};
+    for (size_t i = 0; i < roots.size(); ++i) {
+        PrintObject &object = print.object(i);
+        Layer &layer = object.layer(0);
+        LayerRegionIsland &group = layer.island(0).get_or_add_region_island({&layer.region(0)}, 0);
+        ExtrusionEntity &root = group.mutable_extrusion(LayerRegionIsland::INFILLS);
+        ExtrusionEntity path(false, ArcPolyline(Points{Point(0, 0), Point(scale_i(1.), 0)}));
+        path.add_property(ExtrusionAttributes(ExtrusionRole::InternalInfill, ExtrusionFlow(.08, .4f, .2f)));
+        root.append_child(std::move(path));
+        roots[i] = &root;
+        objects[i] = reinterpret_cast<const object_handle *>(&object);
+        ids[i] = root.get_id();
+    }
+    const auto handle = [](const ExtrusionEntity *root) {
+        return reinterpret_cast<const extrusion_entity_handle *>(root);
+    };
+    const auto storage = [&] { return reinterpret_cast<const PluginStorage *>(execution.execution_storage()); };
+    std::array<int32_t, 2> foreign_results{}, published{};
+    std::array<bool, 2> old_contents{};
+    std::mutex mutex;
+    std::condition_variable ready;
+    unsigned arrived = 0;
+    std::array<std::thread, 2> workers;
+    for (size_t i = 0; i < workers.size(); ++i)
+        workers[i] = std::thread([&, i] {
+            const Orchestrator::RunScope scope = execution.bind_run();
+            slic3r_api::StoredExtrusionEntity donor = slic3r_api::ExtrusionEntity(handle(roots[i])).clone(execution.execution_storage());
+            donor.mutable_view().child_mutable(0).get_or_add(slic3r_api::EPropertyAttributes::key).mm3_per_mm(.01 * (i + 1));
+            // Refusals happen before either valid exchange starts.
+            const raw_final_infill_replacement foreign{handle(roots[1 - i]), donor.mutable_handle()};
+            foreign_results[i] = replace_infill_buckets_v2(execution.handle(), objects[i], &foreign, 1);
+            const raw_final_infill_replacement local{handle(roots[i]), donor.mutable_handle()};
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                ++arrived;
+                ready.notify_all();
+                ready.wait(lock, [&] { return arrived == workers.size(); });
+            }
+            published[i] = replace_infill_buckets_v2(execution.handle(), objects[i], &local, 1);
+            old_contents[i] = donor.readonly().child(0).get(slic3r_api::EPropertyAttributes::key)->mm3_per_mm() == .08;
+        });
+    for (std::thread &worker : workers)
+        worker.join();
+    CHECK(storage()->size() == 0);
+    CHECK_FALSE(execution.stopped());
+    for (size_t i = 0; i < roots.size(); ++i) {
+        CHECK(foreign_results[i] == 0);
+        CHECK(published[i] == 1);
+        CHECK(old_contents[i]);
+        CHECK(roots[i]->get_id() == ids[i]);
+        CHECK(roots[i]->child(0).get_property<ExtrusionAttributes>()->mm3_per_mm == .01 * (i + 1));
+    }
 }
 
 TEST_CASE("Clearance queries remain cancellable inside an occupied region","[plugins][bridge-volume]")
@@ -1726,7 +1925,7 @@ TEST_CASE("Clearance queries remain cancellable inside an occupied region","[plu
     plugin_run_context context={};
     context.host_context=reinterpret_cast<plugin_host_context *>(&cancelled);
     context.is_cancelled=[](plugin_host_context *host) { return *reinterpret_cast<int *>(host); };
-    Clearance::Index index(&context);
+    Clearance::Index index{slic3r_api::CancellationToken(&context)};
     index.add({{0,0},{3,0},.2,.5,.8,false});
     cancelled=1;
     REQUIRE_THROWS_AS(index.clearance({0,0},{3,0},.4,.4,1.),slic3r_api::PluginCancelled);

@@ -1043,6 +1043,9 @@ public:
     // Copy the stored extrusion pointers, in storage order, under the lock for inspection while their
     // owners remain alive.
     std::vector<const ExtrusionEntity *> stored_extrusions() const;
+    // Check that all borrowed roots are registered as extrusions under one lock.
+    // The caller keeps the roots alive and unmodified after the lock is released.
+    bool owns_extrusion_roots(const std::set<const ExtrusionEntity *> &roots) const;
 
 private:
     // One owned object. Destroying the entry destroys the object, so a registry node that is

@@ -4260,6 +4260,17 @@ std::vector<const ExtrusionEntity *> PluginStorage::stored_extrusions() const
     return result;
 }
 
+bool PluginStorage::owns_extrusion_roots(const std::set<const ExtrusionEntity *> &roots) const
+{
+    const std::lock_guard<std::mutex> lock(m_mutex);
+    for (const ExtrusionEntity *root : roots) {
+        const auto entry = m_entries.find(const_cast<ExtrusionEntity *>(root));
+        if (entry == m_entries.end() || !entry->second.is_extrusion || entry->second.object != root)
+            return false;
+    }
+    return true;
+}
+
 // Append to the tail of the extrusion chain so iteration follows insertion order.
 // Preconditions: m_mutex is held and the entry is not in the chain (a freshly stored extrusion).
 void PluginStorage::link_extrusion(Entry &entry)

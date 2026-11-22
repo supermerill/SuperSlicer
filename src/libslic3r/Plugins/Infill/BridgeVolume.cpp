@@ -47,9 +47,9 @@
 
    Selected calls below are not a timeline. The two model branches are alternatives.
    traverse() is inherited from ExtrusionTreeVisitors.hpp; it invokes visit_leaf()
-   through a virtual callback rather than through a direct call in run_impl().
+   through a virtual callback rather than through a direct call in finalize_object().
 
-       Finalizer::run_impl()
+       pipeline_run() -> finalize_object() [joined object workers]
            |-- index_layer() [experimental model only]
            |   `-- OccupationVisitor::traverse() [inherited traversal]
            |       `-- OccupationVisitor::visit_leaf() [virtual callback]
@@ -63,7 +63,7 @@
            |           |-- BridgeClearance::Index::contacts() [experimental, known contacts]
            |           |-- BridgeClearance::section_pieces() [experimental]
            |           `-- publish_pieces()
-           `-- replace_infill_buckets() [host publication callback]
+           `-- replace_infill_buckets_v2() [exchange execution-owned trees]
 
    A strand is one continuous row, even when flow changes split it into pieces.
    Direction checks retain their angular tolerance and add only the projected
@@ -76,7 +76,7 @@
    correction of already adjusted flow. path_signature() also lets the host detect
    later changes to corrected geometry.
 
-   Private trees and scratch geometry belong to the run's plugin storage; host
+   Private trees and temporary geometry belong to this call's execution storage; host
    views are borrowed. After all corrections succeed, the host validates and
    exchanges the object's affected buckets as one batch, keeping root identities.
    The copies then own the old contents. This is not a rollback of earlier plugin
@@ -101,7 +101,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
 #include "libslic3r/Api/plugin/cpp/ExtrusionTreeVisitors.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/BridgeProperties.hpp"
 
@@ -147,7 +147,7 @@ std::vector<BridgeClearance::Occupation> occupied_segments(const c_extrusion_seg
 // use corrected copies for infill that this run has already changed.
 void index_layer(const Layer &layer,BridgeClearance::Index &index,uint64_t &signature,
     const std::map<const extrusion_entity_handle *,size_t> &clones,const std::vector<Bucket> &buckets,
-    bool &unknown,const plugin_run_context *run_ctx);
+    bool &unknown,PluginCall run_ctx);
 // Validate a prepared row and reduce its area against the selected lower-material
 // model. Only the experimental model measures end contacts. Disabled/unknown
 // portions keep incoming flow. Invalid paths or outdated correction
@@ -155,13 +155,13 @@ void index_layer(const Layer &layer,BridgeClearance::Index &index,uint64_t &sign
 void correct_leaf(MutableExtrusionEntity leaf,const EPropertyAttributes &attributes,const SurfaceWork &surface,
     const BridgeClearance::Index &index,double z,const Config &print_config,
     const run_ctx_finalize_slicing &ctx,uint64_t signature,bool unknown,
-    Diagnostics &diagnostics,const plugin_run_context *run_ctx,const EPropertyInfill &recipe,
+    Diagnostics &diagnostics,PluginCall run_ctx,const EPropertyInfill &recipe,
     const BridgeSurfaceVolume::Index *density);
 // Split the copied path where its cross section changes and record each piece's
 // incoming and adjusted flow. Too-short intervals, failed splits and real gaps throw.
 void publish_pieces(MutableExtrusionEntity leaf,const EPropertyAttributes &attributes,
     const std::vector<BridgeClearance::SectionPiece> &pieces,uint64_t logical_key,uint64_t signature,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx);
 
 class OccupationVisitor final : public ExtrusionTreeConstVisitor<> {
 public:
@@ -169,9 +169,9 @@ public:
     uint64_t &signature;
     double z;
     bool &unknown;
-    const plugin_run_context *ctx;
+    PluginCall ctx;
     // Borrow the index, signature and run state for this synchronous traversal.
-    OccupationVisitor(BridgeClearance::Index &index,uint64_t &signature,double z,bool &unknown,const plugin_run_context *ctx)
+    OccupationVisitor(BridgeClearance::Index &index,uint64_t &signature,double z,bool &unknown,PluginCall ctx)
         : index(index),signature(signature),z(z),unknown(unknown),ctx(ctx) {}
 private:
     // Record the space filled by a path using its inherited extrusion dimensions.
@@ -188,12 +188,12 @@ public:
     uint64_t signature;
     bool unknown;
     Diagnostics &diagnostics;
-    const plugin_run_context *ctx;
+    PluginCall ctx;
     const BridgeSurfaceVolume::Index *density;
     // Borrow immutable surface/index inputs and mutable diagnostics until traversal ends.
     CorrectionVisitor(const std::map<uint64_t,SurfaceWork> &surfaces,const BridgeClearance::Index &index,double z,
         const Config &config,const run_ctx_finalize_slicing &context,uint64_t signature,bool unknown,
-        Diagnostics &diagnostics,const plugin_run_context *ctx,const BridgeSurfaceVolume::Index *density)
+        Diagnostics &diagnostics,PluginCall ctx,const BridgeSurfaceVolume::Index *density)
         : surfaces(surfaces),index(index),z(z),print_config(config),context(context),signature(signature),
           unknown(unknown),diagnostics(diagnostics),ctx(ctx),density(density) {}
 private:
@@ -201,10 +201,10 @@ private:
     // add object and bridge identifiers to errors without changing that surface.
     void visit_leaf(MutableExtrusionEntity leaf) override;
 };
-class Finalizer final : public PluginBase {
+class Finalizer final : public PluginPipeline<pipeline_finalize_slicing_payload, EmptySession> {
 public:
     // Bind the process-held finalizer to the loader's long-lived host.
-    explicit Finalizer(orchestrator_handle *orch,bool surface) : PluginBase(orch),m_surface(surface) {}
+    explicit Finalizer(orchestrator_handle *orch,bool surface) : PluginPipeline(orch),m_surface(surface) {}
     // Describe the native model selector after registering this member. The host
     // owns its active choices, default, UI and dispatch; no model enum is defined here.
     void register_group() const;
@@ -237,9 +237,13 @@ private:
     }
     // Register only the flow switch; the host generates the model selector.
     void inilialize_impl(storage_handle *) const override;
+    // Start a session without object state.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, pipeline_finalize_slicing_payload &) const override;
+    // Run each object's finalizer on a joined worker.
+    void pipeline_run(PluginCall call, pipeline_finalize_slicing_payload &payload, EmptySession &) const override;
     // Check bridge contacts and adjust copied infill trees, then replace all of
     // this object's affected trees together. Errors and cancellation stop the run.
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    void finalize_object(PluginCall call, const run_ctx_finalize_slicing &record) const;
 };
 
 void Finalizer::register_group() const
@@ -326,7 +330,7 @@ void OccupationVisitor::visit_leaf(ExtrusionEntity leaf)
 
 void index_layer(const Layer &layer,BridgeClearance::Index &index,uint64_t &signature,
     const std::map<const extrusion_entity_handle *,size_t> &clones,const std::vector<Bucket> &buckets,
-    bool &unknown,const plugin_run_context *run_ctx)
+    bool &unknown,PluginCall run_ctx)
 {
     signature=mix(signature,uint64_t(layer.print_z()));
     OccupationVisitor visitor(index,signature,unscaled(layer.print_z()),unknown,run_ctx);
@@ -372,7 +376,7 @@ void CorrectionVisitor::visit_leaf(MutableExtrusionEntity leaf)
 void correct_leaf(MutableExtrusionEntity leaf,const EPropertyAttributes &attributes,const SurfaceWork &work,
     const BridgeClearance::Index &index,double z,const Config &print_config,
     const run_ctx_finalize_slicing &ctx,uint64_t signature,bool unknown,
-    Diagnostics &diagnostics,const plugin_run_context *run_ctx,const EPropertyInfill &recipe,
+    Diagnostics &diagnostics,PluginCall run_ctx,const EPropertyInfill &recipe,
     const BridgeSurfaceVolume::Index *density)
 {
     throw_if_cancelled(run_ctx);
@@ -417,14 +421,15 @@ void correct_leaf(MutableExtrusionEntity leaf,const EPropertyAttributes &attribu
             throw std::runtime_error("A prepared bridge generated a non-axial, non-planar or returning strand.");
         previous=projection;
     }
-    StoredPolyline line(run_ctx->plugin_storage);line.push_back(start);line.push_back(finish);
-    StoredExPolygonCollection prepared(run_ctx->plugin_storage);prepared.push_back(work.surface.expolygon());
-    ClipperContext clipper(run_ctx->plugin_storage);
+    storage_handle *storage = run_ctx.storage();
+    StoredPolyline line(storage);line.push_back(start);line.push_back(finish);
+    StoredExPolygonCollection prepared(storage);prepared.push_back(work.surface.expolygon());
+    ClipperContext clipper(storage);
     prepared=clipper_offset(clipper(prepared.readonly()),double(SCALED_EPSILON)).to_expolygon_collection();
-    const StoredPolylineCollection outside=clipper_diff_polyline_expolygons(run_ctx->plugin_storage,line.readonly(),prepared.readonly());
+    const StoredPolylineCollection outside=clipper_diff_polyline_expolygons(storage,line.readonly(),prepared.readonly());
     for (const Polyline part : outside.readonly())
         if (part.length()>SCALED_EPSILON) throw std::runtime_error("A bridge row lies outside its prepared surface.");
-    StoredPolylineCollection inside=clipper_intersection_polyline_expolygons(run_ctx->plugin_storage,line.readonly(),work.core.readonly());
+    StoredPolylineCollection inside=clipper_intersection_polyline_expolygons(storage,line.readonly(),work.core.readonly());
     double core_length=0.,first_core=length,last_core=0.;
     for (const Polyline part : inside) {
         core_length+=unscaled(part.length());
@@ -436,7 +441,7 @@ void correct_leaf(MutableExtrusionEntity leaf,const EPropertyAttributes &attribu
     const bool peripheral=core_length<=tolerance;
     if (peripheral) {
         if (!work.peripheral_rows) throw std::runtime_error("A generated bridge row does not traverse its original core.");
-        const StoredPolylineCollection through_uniform=clipper_intersection_polyline_expolygons(run_ctx->plugin_storage,line.readonly(),work.uniform_core.readonly());
+        const StoredPolylineCollection through_uniform=clipper_intersection_polyline_expolygons(storage,line.readonly(),work.uniform_core.readonly());
         double uniform_length=0.;
         for (const Polyline part : through_uniform.readonly()) uniform_length+=unscaled(part.length());
         if (uniform_length<=tolerance)
@@ -502,21 +507,21 @@ void correct_leaf(MutableExtrusionEntity leaf,const EPropertyAttributes &attribu
             if (count==2) continue;
             // Suppress missing-anchor diagnostics only on the area covered by a
             // local support request. The request itself does not count as lower material.
-            ClipperContext clipper(run_ctx->plugin_storage);
-            StoredExPolygonCollection deficient(run_ctx->plugin_storage);
+            ClipperContext clipper(storage);
+            StoredExPolygonCollection deficient(storage);
             if (peripheral || info.core_rule==2) {
-                StoredPolyline unsupported(run_ctx->plugin_storage);
+                StoredPolyline unsupported(storage);
                 for (const double position : {gap.first,gap.second})
                     unsupported.push_back({start.x+scale_i(position*ux),start.y+scale_i(position*uy)});
                 deficient=clipper_offset(clipper(unsupported.readonly()),scale_d(width*.5),CLIPPER_JOIN_ROUND,3.,CLIPPER_END_OPEN_ROUND).to_expolygon_collection();
-                StoredExPolygonCollection prepared(run_ctx->plugin_storage);prepared.push_back(work.surface.expolygon());
-                deficient=intersect(run_ctx->plugin_storage,deficient.readonly(),prepared.readonly());
+                StoredExPolygonCollection prepared(storage);prepared.push_back(work.surface.expolygon());
+                deficient=intersect(storage,deficient.readonly(),prepared.readonly());
             } else {
                 StoredExPolygonCollection footprint=clipper_offset(clipper(line.readonly()),scale_d(width*.5),CLIPPER_JOIN_ROUND,3.,CLIPPER_END_OPEN_ROUND).to_expolygon_collection();
-                deficient=intersect(run_ctx->plugin_storage,footprint.readonly(),work.core.readonly());
+                deficient=intersect(storage,footprint.readonly(),work.core.readonly());
             }
             const ExPolygonCollection requested(ctx.get_requested_support_areas(work.island.handle()));
-            deficient=subtract(run_ctx->plugin_storage,deficient.readonly(),requested);
+            deficient=subtract(storage,deficient.readonly(),requested);
             if (!deficient.empty()) {
                 if (count==0 && info.extension_requested)
                     throw std::runtime_error(peripheral ? "A peripheral bridge gap has no modeled anchor and no local support request." :
@@ -576,7 +581,7 @@ void collect_fragment(extrusion_entity_handle *entity,uint32_t area,void *user) 
 
 void publish_pieces(MutableExtrusionEntity leaf,const EPropertyAttributes &attributes,
     const std::vector<BridgeClearance::SectionPiece> &pieces,uint64_t logical_key,uint64_t signature,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     if (pieces.empty()) throw std::runtime_error("A bridge correction has no covering pieces.");
     const c_point start=leaf.front(),finish=leaf.back();
@@ -599,11 +604,11 @@ void publish_pieces(MutableExtrusionEntity leaf,const EPropertyAttributes &attri
             }
             throw std::runtime_error(message.str());
         }
-        StoredExPolygon polygon(run_ctx->plugin_storage);
+        StoredExPolygon polygon(run_ctx.storage());
         multipoint_handle *ring=polygon_as_multipoint(expolygon_contour(polygon.mutable_handle()));
         for (const c_vec2d p : {c_vec2d{begin,-across},c_vec2d{end,-across},c_vec2d{end,across},c_vec2d{begin,across}})
             multipoint_push_back(ring,{start.x+scale_i(ux*p.x-uy*p.y),start.y+scale_i(uy*p.x+ux*p.y)});
-        areas.emplace_back(run_ctx->plugin_storage);areas.back().push_back_move(std::move(polygon));
+        areas.emplace_back(run_ctx.storage());areas.back().push_back_move(std::move(polygon));
         handles.push_back(areas.back().handle());
     }
     leaf.get_or_add(EPropertyAttributes::key)=attributes;
@@ -677,10 +682,22 @@ void Finalizer::inilialize_impl(storage_handle *) const
         "setting:bridge_volume_compensation_enabled\n"
         "end_line\n",1);
 }
-void Finalizer::run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<EmptySession> Finalizer::pipeline_setup(PluginCall, pipeline_finalize_slicing_payload &) const
 {
-    const run_ctx_finalize_slicing *ctx=plugin_ctx_as_finalize_slicing(run_ctx);
-    if (ctx==nullptr || ctx->replace_infill_buckets==nullptr || ctx->get_requested_support_areas==nullptr)
+    return std::make_unique<EmptySession>();
+}
+
+void Finalizer::pipeline_run(PluginCall call, pipeline_finalize_slicing_payload &payload, EmptySession &) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        finalize_object(worker, payload.objects[index]);
+    });
+}
+
+void Finalizer::finalize_object(PluginCall run_ctx, const run_ctx_finalize_slicing &record) const
+{
+    const run_ctx_finalize_slicing *ctx=&record;
+    if (ctx->get_requested_support_areas==nullptr)
         throw std::runtime_error("Bridge finalization requires support-request access and transactional infill publication.");
     const Object object(ctx->object);const Config print_config=Print(ctx->print).config();
     std::map<uint64_t,SurfaceWork> surfaces;
@@ -692,9 +709,9 @@ void Finalizer::run_impl(const plugin_run_context *run_ctx) const
         const Layer layer=object.layer(layer_idx);
         for (uint32_t island_idx=0; island_idx<layer.island_count(); ++island_idx) {
             const LayerIsland island=layer.island(island_idx);
-            StoredExPolygonCollection lower(run_ctx->plugin_storage);
+            StoredExPolygonCollection lower(run_ctx.storage());
             for (const LayerIsland linked : island.lower_islands()) lower.push_back(linked.slice());
-            lower=unite(run_ctx->plugin_storage,lower.readonly());
+            lower=unite(run_ctx.storage(),lower.readonly());
             bool affected=false;
             for (uint32_t region_idx=0; region_idx<island.region_island_count(); ++region_idx) {
                 const LayerRegionIsland region=island.region_island(region_idx);
@@ -706,9 +723,9 @@ void Finalizer::run_impl(const plugin_run_context *run_ctx) const
                     if (region.region_count()!=1) throw std::runtime_error("A prepared bridge lost its single-region ownership.");
                     const LayerRegion owner=region.region(0);
                     const Config config=owner.print_region().config();
-                    StoredExPolygonCollection prepared(run_ctx->plugin_storage);prepared.push_back(surface.expolygon());
-                    StoredExPolygonCollection core=info->core_rule==2 ? prepared.readonly().clone(run_ctx->plugin_storage) :
-                        subtract(run_ctx->plugin_storage,prepared.readonly(),lower.readonly());
+                    StoredExPolygonCollection prepared(run_ctx.storage());prepared.push_back(surface.expolygon());
+                    StoredExPolygonCollection core=info->core_rule==2 ? prepared.readonly().clone(run_ctx.storage()) :
+                        subtract(run_ctx.storage(),prepared.readonly(),lower.readonly());
                     if (core.empty()) throw std::runtime_error("A prepared bridge fragment lost its original core.");
                     uint64_t input=mix(info->logical_key,info->policy_signature);
                     for (const char *id=id_impl();*id!='\0';++id) input=mix(input,uint8_t(*id));
@@ -733,7 +750,7 @@ void Finalizer::run_impl(const plugin_run_context *run_ctx) const
                     const BridgePreparation::ExpansionMargins margins=info->core_rule==2 ? BridgePreparation::ExpansionMargins{0,0} :
                         BridgePreparation::expansion_margins(owner.handle());
                     input=mix(mix(input,uint64_t(margins.axial)),uint64_t(margins.uniform));
-                    StoredExPolygonCollection uniform_core=expand_bridge(run_ctx->plugin_storage,core.readonly(),prepared.readonly(),angle,0,margins.uniform,CancellationToken(run_ctx));
+                    StoredExPolygonCollection uniform_core=expand_bridge(run_ctx.storage(),core.readonly(),prepared.readonly(),angle,0,margins.uniform,CancellationToken(run_ctx));
                     surfaces.emplace(surface.id(),SurfaceWork{surface,island,owner,std::move(core),std::move(uniform_core),input,floor,enabled,margins.uniform>0,
                         layer_height,unscaled(layer.print_z()-layer.height())});affected=true;
                 }
@@ -745,15 +762,15 @@ void Finalizer::run_impl(const plugin_run_context *run_ctx) const
                         const raw_extrusion_role role=layer_region_island_extrusion_role_at(region.handle(),bucket);
                         if ((role&RAW_EXTRUSION_ROLE_INFILL)==0 && role!=RAW_EXTRUSION_ROLE_GAP_FILL) continue;
                         const extrusion_entity_handle *root=region.extrusion(role);
-                        if (root!=nullptr) { clones.emplace(root,buckets.size());buckets.push_back({root,layer_idx,ExtrusionEntity(root).clone(run_ctx->plugin_storage)}); }
+                        if (root!=nullptr) { clones.emplace(root,buckets.size());buckets.push_back({root,layer_idx,ExtrusionEntity(root).clone(run_ctx.storage())}); }
                     }
                 }
         }
     }
     if (surfaces.empty()) return;
-    BridgeClearance::Index index(run_ctx);
+    BridgeClearance::Index index{CancellationToken(run_ctx)};
     std::unique_ptr<BridgeSurfaceVolume::Index> density;
-    if (m_surface) density=std::make_unique<BridgeSurfaceVolume::Index>(object,*ctx,run_ctx);
+    if (m_surface) density=std::make_unique<BridgeSurfaceVolume::Index>(object,*ctx,run_ctx.storage(),CancellationToken(run_ctx));
     Diagnostics diagnostics;
     // Missing support paths may mean generation has not finished, not empty space.
     // Only the completion flag lets an empty support result be used as known input.
@@ -786,15 +803,17 @@ void Finalizer::run_impl(const plugin_run_context *run_ctx) const
     // Finish allocation and cancellation checks before the host validates and
     // swaps the complete batch; no partially corrected live root is exposed.
     throw_if_cancelled(run_ctx);
-    if (!ctx->replace_infill_buckets(ctx,run_ctx->plugin_storage,replacements.data(),uint32_t(replacements.size())))
+    if (!replace_infill_buckets_v2(run_ctx.context(),ctx->object,replacements.data(),uint32_t(replacements.size()))) {
+        run_ctx.throw_if_cancelled();
         throw std::runtime_error("The final bridge infill transaction was refused.");
-    if (run_ctx->report_warning!=nullptr) {
+    }
+    {
         const std::string prefix="Object '"+object.name()+"': ";
-        if (diagnostics.unknown) run_ctx->report_warning(run_ctx->host_context,(prefix+"bridge compensation is incomplete; unknown portions retain nominal flow.").c_str());
-        if (diagnostics.floor) run_ctx->report_warning(run_ctx->host_context,(prefix+(m_surface ?
+        if (diagnostics.unknown) run_ctx.warning((prefix+"bridge compensation is incomplete; unknown portions retain nominal flow.").c_str());
+        if (diagnostics.floor) run_ctx.warning((prefix+(m_surface ?
             "the printable bridge height floor exceeds the estimated surface volume budget." :
             "the printable bridge height floor leaves a local geometric clearance limit unsatisfied.")).c_str());
-        if (diagnostics.one_sided || diagnostics.unanchored) run_ctx->report_warning(run_ctx->host_context,(prefix+"bridge portions without a local support request have missing modeled anchors.").c_str());
+        if (diagnostics.one_sided || diagnostics.unanchored) run_ctx.warning((prefix+"bridge portions without a local support request have missing modeled anchors.").c_str());
     }
 }
 }

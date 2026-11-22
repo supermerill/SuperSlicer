@@ -74,11 +74,11 @@ std::vector<Occupied> intervals(storage_handle *storage,c_point a,c_point b,cons
 uint64_t hash_scalar(uint64_t signature,double value);
 }
 
-Index::Index(const Object &object,const run_ctx_finalize_slicing &context,const plugin_run_context *run)
-    : m_storage(run->plugin_storage),m_run(run)
+Index::Index(const Object &object,const run_ctx_finalize_slicing &context,storage_handle *storage,CancellationToken stop)
+    : m_storage(storage),m_stop(stop)
 {
     for (uint32_t idx=0;idx<object.layer_count();++idx) {
-        throw_if_cancelled(run);
+        m_stop.throw_if_cancelled();
         const Layer layer=object.layer(idx);
         Band band{unscaled(layer.print_z()-layer.height()),unscaled(layer.print_z()),{}};
         for (uint32_t i=0;i<layer.island_count();++i) {
@@ -159,7 +159,7 @@ std::vector<BridgeClearance::SectionPiece> Index::sections(c_point a,c_point b,d
     std::sort(levels.begin(),levels.end(),std::greater<double>());
     levels.erase(std::unique(levels.begin(),levels.end()),levels.end());
     for (size_t level=1;level<levels.size();++level) {
-        throw_if_cancelled(m_run);
+        m_stop.throw_if_cancelled();
         if (std::all_of(spans.begin(),spans.end(),[](const Span &span) { return span.stopped; })) break;
         const double top=levels[level-1],bottom=levels[level];
         std::vector<Occupied> material;

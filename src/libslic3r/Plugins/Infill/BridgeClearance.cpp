@@ -36,7 +36,6 @@
    to check cancellation. Calls are sequential and create no threads.
 */
 #include "BridgeClearance.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -98,20 +97,20 @@ bool capsule_range(c_vec2d a,c_vec2d b,const Occupation &obstacle,double inflate
 struct Index::Impl {
     std::vector<Occupation> entries;
     bgi::rtree<Entry,bgi::quadratic<16>> tree;
-    const plugin_run_context *context=nullptr;
+    CancellationToken stop;
     // Find lower paths whose occupied space reaches a-b, using XY boxes to skip
     // distant paths. An unknown shape or a top reaching bridge Z prevents a known gap.
     std::vector<Range> query(c_vec2d a,c_vec2d b,double inflate,double height,double z) const;
 };
 
-Index::Index(const plugin_run_context *context) : m_impl(std::make_unique<Impl>()) { m_impl->context=context; }
+Index::Index(CancellationToken stop) : m_impl(std::make_unique<Impl>()) { m_impl->stop=stop; }
 Index::~Index()=default;
 void Index::add(const Occupation &o)
 {
     if (!(o.radius>0.) || !std::isfinite(o.z_high) || !std::isfinite(o.z_low))
         throw std::runtime_error("Invalid occupied extrusion prism.");
     const size_t index=m_impl->entries.size();
-    if ((index&255u)==0) throw_if_cancelled(m_impl->context);
+    if ((index&255u)==0) m_impl->stop.throw_if_cancelled();
     m_impl->entries.push_back(o);
     m_impl->tree.insert({Box(Point(std::min(o.a.x,o.b.x)-o.radius,std::min(o.a.y,o.b.y)-o.radius),
         Point(std::max(o.a.x,o.b.x)+o.radius,std::max(o.a.y,o.b.y)+o.radius)),index});
@@ -124,7 +123,7 @@ std::vector<Range> Index::Impl::query(c_vec2d a,c_vec2d b,double inflate,double 
     std::sort(candidates.begin(),candidates.end(),[](const Entry &a,const Entry &b) { return a.second<b.second; });
     std::vector<Range> result;
     for (const Entry &entry : candidates) {
-        throw_if_cancelled(context);
+        stop.throw_if_cancelled();
         const Occupation &o=entries[entry.second];
         if (o.z_high<=z-height || o.z_low>=z) continue;
         double begin=0.,end=0.;
@@ -142,7 +141,7 @@ std::vector<Interval> Index::clearance(c_vec2d a,c_vec2d b,double width,double h
     // Every footprint endpoint is an event; between events the highest occupied
     // Z and the set of unknown obstacles are constant.
     for (size_t idx=1; idx<events.size(); ++idx) {
-        if ((idx&63u)==0) throw_if_cancelled(m_impl->context);
+        if ((idx&63u)==0) m_impl->stop.throw_if_cancelled();
         const double middle=(events[idx-1]+events[idx])*.5;
         double top=-std::numeric_limits<double>::infinity();bool unknown=false;
         for (const Range &r : ranges) if (middle>r.begin && middle<r.end) { top=std::max(top,r.top);unknown=unknown||r.unknown; }

@@ -874,7 +874,7 @@ TEST_CASE("Unmodeled post-infill flow remains nominal instead of inventing a bri
     REQUIRE(changed > 0);
     SG::family(print);
     SG::toolpaths(print);
-    Steps::StepFinalizeSlicing::run_step(Orchestrator::instance(), print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, Orchestrator::instance(), print);
     const Measure measured = measure_object(print.object(0));
     CHECK(measured.pieces == changed);
     CHECK(measured.unknown == changed);

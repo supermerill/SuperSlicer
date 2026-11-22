@@ -26,7 +26,7 @@
 #include <vector>
 #include "libslic3r/Api/plugin/c/slic3r_bridge.h"
 #include "libslic3r/Api/plugin/c/slic3r_geometry.h"
-struct plugin_run_context;
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 namespace slic3r_api { namespace BridgeClearance {
 // Space filled by a lower extrusion: thicken a-b by radius in XY, with round ends,
@@ -51,9 +51,9 @@ struct SectionPiece {
 };
 class Index {
 public:
-    // Borrow the run's cancellation context until this index is destroyed.
-    explicit Index(const plugin_run_context *context=nullptr);
-    // Release the stored lower paths and their lookup structure, not the run context.
+    // Borrow the run's CancellationToken until this index is destroyed.
+    explicit Index(CancellationToken stop = {});
+    // Release the stored lower paths and their lookup structure, not the borrowed token.
     ~Index();
     // Copying is disabled because each index owns its footprint lookup structure.
     Index(const Index &)=delete;

@@ -28,6 +28,8 @@ public:
     Orchestrator::RunScope bind_run() const;
     // Borrow the Print whose running step controls data-tree edits.
     const Print &print() const noexcept { return *m_context.print; }
+    // Return the step for which this call was created.
+    slicing_step_t step() const noexcept { return m_context.step; }
     // Test whether this plugin execution reported an error.
     bool failed() const noexcept;
     // Test local failure, Print cancellation and stop requests on the borrowed run.
