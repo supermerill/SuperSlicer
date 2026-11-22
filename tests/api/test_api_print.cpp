@@ -31,6 +31,7 @@
 #include <libslic3r/Config/PrintConfig.hpp>
 #include <libslic3r/SLA/SLAPrintConfig.hpp>
 #include <libslic3r/Steps/StepPipeline.hpp>
+#include <plugins_cpp/Polyholes/Polyholes.hpp>
 //#include <libslic3r/config.hpp>
 #include <algorithm>
 #include <fstream>
@@ -53,9 +54,11 @@ void ensure_api_test_runtime_initialized()
         init_sla_params(PrintConfigDef::instance_mutable());
 
         orchestrator_handle *orchestrator = reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance());
+        const Orchestrator::PluginRegistrationScope builtin_scope =
+            Orchestrator::instance().plugin_registration_scope({}, false);
         slic3r_api::StandardLayerHeightGeneratorPlugin::register_standard_layer_height_generator_plugin(orchestrator);
         slic3r_api::SliceVolumePlugin::register_slice_volume_plugin(orchestrator);
-        register_plugin(orchestrator);
+        slic3r_api::PolyholesPlugin::register_polyholes_plugin(orchestrator);
         slic3r_api::GuiRulesExamplePlugin::register_gui_rules_example_plugin(orchestrator);
         slic3r_api::MaxOverhangThresholdPlugin::register_max_overhang_threshold_plugin(orchestrator);
         slic3r_api::Support::SupportDemandBridgeRemovalPlugin::register_support_demand_bridge_removal_plugin(orchestrator);
@@ -271,6 +274,28 @@ TEST_CASE("Plugin warning and error callbacks queue GUI notifications", "[Api][P
     orchestrator.reset_plugin_cancel();
 }
 
+// Run the post-slicing boundary before later providers consume its island graph.
+TEST_CASE("API print attaches regions and overlap links after post-slicing", "[Api][post-slicing]")
+{
+    ensure_api_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    const DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Model model;
+    Print print;
+    Slic3r::Test::init_print({TestMesh::cube_20x20x20}, print, model, config);
+    Orchestrator::RunContext context;
+    const Orchestrator::RunScope scope = host.enter_run(context, &print);
+    Steps::StepLayerHeightGeneration::run_step(host, print);
+    Steps::StepSlicing::run_step(host, print);
+    REQUIRE_NOTHROW(Steps::StepPostSlicing::run_step(host, print));
+    REQUIRE(print.objects().size() == 1);
+    const PrintObject &object = print.object(0);
+    REQUIRE(object.layer_count() > 1);
+    REQUIRE_FALSE(object.layer(0).islands().empty());
+    CHECK_FALSE(object.layer(0).islands().front().regions().empty());
+    CHECK_FALSE(object.layer(0).islands().front().overlaps_above.empty());
+}
+
 SCENARIO("PrintObject: Perimeter generation", "[Api][perimeter]") {
     GIVEN("20mm cube and default config & 0.3 layer height") {
         ensure_api_test_runtime_initialized();
@@ -287,7 +312,11 @@ SCENARIO("PrintObject: Perimeter generation", "[Api][perimeter]") {
             Orchestrator &orchestrator = Orchestrator::instance();
             Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
             Steps::StepSlicing::run_step(orchestrator, print);
-            Steps::StepPostSlicing::run_step(orchestrator, print);
+            {
+                Orchestrator::RunContext context;
+                const Orchestrator::RunScope scope = orchestrator.enter_run(context, &print);
+                Steps::StepPostSlicing::run_step(orchestrator, print);
+            }
             Steps::StepPrepareForPeriemters::prepare(print);
             Steps::StepPrepareForPeriemters::run_step(orchestrator, print);
             Steps::StepGeneratePerimeter::prepare(print);

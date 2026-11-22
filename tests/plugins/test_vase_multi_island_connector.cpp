@@ -150,7 +150,7 @@ void run_until_post_slicing(PreparedVasePrint &prepared,
     Steps::StepLayerHeightGeneration::run_step(orchestrator, prepared.print);
     Steps::StepSlicing::run_step(orchestrator, prepared.print);
     const_cast<PrintConfig &>(prepared.print.config()).spiral_vase.value = spiral_vase;
-    Steps::StepPostSlicing::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
 }
 
 void run_until_perimeter(PreparedVasePrint &prepared,
@@ -170,7 +170,7 @@ void run_until_perimeter(PreparedVasePrint &prepared,
     Steps::StepLayerHeightGeneration::run_step(orchestrator, prepared.print);
     Steps::StepSlicing::run_step(orchestrator, prepared.print);
     const_cast<PrintConfig &>(prepared.print.config()).spiral_vase.value = spiral_vase;
-    Steps::StepPostSlicing::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
     Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
 }
 
@@ -386,7 +386,7 @@ TEST_CASE("Vase multi-island connector keeps region slices disjoint across bridg
     REQUIRE(first_layer.region_count() == 2);
     REQUIRE(first_layer.islands().size() == 2);
 
-    Steps::StepPostSlicing::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
 
     const Layer &post_layer = prepared.print.object(0).layer(0);
     REQUIRE(post_layer.islands().size() == 1);

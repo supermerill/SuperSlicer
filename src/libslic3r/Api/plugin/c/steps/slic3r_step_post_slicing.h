@@ -6,7 +6,7 @@
 #define slic3r_step_post_slicing_h_
 
 #define SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR 0u
+#define SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR 1u
 
 #include "slic3r_step_common.h"
 
@@ -21,6 +21,11 @@ At this step, plugins may modify the geometry stored in a PrintObject's layers:
 layer slices, island slices, and LayerRegion slices. LayerRegion slices are
 mutable directly. Layer slices and island slices require the callbacks below so
 the host can keep its caches consistent.
+
+In a legacy callback, use plugin_ctx_as_post_slicing() to access the record
+for the current object. In a pipeline callback, use pipeline_post_slicing_payload
+to visit all objects. After editing an object's geometry, keep its slices
+consistent before returning: the host validates them after each plugin.
 */
 // get mutable layer from const object to be able to do stuff in this step
 // idx must be below the object's layer count; it is not checked by the host.
@@ -62,6 +67,17 @@ typedef struct run_ctx_post_slicing {
     layer_island_borrow_mutable_slice_fn layer_island_borrow_mutable_slice;
 } run_ctx_post_slicing;
 
+/* Pipeline callbacks borrow the host-owned, read-only objects[0..count)
+   records and their callbacks until the execution ends (objects may be NULL
+   when count is 0). Do not retain or modify the array. Write only in a
+   callback bound to the execution; joined workers edit only their assigned
+   objects and layers. */
+typedef struct pipeline_post_slicing_payload {
+    uint32_t count;
+    const run_ctx_post_slicing *objects;
+} pipeline_post_slicing_payload;
+
+// Borrow the legacy object record, or return NULL for another step.
 static inline const run_ctx_post_slicing *
 plugin_ctx_as_post_slicing(const plugin_run_context *ctx)
 {

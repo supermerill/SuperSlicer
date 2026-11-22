@@ -244,7 +244,7 @@ void run_until_support_demand_input(Orchestrator &orchestrator, Print &print)
 {
     Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
     Steps::StepSlicing::run_step(orchestrator, print);
-    Steps::StepPostSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
 }
 
 // Run the perimeter steps after STEP_SUPPORT_DEMAND: bridge removal refines the
@@ -523,7 +523,7 @@ ThinStrip run_with_thin_strip(const Scene &scene, const double strip_width_in_li
     Steps::StepLayerHeightGeneration::run_step(host, print);
     Steps::StepSlicing::run_step(host, print);
     Steps::StepPostSlicing::prepare(print);
-    Steps::StepPostSlicing::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, print);
     Steps::StepSupportDemand::prepare(print);
     {
         Orchestrator::RunContext run;

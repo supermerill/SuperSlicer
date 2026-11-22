@@ -343,7 +343,7 @@ void prepare_regional_process_plan(
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepLayerHeightGeneration::run_step(orchestrator, prepared.print);
     Steps::StepSlicing::run_step(orchestrator, prepared.print);
-    Steps::StepPostSlicing::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
 
     PrintObject &print_object = prepared.print.object(0);
     REQUIRE(print_object.layer_count() > 0);

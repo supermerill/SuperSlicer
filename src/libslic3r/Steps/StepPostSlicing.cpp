@@ -24,6 +24,19 @@
 #include "StepPipeline.hpp"
 #include "StepRunner.hpp"
 
+/*
+Run the selected geometry editors before attaching regions to each island and
+connecting overlapping islands on adjacent layers. A pipeline editor borrows one
+array of object records for its session. Legacy editors receive one record per
+worker callback. Both paths validate the geometry before completing a plugin.
+
+run_step()
+    |-- validate_pre()
+    |-- run_pipeline_plugin() -> validate_post() -> complete_plugin()
+    |-- legacy setup / parallel setup_run / parallel run -> validate_post() -> complete_plugin()
+    `-- attach_regions_to_islands() -> rebuild_island_overlap_graph()
+*/
+
 namespace Slic3r::Steps::StepPostSlicing {
 namespace {
 
@@ -211,6 +224,18 @@ void run_step(Orchestrator &orchestrator, Print &print)
 
     for (Plugin *plugin : plugins) {
         const size_t run_count = print.objects().size();
+        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
+            std::vector<run_ctx_post_slicing> objects;
+            objects.reserve(run_count);
+            for (size_t idx = 0; idx < run_count; ++idx)
+                objects.push_back(ApiHost::Steps::make_post_slicing_run_context(print, idx));
+            pipeline_post_slicing_payload payload{uint32_t(objects.size()), objects.data()};
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_POST_SLICING, *plugin, *table, &payload, [&] {
+                Detail::validate_or_report(validate_post, print, "Post-slicing post-plugin validation");
+            });
+            continue;
+        }
+
         std::atomic_bool execution_error { false };
         plugin_host_context host_context =
             Detail::prepare_guarded_plugin_host_context(

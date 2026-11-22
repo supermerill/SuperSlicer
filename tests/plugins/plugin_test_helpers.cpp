@@ -950,7 +950,10 @@ void ensure_plugin_test_runtime_initialized()
             orchestrator_handle_value);
         slic3r_api::SkirtBrim::DefaultBrimSkirtTrimPlugin::register_default_brim_skirt_trim_plugin(
             orchestrator_handle_value);
-        slic3r_api::PolyholesPlugin::register_polyholes_plugin(orchestrator_handle_value);
+        if (const char *repository = std::getenv("SLIC3R_TEST_POLYHOLES_REPOSITORY"))
+            load_plugin_packages_from_repository(boost::filesystem::path(repository), orchestrator);
+        else
+            slic3r_api::PolyholesPlugin::register_polyholes_plugin(orchestrator_handle_value);
         slic3r_api::NozzleCleaningPlugin::register_nozzle_cleaning_plugin(orchestrator_handle_value);
         register_builtin_support_demand_plugins(orchestrator_handle_value);
         slic3r_api::GuiRulesCorePlugin::register_gui_rules_core_plugin(orchestrator_handle_value);

@@ -28,7 +28,7 @@
  * (the difference of the two values) where the regions meet. The regional
  * geometry rules are shared through HoleCompensation.hpp.
  *
- *   run_impl()
+ *   pipeline_run() -> compensate_object() [one joined worker per object]
  *     |-- read regional distances and thresholds from the raw layer
  *     |-- detail::compensate_holes(): supply distances and thresholds
  *     |   `-- compensate_convex_holes(): compute regional material replacements
@@ -108,9 +108,13 @@ void define_region_option(orchestrator_handle *orchestrator, const char *key, co
     orchestrator_create_option_def(orchestrator, &def);
 }
 
-// Replace the host's region slices of one layer with the compensated ones.
+// Replace the layer's borrowed region slices and rebuild its layer slices and
+// islands. Reject missing destinations before any replacement.
 void publish_layer(const run_ctx_post_slicing &ctx, uint32_t layer_index,
-                   std::vector<StoredExPolygonCollection> &regions, const plugin_run_context *run_ctx)
+                   std::vector<StoredExPolygonCollection> &regions, PluginCall run_ctx);
+
+void publish_layer(const run_ctx_post_slicing &ctx, uint32_t layer_index,
+                   std::vector<StoredExPolygonCollection> &regions, PluginCall run_ctx)
 {
     if (ctx.object_borrow_mutable_layer == nullptr || ctx.layer_region_borrow_mutable_slices == nullptr ||
         ctx.layer_recompute_slices_and_islands_from_layer_region == nullptr)
@@ -213,15 +217,25 @@ void HoleSizeCompensation::inilialize_impl(storage_handle *) const
         "100", "mm²");
 }
 
-void HoleSizeCompensation::run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<EmptySession> HoleSizeCompensation::pipeline_setup(PluginCall, pipeline_post_slicing_payload &) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_slicing *ctx = plugin_ctx_as_post_slicing(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
+    return std::make_unique<EmptySession>();
+}
+
+void HoleSizeCompensation::pipeline_run(PluginCall call, pipeline_post_slicing_payload &payload, EmptySession &) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        compensate_object(worker, payload.objects[index]);
+    });
+}
+
+void HoleSizeCompensation::compensate_object(PluginCall run_ctx, const run_ctx_post_slicing &ctx) const
+{
+    if (ctx.object == nullptr || run_ctx.storage() == nullptr)
         throw std::runtime_error("Hole compensation requires a valid post-slicing object and plugin storage.");
 
-    const Object object(ctx->object);
-    storage_handle *storage = run_ctx->plugin_storage;
+    const Object object(ctx.object);
+    storage_handle *storage = run_ctx.storage();
     for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
         throw_if_cancelled(run_ctx);
         const Layer layer = object.layer(layer_idx);
@@ -246,7 +260,7 @@ void HoleSizeCompensation::run_impl(const plugin_run_context *run_ctx) const
         bool changed = false;
         std::vector<StoredExPolygonCollection> result = detail::compensate_holes(storage, settings, slices, changed);
         if (changed)
-            publish_layer(*ctx, layer_idx, result, run_ctx);
+            publish_layer(ctx, layer_idx, result, run_ctx);
     }
 }
 

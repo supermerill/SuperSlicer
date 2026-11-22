@@ -9,7 +9,8 @@
 #include <vector>
 
 #include "libslic3r/Api/plugin/cpp/GeometryViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 /*
 Register the convex-hole compensation provider before initializing settings:
@@ -26,7 +27,7 @@ namespace slic3r_api { namespace HoleSizeCompensationPlugin {
 // Post-slicing compensation of convex holes (hole_size_compensation and
 // hole_size_threshold), using only the public C++ geometry SDK. It runs before
 // the XY size compensation, so it measures the holes as sliced.
-class HoleSizeCompensation final : public PluginBase
+class HoleSizeCompensation final : public PluginPipeline<pipeline_post_slicing_payload, EmptySession>
 {
 public:
     // Borrow the provider instance bound to the host orchestrator.
@@ -34,7 +35,7 @@ public:
 
 private:
     // Retain the orchestrator while per-run geometry stays in caller storage.
-    explicit HoleSizeCompensation(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit HoleSizeCompensation(orchestrator_handle *orch) : PluginPipeline(orch) {}
 
     // Return the stable provider identifier.
     const char *id_impl() const noexcept override;
@@ -54,8 +55,12 @@ private:
     int32_t defined_config_keys(const char **keys) const noexcept override;
     // Register both regional setting definitions once at startup.
     void inilialize_impl(storage_handle *storage) const override;
-    // Compute each layer's owned replacements and publish only after validation.
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Start a session with no state shared by the object workers.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, pipeline_post_slicing_payload &) const override;
+    // Compute and publish each object's compensated holes in a joined worker.
+    void pipeline_run(PluginCall call, pipeline_post_slicing_payload &payload, EmptySession &) const override;
+    // Resize convex holes and rebuild changed layers after validating the destinations.
+    void compensate_object(PluginCall call, const run_ctx_post_slicing &context) const;
 };
 
 // Register the native post-slicing plugin with the host orchestrator.

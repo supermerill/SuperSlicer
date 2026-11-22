@@ -85,6 +85,11 @@ marker and recipe modifier still use legacy dispatch.
 per-object records. ExtraPerimeterOverhangWave 1.0.2 requires this payload and
 the runner for `STEP_POST_PERIMETER`.
 
+`STEP_POST_SLICING` 1.1 adds a count and borrowed array of its unchanged
+per-object records. Polyholes 1.0.2 uses that array in the pipeline runner.
+Legacy providers, including Python Polyholes, still receive one object per
+callback.
+
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The
 orchestrator 4.0 interface supplies versioned property registration and

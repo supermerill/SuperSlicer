@@ -43,10 +43,10 @@ The normal call flow is:
     MaxOverhangThreshold::inilialize_impl()
     `-- create plugin settings and GUI rules
 
-    MaxOverhangThreshold::setup_run_impl()
+    MaxOverhangThreshold::pipeline_setup()
     `-- reserve progress for layers after layer zero
 
-    MaxOverhangThreshold::run_impl()
+    pipeline_run() -> trim_object() [one joined worker per object]
     `-- resolve PrintObject and shared nozzle/resolution data
         |-- no region enables overhangs_max_slope?
         |   `-- finish without changing slices
@@ -224,19 +224,20 @@ void smoothen(Poly &poly, const distf_t max_length = scale_d(1), const double th
     }
 }
 
-// Refine one object's raw slices with temporary clipping results, then rebuild its layer caches; missing payloads are skipped and cancellation stops processing.
-void MaxOverhangThreshold::run_impl(const plugin_run_context *run_ctx) const {
-    throw_if_cancelled(run_ctx);
-    // POST_SLICING exposes raw slices as mutable borrowed handles. The plugin
-    // materializes temporary ClipperOperands in plugin storage, writes final raw
-    // slices back to LayerRegions, then asks the host to rebuild layer caches.
-    const run_ctx_post_slicing *ctx = plugin_ctx_as_post_slicing(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->object == nullptr)
-        return;
+void MaxOverhangThreshold::pipeline_run(PluginCall call, pipeline_post_slicing_payload &payload, PluginCallProgress &progress) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        trim_object(worker, payload.objects[index], progress);
+    });
+}
+
+void MaxOverhangThreshold::trim_object(PluginCall run_ctx, const run_ctx_post_slicing &context, PluginCallProgress &progress) const
+{
+    const run_ctx_post_slicing *ctx = &context;
 
     Print print(ctx->print);
     Object object(ctx->object);
-    storage_handle *storage = run_ctx->plugin_storage;
+    storage_handle *storage = run_ctx.storage();
     ClipperContext clipper(storage);
     bool has_enlargment = false;
 
@@ -263,8 +264,7 @@ void MaxOverhangThreshold::run_impl(const plugin_run_context *run_ctx) const {
     }
     if (!has_enlargment)
     {
-        progress().increment_by(static_cast<int32_t>(layer_work_count(object)));
-        progress().finish_run();
+        progress.increment_by(layer_work_count(object));
         return;
     }
 
@@ -293,7 +293,7 @@ void MaxOverhangThreshold::run_impl(const plugin_run_context *run_ctx) const {
             }
         }
         if (!has_modifications) {
-            progress().increment();
+            progress.increment();
             continue;
         }
 
@@ -619,9 +619,8 @@ void MaxOverhangThreshold::run_impl(const plugin_run_context *run_ctx) const {
             }
             ctx->layer_recompute_slices_and_islands_from_layer_region(mut_layer);
         }
-        progress().increment();
+        progress.increment();
     }
-    progress().finish_run();
 }
 
 MaxOverhangThreshold &MaxOverhangThreshold::instance(orchestrator_handle *orch) {
@@ -657,11 +656,6 @@ int32_t MaxOverhangThreshold::defined_config_keys(const char **keys) const noexc
         for (size_t idx = 0; idx < k_defined_config_key_count; ++idx)
             keys[idx] = k_used_config_keys[idx].key;
     return int32_t(k_defined_config_key_count);
-}
-
-const char *MaxOverhangThreshold::progress_message_format_impl() const noexcept
-{
-    return "Max overhang threshold: %u / %u layers";
 }
 
 const char *MaxOverhangThreshold::print_ui_fragment() noexcept
@@ -750,14 +744,15 @@ void MaxOverhangThreshold::inilialize_impl(storage_handle *) const
         .add_to(m_orchestrator);
 }
 
-void MaxOverhangThreshold::setup_run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<PluginCallProgress> MaxOverhangThreshold::pipeline_setup(PluginCall call, pipeline_post_slicing_payload &payload) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_slicing *ctx = plugin_ctx_as_post_slicing(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    progress().add_max(layer_work_count(Object(ctx->object)));
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Max overhang threshold: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(layer_work_count(Object(payload.objects[index].object)));
+    }
+    return progress;
 }
 
 void register_max_overhang_threshold_plugin(orchestrator_handle *orch) {

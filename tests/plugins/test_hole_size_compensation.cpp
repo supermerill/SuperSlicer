@@ -448,7 +448,7 @@ struct TwoRegionPlate
 
     void run_post_slicing()
     {
-        Steps::StepPostSlicing::run_step(Orchestrator::instance(), print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, Orchestrator::instance(), print);
         std::string error;
         const bool valid = Steps::StepPostSlicing::validate_post(print, error);
         INFO(error);

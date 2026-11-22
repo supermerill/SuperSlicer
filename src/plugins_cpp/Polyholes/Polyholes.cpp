@@ -18,8 +18,21 @@
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
-#include "libslic3r/Api/plugin/cpp/DeferredCallbackException.hpp"
 #include "libslic3r/Api/plugin/cpp/Views.hpp"
+
+/*
+Replace eligible round holes before perimeter generation. Each borrowed record
+describes one object; the array and its callbacks last through the session.
+Search writes separate layer slots in parallel, and grouping joins matching
+holes through successive layers before any raw slice is changed. Conversion
+starts only after all objects have registered their conversion counts. It
+replaces holes and rebuilds changed layers from bound object workers.
+
+pipeline_setup() -> count layers and objects
+pipeline_run()
+    |-- search_and_group() -> search layers in parallel -> group vertically
+    `-- convert_holes() -> create_polyholes() -> replace and rebuild slices
+*/
 
 namespace slic3r_api { namespace PolyholesPlugin {
 // Register the permanent borrowed plugin and copy its alternative-selection setting description into the application.
@@ -107,8 +120,12 @@ struct ThroughHole
 // Build one or more polygonal replacement holes around the detected circular
 // center. The returned polygons are storage-owned because they will be copied
 // into several borrowed raw slices during conversion.
+std::vector<StoredPolygon> create_polyholes(storage_handle *storage, PluginCall run_ctx,
+                                            c_point center, coord_t radius, coord_t nozzle_diameter,
+                                            bool multiple);
+
 std::vector<StoredPolygon> create_polyholes(storage_handle *storage,
-                                            const plugin_run_context *run_ctx,
+                                            PluginCall run_ctx,
                                             const c_point center,
                                             const coord_t radius,
                                             const coord_t nozzle_diameter,
@@ -161,49 +178,35 @@ bool replace_matching_hole_points(expolygon_handle *expolygon,
     return false;
 }
 
-} // namespace
+// Collect layer candidates, then return through-holes borrowing the original slices.
+std::vector<ThroughHole> search_and_group(PluginCall call, const run_ctx_post_slicing &ctx,
+                                          PluginCallProgress &progress);
+// Replace the holes and request one cache rebuild per changed layer without
+// checking for a stop between requests. The host may refuse a rebuild on stop
+// or failure.
+void convert_holes(PluginCall call, const run_ctx_post_slicing &ctx, std::vector<ThroughHole> &holes,
+                   PluginCallProgress &progress);
 
-// Replace suitable round holes in this object's slices, then rebuild changed layers; temporary objects are released individually and cancellation stops processing.
-void Polyholes::run_impl(const plugin_run_context *run_ctx) const
+std::vector<ThroughHole> search_and_group(PluginCall run_ctx, const run_ctx_post_slicing &ctx,
+                                          PluginCallProgress &progress)
 {
-    throw_if_cancelled(run_ctx);
-    // POST_SLICING provides raw LayerRegion slices and layer island slices as
-    // mutable borrowed handles. The plugin must keep both consistent by asking
-    // the host to recompute slices/islands after raw slice edits.
-    const run_ctx_post_slicing *ctx = plugin_ctx_as_post_slicing(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->object == nullptr)
-        return;
-
-
     struct ThreadData {
-        const plugin_run_context *run_ctx;
-        const run_ctx_post_slicing *ctx;
         Object object;
         uint32_t extruder_count;
         std::vector<std::vector<HoleData>> layerid2center;
-        PluginProgress *progress;
-        // First exception of a layer job; slic3r_parallel_for is an extern "C" host function, so no exception may leave a job.
-        DeferredCallbackException failure;
-    } thread_data{run_ctx, ctx, Object(ctx->object),
-                  Print(ctx->print).config().get("nozzle_diameter").size(), {}, &progress(), {}};
+    } thread_data{Object(ctx.object), Print(ctx.print).config().get("nozzle_diameter").size(), {}};
 
     thread_data.layerid2center.resize(thread_data.object.layer_count());
 
-    slic3r_parallel_for(0, thread_data.object.layer_count(), &thread_data, [](uint32_t layer_idx, void *user_data) {
-        ThreadData *data = static_cast<ThreadData *>(user_data);
-        if (data->failure.captured())
-            return;
-        // Any exception of the job is kept in data->failure; no exception may leave this callback.
-        try {
-            if (is_cancelled(data->run_ctx))
-                return;
+    run_ctx.parallel_for(0, thread_data.object.layer_count(), [&](PluginCall worker, uint32_t layer_idx, storage_handle *) {
+        ThreadData *data = &thread_data;
             Layer layer = data->object.layer(layer_idx);
             // Each worker writes only to the pre-sized layer slot matching its layer,
             // so no lock is needed during candidate collection.
             std::vector<HoleData> &layer_center_data = data->layerid2center[layer_idx];
             for (uint32_t region_idx = 0; region_idx < layer.region_count(); ++region_idx) {
-                if ((region_idx & 63u) == 0u && is_cancelled(data->run_ctx))
-                    return;
+                if ((region_idx & 63u) == 0u)
+                    worker.throw_if_cancelled();
                 LayerRegion lregion = layer.region(region_idx);
                 Config region_config = lregion.print_region().config();
                 ConfigOption setting_hole_to_polyhole = region_config.get("hole_to_polyhole");
@@ -217,12 +220,12 @@ void Polyholes::run_impl(const plugin_run_context *run_ctx) const
                     ExPolygonCollection region_slices = lregion.slices();
                     uint32_t surface_idx = 0;
                     for (ExPolygon surf_expoly : region_slices) {
-                        if ((surface_idx++ & 63u) == 0u && is_cancelled(data->run_ctx))
-                            return;
+                        if ((surface_idx++ & 63u) == 0u)
+                            worker.throw_if_cancelled();
                         uint32_t hole_idx = 0;
                         for (Polygon hole : surf_expoly.holes()) {
-                            if ((hole_idx++ & 63u) == 0u && is_cancelled(data->run_ctx))
-                                return;
+                            if ((hole_idx++ & 63u) == 0u)
+                                worker.throw_if_cancelled();
                             // test if convex (as it's clockwise bc it's a hole, we have to do the opposite)
                             if (hole.convex_points_idx(0, PI).empty() && hole.size() > 8) {
                                 // Estimate circularity from vertex radius and edge-midpoint radius. The midpoint check
@@ -231,8 +234,8 @@ void Polyholes::run_impl(const plugin_run_context *run_ctx) const
                                 distf_t diameter_min = std::numeric_limits<float>::max(), diameter_max = 0;
                                 double diameter_sum = 0;
                                 for (uint32_t i = 0; i < hole.size(); ++i) {
-                                    if ((i & 63u) == 0u && is_cancelled(data->run_ctx))
-                                        return;
+                                    if ((i & 63u) == 0u)
+                                        worker.throw_if_cancelled();
                                     distf_t dist = norm(hole[i] - center);
                                     diameter_min = std::min(diameter_min, dist);
                                     diameter_max = std::max(diameter_max, dist);
@@ -242,8 +245,8 @@ void Polyholes::run_impl(const plugin_run_context *run_ctx) const
                                 distf_t diameter_line_min = std::numeric_limits<float>::max(), diameter_line_max = 0;
                                 c_point prev = hole.back();
                                 for (uint32_t hole_line_a_idx = 0; hole_line_a_idx < hole.size(); ++hole_line_a_idx) {
-                                    if ((hole_line_a_idx & 63u) == 0u && is_cancelled(data->run_ctx))
-                                        return;
+                                    if ((hole_line_a_idx & 63u) == 0u)
+                                        worker.throw_if_cancelled();
                                     c_point midline = (prev + hole[hole_line_a_idx]) / 2;
                                     distf_t dist = norm(center - midline);
                                     diameter_line_min = std::min(diameter_line_min, dist);
@@ -269,14 +272,9 @@ void Polyholes::run_impl(const plugin_run_context *run_ctx) const
                     }
                 }
             }
-            data->progress->increment(ProgressSearchHoles);
-        } catch (...) {
-            data->failure.capture_current();
-        }
+            progress.increment(ProgressSearchHoles);
     });
-    thread_data.failure.rethrow_if_captured();
-    throw_if_cancelled(run_ctx);
-    progress().finish_run(ProgressSearchHoles);
+    progress.finish_run(ProgressSearchHoles);
     
     // Group layer-local candidates into through-holes. A match is intentionally
     // geometric, not handle-based, because each layer owns its own slice storage.
@@ -325,10 +323,13 @@ void Polyholes::run_impl(const plugin_run_context *run_ctx) const
             }
         }
     }
-    progress().add_max(ProgressConvertHoles, static_cast<uint32_t>(id2layers2hole.size()));
-    progress().increment(ProgressGroupHoles);
-    progress().finish_run(ProgressGroupHoles);
+    return id2layers2hole;
+}
 
+void convert_holes(PluginCall run_ctx, const run_ctx_post_slicing &context, std::vector<ThroughHole> &id2layers2hole,
+                   PluginCallProgress &progress)
+{
+    const run_ctx_post_slicing *ctx = &context;
     {
         // Prepare every replacement before mutating raw slices. Cancellation remains
         // responsive during this potentially expensive geometry-only phase.
@@ -343,16 +344,15 @@ void Polyholes::run_impl(const plugin_run_context *run_ctx) const
                 continue;
             }
             prepared_polyholes.push_back(
-                create_polyholes(run_ctx->plugin_storage, run_ctx,
+                create_polyholes(run_ctx.storage(), run_ctx,
                                  through_hole.hole_data.center,
                                  through_hole.hole_data.max_diameter,
                                  scale_i(setting_nozzle_diameter.get_float(through_hole.hole_data.extruder_id)),
                                  through_hole.hole_data.is_twist));
         }
 
-        // Raw slices and their derived Layer caches form one consistency commit.
-        // Once mutation starts, recompute every touched layer before observing a
-        // cancellation request so callers never see stale slice-island caches.
+        // Check for a stop before editing raw slices; ask the host to rebuild
+        // all touched layers before checking again.
         throw_if_cancelled(run_ctx);
         std::set<uint32_t> modified_layer_idx;
         for (size_t through_hole_idx = 0; through_hole_idx < id2layers2hole.size(); ++through_hole_idx) {
@@ -379,9 +379,8 @@ void Polyholes::run_impl(const plugin_run_context *run_ctx) const
                 // recompute them after all replacements for the layer are done.
                 modified_layer_idx.insert(poly_to_replace.layer_idx);
             }
-            progress().increment(ProgressConvertHoles);
+            progress.increment(ProgressConvertHoles);
         }
-        progress().finish_run(ProgressConvertHoles);
 
         // Recompute once per modified layer instead of after every hole replacement.
         for (uint32_t layer_idx : modified_layer_idx) {
@@ -389,8 +388,11 @@ void Polyholes::run_impl(const plugin_run_context *run_ctx) const
             ctx->layer_recompute_slices_and_islands_from_layer_region(mut_layer);
         }
     }
+    progress.finish_run(ProgressConvertHoles);
     throw_if_cancelled(run_ctx);
 }
+
+} // namespace
 
 Polyholes &Polyholes::instance(orchestrator_handle *orch)
 {
@@ -448,11 +450,6 @@ int32_t Polyholes::defined_config_keys(const char **keys) const noexcept
         for (size_t idx = 0; idx < k_defined_config_key_count; ++idx)
             keys[idx] = k_defined_config_keys[idx];
     return int32_t(k_defined_config_key_count);
-}
-
-const char *Polyholes::progress_message_format_impl() const noexcept
-{
-    return "Searching holes: %u / %u layers";
 }
 
 const char *Polyholes::exclusive_group_ui_fragment() noexcept
@@ -551,24 +548,35 @@ void Polyholes::inilialize_impl(storage_handle *storage) const {
         .add_to(m_orchestrator);
 }
 
-void Polyholes::setup_impl(const plugin_run_context *, uint32_t) const
+std::unique_ptr<PluginCallProgress> Polyholes::pipeline_setup(PluginCall call, pipeline_post_slicing_payload &payload) const
 {
-    // Phase-specific formats make the shared PluginProgress bar readable even
-    // though each phase counts a different kind of work item.
-    progress().set_phase_format(ProgressSearchHoles, "Searching holes: %u / %u layers");
-    progress().set_phase_format(ProgressGroupHoles, "Grouping holes: %u / %u objects");
-    progress().set_phase_format(ProgressConvertHoles, "convertion des trous en polyholes: %u / %u holes");
+    if (payload.count == 0)
+        return nullptr;
+    auto progress = std::make_unique<PluginCallProgress>(call, payload.count);
+    progress->set_phase_format(ProgressSearchHoles, "Searching holes: %u / %u layers");
+    progress->set_phase_format(ProgressGroupHoles, "Grouping holes: %u / %u objects");
+    progress->set_phase_format(ProgressConvertHoles, "convertion des trous en polyholes: %u / %u holes");
+    progress->add_max(ProgressGroupHoles, payload.count);
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(ProgressSearchHoles, Object(payload.objects[index].object).layer_count());
+    }
+    return progress;
 }
 
-void Polyholes::setup_run_impl(const plugin_run_context *run_ctx) const
+void Polyholes::pipeline_run(PluginCall call, pipeline_post_slicing_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_slicing *ctx = plugin_ctx_as_post_slicing(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    progress().add_max(ProgressSearchHoles, Object(ctx->object).layer_count());
-    progress().add_max(ProgressGroupHoles, 1);
+    std::vector<std::vector<ThroughHole>> holes(payload.count);
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        holes[index] = search_and_group(worker, payload.objects[index], progress);
+        // Finishing the last object's grouping starts the conversion phase, so add this object's holes first.
+        progress.add_max(ProgressConvertHoles, uint32_t(holes[index].size()));
+        progress.increment(ProgressGroupHoles);
+        progress.finish_run(ProgressGroupHoles);
+    });
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        convert_holes(worker, payload.objects[index], holes[index], progress);
+    });
 }
 
 void register_polyholes_plugin(orchestrator_handle *orch)

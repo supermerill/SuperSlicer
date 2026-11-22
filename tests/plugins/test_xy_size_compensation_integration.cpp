@@ -215,7 +215,7 @@ TEST_CASE("XY compensation is applied once after volume slicing",
     REQUIRE(object.layer_count() > 0);
     CHECK(layer_width(object.layer(0)) == Approx(20.).margin(0.00001));
 
-    Steps::StepPostSlicing::run_step(Orchestrator::instance(), print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, Orchestrator::instance(), print);
     CHECK(layer_width(object.layer(0)) == Approx(22.).margin(0.00001));
     std::string error;
     const bool valid = Steps::StepPostSlicing::validate_post(print, error);
@@ -246,7 +246,7 @@ TEST_CASE("XY compensation runs objects in parallel without a plugin lock",
     run_raw_slicing(print);
     REQUIRE(print.objects().size() == std::size_t(k_object_count));
 
-    Steps::StepPostSlicing::run_step(Orchestrator::instance(), print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, Orchestrator::instance(), print);
     for (int index = 0; index < k_object_count; ++index) {
         INFO("object " << index);
         const PrintObject &object = print.object(index);
@@ -280,7 +280,7 @@ TEST_CASE("First-layer XY compensation fades over the configured object layers",
     Model model;
     Test::init_print({ Test::TestMesh::cube_20x20x20 }, print, model, config);
     run_raw_slicing(print);
-    Steps::StepPostSlicing::run_step(Orchestrator::instance(), print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, Orchestrator::instance(), print);
     const PrintObject &object = print.objects().front();
     REQUIRE(object.layer_count() >= 3);
     CHECK(layer_width(object.layer(0)) == Approx(first_width).margin(0.00001));
@@ -309,7 +309,7 @@ TEST_CASE("XY compensation uses raw region geometry rather than a simplified isl
     ApiInternal::LayerAccess::set_islands(layer,
         offset_ex(layer.lslices(), double(SCALED_EPSILON)));
     REQUIRE(layer_width(layer) > 20.);
-    REQUIRE_NOTHROW(Steps::StepPostSlicing::run_step(Orchestrator::instance(), print));
+    REQUIRE_NOTHROW(Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, Orchestrator::instance(), print));
     CHECK(layer_width(layer) == Approx(22.).margin(0.00001));
 }
 
@@ -347,7 +347,7 @@ TEST_CASE("XY compensation reads distinct volume regions on the same island",
     REQUIRE(object.layer(0).lslices().size() == 1);
     CHECK(layer_width(object.layer(0)) == Approx(20.).margin(0.00001));
 
-    Steps::StepPostSlicing::run_step(Orchestrator::instance(), print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, Orchestrator::instance(), print);
     // The left edge withdraws by 1 mm and the right edge by 2 mm.
     CHECK(layer_width(object.layer(0)) == Approx(17.).margin(0.00001));
     const Layer &layer = object.layer(0);
@@ -423,7 +423,7 @@ TEST_CASE("XY regional fallback reports boundary artifacts and preserves the hos
 
     Orchestrator &orchestrator = Orchestrator::instance();
     orchestrator.consume_plugin_messages();
-    Steps::StepPostSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
     const auto messages = orchestrator.consume_plugin_messages();
     std::size_t boundary_warnings = 0;
     for (const Orchestrator::PluginMessage &message : messages) {

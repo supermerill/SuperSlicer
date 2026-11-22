@@ -119,7 +119,7 @@ std::vector<Polygons> sliced_layers(Test::TestMesh mesh)
     Steps::StepLayerHeightGeneration::run_step(host, print);
     Steps::StepSlicing::run_step(host, print);
     Steps::StepPostSlicing::prepare(print);
-    Steps::StepPostSlicing::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, print);
     std::vector<Polygons> layers;
     for (const Layer &layer : print.object(0).layers())
         layers.push_back(to_polygons(layer.lslices()));

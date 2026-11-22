@@ -21,6 +21,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_pre_perimeter.h"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -33,6 +34,7 @@
 #include "libslic3r/Steps/StepLayerHeightGeneration.hpp"
 #include "libslic3r/Steps/StepPostInfillGeneration.hpp"
 #include "libslic3r/Steps/StepPostPerimeterGeneration.hpp"
+#include "libslic3r/Steps/StepPostSlicing.hpp"
 #include "libslic3r/Steps/StepPrepareForPeriemters.hpp"
 #include "libslic3r/Steps/StepSlicing.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
@@ -46,7 +48,7 @@
 
        TEST_CASE -> public step runner -> recording_run()
            |-- record callbacks, object indexes and step payloads
-           |-- inspect post-perimeter/post-infill mutable outputs
+           |-- inspect post-slicing progress and post-perimeter/post-infill mutable outputs
            `-- check_direct_publication()
                `-- set_region_island_extrusion(): replace, donate children, then clear
 */
@@ -501,6 +503,73 @@ public:
 private:
     Orchestrator &m_orchestrator;
     std::vector<Plugin *> m_previous_active_plugins;
+};
+
+// Record each valid legacy post-slicing object callback before the pipeline editors.
+class LegacyPostSlicingProbe final : public slic3r_api::PluginBase
+{
+public:
+    // Bind the probe to the host that calls it.
+    explicit LegacyPostSlicingProbe(orchestrator_handle *host) : PluginBase(host) {}
+    static constexpr const char *id = "test.post_slicing.legacy";
+    mutable std::atomic<unsigned> calls{0};
+private:
+    // Identify this provider.
+    const char *id_impl() const noexcept override { return id; }
+    // Expect legacy post-slicing geometry.
+    slicing_step_t step_impl() const noexcept override { return STEP_POST_SLICING; }
+    // Run without provider dependencies.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Run before the native geometry editors.
+    int32_t priority_impl() const noexcept override { return -1200; }
+    // Count callbacks that expose one object and its host mutator.
+    void run_impl(const plugin_run_context *context) const override
+    {
+        const run_ctx_post_slicing *object = plugin_ctx_as_post_slicing(context);
+        if (object != nullptr && object->object != nullptr && object->layer_recompute_slices_from_islands != nullptr)
+            ++calls;
+    }
+};
+
+// Observe the borrowed object array and the status delivered to finalization.
+class PipelinePostSlicingProbe final :
+    public slic3r_api::PluginPipeline<pipeline_post_slicing_payload, slic3r_api::EmptySession>
+{
+public:
+    // Bind the probe to the host that calls it.
+    explicit PipelinePostSlicingProbe(orchestrator_handle *host) : PluginPipeline(host) {}
+    static constexpr const char *id = "test.post_slicing.pipeline";
+    mutable uint32_t objects = 0;
+    mutable raw_pipeline_status status = RAW_PIPELINE_CANCELLED;
+private:
+    // Identify this provider.
+    const char *id_impl() const noexcept override { return id; }
+    // Expect the post-slicing array.
+    slicing_step_t step_impl() const noexcept override { return STEP_POST_SLICING; }
+    // Run without provider dependencies.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Observe the final geometry edits before the host attaches regions.
+    int32_t priority_impl() const noexcept override { return 1100; }
+    // Allocate a session without persistent state.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, pipeline_post_slicing_payload &) const override
+    {
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Count the object records with their expected borrowed handles.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_post_slicing_payload &payload, slic3r_api::EmptySession &) const override
+    {
+        for (uint32_t index = 0; index < payload.count; ++index) {
+            const run_ctx_post_slicing &object = payload.objects[index];
+            if (object.print != nullptr && object.object != nullptr && object.layer_recompute_slices_from_islands != nullptr)
+                ++objects;
+        }
+    }
+    // Remember the status before the host validates and completes the plugin.
+    void pipeline_finalize(slic3r_api::PluginCall, pipeline_post_slicing_payload &, slic3r_api::EmptySession &,
+                           raw_pipeline_status result) const override
+    {
+        status = result;
+    }
 };
 
 class ScopedRecordingEvents
@@ -985,6 +1054,102 @@ TEST_CASE("Post-perimeter pipeline completes both objects in its progress total"
     CHECK(plugin->get_run_count() == before + 1);
     CHECK(terminal == "Detecting overhangs: " + total + " / " + total + " layers");
     prepared.print.set_status_silent();
+}
+
+// Check the native tables, mixed completion order, and layer totals on two objects.
+TEST_CASE("Post-slicing completes legacy and native editors before attaching regions", "[plugins][post-slicing][steps]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static LegacyPostSlicingProbe legacy(host.handle());
+    static const bool registered = host.register_plugin(legacy.c_instance());
+    REQUIRE(registered);
+    legacy.calls = 0;
+    static PipelinePostSlicingProbe pipeline(host.handle());
+    static const bool pipeline_registered = host.register_plugin(pipeline.c_instance());
+    REQUIRE(pipeline_registered);
+    pipeline.objects = 0;
+    pipeline.status = RAW_PIPELINE_CANCELLED;
+
+    const char *hole = "slicing.hole_size_compensation";
+    const char *xy = "slicing.xy_size_compensation";
+    const char *fill = "overhang_slope_fill";
+    const char *trim = "max_overhang_threshold";
+    const char *vase = "vase.multi_island_connector";
+    ScopedActivePlugins active({"standard_layer_height_generator", "slice_volume", legacy.id, hole, xy, fill, trim,
+                                vase, pipeline.id});
+    PreparedPerimeterPrint prepared;
+    Test::init_print({make_cube(6., 6., 3.), make_cube(6., 6., 5.)}, prepared.print, prepared.model,
+                     perimeter_config({{"overhangs_fill_slope", "1"}, {"overhangs_max_slope", "1"}}));
+    Steps::StepLayerHeightGeneration::run_step(host, prepared.print);
+    Steps::StepSlicing::run_step(host, prepared.print);
+    const_cast<PrintConfig &>(prepared.print.config()).spiral_vase.value = true;
+    REQUIRE(prepared.print.objects().size() == 2);
+    REQUIRE(prepared.print.object(0).layer_count() != prepared.print.object(1).layer_count());
+    const size_t total = prepared.print.object(0).layer_count() + prepared.print.object(1).layer_count();
+    REQUIRE(total > 2);
+
+    const char *ids[] = {hole, xy, fill, trim, vase};
+    std::vector<std::string> plan{legacy.id};
+    std::vector<std::pair<const Plugin *, uint64_t>> runs;
+    for (const char *id : ids) {
+        Plugin *plugin = host.get_plugin(id);
+        REQUIRE(plugin != nullptr);
+        CAPTURE(id);
+        CHECK(plugin->get_step() == STEP_POST_SLICING);
+        CHECK_FALSE(plugin->has_legacy_lifecycle());
+        CHECK_FALSE(plugin->has_clear());
+        REQUIRE(plugin->validate_pipeline_interface() == nullptr);
+        const raw_pipeline_interface *table = plugin->pipeline_interface();
+        REQUIRE(table != nullptr);
+        CHECK(table->setup != nullptr);
+        CHECK(table->run != nullptr);
+        CHECK(table->finalize != nullptr);
+        plan.emplace_back(id);
+        runs.emplace_back(plugin, plugin->get_run_count());
+    }
+    plan.emplace_back(pipeline.id);
+
+    const std::string prefixes[] = {"Overhang slope fill: ", "Max overhang threshold: ", "Connecting vase islands: "};
+    std::string terminals[3];
+    std::vector<int> completions;
+    bool valid_before_attachment = true;
+    bool finalized_at_completion = false;
+    prepared.print.pipeline_progress().initialize({{STEP_POST_SLICING, plan}});
+    prepared.print.pipeline_progress().begin_step(STEP_POST_SLICING, "Post-slicing");
+    prepared.print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        for (size_t i = 0; i < std::size(prefixes); ++i)
+            if (status.main_text.rfind(prefixes[i], 0) == 0)
+                terminals[i] = status.main_text;
+        if ((status.flags & PrintBase::SlicingStatus::MAIN_STATE) && status.percent > 0 && status.main_text.empty()) {
+            std::string error;
+            valid_before_attachment &= Steps::StepPostSlicing::validate_post(prepared.print, error);
+            for (const PrintObject &object : prepared.print.objects())
+                valid_before_attachment &= object.layer(0).islands().front().regions().empty();
+            completions.push_back(status.percent);
+            if (status.percent == 100)
+                finalized_at_completion = pipeline.status == RAW_PIPELINE_SUCCESS;
+        }
+    });
+    Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, prepared.print);
+    prepared.print.set_status_silent();
+    CHECK(legacy.calls == 2);
+    CHECK(pipeline.objects == 2);
+    for (const auto &[plugin, before] : runs)
+        CHECK(plugin->get_run_count() == before + 1);
+    for (size_t i = 0; i < std::size(prefixes); ++i) {
+        const std::string count = std::to_string(i == 2 ? total : total - 2);
+        CHECK(terminals[i] == prefixes[i] + count + " / " + count + " layers");
+    }
+    CHECK(completions == std::vector<int>{14, 28, 42, 57, 71, 85, 100});
+    CHECK(finalized_at_completion);
+    CHECK(valid_before_attachment);
+    CHECK_NOTHROW(prepared.print.pipeline_progress().verify_step_complete(STEP_POST_SLICING));
+    for (const PrintObject &object : prepared.print.objects()) {
+        const LayerSliceIsland &island = object.layer(0).islands().front();
+        CHECK(island.regions().count(&object.layer(0).region(0)) == 1);
+        CHECK_FALSE(island.overlaps_above.empty());
+    }
 }
 
 TEST_CASE("Perimeter clear resets retained region fill caches", "[plugins][perimeter][steps][cache]")

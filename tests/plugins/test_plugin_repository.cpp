@@ -1255,7 +1255,7 @@ TEST_CASE("Packaged C++ plugin DLL metadata matches its generated version file",
           "[plugins][repository][cache-layout]")
 {
     // The package release and informational slicer build version are independent.
-    CHECK(std::string(SLIC3R_TEST_POLYHOLES_PACKAGE_VERSION) == "1.0.1");
+    CHECK(std::string(SLIC3R_TEST_POLYHOLES_PACKAGE_VERSION) == "1.0.2");
     CHECK(std::string(SLIC3R_TEST_POLYHOLES_SLICER_VERSION) == SLIC3R_TEST_BUILD_SLICER_VERSION);
 
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /

@@ -111,7 +111,7 @@ inline void prefix(Print &print)
     Steps::StepLayerHeightGeneration::run_step(host, print);
     Steps::StepSlicing::run_step(host, print);
     Steps::StepPostSlicing::prepare(print);
-    Steps::StepPostSlicing::run_step(host, print);
+    Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, print);
     Steps::StepSupportDemand::prepare(print);
     {
         Orchestrator::RunContext run;

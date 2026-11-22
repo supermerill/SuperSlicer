@@ -33,7 +33,7 @@ continuous vase path.
 
 The normal execution flow is:
 
-    run_impl()
+    pipeline_run() -> connect_object() [one joined worker per object]
     |-- return without changing slices when `spiral_vase` is disabled
     `-- for every object layer with more than one island:
         |-- copy island slices into storage-owned geometry
@@ -104,19 +104,19 @@ coord_t max_external_perimeter_width(const Layer &layer);
 // not borrow from the original layer.
 std::vector<IslandInfo> copy_layer_islands(storage_handle *storage,
                                            const Layer &layer,
-                                           const plugin_run_context *run_ctx);
+                                           PluginCall run_ctx);
 
 // Build the list of island pairs close enough to be connected. Each edge stores
 // the nearest boundary points, which are also the bridge capsule centerline.
 std::vector<BridgeEdge> proximity_edges(const std::vector<IslandInfo> &islands,
                                         coord_t threshold,
-                                        const plugin_run_context *run_ctx);
+                                        PluginCall run_ctx);
 
 // Select a non-redundant set of close bridges. Kruskal gives one minimal bridge
 // tree per connected component, instead of connecting every close pair.
 std::vector<BridgeEdge> minimum_bridge_edges(uint32_t island_count,
                                             std::vector<BridgeEdge> edges,
-                                            const plugin_run_context *run_ctx);
+                                            PluginCall run_ctx);
 
 // Offset a two-point centerline into a round-ended bridge capsule. The returned
 // collection may contain several polygons after Clipper cleanup, although the
@@ -124,14 +124,14 @@ std::vector<BridgeEdge> minimum_bridge_edges(uint32_t island_count,
 StoredExPolygonCollection bridge_capsule(storage_handle *storage,
                                          const BridgeEdge &edge,
                                          coord_t bridge_width,
-                                         const plugin_run_context *run_ctx);
+                                         PluginCall run_ctx);
 
 // Merge copied island slices and bridge capsules into component geometries.
 std::vector<ConnectedComponent> build_connected_components(storage_handle *storage,
                                                            const std::vector<IslandInfo> &islands,
                                                            std::vector<BridgeEdge> &accepted_edges,
                                                            coord_t bridge_width,
-                                                           const plugin_run_context *run_ctx);
+                                                           PluginCall run_ctx);
 
 // Choose which component survives when vase mode still has more than one
 // disconnected group. Continuity with the previous kept layer wins; otherwise
@@ -139,7 +139,7 @@ std::vector<ConnectedComponent> build_connected_components(storage_handle *stora
 uint32_t choose_component_to_keep(storage_handle *storage,
                                   const std::vector<ConnectedComponent> &components,
                                   const ExPolygonCollection &previous_kept,
-                                  const plugin_run_context *run_ctx);
+                                  PluginCall run_ctx);
 
 // Build replacement raw LayerRegion slices from the selected component. Region
 // ownership remains mostly unchanged, except bridge capsules are added to the
@@ -148,20 +148,20 @@ std::vector<StoredExPolygonCollection> replacement_region_slices(storage_handle 
                                                                  const Layer &layer,
                                                                  const ConnectedComponent &kept_component,
                                                                  const std::vector<BridgeEdge> &all_accepted_edges,
-                                                                 const plugin_run_context *run_ctx);
+                                                                 PluginCall run_ctx);
 
 // Write replacement raw region slices to the host layer and ask the host to
 // rebuild layer slices and islands from those raw regions.
 void publish_layer_regions(const run_ctx_post_slicing &ctx,
                            uint32_t layer_idx,
                            std::vector<StoredExPolygonCollection> &regions,
-                           const plugin_run_context *run_ctx);
+                           PluginCall run_ctx);
 
 // Process one multi-island layer. The previous layer geometry is used only for
 // disconnected-component selection.
 void process_layer(storage_handle *storage,
                    const run_ctx_post_slicing &ctx,
-                   const plugin_run_context *run_ctx,
+                   PluginCall run_ctx,
                    const Layer &layer,
                    uint32_t layer_idx,
                    const ExPolygonCollection &previous_kept);
@@ -171,7 +171,7 @@ double collection_area(const ExPolygonCollection &areas);
 double intersection_area(storage_handle *storage,
                          const ExPolygonCollection &lhs,
                          const ExPolygonCollection &rhs,
-                         const plugin_run_context *run_ctx);
+                         PluginCall run_ctx);
 c_bounding_box grow_bbox(c_bounding_box bbox, coord_t delta);
 bool bboxes_can_be_close(c_bounding_box lhs, c_bounding_box rhs, coord_t threshold);
 std::vector<BoundarySegment> boundary_segments(const ExPolygon &area);
@@ -285,7 +285,7 @@ coord_t max_external_perimeter_width(const Layer &layer)
 
 std::vector<IslandInfo> copy_layer_islands(storage_handle *storage,
                                            const Layer &layer,
-                                           const plugin_run_context *run_ctx)
+                                           PluginCall run_ctx)
 {
     std::vector<IslandInfo> islands;
     islands.reserve(layer.island_count());
@@ -298,7 +298,7 @@ std::vector<IslandInfo> copy_layer_islands(storage_handle *storage,
 
 std::vector<BridgeEdge> proximity_edges(const std::vector<IslandInfo> &islands,
                                         const coord_t threshold,
-                                        const plugin_run_context *run_ctx)
+                                        PluginCall run_ctx)
 {
     std::vector<BridgeEdge> edges;
     const double threshold_squared = double(threshold) * double(threshold);
@@ -328,7 +328,7 @@ std::vector<BridgeEdge> proximity_edges(const std::vector<IslandInfo> &islands,
 
 std::vector<BridgeEdge> minimum_bridge_edges(const uint32_t island_count,
                                             std::vector<BridgeEdge> edges,
-                                            const plugin_run_context *run_ctx)
+                                            PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     std::sort(edges.begin(), edges.end(), [](const BridgeEdge &lhs, const BridgeEdge &rhs) {
@@ -350,7 +350,7 @@ std::vector<BridgeEdge> minimum_bridge_edges(const uint32_t island_count,
 StoredExPolygonCollection bridge_capsule(storage_handle *storage,
                                          const BridgeEdge &edge,
                                          const coord_t bridge_width,
-                                         const plugin_run_context *run_ctx)
+                                         PluginCall run_ctx)
 {
     StoredPolyline centerline(storage);
     centerline.push_back(edge.lhs_point);
@@ -372,7 +372,7 @@ std::vector<ConnectedComponent> build_connected_components(storage_handle *stora
                                                            const std::vector<IslandInfo> &islands,
                                                            std::vector<BridgeEdge> &accepted_edges,
                                                            const coord_t bridge_width,
-                                                           const plugin_run_context *run_ctx)
+                                                           PluginCall run_ctx)
 {
     UnionFind uf(uint32_t(islands.size()));
     for (const BridgeEdge &edge : accepted_edges) {
@@ -399,7 +399,7 @@ std::vector<ConnectedComponent> build_connected_components(storage_handle *stora
         BridgeEdge &edge = accepted_edges[edge_idx];
         edge.capsule = bridge_capsule(storage, edge, bridge_width, run_ctx);
         if (edge.capsule.empty()) {
-            report_warning(run_ctx, "Plugin 'vase.multi_island_connector': skipped a degenerate vase bridge.");
+            run_ctx.warning("Plugin 'vase.multi_island_connector': skipped a degenerate vase bridge.");
             continue;
         }
         const uint32_t root = uf.find(edge.lhs);
@@ -428,7 +428,7 @@ std::vector<ConnectedComponent> build_connected_components(storage_handle *stora
 uint32_t choose_component_to_keep(storage_handle *storage,
                                   const std::vector<ConnectedComponent> &components,
                                   const ExPolygonCollection &previous_kept,
-                                  const plugin_run_context *run_ctx)
+                                  PluginCall run_ctx)
 {
     assert(!components.empty());
 
@@ -463,7 +463,7 @@ std::vector<StoredExPolygonCollection> replacement_region_slices(storage_handle 
                                                                  const Layer &layer,
                                                                  const ConnectedComponent &kept_component,
                                                                  const std::vector<BridgeEdge> &all_accepted_edges,
-                                                                 const plugin_run_context *run_ctx)
+                                                                 PluginCall run_ctx)
 {
     std::vector<StoredExPolygonCollection> original_regions;
     std::vector<StoredExPolygonCollection> new_regions;
@@ -520,7 +520,7 @@ std::vector<StoredExPolygonCollection> replacement_region_slices(storage_handle 
 void publish_layer_regions(const run_ctx_post_slicing &ctx,
                            const uint32_t layer_idx,
                            std::vector<StoredExPolygonCollection> &regions,
-                           const plugin_run_context *run_ctx)
+                           PluginCall run_ctx)
 {
     layer_handle *mutable_layer = ctx.object_borrow_mutable_layer(ctx.object, layer_idx);
     if (mutable_layer == nullptr)
@@ -541,7 +541,7 @@ void publish_layer_regions(const run_ctx_post_slicing &ctx,
 
 void process_layer(storage_handle *storage,
                    const run_ctx_post_slicing &ctx,
-                   const plugin_run_context *run_ctx,
+                   PluginCall run_ctx,
                    const Layer &layer,
                    const uint32_t layer_idx,
                    const ExPolygonCollection &previous_kept)
@@ -592,7 +592,7 @@ double collection_area(const ExPolygonCollection &areas)
 double intersection_area(storage_handle *storage,
                          const ExPolygonCollection &lhs,
                          const ExPolygonCollection &rhs,
-                         const plugin_run_context *run_ctx)
+                         PluginCall run_ctx)
 {
     if (lhs.empty() || rhs.empty())
         return 0.;
@@ -721,54 +721,47 @@ int32_t VaseMultiIslandConnector::used_config_keys(raw_used_config_key *keys) co
     return int32_t(sizeof(k_used_config_keys) / sizeof(k_used_config_keys[0]));
 }
 
-const char *VaseMultiIslandConnector::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> VaseMultiIslandConnector::pipeline_setup(PluginCall call, pipeline_post_slicing_payload &payload) const
 {
-    return "Connecting vase islands: %u / %u layers";
-}
-
-void VaseMultiIslandConnector::setup_run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_slicing *ctx = plugin_ctx_as_post_slicing(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    Object object(ctx->object);
-    Print print(ctx->print);
-    if (spiral_vase_enabled(print))
-        progress().add_max(object.layer_count());
-}
-
-void VaseMultiIslandConnector::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_slicing *ctx = plugin_ctx_as_post_slicing(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    Object object(ctx->object);
-    Print print(ctx->print);
-    storage_handle *storage = run_ctx->plugin_storage;
-    if (!spiral_vase_enabled(print)) {
-        progress().finish_run();
-        return;
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Connecting vase islands: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        const run_ctx_post_slicing &ctx = payload.objects[index];
+        if (spiral_vase_enabled(Print(ctx.print)))
+            progress->add_max(Object(ctx.object).layer_count());
     }
+    return progress;
+}
 
+void VaseMultiIslandConnector::pipeline_run(PluginCall call, pipeline_post_slicing_payload &payload, PluginCallProgress &progress) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        connect_object(worker, payload.objects[index], progress);
+    });
+}
+
+void VaseMultiIslandConnector::connect_object(PluginCall run_ctx, const run_ctx_post_slicing &ctx, PluginCallProgress &progress) const
+{
+    if (!spiral_vase_enabled(Print(ctx.print)))
+        return;
+
+    const Object object(ctx.object);
+    storage_handle *storage = run_ctx.storage();
     StoredExPolygonCollection empty_previous(storage);
     for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
         throw_if_cancelled(run_ctx);
         Layer layer = object.layer(layer_idx);
         if (layer.island_count() <= 1) {
-            progress().increment();
+            progress.increment();
             continue;
         }
         const ExPolygonCollection previous_kept = layer_idx > 0 ?
             object.layer(layer_idx - 1).slices() :
             empty_previous.readonly();
-        process_layer(storage, *ctx, run_ctx, layer, layer_idx, previous_kept);
-        progress().increment();
+        process_layer(storage, ctx, run_ctx, layer, layer_idx, previous_kept);
+        progress.increment();
     }
-    progress().finish_run();
 }
 
 void register_vase_multi_island_connector_plugin(orchestrator_handle *orch)

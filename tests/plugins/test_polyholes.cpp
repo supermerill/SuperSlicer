@@ -4,9 +4,11 @@
 #include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/host/steps/PostSlicingStep.hpp"
 #include "libslic3r/Api/internal/LayerAccess.hpp"
 #include "libslic3r/Api/internal/LayerRegionAccess.hpp"
+#include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
@@ -25,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <fstream>
 #include <initializer_list>
 #include <set>
@@ -298,7 +301,7 @@ PolyholeRunResult run_polyhole_on_single_hole(const double radius_x_mm,
     Polygon source_hole = source_slices.front().holes.front();
     assign_raw_slices_to_all_layers(object, source_slices);
 
-    Steps::StepPostSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
 
     std::vector<Polygon> layer_holes;
     layer_holes.reserve(object.layer_count());
@@ -540,6 +543,79 @@ private:
 
 } // namespace
 
+// Inspect the native table; also check loader provenance when testing a package.
+TEST_CASE("Native Polyholes registers its post-slicing pipeline table", "[plugins][polyholes-package-table]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("polyholes");
+    REQUIRE(plugin != nullptr);
+    if (std::getenv("SLIC3R_TEST_POLYHOLES_REPOSITORY"))
+        REQUIRE_FALSE(plugin->get_package_root().empty());
+    else
+        CHECK(plugin->get_package_root().empty());
+    REQUIRE(host.is_plugin_active(plugin));
+    CHECK(plugin->get_step() == STEP_POST_SLICING);
+    CHECK_FALSE(plugin->has_legacy_lifecycle());
+    CHECK_FALSE(plugin->has_clear());
+    REQUIRE(plugin->validate_pipeline_interface() == nullptr);
+    const raw_pipeline_interface *table = plugin->pipeline_interface();
+    REQUIRE(table != nullptr);
+    CHECK(table->setup != nullptr);
+    CHECK(table->run != nullptr);
+    CHECK(table->finalize != nullptr);
+}
+
+// Observe phase order and fixed totals while two distinct objects get their holes converted.
+TEST_CASE("Polyholes reports three ordered phases for two objects", "[plugins][polyholes]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    ScopedActivePluginSet active({"standard_layer_height_generator", "slice_volume", "polyholes"});
+    Orchestrator &host = Orchestrator::instance();
+    Model model;
+    Print print;
+    Slic3r::Test::init_print({make_cube(12., 12., 3.), make_cube(12., 12., 5.)}, print, model, polyhole_config(false));
+    Steps::StepLayerHeightGeneration::run_step(host, print);
+    Steps::StepSlicing::run_step(host, print);
+    REQUIRE(print.objects().size() == 2);
+    size_t layers = 0;
+    for (PrintObject &object : print.objects()) {
+        REQUIRE(object.layer_count() > 1);
+        layers += object.layer_count();
+        assign_raw_slices_to_all_layers(object, make_single_hole_slice(2.5, 2.5, 128));
+    }
+    const std::string prefixes[] = {"Searching holes: ", "Grouping holes: ", "convertion des trous en polyholes: "};
+    const std::string totals[] = {std::to_string(layers) + " layers", "2 objects", "2 holes"};
+    std::vector<std::pair<int, std::string>> updates;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        for (const std::string &prefix : prefixes)
+            if (status.main_text.rfind(prefix, 0) == 0)
+                updates.emplace_back(status.percent, status.main_text);
+    });
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, print);
+    print.set_status_silent();
+    int previous_percent = 0;
+    int previous_phase = -1;
+    for (const auto &[percent, message] : updates) {
+        int phase = 0;
+        while (phase < 3 && message.rfind(prefixes[phase], 0) != 0)
+            ++phase;
+        REQUIRE(phase < 3);
+        CHECK(phase >= previous_phase);
+        CHECK(phase <= previous_phase + 1);
+        CHECK(percent >= previous_percent);
+        CHECK(message.find(" / " + totals[phase]) != std::string::npos);
+        previous_phase = phase;
+        previous_percent = percent;
+    }
+    CHECK(previous_phase == 2);
+    CHECK(previous_percent == 100);
+    REQUIRE_FALSE(updates.empty());
+    CHECK(updates.back().second == prefixes[2] + "2 / 2 holes");
+    for (const PrintObject &object : print.objects())
+        CHECK(first_hole(object, 1).size() == expected_polyhole_edge_count(2.5, 0.4));
+}
+
 TEST_CASE("Polyholes converts round holes to polygons with the expected point count", "[plugins][polyholes]")
 {
     // The test feeds the post-slicing plugin a stack of raw slices containing a
@@ -772,6 +848,73 @@ TEST_CASE("Exclusive-group option ownership rejects wrong-group definitions duri
 }
 
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
+// Observe distinct geometry edits from native XY and legacy Python in one chain.
+TEST_CASE("Legacy Python Polyholes runs after native XY compensation in post-slicing", "[plugins][polyholes][python]")
+{
+    using namespace Slic3r;
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    const char *xy_id = "slicing.xy_size_compensation";
+    const char *python_id = python_polyhole_keys[0].selector_plugin_id;
+    ScopedActivePluginSet active({"standard_layer_height_generator", "slice_volume", xy_id, "polyholes", python_id});
+    const Plugin *xy = host.get_plugin(xy_id);
+    const Plugin *python = host.get_plugin(python_id);
+    REQUIRE(xy != nullptr);
+    REQUIRE(python != nullptr);
+    REQUIRE(xy->pipeline_interface() != nullptr);
+    REQUIRE(python->has_legacy_lifecycle());
+    REQUIRE(python->pipeline_interface() == nullptr);
+    REQUIRE(xy->get_exclusive_group() != python->get_exclusive_group());
+
+    DynamicPrintConfig config = polyhole_config(python_polyhole_keys[0], false);
+    config.set_deserialize_strict("xy_size_compensation", "0.2");
+    Model model;
+    Print print;
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model, config);
+    Steps::StepLayerHeightGeneration::run_step(host, print);
+    Steps::StepSlicing::run_step(host, print);
+    PrintObject &object = print.object(0);
+    REQUIRE(object.layer_count() > 1);
+    const ExPolygons source = make_single_hole_slice(2.5, 2.5, 128);
+    assign_raw_slices_to_all_layers(object, source);
+    const Layer &layer = object.layer(1);
+    const coord_t width_before = get_extents(layer.lslices()).size().x();
+    const size_t source_points = source.front().holes.front().size();
+    struct Completion {
+        int percent;
+        coord_t width;
+        size_t hole_points;
+        bool regions_unattached;
+    };
+    std::vector<Completion> completions;
+    print.pipeline_progress().initialize({{STEP_POST_SLICING, {xy_id, python_id}}});
+    print.pipeline_progress().begin_step(STEP_POST_SLICING, "Post-slicing");
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if ((status.flags & PrintBase::SlicingStatus::MAIN_STATE) == 0 || status.percent <= 0 || !status.main_text.empty())
+            return;
+        const ExPolygons &slices = layer.region(0).get_raw_slices();
+        const size_t points = slices.size() == 1 && slices.front().holes.size() == 1
+            ? slices.front().holes.front().size() : 0;
+        completions.push_back({status.percent, get_extents(layer.lslices()).size().x(), points,
+                               !layer.islands().empty() && layer.islands().front().regions().empty()});
+    });
+    Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, print);
+    print.set_status_silent();
+
+    REQUIRE(completions.size() == 2);
+    CHECK(completions[0].percent == 50);
+    CHECK(completions[0].width == width_before + scale_i(0.4));
+    CHECK(completions[0].hole_points == source_points);
+    CHECK(completions[1].percent == 100);
+    CHECK(completions[1].width == completions[0].width);
+    CHECK(completions[1].hole_points == expected_polyhole_edge_count(2.5, 0.4));
+    CHECK(completions[0].regions_unattached);
+    CHECK(completions[1].regions_unattached);
+    REQUIRE_FALSE(layer.islands().empty());
+    CHECK(layer.islands().front().regions().count(&layer.region(0)) == 1);
+    CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_POST_SLICING));
+}
+
 
 // Run the real low-level plugin on fresh prints; counts are checked before Print destruction, and cancellation is requested only with live polygons.
 TEST_CASE("Python low-level Polyholes releases polygons after repeated runs and cancellation", "[plugins][plugin-storage][polyholes][python]")
@@ -791,36 +934,38 @@ TEST_CASE("Python low-level Polyholes releases polygons after repeated runs and 
         Slic3r::Test::init_print({Slic3r::Test::TestMesh::cube_20x20x20}, print, model, config);
         Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
         Steps::StepSlicing::run_step(orchestrator, print);
+        const Slic3r::Test::Plugins::ScopedPrintRun run_scope(orchestrator, print);
         PrintObject &object = print.object(0);
         // Five twisted polygons yield ten cancellation checks while being filled;
         // check 1 interrupts construction, and check 11 interrupts the prepared batch.
         for (const size_t cancel_at : {size_t(1), size_t(11)}) {
             assign_raw_slices_to_all_layers(object, source_slices);
-            struct Probe {
+            struct Probe : plugin_host_context {
                 PluginStorage &storage;
                 size_t initial_count;
                 size_t cancel_at;
                 size_t live_checks = 0;
                 bool cancelled = false;
                 bool error = false;
-            } probe {storage, initial_count, cancel_at};
+            } probe {orchestrator.prepare_plugin_host_context(STEP_POST_SLICING, plugin, &print),
+                     storage, initial_count, cancel_at};
             run_ctx_post_slicing payload = ApiHost::Steps::make_post_slicing_run_context(print, 0);
             plugin_run_context run = {};
             run.step = STEP_POST_SLICING;
             run.print = reinterpret_cast<const print_handle *>(&print);
             run.plugin_storage = reinterpret_cast<storage_handle *>(&storage);
             run.data = &payload;
-            run.host_context = reinterpret_cast<plugin_host_context *>(&probe);
+            run.host_context = &probe;
             // Keep cancellation deterministic by counting only checks made with live replacement allocations.
             run.is_cancelled = [](plugin_host_context *host) {
-                Probe &probe = *reinterpret_cast<Probe *>(host);
+                Probe &probe = *static_cast<Probe *>(host);
                 if (probe.storage.size() > probe.initial_count && ++probe.live_checks >= probe.cancel_at)
                     probe.cancelled = true;
                 return probe.cancelled ? 1 : 0;
             };
             // Record errors without throwing across the C callback boundary; cancellation must not report an error.
             run.report_error = [](plugin_host_context *host, const char *) {
-                reinterpret_cast<Probe *>(host)->error = true;
+                static_cast<Probe *>(host)->error = true;
             };
             plugin->run(run);
             CHECK(probe.cancelled);
@@ -829,7 +974,7 @@ TEST_CASE("Python low-level Polyholes releases polygons after repeated runs and 
             CHECK(first_hole(object, 0).points == source_slices.front().holes.front().points);
         }
         // Successful post-slicing finalizes and locks the islands, so it runs after the cancellation probes.
-        Steps::StepPostSlicing::run_step(orchestrator, print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
         CHECK(first_hole(object, 0).size() == expected_polyhole_edge_count(2.5, 0.4));
         CHECK(storage.size() == initial_count);
     }

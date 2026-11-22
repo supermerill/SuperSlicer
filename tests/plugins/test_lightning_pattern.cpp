@@ -375,7 +375,7 @@ TEST_CASE("Lightning snapshots mixed regions and propagates physical middle-laye
         tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
         Steps::StepLayerHeightGeneration::run_step(orchestrator, prepared.print);
         Steps::StepSlicing::run_step(orchestrator, prepared.print);
-        Steps::StepPostSlicing::run_step(orchestrator, prepared.print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
         ActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});
         Steps::StepGeneratePerimeter::clear(prepared.print);
         Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
@@ -913,7 +913,7 @@ TEST_CASE("STEP_INFILL generates Lightning on two objects without modifying surf
     std::unique_ptr<tbb::global_control> upstream = std::make_unique<tbb::global_control>(tbb::global_control::max_allowed_parallelism, 1);
     Steps::StepLayerHeightGeneration::run_step(orchestrator, prepared.print);
     Steps::StepSlicing::run_step(orchestrator, prepared.print);
-    Steps::StepPostSlicing::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
     INFO("perimeters and surfaces");
     ActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER, SOLID_SHELLS,
                            "infill.generator.default", "lightning", "rectilinear"});

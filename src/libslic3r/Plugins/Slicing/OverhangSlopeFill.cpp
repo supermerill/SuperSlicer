@@ -47,7 +47,7 @@ The normal call flow is:
     OverhangSlopeFill::inilialize_impl()
     `-- create plugin settings, UI line and GUI rule
 
-    OverhangSlopeFill::run_impl()
+    pipeline_run() -> fill_object() [one joined worker per object]
     |-- no region enables overhangs_fill_slope? finish unchanged
     `-- for each layer L from the second-to-last down to the first
         `-- process_layer()
@@ -119,7 +119,7 @@ uint32_t layer_work_count(const Object &object);
 
 // Largest nozzle diameter used by the object, the reference of percent
 // slopes. Falls back to 0.4 mm when no extruder is known.
-coord_t max_nozzle_diameter(const Print &print, const Object &object, const plugin_run_context *run_ctx);
+coord_t max_nozzle_diameter(const Print &print, const Object &object, PluginCall run_ctx);
 
 // Return true when at least one print region of the object enables the fill,
 // so the whole pass can be skipped for objects that do not use it.
@@ -129,7 +129,7 @@ bool object_has_enabled_slope(const Object &object, coord_t max_nz_diam);
 // then publish it. Does nothing when no region of the layer enables the fill.
 void process_layer(storage_handle *storage,
                    const run_ctx_post_slicing &ctx,
-                   const plugin_run_context *run_ctx,
+                   PluginCall run_ctx,
                    const Print &print,
                    const Object &object,
                    uint32_t layer_idx,
@@ -144,7 +144,7 @@ StoredExPolygonCollection filtered_overhangs(storage_handle *storage,
                                              const Layer &layer,
                                              const Layer &upper,
                                              coord_t max_nz_diam,
-                                             const plugin_run_context *run_ctx);
+                                             PluginCall run_ctx);
 
 // Region of the model part without modifier in the layer range containing
 // slice_z. This region receives the pieces without a unique neighbour region.
@@ -159,7 +159,7 @@ ClipperOperand bridgeable_overhangs(storage_handle *storage,
                                     const LayerRegion &region,
                                     const StoredExPolygonCollection &overhangs,
                                     uint32_t upper_layer_idx,
-                                    const plugin_run_context *run_ctx);
+                                    PluginCall run_ctx);
 
 // Index of the only region of `layer` touched by `piece`, or k_no_region /
 // k_several_regions.
@@ -170,7 +170,7 @@ int32_t touched_region(storage_handle *storage, const Layer &layer, const ExPoly
 // region slices stay disjoint.
 void publish_additions(storage_handle *storage,
                        const run_ctx_post_slicing &ctx,
-                       const plugin_run_context *run_ctx,
+                       PluginCall run_ctx,
                        const Layer &layer,
                        uint32_t layer_idx,
                        const std::vector<StoredExPolygonCollection> &additions);
@@ -181,7 +181,7 @@ uint32_t layer_work_count(const Object &object)
     return layer_count > 1 ? layer_count - 1 : 0;
 }
 
-coord_t max_nozzle_diameter(const Print &print, const Object &object, const plugin_run_context *run_ctx)
+coord_t max_nozzle_diameter(const Print &print, const Object &object, PluginCall run_ctx)
 {
     coord_t max_nz_diam = 0;
     for (extruder_index_t extr_id : object_extruders(print, object)) {
@@ -203,7 +203,7 @@ bool object_has_enabled_slope(const Object &object, const coord_t max_nz_diam)
 
 void process_layer(storage_handle *storage,
                    const run_ctx_post_slicing &ctx,
-                   const plugin_run_context *run_ctx,
+                   PluginCall run_ctx,
                    const Print &print,
                    const Object &object,
                    const uint32_t layer_idx,
@@ -274,7 +274,7 @@ StoredExPolygonCollection filtered_overhangs(storage_handle *storage,
                                              const Layer &layer,
                                              const Layer &upper,
                                              const coord_t max_nz_diam,
-                                             const plugin_run_context *run_ctx)
+                                             PluginCall run_ctx)
 {
     ClipperContext clipper(storage);
     ClipperOperand overhangs = clipper_diff_with_safety_offset(clipper(upper.slices()), clipper(layer.slices()));
@@ -328,7 +328,7 @@ ClipperOperand bridgeable_overhangs(storage_handle *storage,
                                     const LayerRegion &region,
                                     const StoredExPolygonCollection &overhangs,
                                     const uint32_t upper_layer_idx,
-                                    const plugin_run_context *run_ctx)
+                                    PluginCall run_ctx)
 {
     ClipperContext clipper(storage);
     ClipperOperand bridged = clipper.empty();
@@ -397,7 +397,7 @@ int32_t touched_region(storage_handle *storage, const Layer &layer, const ExPoly
 
 void publish_additions(storage_handle *storage,
                        const run_ctx_post_slicing &ctx,
-                       const plugin_run_context *run_ctx,
+                       PluginCall run_ctx,
                        const Layer &layer,
                        const uint32_t layer_idx,
                        const std::vector<StoredExPolygonCollection> &additions)
@@ -443,21 +443,21 @@ void publish_additions(storage_handle *storage,
 
 } // namespace
 
-// Add material top-down to support this object's slopes and rebuild changed layers; missing payloads are skipped and cancellation stops processing.
-void OverhangSlopeFill::run_impl(const plugin_run_context *run_ctx) const
+void OverhangSlopeFill::pipeline_run(PluginCall call, pipeline_post_slicing_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_slicing *ctx = plugin_ctx_as_post_slicing(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->object == nullptr)
-        return;
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        fill_object(worker, payload.objects[index], progress);
+    });
+}
 
-    const Print print(ctx->print);
-    const Object object(ctx->object);
-    storage_handle *storage = run_ctx->plugin_storage;
+void OverhangSlopeFill::fill_object(PluginCall run_ctx, const run_ctx_post_slicing &ctx, PluginCallProgress &progress) const
+{
+    const Print print(ctx.print);
+    const Object object(ctx.object);
+    storage_handle *storage = run_ctx.storage();
     const coord_t max_nz_diam = max_nozzle_diameter(print, object, run_ctx);
     if (!object_has_enabled_slope(object, max_nz_diam)) {
-        progress().increment_by(static_cast<int32_t>(layer_work_count(object)));
-        progress().finish_run();
+        progress.increment_by(layer_work_count(object));
         return;
     }
 
@@ -465,10 +465,9 @@ void OverhangSlopeFill::run_impl(const plugin_run_context *run_ctx) const
     // layer below, which is processed next.
     for (uint32_t layer_idx = layer_work_count(object); layer_idx > 0; --layer_idx) {
         throw_if_cancelled(run_ctx);
-        process_layer(storage, *ctx, run_ctx, print, object, layer_idx - 1, max_nz_diam);
-        progress().increment();
+        process_layer(storage, ctx, run_ctx, print, object, layer_idx - 1, max_nz_diam);
+        progress.increment();
     }
-    progress().finish_run();
 }
 
 OverhangSlopeFill &OverhangSlopeFill::instance(orchestrator_handle *orch)
@@ -507,11 +506,6 @@ int32_t OverhangSlopeFill::defined_config_keys(const char **keys) const noexcept
         for (size_t idx = 0; idx < k_defined_config_key_count; ++idx)
             keys[idx] = k_used_config_keys[idx].key;
     return int32_t(k_defined_config_key_count);
-}
-
-const char *OverhangSlopeFill::progress_message_format_impl() const noexcept
-{
-    return "Overhang slope fill: %u / %u layers";
 }
 
 const char *OverhangSlopeFill::print_ui_fragment() noexcept
@@ -584,14 +578,15 @@ void OverhangSlopeFill::inilialize_impl(storage_handle *) const
         .add_to(m_orchestrator);
 }
 
-void OverhangSlopeFill::setup_run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<PluginCallProgress> OverhangSlopeFill::pipeline_setup(PluginCall call, pipeline_post_slicing_payload &payload) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_slicing *ctx = plugin_ctx_as_post_slicing(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    progress().add_max(layer_work_count(Object(ctx->object)));
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Overhang slope fill: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(layer_work_count(Object(payload.objects[index].object)));
+    }
+    return progress;
 }
 
 void register_overhang_slope_fill_plugin(orchestrator_handle *orch)

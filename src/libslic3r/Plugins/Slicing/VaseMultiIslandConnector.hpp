@@ -6,7 +6,8 @@
 #ifndef plugins_slicing_vasemultiislandconnector_hpp_
 #define plugins_slicing_vasemultiislandconnector_hpp_
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 namespace slic3r_api { namespace VaseMultiIslandConnectorPlugin {
 
@@ -27,13 +28,13 @@ LayerSliceIsland list from those regions. This keeps the normal post-slicing
 ownership model: regions own the editable raw geometry, while layer islands are
 derived caches for later pipeline steps.
 */
-class VaseMultiIslandConnector : public PluginBase
+class VaseMultiIslandConnector : public PluginPipeline<pipeline_post_slicing_payload, PluginCallProgress>
 {
 public:
     static VaseMultiIslandConnector &instance(orchestrator_handle *orch);
 
 private:
-    explicit VaseMultiIslandConnector(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit VaseMultiIslandConnector(orchestrator_handle *orch) : PluginPipeline(orch) {}
 
     const char *id_impl() const noexcept override;
     const char *name_impl() const noexcept override;
@@ -42,9 +43,12 @@ private:
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Count layers only when spiral vase is enabled.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_post_slicing_payload &payload) const override;
+    // Join each object's islands independently on a bound worker.
+    void pipeline_run(PluginCall call, pipeline_post_slicing_payload &payload, PluginCallProgress &progress) const override;
+    // Connect the object's islands in ascending layer order.
+    void connect_object(PluginCall call, const run_ctx_post_slicing &context, PluginCallProgress &progress) const;
 };
 
 // Register the built-in singleton in an orchestrator or test plugin runtime.

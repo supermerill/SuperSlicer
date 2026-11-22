@@ -59,7 +59,7 @@ LayerRegion raw slices remain legal after plugins for the same reason as before
 plugins: a region can exist as a settings choice without being used on every
 layer.
 
-Call this after each post-slicing plugin, and once again at the end of the step.
+Call this after each post-slicing plugin, before it completes.
 This makes it easier to identify the first plugin that broke the expected
 post-slicing contract.
 */
@@ -70,9 +70,10 @@ Run all plugins registered for STEP_POST_SLICING.
 
 This method owns the step-specific orchestration:
 - validate the input tree before plugins run;
-- build context for each object+plugin execution;
+- build one object record per legacy callback or one array per pipeline session;
 - expose only the callbacks that are legal during this step;
-- validate the tree after each plugin and after the full step.
+- validate the tree after each plugin, then attach regions and rebuild island
+  overlap links once all plugins complete.
 
 Orchestrator::slice() should call this for STEP_POST_SLICING instead of
 duplicating the post-slicing callback setup.

@@ -18,10 +18,10 @@
  * How the host calls this plugin:
  *   register_simple_xy_size_compensation_plugin()   registers the plugin
  *   inilialize_impl()                               defines the settings above
- *   run_impl()                                      once per object, at STEP_POST_SLICING,
+ *   pipeline_run() -> compensate_object()            one joined worker per object at STEP_POST_SLICING,
  *                                                   after slicing and before perimeters
  *
- * What run_impl() does for each layer of the object:
+ * What compensate_object() does for each layer of the object:
  *   1. read_layer_settings(): read each region's settings (cheap, no geometry).
  *      Skip the layer when nothing has to move.
  *   2. build_islands(): split the layer into islands, and each island into the
@@ -31,10 +31,8 @@
  *   4. publish_layer(): replace the host's region slices with the result. The
  *      host then rebuilds its own island list from them.
  *
- * Thread safety: the host may run several objects at the same time. Each run
- * only touches its own object, and the shared plugin_storage locks its own
- * allocations, so runs need no extra lock. Never clear plugin_storage here:
- * other runs may still own geometry in it.
+ * Each worker edits only its object. Temporary geometry uses execution
+ * storage, which synchronizes allocations and outlives the joined workers.
  */
 
 #include "XYSizeCompensation.hpp"
@@ -173,10 +171,26 @@ double first_layer_addition(const Config &region_config,
     return double(first_layer_count - int32_t(layer_index)) * configured / double(first_layer_count);
 }
 
+// Replace one layer's borrowed region slices, then rebuild its layer slices and
+// islands. Reject unavailable destinations before publishing any replacements.
+void publish_layer(const run_ctx_post_slicing &ctx, uint32_t layer_index,
+                   detail::LayerOutput &output, PluginCall run_ctx);
+
+struct LayerSettings;
+
+// Own an exact union of the region slices split into islands, with a mask for
+// each region's share of each island. Use the raw slices, not the host cache.
+std::vector<IslandInput> build_islands(storage_handle *storage, const Layer &layer,
+                                      const LayerSettings &settings, PluginCall run_ctx);
+
+// Report significant material assigned by the fallback when no region claims
+// it. Contact and then region priority decide the owner of this material.
+void warn_about_fallback(const detail::LayerOutput &output, uint32_t layer_idx, PluginCall run_ctx);
+
 void publish_layer(const run_ctx_post_slicing &ctx,
                    uint32_t layer_index,
                    detail::LayerOutput &output,
-                   const plugin_run_context *run_ctx)
+                   PluginCall run_ctx)
 {
     if (ctx.object_borrow_mutable_layer == nullptr ||
         ctx.layer_region_borrow_mutable_slices == nullptr ||
@@ -221,7 +235,7 @@ struct LayerSettings
 
 // Read the compensation settings of each region for this layer and convert
 // them to scaled distances. This only reads configuration and region state
-// from the host and allocates nothing in plugin_storage.
+// from the host and allocates nothing in execution storage.
 LayerSettings read_layer_settings(const Layer &layer, uint32_t layer_idx, int32_t raft_layers)
 {
     LayerSettings result;
@@ -267,16 +281,10 @@ LayerSettings read_layer_settings(const Layer &layer, uint32_t layer_idx, int32_
     return result;
 }
 
-// Split the layer into islands, and each island into the part owned by each
-// region (its "mask"). The result lives in plugin_storage.
-//
-// The islands are recomputed as the exact union of the region slices instead
-// of reusing the host's cached island list, which may contain small
-// safety-offset artifacts.
 std::vector<IslandInput> build_islands(storage_handle *storage,
                                        const Layer &layer,
                                        const LayerSettings &settings,
-                                       const plugin_run_context *run_ctx)
+                                       PluginCall run_ctx)
 {
     const uint32_t region_count = layer.region_count();
 
@@ -312,18 +320,14 @@ std::vector<IslandInput> build_islands(storage_handle *storage,
     return islands;
 }
 
-// The fallback in compensate_layer() assigns unclaimed material by contact,
-// then candidate priority. Tiny remainders are rounding; significant miter
-// artifacts at regional boundaries are a known limit of the algorithm, so they
-// are kept but reported to the user.
-void warn_about_fallback(const detail::LayerOutput &output, uint32_t layer_idx, const plugin_run_context *run_ctx)
+void warn_about_fallback(const detail::LayerOutput &output, uint32_t layer_idx, PluginCall run_ctx)
 {
     if (output.fallback_area <= detail::k_insignificant_area)
         return;
     const std::string message = "XY size compensation: " +
         std::to_string(unscaled(unscaled(output.fallback_area))) + " mm2 of new material on layer " +
         std::to_string(layer_idx) + " had no owning region and was assigned using the regional fallback rule.";
-    report_warning(run_ctx, message.c_str());
+    run_ctx.warning(message.c_str());
 }
 
 } // namespace
@@ -384,18 +388,28 @@ void SimpleXYSizeCompensation::inilialize_impl(storage_handle *) const
         "1", nullptr, 0, RAW_CONFIG_OPTION_MODE_ADV_EXP);
 }
 
-void SimpleXYSizeCompensation::run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<EmptySession> SimpleXYSizeCompensation::pipeline_setup(PluginCall, pipeline_post_slicing_payload &) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_post_slicing *ctx = plugin_ctx_as_post_slicing(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
+    return std::make_unique<EmptySession>();
+}
+
+void SimpleXYSizeCompensation::pipeline_run(PluginCall call, pipeline_post_slicing_payload &payload, EmptySession &) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        compensate_object(worker, payload.objects[index]);
+    });
+}
+
+void SimpleXYSizeCompensation::compensate_object(PluginCall run_ctx, const run_ctx_post_slicing &ctx) const
+{
+    if (ctx.object == nullptr || run_ctx.storage() == nullptr)
         throw std::runtime_error("XY size compensation requires a valid post-slicing object and plugin storage.");
 
-    const Object object(ctx->object);
+    const Object object(ctx.object);
     // Raft layers are part of the object's layer list but are not the first
     // layers of the part itself: first-layer compensation skips them.
     const int32_t raft_layers = std::max(0, object.config().int_or_default(k_raft_layers_key, 0));
-    storage_handle *storage = run_ctx->plugin_storage;
+    storage_handle *storage = run_ctx.storage();
 
     for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
         throw_if_cancelled(run_ctx);
@@ -418,7 +432,7 @@ void SimpleXYSizeCompensation::run_impl(const plugin_run_context *run_ctx) const
         warn_about_fallback(output, layer_idx, run_ctx);
 
         // 4. Replace the host's region slices with the result.
-        publish_layer(*ctx, layer_idx, output, run_ctx);
+        publish_layer(ctx, layer_idx, output, run_ctx);
     }
 }
 

@@ -6,7 +6,8 @@
 #ifndef plugins_slicing_overhangslopefill_hpp_
 #define plugins_slicing_overhangslopefill_hpp_
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 namespace slic3r_api { namespace OverhangSlopeFillPlugin {
 
@@ -14,14 +15,14 @@ namespace slic3r_api { namespace OverhangSlopeFillPlugin {
 // layer hangs at most `overhangs_fill_slope` over the layer below. It runs
 // before MaxOverhangThreshold: geometry it supports from below no longer has to
 // be cut by the max-slope pass.
-class OverhangSlopeFill : public PluginBase
+class OverhangSlopeFill : public PluginPipeline<pipeline_post_slicing_payload, PluginCallProgress>
 {
 public:
     static OverhangSlopeFill &instance(orchestrator_handle *orch);
     static const char *print_ui_fragment() noexcept;
 
 private:
-    explicit OverhangSlopeFill(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit OverhangSlopeFill(orchestrator_handle *orch) : PluginPipeline(orch) {}
     const char *id_impl() const noexcept override;
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
@@ -30,11 +31,14 @@ private:
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
-    const char *progress_message_format_impl() const noexcept override;
     void inilialize_impl(storage_handle *storage) const override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    // Support this object's slopes without clearing the plugin's shared storage.
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Count layers below the top layer before reporting any progress.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_post_slicing_payload &payload) const override;
+    // Visit the valid object records supplied by the host, one joined worker per object.
+    void pipeline_run(PluginCall call, pipeline_post_slicing_payload &payload, PluginCallProgress &progress) const override;
+    // Add material to support this object's slopes from the top down, then
+    // request cache rebuilds for changed layers. Cancellation stops the worker.
+    void fill_object(PluginCall call, const run_ctx_post_slicing &context, PluginCallProgress &progress) const;
 };
 
 // Register the singleton plugin in an orchestrator or test plugin runtime.

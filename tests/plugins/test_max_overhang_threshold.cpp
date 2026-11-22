@@ -156,7 +156,7 @@ void run_until_post_slicing(Model &model, Print &print, const DynamicPrintConfig
     const Clock::time_point heights = Clock::now();
     Steps::StepSlicing::run_step(orchestrator, print);
     const Clock::time_point sliced = Clock::now();
-    Steps::StepPostSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
     const Clock::time_point processed = Clock::now();
     if (std::getenv("SLIC3R_TEST_PROFILE_MAX_OVERHANG") != nullptr) {
         std::fprintf(stderr, "MAX_OVERHANG_PROFILE prepare=%.3f height=%.3f slicing=%.3f post_slicing=%.3f ms\n",

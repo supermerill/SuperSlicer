@@ -164,7 +164,7 @@ void run_until_sliced(Print &print)
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
     Steps::StepSlicing::run_step(orchestrator, print);
-    Steps::StepPostSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
 }
 
 ExPolygon shifted_copy(const ExPolygon &source, coord_t dx)

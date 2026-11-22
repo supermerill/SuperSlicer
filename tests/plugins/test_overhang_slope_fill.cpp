@@ -194,7 +194,7 @@ void run_until_post_slicing(Model &model, Print &print, const DynamicPrintConfig
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
     Steps::StepSlicing::run_step(orchestrator, print);
-    Steps::StepPostSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
 }
 
 // Index of the first object layer sliced above z_mm.

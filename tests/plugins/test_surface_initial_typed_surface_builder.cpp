@@ -448,7 +448,7 @@ TEST_CASE("InitialTypedSurfaceBuilder converts island infill areas to typed regi
 
         {
             ScopedActivePlugins no_post_slicing_plugins({});
-            Steps::StepPostSlicing::run_step(Orchestrator::instance(), prepared.print);
+            Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, Orchestrator::instance(), prepared.print);
         }
 
         ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});

@@ -328,7 +328,7 @@ TEST_CASE("SolidShells promotes sparse surface areas required by top and bottom 
 
         {
             ScopedActivePlugins no_post_slicing_plugins({});
-            Steps::StepPostSlicing::run_step(Orchestrator::instance(), prepared.print);
+            Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, Orchestrator::instance(), prepared.print);
         }
 
         run_solid_shell_surface_case(prepared);
