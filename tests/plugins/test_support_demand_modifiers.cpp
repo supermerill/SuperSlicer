@@ -537,7 +537,7 @@ ThinStrip run_with_thin_strip(const Scene &scene, const double strip_width_in_li
     Steps::StepPostPerimeterGeneration::prepare(print);
     Test::Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, host, print);
     Steps::StepSurfaceGeneration::prepare(print);
-    Steps::StepSurfaceGeneration::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, host, print);
     Steps::StepPrepareInfill::prepare(print);
     Steps::StepPrepareInfill::run_step(host, print);
     Steps::StepGroupInfillRegions::prepare(print);

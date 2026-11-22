@@ -1186,6 +1186,8 @@ void ensure_plugin_test_runtime_initialized()
         activate_plugin_or_fail(orchestrator, "surface.infill_region_compatibility_splitter");
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
         if (g_python_plugins_loaded) {
+            if (std::getenv("SLIC3R_TEST_SURFACE_BUILDER_SELECTOR") != nullptr)
+                activate_plugin_or_fail(orchestrator, "python.surface.initial_typed_surface_builder");
             activate_plugin_or_fail(orchestrator, "python.polyholes");
             activate_plugin_or_fail(orchestrator, "python.polyholes.high_level");
             activate_plugin_or_fail(orchestrator, "python.perimeter.post_process.hairy_object");

@@ -9,6 +9,7 @@
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
 #include "libslic3r/Api/plugin/cpp/PluginPropertyKey.hpp"
 
 namespace slic3r_api { namespace DenseInfillPlugin {
@@ -33,7 +34,7 @@ constexpr const char *DENSE_INFILL_HINT_PROPERTY_NAME =
 // A change to the payload layout or meaning requires a version bump.
 constexpr uint32_t DENSE_INFILL_HINT_PROPERTY_VERSION = 1;
 
-class DenseInfillSurfaceMarker : public PluginBase
+class DenseInfillSurfaceMarker : public PluginPipeline<pipeline_surface_generation_payload, PluginCallProgress>
 {
 public:
     static DenseInfillSurfaceMarker &instance(orchestrator_handle *orch);
@@ -48,9 +49,10 @@ private:
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Count all layers before publishing progress.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_surface_generation_payload &payload) const override;
+    // Mark each object on a bound worker, joining its layer reads before publication.
+    void pipeline_run(PluginCall call, pipeline_surface_generation_payload &payload, PluginCallProgress &progress) const override;
 
     PluginPropertyKey<SurfaceDenseInfillHint> m_hint_property;
 };

@@ -190,7 +190,7 @@ void run_surface_cleanup_pipeline(PreparedPerimeterPrint &prepared)
     Steps::StepGeneratePerimeter::clear(prepared.print);
     Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
-    Steps::StepSurfaceGeneration::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
 
     std::string validation_error;
     const bool valid_surface_tree = Steps::StepSurfaceGeneration::validate_post(prepared.print, &validation_error);
@@ -210,7 +210,7 @@ void run_surface_cleanup_pipeline_with_middle_infill_areas(PreparedPerimeterPrin
     Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
     set_middle_infill_areas(prepared, areas);
     Steps::StepSurfaceGeneration::clear(prepared.print);
-    Steps::StepSurfaceGeneration::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
 
     std::string validation_error;
     const bool valid_surface_tree = Steps::StepSurfaceGeneration::validate_post(prepared.print, &validation_error);

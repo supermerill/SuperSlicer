@@ -23,8 +23,21 @@
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
-#include "libslic3r/Api/plugin/cpp/ParallelFor.hpp"
 #include "libslic3r/Api/plugin/cpp/RegionSettingsViews.hpp"
+
+/*
+Mark the sparse infill under solid covers, adjust its recipe, and order
+the resulting extrusion before surrounding infill. The marker's layer
+workers read unmodified surfaces and stage replacements in execution
+storage. After those workers join, the object worker moves the replacements
+into the host's region groups. Only the published surfaces and their hint
+property survive; the recipe modifier reads that property from the host.
+
+surface marker pipeline_run()
+    `-- mark_object_surfaces() -> process_surface_marker_layer() -> publish
+recipe modifier run_impl() -> read the surface hint and adjust the recipe
+post-infill pipeline_run() -> order the dense extrusion buckets
+*/
 
 namespace slic3r_api { namespace DenseInfillPlugin {
 namespace {
@@ -79,7 +92,7 @@ StoredExPolygonCollection dense_fill_fit_to_size(storage_handle *storage,
                                                  const ExPolygon &growing_area,
                                                  const coord_t offset,
                                                  float coverage,
-                                                 const plugin_run_context *run_ctx)
+                                                 PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     ClipperContext clipper(storage);
@@ -252,10 +265,8 @@ struct DenseSurfaceMarkerResult
 
 struct DenseSurfaceMarkerStore
 {
-    const run_ctx_surface_generation *ctx = nullptr;
-    const plugin_run_context *run_ctx = nullptr;
     const PluginPropertyKey<SurfaceDenseInfillHint> *hint_property = nullptr;
-    storage_handle *persistent_storage = nullptr;
+    storage_handle *execution_storage = nullptr;
     std::mutex mutex;
     std::vector<DenseSurfaceMarkerResult> results;
 };
@@ -269,7 +280,7 @@ void process_surface_marker_surface(storage_handle *storage,
                                     const Surface &surface,
                                     StoredSurfaceCollection &surface_output,
                                     bool &changed,
-                                    const plugin_run_context *run_ctx)
+                                    const run_ctx_surface_generation &ctx, PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const auto area_sum = [run_ctx](const ExPolygonCollection &areas) {
@@ -316,8 +327,7 @@ void process_surface_marker_surface(storage_handle *storage,
     if (surface_type_is_solid(surface.type())) {
         StoredExPolygonCollection single(storage);
         single.push_back(surface.expolygon());
-        const run_ctx_surface_generation *ctx=plugin_ctx_as_surface_generation(run_ctx);
-        ctx->append_surface_like(surface_output.mutable_handle(),surface.handle(),single.handle());
+        ctx.append_surface_like(surface_output.mutable_handle(),surface.handle(),single.handle());
         return;
     }
 
@@ -609,29 +619,29 @@ void process_surface_marker_surface(storage_handle *storage,
 void process_surface_marker_layer(uint32_t layer_idx,
                                   storage_handle *scratch_storage,
                                   const run_ctx_surface_generation *ctx,
-                                  DenseSurfaceMarkerStore *store)
+                                  DenseSurfaceMarkerStore *store, PluginCall call)
 {
     assert(ctx != nullptr);
     assert(store != nullptr);
     assert(store->hint_property != nullptr);
-    assert(store->persistent_storage != nullptr);
+    assert(store->execution_storage != nullptr);
     assert(ctx->print != nullptr);
     assert(ctx->object != nullptr);
-    throw_if_cancelled(store->run_ctx);
+    call.throw_if_cancelled();
 
     const Print print(ctx->print);
     const Object object(ctx->object);
     const Layer layer = object.layer(layer_idx);
     for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
         if ((island_idx & 63u) == 0)
-            throw_if_cancelled(store->run_ctx);
+            call.throw_if_cancelled();
         const LayerIsland island = layer.island(island_idx);
         if (island.upper_island_count() == 0)
             continue;
 
         for (uint32_t region_island_idx = 0; region_island_idx < island.region_island_count(); ++region_island_idx) {
             if ((region_island_idx & 63u) == 0)
-                throw_if_cancelled(store->run_ctx);
+                call.throw_if_cancelled();
             const LayerRegionIsland region_island = island.region_island(region_island_idx);
             bool changed = false;
             StoredSurfaceCollection new_surfaces(scratch_storage);
@@ -645,25 +655,25 @@ void process_surface_marker_layer(uint32_t layer_idx,
 
                 // check all surfaces to cover
                 for (const Surface surface : input) {
-                    throw_if_cancelled(store->run_ctx);
+                    call.throw_if_cancelled();
                     process_surface_marker_surface(scratch_storage, *store->hint_property, print, island, region_island, settings,
-                                                   surface, new_surfaces, changed, store->run_ctx);
+                                                   surface, new_surfaces, changed, *ctx, call);
                 }
             }
             if (!changed)
                 continue;
 
             // The per-job scratch storage is destroyed when this callback
-            // returns. Copy the finished result into plugin storage under a
+            // returns. Copy the finished result into execution storage under a
             // lock, then publish it later from the caller thread. worker threads compute proposed
             // replacements, but they never replace host surfaces while another
             // worker may still read them as "upper solid" input.
             std::lock_guard<std::mutex> lock(store->mutex);
-            StoredSurfaceCollection persistent(store->persistent_storage);
+            StoredSurfaceCollection persistent(store->execution_storage);
             uint32_t result_idx = 0;
             for (const Surface surface : new_surfaces.readonly()) {
                 if ((result_idx++ & 63u) == 0)
-                    throw_if_cancelled(store->run_ctx);
+                    call.throw_if_cancelled();
                 if (surface.expolygon().contour().size() >= 3)
                     persistent.append_like(surface.expolygon(), surface);
             }
@@ -672,10 +682,12 @@ void process_surface_marker_layer(uint32_t layer_idx,
     }
 }
 
-void run_surface_marker_monothread(const plugin_run_context *run_ctx,
-                                   const run_ctx_surface_generation *ctx,
-                                   const PluginPropertyKey<SurfaceDenseInfillHint> &hint_property,
-                                   PluginProgress &progress)
+// Stage replacements in execution storage and publish after all layer readers join.
+void mark_object_surfaces(PluginCall call, const run_ctx_surface_generation *ctx,
+                          const PluginPropertyKey<SurfaceDenseInfillHint> &hint_property, PluginCallProgress &progress);
+
+void mark_object_surfaces(PluginCall run_ctx, const run_ctx_surface_generation *ctx,
+                          const PluginPropertyKey<SurfaceDenseInfillHint> &hint_property, PluginCallProgress &progress)
 {
     throw_if_cancelled(run_ctx);
     if (ctx == nullptr || ctx->object == nullptr || ctx->print == nullptr ||
@@ -684,18 +696,13 @@ void run_surface_marker_monothread(const plugin_run_context *run_ctx,
 
     const Object object(ctx->object);
     DenseSurfaceMarkerStore store;
-    store.ctx = ctx;
-    store.run_ctx = run_ctx;
     store.hint_property = &hint_property;
-    store.persistent_storage = run_ctx->plugin_storage;
-    parallel_for_storage_with_progress(
-        0,
-        object.layer_count(),
-        run_ctx,
-        &progress,
-        process_surface_marker_layer,
-        ctx,
-        &store);
+    store.execution_storage = run_ctx.storage();
+    run_ctx.parallel_for(0, object.layer_count(), [&](PluginCall worker, uint32_t index, storage_handle *scratch) {
+        process_surface_marker_layer(index, scratch, ctx, &store, worker);
+        worker.throw_if_cancelled();
+        progress.increment();
+    });
 
     // now set the new surfaces
     for (DenseSurfaceMarkerResult &result : store.results) {
@@ -1001,7 +1008,7 @@ DenseInfillSurfaceMarker &DenseInfillSurfaceMarker::instance(orchestrator_handle
 }
 
 DenseInfillSurfaceMarker::DenseInfillSurfaceMarker(orchestrator_handle *orch) :
-    PluginBase(orch),
+    PluginPipeline(orch),
     m_hint_property(PluginPropertyKey<SurfaceDenseInfillHint>::register_dynamic(
         orch, DENSE_INFILL_HINT_PROPERTY_NAME, DENSE_INFILL_HINT_PROPERTY_VERSION))
 {
@@ -1016,11 +1023,6 @@ const char *DenseInfillSurfaceMarker::description_impl() const noexcept
 slicing_step_t DenseInfillSurfaceMarker::step_impl() const noexcept { return STEP_SURFACE_GENERATION; }
 const char *const *DenseInfillSurfaceMarker::dependencies_impl() const noexcept { return k_no_dependencies; }
 int32_t DenseInfillSurfaceMarker::priority_impl() const noexcept { return 30; }
-const char *DenseInfillSurfaceMarker::progress_message_format_impl() const noexcept
-{
-    return "Marking dense infill: %u / %u layers";
-}
-
 int32_t DenseInfillSurfaceMarker::used_config_keys(raw_used_config_key *keys) const noexcept
 {
     if (keys != nullptr)
@@ -1029,23 +1031,22 @@ int32_t DenseInfillSurfaceMarker::used_config_keys(raw_used_config_key *keys) co
     return int32_t(sizeof(k_surface_used_config_keys) / sizeof(k_surface_used_config_keys[0]));
 }
 
-void DenseInfillSurfaceMarker::setup_run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<PluginCallProgress> DenseInfillSurfaceMarker::pipeline_setup(PluginCall call, pipeline_surface_generation_payload &payload) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-    progress().add_max(Object(ctx->object).layer_count());
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Marking dense infill: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
+    }
+    return progress;
 }
 
-void DenseInfillSurfaceMarker::run_impl(const plugin_run_context *run_ctx) const
+void DenseInfillSurfaceMarker::pipeline_run(PluginCall call, pipeline_surface_generation_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || ctx->print == nullptr)
-        return;
-
-    run_surface_marker_monothread(run_ctx, ctx, m_hint_property, progress());
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        mark_object_surfaces(worker, &payload.objects[index], m_hint_property, progress);
+    });
 }
 
 DenseInfillRecipeModifier &DenseInfillRecipeModifier::instance(orchestrator_handle *orch)

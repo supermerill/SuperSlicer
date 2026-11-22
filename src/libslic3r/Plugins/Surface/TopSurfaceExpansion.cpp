@@ -29,7 +29,7 @@ extrusions.
 
 The normal execution flow has two passes:
 
-    run_impl()
+    pipeline_setup() [count layer passes] -> pipeline_run() [joined object workers]
     |-- pass 1, for every layer from bottom to top:
     |   `-- project top-surface margin rings from eligible upper layers onto
     |       ordinary internal sparse/void surfaces
@@ -79,9 +79,20 @@ constexpr raw_surface_type k_internal_solid = RAW_SURFACE_TYPE_POS_INTERNAL | RA
 constexpr raw_surface_type k_internal_sparse = RAW_SURFACE_TYPE_POS_INTERNAL | RAW_SURFACE_TYPE_DENS_SPARSE;
 constexpr raw_surface_type k_internal_void = RAW_SURFACE_TYPE_POS_INTERNAL | RAW_SURFACE_TYPE_DENS_VOID;
 
-// Expand a region-island's top surfaces only within its owned fill domain.
+// Expand top surfaces inside the supplied group's fill domain; stop before
+// publishing if the host could not copy any of the retained surfaces.
 void expand_top_surfaces_in_region_island(const run_ctx_surface_generation &ctx, storage_handle *storage,
-                                        const LayerIsland &island, const LayerRegionIsland &region_island);
+                                        const LayerIsland &island, const LayerRegionIsland &region_island, PluginCall call);
+// Project the top margin into a lower group's surfaces and publish only if the host has not stopped.
+void propagate_top_margin_to_region_island(const run_ctx_surface_generation &ctx, storage_handle *storage,
+                                           const Object &object, const LayerIsland &island, uint32_t layer_idx,
+                                           const LayerRegionIsland &region_island, PluginCall call);
+// Project top margins onto each group of the requested layer.
+void process_lower_layer_projection(const run_ctx_surface_generation &ctx, storage_handle *storage,
+                                    const Object &object, uint32_t layer_idx, PluginCall call);
+// Expand each group's top surfaces on the requested layer.
+void process_same_layer_top_expansion(const run_ctx_surface_generation &ctx, storage_handle *storage,
+                                     const Object &object, uint32_t layer_idx, PluginCall call);
 
 bool is_top_surface(raw_surface_type type)
 {
@@ -408,7 +419,7 @@ void propagate_top_margin_to_region_island(const run_ctx_surface_generation &ctx
                                            const Object &object,
                                            const LayerIsland &island,
                                            const uint32_t layer_idx,
-                                           const LayerRegionIsland &region_island)
+                                           const LayerRegionIsland &region_island, PluginCall call)
 {
     const SurfaceCollection input_surfaces = region_island.fill_surfaces_collection();
     if (input_surfaces.empty())
@@ -451,6 +462,7 @@ void propagate_top_margin_to_region_island(const run_ctx_surface_generation &ctx
                                        k_internal_void);
     }
 
+    call.throw_if_cancelled();
     if (ctx.set_region_island_fill_surfaces != nullptr)
         ctx.set_region_island_fill_surfaces(
             const_cast<layer_region_island_handle *>(region_island.handle()),
@@ -480,14 +492,10 @@ void append_same_layer_non_top_results(StoredSurfaceCollection &out,
     }
 }
 
-// Union the borrowed input surfaces as this group's fill domain, grow its top
-// areas inside that domain, and subtract them from its other types. Nonnull
-// storage owns intermediate geometry; the callback moves output into the host.
-// Empty inputs/results leave the group unchanged; allocation failures propagate.
 void expand_top_surfaces_in_region_island(const run_ctx_surface_generation &ctx,
                                           storage_handle *storage,
                                           const LayerIsland &island,
-                                          const LayerRegionIsland &region_island)
+                                          const LayerRegionIsland &region_island, PluginCall call)
 {
     const SurfaceCollection input_surfaces = region_island.fill_surfaces_collection();
     if (input_surfaces.empty())
@@ -526,6 +534,7 @@ void expand_top_surfaces_in_region_island(const run_ctx_surface_generation &ctx,
     append_surface_group(output, expanded_top.readonly(), k_top_solid);
     append_same_layer_non_top_results(output, ctx, storage, input_surfaces, expanded_top.readonly());
 
+    call.throw_if_cancelled();
     if (ctx.set_region_island_fill_surfaces != nullptr)
         ctx.set_region_island_fill_surfaces(
             const_cast<layer_region_island_handle *>(region_island.handle()),
@@ -535,7 +544,7 @@ void expand_top_surfaces_in_region_island(const run_ctx_surface_generation &ctx,
 void process_lower_layer_projection(const run_ctx_surface_generation &ctx,
                                     storage_handle *storage,
                                     const Object &object,
-                                    const uint32_t layer_idx)
+                                    const uint32_t layer_idx, PluginCall call)
 {
     const Layer layer = object.layer(layer_idx);
     for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
@@ -546,14 +555,14 @@ void process_lower_layer_projection(const run_ctx_surface_generation &ctx,
                                                   object,
                                                   island,
                                                   layer_idx,
-                                                  island.region_island(region_island_idx));
+                                                  island.region_island(region_island_idx), call);
     }
 }
 
 void process_same_layer_top_expansion(const run_ctx_surface_generation &ctx,
                                       storage_handle *storage,
                                       const Object &object,
-                                      const uint32_t layer_idx)
+                                      const uint32_t layer_idx, PluginCall call)
 {
     const Layer layer = object.layer(layer_idx);
     for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
@@ -562,7 +571,7 @@ void process_same_layer_top_expansion(const run_ctx_surface_generation &ctx,
             expand_top_surfaces_in_region_island(ctx,
                                                  storage,
                                                  island,
-                                                 island.region_island(region_island_idx));
+                                                 island.region_island(region_island_idx), call);
     }
 }
 
@@ -612,47 +621,35 @@ int32_t TopSurfaceExpansion::used_config_keys(raw_used_config_key *keys) const n
     return int32_t(sizeof(k_used_config_keys) / sizeof(k_used_config_keys[0]));
 }
 
-const char *TopSurfaceExpansion::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> TopSurfaceExpansion::pipeline_setup(PluginCall call, pipeline_surface_generation_payload &payload) const
 {
-    return "Expand top surfaces: %u / %u layer passes";
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Expand top surfaces: %u / %u layer passes");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count() * 2);
+    }
+    return progress;
 }
 
-void TopSurfaceExpansion::setup_run_impl(const plugin_run_context *run_ctx) const
+void TopSurfaceExpansion::pipeline_run(PluginCall call, pipeline_surface_generation_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx != nullptr && ctx->object != nullptr) {
-        const Object object(ctx->object);
-        progress().add_max(object.layer_count() * 2);
-    }
-}
-
-void TopSurfaceExpansion::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
-        return;
-
-    const Object object(ctx->object);
-
-    // Pass 1 reads top surfaces from upper layers and modifies only lower
-    // internal surfaces. Keeping top surfaces untouched during this pass avoids
-    // using an already-expanded top as the source for another expansion.
-    for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
-        process_lower_layer_projection(*ctx, run_ctx->plugin_storage, object, layer_idx);
-        progress().increment();
-    }
-
-    // Pass 2 finally expands the top surfaces on their own layer and diffs all
-    // sibling surfaces by the expanded top union so the fill-surface partition
-    // remains non-overlapping.
-    for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
-        process_same_layer_top_expansion(*ctx, run_ctx->plugin_storage, object, layer_idx);
-        progress().increment();
-    }
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_surface_generation &ctx = payload.objects[index];
+        const Object object(ctx.object);
+        // Keep the top surfaces unchanged while projecting them onto lower layers.
+        for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
+            worker.throw_if_cancelled();
+            process_lower_layer_projection(ctx, worker.storage(), object, layer_idx, worker);
+            progress.increment();
+        }
+        // Now expand the tops and trim their siblings to keep the partition disjoint.
+        for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
+            worker.throw_if_cancelled();
+            process_same_layer_top_expansion(ctx, worker.storage(), object, layer_idx, worker);
+            progress.increment();
+        }
+    });
 }
 
 void register_top_surface_expansion_plugin(orchestrator_handle *orch)

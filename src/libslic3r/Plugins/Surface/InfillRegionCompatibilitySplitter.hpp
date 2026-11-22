@@ -6,7 +6,8 @@
 #ifndef plugins_surface_infillregioncompatibilitysplitter_hpp_
 #define plugins_surface_infillregioncompatibilitysplitter_hpp_
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 namespace slic3r_api { namespace SurfaceGeneration { namespace InfillRegionCompatibilitySplitterPlugin {
 
@@ -19,13 +20,13 @@ namespace slic3r_api { namespace SurfaceGeneration { namespace InfillRegionCompa
 // the final split: it cuts LayerRegionIsland fill surfaces by the few region
 // settings that affect infill execution and moves the pieces into compatible
 // LayerRegionIsland groups.
-class InfillRegionCompatibilitySplitter : public PluginBase
+class InfillRegionCompatibilitySplitter : public PluginPipeline<pipeline_surface_generation_payload, PluginCallProgress>
 {
 public:
     static InfillRegionCompatibilitySplitter &instance(orchestrator_handle *orch);
 
 private:
-    explicit InfillRegionCompatibilitySplitter(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit InfillRegionCompatibilitySplitter(orchestrator_handle *orch) : PluginPipeline(orch) {}
 
     const char *id_impl() const noexcept override;
     const char *name_impl() const noexcept override;
@@ -34,9 +35,10 @@ private:
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Count the layers before publishing progress.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_surface_generation_payload &payload) const override;
+    // Split surfaces by compatible regions in bound object workers.
+    void pipeline_run(PluginCall call, pipeline_surface_generation_payload &payload, PluginCallProgress &progress) const override;
 };
 
 void register_infill_region_compatibility_splitter_plugin(orchestrator_handle *orch);

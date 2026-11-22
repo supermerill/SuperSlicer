@@ -173,7 +173,7 @@ void run_dense_surface_pipeline(PreparedPerimeterPrint &prepared)
     Steps::StepGeneratePerimeter::clear(prepared.print);
     Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
-    Steps::StepSurfaceGeneration::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
 
     std::string validation_error;
     const bool valid_surface_tree = Steps::StepSurfaceGeneration::validate_post(prepared.print, &validation_error);
@@ -255,8 +255,13 @@ TEST_CASE("Dense infill declares its processing dependencies",
     REQUIRE(marker != nullptr);
     REQUIRE(recipe != nullptr);
     REQUIRE(order != nullptr);
-    CHECK(marker->has_legacy_lifecycle());
+    CHECK_FALSE(marker->has_legacy_lifecycle());
+    REQUIRE(marker->pipeline_interface() != nullptr);
+    CHECK(marker->pipeline_interface()->setup != nullptr);
+    CHECK(marker->pipeline_interface()->run != nullptr);
+    CHECK(marker->pipeline_interface()->finalize != nullptr);
     CHECK(recipe->has_legacy_lifecycle());
+    CHECK(recipe->pipeline_interface() == nullptr);
     CHECK_FALSE(order->has_legacy_lifecycle());
     REQUIRE(order->pipeline_interface() != nullptr);
     if (std::getenv("SLIC3R_TEST_DENSE_INFILL_REPOSITORY")) {

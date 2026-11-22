@@ -31,10 +31,7 @@ can apply a different cleanup threshold to different parts of one island.
 
 The normal execution flow is:
 
-    setup_run()
-    `-- prepare progress for the object's layers
-
-    run_impl()
+    pipeline_setup() [count layers] -> pipeline_run() [joined object workers]
     `-- process_layer() for every object layer
         `-- for every LayerRegionIsland:
             |-- read fill surfaces and segregate the three settings by area
@@ -459,7 +456,7 @@ void clean_region_island_surfaces(const run_ctx_surface_generation &ctx,
                                   const Layer &layer,
                                   const LayerIsland &island,
                                   const LayerRegionIsland &region_island,
-                                  const plugin_run_context *run_ctx)
+                                  PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const SurfaceCollection original = region_island.fill_surfaces_collection();
@@ -539,7 +536,7 @@ void process_layer(const run_ctx_surface_generation &ctx,
                    storage_handle *storage,
                    const Object &object,
                    const uint32_t layer_idx,
-                   const plugin_run_context *run_ctx)
+                   PluginCall run_ctx)
 {
     // Surface data lives on LayerRegionIsland. Iterate through every existing
     // region island and replace only its fill-surface collection; the island
@@ -606,35 +603,29 @@ int32_t CleanInfillSurfaces::used_config_keys(raw_used_config_key *keys) const n
     return int32_t(sizeof(k_used_config_keys) / sizeof(k_used_config_keys[0]));
 }
 
-const char *CleanInfillSurfaces::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> CleanInfillSurfaces::pipeline_setup(PluginCall call, pipeline_surface_generation_payload &payload) const
 {
-    return "Clean infill surfaces: %u / %u layers";
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Clean infill surfaces: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
+    }
+    return progress;
 }
 
-void CleanInfillSurfaces::setup_run_impl(const plugin_run_context *run_ctx) const
+void CleanInfillSurfaces::pipeline_run(PluginCall call, pipeline_surface_generation_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx != nullptr && ctx->object != nullptr) {
-        const Object object(ctx->object);
-        progress().add_max(object.layer_count());
-    }
-}
-
-void CleanInfillSurfaces::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
-        process_layer(*ctx, run_ctx->plugin_storage, object, layer_idx, run_ctx);
-        throw_if_cancelled(run_ctx);
-        progress().increment();
-    }
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_surface_generation &ctx = payload.objects[index];
+        const Object object(ctx.object);
+        for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
+            worker.throw_if_cancelled();
+            process_layer(ctx, worker.storage(), object, layer_idx, worker);
+            worker.throw_if_cancelled();
+            progress.increment();
+        }
+    });
 }
 
 void register_clean_infill_surfaces_plugin(orchestrator_handle *orch)

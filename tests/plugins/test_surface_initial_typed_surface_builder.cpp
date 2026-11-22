@@ -2,12 +2,15 @@
 
 #include "perimeter_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
+#include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/internal/LayerAccess.hpp"
 #include "libslic3r/Api/internal/LayerRegionAccess.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_data_tree.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Layer.hpp"
@@ -15,14 +18,19 @@
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/PrintRegion.hpp"
 #include "libslic3r/Steps/StepGeneratePerimeter.hpp"
+#include "libslic3r/Steps/StepPipeline.hpp"
+#include "libslic3r/Steps/StepRunner.hpp"
 #include "libslic3r/Steps/StepPostSlicing.hpp"
 #include "libslic3r/Steps/StepSurfaceGeneration.hpp"
 #include "libslic3r/Surface.hpp"
 #include "libslic3r/SurfaceCollection.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <initializer_list>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -299,7 +307,7 @@ void run_perimeter_and_surface_steps(Print &print)
     Steps::StepGeneratePerimeter::clear(print);
     Steps::StepGeneratePerimeter::run_step(orchestrator, print);
     Steps::StepSurfaceGeneration::clear(print);
-    Steps::StepSurfaceGeneration::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, print);
 
     std::string validation_error;
     const bool valid_surface_tree = Steps::StepSurfaceGeneration::validate_post(print, &validation_error);
@@ -307,7 +315,210 @@ void run_perimeter_and_surface_steps(Print &print)
     REQUIRE(valid_surface_tree);
 }
 
+// Leave an empty group on each object so completion can observe host cleanup.
+class EmptySurfaceGroupProbe final :
+    public slic3r_api::PluginPipeline<pipeline_surface_generation_payload, slic3r_api::EmptySession>
+{
+public:
+    // Bind this probe to the test host.
+    explicit EmptySurfaceGroupProbe(orchestrator_handle *host) : PluginPipeline(host) {}
+    static constexpr const char *id = "test.surface_generation.empty_group";
+    mutable uint32_t groups = 0;
+    mutable raw_pipeline_status status = RAW_PIPELINE_CANCELLED;
+    mutable bool append_uses_bound_context = false;
+    mutable bool append_refuses_after_bound_stop = false;
+private:
+    // Identify the probe in the progress plan.
+    const char *id_impl() const noexcept override { return id; }
+    // Join the surface generation chain.
+    slicing_step_t step_impl() const noexcept override { return STEP_SURFACE_GENERATION; }
+    // Group selection is not needed for this probe.
+    const char *exclusive_group_impl() const noexcept override { return ""; }
+    // The probe can run without other providers.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Run after the geometry passes.
+    int32_t priority_impl() const noexcept override { return 1000; }
+    // Allocate a session without worker state.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, pipeline_surface_generation_payload &) const override
+    {
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Create empty groups while keeping the filled groups and extrusions intact.
+    void pipeline_run(slic3r_api::PluginCall call, pipeline_surface_generation_payload &payload, slic3r_api::EmptySession &) const override
+    {
+        std::vector<int> appended(payload.count);
+        std::vector<int> failures(payload.count);
+        call.parallel_for(0, payload.count, [&](slic3r_api::PluginCall, uint32_t index, storage_handle *) {
+            const run_ctx_surface_generation &record = payload.objects[index];
+            const Print *print = reinterpret_cast<const Print *>(record.print);
+            Orchestrator &host = Orchestrator::instance();
+            if (host.find_run_context(nullptr) == nullptr || host.find_run_context(nullptr) != host.find_run_context(print))
+                return;
+            const ExPolygon geometry = rectangle_expolygon(-1., -1., 1., 1.);
+            const ExPolygons areas{geometry};
+            const Surface source(stPosInternal | stDensSparse, geometry);
+            SurfaceCollection output;
+            record.append_surface_like(reinterpret_cast<surface_collection_handle *>(&output),
+                                       reinterpret_cast<const surface_handle *>(&source),
+                                       reinterpret_cast<const expolygon_collection_handle *>(&areas));
+            appended[index] = output.surfaces.size() == 1 && output.surfaces.front().surface_type == source.surface_type;
+            if (index != 0)
+                return;
+            Orchestrator::RunContext *outer = host.find_run_context(nullptr);
+            Orchestrator::RunContext failed;
+            plugin_host_context context;
+            context.print = const_cast<Print *>(print);
+            context.run_context = &failed;
+            {
+                const Orchestrator::RunScope binding = host.bind_run(&context);
+                // Stop only the inner binding before testing the real append callback.
+                try {
+                    throw std::runtime_error("bound surface stop probe");
+                } catch (...) {
+                    Steps::Detail::contain_callback_failure(host, STEP_SURFACE_GENERATION);
+                }
+                record.append_surface_like(reinterpret_cast<surface_collection_handle *>(&output),
+                                           reinterpret_cast<const surface_handle *>(&source),
+                                           reinterpret_cast<const expolygon_collection_handle *>(&areas));
+            }
+            failures[index] = failed.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host &&
+                !outer->plugin_cancel_requested() && host.find_run_context(nullptr) == outer &&
+                output.surfaces.size() == 1;
+        });
+        append_uses_bound_context = std::all_of(appended.begin(), appended.end(), [](int ok) { return ok == 1; });
+        append_refuses_after_bound_stop = !failures.empty() && failures.front() == 1;
+        for (uint32_t index = 0; index < payload.count; ++index) {
+            PrintObject &object = *const_cast<PrintObject *>(reinterpret_cast<const PrintObject *>(payload.objects[index].object));
+            object.layer(0).island(0).mutable_regions_islands().push_back(
+                std::make_unique<LayerRegionIsland>(LayerRegionSetCPtrs{}, 0));
+            ++groups;
+        }
+    }
+    // Record that the session succeeded before the host cleaned up its groups.
+    void pipeline_finalize(slic3r_api::PluginCall, pipeline_surface_generation_payload &, slic3r_api::EmptySession &,
+                           raw_pipeline_status result) const override { status = result; }
+};
+
 } // namespace
+
+// Check the same ordered native passes with either the native or legacy Python builder.
+TEST_CASE("Surface generation cleans groups before completion and bound append refuses after stop",
+          "[plugins][surface-generation]")
+{
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+#ifdef SLIC3R_TEST_PYTHON_PLUGINS
+    const bool python = std::getenv("SLIC3R_TEST_SURFACE_BUILDER_SELECTOR") != nullptr;
+    if (python)
+        REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+#else
+    const bool python = false;
+#endif
+    const char *python_id = "python.surface.initial_typed_surface_builder";
+    const char *selected = python ? python_id : INITIAL_TYPED_SURFACE_BUILDER;
+    const char *ids[] = {INITIAL_TYPED_SURFACE_BUILDER, "surface.solid_shells", "surface.bridge_preparation",
+        "surface.top_surface_expansion", "dense_infill.surface_marker", "surface.clean_infill_surfaces",
+        "surface.infill_region_compatibility_splitter"};
+    const char *prefixes[] = {"Build initial typed surfaces: ", "Build solid shell surfaces: ", nullptr,
+        "Expand top surfaces: ", "Marking dense infill: ", "Clean infill surfaces: ", "Split infill surface regions: "};
+    Orchestrator &host = Orchestrator::instance();
+    static EmptySurfaceGroupProbe probe(host.handle());
+    static const bool registered = host.register_plugin(probe.c_instance());
+    REQUIRE(registered);
+    probe.groups = 0;
+    probe.status = RAW_PIPELINE_CANCELLED;
+    probe.append_uses_bound_context = false;
+    probe.append_refuses_after_bound_stop = false;
+    PreparedPerimeterPrint prepared;
+    DynamicPrintConfig config = perimeter_config({{"perimeters", "1"}});
+    if (python) {
+        const std::string selector = Steps::plugin_exclusive_group_option_key(host, STEP_SURFACE_GENERATION,
+                                                                              "step_surface_generation_plugin");
+        config.set_deserialize_strict(selector, selected);
+    }
+    prepare_objects_print(prepared.print, prepared.model, {make_cube(8., 8., 3.), make_cube(8., 8., 5.)},
+                          config);
+    ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6],
+                                "bridge_detector.default", probe.id});
+    if (python)
+        REQUIRE(host.set_plugin_active(python_id, true));
+    Steps::StepGeneratePerimeter::clear(prepared.print);
+    Steps::StepGeneratePerimeter::run_step(host, prepared.print);
+    REQUIRE(prepared.print.objects().size() == 2);
+    REQUIRE(prepared.print.object(0).layer_count() != prepared.print.object(1).layer_count());
+    const size_t total = prepared.print.object(0).layer_count() + prepared.print.object(1).layer_count();
+    // The selected builder must also complete only after the host has cleaned its empty groups.
+    for (PrintObject &object : prepared.print.objects())
+        object.layer(0).island(0).mutable_regions_islands().push_back(
+            std::make_unique<LayerRegionIsland>(LayerRegionSetCPtrs{}, 0));
+
+    std::vector<std::string> plan{selected};
+    std::vector<std::pair<Plugin *, uint64_t>> runs;
+    for (size_t i = 0; i < std::size(ids); ++i) {
+        Plugin *plugin = host.get_plugin(ids[i]);
+        REQUIRE(plugin != nullptr);
+        CHECK_FALSE(plugin->has_legacy_lifecycle());
+        REQUIRE(plugin->validate_pipeline_interface() == nullptr);
+        REQUIRE(plugin->pipeline_interface() != nullptr);
+        CHECK(plugin->pipeline_interface()->setup != nullptr);
+        CHECK(plugin->pipeline_interface()->run != nullptr);
+        CHECK(plugin->pipeline_interface()->finalize != nullptr);
+        runs.emplace_back(plugin, plugin->get_run_count());
+        if (i > 0)
+            plan.emplace_back(ids[i]);
+    }
+    Plugin *builder = host.get_plugin(selected);
+    REQUIRE(builder != nullptr);
+    CHECK(builder->has_legacy_lifecycle() == python);
+    const uint64_t builder_runs = builder->get_run_count();
+    plan.emplace_back(probe.id);
+    prepared.print.pipeline_progress().initialize({{STEP_SURFACE_GENERATION, plan}});
+    prepared.print.pipeline_progress().begin_step(STEP_SURFACE_GENERATION, "Surface generation");
+    std::vector<int> completions;
+    std::string terminal[std::size(ids)];
+    bool cleaned = true;
+    bool finalized = false;
+    prepared.print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        for (size_t i = 0; i < std::size(ids); ++i)
+            if (prefixes[i] != nullptr && status.main_text.rfind(prefixes[i], 0) == 0)
+                terminal[i] = status.main_text;
+        if ((status.flags & PrintBase::SlicingStatus::MAIN_STATE) && status.percent > 0 && status.main_text.empty()) {
+            completions.push_back(status.percent);
+            for (const PrintObject &object : prepared.print.objects())
+                for (const LayerRegionIsland &group : object.layer(0).island(0).regions_islands())
+                    cleaned &= !group.fill_surfaces().empty() || group.has_extrusions();
+            if (status.percent == 100)
+                finalized = probe.status == RAW_PIPELINE_SUCCESS;
+        }
+    });
+    REQUIRE(host.find_run_context(nullptr) == nullptr);
+    const bool global_stop = host.is_plugin_cancelled();
+    host.consume_plugin_messages();
+    Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, host, prepared.print);
+    prepared.print.set_status_silent();
+    CHECK(builder->get_run_count() == builder_runs + (python ? 2 : 1));
+    for (size_t i = 0; i < runs.size(); ++i) {
+        CHECK(runs[i].first->get_run_count() == runs[i].second + (i == 0 && python ? 0 : 1));
+        if (prefixes[i] == nullptr || (i == 0 && python))
+            continue;
+        const std::string count = std::to_string(i == 3 ? total * 2 : total);
+        CHECK(terminal[i] == std::string(prefixes[i]) + count + " / " + count + (i == 3 ? " layer passes" : " layers"));
+    }
+    CHECK(probe.groups == 2);
+    CHECK(probe.append_uses_bound_context);
+    CHECK(probe.append_refuses_after_bound_stop);
+    CHECK(host.is_plugin_cancelled() == global_stop);
+    const auto messages = host.consume_plugin_messages();
+    CHECK(std::count_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
+        return message.step == STEP_SURFACE_GENERATION && message.message == "bound surface stop probe";
+    }) == 1);
+    CHECK(finalized);
+    CHECK(cleaned);
+    CHECK(completions == std::vector<int>{12, 25, 37, 50, 62, 75, 87, 100});
+    CHECK_NOTHROW(prepared.print.pipeline_progress().verify_step_complete(STEP_SURFACE_GENERATION));
+    std::string error;
+    CHECK(Steps::StepSurfaceGeneration::validate_post(prepared.print, &error));
+}
 
 TEST_CASE("LayerIsland C API creates and reuses LayerRegionIslands",
           "[plugins][surface-generation][data-tree]")

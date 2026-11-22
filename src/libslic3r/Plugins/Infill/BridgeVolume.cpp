@@ -733,7 +733,7 @@ void Finalizer::run_impl(const plugin_run_context *run_ctx) const
                     const BridgePreparation::ExpansionMargins margins=info->core_rule==2 ? BridgePreparation::ExpansionMargins{0,0} :
                         BridgePreparation::expansion_margins(owner.handle());
                     input=mix(mix(input,uint64_t(margins.axial)),uint64_t(margins.uniform));
-                    StoredExPolygonCollection uniform_core=expand_bridge(run_ctx->plugin_storage,core.readonly(),prepared.readonly(),angle,0,margins.uniform,run_ctx);
+                    StoredExPolygonCollection uniform_core=expand_bridge(run_ctx->plugin_storage,core.readonly(),prepared.readonly(),angle,0,margins.uniform,CancellationToken(run_ctx));
                     surfaces.emplace(surface.id(),SurfaceWork{surface,island,owner,std::move(core),std::move(uniform_core),input,floor,enabled,margins.uniform>0,
                         layer_height,unscaled(layer.print_z()-layer.height())});affected=true;
                 }

@@ -7,11 +7,14 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/internal/LayerAccess.hpp"
 #include "libslic3r/Api/internal/LayerRegionAccess.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
+#include "libslic3r/Api/plugin/cpp/properties/BridgeProperties.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/Steps/StepGeneratePerimeter.hpp"
+#include "libslic3r/Steps/StepRunner.hpp"
 #include "libslic3r/Steps/StepSurfaceGeneration.hpp"
 #include "libslic3r/Surface.hpp"
 #include "libslic3r/SurfaceCollection.hpp"
@@ -190,7 +193,7 @@ void run_surface_pipeline(PreparedPerimeterPrint &prepared, const bool include_t
     Steps::StepGeneratePerimeter::clear(prepared.print);
     Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
-    Steps::StepSurfaceGeneration::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
 
     std::string validation_error;
     const bool valid_surface_tree = Steps::StepSurfaceGeneration::validate_post(prepared.print, &validation_error);
@@ -264,6 +267,49 @@ void prepare_ledge_fixture(LedgeFixture &fixture, const DynamicPrintConfig &conf
 }
 
 } // namespace
+
+// Make the append callback stop like a failed metadata copy, and preserve the source group.
+TEST_CASE("TopSurfaceExpansion does not publish when copying a retained bridge fails",
+          "[plugins][surface-generation][top-surface-expansion]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    LedgeFixture fixture;
+    prepare_ledge_fixture(fixture, top_expansion_config({}));
+    run_surface_pipeline(fixture.prepared, false);
+    Print &print = fixture.prepared.print;
+    PrintObject &object = print.object(0);
+    REQUIRE_FALSE(object.layer(0).island(0).regions_islands().empty());
+    LayerRegionIsland &group = object.layer(0).island(0).regions_island(0);
+    REQUIRE_FALSE(group.fill_surfaces().empty());
+    Surface &bridge = group.set_fill_surfaces().surfaces.front();
+    bridge.surface_type = stPosBottom | stDensSolid | stModBridge;
+    REQUIRE(bridge.get_or_add_property_data_mutable(SLIC3R_PROPERTY_TYPE_BRIDGE_SURFACE,
+        sizeof(slic3r_api::BridgeSurfaceInfo), alignof(slic3r_api::BridgeSurfaceInfo)) != nullptr);
+    const uint64_t original_id = bridge.id();
+    const size_t original_count = group.fill_surfaces().size();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("surface.top_surface_expansion");
+    REQUIRE(plugin != nullptr);
+    const run_ctx_surface_generation record{
+        reinterpret_cast<const print_handle *>(&print), reinterpret_cast<const object_handle *>(&object),
+        [](layer_region_island_handle *target, surface_collection_handle *surfaces) -> int32_t {
+            return ApiInternal::LayerRegionAccess::set_fill_surfaces(reinterpret_cast<LayerRegionIsland *>(target),
+                                                                     reinterpret_cast<SurfaceCollection *>(surfaces));
+        },
+        [](surface_collection_handle *, const surface_handle *, const expolygon_collection_handle *) {
+            Orchestrator::instance().request_plugin_cancel_after_host_failure();
+        }};
+    pipeline_surface_generation_payload payload{1, &record};
+    Orchestrator::RunContext run;
+    {
+        const Orchestrator::RunScope scope = host.enter_run(run, &print);
+        CHECK_THROWS_AS(Slic3r::Test::Plugins::run_pipeline_plugin(host, print, STEP_SURFACE_GENERATION, *plugin, &payload),
+                        Steps::Detail::PluginStopped);
+    }
+    CHECK(run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host);
+    REQUIRE(group.fill_surfaces().size() == original_count);
+    CHECK(group.fill_surfaces().surfaces.front().id() == original_id);
+}
 
 TEST_CASE("TopSurfaceExpansion enlarges top surfaces without breaking the surface partition",
           "[plugins][surface-generation][top-surface-expansion]")

@@ -255,7 +255,7 @@ void run_perimeter_and_surface_steps(Print &print, const bool validate_surface_p
     Steps::StepGeneratePerimeter::clear(print);
     Steps::StepGeneratePerimeter::run_step(orchestrator, print);
     Steps::StepSurfaceGeneration::clear(print);
-    Steps::StepSurfaceGeneration::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, print);
 
     if (validate_surface_post) {
         std::string validation_error;
@@ -277,7 +277,7 @@ void run_solid_shells_on_existing_surfaces(Print &print)
     // StepSurfaceGeneration without clear() preserves that prepared
     // input and exercises SolidShells as a standalone refinement pass.
     ScopedActivePlugins active({SOLID_SHELLS});
-    Steps::StepSurfaceGeneration::run_step(Orchestrator::instance(), print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, Orchestrator::instance(), print);
 
     std::string validation_error;
     const bool valid_surface_tree = Steps::StepSurfaceGeneration::validate_post(print, &validation_error);

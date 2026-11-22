@@ -1,6 +1,10 @@
 {
   "format_version": 1,
   "versions": {
+    "1.0.4": [
+      "The surface marker requires a host that dispatches STEP_SURFACE_GENERATION through the pipeline runner with the 1.1 payload.",
+      "The infill recipe modifier still uses the legacy callback interface."
+    ],
     "1.0.3": [
       "Order generated dense infill in a pipeline session. This package requires a host that executes STEP_POST_INFILL with the pipeline runner and supports the post-infill 1.1 payload."
     ],

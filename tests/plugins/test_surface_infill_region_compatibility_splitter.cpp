@@ -18,12 +18,14 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/internal/LayerAccess.hpp"
 #include "libslic3r/Api/internal/LayerRegionAccess.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/PrintRegion.hpp"
 #include "libslic3r/Steps/StepGeneratePerimeter.hpp"
+#include "libslic3r/Steps/StepRunner.hpp"
 #include "libslic3r/Steps/StepSurfaceGeneration.hpp"
 #include "libslic3r/Surface.hpp"
 #include "libslic3r/SurfaceCollection.hpp"
@@ -179,7 +181,7 @@ void run_surface_splitter_pipeline(Print &print)
     Steps::StepGeneratePerimeter::clear(print);
     Steps::StepGeneratePerimeter::run_step(orchestrator, print);
     Steps::StepSurfaceGeneration::clear(print);
-    Steps::StepSurfaceGeneration::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, print);
 
     std::string validation_error;
     const bool valid_surface_tree = Steps::StepSurfaceGeneration::validate_post(print, &validation_error);
@@ -284,6 +286,49 @@ TEST_CASE("InfillRegionCompatibilitySplitter splits solid surfaces by solid infi
     require_region_island_area(*right, expected_right);
 }
 
+// Simulate a failed append while staging a split and verify the source stays intact.
+TEST_CASE("InfillRegionCompatibilitySplitter leaves the source intact on append failure",
+          "[plugins][surface-generation][infill-region-compatibility]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    PreparedPerimeterPrint prepared;
+    prepare_cube_print(prepared, perimeter_config({{"perimeters", "0"}}));
+    Print &print = prepared.print;
+    PrintObject &object = print.object(0);
+    Layer &layer = object.layer(0);
+    replace_layer_island_with_two_regions(prepared, layer, {{"region_gcode", "G4 P1"}});
+    LayerSliceIsland &island = layer.island(0);
+    LayerRegionSetCPtrs regions;
+    for (const LayerRegion &region : layer.regions())
+        regions.insert(&region);
+    LayerRegionIsland &source = island.get_or_add_region_island(regions, 0);
+    source.set_fill_surfaces().set(ExPolygons{island.get_slice()}, stPosInternal | stDensSparse);
+    const uint64_t original_id = source.fill_surfaces().surfaces.front().id();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin(INFILL_REGION_COMPATIBILITY_SPLITTER);
+    REQUIRE(plugin != nullptr);
+    const run_ctx_surface_generation record{
+        reinterpret_cast<const print_handle *>(&print), reinterpret_cast<const object_handle *>(&object),
+        [](layer_region_island_handle *target, surface_collection_handle *surfaces) -> int32_t {
+            return ApiInternal::LayerRegionAccess::set_fill_surfaces(reinterpret_cast<LayerRegionIsland *>(target),
+                                                                     reinterpret_cast<SurfaceCollection *>(surfaces));
+        },
+        [](surface_collection_handle *, const surface_handle *, const expolygon_collection_handle *) {
+            Orchestrator::instance().request_plugin_cancel_after_host_failure();
+        }};
+    pipeline_surface_generation_payload payload{1, &record};
+    Orchestrator::RunContext run;
+    {
+        const Orchestrator::RunScope scope = host.enter_run(run, &print);
+        CHECK_THROWS_AS(Slic3r::Test::Plugins::run_pipeline_plugin(host, print, STEP_SURFACE_GENERATION, *plugin, &payload),
+                        Steps::Detail::PluginStopped);
+    }
+    CHECK(run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host);
+    REQUIRE(island.regions_islands().size() == 1);
+    REQUIRE(source.fill_surfaces().size() == 1);
+    CHECK(source.fill_surfaces().surfaces.front().id() == original_id);
+}
+
 TEST_CASE("InfillRegionCompatibilitySplitter splits sparse surfaces by common infill settings",
           "[plugins][surface-generation][infill-region-compatibility]")
 {
@@ -344,7 +389,7 @@ TEST_CASE("InfillRegionCompatibilitySplitter merges sources that resolve to one 
     // Both sources resolve to tool index 1: combine their outputs before either
     // collection is replaced, preserving the bridge geometry and metadata.
     ScopedActivePlugins active({INFILL_REGION_COMPATIBILITY_SPLITTER});
-    Steps::StepSurfaceGeneration::run_step(Orchestrator::instance(), prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, Orchestrator::instance(), prepared.print);
     std::string error;
     const bool valid = Steps::StepSurfaceGeneration::validate_post(prepared.print, &error);
     INFO(error);

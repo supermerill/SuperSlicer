@@ -16,7 +16,6 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
-#include "libslic3r/Api/plugin/cpp/ParallelFor.hpp"
 #include "libslic3r/Api/plugin/cpp/RegionSettingsViews.hpp"
 
 /*
@@ -36,12 +35,9 @@ adjacent near-coincident vertices do not form invalid surface contours.
 
 The normal execution flow is:
 
-    setup_run()
-    `-- prepare progress for the object's layers
-
-    run_impl()
+    pipeline_setup() [count layers] -> pipeline_run() [joined object workers]
     |-- validate that every non-empty fill collection is typed
-    `-- process_layer() for every object layer
+    `-- process_layer() [joined layer workers]
         `-- for every LayerRegionIsland:
             |-- segregate top/bottom shell settings by region area
             |-- keep bridges, existing solids, and non-internal surfaces intact
@@ -88,13 +84,13 @@ constexpr raw_surface_type k_internal_solid = RAW_SURFACE_TYPE_POS_INTERNAL | RA
 constexpr raw_surface_type k_internal_sparse = RAW_SURFACE_TYPE_POS_INTERNAL | RAW_SURFACE_TYPE_DENS_SPARSE;
 
 // Report whether any surface in a borrowed collection lacks geometry or typing.
-bool scan_surface_prerequisites(const plugin_run_context *run_ctx, const SurfaceCollection &surfaces);
+bool scan_surface_prerequisites(PluginCall run_ctx, const SurfaceCollection &surfaces);
 // Report invalid surfaces or an infill-bearing island without any fill collection.
-bool scan_object_surface_prerequisites(const plugin_run_context *run_ctx, const Object &object);
+bool scan_object_surface_prerequisites(PluginCall run_ctx, const Object &object);
 // Normalize and move the disjoint solid/sparse shell results into output surfaces.
 void append_solid_and_sparse_results(StoredSurfaceCollection &out, storage_handle *storage,
                                     StoredExPolygonCollection &&source, StoredExPolygonCollection &&top_solid,
-                                    StoredExPolygonCollection &&bottom_solid, const plugin_run_context *run_ctx);
+                                    StoredExPolygonCollection &&bottom_solid, PluginCall run_ctx);
 
 bool processable_internal_surface(raw_surface_type type)
 {
@@ -109,8 +105,8 @@ bool processable_internal_surface(raw_surface_type type)
 
 // Inspect borrowed surfaces without retaining or changing them; return true
 // for an empty contour or missing position/density flags, false for valid
-// surfaces or an empty collection. Cancellation through run_ctx propagates.
-bool scan_surface_prerequisites(const plugin_run_context *run_ctx, const SurfaceCollection &surfaces)
+// surfaces or an empty collection. Cancellation through the PluginCall propagates.
+bool scan_surface_prerequisites(PluginCall run_ctx, const SurfaceCollection &surfaces)
 {
     // Surface-generation plugins after the initial builder need typed,
     // non-empty areas. Missing position/density bits usually mean that an
@@ -134,7 +130,7 @@ bool scan_surface_prerequisites(const plugin_run_context *run_ctx, const Surface
 // areas, allow empty perimeter-only collections but require at least one typed,
 // non-empty fill collection. Return true on any invalid/missing input; false
 // when all islands qualify. Retain no views and propagate cancellation.
-bool scan_object_surface_prerequisites(const plugin_run_context *run_ctx, const Object &object)
+bool scan_object_surface_prerequisites(PluginCall run_ctx, const Object &object)
 {
     for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
         throw_if_cancelled(run_ctx);
@@ -161,7 +157,7 @@ bool scan_object_surface_prerequisites(const plugin_run_context *run_ctx, const 
     return false;
 }
 
-bool validate_surface_prerequisites(const plugin_run_context *run_ctx, const Object &object)
+bool validate_surface_prerequisites(PluginCall run_ctx, const Object &object)
 {
     const bool error_found = scan_object_surface_prerequisites(run_ctx, object);
     if (!error_found)
@@ -170,13 +166,13 @@ bool validate_surface_prerequisites(const plugin_run_context *run_ctx, const Obj
     std::string message =
         "Solid shell surfaces requires typed fill surfaces from the initial surface builder before it can run.";
     message += " No LayerRegionIsland fill surfaces were found.";
-    report_error(run_ctx, message.c_str());
+    run_ctx.error(message.c_str());
     return false;
 }
 
 ClipperOperand linked_island_slices_shape(storage_handle *storage,
                                           const std::vector<LayerIsland> &linked_islands,
-                                          const plugin_run_context *run_ctx)
+                                          PluginCall run_ctx)
 {
     ClipperContext clipper(storage);
     ClipperOperand slices = ClipperOperand::create_empty(storage);
@@ -190,7 +186,7 @@ ClipperOperand linked_island_slices_shape(storage_handle *storage,
 ClipperOperand exposed_island_shape(storage_handle *storage,
                                     const LayerIsland &island,
                                     const bool top_side,
-                                    const plugin_run_context *run_ctx)
+                                    PluginCall run_ctx)
 {
     // A top area is the part of this island not covered by islands above it.
     // A bottom area is the same test against islands below it. These exposed
@@ -210,7 +206,7 @@ ClipperOperand exposed_island_shape(storage_handle *storage,
 ClipperOperand exposed_layer_shape(storage_handle *storage,
                                    const Layer &layer,
                                    const bool top_side,
-                                   const plugin_run_context *run_ctx)
+                                   PluginCall run_ctx)
 {
     // Each island computes its own exposed area against the island overlap
     // graph. The final union gives a layer-wide projection target, which lets a
@@ -230,7 +226,7 @@ ClipperOperand exposed_layer_shape(storage_handle *storage,
 
 ClipperOperand island_perimeter_shape(storage_handle *storage,
                                       const LayerIsland &island,
-                                      const plugin_run_context *run_ctx)
+                                      PluginCall run_ctx)
 {
     // Perimeter-owned area is what remains between the full island slice and
     // the strict free infill area. If perimeters consumed the whole island,
@@ -244,7 +240,7 @@ ClipperOperand island_perimeter_shape(storage_handle *storage,
 
 ClipperOperand layer_perimeter_shape(storage_handle *storage,
                                      const Layer &layer,
-                                     const plugin_run_context *run_ctx)
+                                     PluginCall run_ctx)
 {
     ClipperOperand perimeters = ClipperOperand::create_empty(storage);
     for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
@@ -287,7 +283,7 @@ ClipperOperand projected_top_shell_shape(storage_handle *storage,
                                          const Object &object,
                                          const uint32_t layer_idx,
                                          const RegionSettingsValue &settings,
-                                         const plugin_run_context *run_ctx)
+                                         PluginCall run_ctx)
 {
     // Build the area that would become unsupported from above if this layer
     // stayed sparse. We collect exposed areas from the upper layers requested
@@ -320,7 +316,7 @@ ClipperOperand projected_bottom_shell_shape(storage_handle *storage,
                                             const Object &object,
                                             const uint32_t layer_idx,
                                             const RegionSettingsValue &settings,
-                                            const plugin_run_context *run_ctx)
+                                            PluginCall run_ctx)
 {
     // Same idea as projected_top_shell(), but looking downward. Exposed bottom
     // areas from lower layers request solid material above them until the
@@ -354,7 +350,7 @@ ClipperOperand perimeter_stack_coverage_shape(storage_handle *storage,
                                               const uint32_t layer_idx,
                                               const bool top_side,
                                               const int32_t solid_over_perimeters,
-                                              const plugin_run_context *run_ctx)
+                                              PluginCall run_ctx)
 {
     // solid_over_perimeters prevents promoting a shell candidate when the whole
     // candidate is already backed by enough perimeter-owned material in the
@@ -395,7 +391,7 @@ ClipperOperand perimeter_stack_coverage_shape(storage_handle *storage,
 bool fully_covered_by(storage_handle *storage,
                       const ExPolygon &area,
                       const ClipperOperand &coverage,
-                      const plugin_run_context *run_ctx)
+                      PluginCall run_ctx)
 {
     // The exemption is all-or-nothing. Partial perimeter coverage is not enough
     // because the uncovered part still needs solid infill to carry the shell.
@@ -412,7 +408,7 @@ bool fully_covered_by(storage_handle *storage,
 StoredExPolygonCollection remove_fully_perimeter_covered_candidates(storage_handle *storage,
                                                                     const ExPolygonCollection &candidates,
                                                                     const ClipperOperand &perimeter_coverage,
-                                                                    const plugin_run_context *run_ctx)
+                                                                    PluginCall run_ctx)
 {
     // Keep only candidates that still need solid infill. Fully perimeter-backed
     // candidates stay sparse so solid_over_perimeters behaves like the legacy
@@ -435,7 +431,7 @@ StoredExPolygonCollection solid_candidates_for_direction(storage_handle *storage
                                                          const ClipperOperand &source,
                                                          const ClipperOperand &shell_zone,
                                                          const ClipperOperand &perimeter_coverage,
-                                                         const plugin_run_context *run_ctx)
+                                                         PluginCall run_ctx)
 {
     // A top/bottom shell request only affects the part of the current sparse
     // source area that overlaps the projected exposed zone. The perimeter stack
@@ -458,7 +454,7 @@ StoredExPolygonCollection solid_candidates_for_direction(storage_handle *storage
 StoredExPolygonCollection collect_processable_surfaces(storage_handle *storage,
                                                        const SurfaceCollection &surfaces,
                                                        const RegionSettingsClip &settings_clip,
-                                                       const plugin_run_context *run_ctx)
+                                                       PluginCall run_ctx)
 {
     // RegionSettings may split an island into multiple clips, each with a
     // different combination of shell settings. Source surfaces are therefore
@@ -479,7 +475,7 @@ StoredExPolygonCollection collect_processable_surfaces(storage_handle *storage,
 
 void append_unchanged_surfaces(StoredSurfaceCollection &out,
                                const SurfaceCollection &surfaces,
-                               const plugin_run_context *run_ctx)
+                               PluginCall run_ctx)
 {
     // Preserve bridge, already-solid, and non-internal surfaces exactly as they
     // arrived. This keeps the plugin composable with other surface-generation
@@ -500,7 +496,7 @@ void append_solid_and_sparse_results(StoredSurfaceCollection &out,
                                      StoredExPolygonCollection &&source,
                                      StoredExPolygonCollection &&top_solid,
                                      StoredExPolygonCollection &&bottom_solid,
-                                     const plugin_run_context *run_ctx)
+                                     PluginCall run_ctx)
 {
     // Top and bottom requests produce the same final surface type, so they are
     // unioned before rebuilding the residual sparse area. This guarantees that
@@ -529,7 +525,7 @@ void rebuild_region_island_surfaces(const run_ctx_surface_generation &ctx,
                                     const LayerIsland &island,
                                     const uint32_t layer_idx,
                                     const LayerRegionIsland &region_island,
-                                    const plugin_run_context *run_ctx)
+                                    PluginCall run_ctx)
 {
     assert(storage != nullptr);
     throw_if_cancelled(run_ctx);
@@ -621,7 +617,7 @@ void process_layer(const run_ctx_surface_generation &ctx,
                    storage_handle *storage,
                    const Object &object,
                    const uint32_t layer_idx,
-                   const plugin_run_context *run_ctx)
+                   PluginCall run_ctx)
 {
     // Each LayerRegionIsland owns a fill-surface collection for one island and
     // one compatible region set. Rebuilding them independently avoids creating
@@ -689,51 +685,30 @@ int32_t SolidShells::used_config_keys(raw_used_config_key *keys) const noexcept
     return int32_t(sizeof(k_used_config_keys) / sizeof(k_used_config_keys[0]));
 }
 
-const char *SolidShells::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> SolidShells::pipeline_setup(PluginCall call, pipeline_surface_generation_payload &payload) const
 {
-    return "Build solid shell surfaces: %u / %u layers";
-}
-
-void SolidShells::setup_run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    if (run_ctx == nullptr)
-        return;
-
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx != nullptr && ctx->object != nullptr) {
-        const Object object(ctx->object);
-        progress().add_max(object.layer_count());
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Build solid shell surfaces: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
     }
+    return progress;
 }
 
-void SolidShells::run_impl(const plugin_run_context *run_ctx) const
+void SolidShells::pipeline_run(PluginCall call, pipeline_surface_generation_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    if (run_ctx == nullptr)
-        return;
-
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    if (!validate_surface_prerequisites(run_ctx, object))
-        return;
-
-    // The helper handles cancellation, per-worker scratch storage, and progress
-    // accounting. Each worker owns a layer, so rebuilt surfaces are published
-    // into disjoint LayerRegionIsland objects.
-    parallel_for_storage_with_progress(
-        0,
-        object.layer_count(),
-        run_ctx,
-        &progress(),
-        [ctx, &object, run_ctx](const uint32_t layer_idx, storage_handle *scratch_storage) {
-            assert(scratch_storage != nullptr);
-            assert(ctx != nullptr);
-            process_layer(*ctx, scratch_storage, object, layer_idx, run_ctx);
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_surface_generation &ctx = payload.objects[index];
+        const Object object(ctx.object);
+        if (!validate_surface_prerequisites(worker, object))
+            return;
+        worker.parallel_for(0, object.layer_count(), [&](PluginCall layer_call, uint32_t layer_idx, storage_handle *scratch) {
+            process_layer(ctx, scratch, object, layer_idx, layer_call);
+            layer_call.throw_if_cancelled();
+            progress.increment();
         });
+    });
 }
 
 void register_solid_shells_plugin(orchestrator_handle *orch)

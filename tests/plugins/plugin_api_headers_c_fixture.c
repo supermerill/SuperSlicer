@@ -42,6 +42,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_wipetower.h"
@@ -58,6 +59,14 @@ _Static_assert(offsetof(plugin_vtable, api_version) == 4, "Table version offset"
 _Static_assert(offsetof(plugin_vtable, get_plugin_data) == 8, "Table getter offset");
 _Static_assert(offsetof(plugin_vtable, get_interface) < offsetof(plugin_vtable, setup), "Interface precedes legacy callbacks");
 _Static_assert(SLIC3R_PLUGIN_API_PIPELINE_INTERFACE == 63, "Pipeline interface ABI ID");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MAJOR == 1u && SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MINOR == 1u,
+               "Surface generation 1.1 adds a batched pipeline payload");
+_Static_assert(offsetof(pipeline_surface_generation_payload, count) == 0 &&
+               sizeof(((pipeline_surface_generation_payload *)0)->count) == sizeof(uint32_t),
+               "Surface generation payload starts with a 32-bit count");
+_Static_assert(_Generic(((pipeline_surface_generation_payload *)0)->objects,
+                        const run_ctx_surface_generation *: 1, default: 0),
+               "Surface generation payload borrows the legacy object records");
 _Static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR == 1u && SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR == 1u,
                "Post-slicing 1.1 adds a batched pipeline payload");
 _Static_assert(offsetof(pipeline_post_slicing_payload, count) == 0 &&

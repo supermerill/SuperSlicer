@@ -263,7 +263,7 @@ void Fixture::prepare()
     Plugin *plugin=Orchestrator::instance().get_plugin("surface.bridge_preparation");
     REQUIRE(plugin!=nullptr);
     // The fixture supplies the post-SolidShells snapshot; run only preparation.
-    Steps::StepSurfaceGeneration::run_step(Orchestrator::instance(),prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, Orchestrator::instance(), prepared.print);
 }
 void Fixture::internal(SurfaceType position)
 {
@@ -472,7 +472,7 @@ TEST_CASE("Prepared top bridges retain their metadata through top expansion and 
     Fixture fixture({{"internal_bridge_expansion","0"}});fixture.internal(stPosTop);fixture.prepare();
     const Surface expected=fixture.bridge();
     Active active({"surface.top_surface_expansion","surface.clean_infill_surfaces","surface.infill_region_compatibility_splitter","dense_infill.surface_marker"});
-    Steps::StepSurfaceGeneration::run_step(Orchestrator::instance(),fixture.prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, Orchestrator::instance(), fixture.prepared.print);
     const Surface &actual=fixture.bridge();CHECK(actual.surface_type==(stPosTop|stDensSolid|stModBridge));
     CHECK(actual.properties_equal(expected));CHECK(actual.bridge_angle==expected.bridge_angle);
     same_area(view(ExPolygons{actual.expolygon}),ExPolygons{expected.expolygon});
@@ -853,7 +853,7 @@ TEST_CASE("Uniform bridge margins use external perimeter width and preserve the 
         CHECK(sum*SCALING_FACTOR*SCALING_FACTOR==Approx(128.).margin(1e-6));
         const Surface expected=bridge;
         Active active({"surface.top_surface_expansion","surface.clean_infill_surfaces","surface.infill_region_compatibility_splitter","dense_infill.surface_marker"});
-        Steps::StepSurfaceGeneration::run_step(Orchestrator::instance(),fixture.prepared.print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, Orchestrator::instance(), fixture.prepared.print);
         same_area(view(ExPolygons{fixture.bridge().expolygon}),ExPolygons{expected.expolygon});
         CHECK(fixture.bridge().properties_equal(expected));CHECK(fixture.bridge().bridge_angle==expected.bridge_angle);
     }
@@ -1330,7 +1330,7 @@ TEST_CASE("Prepared bridge metadata survives all downstream surface passes","[pl
     const Surface expected=fixture.bridge();
     Active active({"surface.top_surface_expansion","surface.clean_infill_surfaces","surface.infill_region_compatibility_splitter",
         "dense_infill.surface_marker"});
-    Steps::StepSurfaceGeneration::run_step(Orchestrator::instance(),fixture.prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, Orchestrator::instance(), fixture.prepared.print);
     const Surface &actual=fixture.bridge();
     CHECK(actual.bridge_angle==expected.bridge_angle);
     CHECK(actual.priority==expected.priority);

@@ -308,7 +308,7 @@ std::vector<SmoothRoot> run_pipeline(std::initializer_list<std::pair<std::string
     Steps::StepGeneratePerimeter::clear(prepared.print);
     Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
-    Steps::StepSurfaceGeneration::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
     Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
     if (post_infill) {

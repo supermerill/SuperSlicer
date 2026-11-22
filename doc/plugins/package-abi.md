@@ -90,6 +90,11 @@ per-object records. Polyholes 1.0.2 uses that array in the pipeline runner.
 Legacy providers, including Python Polyholes, still receive one object per
 callback.
 
+`STEP_SURFACE_GENERATION` 1.1 adds a count and a borrowed array of the unchanged
+per-object records. DenseInfill 1.0.4 requires the surface-generation pipeline
+runner for its surface marker. The DenseInfill recipe modifier still uses legacy
+dispatch.
+
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The
 orchestrator 4.0 interface supplies versioned property registration and

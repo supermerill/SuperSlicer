@@ -153,10 +153,10 @@ StoredExPolygonCollection intersect(storage_handle *storage, const ExPolygonColl
 
 StoredExPolygonCollection expand_bridge(storage_handle *storage, const ExPolygonCollection &core,
     const ExPolygonCollection &domain, double angle, coord_t axial_margin, coord_t uniform_margin,
-    const plugin_run_context *ctx)
+    CancellationToken stop)
 {
-    if (uniform_margin<=0 || core.empty()) return axial_expand(storage,core,domain,angle,axial_margin,ctx);
-    throw_if_cancelled(ctx);
+    if (uniform_margin<=0 || core.empty()) return axial_expand(storage,core,domain,angle,axial_margin,stop);
+    stop.throw_if_cancelled();
     StoredExPolygonCollection allowed=domain.clone(storage);
     allowed.append_copy_from(core);
     allowed=unite(storage,allowed.readonly());
@@ -169,16 +169,16 @@ StoredExPolygonCollection expand_bridge(storage_handle *storage, const ExPolygon
     // Clipping an offset may leave a detached patch across a forbidden area.
     // Only components still meeting an original core may become bridge infill.
     for (const ExPolygon area : grown.readonly()) {
-        throw_if_cancelled(ctx);
+        stop.throw_if_cancelled();
         StoredExPolygonCollection single(storage);single.push_back(area);
         if (!intersect(storage,single.readonly(),core).empty()) connected.push_back(area);
     }
     connected=unite(storage,connected.readonly());
-    return axial_expand(storage,connected.readonly(),allowed.readonly(),angle,axial_margin,ctx);
+    return axial_expand(storage,connected.readonly(),allowed.readonly(),angle,axial_margin,stop);
 }
 
 StoredExPolygonCollection axial_expand(storage_handle *storage, const ExPolygonCollection &core,
-    const ExPolygonCollection &domain, double angle, coord_t margin, const plugin_run_context *ctx)
+    const ExPolygonCollection &domain, double angle, coord_t margin, CancellationToken stop)
 {
     if (margin<=0 || core.empty()) return core.clone(storage);
     StoredExPolygonCollection allowed=domain.clone(storage);
@@ -196,7 +196,7 @@ StoredExPolygonCollection axial_expand(storage_handle *storage, const ExPolygonC
     // Vertex levels fix edge ordering; only a margin/boundary crossing can
     // change which linear bound clips an extension inside one such band.
     for (size_t idx=1; idx<events.size(); ++idx) {
-        if ((idx&63u)==0) throw_if_cancelled(ctx);
+        if ((idx&63u)==0) stop.throw_if_cancelled();
         const double lo=events[idx-1], hi=events[idx], middle=(lo+hi)*.5;
         // Rotation can leave numerically zero-height bands between equal grid levels.
         if (hi-lo<1e-7) continue;

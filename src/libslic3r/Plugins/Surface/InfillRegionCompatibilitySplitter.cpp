@@ -30,7 +30,7 @@ prepares compatible region groups for the infill step.
 
 The normal execution flow is:
 
-    run_impl()
+    pipeline_setup() [count layers] -> pipeline_run() [joined object workers]
     `-- for every object layer and island:
         |-- snapshot the existing LayerRegionIslands
         |-- for every fill surface, select the settings relevant to its role
@@ -483,12 +483,17 @@ bool collect_region_island_groups(orchestrator_handle *orchestrator,
     return changed;
 }
 
+// Build a layer's split groups, checking for a stop before clearing any source group.
+void process_layer(orchestrator_handle *orchestrator, const run_ctx_surface_generation &ctx,
+                   storage_handle *storage, const Config &print_config, const Object &object,
+                   uint32_t layer_idx, PluginCall call);
+
 void process_layer(orchestrator_handle *orchestrator,
                    const run_ctx_surface_generation &ctx,
                    storage_handle *storage,
                    const Config &print_config,
                    const Object &object,
-                   const uint32_t layer_idx)
+                   const uint32_t layer_idx, PluginCall call)
 {
     const Layer layer = object.layer(layer_idx);
     for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
@@ -506,6 +511,7 @@ void process_layer(orchestrator_handle *orchestrator,
         bool changed = false;
         for (const LayerRegionIsland &region_island : region_islands)
             changed = collect_region_island_groups(orchestrator, ctx, storage, print_config, region_island, groups) || changed;
+        call.throw_if_cancelled();
         // The common already-compatible case keeps its original collections.
         if (changed)
             publish_split_groups(ctx, island, region_islands, groups);
@@ -559,37 +565,29 @@ int32_t InfillRegionCompatibilitySplitter::used_config_keys(raw_used_config_key 
     return int32_t(sizeof(k_used_config_keys) / sizeof(k_used_config_keys[0]));
 }
 
-const char *InfillRegionCompatibilitySplitter::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> InfillRegionCompatibilitySplitter::pipeline_setup(PluginCall call, pipeline_surface_generation_payload &payload) const
 {
-    return "Split infill surface regions: %u / %u layers";
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Split infill surface regions: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
+    }
+    return progress;
 }
 
-void InfillRegionCompatibilitySplitter::setup_run_impl(const plugin_run_context *run_ctx) const
+void InfillRegionCompatibilitySplitter::pipeline_run(PluginCall call, pipeline_surface_generation_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx != nullptr && ctx->object != nullptr) {
-        const Object object(ctx->object);
-        progress().add_max(object.layer_count());
-    }
-}
-
-void InfillRegionCompatibilitySplitter::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || ctx->print == nullptr ||
-        run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    const Print print(ctx->print);
-    const Config print_config = print.config();
-    for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
-        process_layer(m_orchestrator, *ctx, run_ctx->plugin_storage, print_config, object, layer_idx);
-        progress().increment();
-    }
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_surface_generation &ctx = payload.objects[index];
+        const Object object(ctx.object);
+        const Config print_config = Print(ctx.print).config();
+        for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
+            worker.throw_if_cancelled();
+            process_layer(m_orchestrator, ctx, worker.storage(), print_config, object, layer_idx, worker);
+            progress.increment();
+        }
+    });
 }
 
 void register_infill_region_compatibility_splitter_plugin(orchestrator_handle *orch)

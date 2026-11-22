@@ -125,7 +125,7 @@ inline void prefix(Print &print)
     Steps::StepPostPerimeterGeneration::prepare(print);
     Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, host, print);
     Steps::StepSurfaceGeneration::prepare(print);
-    Steps::StepSurfaceGeneration::run_step(host, print);
+    Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, host, print);
     Steps::StepPrepareInfill::prepare(print);
     Steps::StepPrepareInfill::run_step(host, print);
     Steps::StepGroupInfillRegions::prepare(print);

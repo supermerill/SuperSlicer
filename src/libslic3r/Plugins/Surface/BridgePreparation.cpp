@@ -26,7 +26,7 @@
 
    Representative direct calls, with external/internal branches shown separately:
 
-       Preparation::run_impl()
+       Preparation::pipeline_run() -> prepare_object() [one joined worker per object]
            |-- prepare_island()
            |   |-- lower_sparse() [eligible lower sparse/void, by owning region]
            |   |-- internal_candidates() [reserve first solid covers, including top]
@@ -41,14 +41,15 @@
            `-- set_region_island_fill_surfaces() [host callback, one collection at a time]
 
    Recipe::run_impl() sets the direction and requests separate rows. It runs as
-   an infill-recipe modifier, not as a call from Preparation::run_impl(). The infill
+   an infill-recipe modifier, not as a call from the surface pass. The infill
    generator calls validate_recipe() after every modifier has run, so a later
    modifier cannot silently replace the prepared direction or parallel rows.
 
-   Input surfaces stay unchanged while output collections are built in plugin
-   storage. They are checked before replacement, but each collection is replaced
-   through a separate host call, not one object-wide exchange. One object run is
-   sequential; the host may run different objects in parallel.
+   Input surfaces stay unchanged while each worker builds output collections in
+   its scratch storage. They are checked before replacement, but each collection
+   is replaced through a separate host call, not one object-wide exchange.
+   Layers of one object run sequentially; pipeline_run() processes different
+   objects in parallel.
 */
 #include "BridgePreparation.hpp"
 #include "BridgeGeometry.hpp"
@@ -64,6 +65,7 @@
 #include <boost/geometry/index/rtree.hpp>
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
 #include "libslic3r/Api/plugin/cpp/BridgeDetectorViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/BridgeProperties.hpp"
 
@@ -118,7 +120,7 @@ struct InternalCandidate { size_t piece; StoredExPolygonCollection core; };
 // input surfaces. Throw if region ownership or the resulting area partition is invalid.
 void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation &ctx, storage_handle *storage,
     const LayerIsland &island, uint32_t layer_idx, uint32_t island_idx,
-    std::vector<Destination> &outputs, const plugin_run_context *run_ctx);
+    std::vector<Destination> &outputs, PluginCall run_ctx);
 // Return a printing direction in [0, PI) radians and report whether bridge_angle
 // supplied an enabled user override. Otherwise detect it from scaled core/lower
 // geometry. If detection fails, external bridges follow their layer's fill
@@ -127,7 +129,7 @@ void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation 
 // Missing flow or an invalid direction throws.
 double direction(orchestrator_handle *orch, const Config &print_config, const LayerRegion &region,
     const ExPolygonCollection &core, const ExPolygonCollection &lower, uint32_t layer_idx, bool &from_user,
-    const Config &fallback, uint32_t fallback_layer, const plugin_run_context *run_ctx, bool external);
+    const Config &fallback, uint32_t fallback_layer, PluginCall run_ctx, bool external);
 // Copy the source surface's data onto the extended area, store its chosen angle
 // and mark it with BridgeSurfaceInfo. A failed angle write throws before replacement.
 void append_prepared(const run_ctx_surface_generation &ctx, Destination &destination, const Piece &source,
@@ -136,7 +138,7 @@ void append_prepared(const run_ctx_surface_generation &ctx, Destination &destina
 // member must match the group's representative, not just its immediate neighbor.
 std::vector<std::vector<size_t>> make_groups(storage_handle *storage,const std::vector<Candidate> &candidates,
     const std::vector<Piece> &pieces,const ExPolygonCollection &lower,const ExPolygonCollection &internal_cores,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx);
 // Find wide enough first solid covers before either bridge family claims anchors.
 // Their cores must not become receivers for neighboring external bridges.
 std::vector<InternalCandidate> internal_candidates(storage_handle *storage,const std::vector<Piece> &pieces,const ExPolygonCollection &sparse);
@@ -149,12 +151,12 @@ void prepare_internal(orchestrator_handle *orch,const run_ctx_surface_generation
     const LayerIsland &island,uint32_t layer_idx,uint32_t island_idx,const std::vector<Piece> &pieces,
     const std::vector<InternalCandidate> &candidates,const ExPolygonCollection &sparse,const ExPolygonCollection &lower,size_t first_destination,
     std::vector<Destination> &outputs,std::map<const layer_region_handle *,StoredExPolygonCollection> &claimed,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx);
 
-class Preparation final : public PluginBase {
+class Preparation final : public PluginPipeline<pipeline_surface_generation_payload, EmptySession> {
 public:
     // Bind this process-held provider to the loader's long-lived host.
-    explicit Preparation(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit Preparation(orchestrator_handle *orch) : PluginPipeline(orch) {}
 private:
     // Give activation and diagnostics a stable surface-provider id.
     const char *id_impl() const noexcept override { return "surface.bridge_preparation"; }
@@ -180,10 +182,14 @@ private:
     }
     // Register the uniform margin beside the existing infill anchor controls.
     void inilialize_impl(storage_handle *) const override;
-    // Build and validate private object outputs, then replace their surface collections.
+    // Start a session with no shared worker state.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, pipeline_surface_generation_payload &) const override;
+    // Prepare disjoint objects in joined, bound workers.
+    void pipeline_run(PluginCall call, pipeline_surface_generation_payload &payload, EmptySession &) const override;
+    // Build private outputs in worker scratch, then move the surfaces to their host groups.
     // Missing capabilities, geometry errors and the final cancellation check precede
     // replacement. Each host call publishes one collection; there is no object-wide rollback.
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    void prepare_object(PluginCall call, const run_ctx_surface_generation &context, storage_handle *scratch) const;
 };
 
 class Recipe final : public PluginBase {
@@ -229,10 +235,22 @@ void Preparation::inilialize_impl(storage_handle *) const
         "end_line\n",1);
 }
 
-void Preparation::run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<EmptySession> Preparation::pipeline_setup(PluginCall, pipeline_surface_generation_payload &) const
 {
-    const run_ctx_surface_generation *ctx=plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx==nullptr || ctx->object==nullptr || ctx->append_surface_like==nullptr || ctx->set_region_island_fill_surfaces==nullptr)
+    return std::make_unique<EmptySession>();
+}
+
+void Preparation::pipeline_run(PluginCall call, pipeline_surface_generation_payload &payload, EmptySession &) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *scratch) {
+        prepare_object(worker, payload.objects[index], scratch);
+    });
+}
+
+void Preparation::prepare_object(PluginCall run_ctx, const run_ctx_surface_generation &context, storage_handle *scratch) const
+{
+    const run_ctx_surface_generation *ctx=&context;
+    if (ctx->object==nullptr || ctx->append_surface_like==nullptr || ctx->set_region_island_fill_surfaces==nullptr)
         throw std::runtime_error("Bridge preparation requires the surface publication capabilities.");
     const Object object(ctx->object);
     std::vector<Destination> outputs;
@@ -241,7 +259,7 @@ void Preparation::run_impl(const plugin_run_context *run_ctx) const
         for (uint32_t island_idx=0; island_idx<layer.island_count(); ++island_idx) {
             throw_if_cancelled(run_ctx);
             try {
-                prepare_island(m_orchestrator,*ctx,run_ctx->plugin_storage,layer.island(island_idx),layer_idx,island_idx,outputs,run_ctx);
+                prepare_island(m_orchestrator,*ctx,scratch,layer.island(island_idx),layer_idx,island_idx,outputs,run_ctx);
             } catch (const PluginCancelled &) {
                 throw;
             } catch (const std::exception &error) {
@@ -261,7 +279,7 @@ void Preparation::run_impl(const plugin_run_context *run_ctx) const
 
 void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation &ctx, storage_handle *storage,
     const LayerIsland &island, uint32_t layer_idx, uint32_t island_idx,
-    std::vector<Destination> &outputs, const plugin_run_context *run_ctx)
+    std::vector<Destination> &outputs, PluginCall run_ctx)
 {
     bool has_bridges=false;
     for (uint32_t idx=0; idx<island.region_island_count(); ++idx)
@@ -362,7 +380,7 @@ void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation 
         domain.append_copy_from(core.readonly());
         domain=unite(storage,domain.readonly());
         StoredExPolygonCollection expanded=expand_bridge(storage,core.readonly(),domain.readonly(),candidate.angle,
-            candidate.margins.axial,candidate.margins.uniform,run_ctx);
+            candidate.margins.axial,candidate.margins.uniform,CancellationToken(run_ctx));
         StoredExPolygonCollection added=subtract(storage,expanded.readonly(),core.readonly());
         // Do not store a second polygon in the bridge property. Added anchors must
         // lie above lower slices, so subtracting those slices recovers the original area.
@@ -435,7 +453,7 @@ void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation 
 
 std::vector<std::vector<size_t>> make_groups(storage_handle *storage,const std::vector<Candidate> &candidates,
     const std::vector<Piece> &pieces,const ExPolygonCollection &lower,const ExPolygonCollection &internal_cores,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     namespace bg=boost::geometry;
     namespace bgi=boost::geometry::index;
@@ -509,9 +527,9 @@ std::vector<std::vector<size_t>> make_groups(storage_handle *storage,const std::
             if (available!=receivers.end()) domain.append_copy_from(available->second.readonly());
             domain=unite(storage,domain.readonly());
             StoredExPolygonCollection left=expand_bridge(storage,candidates[first].core.readonly(),domain.readonly(),candidates[first].angle,
-                candidates[first].margins.axial,candidates[first].margins.uniform,run_ctx);
+                candidates[first].margins.axial,candidates[first].margins.uniform,CancellationToken(run_ctx));
             StoredExPolygonCollection right=expand_bridge(storage,candidates[second].core.readonly(),domain.readonly(),candidates[second].angle,
-                candidates[second].margins.axial,candidates[second].margins.uniform,run_ctx);
+                candidates[second].margins.axial,candidates[second].margins.uniform,CancellationToken(run_ctx));
             StoredExPolygonCollection overlap=intersect(storage,left.readonly(),right.readonly());
             connected=!overlap.empty();
         }
@@ -529,7 +547,7 @@ std::vector<std::vector<size_t>> make_groups(storage_handle *storage,const std::
 
 double direction(orchestrator_handle *orch, const Config &print_config, const LayerRegion &region,
     const ExPolygonCollection &core, const ExPolygonCollection &lower, uint32_t layer_idx, bool &from_user,
-    const Config &fallback,uint32_t fallback_layer,const plugin_run_context *run_ctx,bool external)
+    const Config &fallback,uint32_t fallback_layer,PluginCall run_ctx,bool external)
 {
     const Config config=region.print_region().config();
     const ConfigOption override_angle=config.get("bridge_angle");
@@ -557,7 +575,7 @@ double direction(orchestrator_handle *orch, const Config &print_config, const La
             angle=(base+fallback.get("fill_angle_increment").get_float()*fallback_layer+cross+turn)*PI/180.;
             angle=std::fmod(angle,PI);if (angle<0.) angle+=PI;
             if (external)
-                report_warning(run_ctx,("Layer "+std::to_string(layer_idx+1)+": no bridge direction could be detected; "
+                run_ctx.warning(("Layer "+std::to_string(layer_idx+1)+": no bridge direction could be detected; "
                     "the bridge follows the fill direction of its layer.").c_str());
         }
     }
@@ -637,7 +655,7 @@ void prepare_internal(orchestrator_handle *orch,const run_ctx_surface_generation
     const LayerIsland &island,uint32_t layer_idx,uint32_t island_idx,const std::vector<Piece> &pieces,
     const std::vector<InternalCandidate> &candidates,const ExPolygonCollection &sparse,const ExPolygonCollection &lower,size_t first_destination,
     std::vector<Destination> &outputs,std::map<const layer_region_handle *,StoredExPolygonCollection> &claimed,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     StoredExPolygonCollection full=subtract(storage,lower,sparse);
     for (const InternalCandidate &candidate : candidates) {
@@ -675,7 +693,7 @@ void prepare_internal(orchestrator_handle *orch,const run_ctx_surface_generation
         std::map<const layer_region_handle *,StoredExPolygonCollection>::iterator reserved=claimed.find(piece.region.handle());
         if (reserved!=claimed.end()) receivers=subtract(storage,receivers.readonly(),reserved->second.readonly());
         receivers.append_copy_from(candidate.core.readonly());receivers=unite(storage,receivers.readonly());
-        StoredExPolygonCollection expanded=expand_bridge(storage,candidate.core.readonly(),receivers.readonly(),angle,extension ? scale_i(reach) : 0,0,run_ctx);
+        StoredExPolygonCollection expanded=expand_bridge(storage,candidate.core.readonly(),receivers.readonly(),angle,extension ? scale_i(reach) : 0,0,CancellationToken(run_ctx));
         if (reserved==claimed.end()) claimed.emplace(piece.region.handle(),expanded.readonly().clone(storage));
         else reserved->second.append_copy_from(expanded.readonly());
         const extruder_index_t tool=layer_region_get_role_extruder(piece.region.handle(),RAW_EXTRUSION_ROLE_SOLID_INFILL);

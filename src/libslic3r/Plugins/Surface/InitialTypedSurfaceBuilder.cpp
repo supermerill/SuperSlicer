@@ -27,7 +27,7 @@ exclusive provider selected for the initial surface-generation group.
 
 The normal execution flow is:
 
-    run_impl()
+    pipeline_setup() [count layers] -> pipeline_run() [joined object workers]
     `-- for every object layer and island:
         |-- group the island's regions by their resolved infill extruder
         |-- restrict the fill area to each extruder group when necessary
@@ -359,40 +359,31 @@ int32_t InitialTypedSurfaceBuilder::used_config_keys(raw_used_config_key *keys) 
     return int32_t(std::size(k_used_config_keys));
 }
 
-const char *InitialTypedSurfaceBuilder::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> InitialTypedSurfaceBuilder::pipeline_setup(PluginCall call, pipeline_surface_generation_payload &payload) const
 {
-    return "Build initial typed surfaces: %u / %u layers";
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Build initial typed surfaces: %u / %u layers");
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        call.throw_if_cancelled();
+        progress->add_max(Object(payload.objects[index].object).layer_count());
+    }
+    return progress;
 }
 
-void InitialTypedSurfaceBuilder::setup_run_impl(const plugin_run_context *run_ctx) const
+void InitialTypedSurfaceBuilder::pipeline_run(PluginCall call, pipeline_surface_generation_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx != nullptr && ctx->object != nullptr) {
-        const Object object(ctx->object);
-        progress().add_max(object.layer_count());
-    }
-}
-
-void InitialTypedSurfaceBuilder::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_surface_generation *ctx = plugin_ctx_as_surface_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    const bool bridges = bottoms_are_bridges(object);
-    for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
-
-        const Layer layer = object.layer(layer_idx);
-        const bool is_first_layer = layer_idx == 0;
-        for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx)
-            build_island_surfaces(*ctx, run_ctx->plugin_storage, object, layer.island(island_idx), is_first_layer, bridges);
-
-        progress().increment();
-    }
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        const run_ctx_surface_generation &ctx = payload.objects[index];
+        const Object object(ctx.object);
+        const bool bridges = bottoms_are_bridges(object);
+        for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
+            worker.throw_if_cancelled();
+            const Layer layer = object.layer(layer_idx);
+            for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx)
+                build_island_surfaces(ctx, worker.storage(), object, layer.island(island_idx), layer_idx == 0, bridges);
+            progress.increment();
+        }
+    });
 }
 
 void register_initial_typed_surface_builder_plugin(orchestrator_handle *orch)

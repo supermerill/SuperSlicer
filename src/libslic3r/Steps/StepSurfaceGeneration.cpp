@@ -14,10 +14,16 @@
 //
 // Surface-generation step: splits the fillable area of each island into typed fill surfaces. Surface
 // plugins build temporary SurfaceCollections with the host callbacks below, then publish them into a
-// LayerRegionIsland; after all plugins ran, empty region islands are removed and the result is checked
-// (no overlap, exact coverage of the island infill areas). Callbacks cross the C ABI: the publishing one
-// only moves vectors (noexcept), the appending one contains any failure through
-// Detail::contain_callback_failure().
+// LayerRegionIsland. After each plugin returns, the host removes empty groups
+// before it marks that plugin complete. The pipeline runner borrows an array of
+// object records; the legacy runner calls each object separately. Validation
+// checks overlap and coverage of the finished fill areas. The publishing callback
+// only moves vectors (noexcept). The appending callback contains any failure through
+// Detail::contain_callback_failure() using the execution bound to the calling thread.
+//
+// run_step()
+//     `-- run_pipeline_plugin() or run_object_step_plugin()
+//         `-- remove_empty_region_islands() -> complete_plugin()
 
 #include "StepSurfaceGeneration.hpp"
 
@@ -286,6 +292,20 @@ void run_step(Orchestrator &orchestrator, Print &print)
     for (Plugin *plugin : plugins) {
         if (plugin == nullptr)
             continue;
+
+        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
+            std::vector<run_ctx_surface_generation> objects;
+            objects.reserve(print.objects().size());
+            for (const PrintObject &object : print.objects())
+                objects.push_back({reinterpret_cast<const print_handle *>(&print),
+                                   reinterpret_cast<const object_handle *>(&object),
+                                   &set_region_island_fill_surfaces_callback,
+                                   &append_surface_like_callback});
+            pipeline_surface_generation_payload payload{uint32_t(objects.size()), objects.data()};
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_SURFACE_GENERATION, *plugin, *table,
+                                        &payload, [&] { remove_empty_region_islands(print); });
+            continue;
+        }
 
         Detail::run_object_step_plugin(
             orchestrator,

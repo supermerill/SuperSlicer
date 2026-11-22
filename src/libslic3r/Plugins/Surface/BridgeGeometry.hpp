@@ -23,7 +23,7 @@
    comparison order, so reordering input contours does not change bridge grouping.
 */
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 namespace slic3r_api { namespace BridgeGeometry {
 // Return a normalized union in storage, or an owned empty collection for empty input.
 StoredExPolygonCollection unite(storage_handle *storage, const ExPolygonCollection &areas);
@@ -34,15 +34,15 @@ StoredExPolygonCollection intersect(storage_handle *storage, const ExPolygonColl
 // Extend the ends of each cross-section through core by margin, within domain
 // union core. Do not cross holes or add rows beside core; margin <= 0 returns a copy.
 // Malformed scanlines or more than one million temporary sweep pieces throw.
-// Geometry/allocation failures and cancellation through the borrowed context propagate.
+// Geometry/allocation failures and cancellation through stop propagate.
 StoredExPolygonCollection axial_expand(storage_handle *storage, const ExPolygonCollection &core,
-    const ExPolygonCollection &domain, double angle, coord_t margin, const plugin_run_context *ctx = nullptr);
+    const ExPolygonCollection &domain, double angle, coord_t margin, CancellationToken stop = {});
 // Add a round uniform margin within domain, retaining only components meeting core,
 // then extend their ends axially. Zero uniform margin preserves axial_expand().
 // Inputs are borrowed; results use storage. Geometry failures and cancellation propagate.
 StoredExPolygonCollection expand_bridge(storage_handle *storage, const ExPolygonCollection &core,
     const ExPolygonCollection &domain, double angle, coord_t axial_margin, coord_t uniform_margin,
-    const plugin_run_context *ctx = nullptr);
+    CancellationToken stop = {});
 // Hash coordinates independently of contour start and collection order; winding
 // and the actual coordinates remain part of the key.
 uint64_t geometry_key(const ExPolygonCollection &areas);
