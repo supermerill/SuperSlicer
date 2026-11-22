@@ -33,6 +33,7 @@ The normal execution flow is:
     |-- enlarge the lower-layer coverage according to the overhang threshold
     |   or the external-perimeter width
     |-- subtract that coverage from the current island slice
+    |-- open the result to drop the residues of slopes at the threshold
     |-- union the unsupported area with the island's existing demand
     `-- PluginCallProgress -> count completed and skipped islands; publish whole-percent changes
 
@@ -42,6 +43,14 @@ are enabled. Enforced-support layers are processed even when automatic support
 is disabled. The configured overhang threshold determines the horizontal
 allowance when it is valid; otherwise, half the smallest external-perimeter
 width of the island is used.
+
+A slope barely flatter than the threshold leaves, on each layer, a strip of
+demand a few micrometres wide along the wall. Such a strip cannot be printed,
+but the support generator would still grow it into whole support cells. The
+threshold allowance is therefore computed one degree steeper, which widens
+every strip by dgap, the difference between both allowances; an opening by
+dgap then removes the strips narrower than dgap at the configured angle and
+keeps the others, widened by dgap.
 
 The calculation is performed independently for each layer island. The result
 is limited to the current island slice and stored in the island's support
@@ -243,11 +252,24 @@ void process_object(PluginCall call, const Object &object, storage_handle *stora
             }
 
             ClipperOperand lower_support = clipper(lower_slices);
-            const coord_t offset = lower_layer_offset(object_config, lower_layer, island, layer_idx);
+            coord_t offset = lower_layer_offset(object_config, lower_layer, island, layer_idx);
+            // The allowance one degree steeper widens every strip by dgap; the opening below removes the narrower ones.
+            coord_t dgap = 0;
+            if (!enforced_layer && object_config.support_material_threshold > 0) {
+                const coord_t steeper = Common::overhang_margin(object_config.support_material_threshold + 1,
+                    lower_layer.height(), island_external_perimeter_width(island), true);
+                if (steeper < offset) {
+                    dgap = offset - steeper;
+                    offset = steeper;
+                }
+            }
             if (offset > 0)
                 lower_support = clipper_offset(lower_support, double(offset));
 
             ClipperOperand unsupported = clipper_diff_with_safety_offset(clipper(island.slice()), lower_support);
+            // Remove thin strips before merging, so existing demand is not filtered.
+            if (dgap > 0 && !unsupported.empty())
+                unsupported = clipper_offset2(unsupported, -double(dgap), double(dgap), CLIPPER_JOIN_MITER, 3.);
             add_to_demand(call, island, storage, unsupported);
             progress.increment();
         }
