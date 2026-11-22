@@ -33,7 +33,7 @@ Standard layer-height generation
 ================================
 
 This plugin provides the default implementation of STEP_LAYER_HEIGHT. The
-host runs it once for each printable Object. It does not create Layer objects
+host starts one session per Print and schedules one job per object. The plugin does not create Layer objects
 itself; it computes the object-local layer profile and publishes it through
 the step context so STEP_SLICING can create the layers afterwards.
 
@@ -51,23 +51,29 @@ same ones as the host slicing parameters, and aligned to `z_step`. An
 enforced list of layer Z positions supplied by the host has priority over
 configuration ranges and is forwarded directly to the context callback.
 
-The normal call flow is:
+Registration gives the host a provider instance and its table. It does not
+start a session:
 
     register_standard_layer_height_generator_plugin()
-    `-- StandardLayerHeightGenerator::instance()
-        `-- orchestrator_register_plugin()
-            `-- StandardLayerHeightGenerator::run_impl()
-                |-- read the layer-height context for one Object
-                |-- enforced Z positions?
-                |   `-- set_layer_height_profile() with the host-provided list
-                `-- otherwise
-                    |-- make_layer_height_slicing_parameters()
-                    |   `-- resolve nozzle, support, and object limits
-                    |-- layer_height_profile_from_ranges()
-                    |   `-- trim, fill, and compact configured ranges
-                    |-- layer_descriptors_from_height_profile()
-                    |   `-- interpolate and emit explicit [z, height] pairs
-                    `-- set_layer_height_profile() for STEP_SLICING
+    |-- StandardLayerHeightGenerator::instance() [provide the shared instance]
+    `-- orchestrator_register_plugin() [publish its table]
+
+For each Print, the host calls:
+
+    pipeline_setup() [create a session with no shared work state]
+    pipeline_run()
+    `-- generate_profile() [one job per object; join before returning]
+        |-- read the layer-height context for one object
+        |-- enforced Z positions?
+        |   `-- set_layer_height_profile() with the host-provided list
+        `-- otherwise
+            |-- make_layer_height_slicing_parameters()
+            |   `-- resolve nozzle, support, and object limits
+            |-- layer_height_profile_from_ranges()
+            |   `-- trim, fill, and compact configured ranges
+            |-- layer_descriptors_from_height_profile()
+            |   `-- interpolate and emit explicit [z, height] pairs
+            `-- set_layer_height_profile() for STEP_SLICING
 
 The profile is intentionally object-local. Raft layers are handled outside
 this object layer plan, so they do not alter the first object layer height or
@@ -297,7 +303,7 @@ LayerHeightSlicingParameters make_layer_height_slicing_parameters(Print print, O
 
 std::vector<coord_t> layer_descriptors_from_height_profile(const LayerHeightSlicingParameters &slicing_params,
                                                            const std::vector<coord_t> &layer_height_profile,
-                                                           const plugin_run_context *run_ctx)
+                                                           PluginCall run_ctx)
 {
     // Expand the compact [z, height] profile produced by this plugin into the
     // explicit [layer_top_z, layer_height] pairs consumed by STEP_SLICING. This
@@ -360,7 +366,7 @@ std::vector<coord_t> layer_descriptors_from_height_profile(const LayerHeightSlic
 std::vector<coord_t> layer_height_profile_from_ranges(Print print,
                                                       Object object,
                                                       LayerConfigRanges layer_config_ranges,
-                                                      const plugin_run_context *run_ctx) {
+                                                      PluginCall run_ctx) {
     throw_if_cancelled(run_ctx);
     LayerHeightSlicingParameters slicing_params = make_layer_height_slicing_parameters(print, object);
 
@@ -443,21 +449,25 @@ std::vector<coord_t> layer_height_profile_from_ranges(Print print,
     return layer_height_profile;
 }
 
-void StandardLayerHeightGenerator::run_impl(const plugin_run_context *run_ctx) const {
-    throw_if_cancelled(run_ctx);
-    // STEP_LAYER_HEIGHT is object-local. The host passes one Object and a setter
-    // callback; the plugin either forwards enforced Z values or computes the
-    // normal profile from config ranges.
-    if (plugin_ctx_as_layer_height_generation(run_ctx) == nullptr)
-        return;
-    const run_ctx_layer_height_generation &ctx = *plugin_ctx_as_layer_height_generation(run_ctx);
+std::unique_ptr<EmptySession> StandardLayerHeightGenerator::pipeline_setup(PluginCall, pipeline_layer_height_payload &) const
+{
+    return std::make_unique<EmptySession>();
+}
+
+void StandardLayerHeightGenerator::pipeline_run(PluginCall call, pipeline_layer_height_payload &payload, EmptySession &) const
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        generate_profile(worker, payload.objects[index]);
+    });
+}
+
+void StandardLayerHeightGenerator::generate_profile(PluginCall run_ctx, const run_ctx_layer_height_generation &ctx) const
+{
     if (ctx.print == nullptr || ctx.object == nullptr || ctx.set_layer_height_profile == nullptr)
         return;
 
     Print print(ctx.print);
     Object object(ctx.object);
-    storage_handle *storage = run_ctx->plugin_storage;
-    (void)storage;
 
     if (ctx.enforce_layer_zs != nullptr && ctx.enforce_layer_zs_size > 0) {
         // Host-enforced layer Zs take precedence over config ranges.

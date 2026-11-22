@@ -192,7 +192,7 @@ void run_until_post_slicing(Model &model, Print &print, const DynamicPrintConfig
 
     ScopedActivePlugins active({STANDARD_LAYER_HEIGHT_GENERATOR, SLICE_VOLUME, BRIDGE_DETECTOR, OVERHANG_SLOPE_FILL});
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
     Steps::StepSlicing::run_step(orchestrator, print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
 }

@@ -28,8 +28,8 @@
    resolve nozzle limits before integer z-step rounding; the plugin owns its
    temporary plan and publishes descriptors through the borrowed host context.
 
-       setup_run_impl(): retain scan progress for the borrowed object
-       run_impl()
+       pipeline_setup(): count volumes across the borrowed objects
+       pipeline_run() [joined object workers]
            |-- inspect flat surfaces and retain qualifying Z anchors
            |-- min_layer_height_from_nozzle() / max_layer_height_from_nozzle()
            `-- fit and publish the explicit layer plan
@@ -72,6 +72,16 @@ struct FlatSurface
     coord_t z = 0;
     double area = 0.0;
 };
+
+// Read the object's region and print settings to find the nozzles it uses.
+std::set<extruder_index_t> object_extruders(Print print, Object object, PluginCall run_ctx);
+// Resolve this object's layer limits and first layer before generating the plan.
+LayerHeightSlicingParameters make_layer_height_slicing_parameters(Print print, Object object, coord_t max_z,
+                                                                   PluginCall run_ctx);
+// Accumulate horizontal face areas by height from one borrowed mesh.
+void collect_flat_surfaces_from_volume(const Volume &volume, c_matrix4d object_transform,
+                                       const LayerHeightSlicingParameters &params,
+                                       std::map<coord_t, double> &area_by_z, PluginCall run_ctx);
 
 coord_t check_z_step(coord_t val, coord_t z_step)
 {
@@ -117,7 +127,7 @@ void insert_config_extruder_idx(std::set<extruder_index_t> &extruders,
 
 std::set<extruder_index_t> object_extruders(Print print,
                                     Object object,
-                                    const plugin_run_context *run_ctx)
+                                    PluginCall run_ctx)
 {
     // Layer height limits are constrained by every extruder that may print this
     // object. Scan all print regions and collect the extruders used by
@@ -188,7 +198,7 @@ LayerHeightSlicingParameters make_layer_height_slicing_parameters(
     Print print,
     Object object,
     coord_t max_z,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     // Reconstruct the layer-height constraints normally owned by the host:
     // default height, first-layer behavior, object print height, z_step and the
@@ -331,7 +341,7 @@ void collect_flat_surfaces_from_volume(const Volume &volume,
                                        c_matrix4d object_transform,
                                        const LayerHeightSlicingParameters &params,
                                        std::map<coord_t, double> &area_by_z,
-                                       const plugin_run_context *run_ctx)
+                                       PluginCall run_ctx)
 {
     // Only model-part volumes define printable geometry. Modifier volumes and
     // support-enforcer/blocker volumes may also contain horizontal triangles,
@@ -381,8 +391,8 @@ void collect_flat_surfaces_from_volume(const Volume &volume,
 std::vector<FlatSurface> collect_flat_surfaces(Object object,
                                                const LayerHeightSlicingParameters &params,
                                                double min_flat_area,
-                                               PluginProgress &progress,
-                                               const plugin_run_context *run_ctx)
+                                               PluginCallProgress &progress,
+                                               PluginCall run_ctx)
 {
     std::map<coord_t, double> area_by_z;
     const c_matrix4d object_transform = object.transform_centered();
@@ -450,7 +460,7 @@ bool interval_can_be_layered(coord_t lo, coord_t hi, const LayerHeightSlicingPar
 
 bool anchors_can_be_layered(const std::vector<coord_t> &anchors,
                             const LayerHeightSlicingParameters &params,
-                            const plugin_run_context *run_ctx)
+                            PluginCall run_ctx)
 {
     // Anchors are accepted only if every consecutive interval can later be
     // expanded into real layer boundaries.
@@ -465,7 +475,7 @@ bool anchors_can_be_layered(const std::vector<coord_t> &anchors,
 
 std::vector<coord_t> select_flat_surface_anchors(const std::vector<FlatSurface> &flat_surfaces,
                                                  const LayerHeightSlicingParameters &params,
-                                                 const plugin_run_context *run_ctx)
+                                                 PluginCall run_ctx)
 {
     // Start with anchors that are always required: bed, object top, and
     // optionally the fixed first object layer. Candidate flat surfaces are then
@@ -502,7 +512,7 @@ void append_interval_layers(std::vector<coord_t> &boundaries,
                             coord_t lo,
                             coord_t hi,
                             const LayerHeightSlicingParameters &params,
-                            const plugin_run_context *run_ctx)
+                            PluginCall run_ctx)
 {
     // Expand one anchor-to-anchor interval into concrete layer boundaries. The
     // generated heights are as close as possible to the preferred layer height,
@@ -557,7 +567,7 @@ void append_interval_layers(std::vector<coord_t> &boundaries,
 
 std::vector<coord_t> make_layer_boundaries(const std::vector<coord_t> &anchors,
                                            const LayerHeightSlicingParameters &params,
-                                           const plugin_run_context *run_ctx)
+                                           PluginCall run_ctx)
 {
     // Convert mandatory anchors into the full sorted list of layer boundary Zs.
     // Each interval is independent, so every selected flat surface remains an
@@ -575,7 +585,7 @@ std::vector<coord_t> make_layer_boundaries(const std::vector<coord_t> &anchors,
 
 std::vector<coord_t> layer_descriptors_from_boundaries(const std::vector<coord_t> &boundaries,
                                                        const LayerHeightSlicingParameters &params,
-                                                       const plugin_run_context *run_ctx)
+                                                       PluginCall run_ctx)
 {
     // Translate explicit layer boundaries into the STEP_LAYER_HEIGHT payload:
     // [layer_top_z, layer_height, ...]. Boundaries normally contain at least
@@ -608,8 +618,8 @@ std::vector<coord_t> layer_descriptors_from_boundaries(const std::vector<coord_t
 std::vector<coord_t> make_flat_area_layer_descriptors(Object object,
                                                       const LayerHeightSlicingParameters &params,
                                                       double min_flat_area,
-                                                      PluginProgress &progress,
-                                                      const plugin_run_context *run_ctx)
+                                                      PluginCallProgress &progress,
+                                                      PluginCall run_ctx)
 {
     // Main algorithm:
     // 1. collect horizontal surface candidates from model volumes;
@@ -724,53 +734,44 @@ void FlatAreaLayerHeight::inilialize_impl(storage_handle *) const
                                  0);
 }
 
-void FlatAreaLayerHeight::setup_run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<PluginCallProgress> FlatAreaLayerHeight::pipeline_setup(PluginCall call, pipeline_layer_height_payload &payload) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_layer_height_generation *ctx = plugin_ctx_as_layer_height_generation(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-    // Progress is volume-based because the expensive part of this plugin is the
-    // mesh scan. The later planning work is small compared to walking every
-    // triangle of every model volume.
-    progress().add_max(ProgressScanVolumes, Object(ctx->object).volume_count());
+    call.throw_if_cancelled();
+    auto progress = std::make_unique<PluginCallProgress>(call, payload.count);
+    progress->set_phase_format(ProgressScanVolumes, progress_message_format_impl());
+    // Walking mesh triangles takes most of the time, so count volumes.
+    for (uint32_t index = 0; index < payload.count; ++index)
+        progress->add_max(ProgressScanVolumes, Object(payload.objects[index].object).volume_count());
+    return progress;
 }
 
-void FlatAreaLayerHeight::run_impl(const plugin_run_context *run_ctx) const
+void FlatAreaLayerHeight::pipeline_run(PluginCall call, pipeline_layer_height_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_layer_height_generation *ctx = plugin_ctx_as_layer_height_generation(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->object == nullptr || ctx->set_layer_height_profile == nullptr)
-        return;
+    call.parallel_for(0, payload.count, [&](PluginCall run_ctx, uint32_t index, storage_handle *) {
+        const run_ctx_layer_height_generation &ctx = payload.objects[index];
 
-    if (ctx->enforce_layer_zs != nullptr && ctx->enforce_layer_zs_size > 0) {
-        // The host may pass mandatory layer positions, for example from an
-        // imported project or another upstream decision. Those positions have
-        // higher priority than this plugin's heuristic.
-        ctx->set_layer_height_profile(ctx->object, ctx->enforce_layer_zs, ctx->enforce_layer_zs_size);
-        progress().finish_run(ProgressScanVolumes);
-        return;
-    }
+        if (ctx.enforce_layer_zs != nullptr && ctx.enforce_layer_zs_size > 0) {
+            // Model-specified layer positions take precedence over the flat-area heuristic.
+            ctx.set_layer_height_profile(ctx.object, ctx.enforce_layer_zs, ctx.enforce_layer_zs_size);
+            progress.finish_run(ProgressScanVolumes);
+            return;
+        }
 
-    const Print print(ctx->print);
-    const Object object(ctx->object);
-    const Config print_config = print.config();
-    const double min_flat_area = print_config.get("layer_height_min_flat_area").get_float();
-    const LayerHeightSlicingParameters params = make_layer_height_slicing_parameters(
-        print, object, ctx->max_z, run_ctx);
-    std::vector<coord_t> layer_descriptors =
-        make_flat_area_layer_descriptors(object, params, min_flat_area, progress(), run_ctx);
+        const Print print(ctx.print);
+        const Object object(ctx.object);
+        const Config print_config = print.config();
+        const double min_flat_area = print_config.get("layer_height_min_flat_area").get_float();
+        const LayerHeightSlicingParameters params = make_layer_height_slicing_parameters(
+            print, object, ctx.max_z, run_ctx);
+        std::vector<coord_t> layer_descriptors =
+            make_flat_area_layer_descriptors(object, params, min_flat_area, progress, run_ctx);
 
-    // A non-empty descriptor list is transferred as borrowed memory for the
-    // duration of the callback only; the host copies it before returning from
-    // set_layer_height_profile().
-    throw_if_cancelled(run_ctx);
-    if (!layer_descriptors.empty())
-        ctx->set_layer_height_profile(ctx->object, layer_descriptors.data(), uint32_t(layer_descriptors.size()));
-    else
-        ctx->set_layer_height_profile(ctx->object, nullptr, 0);
+        // The host copies the descriptors before the callback returns.
+        throw_if_cancelled(run_ctx);
+        ctx.set_layer_height_profile(ctx.object, layer_descriptors.data(), uint32_t(layer_descriptors.size()));
 
-    progress().finish_run(ProgressScanVolumes);
+        progress.finish_run(ProgressScanVolumes);
+    });
 }
 
 void register_flat_area_layer_height_plugin(orchestrator_handle *orch)

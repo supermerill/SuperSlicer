@@ -350,6 +350,7 @@ void append_scenarios(std::vector<std::string> &rows, Orchestrator &host, slicin
 TEST_CASE("Generated exclusive selectors keep their keys, scopes, categories and placement",
           "[plugins][step-pipeline][selector-snapshot]")
 {
+    Test::Plugins::require_linked_flat_area_layer_height();
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     const ConfigOptionDef *builder = PrintConfigDef::instance().get("print_plan_builder");
     REQUIRE(builder != nullptr);

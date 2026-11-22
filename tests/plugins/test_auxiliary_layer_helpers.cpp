@@ -162,7 +162,7 @@ void init_print_from_model(Model &model, Print &print)
 void run_until_sliced(Print &print)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
     Steps::StepSlicing::run_step(orchestrator, print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
 }

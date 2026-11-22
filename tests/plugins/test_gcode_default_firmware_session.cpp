@@ -1912,7 +1912,7 @@ TEST_CASE("Default firmware layer change describes mixed-height print Z groups",
     Test::init_print({Test::TestMesh::cube_20x20x20}, print, model,
                      {{"layer_height", "0.2"}, {"first_layer_height", "0.2"}});
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
     Steps::StepSlicing::run_step(orchestrator, print);
     PrintObject &object = print.object(0);
     REQUIRE(object.layer_count() > 1);

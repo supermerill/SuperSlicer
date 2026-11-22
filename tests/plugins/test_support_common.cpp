@@ -821,7 +821,7 @@ TEST_CASE("Support params equal the native grid support parameters", "[plugins][
         Test::init_print({SG::slab()}, print, model, config);
         Orchestrator &host = Orchestrator::instance();
         Steps::StepLayerHeightGeneration::prepare(print);
-        Steps::StepLayerHeightGeneration::run_step(host, print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
         Steps::StepSlicing::run_step(host, print);
         const PrintObject &object = print.object(0);
 
@@ -1427,7 +1427,7 @@ struct SmoothPrint
         Test::init_print({Test::mesh(Test::TestMesh::cube_20x20x20)}, print, model, config);
         Orchestrator &host = Orchestrator::instance();
         Steps::StepLayerHeightGeneration::prepare(print);
-        Steps::StepLayerHeightGeneration::run_step(host, print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
         Steps::StepSlicing::run_step(host, print);
         service = std::make_unique<Steps::InfillPatternService>(host, print, 1, Steps::InfillPatternService::SetupPatterns::Refuse);
         payload.print = reinterpret_cast<const print_handle *>(&print);

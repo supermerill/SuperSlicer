@@ -398,7 +398,7 @@ void run_prepared_print_until_skirt_brim(PreparedBrimPrint &prepared,
     ScopedActivePlugins active(active_plugin_ids);
 
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerHeightGeneration::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
     Steps::StepSlicing::run_step(orchestrator, prepared.print);
     (void) orchestrator.consume_plugin_messages();
     Test::Plugins::run_print_step(Steps::StepSkirtBrim::run_step, orchestrator, prepared.print);
@@ -1405,7 +1405,7 @@ TEST_CASE("Local skirt many copy timing", "[.][skirt-local-cost]")
         for (size_t index = 1; index < copies; ++index)
             object.add_instance(*object.instances.front())->set_offset(Vec3d(20. + 40. * (index % 10), 20. + 40. * (index / 10), 0.));
         prepared.print.apply(prepared.model, config);
-        Steps::StepLayerHeightGeneration::run_step(Orchestrator::instance(), prepared.print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, Orchestrator::instance(), prepared.print);
         Steps::StepSlicing::run_step(Orchestrator::instance(), prepared.print);
         for (size_t round = 0; round < 1; ++round) {
             Steps::StepSkirtBrim::clear(prepared.print);

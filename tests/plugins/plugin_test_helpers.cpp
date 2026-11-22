@@ -200,6 +200,12 @@ void run_pipeline_plugin(Orchestrator &host, Print &print, slicing_step_t step, 
     const ScopedPrintRun scope(host, print);
     Steps::Detail::run_pipeline_plugin(host, print, step, plugin, *table, payload);
 }
+
+void require_linked_flat_area_layer_height()
+{
+    if (std::getenv("SLIC3R_TEST_FLAT_AREA_REPOSITORY") != nullptr)
+        throw std::runtime_error("Unset SLIC3R_TEST_FLAT_AREA_REPOSITORY: it disables the linked provider and is only for the dedicated [flat-area-dll] process.");
+}
 // Borrow immutable startup identity sets after shared initialization; later test registrations are excluded and startup/allocation failures propagate.
 const PluginTestStartupSets &plugin_test_startup_sets();
 // Complete shared startup and borrow its saved report for the lower or upper signed-32-bit priority error.
@@ -857,7 +863,11 @@ void ensure_plugin_test_runtime_initialized()
             orchestrator_handle_value);
         slic3r_api::GCodeGeneration::Thumbnail::register_builtin_gcode_thumbnail_plugins(
             orchestrator_handle_value);
-        slic3r_api::FlatAreaLayerHeightPlugin::register_flat_area_layer_height_plugin(orchestrator_handle_value);
+        // Set this variable only in the dedicated [flat-area-dll] process.
+        // It removes the linked provider so its ID is vacant for the DLL.
+        const bool test_flat_area_dll = std::getenv("SLIC3R_TEST_FLAT_AREA_REPOSITORY") != nullptr;
+        if (!test_flat_area_dll)
+            slic3r_api::FlatAreaLayerHeightPlugin::register_flat_area_layer_height_plugin(orchestrator_handle_value);
         slic3r_api::Infill::DefaultInfillGeneratorPlugin::register_default_infill_generator_plugin(
             orchestrator_handle_value);
         slic3r_api::Infill::AdaptiveCubicPatternPlugin::register_adaptive_cubic_pattern_plugin(
@@ -1065,7 +1075,8 @@ void ensure_plugin_test_runtime_initialized()
         activate_plugin_or_fail(orchestrator, "JPG");
         activate_plugin_or_fail(orchestrator, "QOI");
         activate_plugin_or_fail(orchestrator, "BIQU");
-        activate_plugin_or_fail(orchestrator, "flat_area_layer_height");
+        if (!test_flat_area_dll)
+            activate_plugin_or_fail(orchestrator, "flat_area_layer_height");
         // Infill generation mirrors the application default activation: the
         // generator owns the solid pattern setting and pattern plugins fill it.
         activate_plugin_or_fail(orchestrator, "infill.generator.default");

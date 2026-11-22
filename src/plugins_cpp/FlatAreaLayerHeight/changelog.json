@@ -1,6 +1,9 @@
 {
   "format_version": 1,
   "versions": {
+    "2.7.63.2": [
+      "Plan layer heights through the batch plugin interface. Requires a host that runs STEP_LAYER_HEIGHT through the pipeline runner and provides the 1.1 layer-height payload."
+    ],
     "2.7.63.1": [
       "Declare per-header ABI requirements and generate the package ABI manifest."
     ],

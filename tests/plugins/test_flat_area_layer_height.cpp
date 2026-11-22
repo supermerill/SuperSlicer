@@ -7,21 +7,29 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/host/steps/LayerHeightStep.hpp"
 #include "libslic3r/Api/internal/PrintObjectAccess.hpp"
 #include "libslic3r/Api/plugin/cpp/LayerHeightLimits.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/PrintObject.hpp"
+#include "libslic3r/Plugins/PluginLoader.hpp"
 #include "libslic3r/Slicing.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Steps/StepLayerHeightGeneration.hpp"
+#include "libslic3r/Steps/StepRunner.hpp"
 #include "libslic3r/Steps/StepSlicing.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,6 +50,31 @@
 namespace {
 
 using namespace Slic3r;
+
+// Publish the host's converted enforced profile via the legacy lifecycle.
+class LegacyLayerHeightProbe final : public slic3r_api::PluginBase {
+public:
+    // Keep the test's provider registered for the lifetime of the host.
+    explicit LegacyLayerHeightProbe(orchestrator_handle *host) : PluginBase(host) {}
+private:
+    // Identify the provider for explicit activation in the legacy test.
+    const char *id_impl() const noexcept override { return "test.legacy_layer_height"; }
+    // Supply the name and explanation shown in the layer height selector.
+    const char *name_impl() const noexcept override { return "Legacy layer height probe"; }
+    const char *description_impl() const noexcept override { return "Copies the host's converted profile."; }
+    // Join the built-in layer height selector.
+    slicing_step_t step_impl() const noexcept override { return STEP_LAYER_HEIGHT; }
+    // Run independently of other plugins.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Match the execution priority of the other layer-height providers.
+    int32_t priority_impl() const noexcept override { return 0; }
+    // Copy the enforced profile before the borrowed input expires.
+    void run_impl(const plugin_run_context *run) const override
+    {
+        const run_ctx_layer_height_generation &ctx = *plugin_ctx_as_layer_height_generation(run);
+        ctx.set_layer_height_profile(ctx.object, ctx.enforce_layer_zs, ctx.enforce_layer_zs_size);
+    }
+};
 
 TriangleMesh make_translated_cube(const double side_mm, const double z_min_mm, const double z_max_mm, const double x_mm)
 {
@@ -79,6 +112,7 @@ TriangleMesh make_no_internal_flat_area_test_mesh()
 
 DynamicPrintConfig flat_area_config(const double min_flat_area_mm2)
 {
+    Test::Plugins::require_linked_flat_area_layer_height();
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
 
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
@@ -97,6 +131,7 @@ DynamicPrintConfig flat_area_config(const double min_flat_area_mm2)
 
 DynamicPrintConfig flat_area_slicing_config(const int raft_layers)
 {
+    Test::Plugins::require_linked_flat_area_layer_height();
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
 
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
@@ -126,6 +161,8 @@ struct LayerPlanResult
 };
 
 void require_valid_layer_descriptors(const std::vector<coord_t> &profile);
+// Run one object's layer-height provider through the pipeline test dispatcher.
+void run_layer_height_plugin(Print &print, const char *plugin_id);
 // A 0.05 mm nozzle printing 0.025 mm layers above a 0.04 mm first layer, with a 0.04 mm maximum,
 // the given min_layer_height and the given layer-height plugin.
 DynamicPrintConfig small_nozzle_config(const std::string &min_layer_height, const char *plugin_id);
@@ -138,15 +175,10 @@ void run_layer_height_plugin(Print &print, const char *plugin_id)
     Plugin *plugin = orchestrator.get_plugin(plugin_id);
     REQUIRE(plugin != nullptr);
 
-    plugin_host_context host_context = orchestrator.prepare_plugin_host_context(STEP_LAYER_HEIGHT, plugin, &print);
-    plugin_run_context run_context = orchestrator.prepare_plugin_run_context(STEP_LAYER_HEIGHT, plugin, &host_context);
-    plugin->setup(run_context, 1);
-
     std::unique_ptr<ApiHost::Steps::LayerHeightRunContext> layer_context =
         ApiHost::Steps::make_layer_height_run_context(print, 0);
-    run_context.data = &layer_context->context_step;
-    plugin->setup_run(run_context);
-    plugin->run(run_context);
+    pipeline_layer_height_payload payload{1, &layer_context->context_step};
+    Test::Plugins::run_pipeline_plugin(orchestrator, print, STEP_LAYER_HEIGHT, *plugin, &payload);
 }
 
 void run_flat_area_layer_height_plugin(Print &print)
@@ -248,6 +280,7 @@ bool contains_z(const std::vector<coord_t> &zs, const double z_mm)
 
 DynamicPrintConfig small_nozzle_config(const std::string &min_layer_height, const char *plugin_id)
 {
+    Test::Plugins::require_linked_flat_area_layer_height();
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
 
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
@@ -320,27 +353,224 @@ TEST_CASE("FlatAreaLayerHeight observes cancellation before external provider wo
     Plugin *plugin = orchestrator.get_plugin("flat_area_layer_height");
     REQUIRE(plugin != nullptr);
 
-    plugin_host_context host_context = orchestrator.prepare_plugin_host_context(
-        STEP_LAYER_HEIGHT, plugin, &print);
-    plugin_run_context run_context = orchestrator.prepare_plugin_run_context(
-        STEP_LAYER_HEIGHT, plugin, &host_context);
-    plugin->setup(run_context, 1);
-
-    std::unique_ptr<ApiHost::Steps::LayerHeightRunContext> layer_context =
-        ApiHost::Steps::make_layer_height_run_context(print, 0);
-    run_context.data = &layer_context->context_step;
-    plugin->setup_run(run_context);
     const std::vector<coord_t> profile_before = print.object(0).layer_profile();
 
-    orchestrator.request_plugin_cancel();
-    plugin->run(run_context);
-    orchestrator.reset_plugin_cancel();
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
+    orchestrator.request_plugin_cancel(&print);
+    REQUIRE_THROWS_WITH(run_flat_area_layer_height_plugin(print), Catch::Matchers::Contains("flat_area_layer_height"));
 
     CHECK(print.object(0).layer_profile() == profile_before);
 }
 
+TEST_CASE("FlatAreaLayerHeight stops during the volume scan before publishing",
+          "[plugins][flat-area-layer-height][cancellation]")
+{
+    const DynamicPrintConfig config = flat_area_config(0.);
+    Model model;
+    Print print;
+    Test::init_print({make_flat_area_test_mesh()}, print, model, config);
+    model.objects().front().add_volume(make_cube(1., 1., 1.), ModelVolumeType::MODEL_PART, false);
+    print.apply(model, config);
+    const std::vector<coord_t> profile_before = print.object(0).layer_profile();
+
+    Orchestrator &host = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(host, print);
+    std::vector<std::string> scan_messages;
+    // The scan reports after each volume; request a stop before it visits the next.
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text.find("Scanning flat surfaces:") == 0) {
+            scan_messages.push_back(status.main_text);
+            if (status.main_text == "Scanning flat surfaces: 1 / 2 volumes")
+                host.request_plugin_cancel(&print);
+        }
+    });
+    CHECK_THROWS_WITH(run_flat_area_layer_height_plugin(print),
+        Catch::Matchers::Contains("stopped during run of plugin 'flat_area_layer_height' after a stop was requested"));
+    print.set_status_silent();
+    CHECK(scan_messages == std::vector<std::string>{"Scanning flat surfaces: 1 / 2 volumes"});
+    CHECK(host.is_plugin_cancelled(&print));
+    CHECK(host.plugin_stop_cause(&print).kind == Orchestrator::PluginStopCause::Kind::Unknown);
+    CHECK(print.object(0).layer_profile() == profile_before);
+}
+
+// Verify the tables registered by the built-in and linked providers.
+TEST_CASE("Layer height providers expose pipeline callbacks", "[plugins][layer-height][pipeline]")
+{
+    Test::Plugins::require_linked_flat_area_layer_height();
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    for (const char *id : {"standard_layer_height_generator", "flat_area_layer_height"}) {
+        Plugin *plugin = Orchestrator::instance().get_plugin(id);
+        REQUIRE(plugin != nullptr);
+        CHECK_FALSE(plugin->has_legacy_lifecycle());
+        REQUIRE(plugin->validate_pipeline_interface() == nullptr);
+        const raw_pipeline_interface *table = plugin->pipeline_interface();
+        REQUIRE(table != nullptr);
+        CHECK(table->setup != nullptr);
+        CHECK(table->run != nullptr);
+        CHECK(table->finalize != nullptr);
+    }
+}
+
+// Run only in a dedicated process: SLIC3R_TEST_FLAT_AREA_REPOSITORY removes the
+// linked provider so the packaged DLL can register under the same ID.
+TEST_CASE("The FlatAreaLayerHeight DLL exposes a valid pipeline table", "[.][flat-area-dll]")
+{
+    const char *repository = std::getenv("SLIC3R_TEST_FLAT_AREA_REPOSITORY");
+    INFO("Set SLIC3R_TEST_FLAT_AREA_REPOSITORY only for the dedicated [flat-area-dll] process.");
+    REQUIRE(repository != nullptr);
+    Orchestrator &host = Orchestrator::instance();
+    REQUIRE(host.get_plugin("flat_area_layer_height") == nullptr);
+    load_plugin_packages_from_repository(boost::filesystem::path(repository), host);
+    Plugin *plugin = host.get_plugin("flat_area_layer_height");
+    REQUIRE(plugin != nullptr);
+    REQUIRE_FALSE(plugin->get_package_root().empty());
+    CHECK_FALSE(plugin->has_legacy_lifecycle());
+    REQUIRE(plugin->validate_pipeline_interface() == nullptr);
+    const raw_pipeline_interface *table = plugin->pipeline_interface();
+    REQUIRE(table != nullptr);
+    CHECK(table->setup != nullptr);
+    CHECK(table->run != nullptr);
+    CHECK(table->finalize != nullptr);
+}
+
+// Exercise the stage with two object profiles, and observe the flat-area scan.
+TEST_CASE("Layer height pipeline publishes separate object profiles", "[plugins][layer-height][pipeline]")
+{
+    Test::Plugins::require_linked_flat_area_layer_height();
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const char *id = GENERATE("standard_layer_height_generator", "flat_area_layer_height");
+    const bool flat_area = std::string(id) == "flat_area_layer_height";
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"step_layer_height_plugin", id}, {"layer_height", "0.3"}});
+    Model model;
+    Print print;
+    Test::init_print({make_cube(8., 8., 5.), make_cube(8., 8., 5.)}, print, model, config);
+    REQUIRE(model.objects().size() == 2);
+    model.objects()[1].config.set_deserialize_strict("layer_height", "0.18");
+    print.apply(model, config);
+    REQUIRE(print.objects().size() == 2);
+
+    Orchestrator &host = Orchestrator::instance();
+    const Plugin *plugin = host.get_plugin(id);
+    REQUIRE(plugin != nullptr);
+    const auto runs = plugin->get_run_count();
+    std::vector<int> scan_progress;
+    std::string last_scan_message;
+    print.pipeline_progress().initialize({{STEP_LAYER_HEIGHT, {id}}});
+    print.pipeline_progress().begin_step(STEP_LAYER_HEIGHT, "Planning layers");
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text.find("Scanning flat surfaces:") != std::string::npos) {
+            scan_progress.push_back(status.percent);
+            last_scan_message = status.main_text;
+        }
+    });
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print));
+    print.set_status_silent();
+    CHECK(plugin->get_run_count() == runs + 1);
+    CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_LAYER_HEIGHT));
+    for (const PrintObject &object : print.objects())
+        require_valid_layer_descriptors(object.layer_profile());
+    CHECK(print.object(0).layer_profile() != print.object(1).layer_profile());
+    if (flat_area) {
+        REQUIRE_FALSE(scan_progress.empty());
+        CHECK(std::adjacent_find(scan_progress.begin(), scan_progress.end(), std::greater_equal<int>{}) == scan_progress.end());
+        CHECK(scan_progress.back() == 100);
+        CHECK(last_scan_message == "Scanning flat surfaces: 2 / 2 volumes");
+    }
+}
+
+// Select only the legacy provider and check its publication and completion.
+TEST_CASE("Layer height still dispatches an exclusive legacy producer", "[plugins][layer-height][legacy]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    const char *id = "test.legacy_layer_height";
+    static LegacyLayerHeightProbe probe(reinterpret_cast<orchestrator_handle *>(&host));
+    REQUIRE(host.register_plugin(probe.c_instance()));
+    const std::vector<Plugin *> previous(host.active_plugins().begin(), host.active_plugins().end());
+    struct RestoreActivation {
+        Orchestrator &host;
+        const std::vector<Plugin *> &previous;
+        // Restore the same active plugin set even when a check aborts.
+        ~RestoreActivation()
+        {
+            host.clear_active_plugins();
+            for (Plugin *plugin : previous)
+                host.set_plugin_active(plugin, true);
+        }
+    } restore{host, previous};
+    for (Plugin *plugin : host.get_active_plugins_for_step(STEP_LAYER_HEIGHT))
+        REQUIRE(host.set_plugin_active(plugin, false));
+    REQUIRE(host.set_plugin_active(id, true));
+    Plugin *plugin = host.get_plugin(id);
+    REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->has_legacy_lifecycle());
+    CHECK(plugin->pipeline_interface() == nullptr);
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Model model;
+    Print print;
+    Test::init_print({make_cube(8., 8., 5.)}, print, model, config);
+    model.objects().front().layer_height_profile.set(std::vector<coordf_t>{0., .23, 5., .23});
+    print.apply(model, config);
+    const std::unique_ptr<ApiHost::Steps::LayerHeightRunContext> inputs =
+        ApiHost::Steps::make_layer_height_run_context(print, 0);
+    REQUIRE_FALSE(inputs->enforced_layer_profile.empty());
+    print.pipeline_progress().initialize({{STEP_LAYER_HEIGHT, {id}}});
+    print.pipeline_progress().begin_step(STEP_LAYER_HEIGHT, "Planning layers");
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print));
+    CHECK(print.object(0).layer_profile() == inputs->enforced_layer_profile);
+    CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_LAYER_HEIGHT));
+}
+
+// Exercise the setter and the host exception handler under the worker's binding.
+TEST_CASE("Shared host containment stops the bound layer height worker and the setter refuses writes",
+          "[plugins][layer-height][pipeline]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("standard_layer_height_generator");
+    REQUIRE(plugin != nullptr);
+    Model model;
+    Print print, other;
+    Test::init_print({make_cube(8., 8., 5.)}, print, model, DynamicPrintConfig::full_print_config());
+    const std::unique_ptr<ApiHost::Steps::LayerHeightRunContext> inputs =
+        ApiHost::Steps::make_layer_height_run_context(print, 0);
+    const auto before = print.object(0).layer_profile();
+    Orchestrator::RunContext run, other_run;
+    const Orchestrator::RunScope scope = host.enter_run(run, &print);
+    {
+        const Orchestrator::RunScope other_scope = host.enter_run(other_run, &other);
+        PluginExecution execution(host, *plugin, print, STEP_LAYER_HEIGHT, run);
+        REQUIRE_THROWS_AS(slic3r_api::PluginCall(execution.handle()).parallel_for(0, 1,
+            [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
+                // Model an exception at the setter's C boundary without forcing allocation failure.
+                try {
+                    throw std::runtime_error("layer height host callback test failure");
+                } catch (...) {
+                    Steps::Detail::contain_callback_failure(host, STEP_LAYER_HEIGHT);
+                }
+                coord_t descriptors[]{scale_i(.2), scale_i(.2)};
+                inputs->context_step.set_layer_height_profile(inputs->context_step.object, descriptors, 2);
+            }), slic3r_api::PluginCancelled);
+        CHECK_FALSE(host.is_plugin_cancelled(&other));
+    }
+    {
+        const Orchestrator::RunScope unbound = host.bind_run(nullptr);
+        CHECK_FALSE(host.is_plugin_cancelled());
+    }
+    CHECK(run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host);
+    CHECK(other_run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Unknown);
+    CHECK(print.object(0).layer_profile() == before);
+    const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+    CHECK(std::any_of(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
+        return message.step == STEP_LAYER_HEIGHT && message.message == "layer height host callback test failure";
+    }));
+}
+
 TEST_CASE("Plugin option definitions default invalidation to plugin step", "[plugins][flat-area-layer-height][config]")
 {
+    Test::Plugins::require_linked_flat_area_layer_height();
     // FlatAreaLayerHeight intentionally leaves raw_config_option_def::invalidates_step
     // at the raw initializer default. The orchestrator resolves that missing
     // value while the plugin initializes, so the stored ConfigOptionDef should

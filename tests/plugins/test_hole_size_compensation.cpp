@@ -416,7 +416,7 @@ struct TwoRegionPlate
         print.auto_assign_extruders(object);
         print.apply(model, config);
         Orchestrator &orchestrator = Orchestrator::instance();
-        Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
         Steps::StepSlicing::run_step(orchestrator, print);
 
         Layer &layer = print.object(0).layer(0);

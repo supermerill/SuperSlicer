@@ -310,7 +310,11 @@ SCENARIO("PrintObject: Perimeter generation", "[Api][perimeter]") {
             Print print{};
             Slic3r::Test::init_print({mesh}, print, model, config);
             Orchestrator &orchestrator = Orchestrator::instance();
-            Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
+            {
+                Orchestrator::RunContext context;
+                const Orchestrator::RunScope scope = orchestrator.enter_run(context, &print);
+                Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
+            }
             Steps::StepSlicing::run_step(orchestrator, print);
             {
                 Orchestrator::RunContext context;

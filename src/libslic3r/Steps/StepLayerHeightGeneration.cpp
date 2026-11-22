@@ -34,12 +34,11 @@
      run_step
        validate_pre
        selected_or_active_plugin_for_step
-       Plugin::setup
-       Plugin::setup_run
-       Plugin::run
-       validate_post
+       |-- run_pipeline_plugin -> validate_post -> complete_plugin
+       `-- legacy: Plugin::setup -> Plugin::setup_run -> Plugin::run -> validate_post -> complete_plugin
    Plugins read model profiles and print settings and write generated layer descriptors.
-   Objects run in parallel; clear() removes generated descriptors but preserves model profiles. */
+   The host owns each object's input arrays through the joined workers and pipeline finalization.
+   clear() removes generated descriptors but preserves model profiles. */
 
 namespace Slic3r::Steps::StepLayerHeightGeneration {
 
@@ -164,6 +163,22 @@ void run_step(Orchestrator &orchestrator, Print &print) {
         return;
 
     const size_t run_count = print.objects().size();
+    if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
+        std::vector<std::unique_ptr<ApiHost::Steps::LayerHeightRunContext>> layer_contexts;
+        std::vector<run_ctx_layer_height_generation> objects;
+        layer_contexts.reserve(run_count);
+        objects.reserve(run_count);
+        for (size_t idx = 0; idx < run_count; ++idx) {
+            layer_contexts.push_back(ApiHost::Steps::make_layer_height_run_context(print, idx));
+            objects.push_back(layer_contexts.back()->context_step);
+        }
+        pipeline_layer_height_payload payload{uint32_t(objects.size()), objects.data()};
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_LAYER_HEIGHT, *plugin, *table, &payload, [&] {
+            Detail::validate_or_report(validate_post, print, "Layer-height post-plugin validation");
+        });
+        return;
+    }
+
     std::atomic_bool execution_error { false };
     plugin_host_context host_context =
         Detail::prepare_guarded_plugin_host_context(orchestrator, STEP_LAYER_HEIGHT, *plugin, print, execution_error);

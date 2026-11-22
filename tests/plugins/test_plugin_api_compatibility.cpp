@@ -9,6 +9,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
 
 using namespace Slic3r;
 
@@ -23,6 +24,8 @@ static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MAJOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MINOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR == 2u);
 static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR == 1u);
 
 namespace {
 const std::string plugin_types_abi = "[abi]\nslic3r_plugin_types.h=" +
@@ -220,6 +223,17 @@ TEST_CASE("Finalize slicing accepts legacy and current package requirements", "[
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
         plugin_types_abi + "steps/slic3r_step_finalize_slicing.h=" + version + "\n", metadata, error));
     CHECK(metadata.compatibility.compatible() == (version != "2.2"));
+}
+
+// Accept the unchanged legacy layer-height record and the added object array.
+TEST_CASE("Layer height accepts legacy and current package requirements", "[plugins][abi][repository]")
+{
+    const std::string version = GENERATE(std::string("1.0"), std::string("1.1"), std::string("1.2"));
+    PluginPackageMetadata metadata;
+    std::string error;
+    REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
+        plugin_types_abi + "steps/slic3r_step_layer_height.h=" + version + "\n", metadata, error));
+    CHECK(metadata.compatibility.compatible() == (version != "1.2"));
 }
 
 // Parse test-owned package descriptions against the compiled header-version table without loading plugin code.

@@ -108,7 +108,7 @@ inline void prefix(Print &print)
     Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
     Steps::StepLayerHeightGeneration::prepare(print);
-    Steps::StepLayerHeightGeneration::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
     Steps::StepSlicing::run_step(host, print);
     Steps::StepPostSlicing::prepare(print);
     Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, print);

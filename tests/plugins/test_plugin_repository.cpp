@@ -1307,7 +1307,7 @@ TEST_CASE("Packaged C++ plugin DLL metadata matches its generated version file",
 TEST_CASE("Flat area package declares its own release version",
           "[plugins][repository][cache-layout]")
 {
-    CHECK(std::string(SLIC3R_TEST_FLAT_AREA_PACKAGE_VERSION) == "2.7.63.1");
+    CHECK(std::string(SLIC3R_TEST_FLAT_AREA_PACKAGE_VERSION) == "2.7.63.2");
     CHECK(std::string(SLIC3R_TEST_FLAT_AREA_SLICER_VERSION) == SLIC3R_TEST_BUILD_SLICER_VERSION);
 }
 #endif

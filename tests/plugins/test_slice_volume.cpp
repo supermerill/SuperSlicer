@@ -342,7 +342,7 @@ void dump_slicing_case(std::ostringstream &out, const SlicingDumpCase &current)
 
     Orchestrator &host = Orchestrator::instance();
     Steps::StepLayerHeightGeneration::prepare(print);
-    Steps::StepLayerHeightGeneration::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
     Steps::StepSlicing::run_step(host, print);
 
     out << "case " << current.name << " objects " << print.objects().size() << "\n";

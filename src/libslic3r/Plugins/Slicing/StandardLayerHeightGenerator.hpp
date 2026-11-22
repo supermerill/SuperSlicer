@@ -8,7 +8,8 @@
 
 #include <string>
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 #ifdef _DEBUG
 namespace Slic3r {
@@ -23,13 +24,13 @@ namespace slic3r_api { namespace StandardLayerHeightGeneratorPlugin {
 // profile from object config, print config, enforced Z values, and user layer
 // ranges. The host consumes the generated profile to recreate object layers in
 // the following slicing step.
-class StandardLayerHeightGenerator : public PluginBase
+class StandardLayerHeightGenerator : public PluginPipeline<pipeline_layer_height_payload, EmptySession>
 {
 public:
     static StandardLayerHeightGenerator &instance(orchestrator_handle *orch);
 
 private:
-    StandardLayerHeightGenerator(orchestrator_handle *orch) : PluginBase(orch) {}
+    StandardLayerHeightGenerator(orchestrator_handle *orch) : PluginPipeline(orch) {}
     const char *id_impl() const noexcept override;
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
@@ -38,7 +39,12 @@ private:
     int32_t priority_impl() const noexcept override;
     // Prefer the standard algorithm among enabled layer-height alternatives.
     int32_t exclusive_group_priority_impl() const noexcept override { return 0; }
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Start a session without state shared by object workers.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, pipeline_layer_height_payload &) const override;
+    // Generate each object's descriptors in a joined worker.
+    void pipeline_run(PluginCall call, pipeline_layer_height_payload &payload, EmptySession &) const override;
+    // Publish enforced descriptors or derive them from the object's config ranges.
+    void generate_profile(PluginCall call, const run_ctx_layer_height_generation &ctx) const;
 };
 
 // Register the singleton plugin in an orchestrator or external plugin loader.

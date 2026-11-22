@@ -26,7 +26,7 @@ set_target_properties(flat_area_layer_height_plugin PROPERTIES
 slic3r_package_plugin(
     flat_area_layer_height_plugin
     flat_area_layer_height
-    VERSION 2.7.63.1
+    VERSION 2.7.63.2
     CHANGELOG changelog.json
     NAME "Flat area layer height"
     FULL_NAME "Flat area layer height"

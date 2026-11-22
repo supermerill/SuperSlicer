@@ -94,7 +94,7 @@ TEST_CASE("Buildplate-only demand removes expanded lower coverage for grid snug 
     Model model;
     Test::init_print({make_cube(10., 10., 3.)}, print, model, config);
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
     Steps::StepSlicing::run_step(orchestrator, print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
     PrintObject &object = print.object(0);

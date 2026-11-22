@@ -1,4 +1,5 @@
 #include <catch2/catch.hpp>
+#include "plugin_test_helpers.hpp"
 
 #include "support_grid_test_helpers.hpp"
 #include "libslic3r/Api/host/PluginCallContext.hpp"
@@ -128,7 +129,7 @@ TEST_CASE("Support demand dispatches pipeline and legacy providers in order", "[
     Model model;
     Print print;
     Test::init_print({make_cube(4., 8., 4.)}, print, model, config);
-    Steps::StepLayerHeightGeneration::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
     Steps::StepSlicing::run_step(host, print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, print);
     bool saw_progress = false;

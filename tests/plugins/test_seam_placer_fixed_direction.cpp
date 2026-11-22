@@ -2237,7 +2237,7 @@ TEST_CASE("Painted regions retain object-local indices across reslicing", "[plug
             CHECK(associations.all_regions.at(region.region_idx) == region.region);
         }
     REQUIRE(painted_count > 0);
-    Steps::StepLayerHeightGeneration::run_step(Orchestrator::instance(), prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, Orchestrator::instance(), prepared.print);
     Steps::StepSlicing::run_step(Orchestrator::instance(), prepared.print);
     const PrintObject &object = prepared.print.object(0);
     REQUIRE(object.layer_count() > 0);

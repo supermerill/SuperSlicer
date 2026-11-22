@@ -56,6 +56,8 @@ std::vector<coord_t> layer_profile_from_legacy_height_profile(const PrintObject 
 // failure is handed to contain_callback_failure(), which stops the step. There is no return value. When the
 // plugin stop is requested or the print is cancelled, it returns at once without touching the profile and
 // without a message (a cancelled print is not an error; the runner rethrows the cancellation).
+// Pipeline workers and legacy callbacks bind their execution before calling this setter.
+// With no Print argument, cancellation and failure handling use the run bound to this thread.
 void set_layer_height_profile(const object_handle *object_handler,
                               coord_t *layer_descriptors,
                               uint32_t descriptor_count) noexcept

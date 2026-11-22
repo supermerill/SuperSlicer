@@ -127,7 +127,7 @@ TEST_CASE("Skirt/brim dispatches pipeline and legacy providers in priority order
     Model model;
     Slic3r::Print print;
     Test::init_print({make_cube(4., 8., 4.)}, print, model, DynamicPrintConfig::full_print_config());
-    Steps::StepLayerHeightGeneration::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
     Steps::StepSlicing::run_step(host, print);
 
     bool saw_progress = false;

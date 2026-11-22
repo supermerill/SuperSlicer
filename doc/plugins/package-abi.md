@@ -99,6 +99,10 @@ dispatch.
 `replace_infill_buckets_v2` for execution-owned donors. Legacy finalizers
 continue to publish through the per-object callback with their plugin storage.
 
+`STEP_LAYER_HEIGHT` 1.1 adds a borrowed array of the unchanged object records.
+The host keeps the converted profiles and range arrays alive through
+finalization. FlatAreaLayerHeight 2.7.63.2 uses the pipeline interface.
+
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The
 orchestrator 4.0 interface supplies versioned property registration and

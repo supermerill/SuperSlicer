@@ -277,7 +277,7 @@ TEST_CASE("AvoidCrossingPerimeters crossing test rejects contained travels",
         {Slic3r::Test::TestMesh::cube_20x20x20}, print, model, config);
 
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
     Steps::StepSlicing::run_step(orchestrator, print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
 

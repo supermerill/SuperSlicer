@@ -59,6 +59,9 @@ decltype(auto) run_print_step(Step step, Orchestrator &host, Print &print, Args 
 // Throw std::invalid_argument if the plugin has no validated table; the payload must match the step and Print.
 void run_pipeline_plugin(Orchestrator &host, Print &print, slicing_step_t step, Plugin &plugin, void *payload);
 
+// Fail when the process reserved for loading the FlatAreaLayerHeight DLL runs a test that needs the linked provider.
+void require_linked_flat_area_layer_height();
+
 // These sets record the providers, selectors and layout fragments present before individual tests run.
 struct PluginTestStartupSets
 {

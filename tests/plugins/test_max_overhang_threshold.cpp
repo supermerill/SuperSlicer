@@ -152,7 +152,7 @@ void run_until_post_slicing(Model &model, Print &print, const DynamicPrintConfig
     ScopedActivePlugins active({STANDARD_LAYER_HEIGHT_GENERATOR, SLICE_VOLUME, BRIDGE_DETECTOR, MAX_OVERHANG_THRESHOLD});
     Orchestrator &orchestrator = Orchestrator::instance();
     const Clock::time_point prepared = Clock::now();
-    Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
     const Clock::time_point heights = Clock::now();
     Steps::StepSlicing::run_step(orchestrator, print);
     const Clock::time_point sliced = Clock::now();

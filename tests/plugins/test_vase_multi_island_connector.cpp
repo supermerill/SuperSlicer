@@ -147,7 +147,7 @@ void run_until_post_slicing(PreparedVasePrint &prepared,
     ScopedActivePlugins active({STANDARD_LAYER_HEIGHT_GENERATOR, SLICE_VOLUME, VASE_MULTI_ISLAND_CONNECTOR});
 
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerHeightGeneration::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
     Steps::StepSlicing::run_step(orchestrator, prepared.print);
     const_cast<PrintConfig &>(prepared.print.config()).spiral_vase.value = spiral_vase;
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
@@ -167,7 +167,7 @@ void run_until_perimeter(PreparedVasePrint &prepared,
     });
 
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerHeightGeneration::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
     Steps::StepSlicing::run_step(orchestrator, prepared.print);
     const_cast<PrintConfig &>(prepared.print.config()).spiral_vase.value = spiral_vase;
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
@@ -368,7 +368,7 @@ TEST_CASE("Vase multi-island connector keeps region slices disjoint across bridg
     ScopedActivePlugins active({STANDARD_LAYER_HEIGHT_GENERATOR, SLICE_VOLUME, VASE_MULTI_ISLAND_CONNECTOR});
 
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerHeightGeneration::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
     Steps::StepSlicing::run_step(orchestrator, prepared.print);
     const_cast<PrintConfig &>(prepared.print.config()).spiral_vase.value = true;
 

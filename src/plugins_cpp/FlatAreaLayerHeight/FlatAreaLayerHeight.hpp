@@ -6,7 +6,8 @@
 #ifndef plugins_flat_area_layer_height_hpp_
 #define plugins_flat_area_layer_height_hpp_
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 namespace slic3r_api { namespace FlatAreaLayerHeightPlugin {
 
@@ -18,14 +19,14 @@ namespace slic3r_api { namespace FlatAreaLayerHeightPlugin {
 // [layer_top_z, layer_height] descriptors to the host through
 // run_ctx_layer_height_generation. The next slicing step consumes those
 // descriptors and builds the actual object layers.
-class FlatAreaLayerHeight : public PluginBase
+class FlatAreaLayerHeight : public PluginPipeline<pipeline_layer_height_payload, PluginCallProgress>
 {
 public:
     static FlatAreaLayerHeight &instance(orchestrator_handle *orch);
     static const char *print_ui_fragment() noexcept;
 
 private:
-    FlatAreaLayerHeight(orchestrator_handle *orch) : PluginBase(orch) {}
+    FlatAreaLayerHeight(orchestrator_handle *orch) : PluginPipeline(orch) {}
 
     const char *id_impl() const noexcept override;
     const char *name_impl() const noexcept override;
@@ -40,8 +41,10 @@ private:
     int32_t defined_config_keys(const char **keys) const noexcept override;
     const char *progress_message_format_impl() const noexcept override;
     void inilialize_impl(storage_handle *storage) const override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Count the volumes of all objects before the scan starts.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_layer_height_payload &payload) const override;
+    // Plan and publish layer descriptors in joined workers.
+    void pipeline_run(PluginCall call, pipeline_layer_height_payload &payload, PluginCallProgress &progress) const override;
 };
 
 void register_flat_area_layer_height_plugin(orchestrator_handle *orch);

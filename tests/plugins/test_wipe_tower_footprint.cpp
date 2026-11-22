@@ -58,7 +58,7 @@ void prepare_tower_print(Print &print, Model &model, const DynamicPrintConfig &c
 // Generate caller-owned layers/slices, assert the cached source hull and its tower-enriched export copy, and retain borrowed source ownership; stage/allocation failures propagate.
 void check_first_layer_hull(Print &print, const std::vector<WipeTowerFootprint> &towers)
 {
-    Steps::StepLayerHeightGeneration::run_step(Orchestrator::instance(), print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, Orchestrator::instance(), print);
     Steps::StepSlicing::run_step(Orchestrator::instance(), print);
     Points expected;
     for (const PrintObject &object : print.objects()) {
