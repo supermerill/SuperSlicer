@@ -294,7 +294,7 @@ PolyholeRunResult run_polyhole_on_single_hole(const double radius_x_mm,
 
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
-    Steps::StepSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
 
     PrintObject &object = print.object(0);
     ExPolygons source_slices = make_single_hole_slice(radius_x_mm, radius_y_mm, source_point_count);
@@ -576,7 +576,7 @@ TEST_CASE("Polyholes reports three ordered phases for two objects", "[plugins][p
     Print print;
     Slic3r::Test::init_print({make_cube(12., 12., 3.), make_cube(12., 12., 5.)}, print, model, polyhole_config(false));
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
-    Steps::StepSlicing::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, print);
     REQUIRE(print.objects().size() == 2);
     size_t layers = 0;
     for (PrintObject &object : print.objects()) {
@@ -872,7 +872,7 @@ TEST_CASE("Legacy Python Polyholes runs after native XY compensation in post-sli
     Print print;
     Test::init_print({Test::TestMesh::cube_20x20x20}, print, model, config);
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
-    Steps::StepSlicing::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, print);
     PrintObject &object = print.object(0);
     REQUIRE(object.layer_count() > 1);
     const ExPolygons source = make_single_hole_slice(2.5, 2.5, 128);
@@ -933,7 +933,7 @@ TEST_CASE("Python low-level Polyholes releases polygons after repeated runs and 
         Print print;
         Slic3r::Test::init_print({Slic3r::Test::TestMesh::cube_20x20x20}, print, model, config);
         Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
-        Steps::StepSlicing::run_step(orchestrator, print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
         const Slic3r::Test::Plugins::ScopedPrintRun run_scope(orchestrator, print);
         PrintObject &object = print.object(0);
         // Five twisted polygons yield ten cancellation checks while being filled;

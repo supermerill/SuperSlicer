@@ -72,8 +72,11 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_slicing.h"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/VolumeViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExPolygon.hpp"
@@ -210,6 +213,37 @@ namespace {
 
 using namespace Slic3r;
 
+// Supply one square raw region per prepared layer via the legacy callback.
+class LegacySlicingProbe final : public slic3r_api::PluginBase {
+public:
+    // Retain the host for the lifetime of the registered test provider.
+    explicit LegacySlicingProbe(orchestrator_handle *host) : PluginBase(host) {}
+private:
+    // Identify the legacy provider in the exclusive selector.
+    const char *id_impl() const noexcept override { return "test.legacy_slicing"; }
+    // Describe the provider to the host.
+    const char *name_impl() const noexcept override { return "Legacy slicer probe"; }
+    const char *description_impl() const noexcept override { return "Writes square raw slices."; }
+    // Use the same step and priority as the built-in producer.
+    slicing_step_t step_impl() const noexcept override { return STEP_SLICING; }
+    int32_t priority_impl() const noexcept override { return 0; }
+    // Run without any other provider.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Write prepared regions; leave layer-island reconstruction to the host.
+    void run_impl(const plugin_run_context *run) const override
+    {
+        const run_ctx_slicing &ctx = *plugin_ctx_as_slicing(run);
+        const auto &object = *reinterpret_cast<const PrintObject *>(ctx.object);
+        for (const Layer &layer : object.layers()) {
+            const LayerRegion &region = layer.regions().front();
+            auto *out = reinterpret_cast<ExPolygons *>(ctx.layer_region_borrow_mutable_slices(
+                reinterpret_cast<const layer_region_handle *>(&region)));
+            const coord_t unit = scale_i(1.);
+            out->emplace_back(Polygon(Points{{0, 0}, {unit, 0}, {unit, unit}, {0, unit}}));
+        }
+    }
+};
+
 // One object to slice for the baseline dump: the mesh, the settings to override and the transformation to apply.
 struct SlicingDumpCase {
     const char *name;
@@ -343,7 +377,7 @@ void dump_slicing_case(std::ostringstream &out, const SlicingDumpCase &current)
     Orchestrator &host = Orchestrator::instance();
     Steps::StepLayerHeightGeneration::prepare(print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
-    Steps::StepSlicing::run_step(host, print);
+    Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, print);
 
     out << "case " << current.name << " objects " << print.objects().size() << "\n";
     for (size_t object_idx = 0; object_idx < print.objects().size(); ++object_idx) {
@@ -420,6 +454,98 @@ TEST_CASE("Slice volume defines no dimensional settings",
 
     for (const Orchestrator::PluginGuiRule &rule : orchestrator.gui_rules().rules())
         CHECK(rule.owner != "slice_volume");
+}
+
+// Check that one pipeline execution slices both objects and the host rebuilds islands before completion.
+TEST_CASE("Volume slicer publishes two objects before slicing progress completes", "[plugins][slice-volume][pipeline]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("slice_volume");
+    REQUIRE(plugin != nullptr);
+    CHECK_FALSE(plugin->has_legacy_lifecycle());
+    REQUIRE(plugin->validate_pipeline_interface() == nullptr);
+    const raw_pipeline_interface *table = plugin->pipeline_interface();
+    REQUIRE(table != nullptr);
+    CHECK(table->setup != nullptr);
+    CHECK(table->run != nullptr);
+    CHECK(table->finalize != nullptr);
+
+    Print print;
+    Model model;
+    Test::init_print({make_cube(8., 8., 4.), make_cube(6., 6., 3.)}, print, model);
+    REQUIRE(print.objects().size() == 2);
+    Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
+    const uint64_t runs_before = plugin->get_run_count();
+    std::vector<PrintBase::SlicingStatus> progress;
+    bool islands_at_completion = false;
+    print.pipeline_progress().initialize({{STEP_SLICING, {"slice_volume"}}});
+    print.pipeline_progress().begin_step(STEP_SLICING, "Slicing");
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text.find("Slicing volumes:") == 0)
+            progress.push_back(status);
+        if ((status.flags & PrintBase::SlicingStatus::MAIN_STATE) && status.percent == 100)
+            islands_at_completion = std::all_of(print.objects().begin(), print.objects().end(), [](const PrintObject &object) {
+                return object.layer_count() != 0 && !object.layer(0).islands().empty();
+            });
+    });
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, print));
+    print.set_status_silent();
+    CHECK(plugin->get_run_count() == runs_before + 1);
+    CHECK(islands_at_completion);
+    CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_SLICING));
+    REQUIRE(progress.size() == 2);
+    CHECK(progress.front().percent == 0);
+    CHECK(progress.back().percent == 100);
+    const std::string total = std::to_string(print.object(0).layer_count() + print.object(1).layer_count());
+    CHECK(progress.front().main_text == "Slicing volumes: 0 / " + total + " layers");
+    CHECK(progress.back().main_text == "Slicing volumes: " + total + " / " + total + " layers");
+    for (const PrintObject &object : print.objects())
+        for (const Layer &layer : object.layers())
+            REQUIRE_FALSE(layer.regions().front().get_raw_slices().empty());
+}
+
+// Check exclusive legacy dispatch without activating the pipeline slicer.
+TEST_CASE("Slicing still accepts an exclusive legacy producer", "[plugins][slice-volume][legacy]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static LegacySlicingProbe probe(host.handle());
+    REQUIRE(host.register_plugin(probe.c_instance()));
+    Print print;
+    Model model;
+    Test::init_print({make_cube(8., 8., 4.)}, print, model);
+    Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
+
+    Plugin *plugin = host.get_plugin("test.legacy_slicing");
+    REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->has_legacy_lifecycle());
+    CHECK(plugin->pipeline_interface() == nullptr);
+    const std::vector<Plugin *> previous = host.get_active_plugins_for_step(STEP_SLICING);
+    struct RestoreSlicers {
+        Orchestrator &host;
+        Plugin *probe;
+        const std::vector<Plugin *> &previous;
+        // Restore only the slicers' activation flags.
+        ~RestoreSlicers() {
+            host.set_plugin_active(probe, false);
+            for (Plugin *plugin : previous)
+                host.set_plugin_active(plugin, true);
+        }
+    } restore{host, plugin, previous};
+    for (Plugin *slicer : previous)
+        REQUIRE(host.set_plugin_active(slicer, false));
+    REQUIRE(host.set_plugin_active(plugin, true));
+    print.pipeline_progress().initialize({{STEP_SLICING, {plugin->get_id()}}});
+    print.pipeline_progress().begin_step(STEP_SLICING, "Slicing");
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, print));
+    CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_SLICING));
+    CHECK(plugin->get_run_count() == 1);
+    REQUIRE(print.object(0).layer_count() != 0);
+    for (const Layer &layer : print.object(0).layers()) {
+        CHECK(layer.regions().front().get_raw_slices().size() == 1);
+        CHECK(layer.islands().size() == 1);
+    }
 }
 
 // Slices the baseline objects and records every raw slice; checks that two runs give the same text, then writes and/or compares it.
@@ -652,6 +778,13 @@ void check_helper_slicing(const char *name, bool mirror)
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     // One thread on both sides: the native slicer chains its segments in a parallel loop, so the first point of a ring varies otherwise.
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("slice_volume");
+    REQUIRE(plugin != nullptr);
+    Print print;
+    Orchestrator::RunContext run;
+    PluginExecution execution(host, *plugin, print, STEP_SLICING, run);
+    const slic3r_api::PluginCall call(execution.handle());
     tbb::global_control limit(tbb::global_control::max_allowed_parallelism, 1);
     tbb::task_arena arena(1);
     size_t expolygon_total = 0, comparisons = 0;
@@ -669,6 +802,9 @@ void check_helper_slicing(const char *name, bool mirror)
             INFO(name << (mirror ? " mirrored" : "") << ", parameters #"
                  << (&settings - helper_param_cases().data()));
             CHECK(difference == "");
+            const std::vector<slic3r_api::StoredExPolygonCollection> pipeline =
+                view.slice_to_expolygons(call.storage(), params, zs, call);
+            CHECK(compare_helper_slices(native, pipeline).empty());
             ++comparisons;
             for (const slic3r_api::StoredExPolygonCollection &layer : api)
                 expolygon_total += layer.size();

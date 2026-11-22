@@ -171,7 +171,7 @@ TEST_CASE("Avoid-crossing default spacing includes other objects' brim settings"
     print.apply(model, config);
     print.set_status_silent();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, Orchestrator::instance(), print);
-    Steps::StepSlicing::run_step(Orchestrator::instance(), print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, Orchestrator::instance(), print);
     REQUIRE(print.object(0).config().brim_width.value == 0.);
     REQUIRE(print.object(0).object_extruders().size() == 2);
     check_print(print);

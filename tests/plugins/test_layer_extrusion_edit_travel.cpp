@@ -278,7 +278,7 @@ TEST_CASE("AvoidCrossingPerimeters crossing test rejects contained travels",
 
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
-    Steps::StepSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
 
     REQUIRE(print.object(0).layer_count() > 0);

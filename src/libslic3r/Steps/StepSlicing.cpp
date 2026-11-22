@@ -35,12 +35,12 @@
        validate_pre
        prepare -> recreate_object_layers -> object_layers_from_layer_profile
        selected_or_active_plugin_for_step
-       Plugin::setup
-       Plugin::setup_run
-       Plugin::run
-       recompute_layer_slices_from_raw_regions
-       validate_post
-   Layer profiles determine layer intervals; plugins write region slices. Objects run in parallel. */
+       |-- run_pipeline_plugin -> after_run: rebuild islands, validate_post -> complete_plugin
+       `-- legacy setup, setup_run, run -> rebuild islands, validate_post -> complete_plugin
+   Layer profiles determine layer intervals; plugins write region slices. The pipeline
+   borrows a host-owned array whose records refer to the prepared objects. The host
+   keeps the per-object contexts and array alive until the runner returns. Workers
+   join before the host combines their region slices into layer islands. */
 
 namespace Slic3r {
 LayerUPtrs new_layers(PrintObject *print_object, const std::vector<double> &object_layers);
@@ -224,6 +224,25 @@ void run_step(Orchestrator &orchestrator, Print &print)
         return;
 
     const size_t run_count = print.objects().size();
+    if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
+        std::vector<std::unique_ptr<ApiHost::Steps::SlicingRunContext>> run_contexts;
+        std::vector<run_ctx_slicing> objects;
+        run_contexts.reserve(run_count);
+        objects.reserve(run_count);
+        for (size_t idx = 0; idx < run_count; ++idx) {
+            run_contexts.push_back(ApiHost::Steps::make_slicing_run_context(print, idx));
+            objects.push_back(run_contexts.back()->context_step);
+        }
+        pipeline_slicing_payload payload{uint32_t(objects.size()), objects.data()};
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_SLICING, *plugin, *table, &payload, [&] {
+            parallel_for(size_t(0), run_count, [&print](size_t idx) {
+                recompute_layer_slices_from_raw_regions(print.object(idx));
+            });
+            Detail::validate_or_report(validate_post, print, "Slicing post-plugin validation");
+        });
+        return;
+    }
+
     std::atomic_bool execution_error { false };
     plugin_host_context host_context =
         Detail::prepare_guarded_plugin_host_context(orchestrator, STEP_SLICING, *plugin, print, execution_error);

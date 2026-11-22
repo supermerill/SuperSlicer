@@ -260,7 +260,7 @@ void prepare_regional_source_context(PreparedTravelDecelerationPrint &prepared,
 
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
-    Steps::StepSlicing::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
 
     PrintObject &print_object = prepared.print.object(0);

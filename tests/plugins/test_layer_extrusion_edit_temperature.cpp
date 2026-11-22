@@ -167,7 +167,7 @@ void prepare_temperature_source_layers(PreparedPerimeterPrint &prepared,
     prepared.print.apply(prepared.model, config);
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
-    Steps::StepSlicing::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, prepared.print);
     for (PrintObject &object : prepared.print.objects())
         for (Layer &layer : object.layers())
             for (LayerSliceIsland &island : layer.islands())

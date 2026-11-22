@@ -68,7 +68,7 @@ TEST_CASE("Layer region support flows match native base interface first-layer an
     Test::init_print({make_cube(4., 4., 0.4)}, print, model, config);
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
-    Steps::StepSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
     PrintObject &object = print.object(0);
     const coord_t height = scale_i(bed_contact ? 0.2 : 0.17);
     layer_handle *layer = object_add_auxiliary_layer(reinterpret_cast<const object_handle *>(&object), height,
@@ -105,7 +105,7 @@ TEST_CASE("Uncalculable layer-region support flows return zero without crossing 
     Test::init_print({make_cube(4., 4., 0.4)}, print, model);
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
-    Steps::StepSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
     PrintObject &object = print.object(0);
     PrintObjectConfig &object_config = const_cast<PrintObjectConfig &>(object.config());
     object_config.support_material_extruder.value = 32769;
@@ -140,7 +140,7 @@ TEST_CASE("A later auxiliary layer at the bed uses the first-layer support flow"
     Test::init_print({make_cube(4., 4., 0.4)}, print, model, config);
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
-    Steps::StepSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
     PrintObject &object = print.object(0);
     const object_handle *object_handle_value = reinterpret_cast<const object_handle *>(&object);
     const coord_t height = scale_i(0.2);
@@ -171,7 +171,7 @@ TEST_CASE("Object support and region flows match the native flows at any height"
     Test::init_print({make_cube(4., 4., 0.4)}, print, model, config);
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
-    Steps::StepSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
     const PrintObject &object = print.object(0);
     const object_handle *handle = reinterpret_cast<const object_handle *>(&object);
     const raw_extrusion_role base_role = RAW_EXTRUSION_ROLE_SUPPORT_MATERIAL;
@@ -274,7 +274,7 @@ TEST_CASE("Object bottom-contact support flow averages the bridge flow ratio of 
     print.set_status_silent();
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
-    Steps::StepSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
 
     const PrintObject &object = print.object(0);
     REQUIRE(object.num_printing_regions() == 2);
@@ -310,7 +310,7 @@ TEST_CASE("Object flows without a positive cross section are zero flows", "[plug
     Test::init_print({make_cube(4., 4., 2.)}, print, model, config);
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
-    Steps::StepSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
     const PrintObject &object = print.object(0);
     const object_handle *handle = reinterpret_cast<const object_handle *>(&object);
 

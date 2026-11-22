@@ -1090,7 +1090,7 @@ TEST_CASE("Apply cleanup retry synchronizes effective object configs", "[plugins
     DynamicPrintConfig config = Test::PerimeterPluginTests::perimeter_config({{"support_material_spacing", "2.5"}});
     Test::init_print({Test::TestMesh::cube_20x20x20, Test::TestMesh::cube_20x20x20}, print, model, config);
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, Orchestrator::instance(), print);
-    Steps::StepSlicing::run_step(Orchestrator::instance(), print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, Orchestrator::instance(), print);
     for (const slicing_step_t step : Steps::execution_order())
         print.mark_step_executed(step);
     REQUIRE(print.objects().size() == 2);

@@ -59,7 +59,7 @@ void prepare_tower_print(Print &print, Model &model, const DynamicPrintConfig &c
 void check_first_layer_hull(Print &print, const std::vector<WipeTowerFootprint> &towers)
 {
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, Orchestrator::instance(), print);
-    Steps::StepSlicing::run_step(Orchestrator::instance(), print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, Orchestrator::instance(), print);
     Points expected;
     for (const PrintObject &object : print.objects()) {
         REQUIRE(object.layer_count() > 0);

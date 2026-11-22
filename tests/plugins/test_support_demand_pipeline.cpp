@@ -130,7 +130,7 @@ TEST_CASE("Support demand dispatches pipeline and legacy providers in order", "[
     Print print;
     Test::init_print({make_cube(4., 8., 4.)}, print, model, config);
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
-    Steps::StepSlicing::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, print);
     bool saw_progress = false;
     bool saw_intermediate = false;

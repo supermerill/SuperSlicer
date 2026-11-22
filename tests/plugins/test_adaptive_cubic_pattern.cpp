@@ -662,7 +662,7 @@ TEST_CASE("Adaptive setup owns generation caches without a pre-infill step", "[p
         {"infill_extrusion_width", "0.45"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}}));
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
-    Steps::StepSlicing::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
     {
         ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});
@@ -759,7 +759,7 @@ TEST_CASE("Adaptive marked bridges stay in slicing coordinates for offset object
             {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}}));
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
-    Steps::StepSlicing::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
     ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});
     Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
@@ -865,7 +865,7 @@ TEST_CASE("Support Cubic preserves oriented paths through model transforms", "[p
 
         Orchestrator &orchestrator = Orchestrator::instance();
         Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
-        Steps::StepSlicing::run_step(orchestrator, prepared.print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, prepared.print);
         Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
         {
             ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});
@@ -1103,7 +1103,7 @@ void prepare_mixed_cubic_surfaces(PreparedPerimeterPrint &prepared)
 
     Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
-    Steps::StepSlicing::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
     {
         ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});

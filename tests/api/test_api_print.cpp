@@ -314,8 +314,8 @@ SCENARIO("PrintObject: Perimeter generation", "[Api][perimeter]") {
                 Orchestrator::RunContext context;
                 const Orchestrator::RunScope scope = orchestrator.enter_run(context, &print);
                 Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
+                Steps::StepSlicing::run_step(orchestrator, print);
             }
-            Steps::StepSlicing::run_step(orchestrator, print);
             {
                 Orchestrator::RunContext context;
                 const Orchestrator::RunScope scope = orchestrator.enter_run(context, &print);

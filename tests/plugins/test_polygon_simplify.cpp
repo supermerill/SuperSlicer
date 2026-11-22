@@ -117,7 +117,7 @@ std::vector<Polygons> sliced_layers(Test::TestMesh mesh)
     Orchestrator &host = Orchestrator::instance();
     Steps::StepLayerHeightGeneration::prepare(print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
-    Steps::StepSlicing::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, print);
     Steps::StepPostSlicing::prepare(print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, print);
     std::vector<Polygons> layers;

@@ -214,7 +214,7 @@ LayerPlanResult run_layer_height_and_slicing(const char *plugin_id, const int ra
     Orchestrator &orchestrator = Orchestrator::instance();
     run_layer_height_plugin(print, plugin_id);
     require_valid_layer_descriptors(print.object(0).layer_profile());
-    Steps::StepSlicing::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
 
     PrintObject &object = print.object(0);
     LayerPlanResult out;

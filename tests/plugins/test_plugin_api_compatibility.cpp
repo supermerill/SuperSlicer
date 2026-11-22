@@ -10,6 +10,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_slicing.h"
 
 using namespace Slic3r;
 
@@ -26,6 +27,8 @@ static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR == 2u);
 static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MINOR == 1u);
 
 namespace {
 const std::string plugin_types_abi = "[abi]\nslic3r_plugin_types.h=" +
@@ -338,6 +341,17 @@ TEST_CASE("Volume API 2.1 rejects 1.x packages and keeps 2.0 packages compatible
             plugin_types_abi + "slic3r_volume.h=" + version + "\n", current, error));
         CHECK(current.compatibility.compatible() == (std::string(version) != "2.2"));
     }
+}
+
+// Accept the old slicing record and the new array, but not a future minor.
+TEST_CASE("Slicing accepts legacy and current package requirements", "[plugins][abi][repository]")
+{
+    const std::string version = GENERATE(std::string("1.0"), std::string("1.1"), std::string("1.2"));
+    PluginPackageMetadata metadata;
+    std::string error;
+    REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
+        plugin_types_abi + "steps/slic3r_step_slicing.h=" + version + "\n", metadata, error));
+    CHECK(metadata.compatibility.compatible() == (version != "1.2"));
 }
 
 TEST_CASE("DLL and package validators share the same contract registry", "[plugins][abi][loader]")

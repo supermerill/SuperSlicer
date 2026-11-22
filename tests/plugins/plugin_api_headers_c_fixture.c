@@ -43,6 +43,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
@@ -60,6 +61,13 @@ _Static_assert(offsetof(plugin_vtable, api_version) == 4, "Table version offset"
 _Static_assert(offsetof(plugin_vtable, get_plugin_data) == 8, "Table getter offset");
 _Static_assert(offsetof(plugin_vtable, get_interface) < offsetof(plugin_vtable, setup), "Interface precedes legacy callbacks");
 _Static_assert(SLIC3R_PLUGIN_API_PIPELINE_INTERFACE == 63, "Pipeline interface ABI ID");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR == 1u && SLIC3R_PLUGIN_API_STEP_SLICING_MINOR == 1u,
+               "Slicing 1.1 adds a batch of object records");
+_Static_assert(offsetof(pipeline_slicing_payload, count) == 0 &&
+               sizeof(((pipeline_slicing_payload *)0)->count) == sizeof(uint32_t),
+               "Slicing count is a 32-bit field");
+_Static_assert(_Generic(((pipeline_slicing_payload *)0)->objects, const run_ctx_slicing *: 1, default: 0),
+               "Slicing borrows the legacy object records");
 _Static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR == 1u && SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR == 1u,
                "Layer height 1.1 adds an object array");
 _Static_assert(offsetof(pipeline_layer_height_payload, count) == 0 &&

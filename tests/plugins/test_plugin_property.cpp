@@ -1021,7 +1021,7 @@ TEST_CASE("Island reconstruction retains source extrusion owners after its slice
     Test::init_print({Test::TestMesh::cube_20x20x20}, print, model,
                      Test::PerimeterPluginTests::perimeter_config({}));
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, Orchestrator::instance(), print);
-    Steps::StepSlicing::run_step(Orchestrator::instance(), print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, Orchestrator::instance(), print);
     PrintObject *owners[2] = {&print.object(0), &print.mutable_auxiliary_object()};
     Layer *layers[3] = {&print.object(0).layer(0), nullptr, nullptr};
     for (size_t idx = 0; idx < 2; ++idx) {

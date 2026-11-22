@@ -21,22 +21,23 @@
 SliceVolume
 ===========
 
-This plugin performs the raw mesh-slicing stage for one Object. It converts
+This plugin performs the raw mesh-slicing stage for a Print. Each job converts
 the model, negative, and modifier volumes into ExPolygons at the already
 selected object-layer heights, assigns those polygons to print regions, and
 writes them into LayerRegion slices for later surface generation.
 
 The normal execution flow is:
 
-    run_impl()
-    |-- read the object layer Z positions
-    |-- slice every printable, negative, or modifier volume with the object
-    |   transform, resolution, and slicing mode
-    |-- assign sliced polygons to the destination print regions
-    |   |-- use the direct fast path when only one volume region is active
-    |   |-- use direct assignment when multiple regions do not overlap in XY
-    |   `-- use the complex clipping pass when active volume regions overlap
-    `-- move the completed region/layer collections into LayerRegion slices
+    pipeline_setup() [count all prepared layers]
+    pipeline_run() [join jobs; each uses execution storage and writes one object]
+        |-- read the object layer Z positions
+        |-- slice every printable, negative, or modifier volume with the object
+        |   transform, resolution, and slicing mode
+        |-- assign sliced polygons to the destination print regions
+        |   |-- use the direct fast path when only one volume region is active
+        |   |-- use direct assignment when multiple regions do not overlap in XY
+        |   `-- use the complex clipping pass when active volume regions overlap
+        `-- move the completed region/layer collections into LayerRegion slices
 
 `VolumeSlices` keeps the result of one volume indexed by object layer. The
 volume list is processed in stable ID order so overlapping regions have a
@@ -78,6 +79,33 @@ struct ComplexSlice
     uint32_t layer_idx = 0;
     float z = 0.f;
 };
+
+// Slice every requested Z plane. The polygon collections belong to the supplied storage.
+// Return an empty vector if there are no planes or the mesh is empty.
+std::vector<StoredExPolygonCollection> slice_volume(const Volume &volume, const std::vector<float> &slice_zs,
+    const c_mesh_slicing_params &params, storage_handle *storage, PluginCall run_ctx);
+// Slice only Z planes within the supplied ranges. Put each result at its original layer
+// index and leave out-of-range layers empty. The collections belong to the supplied storage.
+// Return an empty vector if no plane qualifies or the mesh is empty.
+std::vector<StoredExPolygonCollection> slice_volume(const Volume &volume, const std::vector<float> &slice_zs,
+    const std::vector<std::pair<float, float>> &ranges, const c_mesh_slicing_params &params,
+    storage_handle *storage, PluginCall run_ctx);
+// Apply volume clipping where simple region assignment would overlap.
+void process_complex_volume_regions_with_clipping(const run_ctx_slicing &ctx, storage_handle *storage,
+    const std::vector<VolumeSlices> &volume_slices, const std::vector<ComplexSlice> &complex_slices,
+    std::vector<std::vector<StoredExPolygonCollection>> &region_slices, PluginCall run_ctx);
+// Read the Z positions of prepared slice planes in millimeters, stopping if the call is cancelled.
+std::vector<float> slice_z_from_layers(const Object &object, PluginCall run_ctx);
+// Slice each contributing volume into collections owned by storage.
+std::vector<VolumeSlices> slice_volumes_inner(const run_ctx_slicing &ctx, const Print &print, const Object &object,
+                                              const std::vector<float> &slice_zs, storage_handle *storage, PluginCall run_ctx);
+// Resolve volume overlap and assign the owned polygons to each region and layer.
+std::vector<std::vector<StoredExPolygonCollection>> slices_to_regions(const run_ctx_slicing &ctx, const Print &print,
+    const Object &object, const std::vector<float> &slice_zs, std::vector<VolumeSlices> &&volume_slices,
+    storage_handle *storage, PluginCall run_ctx);
+// Move completed polygons to host regions; a stop may leave only some regions written.
+void write_region_slices(const run_ctx_slicing &ctx, Object object,
+                         std::vector<std::vector<StoredExPolygonCollection>> &&region_slices, PluginCall run_ctx);
 
 bool contains_z(c_bounding_box3f bbox, float z)
 {
@@ -169,7 +197,7 @@ std::vector<StoredExPolygonCollection> slice_volume(const Volume &volume,
                                                     const std::vector<float> &slice_zs,
                                                     const c_mesh_slicing_params &params,
                                                     storage_handle *storage,
-                                                    const plugin_run_context *run_ctx)
+                                                    PluginCall run_ctx)
 {
     if (slice_zs.empty() || volume.mesh().empty())
         return {};
@@ -192,7 +220,7 @@ std::vector<StoredExPolygonCollection> slice_volume(const Volume &volume,
                                                     const std::vector<std::pair<float, float>> &ranges,
                                                     const c_mesh_slicing_params &params,
                                                     storage_handle *storage,
-                                                    const plugin_run_context *run_ctx)
+                                                    PluginCall run_ctx)
 {
     if (slice_zs.empty() || ranges.empty() || volume.mesh().empty())
         return {};
@@ -236,7 +264,7 @@ void process_complex_volume_regions_with_clipping(
     const std::vector<VolumeSlices> &volume_slices,
     const std::vector<ComplexSlice> &complex_slices,
     std::vector<std::vector<StoredExPolygonCollection>> &region_slices,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     ClipperContext clipper(storage);
 
@@ -372,7 +400,7 @@ void process_complex_volume_regions_with_clipping(
     }
 }
 
-std::vector<float> slice_z_from_layers(const Object &object, const plugin_run_context *run_ctx)
+std::vector<float> slice_z_from_layers(const Object &object, PluginCall run_ctx)
 {
     // The low-level triangle slicer uses float coordinates, so keep the Z list
     // unscaled here. All comparisons against layer ranges are scaled explicitly
@@ -392,7 +420,7 @@ std::vector<VolumeSlices> slice_volumes_inner(const run_ctx_slicing &ctx,
                                               const Object &object,
                                               const std::vector<float> &slice_zs,
                                               storage_handle *storage,
-                                              const plugin_run_context *run_ctx)
+                                              PluginCall run_ctx)
 {
     // This follows PrintObjectSlice.cpp::slice_volumes_inner(): prepare one
     // MeshSlicingParamsEx-equivalent, slice only printable/negative/modifier
@@ -462,7 +490,7 @@ std::vector<std::vector<StoredExPolygonCollection>> slices_to_regions(const run_
                                                                       const std::vector<float> &slice_zs,
                                                                       std::vector<VolumeSlices> &&volume_slices,
                                                                       storage_handle *storage,
-                                                                      const plugin_run_context *run_ctx)
+                                                                      PluginCall run_ctx)
 {
     (void)print;
 
@@ -588,7 +616,7 @@ std::vector<std::vector<StoredExPolygonCollection>> slices_to_regions(const run_
 void write_region_slices(const run_ctx_slicing &ctx,
                          Object object,
                          std::vector<std::vector<StoredExPolygonCollection>> &&region_slices,
-                         const plugin_run_context *run_ctx)
+                         PluginCall run_ctx)
 {
     // STEP_SLICING owns raw slice generation only. Do not create Surface entries
     // here: surface generation is a later step and must see these raw slices as
@@ -651,44 +679,40 @@ const char *SliceVolume::progress_message_format_impl() const noexcept
     return "Slicing volumes: %u / %u layers";
 }
 
-void SliceVolume::setup_run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<PluginCallProgress> SliceVolume::pipeline_setup(PluginCall call, pipeline_slicing_payload &payload) const
 {
-    throw_if_cancelled(run_ctx);
-    // Progress is counted per layer, per object. setup_run() is called once for
-    // each object before run(), allowing PluginProgress to aggregate all workers.
-    const run_ctx_slicing *ctx = plugin_ctx_as_slicing(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    progress().add_max(Object(ctx->object).layer_count());
+    call.throw_if_cancelled();
+    auto progress = std::make_unique<PluginCallProgress>(call, payload.count);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, progress_message_format_impl());
+    for (uint32_t idx = 0; idx < payload.count; ++idx)
+        progress->add_max(Object(payload.objects[idx].object).layer_count());
+    return progress;
 }
 
-void SliceVolume::run_impl(const plugin_run_context *run_ctx) const
+void SliceVolume::pipeline_run(PluginCall call, pipeline_slicing_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    // This plugin is intentionally written through public ABI views. If a host
-    // object is missing from the step context, fail quietly; PluginBase handles
-    // exceptions and fatal error reporting for real failures.
-    const run_ctx_slicing *ctx = plugin_ctx_as_slicing(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->object == nullptr)
-        return;
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t idx, storage_handle *) {
+        const run_ctx_slicing &ctx = payload.objects[idx];
+        const Print print(ctx.print);
+        const Object object(ctx.object);
+        storage_handle *storage = worker.storage();
 
-    Print print(ctx->print);
-    Object object(ctx->object);
-    storage_handle *storage = run_ctx->plugin_storage;
+        const std::vector<float> slice_zs = slice_z_from_layers(object, worker);
+        worker.throw_if_cancelled();
+        std::vector<VolumeSlices> volume_slices = slice_volumes_inner(ctx, print, object, slice_zs, storage, worker);
+        worker.throw_if_cancelled();
+        std::vector<std::vector<StoredExPolygonCollection>> region_slices =
+            slices_to_regions(ctx, print, object, slice_zs, std::move(volume_slices), storage, worker);
 
-    std::vector<float> slice_zs = slice_z_from_layers(object, run_ctx);
-    throw_if_cancelled(run_ctx);
-    std::vector<VolumeSlices> volume_slices = slice_volumes_inner(*ctx, print, object, slice_zs, storage, run_ctx);
-    throw_if_cancelled(run_ctx);
-    std::vector<std::vector<StoredExPolygonCollection>> region_slices =
-        slices_to_regions(*ctx, print, object, slice_zs, std::move(volume_slices), storage, run_ctx);
-
-    throw_if_cancelled(run_ctx);
-    write_region_slices(*ctx, object, std::move(region_slices), run_ctx);
-    throw_if_cancelled(run_ctx);
-
-    progress().finish_run();
+        worker.throw_if_cancelled();
+        write_region_slices(ctx, object, std::move(region_slices), worker);
+        worker.throw_if_cancelled();
+        // In a batch, show the layer total as soon as an object finishes.
+        // Keep the completed count at zero until all objects have published.
+        if (payload.count > 1)
+            progress.increment_by(0);
+        progress.finish_run();
+    });
 }
 
 void register_slice_volume_plugin(orchestrator_handle *orch)

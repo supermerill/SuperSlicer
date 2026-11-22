@@ -286,7 +286,7 @@ inline bool step_uses_pipeline_runner(slicing_step_t step) noexcept
            step == STEP_EXTRUSION_EDIT || step == STEP_GCODE || step == STEP_WIPETOWER ||
            step == STEP_ORDERING || step == STEP_POST_INFILL || step == STEP_POST_PERIMETER ||
            step == STEP_POST_SLICING || step == STEP_SURFACE_GENERATION ||
-           step == STEP_FINALIZE_SLICING || step == STEP_LAYER_HEIGHT;
+           step == STEP_FINALIZE_SLICING || step == STEP_LAYER_HEIGHT || step == STEP_SLICING;
 }
 
 } // namespace Steps

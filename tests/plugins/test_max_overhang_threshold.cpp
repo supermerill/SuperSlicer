@@ -154,7 +154,7 @@ void run_until_post_slicing(Model &model, Print &print, const DynamicPrintConfig
     const Clock::time_point prepared = Clock::now();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
     const Clock::time_point heights = Clock::now();
-    Steps::StepSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
     const Clock::time_point sliced = Clock::now();
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
     const Clock::time_point processed = Clock::now();

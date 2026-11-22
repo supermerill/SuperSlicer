@@ -1032,7 +1032,7 @@ TEST_CASE("Post-perimeter pipeline completes both objects in its progress total"
     PreparedPerimeterPrint prepared;
     Test::init_print({make_cube(6., 6., 3.), make_cube(6., 6., 5.)}, prepared.print, prepared.model, perimeter_config({}));
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, prepared.print);
-    Steps::StepSlicing::run_step(host, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, prepared.print);
     REQUIRE(prepared.print.objects().size() == 2);
     const size_t first = prepared.print.object(0).layer_count();
     const size_t second = prepared.print.object(1).layer_count();
@@ -1082,7 +1082,7 @@ TEST_CASE("Post-slicing completes legacy and native editors before attaching reg
     Test::init_print({make_cube(6., 6., 3.), make_cube(6., 6., 5.)}, prepared.print, prepared.model,
                      perimeter_config({{"overhangs_fill_slope", "1"}, {"overhangs_max_slope", "1"}}));
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, prepared.print);
-    Steps::StepSlicing::run_step(host, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, prepared.print);
     const_cast<PrintConfig &>(prepared.print.config()).spiral_vase.value = true;
     REQUIRE(prepared.print.objects().size() == 2);
     REQUIRE(prepared.print.object(0).layer_count() != prepared.print.object(1).layer_count());

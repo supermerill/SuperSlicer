@@ -121,7 +121,7 @@ DemandSummary summarize_support_demand(const PrintObject &object)
 void run_until_support_demand_input(Orchestrator &orchestrator, Print &print)
 {
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, print);
-    Steps::StepSlicing::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
 }
 
