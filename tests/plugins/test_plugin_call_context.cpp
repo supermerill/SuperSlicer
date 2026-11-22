@@ -22,17 +22,21 @@
 #include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_geometry.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Print.hpp"
 
 // Exercise the execution handle without invoking a slicing step. Each case
-// owns a Print and its run context. Workers finish before the execution is
-// destroyed, and observations are asserted only on the test thread.
+// owns the Prints and run contexts it uses. Workers finish before their
+// executions are destroyed, and observations are asserted only on the test thread.
 //
-//   tests -> ExecutionFixture -> register a plugin that does no work
+//   tests -> ExecutionFixture -> call_probe -> register a plugin that does no work
+//         -> call_probe directly when a test manages its own Prints
 //       -> call context functions -> poll or update the supplied execution
 //       -> PluginCallProgress -> publish worker counts and phase changes to the owning Print
-//       -> parallel loop -> record callback results or synchronize two callbacks
+//       -> parallel loop -> record callback results or wait for a worker
+//           -> enter a nested loop and stop only its Print's run
+//           -> check the previous binding after the loop returns or throws
 //       -> destroy execution -> observe release of an owned extrusion object
 
 namespace slic3r_api::detail {
@@ -105,8 +109,8 @@ struct ExecutionFixture
     Orchestrator::RunScope scope = host.enter_run(run, &print);
 };
 
-// Wait for both callbacks. A timed wait lets the scratch test skip if TBB does
-// not schedule a second callback concurrently.
+// One-use barrier for exactly two arrivals. A timed wait reports if the
+// second arrival did not occur before the deadline.
 struct Rendezvous
 {
     std::mutex mutex;
@@ -542,6 +546,144 @@ TEST_CASE_METHOD(ExecutionFixture, "Loop scratch is released before the next ser
     }) == 0);
     CHECK(probe.started == 2);
     CHECK(probe.observed);
+}
+
+// On a TBB worker, switch to a second Print's run and stop it without
+// stopping the outer execution or changing the global stop flag.
+TEST_CASE("A worker restores the outer run after a nested loop stops its own run", "[plugins][plugin-call-context]")
+{
+    if (tbb::this_task_arena::max_concurrency() < 2 ||
+        tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) < 2) {
+        WARN("Two TBB slots are needed to run a callback off the caller thread");
+        return;
+    }
+    Orchestrator &host = Orchestrator::instance();
+    Plugin &plugin = call_probe(host);
+    Print outer_print, inner_print;
+    Orchestrator::RunContext outer_run, inner_run;
+    PluginExecution outer(host, plugin, outer_print, STEP_SUPPORT, outer_run);
+    PluginExecution inner(host, plugin, inner_print, STEP_SUPPORT, inner_run);
+    struct WorkerProbe {
+        std::thread::id caller;
+        const plugin_call_context *inner_call;
+        const Plugin &plugin;
+        std::mutex mutex;
+        std::condition_variable worker_ready;
+        std::atomic_bool worker_claimed {false};
+        bool caller_waited = false;
+        Orchestrator::RunContext *before_inner = nullptr;
+        Orchestrator::RunContext *inside_inner = nullptr;
+        Orchestrator::RunContext *after_inner = nullptr;
+        bool inner_cancelled = false;
+        bool outer_cancelled = true;
+        int32_t inner_result = -1;
+    } probe {std::this_thread::get_id(), inner.handle(), plugin};
+
+    REQUIRE(host.find_run_context(nullptr) == nullptr);
+    const bool global_before = host.is_plugin_cancelled();
+    int32_t outer_result;
+    Orchestrator::RunContext *caller_after_loop;
+    {
+        Orchestrator::RunScope outer_scope = host.enter_run(outer_run, &outer_print);
+        Orchestrator::RunScope inner_scope = host.enter_run(inner_run, &inner_print);
+        tbb::task_arena arena(2);
+        outer_result = arena.execute([&] {
+            return plugin_call_parallel_for(outer.handle(), 0, 2,
+                [](const plugin_call_context *, uint32_t, storage_handle *, void *data) {
+                    WorkerProbe &probe = *static_cast<WorkerProbe *>(data);
+                    if (std::this_thread::get_id() == probe.caller) {
+                        // Give TBB time to schedule the other index off this thread.
+                        if (!probe.caller_waited) {
+                            probe.caller_waited = true;
+                            std::unique_lock<std::mutex> lock(probe.mutex);
+                            probe.worker_ready.wait_for(lock, std::chrono::seconds(5),
+                                [&] { return probe.worker_claimed.load(); });
+                        }
+                        return;
+                    }
+                    if (probe.worker_claimed.exchange(true))
+                        return;
+                    {
+                        // Use the wait mutex so the caller cannot miss the notification.
+                        const std::lock_guard<std::mutex> lock(probe.mutex);
+                        probe.worker_ready.notify_one();
+                    }
+                    Orchestrator &host = Orchestrator::instance();
+                    probe.before_inner = host.find_run_context(nullptr);
+                    probe.inner_result = plugin_call_parallel_for(probe.inner_call, 0, 1,
+                        [](const plugin_call_context *, uint32_t, storage_handle *, void *data) {
+                            WorkerProbe &probe = *static_cast<WorkerProbe *>(data);
+                            Orchestrator &host = Orchestrator::instance();
+                            probe.inside_inner = host.find_run_context(nullptr);
+                            host.request_plugin_cancel(probe.plugin);
+                            probe.inner_cancelled = host.is_plugin_cancelled();
+                        }, &probe);
+                    probe.after_inner = host.find_run_context(nullptr);
+                    probe.outer_cancelled = host.is_plugin_cancelled();
+                }, &probe);
+        });
+        caller_after_loop = host.find_run_context(nullptr);
+    }
+    const bool global_after = host.is_plugin_cancelled();
+    // A missing run binding can set the global flag; do not leave it set for later tests.
+    if (!global_before && global_after)
+        host.reset_plugin_cancel();
+
+    CHECK(global_after == global_before);
+    CHECK(outer_result == 0);
+    CHECK(caller_after_loop == &inner_run);
+    if (!probe.worker_claimed.load()) {
+        WARN("TBB did not schedule an off-thread callback before the deadline");
+        return;
+    }
+    CHECK(probe.before_inner == &outer_run);
+    CHECK(probe.inner_result == 0);
+    CHECK(probe.inside_inner == &inner_run);
+    CHECK(probe.inner_cancelled);
+    CHECK(probe.after_inner == &outer_run);
+    CHECK_FALSE(probe.outer_cancelled);
+    CHECK_FALSE(outer_run.plugin_cancel_requested());
+    CHECK(inner_run.plugin_cancel_requested());
+    CHECK(inner_run.plugin_stop_cause().plugin == &plugin);
+}
+
+// Bind one run over another on the caller thread, then verify that the previous run
+// is restored both after return and after PluginCall::parallel_for rethrows a callback exception.
+TEST_CASE_METHOD(ExecutionFixture, "Nested loop callbacks restore the caller's run", "[plugins][plugin-call-context]")
+{
+    Print inner_print;
+    Orchestrator::RunContext inner_run;
+    Orchestrator::RunScope inner_print_scope = host.enter_run(inner_run, &inner_print);
+    PluginExecution outer(host, plugin, print, STEP_SUPPORT, run);
+    PluginExecution inner(host, plugin, inner_print, STEP_SUPPORT, inner_run);
+    const bool throw_in_callback = GENERATE(false, true);
+    struct CallbackError {};
+    Orchestrator::RunContext *in_outer = nullptr;
+    Orchestrator::RunContext *in_inner = nullptr;
+    Orchestrator::RunContext *after_inner = nullptr;
+    bool caught = false;
+
+    tbb::task_arena arena(1);
+    arena.execute([&] {
+        slic3r_api::PluginCall(outer.handle()).parallel_for(0, 1, [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
+            in_outer = host.find_run_context(nullptr);
+            try {
+                slic3r_api::PluginCall(inner.handle()).parallel_for(0, 1, [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
+                    in_inner = host.find_run_context(nullptr);
+                    if (throw_in_callback)
+                        throw CallbackError{};
+                });
+            } catch (const CallbackError &) {
+                caught = true;
+            }
+            after_inner = host.find_run_context(nullptr);
+        });
+    });
+    CHECK(in_outer == &run);
+    CHECK(in_inner == &inner_run);
+    CHECK(after_inner == &run);
+    CHECK(host.find_run_context(nullptr) == &inner_run);
+    CHECK(caught == throw_in_callback);
 }
 
 // Record dispatch and verify that ambient cancellation cannot omit indices; only this execution's cancellation can.

@@ -24,6 +24,8 @@ public:
 
     // Borrow a stable C handle for this execution, valid until it is destroyed.
     const plugin_call_context *handle() const noexcept;
+    // Make the borrowed run active on this thread until the returned scope ends.
+    Orchestrator::RunScope bind_run() const;
     // Borrow the Print whose running step controls data-tree edits.
     const Print &print() const noexcept { return *m_context.print; }
     // Test whether this plugin execution reported an error.

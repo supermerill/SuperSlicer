@@ -19,7 +19,11 @@
 // forwarding it to the orchestrator. The existing orchestrator callbacks queue diagnostics and
 // publish progress, using the Print and run explicitly supplied by the host.
 // A loop owns its TBB cancellation group and destroys each callback's scratch
-// storage before joining. The caller keeps the context and user data alive.
+// storage before joining. For each callback, a RunScope makes the execution's
+// run active on the executing thread so host operations without an explicit
+// run can still find it. The scope restores the previous run before scratch
+// cleanup, even when a callback runs on a thread already serving another run.
+// The caller keeps the context and user data alive.
 //
 //   PluginExecution::PluginExecution -> bind the borrowed host state
 //   plugin_call_is_cancelled -> stopped -> failed and poll Print/run
@@ -28,7 +32,8 @@
 //   plugin_call_report_progress -> report_progress -> clamp, drop non-increasing updates without text, publish
 //   plugin_call_execution_storage -> execution_storage -> borrow owned storage
 //   plugin_call_parallel_for -> TBB range dispatch
-//       -> poll cancellation, then call the plugin with local scratch
+//       -> poll cancellation, bind the execution's run, and call the plugin with local scratch
+//       -> restore the thread's previous run on return or exception
 //       -> on host failure after a callback, join and report an execution error
 //   PluginExecution destructor -> release owned storage and its allocations
 
@@ -71,6 +76,7 @@ int32_t plugin_call_parallel_for(const plugin_call_context *ctx, uint32_t begin,
     if (begin >= end)
         return 0;
 
+    const Slic3r::PluginExecution &execution = *reinterpret_cast<const Slic3r::PluginExecution *>(ctx);
     std::atomic_bool called {false};
     try {
         // Ambient TBB cancellation must not skip indices in this execution.
@@ -78,11 +84,12 @@ int32_t plugin_call_parallel_for(const plugin_call_context *ctx, uint32_t begin,
         tbb::parallel_for(tbb::blocked_range<uint32_t>(begin, end), [&](const tbb::blocked_range<uint32_t> &range) {
             for (uint32_t index = range.begin(); index != range.end(); ++index) {
                 Slic3r::PluginStorage scratch;
-                if (plugin_call_is_cancelled(ctx))
+                if (execution.stopped())
                     return;
                 // Record that a callback started, so a later host failure also fails the execution.
                 called.store(true);
                 try {
+                    const Slic3r::Orchestrator::RunScope run_scope = execution.bind_run();
                     fn(ctx, index, reinterpret_cast<storage_handle *>(&scratch), user_data);
                 } catch (...) {
                     try {
@@ -119,6 +126,11 @@ PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Pri
 const plugin_call_context *PluginExecution::handle() const noexcept
 {
     return reinterpret_cast<const plugin_call_context *>(this);
+}
+
+Orchestrator::RunScope PluginExecution::bind_run() const
+{
+    return m_context.orchestrator->bind_run(&m_context);
 }
 
 bool PluginExecution::failed() const noexcept
