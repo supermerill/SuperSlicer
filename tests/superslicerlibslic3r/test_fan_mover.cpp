@@ -5,6 +5,8 @@
 #include "test_data.hpp"
 #include <libslic3r/GCode/FanMover.hpp>
 #include <libslic3r/ExtrusionEntity.hpp>
+#include <libslic3r/Config/FFFPrintConfig.hpp>
+#include <libslic3r/Config/PrintConfig.hpp>
 
 #include <boost/algorithm/string.hpp>
 
@@ -12,9 +14,31 @@ using namespace Slic3r;
 using namespace Slic3r::Geometry;
 using namespace Slic3r::Test;
 
+// The writer and the G-code parser read the static option caches, which exist only once the definitions are built.
+static void init_fan_mover_test_config()
+{
+    static const bool initialized = [] {
+        PrintConfigDef::instance_mutable().init_common_params();
+        init_fff_params(PrintConfigDef::instance_mutable());
+        initialize_fff_print_config_cache();
+        PrintConfigDef::instance_mutable().finalize();
+        return true;
+    }();
+    (void) initialized;
+}
+
+// The parser reads its G-code flavor settings from the config.
+static const FullPrintConfig &fan_mover_test_config()
+{
+    static const FullPrintConfig instance;
+    return instance;
+}
+
 // note: F600: 10mm/s
 
 TEST_CASE("Simple gcode") {
+
+    init_fan_mover_test_config();
 
     GCodeWriter writer;
     //what's used from the writer:
@@ -38,7 +62,7 @@ TEST_CASE("Simple gcode") {
     
     SECTION("disable evrything")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    0,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    true,  // use_relative_e_distances.value,
@@ -51,7 +75,7 @@ TEST_CASE("Simple gcode") {
 
     SECTION("only kickstart 1sec")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    0,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    true,  // use_relative_e_distances.value,
@@ -74,7 +98,7 @@ TEST_CASE("Simple gcode") {
     
     SECTION("only speedup 1sec")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    1,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    true,  // use_relative_e_distances.value,
@@ -96,7 +120,7 @@ TEST_CASE("Simple gcode") {
     
     SECTION("speedup deactivated on not-overhangs")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    1,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    true,  // use_relative_e_distances.value,
@@ -104,30 +128,29 @@ TEST_CASE("Simple gcode") {
                                    0      // fan_kickstart.value));
         );
         std::string type_not_overhang;
-        SECTION("erNone") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erNone) + "\n"; }
-        SECTION("erPerimeter") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erPerimeter) + "\n"; }
-        SECTION("erExternalPerimeter") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erExternalPerimeter) + "\n"; }
-        SECTION("erInternalInfill") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erInternalInfill) + "\n"; }
-        SECTION("erSolidInfill") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erSolidInfill) + "\n"; }
-        SECTION("erTopSolidInfill") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erTopSolidInfill) + "\n"; }
-        SECTION("erBridgeInfill") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erBridgeInfill) + "\n"; } //note: bridge infill isn't overhang
-        SECTION("erInternalBridgeInfill") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erInternalBridgeInfill) + "\n"; }
-        SECTION("erThinWall") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erThinWall) + "\n"; }
-        SECTION("erGapFill") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erGapFill) + "\n"; }
-        SECTION("erSkirt") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erSkirt) + "\n"; }
-        SECTION("erSupportMaterial") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erSupportMaterial) + "\n"; }
-        SECTION("erSupportMaterialInterface") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erSupportMaterialInterface) + "\n"; }
-        SECTION("erWipeTower") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erWipeTower) + "\n"; }
-        SECTION("erMilling") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erMilling) + "\n"; }
-        SECTION("erCustom") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erCustom) + "\n"; }
-        SECTION("erMixed") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erMixed) + "\n"; }
-        SECTION("erTravel") { type_not_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erTravel) + "\n"; }
+        SECTION("Perimeter") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::Perimeter) + "\n"; }
+        SECTION("ExternalPerimeter") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::ExternalPerimeter) + "\n"; }
+        SECTION("InternalInfill") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::InternalInfill) + "\n"; }
+        SECTION("SolidInfill") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::SolidInfill) + "\n"; }
+        SECTION("TopSolidInfill") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::TopSolidInfill) + "\n"; }
+        SECTION("Ironing") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::Ironing) + "\n"; }
+        SECTION("BridgeInfill") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::BridgeInfill) + "\n"; }
+        SECTION("InternalBridgeInfill") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::InternalBridgeInfill) + "\n"; }
+        SECTION("ThinWall") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::ThinWall) + "\n"; }
+        SECTION("GapFill") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::GapFill) + "\n"; }
+        SECTION("Skirt") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::Skirt) + "\n"; }
+        SECTION("SupportMaterial") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::SupportMaterial) + "\n"; }
+        SECTION("SupportMaterialInterface") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::SupportMaterialInterface) + "\n"; }
+        SECTION("WipeTower") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::WipeTower) + "\n"; }
+        SECTION("Milling") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::Milling) + "\n"; }
+        SECTION("Custom") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::Custom) + "\n"; }
+        SECTION("Travel") { type_not_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::Travel) + "\n"; }
         std::string processed_gcode = fan_mover.process_gcode(type_not_overhang + gcode, true);
         REQUIRE(type_not_overhang + gcode == processed_gcode);
     }
     SECTION("speedup activated on overhangs")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    1,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    true,  // use_relative_e_distances.value,
@@ -135,7 +158,7 @@ TEST_CASE("Simple gcode") {
                                    0      // fan_kickstart.value));
         );
         std::string type_overhang;
-        SECTION("erOverhangPerimeter") { type_overhang = std::string(";TYPE:") + ExtrusionEntity::role_to_string(ExtrusionRole::erOverhangPerimeter) + "\n"; }
+        SECTION("OverhangPerimeter") { type_overhang = std::string(";TYPE:") + gcode_extrusion_role_to_string(GCodeExtrusionRole::OverhangPerimeter) + "\n"; }
         std::string processed_gcode = fan_mover.process_gcode(type_overhang + gcode, true);
         std::string wanted_gcode;
         wanted_gcode += "M107\n";
@@ -151,7 +174,7 @@ TEST_CASE("Simple gcode") {
     
     SECTION("erase double M107")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    0,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    true,  // use_relative_e_distances.value,
@@ -165,7 +188,7 @@ TEST_CASE("Simple gcode") {
     }
     SECTION("erase M107-like M106 -> M107")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    0,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    true,  // use_relative_e_distances.value,
@@ -180,7 +203,7 @@ TEST_CASE("Simple gcode") {
     //TODO?
     //SECTION("erase M106 -> M107")
     //{
-    //    Slic3r::FanMover fan_mover(writer,
+    //    Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
     //                               0,     // fan_speedup_time.value,
     //                               false, // with_D_option
     //                               true,  // use_relative_e_distances.value,
@@ -197,6 +220,7 @@ TEST_CASE("Simple gcode") {
 
 TEST_CASE("Simple gcode (absoute)")
 {
+    init_fan_mover_test_config();
     GCodeWriter writer;
     // what's used from the writer:
     writer.config.gcode_comments.value = false;
@@ -220,7 +244,7 @@ TEST_CASE("Simple gcode (absoute)")
     
     SECTION("disable evrything")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    0,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    false,  // use_relative_e_distances.value,
@@ -233,7 +257,7 @@ TEST_CASE("Simple gcode (absoute)")
 
     SECTION("only kickstart 1sec")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    0,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    false,  // use_relative_e_distances.value,
@@ -256,7 +280,7 @@ TEST_CASE("Simple gcode (absoute)")
     
     SECTION("only speedup 1sec")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    1,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    false,  // use_relative_e_distances.value,
@@ -542,7 +566,7 @@ TEST_CASE("G2/G3 gcode")
             s += "M204 S5000\n";
             s += "G1 X163.2 Y127.595\n";
             s += "; end travel\n";
-            s += ";TYPE:Internal perimeter\n";
+            s += ";TYPE:Perimeter\n";
             s += ";WIDTH:0.702708\n";
             s += ";HEIGHT:0.2\n";
            if(!remove_useless)  s += "M106 S25.5\n";
@@ -554,6 +578,7 @@ TEST_CASE("G2/G3 gcode")
 
     const std::string gcode = create_gcode(false, false);
     //"M106 S25.5\n";
+    init_fan_mover_test_config();
     GCodeWriter       writer;
     // what's used from the writer:
     writer.config.gcode_comments.value = false;
@@ -564,7 +589,7 @@ TEST_CASE("G2/G3 gcode")
 
     SECTION("disable evrything")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    0,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    false,  // use_relative_e_distances.value,
@@ -579,7 +604,7 @@ TEST_CASE("G2/G3 gcode")
 
     SECTION("4061 bug")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    .486,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    false,  // use_relative_e_distances.value,
@@ -598,6 +623,7 @@ TEST_CASE("4113 bug (erase all fan command after a point)") {
     std::string gcode_output = read_to_string(std::string(TEST_DATA_DIR) + "/test_gcode/4113_fan_mover_ok.gcode");
     
     //"M106 S25.5\n";
+    init_fan_mover_test_config();
     GCodeWriter       writer;
     // what's used from the writer:
     writer.config.gcode_comments.value = false;
@@ -608,7 +634,7 @@ TEST_CASE("4113 bug (erase all fan command after a point)") {
 
     SECTION("disable evrything")
     {
-        Slic3r::FanMover fan_mover(writer,
+        Slic3r::FanMover fan_mover(writer, fan_mover_test_config(),
                                    1,     // fan_speedup_time.value,
                                    false, // with_D_option
                                    true,  // use_relative_e_distances.value,
