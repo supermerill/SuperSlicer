@@ -15,7 +15,7 @@
 #ifndef plugins_support_common_columns_hpp_
 #define plugins_support_common_columns_hpp_
 
-#include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportLayers.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportParams.hpp"
@@ -33,7 +33,7 @@ bool has_support_columns(const Object &object);
 // the slab, and the areas of every contact and interface slab that overlaps it in Z. Under an object surface the column ends at the
 // Z of the family's top contact (top_contact_z()); a rest too thin to print there joins the slab below in one thicker cap. Does nothing when has_support_columns() is
 // false. The new slabs and their geometry are owned by out; cancellation, geometry and allocation failures propagate.
-void add_support_columns(const plugin_run_context *context, const Print &print, const Object &object, const SupportParams &params,
+void add_support_columns(PluginCall context, const Print &print, const Object &object, const SupportParams &params,
                          GeneratedSupport &out);
 } // namespace slic3r_api::Support::Common
 

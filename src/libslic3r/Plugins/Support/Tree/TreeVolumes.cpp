@@ -146,8 +146,19 @@ std::vector<coord_t> build_radius_steps(const coord_t min_radius, const coord_t 
 // Copies settings and caches simplified real-layer rings in run_storage, reserving empty per-layer union collections for lazy initialization; views are borrowed during construction. Cancellation
 // and allocation failures propagate; the supplied storage and the context, when non-null, must outlive the resulting volumes.
 TreeVolumes::TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings, storage_handle *run_storage,
-                         const plugin_run_context *context) :
-    m_context(context),
+                         const plugin_run_context *context)
+    : TreeVolumes(object, print, settings, run_storage, slic3r_api::PluginCall(nullptr), context)
+{}
+
+TreeVolumes::TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings, storage_handle *run_storage,
+                         slic3r_api::PluginCall call)
+    : TreeVolumes(object, print, settings, run_storage, call, nullptr)
+{}
+
+TreeVolumes::TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings, storage_handle *run_storage,
+                         slic3r_api::PluginCall call, const plugin_run_context *legacy_context) :
+    m_call(call),
+    m_stop(call.context() != nullptr ? slic3r_api::CancellationToken(call) : slic3r_api::CancellationToken(legacy_context)),
     m_run_storage(run_storage),
     m_min_resolution(settings.resolution),
     m_support_rests_on_model(settings.support_rests_on_model),
@@ -173,7 +184,9 @@ TreeVolumes::TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Pri
     // obstacles of the branches.
     // The helper checks the context before and after slicing each volume and between its cleaned layers; the slicing of one mesh
     // checks it too, at the coarse granularity of the native slicer.
-    m_anti_overhang = Common::slice_support_volumes(print, object, RAW_VOLUME_TYPE_NO_SUPPORT_ZONE, run_storage, m_context);
+    m_anti_overhang = call.context() != nullptr
+        ? Common::slice_support_volumes(print, object, RAW_VOLUME_TYPE_NO_SUPPORT_ZONE, run_storage, call)
+        : Common::slice_support_volumes(print, object, RAW_VOLUME_TYPE_NO_SUPPORT_ZONE, run_storage, legacy_context);
     const uint32_t layer_count = object.layer_count();
     m_layer_outlines.reserve(layer_count);
     m_layer_outline_regions.reserve(layer_count);
@@ -185,13 +198,13 @@ TreeVolumes::TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Pri
         m_placeable_regions.emplace_back(run_storage);
     }
     // One scratch storage holds the outline-simplification temporaries; their results move to run storage.
-    with_scratch_storage([&](storage_handle *scratch_storage) {
+    with_scratch_storage(m_call, [&](storage_handle *scratch_storage) {
         // The outline of every layer, simplified with the resolution of the settings, moved to the run storage.
         for (uint32_t layer_idx = 0; layer_idx < layer_count; ++ layer_idx) {
             const StoredPolygonCollection rings = to_polygons(scratch_storage, object.layer(layer_idx).slices());
             StoredPolygonCollection simplified = slic3r_api::polygons_simplify(scratch_storage, rings, double(settings.resolution));
             m_layer_outlines.emplace_back(moved_to_storage(run_storage, simplified));
-            slic3r_api::throw_if_cancelled(m_context);
+            m_stop.throw_if_cancelled();
         }
     });
     // The helper that slices the zones may drop a cancellation at the boundary of its job: no half-built object leaves the constructor.
@@ -232,7 +245,7 @@ void TreeVolumes::precalculate(const coord_t max_layer)
     m_precalculated = true;
     const TreeSettings &config = m_settings;
 
-    slic3r_api::throw_if_cancelled(m_context);
+    m_stop.throw_if_cancelled();
 
     // The radius each distance to top may have, keyed by the highest layer where it is needed. The simulation runs from the top
     // layer down, so that the caches cover exactly the layers a tree can reach.
@@ -265,7 +278,7 @@ void TreeVolumes::precalculate(const coord_t max_layer)
         }
     }
 
-    slic3r_api::throw_if_cancelled(m_context);
+    m_stop.throw_if_cancelled();
 
     std::vector<RadiusLayerPair> relevant_avoidance_radiis{ radius_until_layer.begin(), radius_until_layer.end() };
 
@@ -318,7 +331,7 @@ void TreeVolumes::calculateCollision(const coord_t radius, const LayerIndex max_
     // The layers are computed by parallel loops. Each chunk of a loop works in a scratch storage of its own, so that the chunks do not wait
     // for each other on the lock of a storage; the results are moved into the collections of result_storage, which are allocated before
     // the loops and hold them until they are published.
-    with_scratch_storage([&](storage_handle *result_storage) {
+    with_scratch_storage(m_call, [&](storage_handle *result_storage) {
         const std::vector<StoredPolygonCollection> &outlines = m_layer_outlines;
         const coord_t xy_distance = m_settings.xy_distance;
         const std::vector<uint32_t> &bottom_windows = m_settings.z_distance_bottom_layers;
@@ -344,7 +357,7 @@ void TreeVolumes::calculateCollision(const coord_t radius, const LayerIndex max_
         tbb::parallel_for(tbb::blocked_range<LayerIndex>(collision_areas_offsetted.begin(), collision_areas_offsetted.end()),
             [&outlines, offset_value = radius + xy_distance, &collision_areas_offsetted, this]
             (const tbb::blocked_range<LayerIndex> &range) {
-                with_scratch_storage([&](storage_handle *storage) {
+                with_scratch_storage(m_call, [&](storage_handle *storage) {
                     for (LayerIndex layer_idx = range.begin(); layer_idx != range.end(); ++ layer_idx) {
                         // jtRound is not needed here, as the overshoot can not cause errors in the algorithm, because no assumptions are made about the model.
                         if (offset_value == 0)
@@ -353,7 +366,7 @@ void TreeVolumes::calculateCollision(const coord_t radius, const LayerIndex max_
                             const StoredExPolygonCollection &regions = outline_regions(layer_idx);
                             collision_areas_offsetted[layer_idx].move_from(polygons_offset(storage, regions, offset_value, CLIPPER_JOIN_MITER, 1.2));
                         }
-                        slic3r_api::throw_if_cancelled(m_context);
+                        m_stop.throw_if_cancelled();
                     }
                 });
             });
@@ -366,7 +379,7 @@ void TreeVolumes::calculateCollision(const coord_t radius, const LayerIndex max_
             [&collision_areas_offsetted, &outlines, &anti_overhang = m_anti_overhang, radius, xy_distance, &bottom_windows, &top_windows,
                 min_resolution = m_min_resolution, &data, this]
             (const tbb::blocked_range<LayerIndex>& range) {
-                with_scratch_storage([&](storage_handle *storage) {
+                with_scratch_storage(m_call, [&](storage_handle *storage) {
                     for (LayerIndex layer_idx = range.begin(); layer_idx != range.end(); ++ layer_idx) {
                         StoredPolygonCollection collisions(storage);
                         assert(layer_idx >= 0 && layer_idx < LayerIndex(top_windows.size()) && layer_idx < LayerIndex(bottom_windows.size()));
@@ -389,7 +402,7 @@ void TreeVolumes::calculateCollision(const coord_t radius, const LayerIndex max_
                             polygons_union(storage, collisions, polygons_offset(storage, anti_overhang[layer_idx], radius, CLIPPER_JOIN_MITER, 1.2)) :
                             polygons_union(storage, collisions);
                         data[layer_idx].move_from(slic3r_api::polygons_simplify(storage, merged, double(min_resolution)));
-                        slic3r_api::throw_if_cancelled(m_context);
+                        m_stop.throw_if_cancelled();
                     }
                 });
             });
@@ -400,7 +413,7 @@ void TreeVolumes::calculateCollision(const coord_t radius, const LayerIndex max_
                 [&collision_areas_offsetted, &outlines, &anti_overhang = m_anti_overhang, min_resolution = m_min_resolution,
                     &bottom_windows, xy_distance, &data_placeable, this]
                 (const tbb::blocked_range<LayerIndex>& range) {
-                    with_scratch_storage([&](storage_handle *storage) {
+                    with_scratch_storage(m_call, [&](storage_handle *storage) {
                         for (LayerIndex layer_idx = range.begin(); layer_idx != range.end(); ++ layer_idx) {
                             assert(layer_idx >= 0 && layer_idx < LayerIndex(bottom_windows.size()));
                             const LayerIndex layer_idx_below = layer_idx - LayerIndex(bottom_windows[layer_idx]) - 1;
@@ -415,7 +428,7 @@ void TreeVolumes::calculateCollision(const coord_t radius, const LayerIndex max_
                                 polygons_diff(storage, surface, polygons_union(storage, current, anti_overhang[layer_idx_below])) :
                                 polygons_diff(storage, surface, current);
                             data_placeable[layer_idx].move_from(slic3r_api::polygons_simplify(storage, free_area, double(min_resolution)));
-                            slic3r_api::throw_if_cancelled(m_context);
+                            m_stop.throw_if_cancelled();
                         }
                     });
                 });
@@ -453,7 +466,7 @@ void TreeVolumes::calculateCollisionHolefree(const std::vector<RadiusLayerPair> 
     tbb::parallel_for(tbb::blocked_range<LayerIndex>(0, max_layer + 1, keys.size()),
         [&](const tbb::blocked_range<LayerIndex> &range) {
         // The scratch storage of the chunk holds its results and its temporaries; the cache moves the results to the run storage.
-        with_scratch_storage([&](storage_handle *storage) {
+        with_scratch_storage(m_call, [&](storage_handle *storage) {
             std::vector<std::pair<RadiusLayerPair, StoredPolygonCollection>> data;
             data.reserve(range.size() * keys.size());
             for (LayerIndex layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
@@ -470,7 +483,7 @@ void TreeVolumes::calculateCollisionHolefree(const std::vector<RadiusLayerPair> 
                         const StoredExPolygonCollection regions = expolygons_union(storage, this->getCollision(m_settings.branch_radius, layer_idx));
                         const StoredPolygonCollection shrunk = polygons_offset(storage, regions, 5 - increase_radius_ceil, CLIPPER_JOIN_ROUND, m_min_resolution);
                         data.back().second.move_from(slic3r_api::polygons_simplify(storage, shrunk, double(m_min_resolution)));
-                        slic3r_api::throw_if_cancelled(m_context);
+                        m_stop.throw_if_cancelled();
                     }
             }
             // A throw in the loop leaves before this point; the guard keeps a chunk that was cancelled (host flag or cancelled TBB group,
@@ -517,7 +530,7 @@ void TreeVolumes::calculateAvoidance(const std::vector<RadiusLayerPair> &keys, b
             avoidance_tasks.emplace_back(task);
     }
 
-    slic3r_api::throw_if_cancelled(m_context);
+    m_stop.throw_if_cancelled();
 
     // Grain-one ranges let the default partitioner distribute whole propagation tasks.
     tbb::parallel_for(tbb::blocked_range<size_t>(0, avoidance_tasks.size(), 1),
@@ -546,7 +559,7 @@ void TreeVolumes::calculateAvoidance(const std::vector<RadiusLayerPair> &keys, b
             const bool can_move = move_step >= 0.5f;
             // The scratch storage of the task holds the avoidance being propagated, the temporaries of every layer and the results;
             // the cache moves the results to the run storage. Each result is a copy of latest_avoidance, which the next layer reads.
-            with_scratch_storage([&](storage_handle *storage) {
+            with_scratch_storage(m_call, [&](storage_handle *storage) {
                 std::vector<std::pair<RadiusLayerPair, StoredPolygonCollection>> data;
                 data.reserve(task.max_required_layer + 1 - first_layer);
                 // The avoidance of layer 0 is the collision.
@@ -577,7 +590,7 @@ void TreeVolumes::calculateAvoidance(const std::vector<RadiusLayerPair> &keys, b
                     }
                     latest_avoidance = slic3r_api::polygons_simplify(storage, *operand, double(m_min_resolution));
                     data.emplace_back(RadiusLayerPair{task.radius, layer_idx}, latest_avoidance.readonly().clone(storage));
-                    slic3r_api::throw_if_cancelled(m_context);
+                    m_stop.throw_if_cancelled();
                 }
                 throw_if_interrupted();
                 avoidance_cache(task.type, task.to_model).insert(std::move(data));
@@ -601,7 +614,7 @@ void TreeVolumes::calculatePlaceables(const std::vector<RadiusLayerPair> &keys)
 // it finds its key.
 void TreeVolumes::calculatePlaceables(const coord_t radius, const LayerIndex max_required_layer)
 {
-    with_scratch_storage([&](storage_handle *result_storage) {
+    with_scratch_storage(m_call, [&](storage_handle *result_storage) {
         std::vector<StoredPolygonCollection> data;
         data.reserve(max_required_layer + 1);
         for (LayerIndex layer_idx = 0; layer_idx <= max_required_layer; ++ layer_idx)
@@ -611,7 +624,7 @@ void TreeVolumes::calculatePlaceables(const coord_t radius, const LayerIndex max
         getPlaceableAreas(0, max_required_layer);
         tbb::parallel_for(tbb::blocked_range<LayerIndex>(1, max_required_layer + 1),
             [this, &data, radius](const tbb::blocked_range<LayerIndex>& range) {
-                with_scratch_storage([&](storage_handle *storage) {
+                with_scratch_storage(m_call, [&](storage_handle *storage) {
                     for (LayerIndex layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
                         // Publishes this layer's union once in run storage before readers proceed; getters hold no cache lock
                         // during computation, and call_once retries after cancellation or allocation failures.
@@ -627,7 +640,7 @@ void TreeVolumes::calculatePlaceables(const coord_t radius, const LayerIndex max
                             // xy_distance that cant support it. Making the area smaller by xy_distance fixes this.
                             - (radius + m_settings.xy_distance),
                             CLIPPER_JOIN_MITER, 1.2));
-                        slic3r_api::throw_if_cancelled(m_context);
+                        m_stop.throw_if_cancelled();
                     }
                 });
             });
@@ -689,18 +702,18 @@ void TreeVolumes::calculateWallRestrictions(const std::vector<RadiusLayerPair> &
             // When the collisions are not cached, one computation of their whole range fills them, instead of one per layer below.
             getCollision(0, max_required_layer);
             getCollision(radius, max_required_layer - 1);
-            with_scratch_storage([&](storage_handle *result_storage) {
+            with_scratch_storage(m_call, [&](storage_handle *result_storage) {
                 std::vector<StoredPolygonCollection> data;
                 data.reserve(buffer_size);
                 for (size_t idx = 0; idx < buffer_size; ++ idx)
                     data.emplace_back(result_storage);
                 tbb::parallel_for(tbb::blocked_range<LayerIndex>(first_layer, max_required_layer + 1),
                     [this, &data, radius, first_layer](const tbb::blocked_range<LayerIndex> &range) {
-                    with_scratch_storage([&](storage_handle *storage) {
+                    with_scratch_storage(m_call, [&](storage_handle *storage) {
                         for (LayerIndex layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
                             const StoredPolygonCollection walls = polygons_intersection(storage, getCollision(0, layer_idx), getCollision(radius, layer_idx - 1));
                             data[layer_idx - first_layer].move_from(slic3r_api::polygons_simplify(storage, walls, double(m_min_resolution)));
-                            slic3r_api::throw_if_cancelled(m_context);
+                            m_stop.throw_if_cancelled();
                         }
                     });
                 });
@@ -712,15 +725,15 @@ void TreeVolumes::calculateWallRestrictions(const std::vector<RadiusLayerPair> &
     });
 }
 
-// Called after a computation, before its result is read or published. A nested tbb::parallel_for (also the one of
-// slic3r_parallel_for_storage inside with_scratch_storage) is skipped or cut short, the exceptions of its tasks dropped, when the TBB group
+// Called after a computation, before its result is read or published. A nested tbb::parallel_for outside
+// the pipeline worker loop is skipped or cut short when the TBB group
 // that runs the caller is cancelled, so the computation may have produced nothing: a getter would then miss its cache again and recurse without end,
 // and a calculate*() function would publish layers that were never filled. A cancellation of the context throws PluginCancelled. A
 // group cancelled by another exception (TBB keeps the first one and drops this one) throws a std::runtime_error, which only ends
 // the call. No cache lock is held here.
 void TreeVolumes::throw_if_interrupted() const
 {
-    slic3r_api::throw_if_cancelled(m_context);
+    m_stop.throw_if_cancelled();
     if (tbb::is_current_task_group_canceling())
         throw std::runtime_error("TreeVolumes: the enclosing TBB task group is cancelled");
 }

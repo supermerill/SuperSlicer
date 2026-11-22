@@ -11,8 +11,6 @@
 #include <utility>
 #include <vector>
 
-#include "libslic3r/Api/plugin/c/slic3r_utils.h"
-#include "libslic3r/Api/plugin/cpp/DeferredCallbackException.hpp"
 #include "libslic3r/Api/plugin/cpp/LineDistancer.hpp"
 
 /* Implementation of the organic branch smoothing (see TreeSmoothing.hpp).
@@ -34,7 +32,7 @@
       iterations (no pull follows it); the context is checked after it, before anything is written back;
    6. write_back() stores the positions of the free spheres in the nodes; the other nodes keep their positions.
    The spheres work in millimeters; the outline queries scale the sphere position to the units of the lines and unscale the
-   answer. The relaxation of an iteration runs on chunks of spheres, one chunk being one job of slic3r_parallel_for.
+   answer. The relaxation of an iteration runs on chunks of spheres, one chunk per joined worker job.
    The constants are the legacy ones, except settled_displacement; the layer heights are the real heights of the object layers. */
 
 namespace Slic3r::TreeFamily {
@@ -94,15 +92,13 @@ struct RelaxPass {
     const std::vector<double> *print_z;
     const std::vector<LayerCollision> *collisions;
     std::atomic<size_t> *num_overlapping;
-    // First exception of a job (an allocation can fail); the jobs after it return at once and relax() rethrows it after the loop.
-    slic3r_api::DeferredCallbackException failure;
 };
 // Runs the iterations of the relaxation, at most max_iterations, and stops once no free sphere overlapped in an iteration and no
 // node moved more than settled_displacement in it. Returns the number of iterations that ran.
 size_t relax(std::vector<Sphere> &spheres, const std::vector<double> &print_z, const std::vector<LayerCollision> &collisions,
-             const plugin_run_context *context);
-// The job of slic3r_parallel_for: pushes and pulls the free spheres of chunk number `job` (spheres_per_job spheres from job * spheres_per_job).
-void relax_chunk(uint32_t job, void *user_data);
+             slic3r_api::CancellationToken stop, slic3r_api::PluginCall call);
+// Push and pull the free spheres of this chunk using the previous positions.
+void relax_chunk(uint32_t job, RelaxPass &pass);
 // Pushes the sphere away from the closest outline point of the layers it reaches; returns true when it overlapped by more than EPSILON.
 bool push_out_of_outline(Sphere &sphere, const std::vector<double> &print_z, const std::vector<LayerCollision> &collisions);
 // Moves the sphere half of the way toward the point of the straight line between the sphere below and the mean of the spheres
@@ -117,12 +113,12 @@ void write_back(const std::vector<Sphere> &spheres, std::vector<RoutedTree> &tre
 // the final pass, so a cancellation leaves the trees unchanged.
 // Borrows the run's millimeter layer tops and keep-out outlines to relax nodes, returning iteration count; all node layers must index both tables, and cancellation/allocation failures leave tree positions unchanged.
 size_t smooth_organic_branches(const std::vector<double> &print_z, const std::vector<slic3r_api::StoredPolygonCollection> &keep_out,
-                               std::vector<RoutedTree> &trees, const plugin_run_context *context)
+                               std::vector<RoutedTree> &trees, slic3r_api::CancellationToken stop, slic3r_api::PluginCall call)
 {
     std::vector<Sphere> spheres = make_spheres(trees, print_z);
     set_layer_spans(spheres, print_z);
     const std::vector<LayerCollision> collisions = layer_collisions(keep_out);
-    const size_t iterations = relax(spheres, print_z, collisions, context);
+    const size_t iterations = relax(spheres, print_z, collisions, stop, call);
     // Final pass: the last pull of the relaxation was not measured against the outline, so a free sphere can still overlap it. Push it
     // out once. A capped push (max_nudge_collision_avoidance) may leave the sphere inside another part of the outline (a
     // concave corner, another layer of its window); it is then left there. The printed geometry is still trimmed by the
@@ -130,7 +126,7 @@ size_t smooth_organic_branches(const std::vector<double> &print_z, const std::ve
     for (Sphere &sphere : spheres)
         if (! sphere.locked)
             push_out_of_outline(sphere, print_z, collisions);
-    slic3r_api::throw_if_cancelled(context);
+    stop.throw_if_cancelled();
     write_back(spheres, trees);
     return iterations;
 }
@@ -218,18 +214,18 @@ std::vector<LayerCollision> layer_collisions(const std::vector<slic3r_api::Store
 // Each sphere's push and pull read only its own position, the outlines and the previous positions of its links, so the spheres
 // of an iteration are moved in parallel. The iterations go on while a free sphere overlaps the outline or a node moves more than
 // settled_displacement in an iteration, and stop after max_iterations. The largest move is gathered serially after the parallel
-// pass. The parallel pass has one job per chunk of spheres_per_job spheres, without API scratch storage (a job creates none; each nearest_on_lines query still allocates its candidate vector).
+// pass. Each worker updates one chunk. The loop provides scratch storage, which the chunks do not use.
 size_t relax(std::vector<Sphere> &spheres, const std::vector<double> &print_z, const std::vector<LayerCollision> &collisions,
-             const plugin_run_context *context)
+             slic3r_api::CancellationToken stop, slic3r_api::PluginCall call)
 {
     for (size_t iteration = 0; iteration < max_iterations; ++iteration) {
         for (Sphere &sphere : spheres)
             sphere.prev_position = sphere.position;
         std::atomic<size_t> num_overlapping{ 0 };
-        RelaxPass pass{ &spheres, &print_z, &collisions, &num_overlapping, {} };
-        slic3r_parallel_for(0, uint32_t((spheres.size() + spheres_per_job - 1) / spheres_per_job), &pass, &relax_chunk);
-        pass.failure.rethrow_if_captured();
-        slic3r_api::throw_if_cancelled(context);
+        RelaxPass pass{ &spheres, &print_z, &collisions, &num_overlapping };
+        tree_parallel_for(call, 0, uint32_t((spheres.size() + spheres_per_job - 1) / spheres_per_job),
+            [&](uint32_t index, storage_handle *) { relax_chunk(index, pass); });
+        stop.throw_if_cancelled();
         double largest_move = 0.;
         for (const Sphere &sphere : spheres)
             largest_move = std::max(largest_move, (sphere.position - sphere.prev_position).norm());
@@ -239,24 +235,16 @@ size_t relax(std::vector<Sphere> &spheres, const std::vector<double> &print_z, c
     return max_iterations;
 }
 
-void relax_chunk(uint32_t job, void *user_data)
+void relax_chunk(uint32_t job, RelaxPass &pass)
 {
-    // slic3r_parallel_for is an extern "C" host function: no exception may leave the job.
-    RelaxPass &pass = *static_cast<RelaxPass *>(user_data);
-    if (pass.failure.captured())
-        return;
-    try {
-        std::vector<Sphere> &spheres = *pass.spheres;
-        const size_t end = std::min(spheres.size(), (size_t(job) + 1) * spheres_per_job);
-        for (size_t id = size_t(job) * spheres_per_job; id < end; ++id)
-            if (!spheres[id].locked) {
-                if (push_out_of_outline(spheres[id], *pass.print_z, *pass.collisions))
-                    ++*pass.num_overlapping;
-                pull_toward_links(spheres[id], spheres);
-            }
-    } catch (...) {
-        pass.failure.capture_current();
-    }
+    std::vector<Sphere> &spheres = *pass.spheres;
+    const size_t end = std::min(spheres.size(), (size_t(job) + 1) * spheres_per_job);
+    for (size_t id = size_t(job) * spheres_per_job; id < end; ++id)
+        if (!spheres[id].locked) {
+            if (push_out_of_outline(spheres[id], *pass.print_z, *pass.collisions))
+                ++*pass.num_overlapping;
+            pull_toward_links(spheres[id], spheres);
+        }
 }
 
 bool push_out_of_outline(Sphere &sphere, const std::vector<double> &print_z, const std::vector<LayerCollision> &collisions)

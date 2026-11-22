@@ -1,16 +1,16 @@
-/* A STEP_SUPPORT run context for the code that samples the infill patterns from a support family (the tip sampler of the tree
+/* An isolated STEP_SUPPORT execution for code that samples infill patterns from a support family (the tip sampler of the tree
    family, slic3r_api::Support::Common::PatternService), without running the support step.
 
    The host builds the pattern callbacks of run_ctx_generate_support (ABI 1.2) in StepGenerateSupport.cpp over a lazy
    InfillPatternService. This fixture builds the same payload over a service that the test owns, as test_support_common.cpp does for
    the toolpath step: resolve_pattern_id() and generate_pattern() forward to the service. A failure inside a pattern is contained
    like the host does (the call returns 0 and the message is kept in errors()); the host additionally requests the plugin
-   cancellation, which the context reports through is_cancelled() here too.
+   cancellation, which the test requests on its own pipeline execution too.
 
        Print print; ... SupportGrid::prefix(print);
        PluginStorage storage;
-       SupportPatternContext context(print, reinterpret_cast<storage_handle *>(&storage));
-       route_trees(..., context.context(), resting);
+       SupportPatternContext context(print);
+       route_trees(..., context.call(), *context.payload(), resting);
 
    The test runtime leaves the supportbase pattern inactive: the fixture activates it for its lifetime (before the service is
    built, which prepares the active patterns) and restores the previous state. It counts the calls by pattern plugin id. */
@@ -27,7 +27,9 @@
 #include <catch2/catch.hpp>
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Steps/InfillPatternService.hpp"
 
@@ -36,27 +38,23 @@ namespace Slic3r::Test::SupportTree {
 class SupportPatternContext
 {
 public:
-    // The print must stay alive as long as the context. storage is the plugin storage of the context (the run storage).
-    SupportPatternContext(Print &print, storage_handle *storage)
-        : m_supportbase(), m_service(Orchestrator::instance(), print, 1, Steps::InfillPatternService::SetupPatterns::Refuse)
+    // Open an isolated family execution for callbacks borrowing this print.
+    explicit SupportPatternContext(Print &print)
+        : m_supportbase(), m_service(Orchestrator::instance(), print, 1, Steps::InfillPatternService::SetupPatterns::Refuse),
+          m_execution(Orchestrator::instance(), *Orchestrator::instance().get_plugin("support.family.tree"), print, STEP_SUPPORT, m_run)
     {
         m_payload.print = reinterpret_cast<const print_handle *>(&print);
         m_payload.object = print.objects().empty() ? nullptr : reinterpret_cast<const object_handle *>(&print.object(0));
         m_payload.host_context = this;
         m_payload.resolve_pattern_id = &SupportPatternContext::resolve_pattern_id;
         m_payload.generate_pattern = &SupportPatternContext::generate_pattern;
-        m_context.step = STEP_SUPPORT;
-        m_context.print = m_payload.print;
-        m_context.plugin_storage = storage;
-        m_context.data = &m_payload;
-        m_context.host_context = reinterpret_cast<plugin_host_context *>(this);
-        m_context.is_cancelled = &SupportPatternContext::is_cancelled;
     }
     SupportPatternContext(const SupportPatternContext &) = delete;
     SupportPatternContext &operator=(const SupportPatternContext &) = delete;
 
-    // The context to give to the code under test, and its STEP_SUPPORT payload.
-    const plugin_run_context *context() const { return &m_context; }
+    // Borrow the execution for joined jobs.
+    slic3r_api::PluginCall call() const { return slic3r_api::PluginCall(m_execution.handle()); }
+    // Borrow the object record containing the pattern callbacks.
     const run_ctx_generate_support *payload() const { return &m_payload; }
 
     // The number of pattern calls, by pattern plugin id ("" for an unknown runtime id).
@@ -129,29 +127,24 @@ private:
         try {
             const int32_t ran = fixture.m_service.generate_pattern(pattern_id, pattern_payload);
             if (fixture.m_cancel_after != 0 && fixture.total_calls() >= fixture.m_cancel_after)
-                fixture.m_cancelled = true;
+                fixture.m_execution.request_stop();
             return ran;
         } catch (const std::exception &error) {
             const std::lock_guard<std::mutex> lock(fixture.m_mutex);
             fixture.m_errors.push_back(error.what());
-            fixture.m_cancelled = true;
+            fixture.m_execution.request_stop();
             return 0;
         }
-    }
-
-    static int is_cancelled(plugin_host_context *host_context)
-    {
-        return reinterpret_cast<SupportPatternContext *>(host_context)->m_cancelled ? 1 : 0;
     }
 
     ActiveSupportBase m_supportbase;
     Steps::InfillPatternService m_service;
     run_ctx_generate_support m_payload = {};
-    plugin_run_context m_context = {};
+    Orchestrator::RunContext m_run;
+    PluginExecution m_execution;
     mutable std::mutex m_mutex;
     std::map<std::string, size_t> m_calls;
     std::vector<std::string> m_errors;
-    std::atomic_bool m_cancelled { false };
     std::atomic<size_t> m_cancel_after { 0 };
 };
 } // namespace Slic3r::Test::SupportTree

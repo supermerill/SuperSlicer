@@ -34,8 +34,9 @@
 
 /*
 Build support surfaces on separate layers so path generators can later turn
-them into printed support material. STEP_SUPPORT runs active support families
-once per object.
+them into printed support material. STEP_SUPPORT runs the active support
+families in priority order. Each pipeline session borrows all objects and
+joins their jobs; a legacy family still receives one callback per object.
 A family groups plugins that implement one kind of support generation.
 Families publish support data through the data tree. Their callbacks may sample
 filling patterns through InfillPatternService, an object that prepares and runs patterns.
@@ -47,11 +48,11 @@ replay owns auxiliary-layer cleanup. run_step() resets those flags before dispat
 so only a completed matching family can certify its surface result.
 
 The first pattern request constructs the shared service. Other requests wait for
-construction to finish, then only read it. A failed construction can be retried.
+construction to finish before using the service.
 No service is built when the families never request a pattern. Building it runs
 setup() for every available pattern and can fail on pattern errors or print
-cancellation. std::call_once leaves its flag unset on failure so a later caller
-can retry (see InfillPatternService.hpp).
+cancellation. The first caller contains a construction failure before leaving
+std::call_once; waiting callers receive a refusal without trying setup again.
 
 C callbacks also serve Python callers, so no C++ exception may escape.
 A failed callback clears its output and returns failure (0, or INVALID for a resolver).
@@ -90,7 +91,7 @@ The runner stops after the family returns; user cancellation is rethrown there.
    Selected direct calls:
 
        run_step()
-           |-- Steps::Detail::run_object_step_plugins() [join family object runs]
+           |-- run_pipeline_plugin() or run_object_step_plugin() [join and complete each family]
            `-- align_support_z() [after every family has published]
                |-- Detail::close_z_mapping()
                |-- ApiInternal::LayerAccess::set_z()
@@ -128,16 +129,21 @@ public:
     LazyPatternService(const LazyPatternService &) = delete;
     LazyPatternService &operator=(const LazyPatternService &) = delete;
 
-    // The service, built by the first caller; other callers wait until it is complete. Throws when the
-    // construction fails, and the next caller builds it again.
+    // Return the borrowed service after setup. On construction failure, contain
+    // the exception for the record's Print before admitting waiting callers;
+    // every caller then receives null and setup is not retried.
     // Patterns needing the STEP_INFILL initialization pass are refused because this step has none.
-    InfillPatternService &get()
+    InfillPatternService *get(const print_handle *print)
     {
-        std::call_once(m_built, [this] {
-            m_service.emplace(m_orchestrator, m_print, m_print.objects().size(),
-                              InfillPatternService::SetupPatterns::Refuse);
+        std::call_once(m_built, [this, print] {
+            try {
+                m_service.emplace(m_orchestrator, m_print, m_print.objects().size(),
+                                  InfillPatternService::SetupPatterns::Refuse);
+            } catch (...) {
+                contain_pattern_callback_failure(m_orchestrator, STEP_SUPPORT, nullptr, reinterpret_cast<const Print *>(print));
+            }
         });
-        return *m_service;
+        return m_service ? &*m_service : nullptr;
     }
 
     // The orchestrator that receives the failures contained by the callbacks.
@@ -293,7 +299,8 @@ bool validate_post(const Print &, std::string *)
     return true;
 }
 
-// Call the active support families in priority order for each object; they publish auxiliary surfaces and runner errors stop the step.
+// Call each active support family in priority order, with one pipeline batch or
+// a legacy callback per object. Families publish auxiliary surfaces; runner errors stop the step.
 // Then align_support_z() keeps the support z apart from the other z of the print: per object when the print is printed object by object,
 // otherwise once for all objects.
 // Borrows the run inputs, owns the lazy pattern service until joined object runs finish, and propagates runner/cancellation/allocation failures; families publish surfaces, which the islands of the object's auxiliary layers own after publication.
@@ -303,13 +310,8 @@ void run_step(Orchestrator &orchestrator, Print &print)
     clear(print);
     // Lives for the whole step; only built when a family calls a pattern callback.
     LazyPatternService patterns(orchestrator, print);
-    Steps::Detail::run_object_step_plugins(orchestrator,
-                                   print,
-                                   STEP_SUPPORT,
-                                   &print.full_print_config(),
-                                   print.objects().size(),
-                                    // Builds a borrowed payload for a valid object index; the joined run owns its lifetime, and no geometry is copied.
-                                    [&print, &patterns](const size_t object_idx) {
+    // Borrow the Print, its indexed object and the step-owned pattern service.
+    const auto make_record = [&print, &patterns](const size_t object_idx) {
         run_ctx_generate_support context = {};
         context.print = reinterpret_cast<const print_handle *>(&print);
         context.object = reinterpret_cast<const object_handle *>(&print.object(object_idx));
@@ -317,7 +319,20 @@ void run_step(Orchestrator &orchestrator, Print &print)
         context.resolve_pattern_id = &PatternCallbacks::resolve;
         context.generate_pattern = &PatternCallbacks::generate;
         return context;
-    });
+    };
+    for (Plugin *plugin : selected_or_active_plugins_for_step(orchestrator, STEP_SUPPORT, &print.full_print_config())) {
+        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
+            std::vector<run_ctx_generate_support> records;
+            records.reserve(print.objects().size());
+            for (size_t idx = 0; idx < print.objects().size(); ++idx)
+                records.push_back(make_record(idx));
+            pipeline_generate_support_payload payload{uint32_t(records.size()), records.data()};
+            Steps::Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT, *plugin, *table, &payload);
+        } else {
+            Steps::Detail::run_object_step_plugin(orchestrator, print, STEP_SUPPORT, *plugin, print.objects().size(), make_record);
+            print.pipeline_progress().complete_plugin(STEP_SUPPORT, plugin->get_id());
+        }
+    }
     print.throw_if_canceled();
     std::vector<PrintObject *> objects;
     for (size_t idx = 0; idx < print.objects().size(); ++idx)

@@ -1,5 +1,4 @@
 #include <catch2/catch.hpp>
-#include "libslic3r/Api/plugin/cpp/DeferredCallbackException.hpp"
 
 #include <atomic>
 #include <algorithm>
@@ -21,7 +20,7 @@
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
@@ -55,7 +54,7 @@
    The probes are registered before option finalization and disabled outside these tests. */
 
 // Compiled as C by support_pattern_c_fixture.c.
-extern "C" int test_support_pattern_callbacks_c(const run_ctx_generate_support *payload);
+extern "C" int test_support_pattern_callbacks_c(const pipeline_generate_support_payload *batch);
 
 namespace {
 using namespace Slic3r;
@@ -74,10 +73,12 @@ enum class ProbeMode {
     None,
     // One sequence of pattern calls.
     Sample,
-    // Two std::threads started by the family, each making one sequence of calls.
+    // Two joined jobs, each making one sequence of calls.
     Threads,
     // One call of the probe pattern, which is told to fail.
-    Fail
+    Fail,
+    // Two joined jobs call generate while the first setup is made to fail.
+    ConcurrentFailure
 };
 
 // What one pattern call returned and generated.
@@ -111,6 +112,26 @@ ProbeMode probe_mode = ProbeMode::None;
 
 // The two threads of the family wait for each other here before their first pattern call.
 std::atomic<int> threads_at_barrier { 0 };
+std::atomic<int> callbacks_started { 0 };
+Print *other_print = nullptr;
+Orchestrator::RunContext *other_run = nullptr;
+
+// Check actual configured worker capacity before requiring simultaneous calls.
+bool parallel_callbacks_available()
+{
+    return tbb::this_task_arena::max_concurrency() >= 2 &&
+           tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) >= 2;
+}
+
+// Let the failing setup wait for both jobs to start their callback calls.
+void wait_for_callback_starts()
+{
+    const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + wait_limit;
+    while (callbacks_started.load() < 2 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    if (callbacks_started.load() < 2)
+        rendezvous_timed_out = true;
+}
 
 // The square every pattern fills.
 ExPolygon test_square();
@@ -121,11 +142,11 @@ FillResult fill_square(const run_ctx_generate_support *payload, const char *patt
 // The calls of one probe sequence: the probe pattern, three real patterns, an unknown id and a refused pattern, repeated.
 std::vector<FillResult> sample_all(const run_ctx_generate_support *payload);
 
-class SupportPatternFamilyProbe final : public slic3r_api::PluginBase
+class SupportPatternFamilyProbe final : public slic3r_api::PluginPipeline<pipeline_generate_support_payload, slic3r_api::EmptySession>
 {
 public:
     // Create the family that calls INFILL_PATTERN plugins.
-    explicit SupportPatternFamilyProbe(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    explicit SupportPatternFamilyProbe(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
     static constexpr const char *k_id = "test.support.patterns";
 
@@ -138,8 +159,15 @@ private:
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Run after the production families, which leave these objects intact.
     int32_t priority_impl() const noexcept override { return 1000; }
-    // Call the patterns as the current ProbeMode says and record the results.
-    void run_impl(const plugin_run_context *context) const override;
+    // Open an empty session for the joined object jobs.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, pipeline_generate_support_payload &) const override
+    {
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Call the patterns from joined object jobs and keep their results.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_generate_support_payload &, slic3r_api::EmptySession &) const override;
+    // Sample the pattern callbacks of one borrowed record as specified by the probe mode.
+    void sample_object(slic3r_api::PluginCall call, const run_ctx_generate_support *payload) const;
 };
 
 // The process-lifetime probes shared by registration and activation.
@@ -192,6 +220,10 @@ FillResult fill_square(const run_ctx_generate_support *payload, const char *patt
     ExtrusionEntityCollection output;
     FillResult result;
     result.pattern = pattern;
+    if (probe_mode == ProbeMode::ConcurrentFailure) {
+        wait_for_both_threads();
+        ++callbacks_started;
+    }
     result.code = payload->generate_pattern(payload, pattern_id, nullptr, nullptr, nullptr, nullptr,
                                             reinterpret_cast<const surface_handle *>(&surface), nullptr, &params,
                                             reinterpret_cast<extrusion_entity_handle *>(&output));
@@ -223,10 +255,17 @@ std::vector<FillResult> sample_all(const run_ctx_generate_support *payload)
     return results;
 }
 
-void SupportPatternFamilyProbe::run_impl(const plugin_run_context *context) const
+void SupportPatternFamilyProbe::pipeline_run(slic3r_api::PluginCall call, pipeline_generate_support_payload &batch,
+    slic3r_api::EmptySession &) const
 {
-    const run_ctx_generate_support *payload = plugin_ctx_as_generate_support(context);
-    if (payload == nullptr || payload->resolve_pattern_id == nullptr || payload->generate_pattern == nullptr)
+    call.parallel_for(0, batch.count, [&](slic3r_api::PluginCall worker, uint32_t index, storage_handle *) {
+        sample_object(worker, &batch.objects[index]);
+    });
+}
+
+void SupportPatternFamilyProbe::sample_object(slic3r_api::PluginCall call, const run_ctx_generate_support *payload) const
+{
+    if (payload->resolve_pattern_id == nullptr || payload->generate_pattern == nullptr)
         throw std::runtime_error("Missing support pattern callbacks");
 
     ObjectRecord record;
@@ -238,25 +277,37 @@ void SupportPatternFamilyProbe::run_impl(const plugin_run_context *context) cons
         record.results = sample_all(payload);
         break;
     case ProbeMode::Threads: {
-        // The family's own worker threads call the callbacks at the same time.
+        // Both joined jobs wait before the first resolve so they race the lazy setup.
         ObjectRecord other = record;
-        // Both threads wait for each other before their first resolve_pattern_id(), so that the first
-        // accesses (which build the service) really are simultaneous.
-        std::thread worker([payload, &other] {
-            wait_for_both_threads();
-            other.results = sample_all(payload);
+        call.parallel_for(0, 2, [&](slic3r_api::PluginCall, uint32_t index, storage_handle *) {
+            if (parallel_callbacks_available())
+                wait_for_both_threads();
+            (index == 0 ? record : other).results = sample_all(payload);
         });
-        wait_for_both_threads();
-        record.results = sample_all(payload);
-        worker.join();
         const std::lock_guard<std::mutex> lock(record_mutex);
         records.push_back(std::move(other));
         break;
     }
     case ProbeMode::Fail:
-        record.resolved_id = payload->resolve_pattern_id(payload, "rectilinear");
+        if (other_print != nullptr) {
+            const Orchestrator::RunScope scope = Orchestrator::instance().enter_run(*other_run, other_print);
+            record.resolved_id = payload->resolve_pattern_id(payload, "rectilinear");
+        } else {
+            record.resolved_id = payload->resolve_pattern_id(payload, "rectilinear");
+        }
         record.results.push_back(fill_square(payload, probe_pattern_id, payload->resolve_pattern_id(payload, probe_pattern_id)));
         break;
+    case ProbeMode::ConcurrentFailure: {
+        call.parallel_for(0, 2, [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
+            ObjectRecord result;
+            result.object = payload->object;
+            result.results.push_back(fill_square(payload, probe_pattern_id, 1));
+            // Record the refusal before the joined loop reports the stop.
+            const std::lock_guard<std::mutex> lock(record_mutex);
+            records.push_back(std::move(result));
+        });
+        return;
+    }
     }
     const std::lock_guard<std::mutex> lock(record_mutex);
     records.push_back(std::move(record));
@@ -298,6 +349,7 @@ public:
         pattern_cancel_print = nullptr;
         rendezvous_timed_out = false;
         threads_at_barrier = 0;
+        callbacks_started = 0;
         m_supportbase_was_active = Orchestrator::instance().is_plugin_active("supportbase");
         REQUIRE(Orchestrator::instance().set_plugin_active("supportbase", true));
         REQUIRE(Orchestrator::instance().set_plugin_active(probe_pattern_id, true));
@@ -310,6 +362,9 @@ public:
         pattern_fail_setup = false;
         pattern_fail_run = 0;
         pattern_cancel_print = nullptr;
+        before_pattern_setup_failure = nullptr;
+        other_print = nullptr;
+        other_run = nullptr;
         Orchestrator::instance().set_plugin_active(SupportPatternFamilyProbe::k_id, false);
         Orchestrator::instance().set_plugin_active(probe_pattern_id, false);
         Orchestrator::instance().set_plugin_active("supportbase", m_supportbase_was_active);
@@ -334,7 +389,7 @@ struct RelayTestPolicy {
     // Counts a stop check and returns the controlled state without accessing or modifying the borrowed print; never throws.
     bool stop_requested(const print_handle *) noexcept { ++stop_checks; return stopping; }
     // Counts service access and returns the borrowed nonnull service; available() must have succeeded and no allocation occurs.
-    Steps::InfillPatternService &get() noexcept { ++service_reads; return *service; }
+    Steps::InfillPatternService *get(const print_handle *) noexcept { ++service_reads; return service; }
     // Returns the borrowed host that records contained failures without mutation or failure.
     Orchestrator &orchestrator() const noexcept { return host; }
 };
@@ -343,14 +398,14 @@ struct RelayTestPolicy {
 void run_support_step(Print &print, Model &model, std::initializer_list<Test::TestMesh> meshes)
 {
     Test::init_print(meshes, print, model);
-    Steps::StepGenerateSupport::run_step(Orchestrator::instance(), print);
+    Test::Plugins::run_print_step(Steps::StepGenerateSupport::run_step, Orchestrator::instance(), print);
 }
 
 // The message of the exception run_step throws, or "" when it does not throw.
 std::string step_failure_message(Print &print)
 {
     try {
-        Steps::StepGenerateSupport::run_step(Orchestrator::instance(), print);
+        Test::Plugins::run_print_step(Steps::StepGenerateSupport::run_step, Orchestrator::instance(), print);
     } catch (const std::exception &error) {
         return error.what();
     }
@@ -519,10 +574,15 @@ TEST_CASE("STEP_SUPPORT builds its pattern service on the first callback only", 
     // Two threads make their first call together (the family holds them at a barrier, and the test fails
     // if the barrier times out): one builds the service, once.
     const ScopedPatternFamily activation(ProbeMode::Threads);
+    const bool concurrent = parallel_callbacks_available();
+    if (!concurrent)
+        WARN("sous-cas non exercé : deux tâches ne peuvent pas atteindre la barrière");
     Print print;
     Model model;
     run_support_step(print, model, {Test::TestMesh::cube_20x20x20});
     CHECK_FALSE(rendezvous_timed_out);
+    if (concurrent)
+        CHECK(threads_at_barrier == 2);
     CHECK(pattern_setup_count == 1);
 }
 
@@ -539,15 +599,22 @@ TEST_CASE("STEP_SUPPORT patterns called by two threads of one family match a ser
     }
 
     const ScopedPatternFamily activation(ProbeMode::Threads);
-    pattern_rendezvous = true;
+    const bool concurrent = parallel_callbacks_available();
+    if (!concurrent)
+        WARN("sous-cas non exercé : deux tâches ne peuvent pas atteindre la barrière");
+    pattern_rendezvous = concurrent;
     Print print;
     Model model;
     run_support_step(print, model, {Test::TestMesh::cube_20x20x20});
     // The probe pattern saw two runs at the same time: the callers did overlap.
     INFO("the probe pattern waited " << wait_limit.count() << " s without seeing a second concurrent run");
     CHECK_FALSE(rendezvous_timed_out);
-    CHECK(pattern_max_active_runs >= 2);
+    if (concurrent) {
+        CHECK(threads_at_barrier == 2);
+        CHECK(pattern_max_active_runs >= 2);
+    }
     REQUIRE(records.size() == 2);
+    CHECK(pattern_setup_count == 1);
     for (const ObjectRecord &record : records)
         CHECK(record.results == serial);
 }
@@ -563,7 +630,7 @@ TEST_CASE("STEP_SUPPORT patterns called by two objects at once match a serial ru
         REQUIRE(print.objects().size() == 2);
         // One worker only: the objects run one after the other.
         tbb::global_control single_thread(tbb::global_control::max_allowed_parallelism, 1);
-        Steps::StepGenerateSupport::run_step(Orchestrator::instance(), print);
+        Test::Plugins::run_print_step(Steps::StepGenerateSupport::run_step, Orchestrator::instance(), print);
         serial = records;
     }
     REQUIRE(serial.size() == 2);
@@ -572,7 +639,7 @@ TEST_CASE("STEP_SUPPORT patterns called by two objects at once match a serial ru
     const ScopedPatternFamily activation(ProbeMode::Sample);
     // Two objects can only overlap when TBB has two workers; with one, the comparison below is still done
     // but the overlap requirement is skipped.
-    const bool can_overlap = tbb::this_task_arena::max_concurrency() >= 2;
+    const bool can_overlap = parallel_callbacks_available();
     if (!can_overlap)
         WARN("overlap check skipped: tbb::this_task_arena::max_concurrency() is 1");
     pattern_rendezvous = can_overlap;
@@ -586,6 +653,7 @@ TEST_CASE("STEP_SUPPORT patterns called by two objects at once match a serial ru
         CHECK(pattern_max_active_runs >= 2);
     }
     REQUIRE(records.size() == 2);
+    CHECK(pattern_setup_count == 1);
     for (const ObjectRecord &record : records)
         CHECK(record.results == serial.front().results);
 }
@@ -600,6 +668,63 @@ TEST_CASE("STEP_SUPPORT pattern callbacks contain a failing setup()", "[plugins]
 
     // The construction of the service throws inside the first callback; no exception reaches the family.
     check_contained_failure(print, "probe pattern setup failure");
+}
+
+TEST_CASE("STEP_SUPPORT refuses both callers when lazy pattern setup fails", "[plugins][support-pattern-service]")
+{
+    if (!parallel_callbacks_available()) {
+        WARN("sous-cas non exercé : deux tâches ne peuvent pas atteindre la barrière");
+        return;
+    }
+    const ScopedPatternFamily activation(ProbeMode::ConcurrentFailure);
+    pattern_fail_setup = true;
+    before_pattern_setup_failure = &wait_for_callback_starts;
+    Orchestrator &host = Orchestrator::instance();
+    (void) host.consume_plugin_messages();
+    Print print;
+    Model model;
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
+    const std::string failure = step_failure_message(print);
+    CHECK(failure.find(probe_pattern_id) != std::string::npos);
+    CHECK_FALSE(rendezvous_timed_out);
+    CHECK(threads_at_barrier == 2);
+    CHECK(callbacks_started == 2);
+    CHECK(pattern_setup_count == 1);
+    REQUIRE(records.size() == 2);
+    for (const ObjectRecord &record : records) {
+        REQUIRE(record.results.size() == 1);
+        CHECK(record.results.front().code == 0);
+        CHECK(record.results.front().paths == 0);
+    }
+    const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+    CHECK(has_error_message(messages, "probe pattern setup failure", probe_pattern_id));
+    CHECK(std::count_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
+        return message.level == Orchestrator::PluginMessageLevel::Error;
+    }) == 1);
+}
+
+TEST_CASE("STEP_SUPPORT lazy setup failure stops the payload Print only", "[plugins][support-pattern-service]")
+{
+    const ScopedPatternFamily activation(ProbeMode::Fail);
+    pattern_fail_setup = true;
+    Orchestrator &host = Orchestrator::instance();
+    REQUIRE_FALSE(host.is_plugin_cancelled());
+    Print target, other;
+    Model model;
+    Test::init_print({Test::TestMesh::cube_20x20x20}, target, model);
+    Orchestrator::RunContext target_context, other_context;
+    other_print = &other;
+    other_run = &other_context;
+    {
+        const Orchestrator::RunScope target_scope = host.enter_run(target_context, &target);
+        const Orchestrator::RunScope other_scope = host.enter_run(other_context, &other);
+        check_contained_failure(target, "probe pattern setup failure");
+        CHECK(target_context.plugin_cancel_requested());
+        CHECK(target_context.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Plugin);
+        CHECK(target_context.plugin_stop_cause().plugin == host.get_plugin(probe_pattern_id));
+        CHECK_FALSE(other_context.plugin_cancel_requested());
+    }
+    CHECK_FALSE(host.is_plugin_cancelled());
 }
 
 TEST_CASE("STEP_SUPPORT pattern callbacks contain a failing run and empty the partial output", "[plugins][support-pattern-service]")
@@ -620,7 +745,7 @@ TEST_CASE("STEP_SUPPORT pattern callbacks contain a failing run and empty the pa
 TEST_CASE("STEP_SUPPORT payload keeps its 1.1 members first and compiles as C", "[plugins][support-pattern-service]")
 {
     // A family built against 1.1 reads print and object at these offsets; the pattern members come after them.
-    CHECK(SLIC3R_PLUGIN_API_STEP_SUPPORT_MINOR == 3u);
+    CHECK(SLIC3R_PLUGIN_API_STEP_SUPPORT_MINOR == 4u);
     CHECK(offsetof(run_ctx_generate_support, print) == 0);
     CHECK(offsetof(run_ctx_generate_support, object) == sizeof(void *));
     CHECK(offsetof(run_ctx_generate_support, host_context) == 2 * sizeof(void *));
@@ -634,7 +759,8 @@ TEST_CASE("STEP_SUPPORT payload keeps its 1.1 members first and compiles as C", 
                                   const layer_island_handle *, const layer_region_island_handle *, const layer_region_handle *,
                                   const surface_handle *, const expolygon_collection_handle *, const raw_infill_pattern_params *,
                                   extrusion_entity_handle *) -> int32_t { return int32_t(id) + 1; };
-    CHECK(test_support_pattern_callbacks_c(&payload) == 8 * 1000 + 7);
+    const pipeline_generate_support_payload batch{1, &payload};
+    CHECK(test_support_pattern_callbacks_c(&batch) == 8 * 1000 + 7);
 }
 
 
@@ -774,7 +900,7 @@ TEST_CASE("PatternService fills like the legacy Fill with the recipe of the tree
     Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
     PluginStorage storage;
     storage_handle *handle = reinterpret_cast<storage_handle *>(&storage);
-    const Test::SupportTree::SupportPatternContext fixture(print, handle);
+    const Test::SupportTree::SupportPatternContext fixture(print);
     const Common::PatternService patterns(fixture.payload());
     size_t exact = 0, honeycomb_fills = 0;
     double connected_length = 0., plugin_length = 0., unconnected_length = 0.;
@@ -835,7 +961,7 @@ TEST_CASE("PatternService on degenerate parts gives what the legacy Fill gave", 
     Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
     PluginStorage storage;
     storage_handle *handle = reinterpret_cast<storage_handle *>(&storage);
-    const Test::SupportTree::SupportPatternContext fixture(print, handle);
+    const Test::SupportTree::SupportPatternContext fixture(print);
     const Common::PatternService patterns(fixture.payload());
     // Parts that a contact can leave after the offsets: smaller than a line, thinner than a line, a sliver. (A union never returns a ring
     // without area, so the tip sampler never receives one.)
@@ -869,7 +995,7 @@ TEST_CASE("PatternService reports a failed call as no line and needs the callbac
     Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
     PluginStorage storage;
     storage_handle *handle = reinterpret_cast<storage_handle *>(&storage);
-    const Test::SupportTree::SupportPatternContext fixture(print, handle);
+    const Test::SupportTree::SupportPatternContext fixture(print);
     const Common::PatternService patterns(fixture.payload());
     const ExPolygon square = test_square();
     const slic3r_api::ExPolygon view(reinterpret_cast<const expolygon_handle *>(&square));
@@ -897,7 +1023,7 @@ TEST_CASE("PatternService is shared by the threads of a family and gives the ser
     Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
     PluginStorage storage;
     storage_handle *handle = reinterpret_cast<storage_handle *>(&storage);
-    const Test::SupportTree::SupportPatternContext fixture(print, handle);
+    const Test::SupportTree::SupportPatternContext fixture(print);
     const Common::PatternService patterns(fixture.payload());
     const std::vector<std::pair<std::string, ExPolygon>> shapes = tip_shapes();
     std::vector<std::vector<std::vector<Point>>> serial;
@@ -906,28 +1032,13 @@ TEST_CASE("PatternService is shared by the threads of a family and gives the ser
         tip.layer_id = uint32_t(job);
         serial.push_back(wrapper_lines(patterns, handle, tip_patterns[job % 3], shapes[job % shapes.size()].second, tip));
     }
-    struct Jobs {
-        const Common::PatternService *patterns;
-        const std::vector<std::pair<std::string, ExPolygon>> *shapes;
-        std::vector<std::vector<std::vector<Point>>> *results;
-        slic3r_api::DeferredCallbackException failure;
-    } jobs{ &patterns, &shapes, nullptr, {} };
     std::vector<std::vector<std::vector<Point>>> parallel(serial.size());
-    jobs.results = &parallel;
-    slic3r_parallel_for_storage(0, uint32_t(parallel.size()), &jobs, [](uint32_t job, storage_handle *scratch, void *user_data) {
-        // No exception may leave the callback of the extern "C" host loop: keep the first one and rethrow it below.
-        Jobs &jobs = *static_cast<Jobs *>(user_data);
-        if (jobs.failure.captured())
-            return;
-        try {
+    fixture.call().parallel_for(0, uint32_t(parallel.size()),
+        [&](slic3r_api::PluginCall, uint32_t job, storage_handle *scratch) {
             TipFill tip;
             tip.layer_id = job;
-            (*jobs.results)[job] = wrapper_lines(*jobs.patterns, scratch, tip_patterns[job % 3], (*jobs.shapes)[job % jobs.shapes->size()].second, tip);
-        } catch (...) {
-            jobs.failure.capture_current();
-        }
-    });
-    jobs.failure.rethrow_if_captured();
+            parallel[job] = wrapper_lines(patterns, scratch, tip_patterns[job % 3], shapes[job % shapes.size()].second, tip);
+        });
     for (size_t job = 0; job < serial.size(); ++job) {
         CAPTURE(job);
         CHECK(parallel[job] == serial[job]);

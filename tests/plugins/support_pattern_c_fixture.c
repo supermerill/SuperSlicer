@@ -46,10 +46,14 @@ static int32_t c_generate(const run_ctx_generate_support *ctx,
     return (int32_t)pattern_id;
 }
 
-/* Assign the C callbacks to a payload, then call the callbacks of a payload given by the caller.
+/* Verify the batch has one record, then call that borrowed record's callbacks.
+   Return -1 for an unexpected count or if callbacks assigned locally fail.
    Returns 1000 * generate result + resolved id. */
-int test_support_pattern_callbacks_c(const run_ctx_generate_support *payload)
+int test_support_pattern_callbacks_c(const pipeline_generate_support_payload *batch)
 {
+    if (batch->count != 1)
+        return -1;
+    const run_ctx_generate_support *payload = batch->objects;
     run_ctx_generate_support local;
     support_resolve_pattern_id_fn resolve = c_resolve;
     support_generate_pattern_fn generate = c_generate;

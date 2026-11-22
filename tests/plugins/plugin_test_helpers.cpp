@@ -1267,6 +1267,7 @@ void ensure_plugin_test_runtime_initialized()
         orchestrator.set_plugin_active(Test::ProbePatternPlugin::probe_pattern_id, false);
         orchestrator.set_plugin_active("test.support.family.early", false);
         orchestrator.set_plugin_active("test.support.family.late", false);
+        orchestrator.set_plugin_active("test.support.family.batch", false);
         orchestrator.set_plugin_active("test.support.patterns", false);
 
         for (const char *id : {"test.support_toolpath.sparse", "test.support_toolpath.bottom",

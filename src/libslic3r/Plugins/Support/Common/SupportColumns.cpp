@@ -82,7 +82,7 @@ std::optional<ClipperOperand> column_clearance(const ClipperContext &clipper, co
 // from the bottom of the lowest of them up to that Z, cut like the gaps and trimmed like any column section. A rest thinner than
 // min_height instead takes the area from the slab of that kind ending at its bottom, and one cap prints both up to that Z, when
 // that cap stays within max_height; otherwise the rest stays empty.
-void cap_column_tops(const plugin_run_context *context, const Print &print, const Object &object, const SupportParams &params,
+void cap_column_tops(PluginCall context, const Print &print, const Object &object, const SupportParams &params,
                      const std::vector<Layer> &layers, const ColumnSlicing &slicing, GeneratedSupport &out, GeneratorLayers &dense_slabs);
 
 coord_t on_z_grid(double z_mm, double z_step)
@@ -241,7 +241,7 @@ std::optional<ClipperOperand> column_clearance(const ClipperContext &clipper, co
     return clearance;
 }
 
-void cap_column_tops(const plugin_run_context *context, const Print &print, const Object &object, const SupportParams &params,
+void cap_column_tops(PluginCall context, const Print &print, const Object &object, const SupportParams &params,
                      const std::vector<Layer> &layers, const ColumnSlicing &slicing, GeneratedSupport &out, GeneratorLayers &dense_slabs)
 {
     if (layers.size() < 2)
@@ -318,7 +318,7 @@ bool has_support_columns(const Object &object)
     return false;
 }
 
-void add_support_columns(const plugin_run_context *context, const Print &print, const Object &object, const SupportParams &params,
+void add_support_columns(PluginCall context, const Print &print, const Object &object, const SupportParams &params,
                          GeneratedSupport &out)
 {
     if (!has_support_columns(object))

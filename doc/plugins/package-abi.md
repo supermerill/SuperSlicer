@@ -107,6 +107,11 @@ finalization. FlatAreaLayerHeight 2.7.63.2 uses the pipeline interface.
 The volume ABI stays at 2.1. The C++ mesh slicing helper adapts the pipeline
 call to the existing volume cancellation callback.
 
+`STEP_SUPPORT` 1.4 adds `pipeline_generate_support_payload`, an array of the
+unchanged object records in Print order. The records share one host-owned
+pattern service and remain valid through finalization. Legacy callbacks keep
+receiving one object record at a time.
+
 `STEP_SUPPORT_TOOLPATH` 2.1 adds a borrowed batch of the unchanged object
 records, their indices in the Print and the total number of objects.
 The batch includes only objects that selected the receiving provider.

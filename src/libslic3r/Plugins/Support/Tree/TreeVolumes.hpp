@@ -15,7 +15,7 @@
    request up to its top layer, so the router normally only reads the caches. A key that precalculate() did not cover is
    computed by the getter that misses it (see Concurrency).
 
-   Cancellation: the constructor takes the plugin_run_context of the step (nullptr never cancels) and keeps it. Every computation,
+   Cancellation: the constructor borrows the pipeline call or an isolated caller's cancellation context. Every computation,
    the ones of precalculate() and the lazy ones of the getters, calls slic3r_api::throw_if_cancelled() on it after each layer, so a
    cancelled step throws PluginCancelled from the call that is running. A computation that runs in a TBB group cancelled by another
    exception has its nested parallel loops skipped or cut short, and the exceptions of their tasks dropped; it detects the group with
@@ -89,6 +89,9 @@ public:
     // and by every later computation.
     TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings, storage_handle *run_storage,
                 const plugin_run_context *context);
+    // Build caches for a pipeline object and borrow its call until destruction.
+    TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings, storage_handle *run_storage,
+                slic3r_api::PluginCall call);
     TreeVolumes(TreeVolumes&&) = delete;
     TreeVolumes& operator=(TreeVolumes&&) = delete;
     TreeVolumes(const TreeVolumes&) = delete;
@@ -315,7 +318,11 @@ private:
     }
 
     // The context of the step, checked by every computation; not owned, nullptr never cancels.
-    const plugin_run_context *m_context = nullptr;
+    // Share cache initialization between the pipeline and the standalone cancellation probes.
+    TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings,
+                storage_handle *run_storage, slic3r_api::PluginCall call, const plugin_run_context *legacy_context);
+    slic3r_api::PluginCall m_call;
+    slic3r_api::CancellationToken m_stop;
     // Borrowed storage for immutable outline and radius-zero surface unions; outlives these volumes.
     storage_handle *m_run_storage;
     // Per layer maximum move of the branch centres (scaled), fast and slow, with a small margin against rounding.

@@ -42,6 +42,8 @@ inline std::atomic<int> pattern_max_active_runs { 0 };
 // Each run waits until another run is seen, so that the overlap of two callers is forced.
 inline std::atomic_bool pattern_rendezvous { false };
 inline std::atomic_bool pattern_fail_setup { false };
+// Optional synchronization before a failing setup returns to the host.
+inline void (*before_pattern_setup_failure)() = nullptr;
 // How the run fails: 0 never; 1 after writing a group of paths in a child of the output; 2 after writing a path
 // directly on the output, which makes it a leaf.
 inline std::atomic<int> pattern_fail_run { 0 };
@@ -75,8 +77,11 @@ private:
     void setup_impl(const plugin_run_context *, uint32_t) const override
     {
         ++pattern_setup_count;
-        if (pattern_fail_setup)
+        if (pattern_fail_setup) {
+            if (before_pattern_setup_failure != nullptr)
+                before_pattern_setup_failure();
             throw std::runtime_error("probe pattern setup failure");
+        }
     }
 
     // Record the highest number of runs seen at the same time and wait (wait_limit at most) until it is two.

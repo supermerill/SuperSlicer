@@ -6,10 +6,11 @@
    Extrusion generation belongs to a later support-toolpath step. */
 #ifndef plugins_support_grid_family_hpp_
 #define plugins_support_grid_family_hpp_
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 namespace slic3r_api::Support::Grid {
-class SupportFamilyGrid final : public PluginBase {
+class SupportFamilyGrid final : public PluginPipeline<pipeline_generate_support_payload, PluginCallProgress> {
 public:
     // Return the process-lifetime built-in provider.
     static SupportFamilyGrid &instance(orchestrator_handle *orchestrator);
@@ -18,7 +19,7 @@ private:
     // Rejection or allocation failure becomes PluginBase's nonzero initialization result and diagnostic.
     void inilialize_impl(storage_handle *storage) const override;
     // Connect the provider to the host orchestrator.
-    explicit SupportFamilyGrid(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    explicit SupportFamilyGrid(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
     // Return the stable activation id.
     const char *id_impl() const noexcept override { return "support.family.grid"; }
     // Return the name shown in plugin lists.
@@ -33,8 +34,10 @@ private:
     int32_t priority_impl() const noexcept override { return 0; }
     // Declare settings used by the geometry and flow calculations.
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    // Filter the object, calculate support and publish typed auxiliary layers.
-    void run_impl(const plugin_run_context *context) const override;
+    // Create progress for every object in the batch, even those with another style.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_generate_support_payload &payload) const override;
+    // Publish grid or snug support for matching objects and join the jobs.
+    void pipeline_run(PluginCall call, pipeline_generate_support_payload &payload, PluginCallProgress &progress) const override;
 };
 // Register the built-in grid and snug support provider.
 void register_support_family_grid_plugin(orchestrator_handle *orchestrator);

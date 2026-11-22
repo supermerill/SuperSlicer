@@ -9,9 +9,15 @@
 #include "libslic3r/Plugins/Support/Common/SupportSettings.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportToolpathRoles.hpp"
 
-/* The filled family skips other styles and objects without final demand, then generates and publishes slabs.
-   Initialization copies automatic toolpath preferences to the host. PluginBase reports generation errors.
-   The process-lifetime provider retains no per-object geometry; the orchestrator owns the run storage. */
+/* The filled family projects the demand down to slabs for the support toolpath
+   step. Each worker uses its own scratch and publishes to its own object.
+   Cancellation or worker failure leaves through the pipeline bridge.
+
+   inilialize_impl() -> declare_toolpath_preferences() [copy path selection defaults to the host]
+   pipeline_setup() -> PluginCallProgress() [expect every object to be checked]
+   pipeline_run() -> run_support_family() [filter style and demand and publish typed layers]
+       `-- generate_support() [project filled slabs below the demand]
+*/
 
 namespace slic3r_api::Support::Filled {
 namespace {
@@ -38,10 +44,18 @@ int32_t SupportFamilyFilled::used_config_keys(raw_used_config_key *keys) const n
     return Common::append_used_config_keys(keys, count, Common::UsedKeyList{k_filled_keys, std::size(k_filled_keys)});
 }
 
-void SupportFamilyFilled::run_impl(const plugin_run_context *context) const
+std::unique_ptr<PluginCallProgress> SupportFamilyFilled::pipeline_setup(PluginCall call, pipeline_generate_support_payload &payload) const
 {
-    Common::run_support_family(context, m_orchestrator, progress(), Common::SupportStyle::Filled,
-                               Common::SupportStyle::Filled, &generate_support);
+    return std::make_unique<PluginCallProgress>(call, payload.count);
+}
+
+void SupportFamilyFilled::pipeline_run(PluginCall call, pipeline_generate_support_payload &payload, PluginCallProgress &progress) const
+{
+    Common::run_support_family(call, payload, m_orchestrator, progress, Common::SupportStyle::Filled, Common::SupportStyle::Filled,
+        [](PluginCall worker, const run_ctx_generate_support &, const Print &print, const Object &object,
+           const Common::SupportParams &params, Common::GeneratedSupport &out) {
+            generate_support(CancellationToken(worker), print, object, params, out);
+        });
 }
 
 void register_support_family_filled_plugin(orchestrator_handle *orchestrator)

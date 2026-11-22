@@ -52,6 +52,8 @@
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/LineDistancer.hpp"
 #include "libslic3r/Plugins/Support/Common/ClipperResults.hpp"
+#include "libslic3r/Api/plugin/cpp/ParallelFor.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 namespace Slic3r::TreeFamily {
 
@@ -368,6 +370,23 @@ slic3r_api::StoredPolygonCollection diff_clipped(storage_handle *storage, const 
 // do not stay in the run storage. Everything allocated from that storage must be destroyed, or moved to another storage
 // (StoredPolygonCollection::move_from), before work returns. An exception thrown by work propagates to the caller.
 void with_scratch_storage(const std::function<void(storage_handle *)> &work);
+// Run one synchronous job with worker-owned scratch. A null call supplies
+// standalone scratch outside an execution. A worker failure propagates after joining.
+void with_scratch_storage(slic3r_api::PluginCall call, const std::function<void(storage_handle *)> &work);
+
+// Join independent tree jobs with worker scratch. Standalone geometry callers
+// without an execution still need temporary storage and exception containment.
+template<class Work>
+void tree_parallel_for(slic3r_api::PluginCall call, uint32_t begin, uint32_t end, Work &&work)
+{
+    if (call.context() == nullptr) {
+        slic3r_api::parallel_for_storage_with_progress(begin, end, nullptr, nullptr, std::forward<Work>(work));
+        return;
+    }
+    call.parallel_for(begin, end, [&](slic3r_api::PluginCall, uint32_t index, storage_handle *scratch) {
+        work(index, scratch);
+    });
+}
 
 // A new collection of storage that takes the rings of source, which belongs to another storage (typically a scratch one). Unlike
 // the other functions here, it modifies its input: source is moved from and stays in its own storage, valid and empty. The result is

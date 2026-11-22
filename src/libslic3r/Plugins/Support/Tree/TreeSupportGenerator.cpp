@@ -123,11 +123,11 @@ std::vector<OverhangLayer> overhang_layers(const LayerList &layers, const std::v
 // The overhang rate of every object layer of an organic print, measured on the sections that its branches draw.
 std::vector<OverhangLayer> section_overhang_layers(const LayerList &layers, const std::vector<RoutedTree> &trees,
                                                    const std::vector<Segment> &segments, storage_handle *scratch,
-                                                   const plugin_run_context *context);
+                                                   slic3r_api::PluginCall context);
 // The branch sections at the given Z values, before the object is removed, in the scratch storage: the circles of the stems and of
 // the tree branches, or for organic trees the branch meshes; the parts of each section are united.
 PolygonList branch_sections(const std::vector<Segment> &segments, const std::vector<RoutedTree> &trees, bool organic,
-                            const std::vector<coord_t> &zs, storage_handle *scratch, const plugin_run_context *context);
+                            const std::vector<coord_t> &zs, storage_handle *scratch, slic3r_api::PluginCall context);
 // Lists the drawing spans reaching each Z, with inclusive ends and span indices in input order.
 std::vector<std::vector<uint32_t>> drawing_indices(const std::vector<coord_t> &zs, const std::vector<std::pair<coord_t, coord_t>> &spans);
 // Appends circles of the indexed stretches crossing the slab middle, interpolating centre/radius; organic indices contain stems only.
@@ -163,7 +163,7 @@ std::vector<Common::GeneratorLayer *> place_slabs(const LayerList &layers, const
 // Cuts the middle slabs where the sections drawn at their middles overhang more than the limit, as far as the minimum height allows.
 void refine_branch_slabs(const std::vector<Segment> &segments, const std::vector<RoutedTree> &trees, const TreeSettings &settings,
                          std::vector<Common::GeneratorLayer *> &branch_slabs, storage_handle *scratch,
-                         const plugin_run_context *context, Common::GeneratedSupport &out);
+                         slic3r_api::PluginCall context, Common::GeneratedSupport &out);
 // The Z at which the branches of a slab are drawn: the middle of its span.
 coord_t slab_middle_z(const Common::GeneratorLayer &slab);
 // The Z where a middle slab is cut in two: the grid point nearest its middle from below, when both parts reach the minimum height;
@@ -206,12 +206,12 @@ void trim_bridge_footprints(const Common::GeneratorLayers &slabs, const LayerLis
 // Tree branches are circles; organic branches are the sections of their meshes, with the stems as circles.
 void draw_branches(const std::vector<Segment> &segments, const std::vector<RoutedTree> &trees, bool organic, const LayerList &layers,
                    const PolygonList &keep_out, coord_t gap_above, coord_t gap_below, storage_handle *scratch,
-                   const plugin_run_context *context, Common::GeneratedSupport &out);
+                   slic3r_api::PluginCall context, Common::GeneratedSupport &out);
 // Without interface layers a top contact holds only the branches drawn at its middle and the tip stretches that cross it, and it
 // takes the branch type of the base slabs; its footprint is not kept. It is trimmed within both Z gaps, except against its own roof.
 void draw_tip_contacts(const std::vector<Segment> &segments, const std::vector<RoutedTree> &trees, bool organic, const LayerList &layers,
                        const PolygonList &keep_out, coord_t gap_above, coord_t gap_below, storage_handle *scratch,
-                       const plugin_run_context *context, Common::GeneratedSupport &out);
+                       slic3r_api::PluginCall context, Common::GeneratedSupport &out);
 // The circles of the tip stretches that cross a Z, appended to circles. A tip stretch runs from its tip up to the object layer above
 // it, as in the tree style; an organic tip is only a half sphere on its own node, which can stop below that Z.
 void add_tip_circles(StoredPolygonCollection &circles, storage_handle *storage, const std::vector<const TreeNode *> &tips,
@@ -224,13 +224,14 @@ void clear_under_floors(const LayerList &layers, const Common::GeneratorLayers &
 
 // Route the branches of one object, then build its slabs from the routed trees.
 // Borrows the run's parameters, derives tree settings once, then routes and draws into caller-owned slabs; object layers must be sliced, and cancellation or geometry/allocation failures propagate.
-void generate_tree_support(const plugin_run_context *context, const slic3r_api::Print &print, const slic3r_api::Object &object,
+void generate_tree_support(slic3r_api::PluginCall context, const run_ctx_generate_support &record,
+                           const slic3r_api::Print &print, const slic3r_api::Object &object,
                            const Common::SupportParams &params, bool organic,
                            Common::GeneratedSupport &out)
 {
     const TreeSettings settings(object, print, params);
     std::vector<RestingPart> resting;
-    std::vector<RoutedTree> trees = route_trees(print, object, params, settings, out, context, resting);
+    std::vector<RoutedTree> trees = route_trees(print, object, params, settings, out, context, record, resting);
     generate_tree_slabs(context, print, object, params, settings, trees, organic, out, resting);
 }
 
@@ -238,7 +239,7 @@ void generate_tree_support(const plugin_run_context *context, const slic3r_api::
 // parts that route_trees() returned with the trees (the parts of the contacts over the object on their tip layer, which have no tip): add_floors()
 // gives them their floors, and the stacks of their contacts shorten down to those floors, as in the grid. Trees built by hand pass an empty collection.
 // Borrows matching run parameters, tree settings and routed nodes, builds owned slabs in out and smooths organic nodes in place; resting parts must come from the same routing, and cancellation or geometry/allocation failures propagate.
-void generate_tree_slabs(const plugin_run_context *context, const slic3r_api::Print &print, const slic3r_api::Object &object,
+void generate_tree_slabs(slic3r_api::PluginCall context, const slic3r_api::Print &print, const slic3r_api::Object &object,
                          const Common::SupportParams &params, const TreeSettings &settings,
                          std::vector<RoutedTree> &trees, bool organic, Common::GeneratedSupport &out, const std::vector<RestingPart> &resting_parts)
 {
@@ -250,7 +251,7 @@ void generate_tree_slabs(const plugin_run_context *context, const slic3r_api::Pr
     const coord_t gap_above = scale_to_layer_coord(params.gap_above);
     const coord_t gap_below = scale_to_layer_coord(params.gap_below);
     // Every temporary area of the job lives in this storage, which is destroyed when the job returns.
-    with_scratch_storage([&](storage_handle *scratch) {
+    with_scratch_storage(context, [&](storage_handle *scratch) {
         // All bridge-trimming passes below visit slabs sequentially; pieces live until this scratch-storage job ends.
         Common::BridgeFootprintCache bridge_cache;
         // keep_out is the object alone: the roots and floors rest on it. avoid adds the no-support zones, which the branches and the
@@ -260,7 +261,7 @@ void generate_tree_slabs(const plugin_run_context *context, const slic3r_api::Pr
             : keep_out_outlines(layers, out.no_support_zones, scratch, settings.xy_distance);
         const PolygonList &avoid = out.no_support_zones.empty() ? keep_out : zone_keep_out;
         if (organic)
-            smooth_organic_branches(settings.layer_print_z_mm, avoid, trees, context);
+            smooth_organic_branches(settings.layer_print_z_mm, avoid, trees, slic3r_api::CancellationToken(context), context);
         std::vector<RootRest> rests = root_rests(layers, trees, keep_out, settings, scratch);
         add_floors(layers, rests, resting_parts, keep_out, params, scratch, out);
         raise_stems_onto_floors(out, rests);
@@ -462,7 +463,7 @@ std::vector<OverhangLayer> overhang_layers(const LayerList &layers, const std::v
 // refine_branch_slabs() checks the drawn sections.
 std::vector<OverhangLayer> section_overhang_layers(const LayerList &layers, const std::vector<RoutedTree> &trees,
                                                    const std::vector<Segment> &segments, storage_handle *scratch,
-                                                   const plugin_run_context *context)
+                                                   slic3r_api::PluginCall context)
 {
     std::vector<OverhangLayer> overhang(layers.size());
     std::vector<coord_t> zs;
@@ -476,7 +477,7 @@ std::vector<OverhangLayer> section_overhang_layers(const LayerList &layers, cons
     zs.erase(std::unique(zs.begin(), zs.end()), zs.end());
     const PolygonList sections = branch_sections(segments, trees, true, zs, scratch, context);
     // The rate of a layer depends on two read-only sections only, so the layers are independent jobs and each writes its own slot.
-    slic3r_api::parallel_for_storage_with_progress(0, uint32_t(overhang.size()), context, nullptr,
+    tree_parallel_for(context, 0, uint32_t(overhang.size()),
         [&overhang, &sections, &zs](uint32_t id, storage_handle *) {
             OverhangLayer &layer = overhang[id];
             const StoredPolygonCollection &top = sections[size_t(std::lower_bound(zs.begin(), zs.end(), layer.top_z) - zs.begin())];
@@ -513,7 +514,7 @@ std::vector<std::vector<uint32_t>> drawing_indices(const std::vector<coord_t> &z
 // Indexes borrowed segment spans once for these Z values, then appends selected circles after any organic mesh sections and unites each section,
 // one parallel job per Z; scratch owns returned sections, inclusive bounds and segment order determine operands, and geometry/cancellation/allocation failures propagate.
 PolygonList branch_sections(const std::vector<Segment> &segments, const std::vector<RoutedTree> &trees, bool organic,
-                            const std::vector<coord_t> &zs, storage_handle *scratch, const plugin_run_context *context)
+                            const std::vector<coord_t> &zs, storage_handle *scratch, slic3r_api::PluginCall context)
 {
     PolygonList sections;
     if (organic) {
@@ -534,7 +535,7 @@ PolygonList branch_sections(const std::vector<Segment> &segments, const std::vec
     // height is an independent job. A job builds its rings and the union in its own storage and moves the result into the section: move_from
     // transfers the content into the destination collection (owned by the caller's scratch storage) and leaves the emptied source container
     // to be freed with the storage of the job, so the result survives the job.
-    slic3r_api::parallel_for_storage_with_progress(0, uint32_t(zs.size()), context, nullptr,
+    tree_parallel_for(context, 0, uint32_t(zs.size()),
         [&sections, &segments, &zs, &indices](uint32_t idx, storage_handle *job_scratch) {
             StoredPolygonCollection &section = sections[idx];
             add_branch_circles(section, job_scratch, segments, zs[idx], indices[idx]);
@@ -723,7 +724,7 @@ std::vector<Common::GeneratorLayer *> place_slabs(const LayerList &layers, const
 // Borrows routed geometry and settings, counts check rounds and adds cuts to caller-owned slabs using scratch sections; generation/cancellation/allocation failures propagate.
 void refine_branch_slabs(const std::vector<Segment> &segments, const std::vector<RoutedTree> &trees, const TreeSettings &settings,
                          std::vector<Common::GeneratorLayer *> &branch_slabs, storage_handle *scratch,
-                         const plugin_run_context *context, Common::GeneratedSupport &out)
+                         slic3r_api::PluginCall context, Common::GeneratedSupport &out)
 {
     const coord_t grid = planning_grid(settings.z_step);
     for (;;) {
@@ -737,7 +738,7 @@ void refine_branch_slabs(const std::vector<Segment> &segments, const std::vector
         // measure stops once a pair exceeds the limit, since only that comparison is used; the cuts are then chosen serially, in slab order.
         std::vector<char> exceeds(out.base.size(), 0);
         if (out.base.size() > 1)
-            slic3r_api::parallel_for_storage_with_progress(1, uint32_t(out.base.size()), context, nullptr,
+            tree_parallel_for(context, 1, uint32_t(out.base.size()),
                 [&exceeds, &sections, &settings](uint32_t idx, storage_handle *) {
                     exceeds[idx] = section_overhang(sections[idx], sections[idx - 1], settings.max_overhang) > settings.max_overhang ? 1 : 0;
                 });
@@ -963,7 +964,7 @@ void trim_bridge_footprints(const Common::GeneratorLayers &slabs, const LayerLis
 
 void draw_branches(const std::vector<Segment> &segments, const std::vector<RoutedTree> &trees, bool organic, const LayerList &layers,
                    const PolygonList &keep_out, coord_t gap_above, coord_t gap_below, storage_handle *scratch,
-                   const plugin_run_context *context, Common::GeneratedSupport &out)
+                   slic3r_api::PluginCall context, Common::GeneratedSupport &out)
 {
     std::vector<coord_t> middles;
     middles.reserve(out.base.size());
@@ -974,7 +975,7 @@ void draw_branches(const std::vector<Segment> &segments, const std::vector<Route
         out.base[idx]->polygons.append_move_from(sections[idx]);
     // The union and the trim of a slab read the shared layers and keep-out outlines (no cache is touched) and write the polygons of that slab
     // only, so each slab is an independent job working in its own storage. The trim result is moved into the polygons of the slab.
-    slic3r_api::parallel_for_storage_with_progress(0, uint32_t(out.base.size()), context, nullptr,
+    tree_parallel_for(context, 0, uint32_t(out.base.size()),
         [&out, &layers, &keep_out, gap_above, gap_below](uint32_t idx, storage_handle *job_scratch) {
             Common::GeneratorLayer *slab = out.base[idx];
             if (!slab->polygons.empty())
@@ -990,7 +991,7 @@ void draw_branches(const std::vector<Segment> &segments, const std::vector<Route
 // trims them with layer-indexed keep_out; trees/layers outlive the call, and geometry/cancellation/allocation failures propagate.
 void draw_tip_contacts(const std::vector<Segment> &segments, const std::vector<RoutedTree> &trees, bool organic, const LayerList &layers,
                        const PolygonList &keep_out, coord_t gap_above, coord_t gap_below, storage_handle *scratch,
-                       const plugin_run_context *context, Common::GeneratedSupport &out)
+                       slic3r_api::PluginCall context, Common::GeneratedSupport &out)
 {
     std::vector<coord_t> middles;
     middles.reserve(out.top.size());

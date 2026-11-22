@@ -618,12 +618,12 @@ TEST_CASE("Tip sampling stops after the pattern call that cancels the step", "[p
             slic3r_api::Support::Common::GeneratedSupport support(handle);
             const slic3r_api::Support::Common::SupportParams params = SG::params(print, print.object(0));
             const TF::TreeSettings settings = Slic3r::Test::SupportTree::tree_settings(print, print.object(0), params);
-            Slic3r::Test::SupportTree::SupportPatternContext patterns(print, handle);
+            Slic3r::Test::SupportTree::SupportPatternContext patterns(print);
             patterns.cancel_after_calls(cancel_after);
             bool cancelled = false;
             try {
                 std::vector<TF::RestingPart> resting;
-                TF::route_trees(SG::print_view(print), SG::object_view(print.object(0)), params, settings, support, patterns.context(), resting);
+                TF::route_trees(SG::print_view(print), SG::object_view(print.object(0)), params, settings, support, patterns.call(), *patterns.payload(), resting);
             } catch (const slic3r_api::PluginCancelled &) {
                 cancelled = true;
             }

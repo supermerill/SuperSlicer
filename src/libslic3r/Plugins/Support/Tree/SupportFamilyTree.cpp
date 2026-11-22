@@ -9,11 +9,15 @@
 #include "libslic3r/Plugins/Support/Common/SupportToolpathRoles.hpp"
 #include "libslic3r/Plugins/Support/Tree/TreeSupportGenerator.hpp"
 
-/* Tree and organic support family run. It skips objects whose style is neither tree nor organic, or that have no demand,
-   and generates the branch slabs with generate_tree_support(). Organic objects publish
-   their slabs as sparse support and prefer the sheath algorithm; tree objects prefer legacy sparse. The publication
-    (Common/SupportPublication.hpp) creates the auxiliary layers.
-    Initialization declares copied role preferences through Common::declare_toolpath_preferences before slicing. */
+/* Provides tree and organic branch slabs for the support toolpath step. Organic
+   prefers sheath toolpaths; tree prefers sparse toolpaths. The pipeline session
+   owns progress; joined jobs use temporary storage owned by their worker.
+
+   inilialize_impl() -> declare_toolpath_preferences() [copy path selection defaults to the host]
+   pipeline_setup() -> PluginCallProgress() [expect every object to be checked]
+   pipeline_run() -> run_support_family() [filter style and demand and publish typed layers]
+       `-- generate_tree_support() [route and draw the branch slabs]
+*/
 
 namespace slic3r_api::Support::Tree {
 void SupportFamilyTree::inilialize_impl(storage_handle *) const
@@ -54,17 +58,22 @@ int32_t SupportFamilyTree::used_config_keys(raw_used_config_key *keys) const noe
     return Common::append_used_config_keys(keys, count, Common::UsedKeyList{k_tree_keys, std::size(k_tree_keys)});
 }
 
-// Skip other styles and empty demand, and publish the generated branch slabs; host cancellation and calculation errors are reported by PluginBase.
-void SupportFamilyTree::run_impl(const plugin_run_context *context) const
+std::unique_ptr<PluginCallProgress> SupportFamilyTree::pipeline_setup(PluginCall call, pipeline_generate_support_payload &payload) const
 {
-    Common::run_support_family(context, m_orchestrator, progress(), Common::SupportStyle::Tree, Common::SupportStyle::Organic,
+    return std::make_unique<PluginCallProgress>(call, payload.count);
+}
+
+void SupportFamilyTree::pipeline_run(PluginCall call, pipeline_generate_support_payload &payload, PluginCallProgress &progress) const
+{
+    Common::run_support_family(call, payload, m_orchestrator, progress, Common::SupportStyle::Tree, Common::SupportStyle::Organic,
         // Borrows the shared run inputs and appends tree or organic slabs; generation failures propagate to the common runner.
-        [](const plugin_run_context *run, const Print &print, const Object &object, const Common::SupportParams &params, Common::GeneratedSupport &support) {
-            Slic3r::TreeFamily::generate_tree_support(run, print, object, params, params.style == Common::SupportStyle::Organic, support);
+        [](PluginCall run, const run_ctx_generate_support &record, const Print &print, const Object &object,
+           const Common::SupportParams &params, Common::GeneratedSupport &support) {
+            Slic3r::TreeFamily::generate_tree_support(run, record, print, object, params, params.style == Common::SupportStyle::Organic, support);
         });
 }
 
-// Register the static provider with the host, which manages activation and shared scratch storage.
+// Register the static provider with the host, which manages activation.
 void register_support_family_tree_plugin(orchestrator_handle *orchestrator)
 {
     orchestrator_register_plugin(orchestrator, SupportFamilyTree::instance(orchestrator).c_instance());

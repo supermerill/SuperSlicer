@@ -1634,20 +1634,20 @@ TEST_CASE("Support completeness separates unavailable producers from computed em
         }
         const slic3r_api::SupportPipelineInfo *state=object.get_property<slic3r_api::SupportPipelineInfo>();
         REQUIRE(state!=nullptr);CHECK(state->demand_computed==1);
-        Steps::StepGenerateSupport::run_step(orch,print);
+        Test::Plugins::run_print_step(Steps::StepGenerateSupport::run_step, orch, print);
         Test::Plugins::run_print_step(Steps::StepSupportToolpath::run_step, orch, print);
         CHECK(object.get_property<slic3r_api::SupportPipelineInfo>()->material_generated==0);
     }
     {
         Active active({"support.family.tree"});
-        Steps::StepGenerateSupport::run_step(orch,print);
+        Test::Plugins::run_print_step(Steps::StepGenerateSupport::run_step, orch, print);
         Test::Plugins::run_print_step(Steps::StepSupportToolpath::run_step, orch, print);
         CHECK(object.get_property<slic3r_api::SupportPipelineInfo>()->surfaces_generated==0);
         CHECK(object.get_property<slic3r_api::SupportPipelineInfo>()->material_generated==0);
     }
     {
         Active active({"support.family.grid"});
-        Steps::StepGenerateSupport::run_step(orch,print);
+        Test::Plugins::run_print_step(Steps::StepGenerateSupport::run_step, orch, print);
         Test::Plugins::run_print_step(Steps::StepSupportToolpath::run_step, orch, print);
         CHECK(object.get_property<slic3r_api::SupportPipelineInfo>()->surfaces_generated==1);
         CHECK(object.get_property<slic3r_api::SupportPipelineInfo>()->material_generated==1);

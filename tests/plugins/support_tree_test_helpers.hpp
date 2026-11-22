@@ -151,9 +151,9 @@ struct Routed {
     std::vector<TF::RoutedTree> trees;
     explicit Routed(Print &print)
         : params(SupportGrid::params(print, print.object(0))), settings(Slic3r::Test::SupportTree::tree_settings(print, print.object(0), params)),
-          patterns(print, reinterpret_cast<storage_handle *>(&storage)),
+          patterns(print),
           trees(TF::route_trees(SupportGrid::print_view(print), SupportGrid::object_view(print.object(0)), params, settings, support,
-                                patterns.context(), resting)) {}
+                                patterns.call(), *patterns.payload(), resting)) {}
 };
 
 /* ============================ rings and records ============================ */

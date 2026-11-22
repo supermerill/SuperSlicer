@@ -5,10 +5,11 @@
    through the plugin API. Extrusion generation belongs to a later support-toolpath step. */
 #ifndef plugins_support_tree_family_hpp_
 #define plugins_support_tree_family_hpp_
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 namespace slic3r_api::Support::Tree {
-class SupportFamilyTree final : public PluginBase {
+class SupportFamilyTree final : public PluginPipeline<pipeline_generate_support_payload, PluginCallProgress> {
 public:
     // Return the process-lifetime built-in provider.
     static SupportFamilyTree &instance(orchestrator_handle *orchestrator);
@@ -17,7 +18,7 @@ private:
     // Geometry is unchanged; rejection or allocation failure becomes PluginBase's nonzero initialization diagnostic.
     void inilialize_impl(storage_handle *storage) const override;
     // Connect the provider to the host orchestrator.
-    explicit SupportFamilyTree(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    explicit SupportFamilyTree(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
     // Return the stable activation id.
     const char *id_impl() const noexcept override { return "support.family.tree"; }
     // Return the name shown in plugin lists.
@@ -32,8 +33,10 @@ private:
     int32_t priority_impl() const noexcept override { return 0; }
     // Declare the geometry keys and the tree branch settings.
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    // Filter the object, generate the branch slabs and publish them as typed auxiliary layers.
-    void run_impl(const plugin_run_context *context) const override;
+    // Create progress for every object in the batch, even those with another style.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_generate_support_payload &payload) const override;
+    // Publish branch slabs as typed auxiliary layers for matching objects and join the jobs.
+    void pipeline_run(PluginCall call, pipeline_generate_support_payload &payload, PluginCallProgress &progress) const override;
 };
 
 // Register the built-in tree and organic support provider.

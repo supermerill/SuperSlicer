@@ -30,10 +30,9 @@ namespace Slic3r {
 
 namespace TreeFamily {
 
-// Fill out with the slabs of the tree support of one object; organic selects branch slabs instead of base slabs. A null
-// context never cancels.
-// Routes and draws one object using its borrowed per-run parameters and one derived tree settings object.
-void generate_tree_support(const plugin_run_context *context, const slic3r_api::Print &print, const slic3r_api::Object &object,
+// Routes and draws one object using the borrowed pattern callbacks; organic selects branch slabs instead of base slabs.
+void generate_tree_support(slic3r_api::PluginCall context, const run_ctx_generate_support &record,
+                           const slic3r_api::Print &print, const slic3r_api::Object &object,
                            const slic3r_api::Support::Common::SupportParams &params, bool organic,
                            slic3r_api::Support::Common::GeneratedSupport &out);
 
@@ -43,10 +42,19 @@ void generate_tree_support(const plugin_run_context *context, const slic3r_api::
 // The brim and the skirt are ignored. The resting parts (RestingPart, from route_trees()) are the parts of the contacts that rest on the object: each gets
 // a floor on the object under it, and the stack of the contact then shortens down to that floor, as in the grid.
 // Builds slabs from routed nodes using the same borrowed parameters and tree settings that routed them.
-void generate_tree_slabs(const plugin_run_context *context, const slic3r_api::Print &print, const slic3r_api::Object &object,
+void generate_tree_slabs(slic3r_api::PluginCall context, const slic3r_api::Print &print, const slic3r_api::Object &object,
                          const slic3r_api::Support::Common::SupportParams &params, const TreeSettings &settings,
                          std::vector<RoutedTree> &trees, bool organic, slic3r_api::Support::Common::GeneratedSupport &out,
                          const std::vector<RestingPart> &resting);
+
+// Draw routed trees outside an execution for standalone geometry checks.
+inline void generate_tree_slabs(std::nullptr_t, const slic3r_api::Print &print, const slic3r_api::Object &object,
+                                const slic3r_api::Support::Common::SupportParams &params, const TreeSettings &settings,
+                                std::vector<RoutedTree> &trees, bool organic, slic3r_api::Support::Common::GeneratedSupport &out,
+                                const std::vector<RestingPart> &resting)
+{
+    generate_tree_slabs(slic3r_api::PluginCall(nullptr), print, object, params, settings, trees, organic, out, resting);
+}
 
 // Snaps the bounds of the slabs onto the object print Z values within the tolerance of them, merges the support
 // bounds that lie within the tolerance of each other, and merges the slabs that collapse; the rules are explained at the

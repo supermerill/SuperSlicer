@@ -135,7 +135,7 @@ private:
 // Declarations of the functions of this file, in the order of their definitions below.
 // Adds the top contacts of the object layers with support demand, through the shared helper.
 static void generate_contacts(const slic3r_api::Print &print, const slic3r_api::Object &object, const Common::SupportParams &params,
-                              const TreeSettings &settings, Common::GeneratedSupport &support);
+                              const TreeSettings &settings, Common::GeneratedSupport &support, slic3r_api::PluginCall context);
 // Gives a top contact its geometry: the contact area in its polygons and its contact and overhang polygons, kept in the storage of the support.
 // scratch holds the temporary rings.
 static void store_top_contact(Common::GeneratorLayer &slab, storage_handle *storage, storage_handle *scratch, const ExPolygonCollection &contact,
@@ -143,14 +143,15 @@ static void store_top_contact(Common::GeneratorLayer &slab, storage_handle *stor
 // Lists the tip sources of the top contacts: one per connected part of the contact areas, each with the object layer where its tips start. With top
 // interface layers, the area of a part that lies over the object on that layer is not a tip source: it is appended to resting (see RestingPart).
 static std::vector<TipSource> tip_sources(const slic3r_api::Object &object, const TreeSettings &settings, const Common::SupportParams &params,
-                                          const Common::GeneratedSupport &support, std::vector<RestingPart> &resting);
+                                          const Common::GeneratedSupport &support, std::vector<RestingPart> &resting, slic3r_api::PluginCall context);
 // Keeps on each top contact only the components that a placed tip reaches and the resting parts, and drops the contacts left empty.
 static void trim_contacts_to_placed_tips(const std::vector<SupportElements> &move_bounds, const std::vector<TipSource> &sources,
-                                         const std::vector<RestingPart> &resting, const slic3r_api::Object &object, Common::GeneratedSupport &support);
+                                         const std::vector<RestingPart> &resting, const slic3r_api::Object &object,
+                                         Common::GeneratedSupport &support, slic3r_api::PluginCall context);
 // Places the tips under every tip source and creates their influence areas (in the storage given), one parallel job per source.
 static void generate_initial_areas(const TreeVolumes &volumes, const TreeSettings &config, const Common::SupportParams &params,
                                    const Common::PatternService &patterns, const std::vector<TipSource> &sources,
-                                   std::vector<SupportElements> &move_bounds, storage_handle *run_storage, const plugin_run_context *context);
+                                   std::vector<SupportElements> &move_bounds, storage_handle *run_storage, slic3r_api::PluginCall context);
 struct TipPlacement;
 // The job of one tip source: grows its contact area into the free space, samples it and places the tips.
 static void place_source_tips(uint32_t source_idx, storage_handle *scratch, const TipPlacement *placement);
@@ -183,14 +184,14 @@ static std::optional<std::pair<c_point, size_t>> polyline_sample_next_point_at_d
 [[nodiscard]] static StoredPolygonCollection safe_free_area(storage_handle *storage, const PolygonCollection &area, const PolygonCollection &forbidden);
 // Propagates the influence areas down the object layers, merging the ones that overlap.
 static void create_layer_pathing(const TreeVolumes &volumes, const TreeSettings &config, std::vector<SupportElements> &move_bounds,
-                                 storage_handle *run_storage, const plugin_run_context *context);
+                                 storage_handle *run_storage, slic3r_api::PluginCall context);
 // Merges the influence areas of one layer that overlap, bucket by bucket.
 static void merge_influence_areas(
     const TreeVolumes                  &volumes,
     const TreeSettings                 &config,
     const LayerIndex                    layer_idx,
     std::vector<SupportElementMerging> &influence_areas,
-    const plugin_run_context           *context);
+    slic3r_api::PluginCall context);
 // Initializes adjacent leaf buckets and returns the first-round count; requires at least two elements and empty buckets.
 static size_t initialize_merging_buckets(std::vector<SupportElementMerging> &influence_areas, MergingBuckets &buckets);
 // Merges two buckets of influence areas into one bucket.
@@ -226,11 +227,11 @@ static void increase_areas_one_layer(
     std::vector<SupportElementMerging> &merging_areas,
     const LayerIndex                    layer_idx,
     SupportElements                    &layer_elements,
-    const plugin_run_context           *context);
+    slic3r_api::PluginCall context);
 // Computes the candidate influence areas of one element of the layer above on the layer below.
 static void increase_merging_area(
     storage_handle *scratch, const TreeVolumes &volumes, const TreeSettings &config, SupportElementMerging &merging_area,
-    const LayerIndex layer_idx, SupportElements &layer_elements, const plugin_run_context *context);
+    const LayerIndex layer_idx, SupportElements &layer_elements, slic3r_api::PluginCall context);
 // Computes radius-growth allowances and slow/fast movement distances for one parent.
 static MergingMovement merging_movement(const TreeVolumes &volumes, const TreeSettings &config,
     const SupportElement &parent, LayerIndex layer_idx);
@@ -280,7 +281,7 @@ static void create_nodes_from_area(
     const TreeVolumes       &volumes,
     const TreeSettings    &config,
     std::vector<SupportElements> &move_bounds,
-    const plugin_run_context     *context);
+    slic3r_api::PluginCall context);
 #ifndef NDEBUG
 // Checks live parent links and nondecreasing branch radii; after compaction no deleted element may remain.
 static void assert_tree_connectivity(const std::vector<SupportElements> &move_bounds, const TreeSettings &config, bool compacted);
@@ -294,7 +295,8 @@ static void set_to_model_contact_to_model_gracious(
     const TreeVolumes          &volumes,
     const TreeSettings       &config,
     std::vector<SupportElements>    &move_bounds,
-    SupportElement                  &first_elem);
+    SupportElement                  &first_elem,
+    slic3r_api::PluginCall           context);
 // Removes the deleted elements and renumbers the parents of the others.
 static void remove_deleted_elements(std::vector<SupportElements> &move_bounds);
 // Gathers the placed elements into routed trees, from the top layer down.
@@ -310,29 +312,30 @@ static size_t find_root(std::vector<size_t> &forest, size_t idx);
 // without it their stacks would hang over the object. When no tip source is left (every contact rests on the object), the routing is skipped, but the
 // contacts are still trimmed, so that the resting parts stay, and the result is empty.
 std::vector<RoutedTree> route_trees(const slic3r_api::Print &print, const slic3r_api::Object &object, const Common::SupportParams &params,
-                                    const TreeSettings &settings, Common::GeneratedSupport &support, const plugin_run_context *context,
+                                    const TreeSettings &settings, Common::GeneratedSupport &support,
+                                    slic3r_api::PluginCall context, const run_ctx_generate_support &record,
                                     std::vector<RestingPart> &resting)
 {
-    generate_contacts(print, object, params, settings, support);
+    generate_contacts(print, object, params, settings, support, context);
     resting.clear();
-    const std::vector<TipSource> sources = tip_sources(object, settings, params, support, resting);
+    const std::vector<TipSource> sources = tip_sources(object, settings, params, support, resting, context);
     if (sources.empty()) {
         // Contacts that rest on the object entirely have no tip: they are kept as they are, without any branch.
         if (! resting.empty())
-            trim_contacts_to_placed_tips({}, sources, resting, object, support);
+            trim_contacts_to_placed_tips({}, sources, resting, object, support, context);
         return {};
     }
     LayerIndex max_layer = 0;
     for (const TipSource &source : sources)
         max_layer = std::max(max_layer, source.layer);
-    const Common::PatternService patterns(plugin_ctx_as_generate_support(context));
+    const Common::PatternService patterns(&record);
     TreeVolumes volumes(object, print, settings, support.storage, context);
     volumes.precalculate(max_layer);
     std::vector<SupportElements> move_bounds(object.layer_count());
     generate_initial_areas(volumes, settings, params, patterns, sources, move_bounds, support.storage, context);
     create_layer_pathing(volumes, settings, move_bounds, support.storage, context);
     create_nodes_from_area(volumes, settings, move_bounds, context);
-    trim_contacts_to_placed_tips(move_bounds, sources, resting, object, support);
+    trim_contacts_to_placed_tips(move_bounds, sources, resting, object, support, context);
     return build_trees(settings, move_bounds);
 }
 
@@ -341,11 +344,11 @@ std::vector<RoutedTree> route_trees(const slic3r_api::Print &print, const slic3r
 // merges the close contacts. The areas of every layer are computed in one scratch storage; the contacts keep copies in the run storage.
 // Borrows sliced layer views and matching run settings, appending owned contacts to support; geometry and allocation failures propagate.
 static void generate_contacts(const slic3r_api::Print &print, const slic3r_api::Object &object, const Common::SupportParams &params,
-                              const TreeSettings &settings, Common::GeneratedSupport &support)
+                              const TreeSettings &settings, Common::GeneratedSupport &support, slic3r_api::PluginCall context)
 {
     const slic3r_api::Config print_config = print.config();
     const std::vector<slic3r_api::Layer> layers = Common::object_layers(object);
-    with_scratch_storage([&](storage_handle *scratch) {
+    with_scratch_storage(context, [&](storage_handle *scratch) {
         for (uint32_t id = 1; id < layers.size(); ++id) {
             StoredExPolygonCollection islands_demand(scratch);
             for (uint32_t island = 0; island < layers[id].island_count(); ++island)
@@ -394,7 +397,7 @@ static void store_top_contact(Common::GeneratorLayer &slab, storage_handle *stor
 // Without interface layers there is no stack to fill: a tip is the only support of a contact and nothing rests.
 // Builds owned tip-source areas in run storage using borrowed contact layers and shared counts; settings.layer_print_z_mm has one entry per object layer with the same layer indices, and geometry/allocation failures propagate without publishing anything.
 static std::vector<TipSource> tip_sources(const slic3r_api::Object &object, const TreeSettings &settings, const Common::SupportParams &params,
-                                          const Common::GeneratedSupport &support, std::vector<RestingPart> &resting)
+                                          const Common::GeneratedSupport &support, std::vector<RestingPart> &resting, slic3r_api::PluginCall context)
 {
     storage_handle *storage = support.storage;
     const coord_t step = settings.dense_slab_height;
@@ -404,7 +407,7 @@ static std::vector<TipSource> tip_sources(const slic3r_api::Object &object, cons
     std::vector<TipSource> sources;
     // The scratch storage holds the unions of the contacts and of the sources; the sources and the parts live in the run storage.
     std::vector<TipSource> parts;
-    with_scratch_storage([&](storage_handle *scratch) {
+    with_scratch_storage(context, [&](storage_handle *scratch) {
         // The top contacts are sorted by print Z, so the first contact of an object layer is its lowest one.
         for (const Common::GeneratorLayer *contact : support.top) {
             const StoredPolygonCollection &area = *contact->contact_polygons;
@@ -459,14 +462,15 @@ static std::vector<TipSource> tip_sources(const slic3r_api::Object &object, cons
 // A part of a top contact that no placed tip reaches is cut from the contact, since its roof would have no branch under it. The resting parts are
 // kept as well: their stack rests on the object, so they need no tip.
 static void trim_contacts_to_placed_tips(const std::vector<SupportElements> &move_bounds, const std::vector<TipSource> &sources,
-                                         const std::vector<RestingPart> &resting, const slic3r_api::Object &object, Common::GeneratedSupport &support)
+                                         const std::vector<RestingPart> &resting, const slic3r_api::Object &object,
+                                         Common::GeneratedSupport &support, slic3r_api::PluginCall context)
 {
     std::vector<bool> reached(sources.size(), false);
     for (const SupportElements &layer : move_bounds)
         for (const SupportElement &elem : layer)
             if (elem.tip_source < sources.size() && elem.state.result_on_layer_is_set())
                 reached[elem.tip_source] = true;
-    with_scratch_storage([&](storage_handle *scratch) {
+    with_scratch_storage(context, [&](storage_handle *scratch) {
         // The areas of the reached sources, by object layer.
         std::vector<StoredPolygonCollection> placed;
         for (uint32_t layer = 0; layer < object.layer_count(); ++layer)
@@ -509,7 +513,7 @@ struct TipPlacement {
     // The recipe of the pattern fill of each source (the layer of the fill differs per source), built once before the jobs.
     std::vector<raw_infill_pattern_params> recipes;
     // The context of the step: the job checks its cancellation after each pattern call.
-    const plugin_run_context *context;
+    slic3r_api::PluginCall context;
     std::vector<SupportElements> &move_bounds;
     storage_handle *storage;
     mutable std::mutex mutex;
@@ -523,7 +527,7 @@ struct TipPlacement {
 // Borrows the routing inputs for joined parallel jobs and appends owned run-storage areas to move_bounds; sources must address its layers, and cancellation or pattern/allocation failures propagate.
 static void generate_initial_areas(const TreeVolumes &volumes, const TreeSettings &config, const Common::SupportParams &params,
                                    const Common::PatternService &patterns, const std::vector<TipSource> &sources,
-                                   std::vector<SupportElements> &move_bounds, storage_handle *run_storage, const plugin_run_context *context)
+                                   std::vector<SupportElements> &move_bounds, storage_handle *run_storage, slic3r_api::PluginCall context)
 {
     const coord_t connect_length = (config.support_line_width * 100. / config.top_rate) + std::max(2. * config.min_radius - 1.0 * config.support_line_width, 0.0);
     // As r*r=x*x+y*y (circle equation): the distance along x at which a circle of radius min_radius dips by half a line width.
@@ -546,7 +550,9 @@ static void generate_initial_areas(const TreeVolumes &volumes, const TreeSetting
         std::vector<std::unordered_set<c_point, PointHash, PointEqual>>(move_bounds.size()),
         make_circle(scale_d(0.01), SUPPORT_TREE_CIRCLE_RESOLUTION) };
     // Each source job samples a pattern and performs Clipper operations using its own scratch storage.
-    slic3r_api::parallel_for_storage_with_progress(0, uint32_t(sources.size()), context, nullptr, &place_source_tips, &placement);
+    context.parallel_for(0, uint32_t(sources.size()), [&](slic3r_api::PluginCall, uint32_t index, storage_handle *scratch) {
+        place_source_tips(index, scratch, &placement);
+    });
 }
 
 // Samples one valid source index using job-owned scratch collections, then appends tip circles through the borrowed placement; cancellation and pattern/allocation failures propagate.
@@ -1109,10 +1115,10 @@ struct SupportElementMerging {
  */
 // Grows and merges the borrowed layer elements top-down, moving kept areas into run_storage; inputs must share the object layer grid, and cancellation or geometry/allocation failures propagate.
 static void create_layer_pathing(const TreeVolumes &volumes, const TreeSettings &config, std::vector<SupportElements> &move_bounds,
-                                 storage_handle *run_storage, const plugin_run_context *context)
+                                 storage_handle *run_storage, slic3r_api::PluginCall context)
 {
     // layer_storage holds the merging data of the layer being treated.
-    with_scratch_storage([&](storage_handle *layer_storage) {
+    with_scratch_storage(context, [&](storage_handle *layer_storage) {
         // The influence areas are merged on every layer: merging after skipped layers would move the branches farther than the branch angle
         // allows in one layer. The native tree support also merges on every layer.
         // Calculate the influence areas for each layer below (Top down)
@@ -1198,7 +1204,7 @@ static void merge_influence_areas(
     const TreeSettings                 &config,
     const LayerIndex                    layer_idx,
     std::vector<SupportElementMerging> &influence_areas,
-    const plugin_run_context           *context)
+    slic3r_api::PluginCall context)
 {
     const size_t input_size = influence_areas.size();
     if (input_size == 0)
@@ -1223,15 +1229,15 @@ static void merge_influence_areas(
     const size_t num_buckets_initial = initialize_merging_buckets(influence_areas, buckets);
 
     // Each bucket job owns scratch storage; cancellation is checked before each job.
-    slic3r_api::parallel_for_storage_with_progress(0, uint32_t(num_buckets_initial), context, nullptr,
-        [&](uint32_t idx, storage_handle *scratch) {
+    context.parallel_for(0, uint32_t(num_buckets_initial),
+        [&](slic3r_api::PluginCall, uint32_t idx, storage_handle *scratch) {
             buckets[idx].second = merge_influence_areas_leaves(volumes, config, layer_idx, scratch, buckets[idx].first, buckets[idx].second);
         });
 
     // Merge adjacent subtrees, retaining the surviving ranges in their original order.
     while (buckets.size() > 1) {
-        slic3r_api::parallel_for_storage_with_progress(0, uint32_t(buckets.size() / 2), context, nullptr,
-            [&](uint32_t idx, storage_handle *scratch) {
+        context.parallel_for(0, uint32_t(buckets.size() / 2),
+            [&](slic3r_api::PluginCall, uint32_t idx, storage_handle *scratch) {
                 const size_t bucket_pair_idx = size_t(idx) * 2;
                 buckets[bucket_pair_idx].second = merge_influence_areas_two_sets(volumes, config, layer_idx, scratch,
                     buckets[bucket_pair_idx].first, buckets[bucket_pair_idx].second,
@@ -1555,13 +1561,13 @@ static void increase_areas_one_layer(
     const LayerIndex                    layer_idx,
     // Layer elements above merging_areas.
     SupportElements                    &layer_elements,
-    const plugin_run_context           *context)
+    slic3r_api::PluginCall context)
 {
     // Offset work varies by element; grain-one ranges use scratch storage local to each element.
     tbb::parallel_for(tbb::blocked_range<size_t>(0, merging_areas.size(), 1),
         [&](const tbb::blocked_range<size_t> &range) {
         for (size_t merging_area_idx = range.begin(); merging_area_idx < range.end(); ++ merging_area_idx)
-            with_scratch_storage([&](storage_handle *scratch) {
+            with_scratch_storage(context, [&](storage_handle *scratch) {
                 increase_merging_area(scratch, volumes, config, merging_areas[merging_area_idx], layer_idx, layer_elements, context);
             });
     }, tbb::simple_partitioner());
@@ -1574,7 +1580,7 @@ static void increase_areas_one_layer(
 // Tries movement settings in order for one element above layer 0 and stores its candidate areas in the borrowed merging state; temporary rings use scratch, and cancellation or geometry/allocation failures propagate.
 static void increase_merging_area(
     storage_handle *scratch, const TreeVolumes &volumes, const TreeSettings &config, SupportElementMerging &merging_area,
-    const LayerIndex layer_idx, SupportElements &layer_elements, const plugin_run_context *context)
+    const LayerIndex layer_idx, SupportElements &layer_elements, slic3r_api::PluginCall context)
 {
     assert(merging_area.parents.size() == 1);
     SupportElement          &parent         = layer_elements[merging_area.parents.front()];
@@ -1993,7 +1999,7 @@ static void create_nodes_from_area(
     const TreeVolumes       &volumes,
     const TreeSettings    &config,
     std::vector<SupportElements> &move_bounds,
-    const plugin_run_context     *context)
+    slic3r_api::PluginCall context)
 {
     // Initialize points on layer 0, with a "random" point in the influence area.
     // Point is chosen based on an inaccurate estimate where the branches will split into two, but every point inside the influence area would produce a valid result.
@@ -2037,7 +2043,7 @@ static void create_nodes_from_area(
                 } else {
                     // set the point where the branch will be placed on the model
                     if (elem.state.to_model_gracious)
-                        set_to_model_contact_to_model_gracious(volumes, config, move_bounds, elem);
+                        set_to_model_contact_to_model_gracious(volumes, config, move_bounds, elem, context);
                     else
                         set_to_model_contact_simple(elem);
                 }
@@ -2157,13 +2163,14 @@ static void set_to_model_contact_to_model_gracious(
     const TreeVolumes          &volumes,
     const TreeSettings       &config,
     std::vector<SupportElements>    &move_bounds,
-    SupportElement                  &first_elem)
+    SupportElement                  &first_elem,
+    slic3r_api::PluginCall           context)
 {
     SupportElement *last_successfull_layer = nullptr;
 
     // check for every layer upwards, up to the point where this influence area was created (either by initial insert or merge) if the branch could be placed on it, and highest up layer index.
     // The common part with the placeable area is a temporary of the check, in a scratch storage.
-    with_scratch_storage([&](storage_handle *scratch) {
+    with_scratch_storage(context, [&](storage_handle *scratch) {
         SupportElement *elem = &first_elem;
         for (LayerIndex layer_check = elem->state.layer_idx;
             ! polygons_intersection(scratch, elem->influence_area, volumes.getPlaceableAreas(support_element_collision_radius(config, elem->state), layer_check)).empty();

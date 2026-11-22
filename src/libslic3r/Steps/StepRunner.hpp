@@ -469,24 +469,6 @@ void run_object_step_plugin(Orchestrator &orchestrator,
     run_object_step_plugin(orchestrator, print, step, plugin, object_indices, run_count, payload_factory);
 }
 
-template<class PayloadFactory>
-void run_object_step_plugins(Orchestrator &orchestrator,
-                             Print &print,
-                             slicing_step_t step,
-                             const ConfigBase *config,
-                             size_t run_count,
-                             PayloadFactory payload_factory)
-{
-    std::vector<Plugin *> plugins = selected_or_active_plugins_for_step(orchestrator, step, config);
-
-    for (Plugin *plugin : plugins) {
-        if (plugin != nullptr) {
-            run_object_step_plugin(orchestrator, print, step, *plugin, run_count, payload_factory);
-            print.pipeline_progress().complete_plugin(step, plugin->get_id());
-        }
-    }
-}
-
 } // namespace Slic3r::Steps::Detail
 
 #endif // steps_steprunner_hpp_

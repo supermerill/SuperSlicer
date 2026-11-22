@@ -14,7 +14,7 @@
 #ifndef plugins_support_grid_generator_hpp_
 #define plugins_support_grid_generator_hpp_
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportLayers.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportParams.hpp"
 
@@ -27,8 +27,8 @@ StoredPolygonCollection raster_contours(storage_handle *storage, int size_x, int
     c_point origin, const std::vector<unsigned char> &pixels, coord_t offset, bool fill_holes);
 
 // Populate temporary slabs for the sliced object's demand, leaving publication to the caller; a null
-// context never cancels.
-void generate_support(const plugin_run_context *context, const Print &print, const Object &object,
+// token with no execution never cancels.
+void generate_support(CancellationToken context, const Print &print, const Object &object,
                       const Common::SupportParams &params, Common::GeneratedSupport &result);
 }
 #endif

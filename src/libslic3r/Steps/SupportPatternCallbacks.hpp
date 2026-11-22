@@ -3,7 +3,7 @@
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 /* Support-step pattern callback relay. Context is the support or support-toolpath payload; its host_context
-   borrows a step-owned policy exposing available(), stop_requested(print), get() and orchestrator().
+   borrows a step-owned policy exposing available(), stop_requested(print), get(print) and orchestrator().
    The policy preserves lazy service construction for support generation and prebuilt access for toolpaths.
 
    resolve refuses null ctx or ctx->host_context; generate also refuses null params or output. These checks
@@ -13,7 +13,8 @@
    are forwarded, including null values; the policy reads print for its stop check before generation.
    A stopping policy returns INVALID from resolve and empties output before generate returns zero.
 
-   Ordinary service refusals retain the service's diagnostics and result. Exceptions from service construction,
+   A null service from get() means construction already failed and was contained by the policy.
+   Ordinary service refusals retain the service's diagnostics and result. Exceptions from service access,
    lookup or generation are contained with contain_pattern_callback_failure: generation output is emptied,
    failure is recorded for the payload's Print according to that helper's rules and no exception crosses the noexcept C boundary.
    Policy availability/stop checks are noexcept; all borrowed inputs must outlive the synchronous callback. */
@@ -37,7 +38,8 @@ struct SupportPatternCallbacks
         if (!host.available() || host.stop_requested(ctx->print))
             return INFILL_PATTERN_RUNTIME_ID_INVALID;
         try {
-            return host.get().resolve_pattern_id(pattern_plugin_id);
+            InfillPatternService *service = host.get(ctx->print);
+            return service != nullptr ? service->resolve_pattern_id(pattern_plugin_id) : INFILL_PATTERN_RUNTIME_ID_INVALID;
         } catch (...) {
             contain_pattern_callback_failure(host.orchestrator(), Step, nullptr, reinterpret_cast<const Print *>(ctx->print));
             return INFILL_PATTERN_RUNTIME_ID_INVALID;
@@ -72,7 +74,10 @@ struct SupportPatternCallbacks
             payload.no_overlap_areas = no_overlap_areas;
             payload.params = params;
             payload.output = output;
-            return host.get().generate_pattern(pattern_id, payload);
+            if (InfillPatternService *service = host.get(ctx->print))
+                return service->generate_pattern(pattern_id, payload);
+            empty_output(output);
+            return 0;
         } catch (...) {
             contain_pattern_callback_failure(host.orchestrator(), Step, output, reinterpret_cast<const Print *>(ctx->print));
             return 0;

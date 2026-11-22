@@ -1322,7 +1322,7 @@ TEST_CASE("A failing pattern clears the pipeline worker's perimeter fill output"
         Steps::InfillPatternService &service;
         // Lend the prebuilt service unless the payload's Print has stopped.
         bool available() const noexcept { return true; }
-        Steps::InfillPatternService &get() const noexcept { return service; }
+        Steps::InfillPatternService *get(const print_handle *) const noexcept { return &service; }
         Orchestrator &orchestrator() const noexcept { return host; }
         bool stop_requested(const print_handle *handle) const noexcept {
             const Print *print = reinterpret_cast<const Print *>(handle);
@@ -1401,7 +1401,7 @@ TEST_CASE("Support pattern relay attributes a host failure to the payload Print"
         bool stop_requested(const print_handle *) const noexcept { return false; }
         Orchestrator &orchestrator() const noexcept { return host; }
         // Simulate failure while obtaining the service, before it can record a diagnostic.
-        Steps::InfillPatternService &get() const { throw std::runtime_error("support pattern service unavailable"); }
+        Steps::InfillPatternService *get(const print_handle *) const { throw std::runtime_error("support pattern service unavailable"); }
     } policy{host};
     using Callback = Steps::SupportPatternCallbacks<run_ctx_support_toolpath, FailingAccess, STEP_SUPPORT_TOOLPATH>;
     run_ctx_support_toolpath record{};

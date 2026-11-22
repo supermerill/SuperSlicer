@@ -100,7 +100,7 @@ struct HostContext
     // Reports whether this borrowed prebuilt service exists, without changing ownership or throwing.
     bool available() const noexcept { return service != nullptr; }
     // Returns the borrowed service after available() succeeds; no ownership changes or failures occur.
-    InfillPatternService &get() const noexcept { return *service; }
+    InfillPatternService *get(const print_handle *) const noexcept { return service; }
     // Returns the borrowed orchestrator used for containment, without mutation or failure.
     Orchestrator &orchestrator() const noexcept { return owner; }
     // Read cancellation and execution-stop state for the supplied Print.

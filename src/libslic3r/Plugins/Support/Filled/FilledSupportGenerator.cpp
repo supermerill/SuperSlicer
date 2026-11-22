@@ -33,7 +33,7 @@ void add_layer_slabs(storage_handle *storage, const std::vector<Layer> &layers, 
                      const ExPolys &support, Common::GeneratedSupport &out);
 }
 
-void generate_support(const plugin_run_context *context, const Print &, const Object &object,
+void generate_support(CancellationToken context, const Print &, const Object &object,
                       const Common::SupportParams &params, Common::GeneratedSupport &out)
 {
     if (params.distance_type != Common::ContactDistanceType::None)
@@ -43,7 +43,7 @@ void generate_support(const plugin_run_context *context, const Print &, const Ob
     const std::vector<Layer> layers = Common::object_layers(object);
     ExPolys carried(out.storage);
     for (size_t id = layers.size(); id-- > 1;) {
-        throw_if_cancelled(context);
+        context.throw_if_cancelled();
         ExPolys support = project_layer(out.storage, carried, layers[id], layers[id - 1], id - 1, out.no_support_zones, params);
         if (!support.empty()) add_layer_slabs(out.storage, layers, id, support, out);
         carried = std::move(support);

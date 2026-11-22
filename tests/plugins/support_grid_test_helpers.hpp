@@ -119,19 +119,19 @@ inline void prefix(Print &print)
         Steps::StepSupportDemand::run_step(host, print);
     }
     Steps::StepPrepareForPeriemters::prepare(print);
-    Steps::StepPrepareForPeriemters::run_step(host, print);
+    Plugins::run_print_step(Steps::StepPrepareForPeriemters::run_step, host, print);
     Steps::StepGeneratePerimeter::prepare(print);
-    Steps::StepGeneratePerimeter::run_step(host, print);
+    Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, host, print);
     Steps::StepPostPerimeterGeneration::prepare(print);
     Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, host, print);
     Steps::StepSurfaceGeneration::prepare(print);
     Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, host, print);
     Steps::StepPrepareInfill::prepare(print);
-    Steps::StepPrepareInfill::run_step(host, print);
+    Plugins::run_print_step(Steps::StepPrepareInfill::run_step, host, print);
     Steps::StepGroupInfillRegions::prepare(print);
-    Steps::StepGroupInfillRegions::run_step(host, print);
+    Plugins::run_print_step(Steps::StepGroupInfillRegions::run_step, host, print);
     Steps::StepGenerateInfill::prepare(print);
-    Steps::StepGenerateInfill::run_step(host, print);
+    Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, print);
     Steps::StepPostInfillGeneration::prepare(print);
     Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, host, print);
 }
@@ -146,7 +146,7 @@ inline void family(Print &print)
     const Idle reset{print};
     print.set_running_step(STEP_SUPPORT);
     Steps::StepGenerateSupport::prepare(print);
-    Steps::StepGenerateSupport::run_step(Orchestrator::instance(), print);
+    Plugins::run_print_step(Steps::StepGenerateSupport::run_step, Orchestrator::instance(), print);
 }
 // Generate support extrusions under the real editing step and restore idle access afterward.
 inline void toolpaths(Print &print)
@@ -176,7 +176,7 @@ struct Generated {
     slic3r_api::Support::Common::GeneratedSupport support{reinterpret_cast<storage_handle *>(&storage)};
     Generated(const Print &print, const PrintObject &object)
     {
-        slic3r_api::Support::Grid::generate_support(nullptr, print_view(print), object_view(object), params(print, object), support);
+        slic3r_api::Support::Grid::generate_support({}, print_view(print), object_view(object), params(print, object), support);
     }
 };
 // The API handle of a plugin storage (the storage that owns the results of one test).

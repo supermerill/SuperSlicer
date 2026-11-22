@@ -81,9 +81,9 @@ struct TreeSlabs {
     // Borrows a sliced print and fills owned slabs using one parameter construction; organic selects the branch style and generation failures propagate.
     TreeSlabs(Print &print, bool organic)
     {
-        const Slic3r::Test::SupportTree::SupportPatternContext patterns(print, reinterpret_cast<storage_handle *>(&storage));
+        const Slic3r::Test::SupportTree::SupportPatternContext patterns(print);
         const Common::SupportParams params = SG::params(print, print.object(0));
-        TF::generate_tree_support(patterns.context(), SG::print_view(print), SG::object_view(print.object(0)), params, organic, support);
+        TF::generate_tree_support(patterns.call(), *patterns.payload(), SG::print_view(print), SG::object_view(print.object(0)), params, organic, support);
     }
 };
 
@@ -539,7 +539,7 @@ TEST_CASE("Tips below a thin contact are published at its Z", "[plugins][support
     REQUIRE_FALSE(routed.support.top.empty());
     const coord_t contact_z = routed.support.top.front()->print_z;
     REQUIRE(unscaled(contact_z) == Approx(4.05));
-    Common::publish(nullptr, SG::object_view(object), routed.params, routed.support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
+    Common::publish({}, SG::object_view(object), routed.params, routed.support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
     Polygons published;
     for (const Layer &layer : object.auxiliary_layers())
         if (layer.scaled_print_z() == contact_z)
@@ -731,7 +731,7 @@ void check_isolated_tips(int fixture, bool thin, int interfaces, const char *lay
     // slabs are published, and the support toolpaths run on those layers.
     Routed routed(print);
     TF::generate_tree_slabs(nullptr, SG::print_view(print), SG::object_view(print.object(0)), routed.params, routed.settings, routed.trees, true, routed.support, routed.resting);
-    Common::publish(nullptr, SG::object_view(print.object(0)), routed.params, routed.support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
+    Common::publish({}, SG::object_view(print.object(0)), routed.params, routed.support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
     SG::toolpaths(print);
     const double process_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     const PrintObject &object = print.object(0);
@@ -1426,7 +1426,7 @@ TEST_CASE("Slab bounds that snap onto one object top keep their slabs printable"
     }
     CHECK(lower.print_z == top);
     CHECK(upper.bottom_z == top);
-    Common::publish(nullptr, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
+    Common::publish({}, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
     const SurfaceType sparse_type = stModSupport | stPosInternal | stDensSparse;
     bool thin_published = false;
     for (const Layer &layer : object.auxiliary_layers()) {
@@ -1474,7 +1474,7 @@ TEST_CASE("Support bounds of one object closer than the merge tolerance share on
     assign_native(floor_contact.polygons, Polygons{ floor_circle });
     assign_native(overhang_contact.polygons, Polygons{ overhang_circle });
     TF::align_slab_bounds(object_zs, support);
-    Common::publish(nullptr, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
+    Common::publish({}, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
     SG::toolpaths(print);
     REQUIRE(object.auxiliary_layers().size() >= 2);
     std::vector<coord_t> zs = object_zs;
@@ -1626,7 +1626,7 @@ TEST_CASE("Tip contacts keep out of the footprints of floors that share their pr
     support.top = { &other };
     std::vector<TF::RoutedTree> trees = make_trees();
     TF::generate_tree_slabs(nullptr, SG::print_view(print), SG::object_view(object), params, settings, trees, true, support, std::vector<TF::RestingPart>{});
-    Common::publish(nullptr, SG::object_view(object), params, support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
+    Common::publish({}, SG::object_view(object), params, support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
     const auto surfaces_of = [](const Layer &layer) {
         ExPolygons surfaces;
         for (const LayerSliceIsland &island : layer.islands())
@@ -1932,7 +1932,7 @@ TEST_CASE("Organic smoothing moves the nodes of a bent branch and keeps them out
     PluginStorage storage;
     const std::vector<slic3r_api::StoredPolygonCollection> stored_keep_out = stored_outlines(storage, keep_out);
     std::vector<TF::RoutedTree> smoothed = routed.trees;
-    TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, smoothed, nullptr);
+    TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, smoothed, {});
     size_t moved = 0;
     double largest_move_mm = 0.;
     for (size_t tree_id = 0; tree_id < smoothed.size(); ++tree_id) {
@@ -1976,7 +1976,7 @@ TEST_CASE("Organic relaxation smooths a collision-free bent branch until its ben
         REQUIRE(distance_to_region_mm(to_point(node.position), keep_out[node.layer]) > unscaled(node.radius));
     const std::vector<TF::TreeNode> raw = trees.front().nodes;
     const double bend_before = sharpest_bend_deg(trees.front());
-    const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, nullptr);
+    const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, {});
     const double bend_after = sharpest_bend_deg(trees.front());
     size_t moved = 0;
     for (size_t idx = 0; idx < raw.size(); ++idx)
@@ -2007,7 +2007,7 @@ double straight_branch_drift_mm(const Print &print, const std::vector<size_t> &l
         REQUIRE(below[idx] != TF::no_node);
     }
     const std::vector<TF::TreeNode> raw = trees.front().nodes;
-    TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, nullptr);
+    TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, {});
     double drift_mm = 0.;
     for (size_t idx = 0; idx < raw.size(); ++idx)
         drift_mm = std::max(drift_mm, unscaled((to_point(trees.front().nodes[idx].position) - to_point(raw[idx].position)).cast<double>().norm()));
@@ -2069,13 +2069,13 @@ TEST_CASE("Organic relaxation stops once the nodes settle and never runs past it
     // The count is exact: the relaxation is deterministic, so a change of the threshold or of the rule moves it.
     SECTION("a bend that settles stops after its exact count") {
         std::vector<TF::RoutedTree> trees{ bent_branch(object) };
-        const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, nullptr);
+        const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, {});
         CAPTURE(iterations);
         CHECK(iterations == 33);
     }
     SECTION("a node that keeps moving runs to the cap") {
         std::vector<TF::RoutedTree> trees{ stray_node_branch(object) };
-        const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, nullptr);
+        const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, {});
         const double x_mm = unscaled(trees.front().nodes[1].position.x);
         CAPTURE(iterations, x_mm);
         CHECK(iterations == 100);
@@ -2102,7 +2102,7 @@ TEST_CASE("Organic relaxation leaves the trees unchanged when the context is can
     plugin_run_context context = {};
     context.host_context = reinterpret_cast<plugin_host_context *>(&calls);
     context.is_cancelled = [](plugin_host_context *host_context) { return ++*reinterpret_cast<int *>(host_context) >= 2 ? 1 : 0; };
-    REQUIRE_THROWS_AS(TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, &context), slic3r_api::PluginCancelled);
+    REQUIRE_THROWS_AS(TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, slic3r_api::CancellationToken(&context)), slic3r_api::PluginCancelled);
     CHECK(calls == 2);
     for (size_t idx = 0; idx < raw.size(); ++idx)
         CHECK(to_point(trees.front().nodes[idx].position) == to_point(raw[idx].position));
@@ -2125,7 +2125,7 @@ TEST_CASE("Organic smoothing pushes out a node that the last pull left inside th
     const std::vector<slic3r_api::StoredPolygonCollection> stored_keep_out = stored_outlines(storage, keep_out);
     std::vector<TF::RoutedTree> trees{ stray_node_branch(object) };
     const TF::TreeNode &free_node = trees.front().nodes[1];
-    const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, nullptr);
+    const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, {});
     const double clearance_mm = distance_to_region_mm(to_point(free_node.position), keep_out[free_node.layer]);
     CAPTURE(iterations, unscaled(free_node.position.x), clearance_mm);
     // The cap ended the relaxation, so the last pull was the one that went into the wall.
@@ -2147,7 +2147,7 @@ TEST_CASE("Organic smoothing leaves the trees unchanged when cancelled after its
     const std::vector<slic3r_api::StoredPolygonCollection> stored_keep_out = stored_outlines(storage, keep_out);
     // The relaxation of this branch settles after a known number of iterations, each of them followed by one check.
     std::vector<TF::RoutedTree> reference{ bent_branch(object) };
-    const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, reference, nullptr);
+    const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, reference, {});
     REQUIRE(iterations > 1);
     std::vector<TF::RoutedTree> trees{ bent_branch(object) };
     const std::vector<TF::TreeNode> raw = trees.front().nodes;
@@ -2158,7 +2158,7 @@ TEST_CASE("Organic smoothing leaves the trees unchanged when cancelled after its
         Counter &c = *reinterpret_cast<Counter *>(host_context);
         return ++c.calls >= c.cancel_at ? 1 : 0;
     };
-    REQUIRE_THROWS_AS(TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, &context), slic3r_api::PluginCancelled);
+    REQUIRE_THROWS_AS(TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, slic3r_api::CancellationToken(&context)), slic3r_api::PluginCancelled);
     CHECK(counter.calls == iterations + 1);
     for (size_t idx = 0; idx < raw.size(); ++idx)
         CHECK(to_point(trees.front().nodes[idx].position) == to_point(raw[idx].position));
@@ -3432,7 +3432,7 @@ TEST_CASE("Organic smoothing relaxation benchmark", "[.][smoothing-benchmark]")
             trees.push_back(chain_tree(object, { { x, 0., 20 }, { x, 0., 16 }, { x, 0., 12 }, { x + 4., 0., 8 }, { x + 8., 0., 4 } }));
         }
         const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-        const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, nullptr);
+        const size_t iterations = TF::smooth_organic_branches(layer_print_z_mm(object), stored_keep_out, trees, {});
         times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         std::printf("SMOOTH-BENCH threads=%zu run=%d spheres=5000 iterations=%zu total_ms=%.1f\n", threads, run, iterations, times.back());
         CHECK(iterations > 0);
@@ -3675,7 +3675,7 @@ TEST_CASE("Support generation performance benchmark, plugin against legacy", "[.
                     const std::chrono::steady_clock::time_point routed_at = std::chrono::steady_clock::now();
                     TF::generate_tree_slabs(nullptr, SG::print_view(print), SG::object_view(object), routed.params, routed.settings, routed.trees, organic, routed.support, routed.resting);
                     const std::chrono::steady_clock::time_point slabs_at = std::chrono::steady_clock::now();
-                    Common::publish(nullptr, SG::object_view(object), routed.params, routed.support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
+                    Common::publish({}, SG::object_view(object), routed.params, routed.support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
                     const std::chrono::steady_clock::time_point done = std::chrono::steady_clock::now();
                     routed_stat.add(perf_ms(start, routed_at));
                     slabs_stat.add(perf_ms(routed_at, slabs_at));
@@ -3955,10 +3955,10 @@ std::vector<coord_t> close_z_generated(Print &print, size_t object_idx, const st
     Common::GeneratedSupport support{ reinterpret_cast<storage_handle *>(&storage) };
     const PrintObject &object = print.object(object_idx);
     if (style == "grid") {
-        slic3r_api::Support::Grid::generate_support(nullptr, SG::print_view(print), SG::object_view(object), SG::params(print, object), support);
+        slic3r_api::Support::Grid::generate_support({}, SG::print_view(print), SG::object_view(object), SG::params(print, object), support);
     } else {
-        const Slic3r::Test::SupportTree::SupportPatternContext patterns(print, reinterpret_cast<storage_handle *>(&storage));
-        TF::generate_tree_support(patterns.context(), SG::print_view(print), SG::object_view(object), SG::params(print, object), style == "organic", support);
+        const Slic3r::Test::SupportTree::SupportPatternContext patterns(print);
+        TF::generate_tree_support(patterns.call(), *patterns.payload(), SG::print_view(print), SG::object_view(object), SG::params(print, object), style == "organic", support);
     }
     std::vector<coord_t> zs;
     for (const auto *list : { &support.top, &support.bottom, &support.base, &support.interfaces })
@@ -4698,7 +4698,7 @@ Published publish_pieces(const std::vector<Polygons> &slab_rings, const ExPolygo
         support.base.push_back(&slab);
         assign_native(slab.polygons, rings);
     }
-    Common::publish(nullptr, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
+    Common::publish({}, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
     SG::toolpaths(print);
     Published result;
     result.layers = object.auxiliary_layers().size();
@@ -4814,7 +4814,7 @@ TEST_CASE("Joined support pieces leave a distant piece identical to the plain un
     REQUIRE(expected != nullptr);
     // The union keeps the notch: six vertices.
     REQUIRE(expected->size() == far_ring.points.size());
-    Common::publish(nullptr, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
+    Common::publish({}, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
     REQUIRE(object.auxiliary_layers().size() == 1);
     const Layer &layer = object.auxiliary_layers().front();
     REQUIRE(layer.islands().size() == 2);
@@ -4866,7 +4866,7 @@ void check_joined_rectangles_published(const std::vector<Polygons> &slabs, c_poi
     REQUIRE(plain.size() == 2);
     CHECK(((plain.at(0).contains(probe) && plain.at(1).contains(other_probe)) || (plain.at(1).contains(probe) && plain.at(0).contains(other_probe))));
     REQUIRE(closed.size() == closed_count);
-    Common::publish(nullptr, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
+    Common::publish({}, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
     REQUIRE(object.auxiliary_layers().size() == 1);
     const ExPolygons &published = object.auxiliary_layers().front().regions().front().get_raw_slices();
     // The reference island that holds the rectangles.
@@ -4970,7 +4970,7 @@ TEST_CASE("An isolated support slab publishes the plain union geometry", "[plugi
     const slic3r_api::ClipperContext clipper(handle);
     const slic3r_api::StoredExPolygonCollection plain = Common::native_expolygons(slic3r_api::clipper_union(clipper(slab.polygons)));
     REQUIRE(plain.size() == 1);
-    Common::publish(nullptr, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
+    Common::publish({}, SG::object_view(object), SG::params(print, object), support, reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
     REQUIRE(object.auxiliary_layers().size() == 1);
     const Layer &layer = object.auxiliary_layers().front();
     REQUIRE(layer.islands().size() == 1);

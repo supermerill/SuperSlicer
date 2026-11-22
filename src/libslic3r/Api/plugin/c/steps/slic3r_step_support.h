@@ -6,7 +6,7 @@
 #define slic3r_step_support_h_
 
 #define SLIC3R_PLUGIN_API_STEP_SUPPORT_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_SUPPORT_MINOR 3u
+#define SLIC3R_PLUGIN_API_STEP_SUPPORT_MINOR 4u
 
 #include "slic3r_step_common.h"
 #include "slic3r_step_infill.h"
@@ -134,8 +134,9 @@ layers; such an area belongs to the top surface, as the native generator merged
 the lower contact into the upper one.
 
 The family writes no extrusions: STEP_SUPPORT_TOOLPATH generates them from
-these surfaces. Use the print and object handles only during the callback;
-never free them.
+these surfaces. Legacy callers borrow the print and object handles only for
+the callback. Pipeline callers borrow the records and their handles through
+finalize. Never free the handles.
 
 Infill patterns: a family may sample any active INFILL_PATTERN plugin through
 resolve_pattern_id() and generate_pattern(), passing this payload back as ctx,
@@ -144,8 +145,9 @@ the pattern service, which runs the setup() of every active pattern that this
 step may call (not lightning, adaptivecubic and supportcubic, which need the
 STEP_INFILL initialization pass); a run that never calls them pays nothing. When
 several threads make the first call together, one builds it and the others wait.
-If the construction fails, the call that triggered it returns 0 (or
-INFILL_PATTERN_RUNTIME_ID_INVALID) and the next caller tries to build it again.
+If construction fails, the host stops the Print before releasing the waiting
+callers. All callers receive 0 (or INFILL_PATTERN_RUNTIME_ID_INVALID); no
+caller tries to build the service again in that step.
 Once built, both callbacks may be called concurrently, from several objects and
 from the family's own worker threads. Unlike STEP_INFILL there is no recipe
 modifier and no pattern initialization pass. The run count advertised to the
@@ -171,6 +173,17 @@ typedef struct run_ctx_generate_support {
     support_resolve_pattern_id_fn resolve_pattern_id;
     support_generate_pattern_fn generate_pattern;
 } run_ctx_generate_support;
+
+/*
+Pipeline payload for STEP_SUPPORT, added in 1.4. The objects array has count
+records in print order and remains valid through finalize. Do not retain the
+array, records or callbacks after the session. All records borrow the same host
+pattern service. Joined jobs may publish to different objects in parallel.
+*/
+typedef struct pipeline_generate_support_payload {
+    uint32_t count;
+    const run_ctx_generate_support *objects;
+} pipeline_generate_support_payload;
 
 static inline const run_ctx_generate_support *
 plugin_ctx_as_generate_support(const plugin_run_context *ctx)

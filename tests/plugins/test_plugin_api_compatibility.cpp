@@ -357,6 +357,17 @@ TEST_CASE("Slicing accepts legacy and current package requirements", "[plugins][
     CHECK(metadata.compatibility.compatible() == (version != "1.2"));
 }
 
+// Accept the legacy support record and the batch, but not a future minor.
+TEST_CASE("Support accepts legacy and current package requirements", "[plugins][abi][repository]")
+{
+    const std::string version = GENERATE(std::string("1.3"), std::string("1.4"), std::string("1.5"));
+    PluginPackageMetadata metadata;
+    std::string error;
+    REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
+        plugin_types_abi + "steps/slic3r_step_support.h=" + version + "\n", metadata, error));
+    CHECK(metadata.compatibility.compatible() == (version != "1.5"));
+}
+
 // Accept the unchanged object record and the new indexed batch.
 TEST_CASE("Support toolpath accepts legacy and current package requirements", "[plugins][abi][repository]")
 {

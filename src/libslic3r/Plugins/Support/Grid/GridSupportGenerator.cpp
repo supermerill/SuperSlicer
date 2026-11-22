@@ -81,9 +81,9 @@ constexpr clipper_join_type_t join_type = CLIPPER_JOIN_SQUARE;
 // The views, parameters and object settings every phase reads, gathered once per run.
 struct Run {
     // Gathers borrowed settings and views and reserves lazy square-join outline slots in caller-owned storage.
-    Run(const plugin_run_context *context, const Print &print, const Object &object, const Common::SupportParams &params,
+    Run(CancellationToken context, const Print &print, const Object &object, const Common::SupportParams &params,
         const Common::GeneratedSupport &out);
-    const plugin_run_context *context;
+    CancellationToken context;
     const Config print_config;
     const Object &object;
     const Common::SupportParams &p;
@@ -147,7 +147,7 @@ std::vector<unsigned char> rasterize(int size_x, int size_y, double pixel, c_poi
 
 // Runs geometric phases with borrowed sliced inputs and print-Z-ordered contacts; out owns slabs, the object receives no layers
 // or extrusions here, and cancellation, geometry and allocation failures propagate.
-void generate_support(const plugin_run_context *context, const Print &print, const Object &object,
+void generate_support(CancellationToken context, const Print &print, const Object &object,
                       const Common::SupportParams &params, Common::GeneratedSupport &out)
 {
     const Run run(context, print, object, params, out);
@@ -178,7 +178,7 @@ void generate_support(const plugin_run_context *context, const Print &print, con
 
 namespace {
 // Borrows run inputs, stores ordered layer views/settings and reserves lazy clearance-offset slots without computing geometry; object/storage outlive the run, and allocation failures propagate.
-Run::Run(const plugin_run_context *context, const Print &print, const Object &object, const Common::SupportParams &params,
+Run::Run(CancellationToken context, const Print &print, const Object &object, const Common::SupportParams &params,
          const Common::GeneratedSupport &out)
     : context(context), print_config(print.config()), object(object), p(params), storage(out.storage),
       no_support_zones(out.no_support_zones), clipper(out.storage)
@@ -229,7 +229,7 @@ std::vector<Polys> buildplate_covered(const Run &run)
     covered.reserve(run.layers.size());
     covered.emplace_back(run.storage);
     for (size_t id = 1; id < run.layers.size(); ++id) {
-        throw_if_cancelled(run.context);
+        run.context.throw_if_cancelled();
         covered.push_back(polygons(Common::accumulate_lower_slices(clipper, clipper(covered.back()), run.layers[id - 1])));
     }
     return covered;
@@ -242,7 +242,7 @@ void top_contacts(const Run &run, const std::vector<Polys> &covered, Common::Gen
     const ClipperContext &clipper = run.clipper;
     const coord_t first_z = scale_to_layer_coord(p.first_layer_height);
     for (size_t id = 1; id < run.layers.size(); ++id) {
-        throw_if_cancelled(run.context);
+        run.context.throw_if_cancelled();
         const Layer &layer = run.layers[id];
         const Layer &lower = run.layers[id - 1];
         ClipperOperand demand = clipper();
@@ -326,7 +326,7 @@ std::vector<Polys> project_columns(const Run &run, const std::vector<Polys> &cov
     Polys projection(run.storage);
     int contact_idx = int(out.top.size()) - 1;
     for (int id = int(run.layers.size()) - 2; id >= 0; --id) {
-        throw_if_cancelled(run.context);
+        run.context.throw_if_cancelled();
         const Layer &layer = run.layers[id];
         for (; contact_idx >= 0 && out.top[contact_idx]->print_z >= layer.print_z(); --contact_idx) {
             Common::GeneratorLayer &top = *out.top[contact_idx];
@@ -404,7 +404,7 @@ void trim_by_object(const Run &run, Common::GeneratorLayers &layers)
             const Layer &layer = run.layers[id];
             if (layer.bottom_z() >= upper) break;
             if (!run.grown_outlines[id]) {
-                throw_if_cancelled(run.context);
+                run.context.throw_if_cancelled();
                 run.grown_outlines[id].emplace(clipper_offset(Common::support_obstacle(clipper, layer, id, run.no_support_zones),
                     double(p.gap_xy), join_type, 0.).to_expolygon_collection());
             }

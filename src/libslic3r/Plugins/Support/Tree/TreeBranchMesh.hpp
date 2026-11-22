@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "libslic3r/Api/plugin/c/slic3r_def.h"
-#include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/GeometryViews.hpp"
 #include "TreeRouting.hpp"
 
@@ -26,6 +26,9 @@ namespace Slic3r::TreeFamily {
 // they vary from one call to the next when the slicer runs in parallel.
 // The cancellation of the context is checked before each job and before each branch path; the slicing of one path checks it too, at the
 // coarse granularity of the native slicer (see triangle_mesh_slice_to_polygons() in slic3r_volume.h). An invalid mesh (the host refuses it) throws std::invalid_argument.
+std::vector<slic3r_api::StoredPolygonCollection> slice_branch_meshes(storage_handle *out_storage, const std::vector<RoutedTree> &trees,
+                                                                     const std::vector<coord_t> &slice_z, slic3r_api::PluginCall context);
+// Slice outside a pipeline execution with the standalone cancellation callback.
 std::vector<slic3r_api::StoredPolygonCollection> slice_branch_meshes(storage_handle *out_storage, const std::vector<RoutedTree> &trees,
                                                                      const std::vector<coord_t> &slice_z, const plugin_run_context *context);
 

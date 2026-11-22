@@ -67,7 +67,7 @@ DynamicPrintConfig filled_config(const char *expansion)
 Generated::Generated(const Print &print, const PrintObject &object)
 {
     const Common::SupportParams params = SG::params(print, object);
-    slic3r_api::Support::Filled::generate_support(nullptr, SG::print_view(print), SG::object_view(object), params, support);
+    slic3r_api::Support::Filled::generate_support({}, SG::print_view(print), SG::object_view(object), params, support);
 }
 
 Polygons slabs_at(const Common::GeneratorLayers &list, coord_t z)

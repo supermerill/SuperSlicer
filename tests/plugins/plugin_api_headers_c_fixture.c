@@ -46,6 +46,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_wipetower.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
@@ -61,6 +62,13 @@ _Static_assert(offsetof(plugin_vtable, api_version) == 4, "Table version offset"
 _Static_assert(offsetof(plugin_vtable, get_plugin_data) == 8, "Table getter offset");
 _Static_assert(offsetof(plugin_vtable, get_interface) < offsetof(plugin_vtable, setup), "Interface precedes legacy callbacks");
 _Static_assert(SLIC3R_PLUGIN_API_PIPELINE_INTERFACE == 63, "Pipeline interface ABI ID");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_MAJOR == 1u &&
+               SLIC3R_PLUGIN_API_STEP_SUPPORT_MINOR == 4u, "Support batch ABI");
+_Static_assert(offsetof(pipeline_generate_support_payload, count) == 0 &&
+               _Generic(((pipeline_generate_support_payload *)0)->count, uint32_t: 1, default: 0),
+               "Support batch starts with a 32-bit count");
+_Static_assert(_Generic(((pipeline_generate_support_payload *)0)->objects, const run_ctx_generate_support *: 1, default: 0),
+               "Support batch borrows the existing object records");
 _Static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MAJOR == 2u &&
                SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR == 1u, "Support toolpath batch ABI");
 _Static_assert(offsetof(pipeline_support_toolpath_payload, count) == 0 &&

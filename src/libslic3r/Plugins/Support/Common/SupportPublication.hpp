@@ -18,10 +18,12 @@
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/GeometryViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
 #include "libslic3r/Plugins/Support/Common/SupportLayers.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportParams.hpp"
 
-namespace slic3r_api { class PluginProgress; }
+namespace slic3r_api { class PluginCallProgress; }
 
 namespace slic3r_api::Support::Common {
 namespace Internal {
@@ -42,14 +44,14 @@ StoredPolygonCollection resolve_overlap(const StoredPolygonCollection &surfaces,
 // Remove the no-support zones of support from its slabs, then publish the slabs as auxiliary layers, grouped by print Z and thickness, with one region-island per extruder and clipped fill surfaces; a branch slab becomes sparse support of the base extruder, and one interface id per print Z and the thinnest group published first keep the native numbering and order.
 // The slabs and storage stay owned by the caller. Rejected writes leave published layers in place and throw silent
 // PluginCancelled when stopping (the cause has its message, the step names it, or the runner rethrows the print
-// cancellation), otherwise std::runtime_error. context is the calling plugin's borrowed run context, used only after
-// a host callback failure to exit through PluginCancelled when stopping; nullptr is accepted and disables this check.
+// cancellation), otherwise std::runtime_error. A default cancellation token allows direct calls outside a run.
 // Publishes borrowed slabs using the same object's per-run tool and interface parameters.
-void publish(const plugin_run_context *context, const Object &object, const SupportParams &params, GeneratedSupport &support, orchestrator_handle *orchestrator);
+void publish(CancellationToken context, const Object &object, const SupportParams &params, GeneratedSupport &support, orchestrator_handle *orchestrator);
 // A family fills the borrowed run's slabs using its single shared parameter object.
-using GenerateSupport = void (*)(const plugin_run_context *, const Print &, const Object &, const SupportParams &, GeneratedSupport &);
+using GenerateSupport = void (*)(PluginCall, const run_ctx_generate_support &, const Print &, const Object &, const SupportParams &, GeneratedSupport &);
 // Filters styles and demand, constructs one parameter object, slices the no-support zones, generates and publishes slabs, then finishes valid runs' progress.
-void run_support_family(const plugin_run_context *context, orchestrator_handle *orchestrator, PluginProgress &progress,
+void run_support_family(PluginCall call, const pipeline_generate_support_payload &payload,
+                        orchestrator_handle *orchestrator, slic3r_api::PluginCallProgress &progress,
                         SupportStyle first_style, SupportStyle second_style, GenerateSupport generate);
 } // namespace slic3r_api::Support::Common
 #endif

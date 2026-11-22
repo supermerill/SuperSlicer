@@ -36,15 +36,15 @@
    branch prints. It does not separate bridged lower slabs from non-bridged ones, so the family must
    keep those two disjoint.
    Extruder zero
-   means the current extruder, stored as EXTRUDER_ID_UNKNOWN. Temporary API collections use shared
-   plugin storage but are released individually; a run never clears that shared storage. Groups of
+   means the current extruder, stored as EXTRUDER_ID_UNKNOWN. Temporary API collections use the
+   object worker's scratch storage, which the host releases after its job. Groups of
    one print Z share the native interface id of that Z, and they are published thinnest first so the
    host's ordered insertion keeps the thickest layer first at that Z.
    Slab ring bounding boxes are cached per height group. Each island intersection keeps only rings whose boxes
    can touch its contour box, in original order; enclosing rings and boundary touches remain in the operand.
    run_support_family() shares the style and demand filters, constructs one parameter object, slices the object's
    no-support zones once, calls the family's slab generator, adds the support columns, publishes the slabs and finishes
-   progress for valid payloads. An object with columns runs its family even without support demand.
+   progress after the object has been checked. An object with columns runs its family even without support demand.
    Publication first removes the zones from every slab (remove_no_support_zones()), after everything the family grew.
    A matching family marks its surface calculation complete even for empty demand;
    a different family cannot certify that result.
@@ -52,13 +52,14 @@
    Representative calls:
 
        run_support_family()
-           |-- slice_support_volumes() [the no-support zones of every object layer]
-           |-- generate() [the selected family's slab-generator callback]
-           |-- add_support_columns() [SupportColumns.hpp, only with support columns]
-           `-- publish()
-               |-- remove_no_support_zones() [only when the object has zones]
-               |-- collect_publication_z() [group slabs by exact heights]
-               `-- publish_group() [publish groups thinnest first at each Z]
+           `-- PluginCall::parallel_for() [join all object jobs]
+               |-- slice_support_volumes() [the no-support zones of every object layer]
+               |-- generate() [the matching family's slab-generator callback]
+               |-- add_support_columns() [SupportColumns.hpp, only with support columns]
+               `-- publish()
+                   |-- remove_no_support_zones() [only when the object has zones]
+                   |-- collect_publication_z() [group slabs by exact heights]
+                   `-- publish_group() [publish groups thinnest first at each Z]
 
    The generator callback chooses support geometry; publication assigns its layer,
    region, role and completion metadata. These are separate responsibilities. */
@@ -88,7 +89,7 @@ struct PublicationTools {
 // Collects equal-height ranges and interface/base metadata at one print Z.
 PublicationZ collect_publication_z(const GeneratorLayers &sorted, size_t begin, coord_t z);
 // Publishes one nonempty height group, its islands and their role surfaces.
-void publish_group(const plugin_run_context *context, const object_handle *object, orchestrator_handle *orchestrator,
+void publish_group(CancellationToken context, const object_handle *object, orchestrator_handle *orchestrator,
     storage_handle *storage, const ClipperContext &clipper, const GeneratorLayers &sorted, size_t begin, size_t end,
     coord_t z, uint32_t interface_id, std::map<coord_t, uint32_t> &installed_ids, const PublicationZ &metadata,
     const PublicationTools &tools);
@@ -118,7 +119,7 @@ PolygonCollection island_slab_polygons(StoredPolygonCollection &filtered, const 
 // Removes role overlaps in top/lower/branch/base precedence, then splits each side into its contact and interface areas.
 void resolve_island_surfaces(const ClipperContext &clipper, IslandSurfaces &areas);
 // Installs typed surfaces by extruder on the borrowed island.
-void install_island_surfaces(const plugin_run_context *context, storage_handle *storage, const ClipperContext &clipper,
+void install_island_surfaces(CancellationToken context, storage_handle *storage, const ClipperContext &clipper,
     layer_island_handle *island, const IslandSurfaces &areas, extruder_index_t base_extruder, extruder_index_t interface_extruder);
 // Removes from every listed slab the no-support zones of the object layers whose Z span overlaps the slab's printable interval
 // (print_z - height to print_z). The family already keeps its slabs clear of the zones with the object clearance; this catches
@@ -127,36 +128,38 @@ void remove_no_support_zones(const Object &object, const SupportParams &params, 
 
 } // namespace
 
-// Borrows a valid support payload, filters its style and demand, and publishes generated owned slabs before finishing progress; invalid payloads return unfinished, while cancellation and generation/publication failures propagate.
-void run_support_family(const plugin_run_context *context, orchestrator_handle *orchestrator, PluginProgress &progress,
+// Each joined job borrows one object record, filters its style and demand, and
+// publishes its own surfaces before counting the object as checked. Scratch
+// owns the temporary slabs; cancellation and worker failures propagate after joining.
+void run_support_family(PluginCall call, const pipeline_generate_support_payload &batch,
+                        orchestrator_handle *orchestrator, PluginCallProgress &progress,
                         SupportStyle first_style, SupportStyle second_style, GenerateSupport generate)
 {
-    throw_if_cancelled(context);
-    const run_ctx_generate_support *payload = plugin_ctx_as_generate_support(context);
-    if (!payload || !payload->object || !payload->print)
-        return;
-    const Print print(payload->print);
-    const Object object(payload->object);
-    const SupportStyle style = support_style(object.config());
-    if (style == first_style || style == second_style) {
-        if (object_has_support_demand(object) || has_support_columns(object)) {
-            const SupportParams params(print, object);
-            GeneratedSupport support(context->plugin_storage);
-            support.no_support_zones = slice_support_volumes(print, object, RAW_VOLUME_TYPE_NO_SUPPORT_ZONE, support.storage, context);
-            generate(context, print, object, params, support);
-            add_support_columns(context, print, object, params, support);
-            publish(context, object, params, support, orchestrator);
+    call.parallel_for(0, batch.count, [&](PluginCall context, uint32_t index, storage_handle *scratch) {
+        const run_ctx_generate_support &record = batch.objects[index];
+        const Print print(record.print);
+        const Object object(record.object);
+        const SupportStyle style = support_style(object.config());
+        if (style == first_style || style == second_style) {
+            if (object_has_support_demand(object) || has_support_columns(object)) {
+                const SupportParams params(print, object);
+                GeneratedSupport support(scratch);
+                support.no_support_zones = slice_support_volumes(print, object, RAW_VOLUME_TYPE_NO_SUPPORT_ZONE, support.storage, context);
+                generate(context, record, print, object, params, support);
+                add_support_columns(context, print, object, params, support);
+                publish(CancellationToken(context), object, params, support, orchestrator);
+            }
+            // Empty demand is a completed result for this style, not a missing producer.
+            object.mutable_properties().get_or_add(SupportPipelineInfo::key).surfaces_generated = 1;
         }
-        // Empty demand is a completed result for this style, not a missing producer.
-        object.mutable_properties().get_or_add(SupportPipelineInfo::key).surfaces_generated=1;
-    }
-    progress.finish_run();
+        progress.finish_run();
+    });
 }
 
 // Groups borrowed slabs by exact print Z and thickness, publishes object-owned auxiliary layers thinnest first per Z and advances
 // interface ids once per Z. Storage owns temporary rings; rejected writes check cancellation then throw runtime_error, and
 // geometry/allocation failures propagate with any completed publication intact.
-void publish(const plugin_run_context *context, const Object &object, const SupportParams &params, GeneratedSupport &support, orchestrator_handle *orchestrator)
+void publish(CancellationToken context, const Object &object, const SupportParams &params, GeneratedSupport &support, orchestrator_handle *orchestrator)
 {
     Counters::add(Counters::totals.publication_calls);
     storage_handle *storage = support.storage;
@@ -252,7 +255,7 @@ PublicationZ collect_publication_z(const GeneratorLayers &sorted, size_t begin, 
 // Copies borrowed slab rings [begin,end) in order, creates an object-owned auxiliary layer and installs its slices/island surfaces;
 // an empty group does nothing. Storage owns temporaries; rejected writes check cancellation then throw runtime_error, while
 // geometry/allocation failures propagate with prior object writes intact. installed_ids records successful layer marking.
-void publish_group(const plugin_run_context *context, const object_handle *object, orchestrator_handle *orchestrator,
+void publish_group(CancellationToken context, const object_handle *object, orchestrator_handle *orchestrator,
     storage_handle *storage, const ClipperContext &clipper, const GeneratorLayers &sorted, size_t begin, size_t end,
     coord_t z, uint32_t interface_id, std::map<coord_t, uint32_t> &installed_ids, const PublicationZ &metadata,
     const PublicationTools &tools)
@@ -263,13 +266,13 @@ void publish_group(const plugin_run_context *context, const object_handle *objec
     const coord_t height = sorted[begin]->height;
     layer_handle *layer = object_add_auxiliary_layer(object, height, z, z - height / 2);
     if (!layer) {
-        throw_if_cancelled(context);
+        context.throw_if_cancelled();
         throw std::runtime_error("Cannot create support layer");
     }
     LayerSupportProperty *property = static_cast<LayerSupportProperty *>(plugin_property_get_or_add_data_mutable(
         orchestrator, layer_get_properties_mutable(layer), PLUGIN_PROPERTY_TYPE_LAYER_SUPPORT));
     if (!property) {
-        throw_if_cancelled(context);
+        context.throw_if_cancelled();
         throw std::runtime_error("Cannot mark support layer");
     }
     property->interface_id = interface_id;
@@ -619,7 +622,7 @@ void resolve_island_surfaces(const ClipperContext &clipper, IslandSurfaces &area
 
 // Normalizes borrowed role rings in type order, then installs surfaces on island-owned work regions in extruder order;
 // storage owns temporary geometry, failed writes check cancellation before throwing runtime_error, and geometry/allocation failures propagate.
-void install_island_surfaces(const plugin_run_context *context, storage_handle *storage, const ClipperContext &clipper,
+void install_island_surfaces(CancellationToken context, storage_handle *storage, const ClipperContext &clipper,
     layer_island_handle *island, const IslandSurfaces &areas, extruder_index_t base_extruder, extruder_index_t interface_extruder)
 {
     const StoredPolygonCollection &top_surfaces = areas.top_surfaces, &bridge_surfaces = areas.bridge_surfaces,
@@ -650,7 +653,7 @@ void install_island_surfaces(const plugin_run_context *context, storage_handle *
         if (stored.empty()) continue;
         layer_region_island_handle *region = layer_island_get_or_create_region_island(island, nullptr, 0, extruder);
         if (!region || !layer_region_island_set_fill_surfaces(region, stored.mutable_handle())) {
-            throw_if_cancelled(context);
+            context.throw_if_cancelled();
             throw std::runtime_error("Cannot publish support surfaces");
         }
     }

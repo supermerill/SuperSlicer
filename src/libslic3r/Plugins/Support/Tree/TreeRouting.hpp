@@ -13,7 +13,7 @@
 
        Common::GeneratedSupport support(storage);
        std::vector<RestingPart> resting;
-       const std::vector<RoutedTree> trees = route_trees(print, object, params, settings, support, context, resting);
+       const std::vector<RoutedTree> trees = route_trees(print, object, params, settings, support, call, record, resting);
        // resting must go to generate_tree_slabs(), which makes the floors of the parts that rest on the object.
        for (const TreeNode &node : trees.front().nodes) ... */
 #ifndef plugins_support_tree_routing_hpp_
@@ -25,7 +25,8 @@
 
 #include "libslic3r/Api/plugin/c/slic3r_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_geometry.h"
-#include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/GeometryViews.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportLayers.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportParams.hpp"
@@ -72,13 +73,14 @@ struct RestingPart {
 // Marks a link to no node: the node below a trunk bottom, or a node that no other node carries.
 inline constexpr size_t no_node = std::numeric_limits<size_t>::max();
 
-// Route the tree branches of one object. The top contacts are added to support.top; the returned trees support them. The context
-// is the one of the support step the family runs in: it gives the cancellation checks and, through its payload, the pattern callbacks
-// that sample the tips. route_trees throws std::runtime_error only once a tip must be sampled: a context without the callbacks is fine
-// for an object that has no tip source. With top interface layers, the part of each contact over the object on the tip layer needs no tip: it stays in
+// Route one object's branches and add the top contacts they support to support.top.
+// The PluginCall checks cancellation and joins the workers. The borrowed record
+// supplies pattern callbacks; missing callbacks are an error only if a tip needs sampling.
+// With top interfaces, the part of each contact over the object on the tip layer needs no tip: it stays in
 // the contact, and is returned in resting (see RestingPart); the caller passes it on to generate_tree_slabs().
 std::vector<RoutedTree> route_trees(const slic3r_api::Print &print, const slic3r_api::Object &object, const slic3r_api::Support::Common::SupportParams &params,
-                                    const TreeSettings &settings, slic3r_api::Support::Common::GeneratedSupport &support, const plugin_run_context *context,
+                                    const TreeSettings &settings, slic3r_api::Support::Common::GeneratedSupport &support,
+                                    slic3r_api::PluginCall context, const run_ctx_generate_support &record,
                                     std::vector<RestingPart> &resting);
 
 // The index of the node below each node of the tree, or no_node. Each node is carried by at most one node below it.
