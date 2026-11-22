@@ -8,6 +8,7 @@
 #include "test_data.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Layer.hpp"
@@ -21,7 +22,11 @@
 /* These tests use the same demand registrations as production startup.
    A direct filter call uses demand placed through the public mutator on three
    layers: separate lower footprints show cumulative coverage and its 0.01 mm
-   expansion. A full slicing run also checks automatic demand above a step. */
+   expansion. A full slicing run also checks automatic demand above a step.
+
+     Registration check -> validate the four demand providers' pipeline tables.
+     Direct filter check -> seed islands -> run_pipeline_plugin -> compare demand.
+     Full print check -> process the model -> measure demand over the bed and object. */
 
 namespace {
 using namespace Slic3r;
@@ -48,6 +53,19 @@ TEST_CASE("Production demand registrations include all producers and filters", "
         REQUIRE(orchestrator.get_plugin(id) != nullptr);
         CHECK(orchestrator.is_plugin_active(id));
         CHECK(contents.str().find(std::string(id) + " = 1") != std::string::npos);
+    }
+    for (const char *id : {"support.demand.overhangs", "support.demand.painting",
+                           "support.demand.modifiers", "support.demand.buildplate_only"}) {
+        CAPTURE(id);
+        const Plugin &plugin = *orchestrator.get_plugin(id);
+        CHECK(plugin.get_step() == STEP_SUPPORT_DEMAND);
+        CHECK_FALSE(plugin.has_legacy_lifecycle());
+        CHECK_FALSE(plugin.has_clear());
+        const raw_pipeline_interface *table = plugin.pipeline_interface();
+        REQUIRE(table != nullptr);
+        CHECK(table->setup != nullptr);
+        CHECK(table->run != nullptr);
+        CHECK(table->finalize != nullptr);
     }
     const Plugin &filter = *orchestrator.get_plugin("support.demand.buildplate_only");
     CHECK(filter.get_step() == STEP_SUPPORT_DEMAND);
@@ -90,13 +108,8 @@ TEST_CASE("Buildplate-only demand removes expanded lower coverage for grid snug 
     expolygons_copy(layer_borrow_mutable_slices(reinterpret_cast<layer_handle *>(&object.layer(1))),
                     reinterpret_cast<const expolygon_collection_handle *>(&second));
 
-    PluginStorage storage;
-    run_ctx_support_demand payload {reinterpret_cast<const print_handle *>(&print),
-                                    reinterpret_cast<const object_handle *>(&object)};
     plugin_run_context context = {};
     context.step = STEP_SUPPORT_DEMAND;
-    context.data = &payload;
-    context.plugin_storage = reinterpret_cast<storage_handle *>(&storage);
     const ExPolygons demand {rectangle(0., 10.)};
     for (Layer &layer : object.layers()) {
         REQUIRE(layer.islands().size() == 1);
@@ -105,10 +118,10 @@ TEST_CASE("Buildplate-only demand removes expanded lower coverage for grid snug 
                         reinterpret_cast<const expolygon_collection_handle *>(&demand));
     }
 
-    const Plugin &filter = *orchestrator.get_plugin("support.demand.buildplate_only");
-    filter.setup(context, 1);
-    filter.setup_run(context);
-    filter.run(context);
+    const object_handle *target = reinterpret_cast<const object_handle *>(&object);
+    pipeline_support_demand_payload payload {1, &target};
+    Plugin &filter = *orchestrator.get_plugin("support.demand.buildplate_only");
+    Test::Plugins::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT_DEMAND, filter, &payload);
     const ExPolygons expected[] = {
         demand,
         filtered ? ExPolygons {rectangle(4.01, 10.)} : demand,

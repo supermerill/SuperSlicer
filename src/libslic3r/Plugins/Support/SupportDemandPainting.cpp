@@ -27,10 +27,10 @@ other support-demand plugins.
 
 The normal execution flow is:
 
-    setup_run_impl()
-    `-- reserve progress for every layer island when support painting exists
+    pipeline_setup()
+    `-- parallel_for() reserves progress for every island of each painted object
 
-    run_impl()
+    pipeline_run() -> parallel_for() -> process_object()
     |-- project the painted support facets into per-layer polygons
     `-- for every layer island:
         |-- intersect enforcer painting with the island's overhang and union it with demand
@@ -44,7 +44,9 @@ are applied before blockers, so a blocker can suppress demand created by an
 enforcer in the same layer. The small blocker offset prevents boundary-touching
 polygons from surviving a boolean difference because of rounding differences.
 
-The projected painting is computed once per object and reused for all islands
+Workers process separate objects and join before the execution releases its
+storage. Progress counts each island as it finishes. The projected painting is
+computed once per object and reused for all islands
 at the corresponding layer. The resulting polygon collection replaces the
 support demand of that island. This stage modifies support demand
 only; it does not generate or remove support extrusions directly.
@@ -57,13 +59,16 @@ namespace {
 const char *k_support_demand_painting_id = "support.demand.painting";
 const char *k_dependencies[] = { nullptr };
 
-// Clips layer painting to the overhang of an island, the part that lower (the layer below, null on the first layer) does not cover,
-// and adds it through the common demand publisher.
-void add_painting_to_island(const plugin_run_context *run_ctx, const LayerIsland &island, const Layer *lower, const ClipperContext &clipper,
+// Clip borrowed enforcer painting to the island and subtract the layer below.
+// Add the result to demand; skip missing painting and islands on the first layer.
+void add_painting_to_island(PluginCall call, const LayerIsland &island, const Layer *lower, const ClipperContext &clipper,
                             const std::vector<StoredPolygonCollection> &painting, uint32_t layer_idx);
-// Removes layer blocker painting through the common enlarged subtraction.
-void remove_painting_from_island(const plugin_run_context *run_ctx, const LayerIsland &island, const ClipperContext &clipper,
-                                 const std::vector<StoredPolygonCollection> &painting, uint32_t layer_idx);
+// Subtract borrowed blocker painting from island demand after enlarging it through Common.
+// Leave demand unchanged if the layer has no blocker painting.
+void remove_painting_from_island(PluginCall call, const LayerIsland &island, const ClipperContext &clipper,
+                                  const std::vector<StoredPolygonCollection> &painting, uint32_t layer_idx);
+// Project painting and update demand on one borrowed object; temporary polygons use execution storage.
+void process_object(PluginCall call, const Object &object, PluginCallProgress &progress);
 
 bool object_has_support_painting(const Object &object)
 {
@@ -78,8 +83,7 @@ bool has_layer_painting(const std::vector<StoredPolygonCollection> &by_layer, ui
     return layer_idx < by_layer.size() && !by_layer[layer_idx].empty();
 }
 
-// Intersects borrowed painting for a valid layer with its island, then publishes its union with demand through Common; missing painting leaves demand unchanged and cancellation/geometry/allocation failures propagate.
-void add_painting_to_island(const plugin_run_context *run_ctx,
+void add_painting_to_island(PluginCall call,
                             const LayerIsland &island,
                             const Layer *lower,
                             const ClipperContext &clipper,
@@ -94,11 +98,10 @@ void add_painting_to_island(const plugin_run_context *run_ctx,
     // over the layer below.
     ClipperOperand enforced = clipper_diff(clipper_intersection(clipper(island.slice()), clipper(painting[layer_idx])),
                                            Common::accumulate_lower_slices(clipper, clipper(), *lower));
-    Common::add_to_demand(run_ctx, island, clipper, std::move(enforced));
+    Common::add_to_demand(call, island, clipper, std::move(enforced));
 }
 
-// Passes a borrowed layer's blocker painting to Common's enlarged subtraction; missing painting leaves demand unchanged, context must allow demand mutation, and cancellation/geometry/allocation failures propagate.
-void remove_painting_from_island(const plugin_run_context *run_ctx,
+void remove_painting_from_island(PluginCall call,
                                  const LayerIsland &island,
                                  const ClipperContext &clipper,
                                  const std::vector<StoredPolygonCollection> &painting,
@@ -107,7 +110,7 @@ void remove_painting_from_island(const plugin_run_context *run_ctx,
     if (!has_layer_painting(painting, layer_idx))
         return;
 
-    Common::remove_from_demand(run_ctx, island, clipper, clipper(painting[layer_idx]));
+    Common::remove_from_demand(call, island, clipper, clipper(painting[layer_idx]));
 }
 
 } // namespace
@@ -149,38 +152,35 @@ int32_t SupportDemandPainting::priority_impl() const noexcept
     return 5;
 }
 
-const char *SupportDemandPainting::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> SupportDemandPainting::pipeline_setup(
+    PluginCall call, pipeline_support_demand_payload &payload) const
 {
-    return "Support demand painting: %u / %u islands";
+    auto progress = std::make_unique<PluginCallProgress>(call, payload.count);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Support demand painting: %u / %u islands");
+    call.parallel_for(0, payload.count, [&](PluginCall, uint32_t index, storage_handle *) {
+        const Object object(payload.objects[index]);
+        if (object_has_support_painting(object))
+            progress->add_max(Common::island_work_count(object));
+    });
+    return progress;
 }
 
-// Borrows a demand payload and reserves progress for all object islands when painting exists; missing payload does nothing and cancellation propagates.
-void SupportDemandPainting::setup_run_impl(const plugin_run_context *run_ctx) const
+void SupportDemandPainting::pipeline_run(
+    PluginCall call, pipeline_support_demand_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_support_demand *ctx = plugin_ctx_as_support_demand(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    if (object_has_support_painting(object))
-        progress().add_max(Common::island_work_count(object));
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        process_object(worker, Object(payload.objects[index]), progress);
+        progress.finish_run();
+    });
 }
 
-void SupportDemandPainting::run_impl(const plugin_run_context *run_ctx) const
+namespace {
+void process_object(PluginCall call, const Object &object, PluginCallProgress &progress)
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_support_demand *ctx = plugin_ctx_as_support_demand(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
+    if (!object_has_support_painting(object))
         return;
 
-    const Object object(ctx->object);
-    if (!object_has_support_painting(object)) {
-        progress().finish_run();
-        return;
-    }
-
-    storage_handle *storage = run_ctx->plugin_storage;
+    storage_handle *storage = call.storage();
     // With support disabled the painted enforcers ask for nothing; the painted blockers still apply.
     std::vector<StoredPolygonCollection> enforcers = Common::object_support_enabled(object) ? project_painting_to_polygons(
         storage, object, RAW_FACET_PAINTING_FDM_SUPPORT, RAW_FACET_PAINTING_ENFORCER) : std::vector<StoredPolygonCollection>();
@@ -189,22 +189,21 @@ void SupportDemandPainting::run_impl(const plugin_run_context *run_ctx) const
 
     ClipperContext clipper(storage);
     for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
 
         const Layer layer = object.layer(layer_idx);
         const std::optional<Layer> lower = layer_idx > 0 ? std::optional<Layer>(object.layer(layer_idx - 1)) : std::nullopt;
         for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
 
             const LayerIsland island = layer.island(island_idx);
-            add_painting_to_island(run_ctx, island, lower ? &*lower : nullptr, clipper, enforcers, layer_idx);
-            remove_painting_from_island(run_ctx, island, clipper, blockers, layer_idx);
-            progress().increment();
+            add_painting_to_island(call, island, lower ? &*lower : nullptr, clipper, enforcers, layer_idx);
+            remove_painting_from_island(call, island, clipper, blockers, layer_idx);
+            progress.increment();
         }
     }
-
-    progress().finish_run();
 }
+} // namespace
 
 void register_support_demand_painting_plugin(orchestrator_handle *orch)
 {

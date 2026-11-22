@@ -16,16 +16,22 @@
 
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 namespace slic3r_api::Support::Common {
 
 // Counts object islands from first_layer onward for progress accounting.
 uint32_t island_work_count(const Object &object, uint32_t first_layer = 0);
-// Unions clipped enforcer areas with island demand and publishes after validation and cancellation checking.
-void add_to_demand(const plugin_run_context *context, const LayerIsland &island, const ClipperContext &clipper,
+// Union clipped enforcer areas with island demand and publish after validation and cancellation checking.
+// Demand can be written from STEP_SUPPORT_DEMAND through STEP_SUPPORT or when no pipeline step is active.
+// A refused write reports an execution error and leaves the island unchanged;
+// geometry and allocation errors propagate without publishing.
+void add_to_demand(PluginCall call, const LayerIsland &island, const ClipperContext &clipper,
                    ClipperOperand &&enforced);
-// Subtracts enlarged blockers from existing island demand and publishes after validation and cancellation checking.
-void remove_from_demand(const plugin_run_context *context, const LayerIsland &island, const ClipperContext &clipper,
+// Subtract enlarged blockers from island demand and publish after validation and cancellation checking.
+// The same write window applies; a refusal reports an execution error and leaves the island unchanged,
+// and geometry or allocation errors propagate without publishing.
+void remove_from_demand(PluginCall call, const LayerIsland &island, const ClipperContext &clipper,
                         ClipperOperand &&blockers);
 // Unions existing coverage with one lower layer's slices grown by 0.01 mm.
 ClipperOperand accumulate_lower_slices(const ClipperContext &clipper, const ClipperOperand &covered, const Layer &lower);

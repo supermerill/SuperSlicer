@@ -128,6 +128,8 @@ std::vector<float> layer_slice_zs(const Object &object);
 // The slicing parameters of the modifier volumes: the centering transform of the object, the print resolution (at least EPSILON)
 // and the regular slicing mode. Slice a volume with the transform multiplied by the matrix of the volume.
 c_mesh_slicing_params support_modifier_slicing_params(const Print &print, const Object &object);
+// Build slicing parameters for modifier volumes using the print resolution inherited by the object.
+c_mesh_slicing_params support_modifier_slicing_params(const Object &object);
 
 // Slice one modifier volume at the given Z values. base_params comes from support_modifier_slicing_params(). The result has one
 // collection per Z (empty vector when the volume has no mesh), each cleaned with the resolution of base_params.

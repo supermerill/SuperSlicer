@@ -29,17 +29,19 @@ requested rather than deleting already generated support extrusions.
 
 The normal execution flow is:
 
-    setup_run_impl()
-    `-- reserve progress for every object layer island when a relevant volume exists
+    pipeline_setup()
+    `-- parallel_for() reserves progress for every island of objects with relevant volumes
 
-    run_impl()
+    pipeline_run() -> parallel_for() -> process_object()
     |-- collect the object's layer Z positions and slicing parameters
     |-- slice relevant modifier volumes in object-volume order
     `-- for every layer island:
         |-- intersect enforcers with the island's overhang and union them with existing demand
         `-- subtract blockers from the resulting demand
 
-Each modifier volume is sliced once and its polygons are reused for all layer
+Workers process separate objects and join before the execution releases its
+storage. Progress counts each island as it finishes. Each modifier volume is
+sliced once and its polygons are reused for all layer
 islands at the same Z. Enforcers can create demand where none existed, but only
 on the overhang of the object island (the part that the layer below does not
 cover, whatever its angle, as the native support enforcers), and only while the object prints support (support_material or forced
@@ -61,15 +63,18 @@ namespace {
 const char *k_support_demand_modifiers_id = "support.demand.modifiers";
 const char *k_dependencies[] = { nullptr };
 
-// Clips layer enforcer slices to the overhang of an island, the part that lower (the layer below, null on the first layer) does not
-// cover, and adds them through the common demand publisher.
+// Clip borrowed enforcer slices to the island and subtract the layer below.
+// Add the result to demand; skip missing slices and islands on the first layer.
 void add_enforcers_to_island(const LayerIsland &island, const Layer *lower, const ClipperContext &clipper,
                              const std::vector<StoredExPolygonCollection> &enforcers, uint32_t layer_idx,
-                             const plugin_run_context *run_ctx);
-// Removes layer blocker slices through the common enlarged subtraction.
+                              PluginCall call);
+// Subtract borrowed blocker slices from island demand after enlarging them through Common.
+// Leave demand unchanged if the layer has no blocker slices.
 void remove_blockers_from_island(const LayerIsland &island, const ClipperContext &clipper,
                                  const std::vector<StoredExPolygonCollection> &blockers, uint32_t layer_idx,
-                                 const plugin_run_context *run_ctx);
+                                  PluginCall call);
+// Slice support modifiers at the object's layer heights, then update its island demand in volume order.
+void process_object(PluginCall call, const Object &object, PluginCallProgress &progress);
 
 bool is_support_modifier_type(raw_volume_type type)
 {
@@ -90,6 +95,10 @@ struct SlicedSupportModifier
     std::vector<StoredExPolygonCollection> slices;
 };
 
+// Slice each relevant volume at the supplied Z positions and keep nonempty results in their original order.
+std::vector<SlicedSupportModifier> slice_support_modifier_volumes_in_order(const Object &object,
+    const std::vector<float> &slice_zs, const c_mesh_slicing_params &base_params, PluginCall call);
+
 bool has_any_layer_slices(const std::vector<StoredExPolygonCollection> &by_layer)
 {
     for (const StoredExPolygonCollection &layer_slices : by_layer)
@@ -101,20 +110,19 @@ bool has_any_layer_slices(const std::vector<StoredExPolygonCollection> &by_layer
 std::vector<SlicedSupportModifier> slice_support_modifier_volumes_in_order(const Object &object,
                                                                            const std::vector<float> &slice_zs,
                                                                            const c_mesh_slicing_params &base_params,
-                                                                           storage_handle *storage,
-                                                                           const plugin_run_context *run_ctx)
+                                                                            PluginCall call)
 {
     std::vector<SlicedSupportModifier> out;
 
     for (uint32_t volume_idx = 0; volume_idx < object.volume_count(); ++volume_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const Volume volume = object.volume(volume_idx);
         const raw_volume_type type = volume.type();
         if (!is_support_modifier_type(type))
             continue;
 
         std::vector<StoredExPolygonCollection> slices =
-            Common::slice_support_modifier_volume(volume, slice_zs, base_params, storage, run_ctx);
+            Common::slice_support_modifier_volume(volume, slice_zs, base_params, call.storage(), call);
         if (!has_any_layer_slices(slices))
             continue;
 
@@ -140,13 +148,12 @@ ClipperOperand clip_layer_slices(const std::vector<StoredExPolygonCollection> &b
     return clipper(by_layer[layer_idx]);
 }
 
-// Intersects borrowed modifier slices with an island, then publishes their union with demand through Common; absent layer slices do nothing, context must allow demand mutation, and cancellation/geometry/allocation failures propagate.
 void add_enforcers_to_island(const LayerIsland &island,
                              const Layer *lower,
                              const ClipperContext &clipper,
                              const std::vector<StoredExPolygonCollection> &enforcers,
                              uint32_t layer_idx,
-                             const plugin_run_context *run_ctx)
+                              PluginCall call)
 {
     // The first layer stands on the bed: nothing there asks for support.
     if (lower == nullptr || !has_layer_slices(enforcers, layer_idx))
@@ -156,20 +163,19 @@ void add_enforcers_to_island(const LayerIsland &island,
     ClipperOperand enforced = clipper_diff(
         clipper_intersection(clipper(island.slice()), clip_layer_slices(enforcers, layer_idx, clipper)),
         Common::accumulate_lower_slices(clipper, clipper(), *lower));
-    Common::add_to_demand(run_ctx, island, clipper, std::move(enforced));
+    Common::add_to_demand(call, island, clipper, std::move(enforced));
 }
 
-// Passes borrowed modifier blockers to Common's enlarged subtraction; absent layer slices do nothing, context must allow demand mutation, and cancellation/geometry/allocation failures propagate.
 void remove_blockers_from_island(const LayerIsland &island,
                                  const ClipperContext &clipper,
                                  const std::vector<StoredExPolygonCollection> &blockers,
                                  uint32_t layer_idx,
-                                 const plugin_run_context *run_ctx)
+                                  PluginCall call)
 {
     if (!has_layer_slices(blockers, layer_idx))
         return;
 
-    Common::remove_from_demand(run_ctx, island, clipper, clip_layer_slices(blockers, layer_idx, clipper));
+    Common::remove_from_demand(call, island, clipper, clip_layer_slices(blockers, layer_idx, clipper));
 }
 
 } // namespace
@@ -211,76 +217,68 @@ int32_t SupportDemandModifiers::priority_impl() const noexcept
     return 10;
 }
 
-const char *SupportDemandModifiers::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> SupportDemandModifiers::pipeline_setup(
+    PluginCall call, pipeline_support_demand_payload &payload) const
 {
-    return "Support demand modifiers: %u / %u islands";
+    auto progress = std::make_unique<PluginCallProgress>(call, payload.count);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Support demand modifiers: %u / %u islands");
+    call.parallel_for(0, payload.count, [&](PluginCall, uint32_t index, storage_handle *) {
+        const Object object(payload.objects[index]);
+        if (object_has_support_modifier_volume(object))
+            progress->add_max(Common::island_work_count(object));
+    });
+    return progress;
 }
 
-// Borrows a demand payload and reserves progress for all object islands when modifier volumes exist; missing payload does nothing and cancellation propagates.
-void SupportDemandModifiers::setup_run_impl(const plugin_run_context *run_ctx) const
+void SupportDemandModifiers::pipeline_run(
+    PluginCall call, pipeline_support_demand_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_support_demand *ctx = plugin_ctx_as_support_demand(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr)
-        return;
-
-    const Object object(ctx->object);
-    if (object_has_support_modifier_volume(object))
-        progress().add_max(Common::island_work_count(object));
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t index, storage_handle *) {
+        process_object(worker, Object(payload.objects[index]), progress);
+        progress.finish_run();
+    });
 }
 
-void SupportDemandModifiers::run_impl(const plugin_run_context *run_ctx) const
+namespace {
+void process_object(PluginCall call, const Object &object, PluginCallProgress &progress)
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_support_demand *ctx = plugin_ctx_as_support_demand(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->object == nullptr)
+    if (!object_has_support_modifier_volume(object))
         return;
 
-    const Object object(ctx->object);
-    if (!object_has_support_modifier_volume(object)) {
-        progress().finish_run();
-        return;
-    }
-
-    storage_handle *storage = run_ctx->plugin_storage;
-    const Print print(ctx->print);
     const std::vector<float> slice_zs = Common::layer_slice_zs(object);
-    const c_mesh_slicing_params params = Common::support_modifier_slicing_params(print, object);
-    throw_if_cancelled(run_ctx);
+    const c_mesh_slicing_params params = Common::support_modifier_slicing_params(object);
+    call.throw_if_cancelled();
     const std::vector<SlicedSupportModifier> modifiers =
-        slice_support_modifier_volumes_in_order(object, slice_zs, params, storage, run_ctx);
-    throw_if_cancelled(run_ctx);
+        slice_support_modifier_volumes_in_order(object, slice_zs, params, call);
+    call.throw_if_cancelled();
 
-    if (modifiers.empty()) {
-        progress().finish_run();
+    if (modifiers.empty())
         return;
-    }
 
     // With support disabled the enforcers ask for nothing; the blockers still remove the forced layers' demand.
     const bool enforce = Common::object_support_enabled(object);
-    ClipperContext clipper(storage);
+    ClipperContext clipper(call.storage());
     for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
 
         const Layer layer = object.layer(layer_idx);
         const std::optional<Layer> lower = layer_idx > 0 ? std::optional<Layer>(object.layer(layer_idx - 1)) : std::nullopt;
         for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
 
             const LayerIsland island = layer.island(island_idx);
             for (const SlicedSupportModifier &modifier : modifiers) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 if (modifier.type == RAW_VOLUME_TYPE_SUPPORT_ENFORCER && enforce)
-                    add_enforcers_to_island(island, lower ? &*lower : nullptr, clipper, modifier.slices, layer_idx, run_ctx);
+                    add_enforcers_to_island(island, lower ? &*lower : nullptr, clipper, modifier.slices, layer_idx, call);
                 else if (modifier.type == RAW_VOLUME_TYPE_SUPPORT_BLOCKER)
-                    remove_blockers_from_island(island, clipper, modifier.slices, layer_idx, run_ctx);
+                    remove_blockers_from_island(island, clipper, modifier.slices, layer_idx, call);
             }
-            progress().increment();
+            progress.increment();
         }
     }
-
-    progress().finish_run();
 }
+} // namespace
 
 void register_support_demand_modifiers_plugin(orchestrator_handle *orch)
 {

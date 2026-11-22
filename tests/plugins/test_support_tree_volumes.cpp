@@ -382,17 +382,21 @@ TEST_CASE("Tree windows include physical neighbours for small and large Z gaps",
 namespace {
 // Slice the scene with helper meshes of the given type in object coordinates.
 // When centered, each helper's placement is carried by its own volume transform.
+// A supplied resolution overrides the print preset in millimetres.
 void make_zone_print(Print &print, Model &model, const std::vector<TriangleMesh> &zones,
-                      ModelVolumeType type = ModelVolumeType::NO_SUPPORT_ZONE, bool center_zones = false);
+                      ModelVolumeType type = ModelVolumeType::NO_SUPPORT_ZONE, bool center_zones = false,
+                      const char *resolution = nullptr);
 
 // Create a box with its minimum corner at (x, y, z) in object coordinates.
 TriangleMesh zone_box(double x, double y, double z, double sx, double sy, double sz);
 
 void make_zone_print(Print &print, Model &model, const std::vector<TriangleMesh> &zones,
-                      ModelVolumeType type, bool center_zones)
+                      ModelVolumeType type, bool center_zones, const char *resolution)
 {
     DynamicPrintConfig config = SG::config("tree", false, 3);
     config.set_deserialize_strict({{"support_material_xy_spacing", "3"}});
+    if (resolution != nullptr)
+        config.set_deserialize_strict("resolution", resolution);
     Test::init_print({SG::slab(true)}, print, model, config);
     if (! zones.empty()) {
         for (ModelObject &model_object : model.objects())
@@ -414,7 +418,7 @@ TEST_CASE("Support volume overloads share geometry and honour the explicit call'
     Print print;
     Model model;
     make_zone_print(print, model, {zone_box(9., 2., 1., 3., 3., 2.), zone_box(11., 2., 1., 3., 3., 2.)},
-                    ModelVolumeType::NO_SUPPORT_ZONE, true);
+                    ModelVolumeType::NO_SUPPORT_ZONE, true, "0.03125");
     Orchestrator &host = Orchestrator::instance();
     Plugin *plugin = host.get_plugin("support.demand.overhangs");
     REQUIRE(plugin != nullptr);
@@ -434,6 +438,13 @@ TEST_CASE("Support volume overloads share geometry and honour the explicit call'
     CHECK(zones[0].matrix().value[3] != zones[1].matrix().value[3]);
     const std::vector<float> zs = Common::layer_slice_zs(object);
     const c_mesh_slicing_params params = Common::support_modifier_slicing_params(print_view, object);
+    const c_mesh_slicing_params inherited = Common::support_modifier_slicing_params(object);
+    CHECK(params.resolution == 0.03125);
+    CHECK(inherited.resolution == params.resolution);
+    CHECK(inherited.mode == params.mode);
+    CHECK(inherited.mode_below == params.mode_below);
+    for (size_t i = 0; i < 16; ++i)
+        CHECK(inherited.transform.value[i] == params.transform.value[i]);
 
     tbb::task_arena arena(1);
     arena.execute([&] {

@@ -8,6 +8,7 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/internal/LayerIslandAccess.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
 #include "libslic3r/Plugins/Support/Common/SupportBridgeStrokes.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -801,6 +802,68 @@ TEST_CASE("SupportDemandPainting can reject automatic overhang demand", "[plugin
 
     REQUIRE(has_meaningful_demand(baseline));
     REQUIRE(painted_blocked.area_mm2 < baseline.area_mm2);
+}
+
+// Capture progress from one provider on two objects, only one of which has work.
+TEST_CASE("Support demand painting and modifiers report progress by completed islands",
+          "[plugins][support-demand][support-demand-progress]")
+{
+    const bool painting = GENERATE(true, false);
+    const bool working_object_first = GENERATE(true, false);
+    const char *id = painting ? "support.demand.painting" : "support.demand.modifiers";
+    const std::string prefix = painting ? "Support demand painting: " : "Support demand modifiers: ";
+    const DynamicPrintConfig config = support_demand_config(true, false, 0, 0);
+    Print print;
+    Model model;
+    const size_t working_index = working_object_first ? 0 : 1;
+    for (size_t index = 0; index < 2; ++index) {
+        ModelObject &object = *model.add_object();
+        const bool working = index == working_index;
+        ModelVolume &part = *add_volume(object, working ? make_ledge() : make_cube(8., 8., 8.), ModelVolumeType::MODEL_PART);
+        object.add_instance()->set_offset(Vec3d(35. * index, 0., 0.));
+        if (!working)
+            continue;
+        if (painting)
+            paint_support_facets(part, EnforcerBlockerType::ENFORCER, {12, 13});
+        else
+            add_volume(object, make_box({-6., -6., 0., 6., 6., 10.}), ModelVolumeType::SUPPORT_ENFORCER);
+    }
+    init_print_from_model(model, print, config);
+    Orchestrator &host = Orchestrator::instance();
+    run_until_support_demand_input(host, print);
+    REQUIRE(print.objects().size() == 2);
+    const PrintObject &working = print.object(working_index);
+    size_t island_count = 0;
+    for (const Layer &layer : working.layers())
+        island_count += layer.islands().size();
+    REQUIRE(island_count > 1);
+    const std::string count = std::to_string(island_count);
+    const std::string denominator = " / " + count + " islands";
+    const std::string terminal = prefix + count + denominator;
+    std::vector<std::pair<int, std::string>> updates;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text.rfind(prefix, 0) == 0)
+            updates.emplace_back(status.percent, status.main_text);
+    });
+    const object_handle *objects[] = {reinterpret_cast<const object_handle *>(&print.object(0)),
+                                      reinterpret_cast<const object_handle *>(&print.object(1))};
+    pipeline_support_demand_payload payload{2, objects};
+    Plugin *provider = host.get_plugin(id);
+    REQUIRE(provider != nullptr);
+    Test::Plugins::run_pipeline_plugin(host, print, STEP_SUPPORT_DEMAND, *provider, &payload);
+
+    REQUIRE(updates.size() > 1);
+    CHECK(updates.back().first == 100);
+    CHECK(updates.back().second == terminal);
+    bool saw_intermediate = false;
+    for (size_t i = 0; i + 1 < updates.size(); ++i) {
+        CHECK(updates[i].first < 100);
+        const std::string &message = updates[i].second;
+        CHECK((message.size() >= denominator.size() &&
+               message.compare(message.size() - denominator.size(), denominator.size(), denominator) == 0));
+        saw_intermediate |= updates[i].first > 0;
+    }
+    CHECK(saw_intermediate);
 }
 
 TEST_CASE("SupportDemandBridgeRemoval removes demand below real bridges", "[plugins][support-demand]")

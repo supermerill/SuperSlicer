@@ -306,16 +306,25 @@ std::vector<float> layer_slice_zs(const Object &object)
     return slice_zs;
 }
 
-c_mesh_slicing_params support_modifier_slicing_params(const Print &print, const Object &object)
+// Build slicing parameters from a borrowed object and the supplied configuration's resolution.
+static c_mesh_slicing_params support_modifier_slicing_params(const Config &config, const Object &object)
 {
-    const Config print_config = print.config();
-
     c_mesh_slicing_params params = {};
     params.transform = object.transform_centered();
-    params.resolution = std::max(EPSILON, print_config.get("resolution").get_float());
+    params.resolution = std::max(EPSILON, config.get("resolution").get_float());
     params.mode = RAW_MESH_SLICING_MODE_REGULAR;
     params.mode_below = params.mode;
     return params;
+}
+
+c_mesh_slicing_params support_modifier_slicing_params(const Print &print, const Object &object)
+{
+    return support_modifier_slicing_params(print.config(), object);
+}
+
+c_mesh_slicing_params support_modifier_slicing_params(const Object &object)
+{
+    return support_modifier_slicing_params(object.config(), object);
 }
 
 std::vector<StoredExPolygonCollection> slice_support_modifier_volume(const Volume &volume,
