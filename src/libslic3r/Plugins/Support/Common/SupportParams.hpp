@@ -21,7 +21,9 @@
    The family runner builds one SupportParams per object generation run and passes it down;
    each toolpath execution builds its own. Never rebuild it per layer. Construction costs a few
    config reads and host flow calls. A plugin using it declares
-   support_geometry_keys() and, for the path fields, support_path_keys(). */
+   support_geometry_keys() and, for the path fields, support_path_keys().
+   For support volume slicing, pass the legacy run context or the pipeline's
+   PluginCall. Both return collections owned in the supplied storage. */
 #ifndef plugins_support_common_params_hpp_
 #define plugins_support_common_params_hpp_
 
@@ -34,6 +36,8 @@
 #include "libslic3r/Api/plugin/c/slic3r_volume.h"
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
+
+namespace slic3r_api { class PluginCall; }
 
 namespace slic3r_api::Support::Common {
 
@@ -133,16 +137,31 @@ std::vector<StoredExPolygonCollection> slice_support_modifier_volume(const Volum
                                                                      const c_mesh_slicing_params &base_params,
                                                                      storage_handle *storage,
                                                                      const plugin_run_context *run_ctx);
+// Same result, ownership and cleanup as the legacy overload, polling the borrowed PluginCall
+// (throws PluginCancelled or std::runtime_error on interruption).
+std::vector<StoredExPolygonCollection> slice_support_modifier_volume(const Volume &volume,
+                                                                     const std::vector<float> &slice_zs,
+                                                                     const c_mesh_slicing_params &base_params,
+                                                                     storage_handle *storage, PluginCall call);
 
 // The union of every volume of the given type of the object, sliced like slice_support_modifier_volume() at the slice Z of every
 // object layer: one collection per object layer, in storage. The result is an empty vector when the object has no such volume,
 // and the union does not depend on the order of the volumes. run_ctx gives the cancellation checks and may be null.
 std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print, const Object &object, raw_volume_type type,
                                                              storage_handle *storage, const plugin_run_context *run_ctx);
+// Unite the volumes at the object's layer heights with the same result and storage ownership
+// as the legacy overload, polling the borrowed PluginCall.
+std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print, const Object &object, raw_volume_type type,
+                                                             storage_handle *storage, PluginCall call);
 // The same union at the given slice Z values (mm, non-decreasing) instead of the object layers: one collection per Z.
 std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print, const Object &object, raw_volume_type type,
                                                              const std::vector<float> &slice_zs, storage_handle *storage,
                                                              const plugin_run_context *run_ctx);
+// Unite the volumes at the supplied non-decreasing heights with the same result and storage
+// ownership as the legacy overload, polling the borrowed PluginCall.
+std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print, const Object &object, raw_volume_type type,
+                                                             const std::vector<float> &slice_zs, storage_handle *storage,
+                                                             PluginCall call);
 
 // What the support keeps clear of on one object layer: the layer slices, united with the no-support zones sliced for that layer
 // (zones holds one collection per object layer, or nothing). Without a zone on the layer the operand is the slices themselves,

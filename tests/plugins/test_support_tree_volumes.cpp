@@ -1,6 +1,7 @@
 #include "polygon_metrics_test_helpers.hpp"
 #include "support_grid_test_helpers.hpp"
 #include "support_tree_test_helpers.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/cpp/VolumeViews.hpp"
 #include "libslic3r/Plugins/Support/Common/SupportParams.hpp"
 #include "libslic3r/Plugins/Support/Tree/TreeElements.hpp"
@@ -27,6 +28,7 @@
 #include <boost/shared_ptr.hpp>
 
 #include <oneapi/tbb/parallel_for.h>
+#include <oneapi/tbb/task_arena.h>
 #include <oneapi/tbb/task_group.h>
 
 /* TreeVolumes tests. TreeVolumes caches the collision, avoidance, placeable and wall restriction areas that the tree routing reads.
@@ -39,11 +41,20 @@
    - many threads requesting keys that are not precalculated all get the reference areas (stress test);
    - a lazy computation checks the cancellation of the context given to the constructor and throws PluginCancelled, also from a cancelled TBB group, without publishing a partial area;
    - the no-support zones: one box, a curved zone (cylinder) and two overlapping boxes are sliced like the native ones, within the
-      resolution of the slicing, and enter the collision, while a support blocker stays out of it;
+       resolution of the slicing, and enter the collision, while a support blocker stays out of it;
+   - the volume helpers accept either a legacy context or a PluginCall, and
+     produce the same slices for transformed, overlapping zones;
    - physical Z gaps include only closer object layers (within Z rounding tolerance), and model-root surfaces use the last layer
      at or below the bottom-gap boundary. A one-layer ledge makes these choices observable independently of branch routing.
    After precalculate(), a lazy computation logs an error line "Had to calculate ...". The tests capture the log to assert that a
-   request really took the lazy path, so that they do not silently test the caches only. */
+   request really took the lazy path, so that they do not silently test the caches only.
+
+       volume overload test
+           |-- make_zone_print() -> prepare the scene with two transformed zones
+           |-- slice_support_modifier_volume() -> slice one zone
+           |-- slice_support_volumes() with supplied heights -> slice and unite both zones
+           `-- slice_support_volumes() at object layer heights -> slice and unite both zones
+       tests -> compare results across contexts, then stop the explicit call */
 
 using namespace Slic3r;
 namespace PM = Slic3r::Test::PolygonMetrics;
@@ -369,9 +380,16 @@ TEST_CASE("Tree windows include physical neighbours for small and large Z gaps",
 // lies within the resolution of the native one, so the slices are compared with the native ones by the area between them, which is
 // bounded by the perimeter times the resolution. The zone volumes stand beside the post, under the roof.
 namespace {
-// A sliced print of the scene with the given helper meshes of the given type (object coordinates, as the slab: the roof is at z 4 to 5).
+// Slice the scene with helper meshes of the given type in object coordinates.
+// When centered, each helper's placement is carried by its own volume transform.
 void make_zone_print(Print &print, Model &model, const std::vector<TriangleMesh> &zones,
-                     ModelVolumeType type = ModelVolumeType::NO_SUPPORT_ZONE)
+                      ModelVolumeType type = ModelVolumeType::NO_SUPPORT_ZONE, bool center_zones = false);
+
+// Create a box with its minimum corner at (x, y, z) in object coordinates.
+TriangleMesh zone_box(double x, double y, double z, double sx, double sy, double sz);
+
+void make_zone_print(Print &print, Model &model, const std::vector<TriangleMesh> &zones,
+                      ModelVolumeType type, bool center_zones)
 {
     DynamicPrintConfig config = SG::config("tree", false, 3);
     config.set_deserialize_strict({{"support_material_xy_spacing", "3"}});
@@ -379,12 +397,81 @@ void make_zone_print(Print &print, Model &model, const std::vector<TriangleMesh>
     if (! zones.empty()) {
         for (ModelObject &model_object : model.objects())
             for (const TriangleMesh &zone : zones)
-                model_object.add_volume(TriangleMesh(zone), type, false);
+                model_object.add_volume(TriangleMesh(zone), type, center_zones);
         print.apply(model, config);
         print.validate();
         print.set_status_silent();
     }
     SG::prefix(print);
+}
+
+// Compare all explicit support-volume overloads, then stop the call and check release.
+TEST_CASE("Support volume overloads share geometry and honour the explicit call's stop",
+          "[plugins][support-tree-volumes][tree-volumes]")
+{
+    namespace Common = slic3r_api::Support::Common;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    Model model;
+    make_zone_print(print, model, {zone_box(9., 2., 1., 3., 3., 2.), zone_box(11., 2., 1., 3., 3., 2.)},
+                    ModelVolumeType::NO_SUPPORT_ZONE, true);
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("support.demand.overhangs");
+    REQUIRE(plugin != nullptr);
+    Orchestrator::RunContext run;
+    PluginExecution execution(host, *plugin, print, STEP_SUPPORT_DEMAND, run);
+    const slic3r_api::PluginCall call(execution.handle());
+    storage_handle *storage = call.storage();
+    const slic3r_api::Object object = SG::object_view(print.object(0));
+    const slic3r_api::Print print_view = SG::print_view(print);
+    const raw_volume_type type = RAW_VOLUME_TYPE_NO_SUPPORT_ZONE;
+    std::vector<slic3r_api::Volume> zones;
+    for (uint32_t idx = 0; idx < object.volume_count(); ++idx)
+        if (object.volume(idx).type() == type)
+            zones.push_back(object.volume(idx));
+    REQUIRE(zones.size() == 2);
+    // The fourth column of the row-major matrix holds the translation.
+    CHECK(zones[0].matrix().value[3] != zones[1].matrix().value[3]);
+    const std::vector<float> zs = Common::layer_slice_zs(object);
+    const c_mesh_slicing_params params = Common::support_modifier_slicing_params(print_view, object);
+
+    tbb::task_arena arena(1);
+    arena.execute([&] {
+        const auto single_legacy = Common::slice_support_modifier_volume(zones[0], zs, params, storage, nullptr);
+        const auto single_call = Common::slice_support_modifier_volume(zones[0], zs, params, storage, call);
+        const auto union_legacy = Common::slice_support_volumes(print_view, object, type, zs, storage, nullptr);
+        const auto union_call = Common::slice_support_volumes(print_view, object, type, zs, storage, call);
+        const auto object_legacy = Common::slice_support_volumes(print_view, object, type, storage, nullptr);
+        const auto object_call = Common::slice_support_volumes(print_view, object, type, storage, call);
+        REQUIRE(single_legacy.size() == zs.size());
+        REQUIRE(single_call.size() == zs.size());
+        REQUIRE(union_legacy.size() == zs.size());
+        REQUIRE(union_call.size() == zs.size());
+        REQUIRE(object_legacy.size() == zs.size());
+        REQUIRE(object_call.size() == zs.size());
+        unsigned sliced_layers = 0;
+        for (size_t layer = 0; layer < zs.size(); ++layer) {
+            CAPTURE(layer);
+            const auto &single = *reinterpret_cast<const ExPolygons *>(single_call[layer].handle());
+            const auto &united = *reinterpret_cast<const ExPolygons *>(union_call[layer].handle());
+            CHECK(single == *reinterpret_cast<const ExPolygons *>(single_legacy[layer].handle()));
+            CHECK(united == *reinterpret_cast<const ExPolygons *>(union_legacy[layer].handle()));
+            CHECK(united == *reinterpret_cast<const ExPolygons *>(object_legacy[layer].handle()));
+            CHECK(united == *reinterpret_cast<const ExPolygons *>(object_call[layer].handle()));
+            if (!united.empty()) {
+                ++sliced_layers;
+                CHECK(PM::mm2(area(single)) == Approx(9.).margin(0.05));
+                CHECK(PM::mm2(area(united)) == Approx(15.).margin(0.05));
+            }
+        }
+        CHECK(sliced_layers > 0);
+    });
+    const size_t before = storage_size(storage);
+    execution.request_stop();
+    CHECK_THROWS_AS(Common::slice_support_modifier_volume(zones[0], zs, params, storage, call), slic3r_api::PluginCancelled);
+    CHECK_THROWS_AS(Common::slice_support_volumes(print_view, object, type, zs, storage, call), slic3r_api::PluginCancelled);
+    CHECK_THROWS_AS(Common::slice_support_volumes(print_view, object, type, storage, call), slic3r_api::PluginCancelled);
+    CHECK(storage_size(storage) == before);
 }
 
 // Slices the zone volumes of the print with the helper TreeVolumes uses, takes the union of the volumes layer by layer with the
@@ -423,7 +510,6 @@ size_t compare_zone_slices(const Print &print, storage_handle *run_storage, bool
     }
     return sliced_layers;
 }
-// A box of the given size with its minimum corner at (x, y, z), in object coordinates.
 TriangleMesh zone_box(double x, double y, double z, double sx, double sy, double sz)
 {
     TriangleMesh box = make_cube(sx, sy, sz);

@@ -35,6 +35,8 @@
    The slicing helpers of the support modifier volumes (layer_slice_zs, support_modifier_slicing_params, slice_support_modifier_volume)
    are shared by the demand modifiers and the support families, so that all of them slice the volumes alike;
    slice_support_volumes() unites every volume of one type, as the families need for the no-support zones.
+   Both call forms share the same transform, cleanup and union. The chosen
+   context supplies the cancellation checks and the mesh-slicing overload.
    Extruder height limits use LayerHeightLimits.hpp before millimeter z-step
    rounding, matching the host's shared policy without changing flow derivation.
 
@@ -42,7 +44,10 @@
            |-- object_extruders(): resolve contributing nozzle identities
            |-- min_layer_height_from_nozzle() / max_layer_height_from_nozzle()
            |   `-- SDK height policy -> check_z_step_mm(): retain caller rounding
-           `-- host flow queries: derive owned support dimensions and densities
+            `-- host flow queries: derive owned support dimensions and densities
+       slice_support_volumes() -> slice_support_volumes_impl()
+           `-- slice_support_modifier_volume() -> slice_support_modifier_volume_impl()
+               `-- slice_to_expolygons(): slice and finish the transformed mesh
 */
 
 namespace slic3r_api::Support::Common {
@@ -56,6 +61,23 @@ double min_layer_height_from_nozzle(const Config &print_config, uint32_t extrude
 double max_layer_height_from_nozzle(const Config &print_config, uint32_t extruder_idx, double z_step);
 // Zero-based index of a one-based extruder setting; 0 ("current") becomes an out-of-range index.
 uint32_t extruder_index(int32_t one_based);
+
+// Transform and slice a borrowed modifier, then clean the storage-owned
+// slices. An empty mesh yields no layers; geometry and cancellation errors propagate.
+template<class Context>
+std::vector<StoredExPolygonCollection> slice_support_modifier_volume_impl(const Volume &volume,
+    const std::vector<float> &slice_zs, const c_mesh_slicing_params &base_params, storage_handle *storage, Context context);
+
+// Slice all matching borrowed volumes, preparing the layer heights only if needed.
+template<class Context>
+std::vector<StoredExPolygonCollection> slice_support_volumes_impl(const Print &print, const Object &object,
+    raw_volume_type type, storage_handle *storage, Context context);
+
+// Union the slices of matching volumes at each requested height. The supplied
+// storage owns the results; no matching volume gives an empty vector.
+template<class Context>
+std::vector<StoredExPolygonCollection> slice_support_volumes_impl(const Print &print, const Object &object,
+    raw_volume_type type, const std::vector<float> &slice_zs, storage_handle *storage, Context context);
 
 double nozzle_diameter(const Config &print_config, uint32_t extruder_idx)
 {
@@ -296,15 +318,57 @@ c_mesh_slicing_params support_modifier_slicing_params(const Print &print, const 
     return params;
 }
 
-// The volume matrix is applied on top of the object transform; the slices are then cleaned with the slicing resolution, which
-// removes the points closer than it to the outline.
 std::vector<StoredExPolygonCollection> slice_support_modifier_volume(const Volume &volume,
                                                                      const std::vector<float> &slice_zs,
                                                                      const c_mesh_slicing_params &base_params,
                                                                      storage_handle *storage,
                                                                      const plugin_run_context *run_ctx)
 {
-    throw_if_cancelled(run_ctx);
+    return slice_support_modifier_volume_impl(volume, slice_zs, base_params, storage, run_ctx);
+}
+
+std::vector<StoredExPolygonCollection> slice_support_modifier_volume(const Volume &volume,
+                                                                     const std::vector<float> &slice_zs,
+                                                                     const c_mesh_slicing_params &base_params,
+                                                                     storage_handle *storage, PluginCall call)
+{
+    return slice_support_modifier_volume_impl(volume, slice_zs, base_params, storage, call);
+}
+
+std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print, const Object &object, raw_volume_type type,
+                                                             storage_handle *storage, const plugin_run_context *run_ctx)
+{
+    return slice_support_volumes_impl(print, object, type, storage, run_ctx);
+}
+
+std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print, const Object &object, raw_volume_type type,
+                                                             storage_handle *storage, PluginCall call)
+{
+    return slice_support_volumes_impl(print, object, type, storage, call);
+}
+
+std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print, const Object &object, raw_volume_type type,
+                                                             const std::vector<float> &slice_zs, storage_handle *storage,
+                                                             const plugin_run_context *run_ctx)
+{
+    return slice_support_volumes_impl(print, object, type, slice_zs, storage, run_ctx);
+}
+
+std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print, const Object &object, raw_volume_type type,
+                                                             const std::vector<float> &slice_zs, storage_handle *storage,
+                                                             PluginCall call)
+{
+    return slice_support_volumes_impl(print, object, type, slice_zs, storage, call);
+}
+
+namespace {
+
+template<class Context>
+std::vector<StoredExPolygonCollection> slice_support_modifier_volume_impl(const Volume &volume,
+    const std::vector<float> &slice_zs, const c_mesh_slicing_params &base_params, storage_handle *storage, Context context)
+{
+    const CancellationToken cancellation(context);
+    cancellation.throw_if_cancelled();
     std::vector<StoredExPolygonCollection> out;
     const coord_t resolution = scale_i(base_params.resolution);
 
@@ -313,31 +377,32 @@ std::vector<StoredExPolygonCollection> slice_support_modifier_volume(const Volum
 
     c_mesh_slicing_params params = base_params;
     params.transform = matrix4d_mul(base_params.transform, volume.matrix());
-    throw_if_cancelled(run_ctx);
-    out = volume.mesh().slice_to_expolygons(storage, params, slice_zs, run_ctx);
-    throw_if_cancelled(run_ctx);
+    cancellation.throw_if_cancelled();
+    out = volume.mesh().slice_to_expolygons(storage, params, slice_zs, context);
+    cancellation.throw_if_cancelled();
     for (StoredExPolygonCollection &layer_polygons : out) {
-        throw_if_cancelled(run_ctx);
+        cancellation.throw_if_cancelled();
         layer_polygons.ensure_valid(resolution);
     }
 
     return out;
 }
 
-// The slicing inputs are prepared only when a volume of the type exists, so an object without one costs a scan of its volumes.
-std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print, const Object &object, raw_volume_type type,
-                                                             storage_handle *storage, const plugin_run_context *run_ctx)
+template<class Context>
+std::vector<StoredExPolygonCollection> slice_support_volumes_impl(const Print &print, const Object &object,
+    raw_volume_type type, storage_handle *storage, Context context)
 {
     for (uint32_t volume_idx = 0; volume_idx < object.volume_count(); ++volume_idx)
         if (object.volume(volume_idx).type() == type)
-            return slice_support_volumes(print, object, type, layer_slice_zs(object), storage, run_ctx);
+            return slice_support_volumes_impl(print, object, type, layer_slice_zs(object), storage, context);
     return {};
 }
 
-std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print, const Object &object, raw_volume_type type,
-                                                             const std::vector<float> &slice_zs, storage_handle *storage,
-                                                             const plugin_run_context *run_ctx)
+template<class Context>
+std::vector<StoredExPolygonCollection> slice_support_volumes_impl(const Print &print, const Object &object,
+    raw_volume_type type, const std::vector<float> &slice_zs, storage_handle *storage, Context context)
 {
+    const CancellationToken cancellation(context);
     std::vector<StoredExPolygonCollection> united;
     c_mesh_slicing_params params = {};
     bool prepared = false;
@@ -349,21 +414,21 @@ std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print,
             params = support_modifier_slicing_params(print, object);
             prepared = true;
         }
-        std::vector<StoredExPolygonCollection> slices = slice_support_modifier_volume(volume, slice_zs, params, storage, run_ctx);
+        std::vector<StoredExPolygonCollection> slices = slice_support_modifier_volume(volume, slice_zs, params, storage, context);
         if (slices.empty())
             continue;
         if (united.empty()) {
             united = std::move(slices);
             continue;
         }
-        // Every volume is sliced at the same Z values, so both vectors have one collection per object layer.
+        // Every volume is sliced at the same slice_zs, so both vectors have one collection per Z.
         assert(slices.size() == united.size());
         const ClipperContext clipper(storage);
         for (size_t layer_idx = 0; layer_idx < std::min(slices.size(), united.size()); ++layer_idx) {
             if (united[layer_idx].empty()) {
                 united[layer_idx] = std::move(slices[layer_idx]);
             } else if (!slices[layer_idx].empty()) {
-                throw_if_cancelled(run_ctx);
+                cancellation.throw_if_cancelled();
                 ClipperOperand both = clipper(united[layer_idx]);
                 both += clipper(slices[layer_idx]);
                 united[layer_idx] = native_expolygons(clipper_union(both));
@@ -372,6 +437,8 @@ std::vector<StoredExPolygonCollection> slice_support_volumes(const Print &print,
     }
     return united;
 }
+
+} // namespace
 
 ClipperOperand support_obstacle(const ClipperContext &clipper, const Layer &layer, size_t layer_idx,
                                 const std::vector<StoredExPolygonCollection> &zones)
