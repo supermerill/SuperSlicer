@@ -390,7 +390,7 @@ TEST_CASE("STEP_INFILL discovery groups surfaces and replays them from the cache
 
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
 
@@ -465,7 +465,7 @@ TEST_CASE("STEP_INFILL contains a failing pattern callback", "[plugins][infill][
     Orchestrator &orchestrator = Orchestrator::instance();
 
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
@@ -521,7 +521,7 @@ TEST_CASE("STEP_INFILL stops the recipe modifier chain at its first failure",
     Orchestrator &orchestrator = Orchestrator::instance();
 
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
@@ -579,7 +579,7 @@ TEST_CASE("STEP_INFILL contains a recipe modifier failing in setup_run",
     Orchestrator &orchestrator = Orchestrator::instance();
 
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
@@ -636,7 +636,7 @@ TEST_CASE("STEP_INFILL recipe modifiers observe a contained pattern failure",
     Orchestrator &orchestrator = Orchestrator::instance();
 
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
@@ -712,7 +712,7 @@ TEST_CASE("STEP_INFILL recipe modifiers leave pattern print cancellation to the 
     Orchestrator &orchestrator = Orchestrator::instance();
 
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);

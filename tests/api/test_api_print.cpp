@@ -324,7 +324,11 @@ SCENARIO("PrintObject: Perimeter generation", "[Api][perimeter]") {
             Steps::StepPrepareForPeriemters::prepare(print);
             Steps::StepPrepareForPeriemters::run_step(orchestrator, print);
             Steps::StepGeneratePerimeter::prepare(print);
-            Steps::StepGeneratePerimeter::run_step(orchestrator, print);
+            {
+                Orchestrator::RunContext context;
+                const Orchestrator::RunScope scope = orchestrator.enter_run(context, &print);
+                Steps::StepGeneratePerimeter::run_step(orchestrator, print);
+            }
             PrintObject &object = print.object(0);
             //THEN("67 layers exist in the model") 
             { REQUIRE(object.layer_count() == 67); }

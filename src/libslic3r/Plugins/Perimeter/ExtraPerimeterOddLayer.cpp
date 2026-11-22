@@ -51,8 +51,8 @@ twice.
 
 The normal call flow is:
 
-    ExtraPerimeterOddLayer::run_impl()
-    `-- install module_vtable() in the perimeter-generation context
+    Hooks::table()
+    `-- supply the constant table of perimeter hooks
         `-- perimeter generator invokes module_start()
             |-- read the object layer id and region settings
             |-- even layer?
@@ -79,6 +79,13 @@ selected perimeter generator.
 namespace slic3r_api { namespace Perimeter { namespace ExtraPerimeterOddLayerPlugin {
 
 namespace {
+
+// Return owned tree state with the layer parity and region setting; failures release it.
+void *module_start(void *, const plugin_call_context *, perimeter_generation_context *);
+// Add a shell for enabled branches at odd layer indexes.
+void module_after(void *, void *, const plugin_call_context *, perimeter_generation_context *, perimeter_node *);
+// Release the state returned by start.
+void module_end(void *, void *, const plugin_call_context *, perimeter_generation_context *);
 
 const char *k_extra_perimeter_odd_layer_id = "perimeter.module.extra_perimeter_odd_layer";
 const char *k_no_dependencies[] = { nullptr };
@@ -186,24 +193,24 @@ void request_extra_perimeter_for_children(PerimeterGenerationContextView &contex
     }
 }
 
-void *module_start(void *, perimeter_generation_context *context)
+void *module_start(void *, const plugin_call_context *call, perimeter_generation_context *context)
 {
-    ModuleState *state = new ModuleState();
+    std::unique_ptr<ModuleState> state = std::make_unique<ModuleState>();
     assert(context != nullptr);
     assert(context == nullptr || context->root != nullptr);
     if (context == nullptr || context->root == nullptr)
-        return state;
+        return state.release();
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     const uint32_t region_count = context_view.island().region_count();
     assert(region_count > 0);
     if (region_count == 0)
-        return state;
+        return state.release();
 
     const uint32_t layer_id = context_view.layer_id_from_object();
     assert(layer_id != uint32_t(-1));
     if (layer_id == uint32_t(-1))
-        return state;
+        return state.release();
     state->initialize_region_settings(context_view, layer_id);
 
     // == solo_config code path ==
@@ -218,10 +225,11 @@ void *module_start(void *, perimeter_generation_context *context)
             settings->get_solo_config(k_extra_perimeter_odd_layer_key).get_bool())
             context_view.root().add_perimeters(1);
     }
-    return state;
+    return state.release();
 }
 
-void module_after(void *, void *user_context, perimeter_generation_context *context, perimeter_node *node)
+void module_after(void *, void *user_context, const plugin_call_context *call,
+                  perimeter_generation_context *context, perimeter_node *node)
 {
     ModuleState *state = static_cast<ModuleState *>(user_context);
     assert(context != nullptr);
@@ -230,7 +238,7 @@ void module_after(void *, void *user_context, perimeter_generation_context *cont
     if (context == nullptr || node == nullptr || state == nullptr)
         return;
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     const uint32_t region_count = context_view.island().region_count();
     assert(region_count > 0);
     if (region_count == 0)
@@ -266,23 +274,12 @@ void module_after(void *, void *user_context, perimeter_generation_context *cont
             request_extra_perimeter_for_children(context_view, parent, setting_clip, *state);
 }
 
-void module_end(void *, void *user_context, perimeter_generation_context *)
+void module_end(void *, void *user_context, const plugin_call_context *, perimeter_generation_context *)
 {
     assert(user_context != nullptr);
     if (user_context == nullptr)
         return;
     delete static_cast<ModuleState *>(user_context);
-}
-
-const perimeter_generation_module_vtable &module_vtable()
-{
-    static const perimeter_generation_module_vtable vt = {
-        &module_start,
-        nullptr,
-        &module_after,
-        &module_end
-    };
-    return vt;
 }
 
 } // namespace
@@ -343,20 +340,9 @@ void ExtraPerimeterOddLayer::inilialize_impl(storage_handle *) const
     add_extra_perimeter_odd_layer_gui_rules(m_orchestrator);
 }
 
-const char *ExtraPerimeterOddLayer::progress_message_format_impl() const noexcept
+raw_perimeter_generation_module_interface Hooks::table(void *ctx) noexcept
 {
-    return "Extra perimeter odd layer: %u / %u";
-}
-
-void ExtraPerimeterOddLayer::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    run_ctx_perimeter_generation_module *ctx = plugin_ctx_as_perimeter_generation_module(run_ctx);
-    if (ctx == nullptr)
-        return;
-
-    ctx->module.ctx = const_cast<ExtraPerimeterOddLayer *>(this);
-    ctx->module.vt = &module_vtable();
+    return PerimeterModuleHooks<module_start, nullptr, module_after, module_end>::table(ctx);
 }
 
 void register_extra_perimeter_odd_layer_plugin(orchestrator_handle *orch)

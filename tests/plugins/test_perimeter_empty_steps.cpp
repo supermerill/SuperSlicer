@@ -838,7 +838,7 @@ TEST_CASE("Perimeter publication replaces whole buckets and preserves source sco
     prepare_cube_print(prepared, perimeter_config({}));
     g_direct_publisher.direct_publications = 0;
     ScopedActivePlugins active({g_direct_publisher.id});
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     CHECK(g_direct_publisher.direct_publications == 1);
 }
 
@@ -901,7 +901,7 @@ TEST_CASE("Post-perimeter step exposes mutable perimeter outputs", "[plugins][pe
     {
         ScopedActivePlugins active_scope({SIMPLE_PERIMETER_GENERATOR});
         Steps::StepGeneratePerimeter::clear(prepared.print);
-        Steps::StepGeneratePerimeter::run_step(Orchestrator::instance(), prepared.print);
+        Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, Orchestrator::instance(), prepared.print);
     }
 
     bool saw_perimeter_extrusions = false;

@@ -188,7 +188,7 @@ void run_surface_cleanup_pipeline(PreparedPerimeterPrint &prepared)
 
     prepare_middle_layer_island(prepared);
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
 
@@ -207,7 +207,7 @@ void run_surface_cleanup_pipeline_with_middle_infill_areas(PreparedPerimeterPrin
 
     prepare_middle_layer_island(prepared);
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     set_middle_infill_areas(prepared, areas);
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);

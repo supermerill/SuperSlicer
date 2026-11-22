@@ -305,7 +305,7 @@ void run_perimeter_and_surface_steps(Print &print)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepGeneratePerimeter::clear(print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, print);
     Steps::StepSurfaceGeneration::clear(print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, print);
 
@@ -443,7 +443,7 @@ TEST_CASE("Surface generation cleans groups before completion and bound append r
     if (python)
         REQUIRE(host.set_plugin_active(python_id, true));
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(host, prepared.print);
+    Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, host, prepared.print);
     REQUIRE(prepared.print.objects().size() == 2);
     REQUIRE(prepared.print.object(0).layer_count() != prepared.print.object(1).layer_count());
     const size_t total = prepared.print.object(0).layer_count() + prepared.print.object(1).layer_count();

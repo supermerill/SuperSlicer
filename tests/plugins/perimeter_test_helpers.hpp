@@ -82,6 +82,11 @@ struct PerimeterMultiIslandRunCapture
 
 struct PerimeterCancellationCapture
 {
+    struct Error {
+        std::string message;
+        std::string plugin_id;
+        slicing_step_t step;
+    };
     bool plugin_cancelled = false;
     bool host_cancelled = false;
     bool runtime_error = false;
@@ -89,7 +94,7 @@ struct PerimeterCancellationCapture
     size_t infill_area_count = 0;
     size_t infill_free_area_count = 0;
     std::string runtime_error_message;
-    std::vector<std::string> error_messages;
+    std::vector<Error> error_messages;
 };
 
 struct VerticalSplitCounts

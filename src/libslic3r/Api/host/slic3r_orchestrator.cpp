@@ -831,9 +831,14 @@ void orchestrator_plugin_report_warning(plugin_host_context *host_context, const
     }
 }
 
-// Mark the call failed, optionally copy its diagnostic to caller-owned storage, and otherwise queue the GUI message.
+// Mark the call failed and copy or queue its diagnostic. A shared first-error flag suppresses
+// later reports, including cleanup reports after an already observed stop.
 void orchestrator_plugin_report_error(plugin_host_context *host_context, const char *message)
 {
+    if (host_context != nullptr && host_context->first_error != nullptr &&
+        (orchestrator_plugin_is_cancelled(host_context) ||
+         host_context->first_error->exchange(true, std::memory_order_relaxed)))
+        return;
     if (host_context != nullptr && host_context->execution_error != nullptr)
         host_context->execution_error->store(true, std::memory_order_relaxed);
     if (host_context != nullptr && host_context->orchestrator != nullptr && host_context->cancel_on_error) {

@@ -336,7 +336,7 @@ void activate_plugins_from_ids(Orchestrator &orchestrator,
     orchestrator.block_unsatisfied_plugin_dependencies(plugin_ids);
     for (const auto &[id, error] : orchestrator.blocked_plugin_activations()) {
         const Plugin *plugin = orchestrator.get_plugin(id);
-        if (plugin == nullptr || plugin->pipeline_interface_error() == nullptr)
+        if (plugin == nullptr || plugin->execution_interface_error() == nullptr)
             BOOST_LOG_TRIVIAL(error) << "Activation blocked: " << error;
     }
     for (const std::string &id : plugin_ids)

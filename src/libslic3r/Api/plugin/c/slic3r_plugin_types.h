@@ -198,6 +198,7 @@ typedef enum slic3r_plugin_api_id {
     SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME = 61,
     SLIC3R_PLUGIN_API_PLUGIN_CALL_CONTEXT = 62,
     SLIC3R_PLUGIN_API_PIPELINE_INTERFACE = 63,
+    SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE = 64,
     /* SLIC3R_PLUGIN_API_COUNT is always last and has its value auto-filled. */
     SLIC3R_PLUGIN_API_COUNT
 } slic3r_plugin_api_id;

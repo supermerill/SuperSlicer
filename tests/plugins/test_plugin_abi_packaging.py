@@ -171,6 +171,33 @@ class AbiPackagingTests(unittest.TestCase):
                      "execution_storage", "parallel_for"):
             self.assertEqual(catalog["c_functions"]["plugin_call_" + name], [header])
 
+    def test_perimeter_module_contract(self):
+        """Check the ABI slot, generated hook signatures and manifest without enabling Python providers."""
+        import ctypes
+        namespace = {}
+        exec(self.generator.generate(), namespace)
+        header = "slic3r_perimeter_generation_module.h"
+        catalog = json.loads(self.generator.generate_abi_catalog())
+        self.assertEqual(namespace["SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE"], 64)
+        self.assertEqual(catalog["headers"][header]["version"], [1, 0])
+        self.assertIn(header + " = 1.0\n", self.generator.generate_abi_manifest())
+        context = ctypes.POINTER(namespace["PerimeterGenerationContext"])
+        node = ctypes.POINTER(namespace["PerimeterNode"])
+        expected = {
+            "start": (ctypes.c_void_p, (ctypes.c_void_p, ctypes.c_void_p, context)),
+            "node": (None, (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, context, node)),
+            "end": (None, (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, context)),
+        }
+        for hook, (result, args) in expected.items():
+            callback_name = self.generator.callback_name(f"raw_perimeter_generation_module_{hook}_fn")
+            callback = namespace[callback_name]
+            self.assertEqual(callback._restype_, result)
+            self.assertEqual(callback._argtypes_, args)
+        self.assertEqual(
+            [name for name, _ in namespace["RawPerimeterGenerationModuleInterface"]._fields_],
+            ["header", "start", "before", "after", "end"],
+        )
+
     def test_union_and_failed_generation_never_publish_partial_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

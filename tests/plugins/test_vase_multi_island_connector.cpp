@@ -171,7 +171,7 @@ void run_until_perimeter(PreparedVasePrint &prepared,
     Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, prepared.print);
     const_cast<PrintConfig &>(prepared.print.config()).spiral_vase.value = spiral_vase;
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
 }
 
 double layer_area_mm2(const Layer &layer)

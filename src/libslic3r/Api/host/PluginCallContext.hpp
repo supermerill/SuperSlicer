@@ -18,9 +18,9 @@ namespace Slic3r {
 class PluginExecution
 {
 public:
-    // Bind diagnostics and cancellation to the supplied Print and run context.
+    // Bind diagnostics and cancellation to the supplied Print and run context, optionally sharing the first-error flag.
     PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print &print, slicing_step_t step,
-                    Orchestrator::RunContext &run_context);
+                    Orchestrator::RunContext &run_context, std::atomic_bool *first_error = nullptr);
 
     // Borrow a stable C handle for this execution, valid until it is destroyed.
     const plugin_call_context *handle() const noexcept;

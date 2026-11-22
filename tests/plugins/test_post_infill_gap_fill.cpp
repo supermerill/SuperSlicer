@@ -74,7 +74,7 @@ struct GapFixture {
             config.set_deserialize(entry.first, entry.second);
         prepare_cube_print(prepared, config);
         ActiveGapPlugins active({SIMPLE_PERIMETER_GENERATOR});
-        Steps::StepGeneratePerimeter::run_step(Orchestrator::instance(), prepared.print);
+        Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, Orchestrator::instance(), prepared.print);
         layer = &prepared.print.objects().front().layers()[2];
         region = &layer->islands().front().regions_island(0);
         region->set_fill_surfaces().clear();

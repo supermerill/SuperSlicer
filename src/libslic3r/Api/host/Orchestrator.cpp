@@ -1430,7 +1430,7 @@ const Orchestrator::ExclusiveGroupDefinition *Orchestrator::active_member_group_
             candidates.push_back(plugin);
     if (candidates.empty())
         for (Plugin *plugin : registered_plugins())
-            if (plugin->pipeline_interface_error() == nullptr &&
+            if (plugin->execution_interface_error() == nullptr &&
                 plugin->get_step() == step && plugin->get_exclusive_group() == group &&
                 definitions->second.find(plugin->get_id()) != definitions->second.end())
                 candidates.push_back(plugin);
@@ -3435,11 +3435,11 @@ bool Orchestrator::set_plugin_active(const std::string &plugin_id, bool active)
         m_blocked_plugin_activations.erase(plugin_id);
         m_requested_plugin_ids.insert(plugin_id);
         if (plugin != nullptr)
-            plugin->validate_pipeline_interface();
+            plugin->validate_execution_interface();
     }
     else m_requested_plugin_ids.erase(plugin_id);
     resolve_active_plugin_contracts();
-    return plugin != nullptr && (!active || plugin->pipeline_interface_error() == nullptr);
+    return plugin != nullptr && (!active || plugin->execution_interface_error() == nullptr);
 }
 
 // Copy persisted plugin-to-package associations for unavailable providers.
@@ -3511,7 +3511,7 @@ void Orchestrator::resolve_active_plugin_contracts()
     for (const std::string &id : m_requested_plugin_ids) {
         Plugin *plugin = get_plugin(id);
         if (plugin == nullptr) continue;
-        if (const char *reason = plugin->pipeline_interface_error()) {
+        if (const char *reason = plugin->execution_interface_error()) {
             m_active_plugins.erase(plugin);
             const std::string diagnostic = "Plugin '" + id + "': " + reason + ".";
             std::string &blocked = m_blocked_plugin_activations[id];
@@ -3527,7 +3527,7 @@ void Orchestrator::resolve_active_plugin_contracts()
     }
     for (const auto &[id, message] : m_contract_activation_errors) {
         const Plugin *plugin = get_plugin(id);
-        if (plugin == nullptr || plugin->pipeline_interface_error() == nullptr)
+        if (plugin == nullptr || plugin->execution_interface_error() == nullptr)
             m_blocked_plugin_activations[id] = message;
         // Queue a message only when this plugin's diagnostic differs.
         const std::map<std::string, std::string>::const_iterator previous = previous_errors.find(id);
@@ -3764,7 +3764,7 @@ void Orchestrator::block_unsatisfied_plugin_dependencies(const std::vector<std::
     for (auto it = m_blocked_plugin_activations.begin(); it != m_blocked_plugin_activations.end();) {
         const Plugin *plugin = get_plugin(it->first);
         if (m_contract_activation_errors.count(it->first) != 0 ||
-            (plugin != nullptr && plugin->pipeline_interface_error() != nullptr))
+            (plugin != nullptr && plugin->execution_interface_error() != nullptr))
             ++it;
         else
             it = m_blocked_plugin_activations.erase(it);

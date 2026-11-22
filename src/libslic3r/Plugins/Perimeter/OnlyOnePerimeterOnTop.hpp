@@ -21,7 +21,7 @@ with their activation rules, in the .cpp.
 #ifndef plugins_perimeter_onlyoneperimeterontop_hpp_
 #define plugins_perimeter_onlyoneperimeterontop_hpp_
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PerimeterStepViews.hpp"
 
 namespace slic3r_api { namespace Perimeter { namespace OnlyOnePerimeterOnTopPlugin {
 
@@ -31,13 +31,19 @@ namespace slic3r_api { namespace Perimeter { namespace OnlyOnePerimeterOnTopPlug
 // perimeter generator to stop the matching branches after one perimeter. The
 // actual tree split remains owned by the generator through the perimeter-node
 // split callback.
-class OnlyOnePerimeterOnTop : public PluginBase
+struct Hooks {
+    // Bind this module's top-surface hooks to its instance.
+    static raw_perimeter_generation_module_interface table(void *ctx) noexcept;
+};
+
+class OnlyOnePerimeterOnTop : public PerimeterModulePlugin<Hooks>
 {
 public:
     static OnlyOnePerimeterOnTop &instance(orchestrator_handle *orch);
 
 private:
-    OnlyOnePerimeterOnTop(orchestrator_handle *orch) : PluginBase(orch) {}
+    // Construct the registered module and its table.
+    OnlyOnePerimeterOnTop(orchestrator_handle *orch) : PerimeterModulePlugin(orch) {}
 
     const char *id_impl() const noexcept override;
     slicing_step_t step_impl() const noexcept override;
@@ -46,8 +52,6 @@ private:
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *) const override;
-    const char *progress_message_format_impl() const noexcept override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
 };
 
 void register_only_one_perimeter_on_top_plugin(orchestrator_handle *orch);

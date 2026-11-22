@@ -305,7 +305,7 @@ TEST_CASE("Lightning input snapshots use current surfaces and physical layer dis
     orchestrator.clear_active_plugins();
     REQUIRE(orchestrator.set_plugin_active(SIMPLE_PERIMETER_GENERATOR, true));
     REQUIRE(orchestrator.set_plugin_active(INITIAL_TYPED_SURFACE_BUILDER, true));
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     orchestrator.clear_active_plugins();
     for (Plugin *plugin : previous)
@@ -378,7 +378,7 @@ TEST_CASE("Lightning snapshots mixed regions and propagates physical middle-laye
         Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
         ActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});
         Steps::StepGeneratePerimeter::clear(prepared.print);
-        Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
         Steps::StepSurfaceGeneration::clear(prepared.print);
         Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     }
@@ -836,7 +836,7 @@ TEST_CASE("Lightning setup builds isolated generation caches and clears cancelle
     orchestrator.clear_active_plugins();
     REQUIRE(orchestrator.set_plugin_active(SIMPLE_PERIMETER_GENERATOR, true));
     REQUIRE(orchestrator.set_plugin_active(INITIAL_TYPED_SURFACE_BUILDER, true));
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     orchestrator.clear_active_plugins();
     for (Plugin *plugin : previous)
@@ -917,7 +917,7 @@ TEST_CASE("STEP_INFILL generates Lightning on two objects without modifying surf
     INFO("perimeters and surfaces");
     ActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER, SOLID_SHELLS,
                            "infill.generator.default", "lightning", "rectilinear"});
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     upstream.reset();
     const std::string before = surface_snapshot(prepared.print);

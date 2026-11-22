@@ -11,10 +11,14 @@
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PerimeterStepViews.hpp"
 
 namespace slic3r_api { namespace Perimeter { namespace MarkFirstLoopPlugin {
 
 namespace {
+
+// Tag innermost perimeter loops on a completed tree; leave a stopped tree alone.
+void module_end(void *, void *, const plugin_call_context *, perimeter_generation_context *);
 
 const char *k_mark_first_loop_id = "perimeter.module.mark_first_loop";
 const char *k_no_dependencies[] = { nullptr };
@@ -123,25 +127,15 @@ bool mark_first_loop_in_node(perimeter_node *node)
     return mark_first_loop_in_entity(extrusions);
 }
 
-void module_end(void *, void *, perimeter_generation_context *context)
+void module_end(void *, void *, const plugin_call_context *call, perimeter_generation_context *context)
 {
     assert(context != nullptr);
     assert(context == nullptr || context->root != nullptr);
     if (context == nullptr || context->root == nullptr)
         return;
 
-    mark_first_loop_in_node(context->root);
-}
-
-const perimeter_generation_module_vtable &module_vtable()
-{
-    static const perimeter_generation_module_vtable vt = {
-        nullptr,
-        nullptr,
-        nullptr,
-        &module_end
-    };
-    return vt;
+    if (!PluginCall(call).cancelled())
+        mark_first_loop_in_node(context->root);
 }
 
 } // namespace
@@ -172,20 +166,9 @@ int32_t MarkFirstLoop::priority_impl() const noexcept
     return 100;
 }
 
-const char *MarkFirstLoop::progress_message_format_impl() const noexcept
+raw_perimeter_generation_module_interface Hooks::table(void *ctx) noexcept
 {
-    return "Marking first perimeter loops: %u / %u";
-}
-
-void MarkFirstLoop::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    run_ctx_perimeter_generation_module *ctx = plugin_ctx_as_perimeter_generation_module(run_ctx);
-    if (ctx == nullptr)
-        return;
-
-    ctx->module.ctx = const_cast<MarkFirstLoop *>(this);
-    ctx->module.vt = &module_vtable();
+    return PerimeterModuleHooks<nullptr, nullptr, nullptr, module_end>::table(ctx);
 }
 
 void register_mark_first_loop_plugin(orchestrator_handle *orch)

@@ -450,6 +450,27 @@ TEST_CASE("Pipeline interface has an independent 1.0 ABI", "[plugins][abi][pipel
     CHECK(metadata.compatibility.compatible());
 }
 
+// Check version negotiation through the static id table and the package manifest.
+TEST_CASE("Perimeter module interface has an independent 1.0 ABI", "[plugins][abi][perimeter]")
+{
+    static_assert(SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE == 64);
+    std::vector<slic3r_major_minor_version> table(SLIC3R_PLUGIN_API_COUNT);
+    table[SLIC3R_PLUGIN_API_PLUGIN_TYPES] = {
+        SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR};
+    const std::string prefix = "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
+        plugin_types_abi + "slic3r_perimeter_generation_module.h=";
+    for (const slic3r_major_minor_version version : {slic3r_major_minor_version{1, 0}, {1, 1}, {2, 0}}) {
+        const bool expected = version.major == 1 && version.minor == 0;
+        table[SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE] = version;
+        CHECK(validate_plugin_api_table(table).compatible() == expected);
+        PluginPackageMetadata metadata;
+        std::string error;
+        REQUIRE(parse_plugin_package_metadata(prefix + std::to_string(version.major) + "." +
+            std::to_string(version.minor) + "\n", metadata, error));
+        CHECK(metadata.compatibility.compatible() == expected);
+    }
+}
+
 TEST_CASE("Volume, run context, call context and clipper headers compile as C", "[plugins][abi][c-headers]")
 {
     REQUIRE(test_plugin_api_headers_c() == 1);

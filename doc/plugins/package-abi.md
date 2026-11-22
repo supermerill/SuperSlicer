@@ -265,6 +265,22 @@ unchecked package and schedules it only after successful validation. Automatic
 selection considers only verified compatible versions, ordered by package
 version and then stable archive identifier.
 
+## Perimeter generation modules
+
+`slic3r_perimeter_generation_module.h` adds ABI slot 64 (`1.0`). For
+`PERIMETER_GENERATION_MODULE`, return the constant table header from
+`get_interface("slic3r.perimeter_generation_module")`. The host validates and
+caches the table when activating the module. Hooks borrow the module's
+execution storage and stop state from `plugin_call_context`. The module owns
+the table and any per-tree state allocated in `start`; `end` releases that
+state even after a stop.
+
+**Breaking change:** legacy modules that publish hooks from `run()` are
+refused at activation. The old declarations are retained as ABI layouts but
+are not dispatched. Python perimeter modules are unavailable while the Python
+loader cannot publish this interface; Python perimeter generators are unchanged.
+See the [SDK changelog](changelog.md).
+
 ## Shared contracts between plugins
 
 Static `[abi]` requirements are owned by the host and retain the same major/minor

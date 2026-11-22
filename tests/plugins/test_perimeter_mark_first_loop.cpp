@@ -10,6 +10,8 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionRole.hpp"
@@ -108,32 +110,23 @@ ExtrusionEntity loop_entity(ExtrusionLoopRole role, int16_t shell_idx, Extrusion
     return loop;
 }
 
-perimeter_generation_module_instance mark_first_loop_module(Print &print)
+void run_mark_first_loop_module(perimeter_node &root, Print &print)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
     Plugin *plugin = orchestrator.get_plugin(MARK_FIRST_LOOP);
     REQUIRE(plugin != nullptr);
-
-    plugin_host_context host_context =
-        orchestrator.prepare_plugin_host_context(PERIMETER_GENERATION_MODULE, plugin, &print);
-    plugin_run_context run_context =
-        orchestrator.prepare_plugin_run_context(PERIMETER_GENERATION_MODULE, plugin, &host_context);
-    run_ctx_perimeter_generation_module payload = {};
-    run_context.data = &payload;
-    plugin->setup(run_context, 1);
-    plugin->setup_run(run_context);
-    plugin->run(run_context);
-    REQUIRE(payload.module.vt != nullptr);
-    return payload.module;
-}
-
-void run_mark_first_loop_module(perimeter_node &root, Print &print)
-{
-    perimeter_generation_module_instance module = mark_first_loop_module(print);
+    REQUIRE_FALSE(plugin->has_legacy_lifecycle());
+    const raw_perimeter_generation_module_interface *module = plugin->perimeter_module_interface();
+    REQUIRE(module != nullptr);
+    REQUIRE(module->start == nullptr);
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
+    PluginExecution execution(orchestrator, *plugin, print, PERIMETER_GENERATION_MODULE,
+                              *orchestrator.find_run_context(&print));
     perimeter_generation_context context = {};
     context.root = &root;
-    REQUIRE(module.vt->end != nullptr);
-    module.vt->end(module.ctx, nullptr, &context);
+    REQUIRE(module->end != nullptr);
+    module->end(module->header.ctx, nullptr, execution.handle(), &context);
+    REQUIRE_FALSE(execution.stopped());
 }
 
 }

@@ -39,6 +39,13 @@ namespace slic3r_api { namespace Perimeter { namespace SeparateHoleContourPlugin
 
 namespace {
 
+// Read settings and return owned tree state that counts hole and contour shells.
+void *module_start(void *, const plugin_call_context *, perimeter_generation_context *);
+// Select generated loops and rebuild child areas for the remaining shell counts.
+void module_after(void *, void *, const plugin_call_context *, perimeter_generation_context *, perimeter_node *);
+// Release the state returned by start.
+void module_end(void *, void *, const plugin_call_context *, perimeter_generation_context *);
+
 const char *k_separate_hole_contour_id = "perimeter.module.separate_hole_contour";
 const char *k_no_dependencies[] = { nullptr };
 const raw_used_config_key k_used_config_keys[] = {
@@ -188,7 +195,7 @@ bool extrusion_is_perimeter_loop_candidate(const ExtrusionEntity &entity)
 
 size_t erase_perimeter_class(MutableExtrusionEntity extrusions,
                              bool erase_holes,
-                             const plugin_run_context *run_ctx)
+                             PluginCall run_ctx)
 {
     // Iterate backwards because remove_child() shifts later indexes.
     size_t erased_count = 0;
@@ -223,7 +230,7 @@ c_flow external_perimeter_flow(const PerimeterGenerationContextView &context)
 void append_closed_entity_polygons(storage_handle *storage,
                                    StoredPolygonCollection &polygons,
                                    const ExtrusionEntity &entity,
-                                   const plugin_run_context *run_ctx)
+                                   PluginCall run_ctx)
 {
     assert(storage != nullptr);
     throw_if_cancelled(run_ctx);
@@ -263,7 +270,7 @@ StoredExPolygonCollection collection_from_expolygon(storage_handle *storage,
 StoredExPolygonCollection offset_collection(storage_handle *storage,
                                             const ExPolygonCollection &subject,
                                             double delta,
-                                            const plugin_run_context *run_ctx)
+                                            PluginCall run_ctx)
 {
     assert(storage != nullptr);
     if (subject.empty())
@@ -280,7 +287,7 @@ StoredExPolygonCollection offset2_collection(storage_handle *storage,
                                              const ExPolygonCollection &subject,
                                              double delta1,
                                              double delta2,
-                                             const plugin_run_context *run_ctx)
+                                             PluginCall run_ctx)
 {
     assert(storage != nullptr);
     if (subject.empty())
@@ -296,7 +303,7 @@ StoredExPolygonCollection offset2_collection(storage_handle *storage,
 StoredExPolygonCollection diff_collection(storage_handle *storage,
                                           const ExPolygonCollection &subject,
                                           const ExPolygonCollection &clip_area,
-                                          const plugin_run_context *run_ctx)
+                                          PluginCall run_ctx)
 {
     assert(storage != nullptr);
     if (subject.empty())
@@ -315,7 +322,7 @@ StoredExPolygonCollection extrusion_coverage_area(storage_handle *storage,
                                                   const ExtrusionEntity &extrusions,
                                                   double radius,
                                                   double cleanup_distance,
-                                                  const plugin_run_context *run_ctx)
+                                                  PluginCall run_ctx)
 {
     assert(storage != nullptr);
     assert(radius >= 0.);
@@ -348,7 +355,7 @@ StoredExPolygonCollection build_child_areas(storage_handle *storage,
                                             const PerimeterNodeView &parent,
                                             const ExPolygonCollection &kept_extrusion_area,
                                             double cleanup_distance,
-                                            const plugin_run_context *run_ctx)
+                                            PluginCall run_ctx)
 {
     assert(storage != nullptr);
 
@@ -369,7 +376,7 @@ StoredExPolygonCollection build_fill_areas(storage_handle *storage,
                                            const PerimeterNodeView &parent,
                                            const ExPolygonCollection &kept_extrusion_area,
                                            double cleanup_distance,
-                                           const plugin_run_context *run_ctx)
+                                           PluginCall run_ctx)
 {
     assert(storage != nullptr);
 
@@ -389,7 +396,7 @@ StoredExPolygonCollection build_fill_areas(storage_handle *storage,
 void store_for_children(ModuleState &state,
                         const PerimeterNodeView &parent,
                         const HoleContourCount &data,
-                        const plugin_run_context *run_ctx)
+                        PluginCall run_ctx)
 {
     // After a rebuild, old child handles are invalid. Take a fresh snapshot and
     // associate the branch counters with the newly created children.
@@ -435,18 +442,18 @@ EraseDecision erase_decision_for_node(const PerimeterNodeView &node,
     return decision;
 }
 
-void *module_start(void *, perimeter_generation_context *context)
+void *module_start(void *, const plugin_call_context *call, perimeter_generation_context *context)
 {
     // Always allocate the per-run state here, even for no-op cases. The host
     // will later call end(), and end() can then use the same simple delete path
     // for active and inactive runs.
-    const plugin_run_context *run_ctx = context != nullptr ? context->run_ctx : nullptr;
+    const PluginCall run_ctx(call);
     throw_if_cancelled(run_ctx);
     std::unique_ptr<ModuleState> state(new ModuleState());
     if (context == nullptr || context->root == nullptr)
         return state.release();
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     if (context_view.island().region_count() == 0)
         return state.release();
 
@@ -495,15 +502,16 @@ void *module_start(void *, perimeter_generation_context *context)
     return state.release();
 }
 
-void module_after(void *, void *user_context, perimeter_generation_context *context, perimeter_node *node)
+void module_after(void *, void *user_context, const plugin_call_context *call,
+                  perimeter_generation_context *context, perimeter_node *node)
 {
     ModuleState *state = static_cast<ModuleState *>(user_context);
-    const plugin_run_context *run_ctx = context != nullptr ? context->run_ctx : nullptr;
+    const PluginCall run_ctx(call);
     throw_if_cancelled(run_ctx);
     if (context == nullptr || node == nullptr || state == nullptr)
         return;
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     if (context_view.island().region_count() == 0)
         return;
 
@@ -588,20 +596,9 @@ void module_after(void *, void *user_context, perimeter_generation_context *cont
     state->set(node, data);
 }
 
-void module_end(void *, void *user_context, perimeter_generation_context *)
+void module_end(void *, void *user_context, const plugin_call_context *, perimeter_generation_context *)
 {
     delete static_cast<ModuleState *>(user_context);
-}
-
-const perimeter_generation_module_vtable &module_vtable()
-{
-    static const perimeter_generation_module_vtable vt = {
-        &module_start,
-        nullptr,
-        &module_after,
-        &module_end
-    };
-    return vt;
 }
 
 } // namespace
@@ -676,20 +673,9 @@ void SeparateHoleContour::inilialize_impl(storage_handle *) const
     add_separate_hole_contour_gui_rules(m_orchestrator);
 }
 
-const char *SeparateHoleContour::progress_message_format_impl() const noexcept
+raw_perimeter_generation_module_interface Hooks::table(void *ctx) noexcept
 {
-    return "Separate hole/contour perimeters: %u / %u";
-}
-
-void SeparateHoleContour::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    run_ctx_perimeter_generation_module *ctx = plugin_ctx_as_perimeter_generation_module(run_ctx);
-    if (ctx == nullptr)
-        return;
-
-    ctx->module.ctx = const_cast<SeparateHoleContour *>(this);
-    ctx->module.vt = &module_vtable();
+    return PerimeterModuleHooks<module_start, nullptr, module_after, module_end>::table(ctx);
 }
 
 void register_separate_hole_contour_plugin(orchestrator_handle *orch)

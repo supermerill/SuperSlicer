@@ -3,6 +3,8 @@
 #include <catch2/catch.hpp>
 
 #include "plugin_test_helpers.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
@@ -281,7 +283,7 @@ PerimeterRunCapture run_active_perimeter_plugins(Print &print, LayerSliceIsland 
 {
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepGeneratePerimeter::clear(print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, print);
+    Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, print);
     return capture_perimeter_outputs(island);
 }
 
@@ -508,24 +510,12 @@ void require_same_union(const ExPolygons &actual, const ExPolygons &expected)
     REQUIRE(area_sum(diff_ex(expected_union, actual_union)) <= area_tolerance());
 }
 
-perimeter_generation_module_instance create_module_instance(const char *plugin_id,
-                                                            Print &print,
-                                                            plugin_run_context &run_context,
-                                                            plugin_host_context &host_context,
-                                                            run_ctx_perimeter_generation_module &payload)
+const raw_perimeter_generation_module_interface &test_module_table(Plugin *plugin)
 {
-    Orchestrator &orchestrator = Orchestrator::instance();
-    Plugin *plugin = orchestrator.get_plugin(plugin_id);
     REQUIRE(plugin != nullptr);
-    host_context = orchestrator.prepare_plugin_host_context(PERIMETER_GENERATION_MODULE, plugin, &print);
-    run_context = orchestrator.prepare_plugin_run_context(PERIMETER_GENERATION_MODULE, plugin, &host_context);
-    payload = {};
-    run_context.data = &payload;
-    plugin->setup(run_context, 1);
-    plugin->setup_run(run_context);
-    plugin->run(run_context);
-    REQUIRE(payload.module.vt != nullptr);
-    return payload.module;
+    const raw_perimeter_generation_module_interface *table = plugin->perimeter_module_interface();
+    REQUIRE(table != nullptr);
+    return *table;
 }
 
 } // namespace
@@ -706,7 +696,7 @@ PerimeterCancellationCapture run_perimeter_cancellation_case(
 
     PerimeterCancellationCapture capture;
     try {
-        Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+        Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     } catch (const slic3r_api::PluginCancelled &) {
         capture.plugin_cancelled = true;
     } catch (const CanceledException &) {
@@ -720,7 +710,7 @@ PerimeterCancellationCapture run_perimeter_cancellation_case(
     }
     for (const Orchestrator::PluginMessage &message : orchestrator.consume_plugin_messages())
         if (message.level == Orchestrator::PluginMessageLevel::Error)
-            capture.error_messages.push_back(message.message);
+            capture.error_messages.push_back({message.message, message.plugin_id, message.step});
     orchestrator.reset_plugin_cancel();
 
     for (const LayerRegionIsland &region_island : island.regions_islands())
@@ -758,7 +748,7 @@ PerimeterRunCapture run_perimeter_and_post_case(
     {
         ScopedActivePlugins active_scope(perimeter_plugins);
         Steps::StepGeneratePerimeter::clear(prepared.print);
-        Steps::StepGeneratePerimeter::run_step(Orchestrator::instance(), prepared.print);
+        Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, Orchestrator::instance(), prepared.print);
     }
 
     {
@@ -791,7 +781,7 @@ PerimeterRunCapture run_perimeter_and_post_case_with_regions(
     {
         ScopedActivePlugins active_scope(perimeter_plugins);
         Steps::StepGeneratePerimeter::clear(prepared.print);
-        Steps::StepGeneratePerimeter::run_step(Orchestrator::instance(), prepared.print);
+        Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, Orchestrator::instance(), prepared.print);
     }
 
     {
@@ -822,7 +812,7 @@ std::vector<PerimeterRegionIslandCapture> run_perimeter_region_islands_case(
 
     ScopedActivePlugins active_scope(active_plugins);
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(Orchestrator::instance(), prepared.print);
+    Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, Orchestrator::instance(), prepared.print);
 
     std::vector<PerimeterRegionIslandCapture> out;
     for (const LayerRegionIsland &region_island : layer.island(0).regions_islands())
@@ -868,7 +858,7 @@ PerimeterRunCapture run_perimeter_and_post_case_with_lower_area(
     {
         ScopedActivePlugins active_scope(perimeter_plugins);
         Steps::StepGeneratePerimeter::clear(prepared.print);
-        Steps::StepGeneratePerimeter::run_step(Orchestrator::instance(), prepared.print);
+        Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, Orchestrator::instance(), prepared.print);
     }
 
     {
@@ -900,7 +890,7 @@ PerimeterRunCapture run_perimeter_and_post_case_with_generic_facet_painting(
     {
         ScopedActivePlugins active_scope(perimeter_plugins);
         Steps::StepGeneratePerimeter::clear(prepared.print);
-        Steps::StepGeneratePerimeter::run_step(Orchestrator::instance(), prepared.print);
+        Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, Orchestrator::instance(), prepared.print);
     }
 
     {
@@ -928,7 +918,7 @@ PerimeterMultiIslandRunCapture run_perimeter_multi_island_case(
     ScopedActivePlugins active_scope(active_plugins);
     Orchestrator &orchestrator = Orchestrator::instance();
         Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
 
     PerimeterMultiIslandRunCapture out;
     out.islands.reserve(layer.islands().size());
@@ -1134,14 +1124,14 @@ size_t run_remove_gap_fill_module(const DynamicPrintConfig &config,
     root.c_node.perimeter_needed = 1;
     root.refresh_c_node();
 
-    plugin_host_context host_context = {};
-    plugin_run_context run_context = {};
-    run_ctx_perimeter_generation_module payload = {};
-    perimeter_generation_module_instance module =
-        create_module_instance(REMOVE_GAP_FILL_ON_OVERHANGS, prepared.print, run_context, host_context, payload);
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin(REMOVE_GAP_FILL_ON_OVERHANGS);
+    const raw_perimeter_generation_module_interface &module = test_module_table(plugin);
+    const Plugins::ScopedPrintRun scope(host, prepared.print);
+    PluginExecution execution(host, *plugin, prepared.print, PERIMETER_GENERATION_MODULE,
+                              *host.find_run_context(&prepared.print));
 
     perimeter_generation_context context = {};
-    context.run_ctx = &run_context;
     context.print = reinterpret_cast<const print_handle *>(&prepared.print);
     context.object = reinterpret_cast<const object_handle *>(&object);
     context.layer = reinterpret_cast<const layer_handle *>(&layer);
@@ -1150,19 +1140,26 @@ size_t run_remove_gap_fill_module(const DynamicPrintConfig &config,
     context.generator_context = &root;
     context.split_node = &test_split_node;
 
-    REQUIRE(module.vt->start != nullptr);
-    REQUIRE(module.vt->after != nullptr);
-    REQUIRE(module.vt->end != nullptr);
-    void *module_context = module.vt->start(module.ctx, &context);
-    if (cancel_before_after)
-        Orchestrator::instance().request_plugin_cancel();
-    try {
-        module.vt->after(module.ctx, module_context, &context, &root.c_node);
-    } catch (...) {
-        module.vt->end(module.ctx, module_context, &context);
-        throw;
+    REQUIRE(module.start != nullptr);
+    REQUIRE(module.after != nullptr);
+    REQUIRE(module.end != nullptr);
+    void *module_context = module.start(module.header.ctx, execution.handle(), &context);
+    Points original_points;
+    if (cancel_before_after) {
+        root.extrusions.collect_points(original_points);
+        execution.request_stop();
     }
-    module.vt->end(module.ctx, module_context, &context);
+    module.after(module.header.ctx, module_context, execution.handle(), &context, &root.c_node);
+    module.end(module.header.ctx, module_context, execution.handle(), &context);
+    REQUIRE_FALSE(execution.failed());
+    if (cancel_before_after) {
+        REQUIRE(execution.stopped());
+        REQUIRE(count_leaf_extrusions(root.extrusions) == 1);
+        REQUIRE(extrusion_length(root.extrusions) == extrusion_length(open_gap_fill_path()));
+        Points remaining_points;
+        root.extrusions.collect_points(remaining_points);
+        REQUIRE(remaining_points == original_points);
+    }
     if (length_out != nullptr)
         *length_out = extrusion_length(root.extrusions);
     return count_leaf_extrusions(root.extrusions);
@@ -1201,14 +1198,14 @@ SeparateHoleContourDirectResult run_separate_hole_contour_module_direct(
         root.extrusions.append(closed_perimeter_path(-5., -5., 5., 5.));
     root.refresh_c_node();
 
-    plugin_host_context host_context = {};
-    plugin_run_context run_context = {};
-    run_ctx_perimeter_generation_module payload = {};
-    perimeter_generation_module_instance module =
-        create_module_instance(SEPARATE_HOLE_CONTOUR, prepared.print, run_context, host_context, payload);
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin(SEPARATE_HOLE_CONTOUR);
+    const raw_perimeter_generation_module_interface &module = test_module_table(plugin);
+    const Plugins::ScopedPrintRun scope(host, prepared.print);
+    PluginExecution execution(host, *plugin, prepared.print, PERIMETER_GENERATION_MODULE,
+                              *host.find_run_context(&prepared.print));
 
     perimeter_generation_context context = {};
-    context.run_ctx = &run_context;
     context.print = reinterpret_cast<const print_handle *>(&prepared.print);
     context.object = reinterpret_cast<const object_handle *>(&object);
     context.layer = reinterpret_cast<const layer_handle *>(&layer);
@@ -1217,12 +1214,13 @@ SeparateHoleContourDirectResult run_separate_hole_contour_module_direct(
     context.generator_context = &root;
     context.split_node = &test_split_node;
 
-    REQUIRE(module.vt->start != nullptr);
-    REQUIRE(module.vt->after != nullptr);
-    REQUIRE(module.vt->end != nullptr);
-    void *module_context = module.vt->start(module.ctx, &context);
-    module.vt->after(module.ctx, module_context, &context, &root.c_node);
-    module.vt->end(module.ctx, module_context, &context);
+    REQUIRE(module.start != nullptr);
+    REQUIRE(module.after != nullptr);
+    REQUIRE(module.end != nullptr);
+    void *module_context = module.start(module.header.ctx, execution.handle(), &context);
+    module.after(module.header.ctx, module_context, execution.handle(), &context, &root.c_node);
+    module.end(module.header.ctx, module_context, execution.handle(), &context);
+    REQUIRE_FALSE(execution.stopped());
 
     SeparateHoleContourDirectResult result;
     result.total = count_leaf_extrusions(root.extrusions);

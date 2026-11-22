@@ -21,7 +21,7 @@ only_one_perimeter_first_layer and defines it, with its activation rule, in the
 #ifndef plugins_perimeter_onlyoneperimeterfirstlayer_hpp_
 #define plugins_perimeter_onlyoneperimeterfirstlayer_hpp_
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PerimeterStepViews.hpp"
 
 namespace slic3r_api { namespace Perimeter { namespace OnlyOnePerimeterFirstLayerPlugin {
 
@@ -31,13 +31,19 @@ namespace slic3r_api { namespace Perimeter { namespace OnlyOnePerimeterFirstLaye
 // exists. Evaluating RegionSettings at that point splits only the parts of an
 // island where a region or modifier enables the setting, instead of limiting
 // the whole island from the start.
-class OnlyOnePerimeterFirstLayer : public PluginBase
+struct Hooks {
+    // Bind this module's first-layer hooks to its instance.
+    static raw_perimeter_generation_module_interface table(void *ctx) noexcept;
+};
+
+class OnlyOnePerimeterFirstLayer : public PerimeterModulePlugin<Hooks>
 {
 public:
     static OnlyOnePerimeterFirstLayer &instance(orchestrator_handle *orch);
 
 private:
-    OnlyOnePerimeterFirstLayer(orchestrator_handle *orch) : PluginBase(orch) {}
+    // Construct the registered module and its table.
+    OnlyOnePerimeterFirstLayer(orchestrator_handle *orch) : PerimeterModulePlugin(orch) {}
 
     const char *id_impl() const noexcept override;
     slicing_step_t step_impl() const noexcept override;
@@ -46,8 +52,6 @@ private:
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *) const override;
-    const char *progress_message_format_impl() const noexcept override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
 };
 
 void register_only_one_perimeter_first_layer_plugin(orchestrator_handle *orch);

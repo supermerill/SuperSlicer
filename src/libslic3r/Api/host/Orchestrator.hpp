@@ -128,6 +128,8 @@ struct plugin_host_context
     // Generic executions point this at invocation-local state so a reported
     // plugin error can be distinguished from an unrelated cancellation.
     std::atomic_bool *execution_error = nullptr;
+    // When supplied, only the first error from the generator or its modules may be reported.
+    std::atomic_bool *first_error = nullptr;
     // Normal pipeline failures cancel dependent work. Independent detection
     // probes set this false so one malformed candidate cannot suppress the
     // remaining candidates.

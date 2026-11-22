@@ -179,7 +179,7 @@ void run_surface_splitter_pipeline(Print &print)
     Orchestrator &orchestrator = Orchestrator::instance();
 
     Steps::StepGeneratePerimeter::clear(print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, print);
     Steps::StepSurfaceGeneration::clear(print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, print);
 

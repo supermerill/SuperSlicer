@@ -71,6 +71,13 @@ namespace slic3r_api { namespace Perimeter { namespace ExtraPerimeterBelowAreaPl
 
 namespace {
 
+// Read the island's area thresholds into owned tree state; failures release it.
+void *module_start(void *, const plugin_call_context *, perimeter_generation_context *);
+// Extend child areas below their region threshold.
+void module_after(void *, void *, const plugin_call_context *, perimeter_generation_context *, perimeter_node *);
+// Release the state returned by start.
+void module_end(void *, void *, const plugin_call_context *, perimeter_generation_context *);
+
 const char *k_extra_perimeter_below_area_id = "perimeter.module.extra_perimeter_below_area";
 const char *k_no_dependencies[] = { nullptr };
 const raw_used_config_key k_used_config_keys[] = {
@@ -182,7 +189,8 @@ private:
     std::set<const perimeter_node *> seen_nodes;
 };
 
-void module_after(void *, void *user_context, perimeter_generation_context *context, perimeter_node *node)
+void module_after(void *, void *user_context, const plugin_call_context *call,
+                  perimeter_generation_context *context, perimeter_node *node)
 {
     // This module acts in after(), not before(), because it needs the generator
     // to create child areas first. Those children are what we test against the
@@ -194,7 +202,7 @@ void module_after(void *, void *user_context, perimeter_generation_context *cont
     if (context == nullptr || node == nullptr || state == nullptr)
         return;
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     const uint32_t region_count = context_view.island().region_count();
     assert(region_count > 0);
     if (region_count == 0)
@@ -264,42 +272,31 @@ void module_after(void *, void *user_context, perimeter_generation_context *cont
     }
 }
 
-void *module_start(void *, perimeter_generation_context *context)
+void *module_start(void *, const plugin_call_context *call, perimeter_generation_context *context)
 {
     // One state object per perimeter tree. It is intentionally not stored on the
     // plugin singleton, because multiple objects/layers may be processed in
     // parallel and node pointers are only meaningful inside one tree.
-    ModuleState *state = new ModuleState();
+    std::unique_ptr<ModuleState> state = std::make_unique<ModuleState>();
     assert(context != nullptr);
     if (context == nullptr)
-        return state;
+        return state.release();
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     const uint32_t region_count = context_view.island().region_count();
     assert(region_count > 0);
     if (region_count > 0)
         state->initialize_region_settings(context_view);
-    return state;
+    return state.release();
 }
 
-void module_end(void *, void *user_context, perimeter_generation_context *)
+void module_end(void *, void *user_context, const plugin_call_context *, perimeter_generation_context *)
 {
     // The host guarantees that end() is called for every successful start().
     assert(user_context != nullptr);
     if (user_context == nullptr)
         return;
     delete static_cast<ModuleState *>(user_context);
-}
-
-const perimeter_generation_module_vtable &module_vtable()
-{
-    static const perimeter_generation_module_vtable vt = {
-        &module_start,
-        nullptr,
-        &module_after,
-        &module_end
-    };
-    return vt;
 }
 
 } // namespace
@@ -360,20 +357,9 @@ void ExtraPerimeterBelowArea::inilialize_impl(storage_handle *) const
     add_extra_perimeter_below_area_gui_rules(m_orchestrator);
 }
 
-const char *ExtraPerimeterBelowArea::progress_message_format_impl() const noexcept
+raw_perimeter_generation_module_interface Hooks::table(void *ctx) noexcept
 {
-    return "Extra perimeter below area: %u / %u";
-}
-
-void ExtraPerimeterBelowArea::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    run_ctx_perimeter_generation_module *ctx = plugin_ctx_as_perimeter_generation_module(run_ctx);
-    if (ctx == nullptr)
-        return;
-
-    ctx->module.ctx = const_cast<ExtraPerimeterBelowArea *>(this);
-    ctx->module.vt = &module_vtable();
+    return PerimeterModuleHooks<module_start, nullptr, module_after, module_end>::table(ctx);
 }
 
 void register_extra_perimeter_below_area_plugin(orchestrator_handle *orch)

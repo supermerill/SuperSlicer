@@ -21,6 +21,8 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
 #include "libslic3r/Api/plugin/cpp/DeferredCallbackException.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
@@ -42,9 +44,10 @@ This module runs perimeter plugins and publishes their extrusion trees and remai
 Orchestrator is the plugin manager; StepSelectorTraits.hpp defines the selector metadata registered here.
 Plugins read sliced islands and region settings. The host stores perimeter extrusion
 trees and remaining infill areas on those islands. Islands run in sequence.
-No callback exception escapes through C. Stop requests pass the owning Print
-to Orchestrator. A registered execution uses its own stop flag; an unregistered
-Print uses the shared flag.
+No callback exception escapes through C. The selected modules are borrowed
+for one step run. Each owns temporary storage via its execution; module hooks
+and the generator share the Print's stop state, and only the first error is
+reported. A module's own tree state is opened and closed around each traversal.
 
 Operation notes:
 - Orchestrator::register_builtin_step_selector
@@ -53,6 +56,7 @@ Operation notes:
 Representative direct calls (branches are not a timeline):
 
     run_step()
+        |-- create_perimeter_generation_modules() [select cached hooks; allocate execution storage]
         |-- count_layer_islands()
         |-- plugin->setup()
         `-- run_generator_for_island()
@@ -144,8 +148,8 @@ namespace {
                        |   |   |-- use the island slice or the supplied root area
                        |   |   |-- resolve regions; create/reuse their LayerRegionIsland
                        |   |   |-- build PerimeterTree with the requested perimeter count
-                       |   |   |-- create_perimeter_generation_modules()
-                       |   |   |   `-- module setup/setup_run/run exposes each module vtable
+                       |   |   |-- borrow the module executions created once by run_step()
+                       |   |   |   `-- each has a cached table and separate storage on the same Print run
                        |   |   |-- call_module_start() once for this region group
                        |   |   |-- depth-first traversal of pending tree nodes
                        |   |   |   |-- skip nodes that need no further perimeter
@@ -272,8 +276,18 @@ struct PerimeterTree
     }
 };
 
+struct PerimeterModuleExecution
+{
+    const raw_perimeter_generation_module_interface *table;
+    std::unique_ptr<PluginExecution> execution;
+};
+
 struct PerimeterRunContext
 {
+    // Borrow the selected module executions, which outlive this island.
+    explicit PerimeterRunContext(const std::vector<PerimeterModuleExecution> &modules) noexcept
+        : modules(modules) {}
+
     // Per-island host context carried through the C callbacks. The perimeter
     // generator plugin receives only the public payload, while callbacks need
     // access to the host tree, selected generator run context, and final output
@@ -289,11 +303,8 @@ struct PerimeterRunContext
     ExPolygons infill_free_areas;
     ExPolygons perimeter_slices;
 
-    // Module host contexts must outlive the module run contexts prepared from
-    // them. Store them on the island run context instead of on the stack inside
-    // create_perimeter_generation_modules().
-    std::vector<plugin_host_context> module_host_contexts;
-    std::vector<std::unique_ptr<std::atomic_bool>> module_execution_errors;
+    const std::vector<PerimeterModuleExecution> &modules;
+    PluginExecution *active_module = nullptr;
 
     // A perimeter generator is expected to call run_region_group(). If it does
     // not, there is nothing safe to publish for this island.
@@ -313,27 +324,56 @@ struct PerimeterRunContext
 
 struct PerimeterModuleRun
 {
-    // The module instance is provided by a PERIMETER_GENERATION_MODULE plugin.
-    // start() may return a per-run user_context; the same pointer is passed to
-    // before/after/end and is owned by the module.
-    perimeter_generation_module_instance module = {};
-    plugin_run_context run_context = {};
+    const PerimeterModuleExecution *module = nullptr;
     void *user_context = nullptr;
     bool started = false;
 };
+
+// Check for a failed callback or a stopped Print before another hook or publication.
+bool has_deferred_stop(const PerimeterRunContext &run);
+// Keep the first exception and report through the borrowed context of the active caller.
+void defer_current_perimeter_exception(PerimeterRunContext &run,
+                                       const plugin_run_context *report_context) noexcept;
+// Create one execution for each selected module; borrow its cached table and the Print run.
+// Allocation failures propagate before running any generator or module.
+std::vector<PerimeterModuleExecution> create_perimeter_generation_modules(
+    Orchestrator &host, Print &print, Orchestrator::RunContext &run, std::atomic_bool &first_error);
+// Open module states in priority order and stop opening states after a failure or cancellation.
+void call_module_start(std::vector<PerimeterModuleRun> &modules,
+                       perimeter_generation_context &context, PerimeterRunContext &run) noexcept;
+// Apply the open modules' before hooks to the borrowed node until the run stops.
+void call_module_before(const std::vector<PerimeterModuleRun> &modules,
+                        perimeter_generation_context &context, perimeter_node &node, PerimeterRunContext &run) noexcept;
+// Apply the open modules' after hooks to the borrowed node until the run stops.
+void call_module_after(const std::vector<PerimeterModuleRun> &modules,
+                       perimeter_generation_context &context, perimeter_node &node, PerimeterRunContext &run) noexcept;
+// Finish every open module state, even after failure, before the host destroys the tree.
+void call_module_end_noexcept(std::vector<PerimeterModuleRun> &modules,
+                              perimeter_generation_context &context, PerimeterRunContext &run) noexcept;
+// Run the legacy generator for this island with the step's borrowed module executions;
+// publish fill data only after success and propagate failures after the generator returns.
+bool run_generator_for_island(Orchestrator &orchestrator, Plugin &plugin, Print &print, PrintObject &object,
+                              Layer &layer, LayerSliceIsland &island, plugin_host_context &host_context,
+                              std::atomic_bool &execution_error, const std::vector<PerimeterModuleExecution> &modules);
 
 thread_local PerimeterRunContext *g_active_perimeter_run = nullptr;
 
 bool has_deferred_stop(const PerimeterRunContext &run)
 {
-    return run.deferred_exception.captured();
+    const plugin_run_context &generator = *run.generator_run_context;
+    return run.deferred_exception.captured() ||
+        (generator.is_cancelled != nullptr && generator.is_cancelled(generator.host_context));
 }
 
 void defer_current_perimeter_exception(PerimeterRunContext &run,
                                        const plugin_run_context *report_context) noexcept
 {
-    // Cleanup callbacks may fail after the primary operation already stopped.
-    // Only the first exception selects the outcome and triggers side effects.
+    // A C report may have won before an exception reaches the host.
+    const plugin_host_context *host_context = run.generator_run_context != nullptr ?
+        run.generator_run_context->host_context : nullptr;
+    const std::atomic_bool *first_error = host_context != nullptr ? host_context->first_error : nullptr;
+    if (first_error != nullptr && first_error->load(std::memory_order_relaxed))
+        return;
     if (!run.deferred_exception.capture_current())
         return;
 
@@ -352,14 +392,20 @@ void defer_current_perimeter_exception(PerimeterRunContext &run,
             run.orchestrator->request_plugin_cancel(run.print);
     } catch (const std::exception &error) {
         try {
-            slic3r_api::report_error(report_context, error.what());
+            if (run.active_module != nullptr)
+                run.active_module->report_error(error.what());
+            else
+                slic3r_api::report_error(report_context, error.what());
         } catch (...) {
             // Reporting is best-effort. The retained exception still prevents
             // result publication and supplies a fallback failure below.
         }
     } catch (...) {
         try {
-            slic3r_api::report_error(report_context, "Unknown C++ exception in perimeter callback");
+            if (run.active_module != nullptr)
+                run.active_module->report_error("Unknown C++ exception in perimeter callback");
+            else
+                slic3r_api::report_error(report_context, "Unknown C++ exception in perimeter callback");
         } catch (...) {
             // See the ordinary exception branch above.
         }
@@ -830,6 +876,23 @@ perimeter_generation_context make_generation_context(plugin_run_context *run_con
     return context;
 }
 
+// Attribute failures inside a hook, including host geometry callbacks, to its module.
+template<class Hook>
+void invoke_module(const PerimeterModuleExecution &module, PerimeterRunContext &run,
+                   Hook hook) noexcept
+{
+    const bool stopped_before_hook = has_deferred_stop(run);
+    PluginExecution *previous = std::exchange(run.active_module, module.execution.get());
+    try {
+        const Orchestrator::RunScope scope = module.execution->bind_run();
+        hook(*module.table, module.execution->handle());
+    } catch (...) {
+        if (!stopped_before_hook)
+            defer_current_perimeter_exception(run, run.generator_run_context);
+    }
+    run.active_module = previous;
+}
+
 void call_module_start(std::vector<PerimeterModuleRun> &modules,
                        perimeter_generation_context &context,
                        PerimeterRunContext &run) noexcept
@@ -837,21 +900,23 @@ void call_module_start(std::vector<PerimeterModuleRun> &modules,
     // start() is called once per region group. Modules use it to build caches
     // derived from the island, regions, or settings, and end() receives the
     // returned pointer for cleanup.
-    for (PerimeterModuleRun &module_run : modules) {
+    for (size_t i = 0; i < modules.size(); ++i) {
         if (has_deferred_stop(run))
             return;
-        if (module_run.module.vt == nullptr || module_run.module.vt->start == nullptr) {
+        PerimeterModuleRun &module_run = modules[i];
+        module_run.module = &run.modules[i];
+        if (module_run.module->table->start == nullptr) {
             module_run.started = true;
             continue;
         }
 
-        try {
-            module_run.user_context = module_run.module.vt->start(module_run.module.ctx, &context);
-            module_run.started = true;
-        } catch (...) {
-            defer_current_perimeter_exception(run, &module_run.run_context);
-            return;
-        }
+        invoke_module(*module_run.module, run, [&](const raw_perimeter_generation_module_interface &table,
+                                                       const plugin_call_context *call) {
+            module_run.user_context = table.start(table.header.ctx, call, &context);
+            // A failed start with no state has nothing to release. A successful
+            // stateless start still receives an end call.
+            module_run.started = module_run.user_context != nullptr || !has_deferred_stop(run);
+        });
     }
 }
 
@@ -866,14 +931,12 @@ void call_module_before(const std::vector<PerimeterModuleRun> &modules,
     for (const PerimeterModuleRun &module_run : modules) {
         if (has_deferred_stop(run))
             return;
-        if (!module_run.started || module_run.module.vt == nullptr || module_run.module.vt->before == nullptr)
+        if (!module_run.started || module_run.module->table->before == nullptr)
             continue;
-        try {
-            module_run.module.vt->before(module_run.module.ctx, module_run.user_context, &context, &node);
-        } catch (...) {
-            defer_current_perimeter_exception(run, &module_run.run_context);
-            return;
-        }
+        invoke_module(*module_run.module, run, [&](const raw_perimeter_generation_module_interface &table,
+                                                       const plugin_call_context *call) {
+            table.before(table.header.ctx, module_run.user_context, call, &context, &node);
+        });
     }
 }
 
@@ -888,21 +951,18 @@ void call_module_after(const std::vector<PerimeterModuleRun> &modules,
     for (const PerimeterModuleRun &module_run : modules) {
         if (has_deferred_stop(run))
             return;
-        if (!module_run.started || module_run.module.vt == nullptr || module_run.module.vt->after == nullptr)
+        if (!module_run.started || module_run.module->table->after == nullptr)
             continue;
-        try {
-            module_run.module.vt->after(module_run.module.ctx, module_run.user_context, &context, &node);
-        } catch (...) {
-            defer_current_perimeter_exception(run, &module_run.run_context);
-            return;
-        }
+        invoke_module(*module_run.module, run, [&](const raw_perimeter_generation_module_interface &table,
+                                                       const plugin_call_context *call) {
+            table.after(table.header.ctx, module_run.user_context, call, &context, &node);
+        });
     }
 }
 
 void call_module_end_noexcept(std::vector<PerimeterModuleRun> &modules,
                               perimeter_generation_context &context,
-                              PerimeterRunContext &run,
-                              const bool record_failures) noexcept
+                              PerimeterRunContext &run) noexcept
 {
     // Always pair a successful start() with end(). The module owns any
     // user_context allocation and must release it here before the region group
@@ -916,112 +976,31 @@ void call_module_end_noexcept(std::vector<PerimeterModuleRun> &modules,
         module_run.started = false;
         void *user_context = module_run.user_context;
         module_run.user_context = nullptr;
-        if (module_run.module.vt == nullptr || module_run.module.vt->end == nullptr)
+        if (module_run.module->table->end == nullptr)
             continue;
 
-        try {
-            module_run.module.vt->end(module_run.module.ctx, user_context, &context);
-        } catch (...) {
-            if (record_failures)
-                defer_current_perimeter_exception(run, &module_run.run_context);
-        }
+        invoke_module(*module_run.module, run,
+                      [&](const raw_perimeter_generation_module_interface &table, const plugin_call_context *call) {
+            table.end(table.header.ctx, user_context, call, &context);
+        });
     }
 }
 
-class PerimeterModuleEndGuard
+std::vector<PerimeterModuleExecution>
+create_perimeter_generation_modules(Orchestrator &host, Print &print,
+                                    Orchestrator::RunContext &run, std::atomic_bool &first_error)
 {
-public:
-    PerimeterModuleEndGuard(std::vector<PerimeterModuleRun> &modules,
-                            perimeter_generation_context &context,
-                            PerimeterRunContext &run)
-        : m_modules(&modules)
-        , m_context(&context)
-        , m_run(&run)
-        , m_uncaught_exceptions(std::uncaught_exceptions())
-    {}
-
-    ~PerimeterModuleEndGuard() noexcept
-    {
-        // The generation callback can return early on cancellation or plugin
-        // failure. A cleanup exception is secondary while another exception is
-        // unwinding, but every started module still receives end() once.
-        this->finish_impl(std::uncaught_exceptions() == m_uncaught_exceptions);
-    }
-
-    void finish() noexcept
-    {
-        this->finish_impl(true);
-    }
-
-private:
-    void finish_impl(const bool record_failures) noexcept
-    {
-        std::vector<PerimeterModuleRun> *modules = m_modules;
-        perimeter_generation_context *context = m_context;
-        PerimeterRunContext *run = m_run;
-        m_modules = nullptr;
-        m_context = nullptr;
-        m_run = nullptr;
-        if (modules != nullptr && context != nullptr && run != nullptr)
-            call_module_end_noexcept(*modules, *context, *run, record_failures);
-    }
-
-    std::vector<PerimeterModuleRun> *m_modules = nullptr;
-    perimeter_generation_context *m_context = nullptr;
-    PerimeterRunContext *m_run = nullptr;
-    int m_uncaught_exceptions = 0;
-};
-
-std::vector<PerimeterModuleRun>
-create_perimeter_generation_modules(PerimeterRunContext &run)
-{
-    // Perimeter generation modules are normal plugins that expose a secondary
-    // vtable instead of doing work directly in their run() method. This setup
-    // phase lets each plugin publish that vtable for the current print.
-    std::vector<PerimeterModuleRun> modules;
-    if (run.orchestrator == nullptr)
-        return modules;
-
-    std::vector<Plugin *> plugins = selected_or_active_plugins_for_step(*run.orchestrator,
-                                                                        PERIMETER_GENERATION_MODULE,
-                                                                        &run.print->full_print_config());
+    std::vector<PerimeterModuleExecution> modules;
+    const std::vector<Plugin *> plugins =
+        selected_or_active_plugins_for_step(host, PERIMETER_GENERATION_MODULE, &print.full_print_config());
     modules.reserve(plugins.size());
-    run.module_host_contexts.clear();
-    run.module_host_contexts.reserve(plugins.size());
-    run.module_execution_errors.clear();
-    run.module_execution_errors.reserve(plugins.size());
-
     for (Plugin *plugin : plugins) {
-        run.module_execution_errors.push_back(std::make_unique<std::atomic_bool>(false));
-        std::atomic_bool &execution_error = *run.module_execution_errors.back();
-        run.module_host_contexts.push_back(
-            Detail::prepare_guarded_plugin_host_context(
-                *run.orchestrator, PERIMETER_GENERATION_MODULE, *plugin, *run.print, execution_error));
-        plugin_host_context &host_context = run.module_host_contexts.back();
-        plugin_run_context run_context =
-            run.orchestrator->prepare_plugin_run_context(PERIMETER_GENERATION_MODULE, plugin, &host_context);
-        run_ctx_perimeter_generation_module module_context = {};
-        run_context.data = &module_context;
-
-        plugin->setup(run_context, 1);
-        Detail::throw_if_plugin_stopped(
-            *run.orchestrator, *run.print, PERIMETER_GENERATION_MODULE, *plugin, execution_error, "setup");
-        plugin->setup_run(run_context);
-        Detail::throw_if_plugin_stopped(
-            *run.orchestrator, *run.print, PERIMETER_GENERATION_MODULE, *plugin, execution_error, "setup_run");
-        plugin->run(run_context);
-        Detail::throw_if_plugin_stopped(
-            *run.orchestrator, *run.print, PERIMETER_GENERATION_MODULE, *plugin, execution_error, "run");
-
-        if (module_context.module.vt != nullptr) {
-            PerimeterModuleRun module_run;
-            module_run.module = module_context.module;
-            module_run.run_context = run_context;
-            module_run.run_context.data = nullptr;
-            modules.push_back(module_run);
-        }
+        const raw_perimeter_generation_module_interface *table = plugin->perimeter_module_interface();
+        if (table == nullptr)
+            throw std::logic_error("Selected perimeter module '" + plugin->get_id() + "' has no validated interface.");
+        modules.push_back({table, std::make_unique<PluginExecution>(
+            host, *plugin, print, PERIMETER_GENERATION_MODULE, run, &first_error)});
     }
-
     return modules;
 }
 
@@ -1085,72 +1064,65 @@ int32_t run_region_group_callback(const run_ctx_generate_perimeter *ctx,
         LayerRegionIsland &region_island =
             run.island->get_or_add_region_island(regions, perimeter_extruder_id(regions));
         PerimeterTree tree(*root_expolygon, requested_perimeter_count(regions));
-        std::vector<PerimeterModuleRun> modules = create_perimeter_generation_modules(run);
+        std::vector<PerimeterModuleRun> modules(run.modules.size());
         perimeter_generation_context generation_context =
             make_generation_context(run.generator_run_context,
                                     *ctx,
                                     reinterpret_cast<layer_region_island_handle *>(&region_island),
                                     tree);
 
-        PerimeterModuleEndGuard module_end_guard(modules, generation_context, run);
         call_module_start(modules, generation_context, run);
 
         int32_t result = 1;
-        std::vector<PerimeterTreeNode *> pending_nodes;
-        pending_nodes.push_back(&tree.root);
-        while (!pending_nodes.empty() && !has_deferred_stop(run)) {
-            // Depth-first traversal keeps memory small and naturally follows the
-            // onion-shell tree. The order of publication is reconstructed later by
-            // collect_extrusions(), so the pending stack only controls generation.
-            PerimeterTreeNode *node = pending_nodes.back();
-            pending_nodes.pop_back();
-            if (node == nullptr || !node->needs_more_perimeters())
-                continue;
+        try {
+            std::vector<PerimeterTreeNode *> pending_nodes{&tree.root};
+            while (!pending_nodes.empty() && !has_deferred_stop(run)) {
+                // Traverse depth first. Publication reconstructs the stored child order later.
+                PerimeterTreeNode *node = pending_nodes.back();
+                pending_nodes.pop_back();
+                if (node == nullptr || !node->needs_more_perimeters())
+                    continue;
 
-            if (run.print != nullptr)
-                run.print->throw_if_canceled();
+                tree.sync_c_pointers();
+                call_module_before(modules, generation_context, node->node, run);
+                if (has_deferred_stop(run)) {
+                    result = 0;
+                    break;
+                }
 
-            tree.sync_c_pointers();
-            call_module_before(modules, generation_context, node->node, run);
-            if (has_deferred_stop(run)) {
-                result = 0;
-                break;
+                node->extrusions.clear_content();
+                node->extrusions.clear_properties();
+                ExPolygons inner_areas;
+                ExPolygons inner_infill_areas;
+                // The generator returns the next depth's areas rather than mutating the host tree.
+                const int32_t ok = generate_node(generator_context, &generation_context, &node->node,
+                    reinterpret_cast<expolygon_collection_handle *>(&inner_areas),
+                    reinterpret_cast<expolygon_collection_handle *>(&inner_infill_areas));
+                if (!ok || has_deferred_stop(run)) {
+                    result = 0;
+                    break;
+                }
+                node->generated_perimeter = true;
+                create_children(*node, inner_areas, inner_infill_areas);
+
+                tree.sync_c_pointers();
+                call_module_after(modules, generation_context, node->node, run);
+                if (has_deferred_stop(run)) {
+                    result = 0;
+                    break;
+                }
+
+                // After hooks may replace children; queue only the resulting nodes.
+                for (std::unique_ptr<PerimeterTreeNode> &child : node->children)
+                    pending_nodes.push_back(child.get());
             }
-
-            node->extrusions.clear_content();
-            node->extrusions.clear_properties();
-            ExPolygons inner_areas;
-            ExPolygons inner_infill_areas;
-            // The generator emits exactly one perimeter depth for this node. It
-            // returns child areas for the next depth instead of mutating host
-            // containers directly.
-            const int32_t ok = generate_node(generator_context,
-                                             &generation_context,
-                                             &node->node,
-                                             reinterpret_cast<expolygon_collection_handle *>(&inner_areas),
-                                             reinterpret_cast<expolygon_collection_handle *>(&inner_infill_areas));
-            if (!ok || has_deferred_stop(run)) {
-                result = 0;
-                break;
-            }
-            node->generated_perimeter = true;
-
-            create_children(*node, inner_areas, inner_infill_areas);
-
-            tree.sync_c_pointers();
-            call_module_after(modules, generation_context, node->node, run);
-            if (has_deferred_stop(run)) {
-                result = 0;
-                break;
-            }
-
-            // Modules may have rebuilt or split children during after(), so iterate
-            // over the final child list that exists after all module callbacks.
-            for (std::unique_ptr<PerimeterTreeNode> &child : node->children)
-                pending_nodes.push_back(child.get());
+        } catch (...) {
+            // Record the failure while the tree is alive and before cleanup can report another.
+            defer_current_perimeter_exception(run, run.generator_run_context);
+            result = 0;
         }
 
-        module_end_guard.finish();
+        call_module_end_noexcept(modules, generation_context, run);
         if (!result || has_deferred_stop(run))
             return 0;
 
@@ -1266,7 +1238,8 @@ bool run_generator_for_island(Orchestrator &orchestrator,
                               Layer &layer,
                               LayerSliceIsland &island,
                               plugin_host_context &host_context,
-                              std::atomic_bool &execution_error)
+                              std::atomic_bool &execution_error,
+                              const std::vector<PerimeterModuleExecution> &modules)
 {
     // Build the STEP_PERIMETER payload for one island. The selected generator
     // should call run_region_group(); if it does not, used_region_group stays
@@ -1274,7 +1247,7 @@ bool run_generator_for_island(Orchestrator &orchestrator,
     plugin_run_context run_context =
         orchestrator.prepare_plugin_run_context(STEP_PERIMETER, &plugin, &host_context);
 
-    PerimeterRunContext perimeter_context;
+    PerimeterRunContext perimeter_context(modules);
     perimeter_context.orchestrator = &orchestrator;
     perimeter_context.generator_plugin = &plugin;
     perimeter_context.generator_run_context = &run_context;
@@ -1361,10 +1334,17 @@ void run_step(Orchestrator &orchestrator, Print &print)
     if (plugin == nullptr)
         return;
 
+    Orchestrator::RunContext *run = orchestrator.find_run_context(&print);
+    if (run == nullptr)
+        throw std::logic_error("STEP_PERIMETER requires a Print run context.");
+    std::atomic_bool first_error { false };
+    const std::vector<PerimeterModuleExecution> modules =
+        create_perimeter_generation_modules(orchestrator, print, *run, first_error);
     const size_t run_count = count_layer_islands(print);
     std::atomic_bool execution_error { false };
     plugin_host_context host_context =
         Detail::prepare_guarded_plugin_host_context(orchestrator, STEP_PERIMETER, *plugin, print, execution_error);
+    host_context.first_error = &first_error;
     host_context.object_count = run_count;
     plugin_run_context setup_context =
         orchestrator.prepare_plugin_run_context(STEP_PERIMETER, plugin, &host_context);
@@ -1379,7 +1359,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
                 if (setup_context.is_cancelled != nullptr && setup_context.is_cancelled(setup_context.host_context))
                     Detail::throw_if_plugin_stopped(orchestrator, print, STEP_PERIMETER, *plugin, execution_error, "run");
                 run_generator_for_island(
-                    orchestrator, *plugin, print, object, layer, island, host_context, execution_error);
+                    orchestrator, *plugin, print, object, layer, island, host_context, execution_error, modules);
             }
         }
     }

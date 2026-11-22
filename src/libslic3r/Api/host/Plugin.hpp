@@ -17,8 +17,9 @@
 /*
 Plugin copies a validated C function table and its metadata for the slicer application.
 The plugin object and its executable code remain owned by the plugin.
-Check a published pipeline table when preparing the active set, then call
-initialize(). A legacy call site uses setup(), setup_run() and run().
+Check the applicable interface when preparing the active set, then call
+initialize(). A perimeter module requires a typed hook table. A legacy call site
+uses setup(), setup_run() and run().
 These phases prepare the plugin before executing its jobs.
 These calls associate the host's execution state with their calling thread.
 clear() releases a Print's cached data at a saved pipeline boundary or during Print destruction.
@@ -32,6 +33,7 @@ it does not destroy the registered provider.
 */
 
 struct raw_pipeline_interface;
+struct raw_perimeter_generation_module_interface;
 
 namespace Slic3r {
 
@@ -69,10 +71,14 @@ public:
 protected:
     // The copied function table borrows plugin state; unavailable optional functions remain null.
     plugin_vtable m_validated_vtable = {};
-    // Borrowed table accepted by the last validation and the latest rejection reason;
-    // both are reset by validate_pipeline_interface().
+    // Borrowed tables accepted by the last validation and the latest rejection reason;
+    // all are reset when an interface is validated again.
     const raw_pipeline_interface *m_pipeline_interface = nullptr;
-    const char *m_pipeline_interface_error = nullptr;
+    const raw_perimeter_generation_module_interface *m_perimeter_module_interface = nullptr;
+    const char *m_interface_error = nullptr;
+
+    // Cache a perimeter module table or return the reason it cannot be used.
+    const char *validate_perimeter_module_interface() noexcept;
     plugin_instance m_c_api;
     std::string m_id;
     std::string m_translation_domain;
@@ -130,14 +136,19 @@ public:
         return m_c_api.vt->setup != nullptr && m_c_api.vt->setup_run != nullptr && m_c_api.vt->run != nullptr;
     }
 
-    // On activation, cache the borrowed pipeline table and return NULL, or return a rejection reason.
+    // On activation, cache the required table for this plugin's step or return a rejection reason.
+    const char *validate_execution_interface() noexcept;
+    // Cache the pipeline table or return the reason it cannot be used.
     // A step using the pipeline runner rejects a table whose plugin also provides clear.
     const char *validate_pipeline_interface() noexcept;
     // Borrow the most recent interface rejection reason, or NULL if not rejected.
-    const char *pipeline_interface_error() const noexcept { return m_pipeline_interface_error; }
+    const char *execution_interface_error() const noexcept { return m_interface_error; }
 
-    // Borrow the pipeline table accepted at activation, or NULL for a legacy plugin.
+    // Borrow the accepted pipeline table, or NULL for plugins without one, including typed perimeter modules.
     const struct raw_pipeline_interface *pipeline_interface() const noexcept { return m_pipeline_interface; }
+    // Borrow the perimeter module table accepted at activation, or NULL if none was accepted.
+    const raw_perimeter_generation_module_interface *perimeter_module_interface() const noexcept
+    { return m_perimeter_module_interface; }
     // Initialize with borrowed storage and return the plugin's diagnostic id.
     int32_t initialize(storage_handle *storage) const {
         return m_c_api.vt->initialize(m_c_api.ctx, storage);

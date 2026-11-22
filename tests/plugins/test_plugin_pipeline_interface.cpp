@@ -20,12 +20,14 @@
 #include "test_data.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
+#include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_pre_perimeter.h"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/Utils.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
 #include "libslic3r/Steps/StepPrepareForPeriemters.hpp"
 #include "libslic3r/Steps/StepRunner.hpp"
@@ -137,6 +139,11 @@ struct LegacyProbe {
     raw_plugin_descriptor data {};
     unsigned calls = 0;
     bool publishes_pipeline = true;
+    bool publishes_module = true;
+    bool throws_module_lookup = false;
+    raw_perimeter_generation_module_interface module {
+        {sizeof(raw_perimeter_generation_module_interface), 1, 0, this}, nullptr, nullptr, nullptr, nullptr
+    };
     raw_pipeline_interface pipeline {
         {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
          SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, nullptr}, setup, run, finalize
@@ -343,10 +350,154 @@ const raw_interface_header *legacy_interface(void *ctx, const char *id)
     return probe.publishes_pipeline && std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ?
         &probe.pipeline.header : nullptr;
 }
+// Borrow the probe's table only for the perimeter module service id.
+const raw_interface_header *perimeter_module_interface(void *ctx, const char *id)
+{
+    const LegacyProbe &probe = *static_cast<LegacyProbe *>(ctx);
+    if (probe.throws_module_lookup)
+        throw std::runtime_error("perimeter module lookup failed");
+    return probe.publishes_module && std::strcmp(id, SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID) == 0 ?
+        &probe.module.header : nullptr;
+}
 void legacy_setup(void *, const plugin_run_context *, uint32_t) {}
 void legacy_setup_run(void *, const plugin_run_context *) {}
 void legacy_run(void *ctx, const plugin_run_context *) { ++static_cast<LegacyProbe *>(ctx)->calls; }
 int32_t legacy_clear(void *, const print_handle *, storage_handle *) { return PLUGIN_ERROR_OK; }
+}
+
+// Exercise the service lookup, rejection, dependants and reactivation through the host.
+TEST_CASE("Activation requires a valid typed perimeter module table", "[plugins][pipeline-v2][perimeter][abi]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static const char *dependencies[] = {"test.perimeter.typed_module", nullptr};
+    static LegacyProbe module("test.perimeter.typed_module");
+    static LegacyProbe legacy("test.perimeter.legacy_module");
+    static LegacyProbe dependent("test.perimeter.typed_dependent", dependencies);
+    static const bool registered = [&host] {
+        module.data.step = legacy.data.step = PERIMETER_GENERATION_MODULE;
+        plugin_vtable typed = legacy_table;
+        typed.get_interface = perimeter_module_interface;
+        typed.setup = nullptr;
+        typed.setup_run = nullptr;
+        typed.run = nullptr;
+        plugin_vtable legacy_with_lookup = legacy_table;
+        legacy_with_lookup.get_interface = perimeter_module_interface;
+        return host.register_plugin({&module, &typed}) &&
+               host.register_plugin({&legacy, &legacy_with_lookup}) &&
+               host.register_plugin({&dependent, &legacy_table});
+    }();
+    REQUIRE(registered);
+    const raw_interface_header original = module.module.header;
+    // Repair and deactivate the probes even if an assertion interrupts validation.
+    const ScopeGuard cleanup([&host, original] {
+        module.module.header = original;
+        module.publishes_module = legacy.publishes_module = true;
+        module.throws_module_lookup = false;
+        for (const char *id : {module.data.id, legacy.data.id, dependent.data.id}) {
+            if (host.blocked_plugin_activations().count(id) != 0)
+                host.set_plugin_active(id, true);
+            host.set_plugin_active(id, false);
+        }
+    });
+    Plugin *provider = host.get_plugin(module.data.id);
+    REQUIRE(provider != nullptr);
+    CHECK_FALSE(provider->has_legacy_lifecycle());
+    legacy.publishes_module = false;
+    REQUIRE_FALSE(host.set_plugin_active(legacy.data.id, true));
+    CHECK(host.blocked_plugin_activations().at(legacy.data.id).find("legacy perimeter modules are unsupported") != std::string::npos);
+    // Deactivation alone keeps an interface refusal. Revalidate a valid table first.
+    legacy.publishes_module = true;
+    REQUIRE(host.set_plugin_active(legacy.data.id, true));
+    REQUIRE(host.set_plugin_active(legacy.data.id, false));
+    CHECK_FALSE(host.is_plugin_active(legacy.data.id));
+    CHECK(host.blocked_plugin_activations().count(legacy.data.id) == 0);
+
+    REQUIRE(host.set_plugin_active(module.data.id, true));
+    CHECK(provider->perimeter_module_interface() == &module.module);
+    REQUIRE(host.set_plugin_active(dependent.data.id, true));
+    REQUIRE(host.is_plugin_active(dependent.data.id));
+
+    const std::string invalid = GENERATE(std::string("required"), std::string("incomplete header"),
+        std::string("incomplete table"), std::string("incompatible major"), std::string("incompatible minor"),
+        std::string("get_interface threw"));
+    if (invalid == "required")
+        module.publishes_module = false;
+    else if (invalid == "incomplete header")
+        module.module.header.struct_size = sizeof(raw_interface_header) - 1;
+    else if (invalid == "incomplete table")
+        module.module.header.struct_size = sizeof(raw_interface_header);
+    else if (invalid == "incompatible major")
+        ++module.module.header.major;
+    else if (invalid == "incompatible minor")
+        ++module.module.header.minor;
+    else
+        module.throws_module_lookup = true;
+    REQUIRE_FALSE(host.set_plugin_active(module.data.id, true));
+    CHECK(provider->perimeter_module_interface() == nullptr);
+    const std::string reason = host.blocked_plugin_activations().at(module.data.id);
+    CHECK(reason.find(SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID) != std::string::npos);
+    CHECK(reason.find(invalid.rfind("incompatible", 0) == 0 ? "incompatible version" : invalid) != std::string::npos);
+    host.block_unsatisfied_plugin_dependencies();
+    CHECK_FALSE(host.is_plugin_active(module.data.id));
+    CHECK_FALSE(host.is_plugin_active(dependent.data.id));
+    CHECK(host.blocked_plugin_activations().at(dependent.data.id).find(module.data.id) != std::string::npos);
+
+    module.module.header = original;
+    module.publishes_module = true;
+    module.throws_module_lookup = false;
+    REQUIRE(host.set_plugin_active(module.data.id, true));
+    CHECK(provider->perimeter_module_interface() == &module.module);
+    CHECK(host.blocked_plugin_activations().count(module.data.id) == 0);
+    REQUIRE(host.set_plugin_active(dependent.data.id, true));
+    CHECK(host.is_plugin_active(dependent.data.id));
+    REQUIRE(host.set_plugin_active(dependent.data.id, false));
+    REQUIRE(host.set_plugin_active(module.data.id, false));
+    CHECK_FALSE(host.is_plugin_active(dependent.data.id));
+    CHECK_FALSE(host.is_plugin_active(module.data.id));
+    CHECK(host.blocked_plugin_activations().count(dependent.data.id) == 0);
+    CHECK(host.blocked_plugin_activations().count(module.data.id) == 0);
+}
+
+// Verify that the integrated modules all publish their actual hooks without the legacy lifecycle.
+TEST_CASE("Built-in perimeter modules publish their typed hook tables", "[plugins][pipeline-v2][perimeter][abi]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const Orchestrator &host = Orchestrator::instance();
+    struct Expected {
+        const char *id;
+        bool start;
+        bool before;
+        bool after;
+    };
+    const Expected modules[] = {
+        {"perimeter.module.extra_perimeter_count", true, false, true},
+        {"perimeter.module.extra_perimeter_below_area", true, false, true},
+        {"perimeter.module.extra_perimeter_odd_layer", true, false, true},
+        {"perimeter.module.only_one_perimeter_on_top", true, false, true},
+        {"perimeter.module.only_one_perimeter_first_layer", true, false, true},
+        {"perimeter.module.separate_hole_contour", true, false, true},
+        {"perimeter.module.remove_gap_fill_on_overhangs", true, false, true},
+        {"perimeter.module.mark_first_loop", false, false, false}
+    };
+    for (const Expected &expected : modules) {
+        CAPTURE(expected.id);
+        const Plugin *plugin = host.get_plugin(expected.id);
+        REQUIRE(plugin != nullptr);
+        REQUIRE(host.is_plugin_active(plugin));
+        CHECK_FALSE(plugin->has_legacy_lifecycle());
+        CHECK_FALSE(plugin->has_clear());
+        const raw_perimeter_generation_module_interface *table = plugin->perimeter_module_interface();
+        REQUIRE(table != nullptr);
+        CHECK(table->header.struct_size == sizeof(raw_perimeter_generation_module_interface));
+        CHECK(table->header.major == 1);
+        CHECK(table->header.minor == 0);
+        CHECK(table->header.ctx != nullptr);
+        CHECK((table->start != nullptr) == expected.start);
+        CHECK((table->before != nullptr) == expected.before);
+        CHECK((table->after != nullptr) == expected.after);
+        CHECK(table->end != nullptr);
+    }
 }
 
 TEST_CASE("Activation rejects malformed pipeline tables before checking dependants", "[plugins][pipeline-v2][abi]")

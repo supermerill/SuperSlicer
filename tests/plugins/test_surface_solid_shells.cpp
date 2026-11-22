@@ -253,7 +253,7 @@ void run_perimeter_and_surface_steps(Print &print, const bool validate_surface_p
 {
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepGeneratePerimeter::clear(print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, print);
     Steps::StepSurfaceGeneration::clear(print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, print);
 

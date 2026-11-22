@@ -53,8 +53,8 @@ has already consumed. module_end() releases the tree-local state.
 
 The normal call flow is:
 
-    ExtraPerimeterCount::run_impl()
-    `-- install module_vtable() in the perimeter-generation context
+    Hooks::table()
+    `-- supply the constant table of perimeter hooks
         `-- perimeter generator invokes module_start()
             |-- create ModuleState and segregate region settings
             |-- uniform setting?
@@ -80,6 +80,13 @@ into extrusion paths.
 namespace slic3r_api { namespace Perimeter { namespace ExtraPerimeterCountPlugin {
 
 namespace {
+
+// Build the island's settings and return owned tree state; allocation failures release it.
+void *module_start(void *, const plugin_call_context *, perimeter_generation_context *);
+// Split mixed-setting child areas and increase shell counts where requested.
+void module_after(void *, void *, const plugin_call_context *, perimeter_generation_context *, perimeter_node *);
+// Release the state returned by start.
+void module_end(void *, void *, const plugin_call_context *, perimeter_generation_context *);
 
 const char *k_extra_perimeter_count_id = "perimeter.module.extra_perimeter_count";
 const char *k_no_dependencies[] = { nullptr };
@@ -197,21 +204,21 @@ void request_extra_for_inside_nodes(const std::vector<PerimeterNodeView> &inside
     }
 }
 
-void *module_start(void *, perimeter_generation_context *context)
+void *module_start(void *, const plugin_call_context *call, perimeter_generation_context *context)
 {
     // One state object per perimeter tree. It owns the pre-segregated settings
     // and the per-branch counters, so it must not live on the plugin singleton.
-    ModuleState *state = new ModuleState();
+    std::unique_ptr<ModuleState> state = std::make_unique<ModuleState>();
     assert(context != nullptr);
     assert(context == nullptr || context->root != nullptr);
     if (context == nullptr || context->root == nullptr)
-        return state;
+        return state.release();
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     const uint32_t region_count = context_view.island().region_count();
     assert(region_count > 0);
     if (region_count == 0)
-        return state;
+        return state.release();
 
     state->initialize_region_settings(context_view);
     const RegionSettings *settings = state->settings();
@@ -222,7 +229,7 @@ void *module_start(void *, perimeter_generation_context *context)
     // create child areas first, then after() will split those children against
     // the clips where another extra perimeter is still allowed.
     if (settings == nullptr || settings->has_many_config(k_extra_perimeter_count_key))
-        return state;
+        return state.release();
 
     // == solo_config code path ==
     // Fast uniform path. If the whole island uses one value, the root branch can
@@ -233,10 +240,11 @@ void *module_start(void *, perimeter_generation_context *context)
         settings->get_solo_config(k_extra_perimeter_count_key).get_int(k_extra_perimeter_count_key);
     if (extra_perimeters_count > 0)
         context_view.root().add_perimeters(uint32_t(extra_perimeters_count));
-    return state;
+    return state.release();
 }
 
-void module_after(void *, void *user_context, perimeter_generation_context *context, perimeter_node *node)
+void module_after(void *, void *user_context, const plugin_call_context *call,
+                  perimeter_generation_context *context, perimeter_node *node)
 {
     // Region-local extra counts are applied in after(), once the generator has
     // created the child areas that may need one more perimeter.
@@ -247,7 +255,7 @@ void module_after(void *, void *user_context, perimeter_generation_context *cont
     if (context == nullptr || node == nullptr || state == nullptr)
         return;
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     const uint32_t region_count = context_view.island().region_count();
     assert(region_count > 0);
     if (region_count == 0)
@@ -293,23 +301,12 @@ void module_after(void *, void *user_context, perimeter_generation_context *cont
     }
 }
 
-void module_end(void *, void *user_context, perimeter_generation_context *)
+void module_end(void *, void *user_context, const plugin_call_context *, perimeter_generation_context *)
 {
     assert(user_context != nullptr);
     if (user_context == nullptr)
         return;
     delete static_cast<ModuleState *>(user_context);
-}
-
-const perimeter_generation_module_vtable &module_vtable()
-{
-    static const perimeter_generation_module_vtable vt = {
-        &module_start,
-        nullptr,
-        &module_after,
-        &module_end
-    };
-    return vt;
 }
 
 } // namespace
@@ -370,20 +367,9 @@ void ExtraPerimeterCount::inilialize_impl(storage_handle *) const
     add_extra_perimeter_count_gui_rules(m_orchestrator);
 }
 
-const char *ExtraPerimeterCount::progress_message_format_impl() const noexcept
+raw_perimeter_generation_module_interface Hooks::table(void *ctx) noexcept
 {
-    return "Extra perimeter count: %u / %u";
-}
-
-void ExtraPerimeterCount::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    run_ctx_perimeter_generation_module *ctx = plugin_ctx_as_perimeter_generation_module(run_ctx);
-    if (ctx == nullptr)
-        return;
-
-    ctx->module.ctx = const_cast<ExtraPerimeterCount *>(this);
-    ctx->module.vt = &module_vtable();
+    return PerimeterModuleHooks<module_start, nullptr, module_after, module_end>::table(ctx);
 }
 
 void register_extra_perimeter_count_plugin(orchestrator_handle *orch)

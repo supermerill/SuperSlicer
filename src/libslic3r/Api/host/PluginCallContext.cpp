@@ -112,7 +112,7 @@ int32_t plugin_call_parallel_for(const plugin_call_context *ctx, uint32_t begin,
 namespace Slic3r {
 
 PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print &print, slicing_step_t step,
-                                 Orchestrator::RunContext &run_context)
+                                 Orchestrator::RunContext &run_context, std::atomic_bool *first_error)
     : m_run_context(run_context)
 {
     m_context.orchestrator = &orchestrator;
@@ -121,6 +121,7 @@ PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Pri
     m_context.step = step;
     m_context.run_context = &run_context;
     m_context.execution_error = &m_failed;
+    m_context.first_error = first_error;
 }
 
 const plugin_call_context *PluginExecution::handle() const noexcept

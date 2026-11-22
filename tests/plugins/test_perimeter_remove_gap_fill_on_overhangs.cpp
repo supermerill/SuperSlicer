@@ -82,22 +82,15 @@ TEST_CASE("Remove gap fill on overhangs preserves perimeter tree fill areas", "[
     require_simple_generator_first_child_area_partition(run, area);
 }
 
-TEST_CASE("Remove gap fill on overhangs honors cancellation before nested geometry work",
+TEST_CASE("Remove gap fill on overhangs preserves existing extrusions after cancellation",
           "[plugins][perimeter][cancellation]")
 {
-    // The direct fixture enters the module normally, then requests cancellation
-    // immediately before module_after(). The callback must unwind before it
-    // clips paths or replaces the node extrusion batch.
-    Slic3r::Orchestrator &orchestrator = Slic3r::Orchestrator::instance();
-    orchestrator.reset_plugin_cancel();
-    CHECK_THROWS_AS(
-        run_remove_gap_fill_module(perimeter_config({{"gap_fill_no_overhang", "1"}}),
-                                   false,
-                                   nullptr,
-                                   0,
-                                   true),
-        slic3r_api::PluginCancelled);
-    orchestrator.reset_plugin_cancel();
+    // Cancel after the module starts, then check that its after hook leaves
+    // the existing path in the node unchanged.
+    double length = 0.;
+    CHECK(run_remove_gap_fill_module(perimeter_config({{"gap_fill_no_overhang", "1"}}),
+                                    false, &length, 0, true) == 1);
+    CHECK(length > 0.);
 }
 TEST_CASE("Remove gap fill on overhangs owns its setting and activation rule",
           "[plugins][perimeter][remove-gap-fill][gui-rules]")

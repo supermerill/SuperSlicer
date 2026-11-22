@@ -60,8 +60,8 @@ classify an already-processed stop area twice.
 
 The normal call flow is:
 
-    OnlyOnePerimeterOnTop::run_impl()
-    `-- install module_vtable() in the perimeter-generation context
+    Hooks::table()
+    `-- supply the constant table of perimeter hooks
         `-- perimeter generator invokes module_start()
             |-- segregate top and top-fill settings
             |-- no upper island and uniform enabled setting?
@@ -89,6 +89,13 @@ responsible for producing the extrusion paths.
 namespace slic3r_api { namespace Perimeter { namespace OnlyOnePerimeterOnTopPlugin {
 
 namespace {
+
+// Read top settings and upper coverage into owned tree state; failures release it.
+void *module_start(void *, const plugin_call_context *, perimeter_generation_context *);
+// Split the generated child domain where configured top areas need fewer shells.
+void module_after(void *, void *, const plugin_call_context *, perimeter_generation_context *, perimeter_node *);
+// Release the state returned by start.
+void module_end(void *, void *, const plugin_call_context *, perimeter_generation_context *);
 
 const char *k_only_one_perimeter_on_top_id = "perimeter.module.only_one_perimeter_on_top";
 const char *k_no_dependencies[] = { nullptr };
@@ -693,21 +700,21 @@ void set_enabled_children_to_one_perimeter(perimeter_generation_context *context
     }
 }
 
-void *module_start(void *, perimeter_generation_context *context)
+void *module_start(void *, const plugin_call_context *call, perimeter_generation_context *context)
 {
     // One state object per perimeter tree. Do not store this on the plugin
     // singleton: several islands may be processed in parallel.
-    ModuleState *state = new ModuleState();
+    std::unique_ptr<ModuleState> state = std::make_unique<ModuleState>();
     assert(context != nullptr);
     assert(context == nullptr || context->root != nullptr);
     if (context == nullptr || context->root == nullptr)
-        return state;
+        return state.release();
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     const uint32_t region_count = context_view.island().region_count();
     assert(region_count > 0);
     if (region_count == 0)
-        return state;
+        return state.release();
 
     state->initialize_region_settings(context_view);
 
@@ -720,10 +727,11 @@ void *module_start(void *, perimeter_generation_context *context)
         !settings->has_many_config(k_only_one_perimeter_top_key) &&
         settings->get_solo_config(k_only_one_perimeter_top_key).get_bool(k_only_one_perimeter_top_key))
         context_view.root().set_perimeter_needed(1);
-    return state;
+    return state.release();
 }
 
-void module_after(void *, void *user_context, perimeter_generation_context *context, perimeter_node *node)
+void module_after(void *, void *user_context, const plugin_call_context *call,
+                  perimeter_generation_context *context, perimeter_node *node)
 {
     // This module acts in after(), because it needs the first generated
     // perimeter to create child areas before it can decide which branches are
@@ -735,7 +743,7 @@ void module_after(void *, void *user_context, perimeter_generation_context *cont
     if (context == nullptr || node == nullptr || state == nullptr)
         return;
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     const uint32_t region_count = context_view.island().region_count();
     assert(region_count > 0);
     assert(!state->ready() || state->region_count() == region_count);
@@ -814,23 +822,12 @@ void module_after(void *, void *user_context, perimeter_generation_context *cont
         set_top_children_to_one_perimeter(context, parent, stop_areas);
 }
 
-void module_end(void *, void *user_context, perimeter_generation_context *)
+void module_end(void *, void *user_context, const plugin_call_context *, perimeter_generation_context *)
 {
     assert(user_context != nullptr);
     if (user_context == nullptr)
         return;
     delete static_cast<ModuleState *>(user_context);
-}
-
-const perimeter_generation_module_vtable &module_vtable()
-{
-    static const perimeter_generation_module_vtable vt = {
-        &module_start,
-        nullptr,
-        &module_after,
-        &module_end
-    };
-    return vt;
 }
 
 } // namespace
@@ -892,20 +889,9 @@ void OnlyOnePerimeterOnTop::inilialize_impl(storage_handle *) const
     add_only_one_perimeter_on_top_gui_rules(m_orchestrator);
 }
 
-const char *OnlyOnePerimeterOnTop::progress_message_format_impl() const noexcept
+raw_perimeter_generation_module_interface Hooks::table(void *ctx) noexcept
 {
-    return "Only one perimeter on top: %u / %u";
-}
-
-void OnlyOnePerimeterOnTop::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    run_ctx_perimeter_generation_module *ctx = plugin_ctx_as_perimeter_generation_module(run_ctx);
-    if (ctx == nullptr)
-        return;
-
-    ctx->module.ctx = const_cast<OnlyOnePerimeterOnTop *>(this);
-    ctx->module.vt = &module_vtable();
+    return PerimeterModuleHooks<module_start, nullptr, module_after, module_end>::table(ctx);
 }
 
 void register_only_one_perimeter_on_top_plugin(orchestrator_handle *orch)

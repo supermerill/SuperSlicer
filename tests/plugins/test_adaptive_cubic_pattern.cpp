@@ -167,7 +167,7 @@ void run_until_infill(PreparedPerimeterPrint &prepared)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
@@ -550,7 +550,7 @@ void prepare_surfaces(PreparedPerimeterPrint &prepared,
     ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepGeneratePerimeter::clear(prepared.print);
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
 }
@@ -667,7 +667,7 @@ TEST_CASE("Adaptive setup owns generation caches without a pre-infill step", "[p
     {
         ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});
         Steps::StepGeneratePerimeter::clear(prepared.print);
-        Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
         Steps::StepSurfaceGeneration::clear(prepared.print);
         Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     }
@@ -762,7 +762,7 @@ TEST_CASE("Adaptive marked bridges stay in slicing coordinates for offset object
     Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
     ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});
-    Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     PrintObject &object = prepared.print.object(0);
     REQUIRE(object.center_offset() != Point(0, 0));
@@ -870,7 +870,7 @@ TEST_CASE("Support Cubic preserves oriented paths through model transforms", "[p
         {
             ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});
             Steps::StepGeneratePerimeter::clear(prepared.print);
-            Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+            Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
             Steps::StepSurfaceGeneration::clear(prepared.print);
             Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
         }
@@ -1108,7 +1108,7 @@ void prepare_mixed_cubic_surfaces(PreparedPerimeterPrint &prepared)
     {
         ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});
         Steps::StepGeneratePerimeter::clear(prepared.print);
-        Steps::StepGeneratePerimeter::run_step(orchestrator, prepared.print);
+        Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
         Steps::StepSurfaceGeneration::clear(prepared.print);
         Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     }

@@ -51,8 +51,8 @@ fragments are appended as cloned entities.
 
 The normal call flow is:
 
-    RemoveGapFillOnOverhangs::run_impl()
-    `-- install module_vtable() in the perimeter-generation context
+    Hooks::table()
+    `-- supply the constant table of perimeter hooks
         `-- perimeter generator invokes module_start()
             |-- segregate gap_fill_no_overhang by region
             `-- cache the union of lower-layer coverage
@@ -80,6 +80,13 @@ implementation rather than being silently flattened here.
 namespace slic3r_api { namespace Perimeter { namespace RemoveGapFillOnOverhangsPlugin {
 
 namespace {
+
+// Build owned tree state from the island's lower coverage and gap-fill settings.
+void *module_start(void *, const plugin_call_context *, perimeter_generation_context *);
+// Clip unsupported open strokes in the generated node, unless the module call has stopped.
+void module_after(void *, void *, const plugin_call_context *, perimeter_generation_context *, perimeter_node *);
+// Release the state returned by start.
+void module_end(void *, void *, const plugin_call_context *, perimeter_generation_context *);
 
 const char *k_remove_gap_fill_on_overhangs_id = "perimeter.module.remove_gap_fill_on_overhangs";
 const char *k_no_dependencies[] = { nullptr };
@@ -121,12 +128,12 @@ const char *k_gap_fill_no_overhang_key = "gap_fill_no_overhang";
 
 StoredExPolygonCollection lower_slice_coverage(storage_handle *storage,
                                                 const LayerIsland &island,
-                                                const plugin_run_context *run_ctx);
+                                                PluginCall run_ctx);
 
 class ModuleState
 {
 public:
-    void initialize(const PerimeterGenerationContextView &context, const plugin_run_context *run_ctx)
+    void initialize(const PerimeterGenerationContextView &context, PluginCall run_ctx)
     {
         // The host calls this module once for every node of the same perimeter
         // tree. The current island, the lower islands and the region settings do
@@ -183,7 +190,7 @@ private:
 
 StoredExPolygonCollection lower_slice_coverage(storage_handle *storage,
                                                 const LayerIsland &island,
-                                                const plugin_run_context *run_ctx)
+                                                PluginCall run_ctx)
 {
     // For this module, lower geometry is only a yes/no mask: if a gap-fill line
     // is above any lower island, it is considered supported. Union the lower
@@ -226,7 +233,7 @@ StoredExPolygonCollection node_area_collection(storage_handle *storage, const Pe
 StoredExPolygonCollection gap_fill_no_overhang_area(const PerimeterGenerationContextView &context,
                                                     const PerimeterNodeView &node,
                                                     const ModuleState &state,
-                                                    const plugin_run_context *run_ctx)
+                                                    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     storage_handle *storage = context.storage();
@@ -283,7 +290,7 @@ void append_entity_without_overhang_gap_fill(storage_handle *storage,
                                              StoredExtrusionEntity &dst,
                                              const ExtrusionEntity &entity,
                                              const ExPolygonCollection &forbidden_area,
-                                             const plugin_run_context *run_ctx)
+                                             PluginCall run_ctx)
 {
     // Closed local polylines are perimeter walls, and entities without a local
     // polyline are collections or empty nodes. This module only removes open
@@ -322,7 +329,7 @@ void append_entity_without_overhang_gap_fill(storage_handle *storage,
 void remove_gap_fill_on_overhangs(storage_handle *storage,
                                   MutableExtrusionEntity extrusions,
                                   const ExPolygonCollection &forbidden_area,
-                                  const plugin_run_context *run_ctx)
+                                  PluginCall run_ctx)
 {
     if (forbidden_area.empty() || extrusions.empty() || extrusions.child_count() == 0)
         return;
@@ -349,7 +356,7 @@ void remove_gap_fill_on_overhangs(storage_handle *storage,
     (void) moved;
 }
 
-void *module_start(void *, perimeter_generation_context *context)
+void *module_start(void *, const plugin_call_context *call, perimeter_generation_context *context)
 {
     // Start is called once before the host walks a perimeter tree. Return a
     // per-run state object instead of storing data on the plugin singleton:
@@ -357,13 +364,13 @@ void *module_start(void *, perimeter_generation_context *context)
     // region settings and lower coverage.
     assert(context != nullptr);
     assert(context == nullptr || context->root != nullptr);
-    const plugin_run_context *run_ctx = context != nullptr ? context->run_ctx : nullptr;
+    const PluginCall run_ctx(call);
     throw_if_cancelled(run_ctx);
     std::unique_ptr<ModuleState> state(new ModuleState());
     if (context == nullptr || context->root == nullptr)
         return state.release();
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     const uint32_t region_count = context_view.island().region_count();
     assert(region_count > 0);
     if (region_count == 0)
@@ -373,7 +380,8 @@ void *module_start(void *, perimeter_generation_context *context)
     return state.release();
 }
 
-void module_after(void *, void *user_context, perimeter_generation_context *context, perimeter_node *node)
+void module_after(void *, void *user_context, const plugin_call_context *call,
+                  perimeter_generation_context *context, perimeter_node *node)
 {
     // After is called after the selected perimeter generator has filled this
     // node with extrusion entities. At this point the module can remove unsafe
@@ -382,12 +390,12 @@ void module_after(void *, void *user_context, perimeter_generation_context *cont
     assert(context != nullptr);
     assert(node != nullptr);
     assert(state != nullptr);
-    const plugin_run_context *run_ctx = context != nullptr ? context->run_ctx : nullptr;
+    const PluginCall run_ctx(call);
     throw_if_cancelled(run_ctx);
     if (context == nullptr || node == nullptr || state == nullptr)
         return;
 
-    PerimeterGenerationContextView context_view(context);
+    PerimeterGenerationContextView context_view(context, call);
     const uint32_t region_count = context_view.island().region_count();
     assert(region_count > 0);
     assert(!state->ready() || state->region_count() == region_count);
@@ -406,23 +414,12 @@ void module_after(void *, void *user_context, perimeter_generation_context *cont
     remove_gap_fill_on_overhangs(context_view.storage(), parent.extrusions(), forbidden_area, run_ctx);
 }
 
-void module_end(void *, void *user_context, perimeter_generation_context *)
+void module_end(void *, void *user_context, const plugin_call_context *, perimeter_generation_context *)
 {
     assert(user_context != nullptr);
     if (user_context == nullptr)
         return;
     delete static_cast<ModuleState *>(user_context);
-}
-
-const perimeter_generation_module_vtable &module_vtable()
-{
-    static const perimeter_generation_module_vtable vt = {
-        &module_start,
-        nullptr,
-        &module_after,
-        &module_end
-    };
-    return vt;
 }
 
 } // namespace
@@ -501,20 +498,9 @@ void RemoveGapFillOnOverhangs::inilialize_impl(storage_handle *) const
     add_remove_gap_fill_on_overhangs_gui_rules(m_orchestrator);
 }
 
-const char *RemoveGapFillOnOverhangs::progress_message_format_impl() const noexcept
+raw_perimeter_generation_module_interface Hooks::table(void *ctx) noexcept
 {
-    return "Remove gap fill on overhangs: %u / %u";
-}
-
-void RemoveGapFillOnOverhangs::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    run_ctx_perimeter_generation_module *ctx = plugin_ctx_as_perimeter_generation_module(run_ctx);
-    if (ctx == nullptr)
-        return;
-
-    ctx->module.ctx = const_cast<RemoveGapFillOnOverhangs *>(this);
-    ctx->module.vt = &module_vtable();
+    return PerimeterModuleHooks<module_start, nullptr, module_after, module_end>::table(ctx);
 }
 
 void register_remove_gap_fill_on_overhangs_plugin(orchestrator_handle *orch)

@@ -8,8 +8,13 @@
 #include <stdexcept>
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PerimeterStepViews.hpp"
+
+#include <cstring>
 
 /*
 These tests run the packaged Python simple provider through the native host.
@@ -59,34 +64,41 @@ private:
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return 0; }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Expose the stop probe as a typed module, with no legacy callbacks.
+    bool legacy_lifecycle_enabled_impl() const noexcept override { return false; }
+    // Satisfy PluginBase without publishing a legacy callback.
+    void run_impl(const plugin_run_context *) const override {}
+    plugin_get_interface_fn get_interface_impl() const noexcept override
     {
-        run_ctx_perimeter_generation_module *context = plugin_ctx_as_perimeter_generation_module(run_ctx);
-        if (context == nullptr)
-            return;
-        context->module.ctx = const_cast<CancelBeforeRemoveGapFill *>(this);
-        context->module.vt = &module_vtable();
+        return &lookup;
     }
 
+    // Request a stop and throw to exercise the host's containment as it returns to ctypes.
     static void module_after(void *plugin_context,
                              void *,
+                             const plugin_call_context *,
                              perimeter_generation_context *,
                              perimeter_node *)
     {
         CancelBeforeRemoveGapFill &plugin = *static_cast<CancelBeforeRemoveGapFill *>(plugin_context);
         plugin.m_after_calls.fetch_add(1, std::memory_order_relaxed);
         Orchestrator::instance().request_plugin_cancel();
+        throw slic3r_api::PluginCancelled{};
     }
 
-    static const perimeter_generation_module_vtable &module_vtable()
+    // Return this singleton's intentionally throwing test hook.
+    static const raw_interface_header *lookup(void *ctx, const char *id) noexcept
     {
-        static const perimeter_generation_module_vtable vtable = {
+        if (std::strcmp(id, SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID) != 0)
+            return nullptr;
+        static const raw_perimeter_generation_module_interface table = {
+            {sizeof(raw_perimeter_generation_module_interface), 1, 0, ctx},
             nullptr,
             nullptr,
             &CancelBeforeRemoveGapFill::module_after,
             nullptr
         };
-        return vtable;
+        return &table.header;
     }
 
     mutable std::atomic_uint32_t m_after_calls { 0 };
@@ -140,22 +152,24 @@ private:
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return 0; }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Expose the boundary probe as a typed module, with no legacy callbacks.
+    bool legacy_lifecycle_enabled_impl() const noexcept override { return false; }
+    // Satisfy PluginBase without publishing a legacy callback.
+    void run_impl(const plugin_run_context *) const override {}
+    plugin_get_interface_fn get_interface_impl() const noexcept override
     {
-        run_ctx_perimeter_generation_module *context = plugin_ctx_as_perimeter_generation_module(run_ctx);
-        if (context == nullptr)
-            return;
-        context->module.ctx = const_cast<BoundaryExceptionModule *>(this);
-        context->module.vt = &module_vtable();
+        return &lookup;
     }
 
-    static void *module_start(void *plugin_context, perimeter_generation_context *)
+    // Use the instance as test state without allocating.
+    static void *module_start(void *plugin_context, const plugin_call_context *, perimeter_generation_context *)
     {
         return plugin_context;
     }
 
     static void module_after(void *plugin_context,
                              void *,
+                             const plugin_call_context *,
                              perimeter_generation_context *,
                              perimeter_node *)
     {
@@ -166,7 +180,7 @@ private:
         throw std::runtime_error("ordinary perimeter module failure");
     }
 
-    static void module_end(void *plugin_context, void *, perimeter_generation_context *)
+    static void module_end(void *plugin_context, void *, const plugin_call_context *, perimeter_generation_context *)
     {
         BoundaryExceptionModule &plugin = *static_cast<BoundaryExceptionModule *>(plugin_context);
         plugin.m_end_calls.fetch_add(1, std::memory_order_relaxed);
@@ -174,15 +188,19 @@ private:
             throw std::runtime_error("secondary perimeter cleanup failure");
     }
 
-    static const perimeter_generation_module_vtable &module_vtable()
+    // Return this singleton's intentionally throwing test hooks.
+    static const raw_interface_header *lookup(void *ctx, const char *id) noexcept
     {
-        static const perimeter_generation_module_vtable vtable = {
+        if (std::strcmp(id, SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID) != 0)
+            return nullptr;
+        static const raw_perimeter_generation_module_interface table = {
+            {sizeof(raw_perimeter_generation_module_interface), 1, 0, ctx},
             &BoundaryExceptionModule::module_start,
             nullptr,
             &BoundaryExceptionModule::module_after,
             &BoundaryExceptionModule::module_end
         };
-        return vtable;
+        return &table.header;
     }
 
     Failure m_failure = Failure::HostCancellation;
@@ -202,8 +220,8 @@ BoundaryExceptionModule &registered_boundary_exception_module()
 
 bool has_error_message(const PerimeterCancellationCapture &capture, const std::string &expected)
 {
-    for (const std::string &message : capture.error_messages)
-        if (message.find(expected) != std::string::npos)
+    for (const PerimeterCancellationCapture::Error &error : capture.error_messages)
+        if (error.message.find(expected) != std::string::npos)
             return true;
     return false;
 }
@@ -274,9 +292,8 @@ TEST_CASE("Python SimplePerimeterGenerator gives the internal loops the internal
 TEST_CASE("Python perimeter generation contains native module cancellation at the ctypes boundary",
           "[plugins][perimeter][python][cancellation]")
 {
-    // The first native module requests cancellation and the production remove-
-    // gap-fill module observes it from module_after(). The host must return to
-    // Python before rethrowing and must leave all island outputs unpublished.
+    // A native module stops the traversal. The host returns to Python before
+    // rethrowing and leaves all island outputs unpublished.
     REQUIRE(Slic3r::Test::Plugins::python_plugin_test_runtime_available());
 
     CancelBeforeRemoveGapFill &probe = registered_cancel_before_remove_gap_fill();
@@ -328,6 +345,9 @@ TEST_CASE("Python perimeter generation reports native module failures without pu
     REQUIRE(capture.runtime_error);
     REQUIRE(has_error_message(capture, "ordinary perimeter module failure"));
     REQUIRE_FALSE(has_error_message(capture, "secondary perimeter cleanup failure"));
+    REQUIRE(capture.error_messages.size() == 1);
+    CHECK(capture.error_messages.front().plugin_id == BOUNDARY_EXCEPTION_MODULE);
+    CHECK(capture.error_messages.front().step == PERIMETER_GENERATION_MODULE);
     REQUIRE(capture.perimeter_output_count == 0);
     REQUIRE(capture.infill_area_count == 0);
     REQUIRE(capture.infill_free_area_count == 0);
@@ -340,14 +360,15 @@ using namespace Slic3r;
 using namespace Slic3r::Test::PerimeterPluginTests;
 
 constexpr const char *FAILING_NATIVE_MODULE = "tests.perimeter.failing_native_module";
+constexpr const char *STOPPING_GENERATOR = "tests.perimeter.stopping_generator";
 const char *k_failing_module_dependencies[] = { nullptr };
 
-// Perimeter module that throws in the chosen phase; the plugin base reports the exception as the
-// module's own error, which must be the only error the user gets.
+// Report through the C callback and return normally. Keep legacy callbacks as
+// counters so the test can detect any legacy dispatch.
 class FailingNativeModule : public slic3r_api::PluginBase
 {
 public:
-    enum class Phase { Setup, SetupRun, Run };
+    enum class Phase { Start, StartWithoutState, Before, After, ObserveGenerator };
 
     static FailingNativeModule &instance(orchestrator_handle *orchestrator)
     {
@@ -355,7 +376,11 @@ public:
         return plugin;
     }
 
-    void set_phase(const Phase phase) { m_phase = phase; }
+    // Reset observations for an independent slicing pass.
+    void set_phase(const Phase phase) { m_phase = phase; legacy = ended = 0; stopped_in_end = false; }
+    mutable unsigned legacy = 0;
+    unsigned ended = 0;
+    bool stopped_in_end = false;
 
 private:
     explicit FailingNativeModule(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
@@ -368,28 +393,153 @@ private:
     const char *const *dependencies_impl() const noexcept override { return k_failing_module_dependencies; }
     int32_t priority_impl() const noexcept override { return 0; }
 
-    void setup_impl(const plugin_run_context *, uint32_t) const override
+    // Count unexpected legacy calls.
+    void setup_impl(const plugin_run_context *, uint32_t) const override { ++legacy; }
+    void setup_run_impl(const plugin_run_context *) const override { ++legacy; }
+    void run_impl(const plugin_run_context *) const override { ++legacy; }
+
+    // Publish the C hooks without invoking any of the legacy callbacks.
+    plugin_get_interface_fn get_interface_impl() const noexcept override { return &lookup; }
+    static const raw_interface_header *lookup(void *ctx, const char *id) noexcept
     {
-        if (m_phase == Phase::Setup)
-            throw std::runtime_error("failing module error");
+        if (std::strcmp(id, SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID) != 0)
+            return nullptr;
+        static const raw_perimeter_generation_module_interface table = {
+            {sizeof(raw_perimeter_generation_module_interface), 1, 0, ctx},
+            &start, &node<Phase::Before>, &node<Phase::After>, &end
+        };
+        return &table.header;
     }
 
-    void setup_run_impl(const plugin_run_context *) const override
+    // Report the start failure but still return state that needs an end call.
+    static void *start(void *ctx, const plugin_call_context *call, perimeter_generation_context *) noexcept
     {
-        if (m_phase == Phase::SetupRun)
-            throw std::runtime_error("failing module error");
+        const Phase phase = static_cast<FailingNativeModule *>(ctx)->m_phase;
+        if (phase == Phase::Start || phase == Phase::StartWithoutState)
+            plugin_call_report_error(call, "failing module error");
+        return phase == Phase::StartWithoutState ? nullptr : ctx;
     }
 
-    void run_impl(const plugin_run_context *) const override
+    // Report the selected node failure without throwing.
+    template<Phase phase>
+    static void node(void *ctx, void *, const plugin_call_context *call,
+                     perimeter_generation_context *, perimeter_node *) noexcept
     {
-        if (m_phase == Phase::Run)
-            throw std::runtime_error("failing module error");
+        if (static_cast<FailingNativeModule *>(ctx)->m_phase == phase)
+            plugin_call_report_error(call, "failing module error");
     }
 
-    Phase m_phase = Phase::Setup;
+    // Count cleanup and try a second report, which must not replace the first failure.
+    static void end(void *module_ctx, void *, const plugin_call_context *call, perimeter_generation_context *) noexcept
+    {
+        FailingNativeModule &module = *static_cast<FailingNativeModule *>(module_ctx);
+        ++module.ended;
+        module.stopped_in_end = plugin_call_is_cancelled(call) != 0;
+        plugin_call_report_error(call, "secondary perimeter cleanup failure");
+    }
+
+    Phase m_phase = Phase::Start;
+};
+
+// Run a real host traversal, then report a generator failure while its module state is open.
+class StoppingGenerator final : public slic3r_api::PluginBase
+{
+public:
+    // Build a provider with the normal legacy generator lifecycle.
+    explicit StoppingGenerator(orchestrator_handle *host) : PluginBase(host) {}
+
+private:
+    // Identify the test generator and the step it serves.
+    const char *id_impl() const noexcept override { return STOPPING_GENERATOR; }
+    slicing_step_t step_impl() const noexcept override { return STEP_PERIMETER; }
+    // Use no other provider and run at the default priority.
+    const char *const *dependencies_impl() const noexcept override { return k_failing_module_dependencies; }
+    int32_t priority_impl() const noexcept override { return 0; }
+
+    // Request a single region group on a test island and let the host open its modules.
+    void run_impl(const plugin_run_context *run) const override
+    {
+        const run_ctx_generate_perimeter *payload = plugin_ctx_as_generate_perimeter(run);
+        const slic3r_api::LayerIsland island(payload->island);
+        const layer_region_handle *region = island.region(0).handle();
+        payload->run_region_group(payload, &region, 1, nullptr, nullptr, &generate);
+    }
+
+    // Fail the generator and return normally so the host must observe cancellation before publishing.
+    static int32_t generate(void *, perimeter_generation_context *context, perimeter_node *,
+                            expolygon_collection_handle *, expolygon_collection_handle *) noexcept
+    {
+        slic3r_api::report_error(context->run_ctx, "generator stopped during node generation");
+        return 1;
+    }
+};
+
+struct ThrowingHooks
+{
+    // Raise an ordinary C++ exception before the host publishes the tree.
+    static void after(void *, void *, const plugin_call_context *, perimeter_generation_context *, perimeter_node *)
+    {
+        throw std::runtime_error("throwing C++ perimeter hook");
+    }
+
+    // Let the C++ hook wrapper contain the exception and report it.
+    static raw_perimeter_generation_module_interface table(void *ctx) noexcept
+    {
+        return slic3r_api::PerimeterModuleHooks<nullptr, nullptr, after, nullptr>::table(ctx);
+    }
+};
+
+class ThrowingModule final : public slic3r_api::PerimeterModulePlugin<ThrowingHooks>
+{
+public:
+    // Create an independent module instance and table for the test.
+    explicit ThrowingModule(orchestrator_handle *host) : PerimeterModulePlugin(host) {}
+
+private:
+    // Identify the typed test provider.
+    const char *id_impl() const noexcept override { return "tests.perimeter.throwing_cpp_module"; }
+    slicing_step_t step_impl() const noexcept override { return PERIMETER_GENERATION_MODULE; }
+    const char *const *dependencies_impl() const noexcept override { return k_failing_module_dependencies; }
+    int32_t priority_impl() const noexcept override { return 0; }
 };
 
 } // namespace
+
+// Exercise the public C++ adapter directly and through the legacy generator.
+TEST_CASE("The C++ perimeter module base owns its table and contains hook exceptions", "[plugins][perimeter][module-failure]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static ThrowingModule module(host.handle());
+    ThrowingModule other(host.handle());
+    const plugin_instance first = module.c_instance();
+    const plugin_instance second = other.c_instance();
+    const char *interface_id = SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID;
+    const raw_interface_header *first_header = first.vt->get_interface(first.ctx, interface_id);
+    const raw_interface_header *second_header = second.vt->get_interface(second.ctx, interface_id);
+    REQUIRE(first_header != nullptr);
+    REQUIRE(second_header != nullptr);
+    CHECK(first_header != second_header);
+    CHECK(first_header->ctx == static_cast<slic3r_api::PerimeterModulePlugin<ThrowingHooks> *>(&module));
+    CHECK(second_header->ctx == static_cast<slic3r_api::PerimeterModulePlugin<ThrowingHooks> *>(&other));
+    const auto *table = reinterpret_cast<const raw_perimeter_generation_module_interface *>(first_header);
+    REQUIRE(table->after != nullptr);
+    CHECK_NOTHROW(table->after(table->header.ctx, nullptr, nullptr, nullptr, nullptr));
+
+    const char *id = first.vt->get_plugin_data(first.ctx)->id;
+    if (host.get_plugin(id) == nullptr)
+        REQUIRE(host.register_plugin(first));
+    const PerimeterCancellationCapture capture =
+        run_perimeter_cancellation_case(perimeter_config({}), {SIMPLE_PERIMETER_GENERATOR, id});
+    CHECK(capture.runtime_error);
+    CHECK(capture.perimeter_output_count == 0);
+    CHECK(capture.infill_area_count == 0);
+    CHECK(capture.infill_free_area_count == 0);
+    REQUIRE(capture.error_messages.size() == 1);
+    CHECK(capture.error_messages.front().message == "throwing C++ perimeter hook");
+    CHECK(capture.error_messages.front().plugin_id == id);
+    CHECK(capture.error_messages.front().step == PERIMETER_GENERATION_MODULE);
+}
 
 TEST_CASE("A failing perimeter module reports only its own error",
           "[plugins][perimeter][module-failure]")
@@ -400,9 +550,10 @@ TEST_CASE("A failing perimeter module reports only its own error",
     if (orchestrator.get_plugin(FAILING_NATIVE_MODULE) == nullptr)
         REQUIRE(orchestrator.register_plugin(module.c_instance()));
 
-    const FailingNativeModule::Phase phase = GENERATE(FailingNativeModule::Phase::Setup,
-                                                      FailingNativeModule::Phase::SetupRun,
-                                                      FailingNativeModule::Phase::Run);
+    const FailingNativeModule::Phase phase = GENERATE(FailingNativeModule::Phase::Start,
+                                                      FailingNativeModule::Phase::StartWithoutState,
+                                                      FailingNativeModule::Phase::Before,
+                                                      FailingNativeModule::Phase::After);
     CAPTURE(int(phase));
     module.set_phase(phase);
     const PerimeterCancellationCapture capture =
@@ -416,6 +567,42 @@ TEST_CASE("A failing perimeter module reports only its own error",
     CHECK(capture.runtime_error_message.find("of plugin '" + std::string(SIMPLE_PERIMETER_GENERATOR) + "' after plugin '" +
                                               FAILING_NATIVE_MODULE + "' reported an error.") != std::string::npos);
     CHECK(capture.perimeter_output_count == 0);
+    CHECK(capture.infill_area_count == 0);
+    CHECK(capture.infill_free_area_count == 0);
+    CHECK(module.legacy == 0);
+    CHECK(module.ended == (phase == FailingNativeModule::Phase::StartWithoutState ? 0u : 1u));
     REQUIRE(capture.error_messages.size() == 1);
-    CHECK(capture.error_messages.front().find("failing module error") != std::string::npos);
+    CHECK(capture.error_messages.front().message.find("failing module error") != std::string::npos);
+    CHECK(capture.error_messages.front().plugin_id == FAILING_NATIVE_MODULE);
+    CHECK(capture.error_messages.front().step == PERIMETER_GENERATION_MODULE);
+}
+
+// The generator's diagnostic stops the module call before cleanup, but does not skip its end hook.
+TEST_CASE("A perimeter module sees a generator failure in its end hook", "[plugins][perimeter][module-failure]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    orchestrator_handle *handle = reinterpret_cast<orchestrator_handle *>(&host);
+    static StoppingGenerator generator(handle);
+    FailingNativeModule &module = FailingNativeModule::instance(handle);
+    if (host.get_plugin(STOPPING_GENERATOR) == nullptr)
+        REQUIRE(host.register_plugin(generator.c_instance()));
+    if (host.get_plugin(FAILING_NATIVE_MODULE) == nullptr)
+        REQUIRE(host.register_plugin(module.c_instance()));
+
+    module.set_phase(FailingNativeModule::Phase::ObserveGenerator);
+    const PerimeterCancellationCapture capture =
+        run_perimeter_cancellation_case(perimeter_config({}), {STOPPING_GENERATOR, FAILING_NATIVE_MODULE});
+    CHECK(capture.runtime_error);
+    CHECK(capture.runtime_error_message.find(STOPPING_GENERATOR) != std::string::npos);
+    CHECK(capture.perimeter_output_count == 0);
+    CHECK(capture.infill_area_count == 0);
+    CHECK(capture.infill_free_area_count == 0);
+    CHECK(module.legacy == 0);
+    CHECK(module.ended == 1);
+    CHECK(module.stopped_in_end);
+    REQUIRE(capture.error_messages.size() == 1);
+    CHECK(capture.error_messages.front().message.find("generator stopped during node generation") != std::string::npos);
+    CHECK(capture.error_messages.front().plugin_id == STOPPING_GENERATOR);
+    CHECK(capture.error_messages.front().step == STEP_PERIMETER);
 }

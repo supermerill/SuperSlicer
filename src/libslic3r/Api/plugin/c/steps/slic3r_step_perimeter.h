@@ -309,6 +309,7 @@ typedef void (*perimeter_node_rebuild_children_fn)(perimeter_generation_context 
                                                    const expolygon_collection_handle *fill_areas);
 
 struct perimeter_generation_context {
+    /* Legacy generator context. Typed modules use their own plugin_call_context. */
     plugin_run_context *run_ctx;
     const print_handle *print;
     const object_handle *object;
@@ -325,10 +326,13 @@ struct perimeter_generation_context {
     perimeter_node_rebuild_children_fn rebuild_children;
 };
 
+/* Historical publication ABI. The host no longer executes it. New modules
+   must use slic3r_perimeter_generation_module.h; these layouts remain stable. */
 typedef struct perimeter_generation_module_vtable perimeter_generation_module_vtable;
 
 /*
-Created module instance.
+Historical module instance layout; not executed by the host.
+Use slic3r_perimeter_generation_module.h for new modules.
 
 The ctx pointer is owned by the module provider. PerimeterGenerationModule
 instances are long-lived singletons registered/initialized at startup. The
@@ -363,7 +367,9 @@ typedef void (*perimeter_generation_module_end_fn)(void *module_ctx,
                                                    perimeter_generation_context *context);
 
 /*
-Function table for a PerimeterGenerationModule.
+Historical function table for a perimeter generation module. The host no
+longer calls it. The sequence below describes the former protocol; use
+slic3r_perimeter_generation_module.h for the typed hooks.
 
 Call order for one generated area:
 
@@ -396,11 +402,8 @@ struct perimeter_generation_module_vtable {
 };
 
 /*
-Payload for PERIMETER_GENERATION_MODULE.
-
-This service plugin type creates a PerimeterGenerationModule instance. The
-provider fills module.ctx and module.vt during run(). The STEP_PERIMETER plugin
-then calls the module callbacks while generating perimeters.
+Historical PERIMETER_GENERATION_MODULE run payload. The host never dispatches
+this payload; use the typed table in slic3r_perimeter_generation_module.h.
 */
 typedef struct run_ctx_perimeter_generation_module {
     perimeter_generation_module_instance module;
@@ -414,6 +417,7 @@ plugin_ctx_as_generate_perimeter(const plugin_run_context *ctx)
     return (const run_ctx_generate_perimeter *)ctx->data;
 }
 
+/* Decode the historical layout only; the host does not send this payload. */
 static inline run_ctx_perimeter_generation_module *
 plugin_ctx_as_perimeter_generation_module(const plugin_run_context *ctx)
 {

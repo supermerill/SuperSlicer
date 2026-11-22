@@ -5,6 +5,12 @@
 #ifndef slic3r_Api_plugin_cpp_PerimeterStepViews_hpp_
 #define slic3r_Api_plugin_cpp_PerimeterStepViews_hpp_
 
+#include "PluginCall.hpp"
+#include "PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
+
+#include <cstring>
+
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -18,6 +24,102 @@
 
 namespace slic3r_api {
 
+// Build a table from optional C++ hooks; report exceptions without crossing the C ABI.
+template<raw_perimeter_generation_module_start_fn Start,
+         raw_perimeter_generation_module_node_fn Before,
+         raw_perimeter_generation_module_node_fn After,
+         raw_perimeter_generation_module_end_fn End>
+struct PerimeterModuleHooks
+{
+    // Build a table whose context borrows the supplied module instance.
+    static raw_perimeter_generation_module_interface table(void *ctx) noexcept
+    {
+        return {
+            {sizeof(raw_perimeter_generation_module_interface), SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR,
+             SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MINOR, ctx},
+            Start == nullptr ? nullptr : &start,
+            Before == nullptr ? nullptr : &node<Before>,
+            After == nullptr ? nullptr : &node<After>,
+            End == nullptr ? nullptr : &end
+        };
+    }
+
+private:
+    // Report ordinary failures; a cancellation already belongs to the active Print run.
+    template<class Hook>
+    static auto invoke(const plugin_call_context *call, Hook hook) noexcept -> decltype(hook())
+    {
+        try {
+            return hook();
+        } catch (const PluginCancelled &) {
+        } catch (const std::exception &error) {
+            PluginCall(call).error(error.what());
+        } catch (...) {
+            PluginCall(call).error("Unknown exception in perimeter module hook");
+        }
+        if constexpr (!std::is_void_v<decltype(hook())>)
+            return nullptr;
+    }
+
+    // Open tree state or return NULL after reporting failure.
+    static void *start(void *ctx, const plugin_call_context *call, perimeter_generation_context *tree) noexcept
+    {
+        if constexpr (Start != nullptr)
+            return invoke(call, [&] { return Start(ctx, call, tree); });
+        else
+            return nullptr;
+    }
+
+    // Let the selected hook edit the node and stop the run if it fails.
+    template<raw_perimeter_generation_module_node_fn Hook>
+    static void node(void *ctx, void *state, const plugin_call_context *call,
+                     perimeter_generation_context *tree, perimeter_node *target) noexcept
+    {
+        if constexpr (Hook != nullptr)
+            invoke(call, [&] { Hook(ctx, state, call, tree, target); });
+    }
+
+    // Finish the tree and let the hook release its state even if the run stopped.
+    static void end(void *ctx, void *state, const plugin_call_context *call, perimeter_generation_context *tree) noexcept
+    {
+        if constexpr (End != nullptr)
+            invoke(call, [&] { End(ctx, state, call, tree); });
+    }
+};
+
+// Derive from this base with Hooks::table(void *) to publish a typed table without a legacy lifecycle.
+// Keep the registered instance alive at a stable address until the host unloads it.
+template<class Hooks>
+class PerimeterModulePlugin : public PluginBase
+{
+protected:
+    // Own an immutable table for this module instance.
+    explicit PerimeterModulePlugin(orchestrator_handle *host) noexcept
+        : PluginBase(host), m_table(Hooks::table(this)) {}
+    // A copied table would refer to the old instance.
+    PerimeterModulePlugin(const PerimeterModulePlugin &) = delete;
+    // Keep the instance at the address stored in its table.
+    PerimeterModulePlugin &operator=(const PerimeterModulePlugin &) = delete;
+
+private:
+    // Advertise only the typed module lookup, never the legacy lifecycle.
+    plugin_get_interface_fn get_interface_impl() const noexcept final { return &lookup; }
+    // Suppress the legacy callbacks in the plugin's C instance.
+    bool legacy_lifecycle_enabled_impl() const noexcept final { return false; }
+    // Satisfy PluginBase without running any work.
+    void run_impl(const plugin_run_context *) const final {}
+
+    // Borrow this instance's table for the recognized id; return NULL for other ids.
+    static const raw_interface_header *lookup(void *ctx, const char *id) noexcept
+    {
+        if (id == nullptr || std::strcmp(id, SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID) != 0)
+            return nullptr;
+        return &static_cast<const PerimeterModulePlugin *>(static_cast<const PluginBase *>(ctx))->m_table.header;
+    }
+
+    const raw_perimeter_generation_module_interface m_table;
+};
+
 /*
 Perimeter step helpers
 ======================
@@ -30,13 +132,15 @@ then asks the host to run one group through run_region_group(). The host owns
 the temporary perimeter-node tree and calls PerimeterGenerationModule plugins
 while it walks that tree. Modules may edit counters, geometry and extrusion
 handles through the views below, while structural edits go through callbacks
-exposed by the host loop.
+exposed by the host loop. Edit the tree only on the thread calling the hook,
+not from a worker.
 
 Typical stateless module shape:
 
-    void after(void *, void *, perimeter_generation_context *raw_ctx, perimeter_node *raw_node)
+    void after(void *module_ctx, void *, const plugin_call_context *call,
+               perimeter_generation_context *raw_ctx, perimeter_node *raw_node)
     {
-        PerimeterGenerationContextView ctx(raw_ctx);
+        PerimeterGenerationContextView ctx(raw_ctx, call);
         PerimeterNodeView node(raw_node);
 
         if (!node.is_last_perimeter())
@@ -49,19 +153,21 @@ Typical stateless module shape:
 
 Typical stateful module shape:
 
-    void *start(void *, perimeter_generation_context *raw_ctx)
+    void *start(void *module_ctx, const plugin_call_context *call, perimeter_generation_context *raw_ctx)
     {
-        PerimeterGenerationContextView ctx(raw_ctx);
+        PerimeterGenerationContextView ctx(raw_ctx, call);
         return new MyTemporaryCache(ctx);
     }
 
-    void after(void *, void *user_ctx, perimeter_generation_context *raw_ctx, perimeter_node *raw_node)
+    void after(void *module_ctx, void *user_ctx, const plugin_call_context *call,
+               perimeter_generation_context *raw_ctx, perimeter_node *raw_node)
     {
+        PerimeterGenerationContextView ctx(raw_ctx, call);
         MyTemporaryCache &cache = *static_cast<MyTemporaryCache *>(user_ctx);
         ...
     }
 
-    void end(void *, void *user_ctx, perimeter_generation_context *)
+    void end(void *module_ctx, void *user_ctx, const plugin_call_context *, perimeter_generation_context *)
     {
         delete static_cast<MyTemporaryCache *>(user_ctx);
     }
@@ -69,11 +175,15 @@ Typical stateful module shape:
 All handles are borrowed from the host perimeter loop. Do not store these views
 after the callback returns.
 
-module_ctx is the long-lived module instance. user_ctx is optional per-tree
+For PerimeterModulePlugin<Hooks>, cast module_ctx first to
+PerimeterModulePlugin<Hooks> *, then downcast that pointer to the concrete
+module class if the hook needs it. user_ctx is optional per-tree
 state returned by start() and passed back to before(), after() and end(). Use it
 for temporary caches that used to require global maps keyed by perimeter nodes
-or region-island handles. The host calls end() for every module whose start()
-was called before the current perimeter tree is discarded.
+or region-island handles. The host calls end() once when it entered the
+module without start(), start() completed without a stop, or start()
+returned non-null state despite a stop. It skips end() when start() stopped
+the run without returning state.
 */
 
 class PerimeterNodeView
@@ -253,6 +363,15 @@ public:
         assert(m_context != nullptr);
     }
 
+    // Read the same tree as a module, using the module's call for temporary storage.
+    PerimeterGenerationContextView(perimeter_generation_context *context, const plugin_call_context *call)
+        : m_context(context), m_call(call) {
+        assert(m_context != nullptr && m_call != nullptr);
+    }
+
+    // Borrow the module's call for cancellation and diagnostics.
+    PluginCall call() const { return PluginCall(m_call); }
+
     perimeter_generation_context *mutable_handle() const {
         assert(m_context != nullptr);
         return m_context;
@@ -273,6 +392,8 @@ public:
     lifetime rules.
     */
     storage_handle *storage() const {
+        if (m_call != nullptr)
+            return call().storage();
         plugin_run_context *ctx = run_context();
         assert(ctx != nullptr);
         assert(ctx->plugin_storage != nullptr);
@@ -386,6 +507,7 @@ public:
 
 private:
     perimeter_generation_context *m_context = nullptr;
+    const plugin_call_context *m_call = nullptr;
 };
 
 } // namespace slic3r_api

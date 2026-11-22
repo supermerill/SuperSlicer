@@ -36,6 +36,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_plugin_call_context.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_types.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
+#include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_clipper.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
@@ -62,6 +63,22 @@ _Static_assert(offsetof(plugin_vtable, api_version) == 4, "Table version offset"
 _Static_assert(offsetof(plugin_vtable, get_plugin_data) == 8, "Table getter offset");
 _Static_assert(offsetof(plugin_vtable, get_interface) < offsetof(plugin_vtable, setup), "Interface precedes legacy callbacks");
 _Static_assert(SLIC3R_PLUGIN_API_PIPELINE_INTERFACE == 63, "Pipeline interface ABI ID");
+_Static_assert(SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE == 64, "Perimeter module interface ABI ID");
+_Static_assert(SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR == 1u &&
+               SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MINOR == 0u, "Perimeter module ABI");
+_Static_assert(offsetof(raw_perimeter_generation_module_interface, header) == 0, "Interface header comes first");
+_Static_assert(_Generic(((raw_perimeter_generation_module_interface *)0)->start,
+                        void *(*)(void *, const plugin_call_context *, perimeter_generation_context *): 1,
+                        default: 0), "Start returns state and borrows a module call and tree");
+_Static_assert(_Generic(((raw_perimeter_generation_module_interface *)0)->before,
+                        void (*)(void *, void *, const plugin_call_context *, perimeter_generation_context *,
+                                 perimeter_node *): 1, default: 0) &&
+               _Generic(((raw_perimeter_generation_module_interface *)0)->after,
+                        void (*)(void *, void *, const plugin_call_context *, perimeter_generation_context *,
+                                 perimeter_node *): 1, default: 0), "Node hooks borrow state, call, tree and node");
+_Static_assert(_Generic(((raw_perimeter_generation_module_interface *)0)->end,
+                        void (*)(void *, void *, const plugin_call_context *, perimeter_generation_context *): 1,
+                        default: 0), "End releases state with the same call and tree");
 _Static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_MAJOR == 1u &&
                SLIC3R_PLUGIN_API_STEP_SUPPORT_MINOR == 4u, "Support batch ABI");
 _Static_assert(offsetof(pipeline_generate_support_payload, count) == 0 &&

@@ -79,6 +79,17 @@ class PythonExecutionContextTests(unittest.TestCase):
         self.assertEqual(singleton.exclusive_group, "test.singleton")
         self.assertEqual(service.exclusive_group, "")
 
+    def test_perimeter_module_publication_is_unavailable(self):
+        """Report why the legacy wrapper cannot expose the typed service."""
+        module = importlib.import_module("steps.perimeter_module")
+        message = "Python perimeter modules are unavailable"
+        with self.assertRaisesRegex(RuntimeError, message):
+            module.PerimeterModuleContext.from_perimeter_module_run_context(None, 1)
+        with self.assertRaisesRegex(RuntimeError, message):
+            module.PerimeterModuleContext().publish(after=lambda *_: None)
+        with self.assertRaisesRegex(RuntimeError, message):
+            module.PublishedPerimeterGenerationModule(None, None, None, None, None)
+
     def test_low_level_polyholes_releases_partial_allocations_on_failure(self):
         """Inject allocation and point-building failures; every created polygon is freed without touching an unrelated storage allocation."""
         polyholes = load_module(

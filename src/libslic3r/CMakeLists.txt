@@ -129,6 +129,7 @@ set(SLIC3R_SOURCES
 	Api/plugin/c/slic3r_plugin.h
 	Api/plugin/c/slic3r_plugin_api_version_entries.inc
 	Api/plugin/c/slic3r_pipeline_interface.h
+	Api/plugin/c/slic3r_perimeter_generation_module.h
 	Api/plugin/c/slic3r_plugin_call_context.h
 	Api/plugin/c/slic3r_plugin_register_version.h
 	Api/plugin/c/slic3r_plugin_run_context.h
