@@ -354,8 +354,11 @@ TEST_CASE("Normalize fdm retract layer change", "[Config]") {
     config.set("spiral_vase", true, true);
     config.set_key_value("retract_layer_change", new ConfigOptionBools({true, false}));
     config.set_key_value("filament_retract_layer_change", new ConfigOptionBools({true, false}));
+    config.set_key_value("perimeter_generator", new ConfigOptionEnum<PerimeterGeneratorType>(PerimeterGeneratorType::Arachne));
     config.normalize_fdm();
     CHECK(config.option<ConfigOptionBools>("retract_layer_change")->get_values() == std::vector<unsigned char>{0, 0});
+    INFO("The vase mode forces the classic perimeter generator.");
+    CHECK(config.opt_serialize("perimeter_generator") == "classic");
 }
 
 TEST_CASE("Can read ini with invalid items", "[Config]") {
