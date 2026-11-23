@@ -230,13 +230,14 @@ PerimeterRunCapture run_perimeter_and_post_case_with_generic_facet_painting(
     size_t layer_idx,
     const std::vector<GenericFacetPaintingOverride> &paintings);
 
-// Replace one layer with the supplied islands and capture their outputs in input order.
+// Replace the target layer and optionally its lower support, then capture target outputs in order.
 PerimeterMultiIslandRunCapture run_perimeter_multi_island_case(
     const DynamicPrintConfig &config,
     std::initializer_list<const char *> active_plugins,
     const ExPolygons &areas,
     size_t layer_idx,
-    double height_mm = 10.);
+    double height_mm = 10.,
+    const ExPolygon *lower_area = nullptr);
 
 /* Role and flow of one published perimeter loop (the path carried by its loop wrapper). */
 struct PerimeterLoopPayload

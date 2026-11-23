@@ -8,6 +8,7 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Config/FFFPrintConfig.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
@@ -187,8 +188,8 @@ TEST_CASE("Perimeter defaults prefer Classic then Arachne then Simple", "[plugin
     CHECK(Steps::default_provider_from_group({simple}) == simple);
 }
 
-// Read registered perimeter descriptions without mutation and check execution priority separately from the classic algorithm's preference.
-TEST_CASE("ClassicPerimeterGenerator is registered and selectable skeleton", "[plugins][perimeter][classic-generator]")
+// Check Classic's pipeline table, selection priority, and generation of a compatible region group.
+TEST_CASE("ClassicPerimeterGenerator is registered and selectable", "[plugins][perimeter][classic-generator]")
 {
     // This test protects the STEP_PERIMETER skeleton: the plugin appears as a
     // selectable perimeter generator and runs through the host perimeter tree
@@ -203,6 +204,15 @@ TEST_CASE("ClassicPerimeterGenerator is registered and selectable skeleton", "[p
     CHECK(plugin->get_step() == STEP_PERIMETER);
     CHECK(plugin->get_priority() == 0);
     CHECK(plugin->get_exclusive_group_priority() == 0);
+    CHECK_FALSE(plugin->has_legacy_lifecycle());
+    const raw_pipeline_interface *table = plugin->pipeline_interface();
+    REQUIRE(table != nullptr);
+    CHECK(table->header.struct_size == sizeof(raw_pipeline_interface));
+    CHECK(table->header.major == SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR);
+    CHECK(table->header.minor == SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR);
+    CHECK(table->setup != nullptr);
+    CHECK(table->run != nullptr);
+    CHECK(table->finalize != nullptr);
 
     const DynamicPrintConfig config = perimeter_config({{"perimeters", "1"}});
     const ExPolygon surface = rectangle_expolygon(-10., -10., 10., 10.);

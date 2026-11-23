@@ -921,12 +921,17 @@ PerimeterMultiIslandRunCapture run_perimeter_multi_island_case(
     std::initializer_list<const char *> active_plugins,
     const ExPolygons &areas,
     const size_t layer_idx,
-    const double height_mm)
+    const double height_mm,
+    const ExPolygon *lower_area)
 {
     PreparedPerimeterPrint prepared;
     prepare_box_print(prepared, config, height_mm);
     PrintObject &object = prepared.print.object(0);
     REQUIRE(layer_idx < object.layer_count());
+    if (lower_area != nullptr) {
+        REQUIRE(layer_idx > 0);
+        replace_layer_island(object.layer(layer_idx - 1), *lower_area);
+    }
     Layer &layer = object.layer(layer_idx);
     replace_layer_islands(layer, areas);
     rebuild_island_overlap_graph(object);

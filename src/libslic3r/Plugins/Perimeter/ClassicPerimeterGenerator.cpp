@@ -42,14 +42,20 @@ ClassicPerimeterGenerator
 This plugin implements the fixed-width perimeter generator for STEP_PERIMETER.
 The host owns the perimeter-tree traversal; this plugin supplies the callback
 that generates one perimeter node at a time for a compatible group of regions.
+Island tasks borrow execution storage backed by one shared allocation
+registry. Each task keeps its region settings, geometry and generator state
+local. Overhang calculation reads only the input slices of lower islands.
 
 The normal execution flow is:
 
-    run_impl()
-    |-- read the island's region settings with RegionSettings
-    |-- split the island into groups with compatible perimeter parameters
-    |-- prepare one ClassicGeneratorState for each group
-    `-- call the host's run_region_group() with generate_one_perimeter()
+    pipeline_setup() [reserve progress for all islands]
+    pipeline_run()
+    `-- parallel_for -> run_island [bind one host island to the task]
+        `-- generate_island() [borrow a per-island view of the execution]
+            |-- read the island's region settings with RegionSettings
+            |-- split the island into groups with compatible perimeter parameters
+            |-- prepare one ClassicGeneratorState for each root area
+            `-- call the host's run_region_group() with generate_one_perimeter()
 
     generate_one_perimeter()
     |-- if no more perimeter is needed, publish the remaining area as inner
@@ -81,6 +87,10 @@ not order the tree or generate infill.
 namespace slic3r_api { namespace Perimeter { namespace ClassicPerimeterGeneratorPlugin {
 
 namespace {
+
+// Build groups for the borrowed island and lend their local state to the host.
+// Return zero on stop or failure; report exceptions without crossing the C ABI.
+int32_t generate_island(void *, const plugin_run_context *run_ctx) noexcept;
 
 // Append a storage-owned loop wrapper around a copied path. The wrapper owns
 // shell flags while the path receives the supplied role and flow; input stays borrowed.
@@ -1456,32 +1466,31 @@ void ClassicPerimeterGenerator::inilialize_impl(storage_handle *) const
     add_classic_perimeter_gui_rules(m_orchestrator);
 }
 
-const char *ClassicPerimeterGenerator::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> ClassicPerimeterGenerator::pipeline_setup(
+    PluginCall call, pipeline_perimeter_payload &payload) const
 {
-    return "Classic perimeter generator: %u / %u islands";
+    return make_perimeter_island_progress(call, payload, "Classic perimeter generator: %u / %u islands");
 }
 
-void ClassicPerimeterGenerator::setup_run_impl(const plugin_run_context *run_ctx) const
+void ClassicPerimeterGenerator::pipeline_run(
+    PluginCall call, pipeline_perimeter_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_generate_perimeter *ctx = plugin_ctx_as_generate_perimeter(run_ctx);
-    if (ctx != nullptr && ctx->island != nullptr)
-        progress().add_max(1);
+    run_perimeter_islands(call, payload, progress, &generate_island);
 }
 
-void ClassicPerimeterGenerator::run_impl(const plugin_run_context *run_ctx) const
+namespace {
+int32_t generate_island(void *, const plugin_run_context *run_ctx) noexcept
+try
 {
     throw_if_cancelled(run_ctx);
     const run_ctx_generate_perimeter *ctx = plugin_ctx_as_generate_perimeter(run_ctx);
     if (ctx == nullptr || ctx->island == nullptr || ctx->run_region_group == nullptr ||
         run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
-        return;
-
-    throw_if_cancelled(run_ctx);
+        return 0;
 
     const LayerIsland island(ctx->island);
     if (island.region_count() == 0)
-        return;
+        return 1;
 
     // Classic cannot safely share one perimeter tree between regions with
     // different perimeter counts, flows, overhang behavior or thin-perimeter
@@ -1541,18 +1550,31 @@ void ClassicPerimeterGenerator::run_impl(const plugin_run_context *run_ctx) cons
                                             run_ctx);
 
             throw_if_cancelled(run_ctx);
-            ctx->run_region_group(ctx,
-                                  handles.empty() ? nullptr : handles.data(),
-                                  uint32_t(handles.size()),
-                                  root_area.handle(),
-                                  &state,
-                                  &generate_one_perimeter);
+            if (ctx->run_region_group(ctx,
+                                      handles.empty() ? nullptr : handles.data(),
+                                      uint32_t(handles.size()),
+                                      root_area.handle(),
+                                      &state,
+                                      &generate_one_perimeter) == 0)
+                return 0;
             throw_if_cancelled(run_ctx);
         }
     }
 
-    progress().increment();
+    return 1;
 }
+catch (const PluginCancelled &) {
+    return 0;
+}
+catch (const std::exception &error) {
+    report_error(run_ctx, error.what());
+    return 0;
+}
+catch (...) {
+    report_error(run_ctx, "Unknown exception in classic perimeter generation");
+    return 0;
+}
+} // namespace
 
 void register_classic_perimeter_generator_plugin(orchestrator_handle *orch)
 {
