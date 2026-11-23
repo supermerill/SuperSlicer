@@ -92,14 +92,11 @@ ExtrusionEntityCollection &LayerRegionIsland::mutable_extrusion(ExtrusionRole ro
 }
 
 void LayerRegionIsland::remove_empty_extrusions() {
-    std::vector<ExtrusionRole> to_del;
-    for (auto &entry : m_extrusion_regions) {
-        if (entry.second.ExtrusionEntity::empty()) {
-            to_del.push_back(entry.first);
-        }
-    }
-    for (ExtrusionRole role : to_del) {
-        m_extrusion_regions.erase(role);
+    for (auto it = m_extrusion_regions.begin(); it != m_extrusion_regions.end();) {
+        if (it->second.ExtrusionEntity::empty())
+            it = m_extrusion_regions.erase(it);
+        else
+            ++it;
     }
 }
 

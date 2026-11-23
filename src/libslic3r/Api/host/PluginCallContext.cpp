@@ -31,6 +31,7 @@
 //   plugin_call_report_error -> report_error -> mark failed, stop run, queue diagnostic
 //   plugin_call_report_progress -> report_progress -> clamp, drop non-increasing updates without text, publish
 //   plugin_call_execution_storage -> execution_storage -> borrow owned storage
+//   PluginExecution::legacy_context -> lend the same execution to a per-item generator body
 //   plugin_call_parallel_for -> TBB range dispatch
 //       -> poll cancellation, bind the execution's run, and call the plugin with local scratch
 //       -> restore the thread's previous run on return or exception
@@ -110,6 +111,21 @@ int32_t plugin_call_parallel_for(const plugin_call_context *ctx, uint32_t begin,
 }
 
 namespace Slic3r {
+
+plugin_run_context PluginExecution::legacy_context(void *data) const noexcept
+{
+    plugin_run_context context = {};
+    context.step = m_context.step;
+    context.print = reinterpret_cast<const print_handle *>(m_context.print);
+    context.plugin_storage = execution_storage();
+    context.data = data;
+    context.host_context = &m_context;
+    context.is_cancelled = orchestrator_plugin_is_cancelled;
+    context.report_warning = orchestrator_plugin_report_warning;
+    context.report_error = orchestrator_plugin_report_error;
+    context.report_progress = orchestrator_plugin_report_progress;
+    return context;
+}
 
 PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print &print, slicing_step_t step,
                                  Orchestrator::RunContext &run_context, std::atomic_bool *first_error)

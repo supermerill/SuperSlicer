@@ -57,6 +57,8 @@ typedef void (*plugin_report_progress_fn)(plugin_host_context *host_context, dou
 
 /*
 Context passed to setup(), setup_run() and run().
+Pipeline perimeter generators also receive this view for one island inside
+run_island; see steps/slic3r_step_perimeter.h for its field values and lifetime.
 step identifies the slicing stage. data points to that stage's call data,
 documented in Api/plugin/c/steps/slic3r_step_*.h. Use its plugin_ctx_as_* helper
 to access data with the correct type.

@@ -6,7 +6,7 @@
 #define slic3r_step_perimeter_h_
 
 #define SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR 0u
+#define SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR 1u
 
 #include "slic3r_step_common.h"
 #include "../slic3r_extrusion_entity.h"
@@ -17,11 +17,15 @@ extern "C" {
 
 /* Declare the payload tag here so C callback prototypes do not introduce distinct prototype-scope types. */
 struct run_ctx_generate_perimeter;
+struct plugin_call_context;
 
 /*
 Payload for STEP_PERIMETER.
 
-This step generates perimeters for one layer island of one object.
+This step generates perimeters for one layer island of one object at a time.
+The pipeline passes all island records together, and the generator schedules
+each record through its run_island callback. Legacy generators receive one
+record as before and do not use run_island.
 
 The input island may intersect several layer regions. A perimeter plugin should
 decide which regions can be processed together, usually by grouping regions
@@ -110,7 +114,11 @@ but a generator may pass a region-specific subset if it already split the
 island.
 
 The callback is synchronous: generator_context only needs to stay alive until
-run_region_group() returns.
+run_region_group() returns. Returns nonzero on success, or zero on stop or
+failure. A pipeline island must not publish more output after a zero return;
+the host skips its fill publication. An empty area succeeds without generating a group.
+If no regions resolve, the pipeline treats that as a successful no-op;
+the legacy call returns zero.
 */
 typedef int32_t (*perimeter_run_region_group_fn)(
     const struct run_ctx_generate_perimeter *ctx,
@@ -125,7 +133,10 @@ Move one extrusion entity into a layer region island.
 
 role selects which extrusion bucket is replaced, for example perimeter or gap
 fill. Passing extrusion == NULL clears the bucket for that role. Returns
-non-zero on success.
+nonzero on success. Without an active island, or for a group outside that
+island, returns zero without changing the destination or consuming the source.
+If a stop is observed after preparing the source, returns zero and leaves
+the destination unchanged; a non-null source has already been consumed.
 */
 typedef int32_t (*perimeter_set_region_island_extrusion_fn)(
     layer_region_island_handle *region_island,
@@ -143,6 +154,27 @@ Returns non-zero on success.
 typedef int32_t (*perimeter_set_region_island_surfaces_fn)(
     layer_region_island_handle *region_island,
     surface_collection_handle *surfaces);
+
+/* Run the generator body synchronously on the island task's thread. The
+   borrowed context presents the generator's execution as a legacy call:
+   step is STEP_PERIMETER, print is this Print, data points to this island's
+   record, host_context forwards cancellation and diagnostics to the generator
+   execution, plugin_storage is that execution's storage, and progress_context
+   is NULL. The legacy report_progress callback publishes status directly;
+   use the pipeline call for progress shared across islands. Return nonzero on success.
+   Never retain the context or throw across the C ABI. */
+typedef int32_t (*perimeter_generate_island_fn)(void *user, const plugin_run_context *context);
+
+/* Invoke the body inside the host's island scope. Publish its fill domains
+   only on success and if it processed a region group with run_region_group.
+   Direct extrusion publication alone does not compute fill domains.
+   Pass the record and call of this execution, on its run thread or from
+   plugin_call_parallel_for. Call exactly once per record, unless the execution stops.
+   Only its island may be edited. Returns zero on stop or failure. Concurrent
+   islands share one stop state: the first error accepted by the host wins,
+   regardless of record order; other tasks stop cooperatively. */
+typedef int32_t (*perimeter_run_island_fn)(const struct run_ctx_generate_perimeter *island,
+    const struct plugin_call_context *call, void *user, perimeter_generate_island_fn generate);
 
 typedef struct run_ctx_generate_perimeter {
     /*
@@ -176,7 +208,21 @@ typedef struct run_ctx_generate_perimeter {
     */
     perimeter_set_region_island_extrusion_fn set_region_island_extrusion;
 
+    /* Pipeline entry point (1.1). NULL in a legacy run. */
+    perimeter_run_island_fn run_island;
 } run_ctx_generate_perimeter;
+
+/* Pipeline callbacks borrow the host-owned, read-only islands[0..count)
+   records ordered by object, layer and island until the execution ends
+   (islands may be NULL when count is 0). Do not retain or modify them.
+   Different records can run concurrently. A record's callbacks are scoped
+   to the same thread as the generator body supplied to run_island. During
+   the step, generators and module hooks may read only input data from
+   other islands, not output another task may be writing. */
+typedef struct pipeline_perimeter_payload {
+    uint32_t count;
+    const run_ctx_generate_perimeter *islands;
+} pipeline_perimeter_payload;
 
 /*
 Perimeter generation node.
@@ -309,7 +355,7 @@ typedef void (*perimeter_node_rebuild_children_fn)(perimeter_generation_context 
                                                    const expolygon_collection_handle *fill_areas);
 
 struct perimeter_generation_context {
-    /* Legacy generator context. Typed modules use their own plugin_call_context. */
+    /* Generator's legacy or synthetic context. Typed modules use their own plugin_call_context. */
     plugin_run_context *run_ctx;
     const print_handle *print;
     const object_handle *object;

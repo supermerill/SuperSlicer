@@ -43,10 +43,13 @@
 This module runs perimeter plugins and publishes their extrusion trees and remaining infill areas.
 Orchestrator is the plugin manager; StepSelectorTraits.hpp defines the selector metadata registered here.
 Plugins read sliced islands and region settings. The host stores perimeter extrusion
-trees and remaining infill areas on those islands. Islands run in sequence.
+trees and remaining infill areas on those islands. A pipeline generator
+schedules independent islands; a legacy generator visits them in sequence.
 No callback exception escapes through C. The selected modules are borrowed
-for one step run. Each owns temporary storage via its execution; module hooks
-and the generator share the Print's stop state, and only the first error is
+for one step run. Each execution owns temporary storage whose registry is locked
+when workers add or remove allocations. Each task is responsible for its use
+of the objects it allocates. The hooks and generator share the Print's stop
+state, and only the first error is
 reported. A module's own tree state is opened and closed around each traversal.
 
 Operation notes:
@@ -58,6 +61,8 @@ Representative direct calls (branches are not a timeline):
     run_step()
         |-- create_perimeter_generation_modules() [select cached hooks; allocate execution storage]
         |-- count_layer_islands()
+        |-- run_pipeline_perimeters() [lend the runner one ordered record per island; restore deferred cancellation after finalization]
+        |   `-- run_pipeline_island() [bind island state around generation and final fill publication]
         |-- plugin->setup()
         `-- run_generator_for_island()
 
@@ -125,18 +130,21 @@ namespace {
 //     Orchestrator::register_builtin_step_selector
 //   run_step
 //     count_layer_islands
-//     Plugin::setup
-//     run_generator_for_island
-//       Plugin::setup_run
-//       Plugin::run
+//     run_pipeline_perimeters -> run_pipeline_island [one task per island]
+//     Plugin::setup -> run_generator_for_island [legacy, one island at a time]
+//       Plugin::setup_run -> Plugin::run
 // Plugins read sliced islands and region settings. The host writes perimeter trees and infill areas
-// to those islands. Islands run in sequence; callback failures are contained at the C boundary.
+// to those islands. The legacy branch runs in sequence; both branches contain callback failures at the C boundary.
 
 /* The normal call flow and the separate direct-publication service are:
 
        StepGeneratePerimeter::run_step()
        |-- select the STEP_PERIMETER generator and count sliced islands
-       |-- generator.setup() once, advertising that island count
+       |-- pipeline table available?
+       |   `-- run_pipeline_perimeters() -> runner with all island records
+       |       `-- run_pipeline_island() for each scheduled record
+       |           `-- bind the island while its generator body runs and its fill is finalized
+       |-- legacy generator.setup() once, advertising the island count
        `-- walk print.objects()
            `-- walk object.layers()
                `-- walk layer.islands()
@@ -162,9 +170,9 @@ namespace {
                        |   |   |-- finish started modules with end(), also on early exit
                        |   |   `-- publish_region_group(), only after successful traversal
                        |   |       |-- collect_extrusions() recursively preserves tree scopes
-                       |   |       |-- replace the region-island PERIMETERS bucket on its first
-                       |   |       |   publication in this island run, append to it afterwards
-                       |   |       `-- collect_leaf_areas() into the run's two fill domains
+                       |   |       |-- collect_leaf_areas() into the run's two fill domains
+                       |   |       `-- reserve and check for a stop before replacing the first
+                       |   |           PERIMETERS bucket or appending on subsequent calls
                        |   `-- set_region_island_extrusion_callback(), when requested
                        |       |-- stage source scopes for the selected generator-owned bucket
                        |       `-- replace the bucket, or clear it for a null source
@@ -309,6 +317,7 @@ struct PerimeterRunContext
     // A perimeter generator is expected to call run_region_group(). If it does
     // not, there is nothing safe to publish for this island.
     bool used_region_group = false;
+    bool region_group_failed = false; // Prevent later publication if a pipeline body ignores a failed group.
 
     // Region islands that already received perimeters during this island run.
     // A region group split into several connected pieces publishes each piece
@@ -331,6 +340,10 @@ struct PerimeterModuleRun
 
 // Check for a failed callback or a stopped Print before another hook or publication.
 bool has_deferred_stop(const PerimeterRunContext &run);
+// Prepare a group's paths and fill areas and publish its path bucket only if still running.
+bool publish_region_group(PerimeterRunContext &run, LayerRegionIsland &region_island, PerimeterTree &tree);
+// Prepare the two fill domains, their required bounding boxes and the slice, then move them into the island unless stopped.
+bool assign_island_outputs(LayerSliceIsland &island, PerimeterRunContext &run);
 // Keep the first exception and report through the borrowed context of the active caller.
 void defer_current_perimeter_exception(PerimeterRunContext &run,
                                        const plugin_run_context *report_context) noexcept;
@@ -355,13 +368,23 @@ void call_module_end_noexcept(std::vector<PerimeterModuleRun> &modules,
 bool run_generator_for_island(Orchestrator &orchestrator, Plugin &plugin, Print &print, PrintObject &object,
                               Layer &layer, LayerSliceIsland &island, plugin_host_context &host_context,
                               std::atomic_bool &execution_error, const std::vector<PerimeterModuleExecution> &modules);
+// Dispatch the ordered, borrowed island batch, retaining its contexts until all tasks join.
+void run_pipeline_perimeters(Orchestrator &host, Print &print, Plugin &plugin,
+                             const raw_pipeline_interface &table, size_t count,
+                             const std::vector<PerimeterModuleExecution> &modules, std::atomic_bool &first_error);
+// Run a borrowed generator body in this island's scope and publish fill areas on success.
+// Report failures on the generator's execution and return zero without crossing the C ABI.
+int32_t run_pipeline_island(const run_ctx_generate_perimeter *record, const plugin_call_context *call,
+                            void *user, perimeter_generate_island_fn generate) noexcept;
 
 thread_local PerimeterRunContext *g_active_perimeter_run = nullptr;
 
 bool has_deferred_stop(const PerimeterRunContext &run)
 {
     const plugin_run_context &generator = *run.generator_run_context;
-    return run.deferred_exception.captured() ||
+    const std::atomic_bool *first_error = generator.host_context != nullptr ? generator.host_context->first_error : nullptr;
+    return run.region_group_failed || run.deferred_exception.captured() ||
+        (first_error != nullptr && first_error->load(std::memory_order_relaxed)) ||
         (generator.is_cancelled != nullptr && generator.is_cancelled(generator.host_context));
 }
 
@@ -1004,7 +1027,7 @@ create_perimeter_generation_modules(Orchestrator &host, Print &print,
     return modules;
 }
 
-void publish_region_group(PerimeterRunContext &run,
+bool publish_region_group(PerimeterRunContext &run,
                           LayerRegionIsland &region_island,
                           PerimeterTree &tree)
 {
@@ -1015,18 +1038,31 @@ void publish_region_group(PerimeterRunContext &run,
     ExtrusionEntity perimeters(ExtrusionEntity::Children{}, true, true, false);
     perimeters.set_can_sort_reverse(false, false);
     collect_extrusions(tree.root, perimeters);
-
-    ExtrusionEntity &dst = region_island.mutable_extrusion(LayerRegionIsland::PERIMETERS);
-    if (run.published_region_islands.insert(&region_island).second)
-        dst.children().clear();
-    ExtrusionEntity::Children &dst_children = dst.children();
-    ExtrusionEntity::Children &src_children = perimeters.children();
-    dst_children.reserve(dst_children.size() + src_children.size());
-    dst_children.insert(dst_children.end(), std::make_move_iterator(src_children.begin()), std::make_move_iterator(src_children.end()));
-    src_children.clear();
-    region_island.remove_empty_extrusions();
-
     collect_leaf_areas(tree.root, run.infill_areas, run.infill_free_areas);
+
+    if (has_deferred_stop(run))
+        return false;
+    const bool replace = run.published_region_islands.insert(&region_island).second;
+    ExtrusionEntity::Children &src_children = perimeters.children();
+    const auto &buckets = region_island.extrusion_buckets();
+    if (buckets.find(LayerRegionIsland::PERIMETERS) == buckets.end()) {
+        // Keep the staged children off the island until a new bucket can be published.
+        if (has_deferred_stop(run))
+            return false;
+        region_island.mutable_extrusion(LayerRegionIsland::PERIMETERS).children().swap(src_children);
+    } else {
+        ExtrusionEntity::Children &dst_children = region_island.mutable_extrusion(LayerRegionIsland::PERIMETERS).children();
+        // Reserve before clearing so a failed allocation leaves the existing paths intact.
+        dst_children.reserve((replace ? 0 : dst_children.size()) + src_children.size());
+        if (has_deferred_stop(run))
+            return false;
+        if (replace)
+            dst_children.clear();
+        dst_children.insert(dst_children.end(), std::make_move_iterator(src_children.begin()), std::make_move_iterator(src_children.end()));
+    }
+
+    region_island.remove_empty_extrusions();
+    return true;
 }
 
 int32_t run_region_group_callback(const run_ctx_generate_perimeter *ctx,
@@ -1039,15 +1075,24 @@ int32_t run_region_group_callback(const run_ctx_generate_perimeter *ctx,
     // This is the main host-side execution loop for a generator-selected region
     // group. The plugin supplies generate_node(), while the host owns traversal,
     // module calls, cancellation checks, and final publication.
-    if (ctx == nullptr || ctx->host_context == nullptr || generate_node == nullptr)
+    if (ctx == nullptr || ctx->host_context == nullptr)
         return 0;
 
     PerimeterRunContext &run = *reinterpret_cast<PerimeterRunContext *>(ctx->host_context);
     if (run.island == nullptr || run.generator_run_context == nullptr)
         return 0;
-    if (has_deferred_stop(run))
+    const bool pipeline = ctx->run_island != nullptr;
+    const auto fail = [&run, pipeline]() {
+        if (pipeline)
+            run.region_group_failed = true;
         return 0;
-    run.used_region_group = true;
+    };
+    if (generate_node == nullptr)
+        return fail();
+    if (has_deferred_stop(run))
+        return fail();
+    if (!pipeline)
+        run.used_region_group = true;
 
     try {
         const ExPolygon *root_expolygon = root_area == nullptr ? &run.island->get_slice() : to_expolygon(root_area);
@@ -1056,7 +1101,8 @@ int32_t run_region_group_callback(const run_ctx_generate_perimeter *ctx,
 
         LayerRegionSetCPtrs regions = region_set_from_handles(region_handles, region_count, *run.island);
         if (regions.empty())
-            return 0;
+            return pipeline ? 1 : 0;
+        run.used_region_group = true;
 
         // One region group maps to one LayerRegionIsland. Generators can call
         // this callback for several compatible region sets. Publication remains
@@ -1124,15 +1170,14 @@ int32_t run_region_group_callback(const run_ctx_generate_perimeter *ctx,
 
         call_module_end_noexcept(modules, generation_context, run);
         if (!result || has_deferred_stop(run))
-            return 0;
+            return fail();
 
-        publish_region_group(run, region_island, tree);
-        return result;
+        return publish_region_group(run, region_island, tree) ? 1 : fail();
     } catch (...) {
         // Returning zero first lets Python/ctypes regain control. Cancellation
         // or failure is restored only after the generator callback returns.
         contain_current_perimeter_exception(&run, run.generator_run_context);
-        return 0;
+        return fail();
     }
 }
 
@@ -1144,12 +1189,14 @@ int32_t set_region_island_extrusion_callback(layer_region_island_handle *region_
     // is mapped to the LayerRegionIsland bucket so plugins can use public role
     // flags without knowing the host storage enum.
     PerimeterRunContext *run = g_active_perimeter_run;
-    if (run != nullptr && has_deferred_stop(*run))
+    if (run == nullptr || has_deferred_stop(*run))
         return 0;
 
     try {
         LayerRegionIsland *region_island = to_region_island(region_island_handle);
-        if (region_island == nullptr)
+        const LayerRegionIslandCRefs groups = std::as_const(*run->island).regions_islands();
+        if (region_island == nullptr || std::none_of(groups.begin(), groups.end(),
+            [region_island](const LayerRegionIsland &group) { return &group == region_island; }))
             return 0;
 
         // Prepare the consumed entity in scratch storage before changing the
@@ -1158,13 +1205,15 @@ int32_t set_region_island_extrusion_callback(layer_region_island_handle *region_
         if (extrusion_handle != nullptr)
             append_source_extrusions(prepared, *to_extrusion(extrusion_handle));
 
-        ExtrusionEntity &dst = region_island->mutable_extrusion(bucket_role_from_raw(role));
+        const ExtrusionRole bucket_role = bucket_role_from_raw(role);
+        if (has_deferred_stop(*run))
+            return 0;
+        ExtrusionEntity &dst = region_island->mutable_extrusion(bucket_role);
         std::swap(dst, prepared);
         region_island->remove_empty_extrusions();
         return 1;
     } catch (...) {
-        contain_current_perimeter_exception(
-            run, run != nullptr ? run->generator_run_context : nullptr);
+        contain_current_perimeter_exception(run, run->generator_run_context);
         return 0;
     }
 }
@@ -1187,20 +1236,25 @@ void clear_layer_outputs(Layer &layer)
         region.clear();
 }
 
-void assign_island_outputs(LayerSliceIsland &island, PerimeterRunContext &run)
+bool assign_island_outputs(LayerSliceIsland &island, PerimeterRunContext &run)
 {
     // The step stores two related fill domains:
     // - infill_free_areas: strict remaining free space after perimeters;
     // - infill_areas: print domain that may overlap perimeters for anchoring.
     // Both are validated here because plugins may emit many small child pieces.
-    run.infill_areas = ensure_valid(std::move(run.infill_areas));
-    run.infill_free_areas = ensure_valid(std::move(run.infill_free_areas));
+    ExPolygons infill_areas = ensure_valid(std::move(run.infill_areas));
+    ExPolygons infill_free_areas = ensure_valid(std::move(run.infill_free_areas));
+    ExPolygons perimeter_slices = union_ex(ExPolygons{island.get_slice()});
+    BoundingBoxes infill_areas_bboxes = get_extents_vector(infill_areas);
 
-    ApiInternal::LayerIslandAccess::set_infill_areas(island, std::move(run.infill_areas));
+    if (has_deferred_stop(run))
+        return false;
+    ApiInternal::LayerIslandAccess::set_infill_areas(island, std::move(infill_areas), std::move(infill_areas_bboxes));
     ApiInternal::LayerIslandAccess::infill_free_areas_mutable(island) =
-        std::move(run.infill_free_areas);
+        std::move(infill_free_areas);
     ApiInternal::LayerIslandAccess::perimeter_slices_mutable(island) =
-        union_ex(ExPolygons{island.get_slice()});
+        std::move(perimeter_slices);
+    return true;
 }
 
 size_t count_layer_islands(const Print &print)
@@ -1274,9 +1328,74 @@ bool run_generator_for_island(Orchestrator &orchestrator,
     throw_if_perimeter_stopped(
         orchestrator, print, plugin, execution_error, perimeter_context, "run");
 
-    if (perimeter_context.used_region_group)
-        assign_island_outputs(island, perimeter_context);
+    if (perimeter_context.used_region_group && !assign_island_outputs(island, perimeter_context))
+        throw_if_perimeter_stopped(orchestrator, print, plugin, execution_error, perimeter_context, "run");
     return perimeter_context.used_region_group;
+}
+
+void run_pipeline_perimeters(Orchestrator &host, Print &print, Plugin &plugin,
+                             const raw_pipeline_interface &table, size_t count,
+                             const std::vector<PerimeterModuleExecution> &modules, std::atomic_bool &first_error)
+{
+    if (count > (std::numeric_limits<uint32_t>::max)())
+        throw std::overflow_error("STEP_PERIMETER island count exceeds the pipeline payload limit.");
+
+    std::vector<PerimeterRunContext> contexts;
+    std::vector<run_ctx_generate_perimeter> records;
+    contexts.reserve(count);
+    records.reserve(count);
+    for (PrintObject &object : print.objects())
+        for (Layer &layer : object.layers())
+            for (LayerSliceIsland &island : layer.islands()) {
+                PerimeterRunContext &context = contexts.emplace_back(modules);
+                context.orchestrator = &host;
+                context.generator_plugin = &plugin;
+                context.print = &print;
+                context.object = &object;
+                context.layer = &layer;
+                context.island = &island;
+                records.push_back({reinterpret_cast<const print_handle *>(&print),
+                    reinterpret_cast<const object_handle *>(&object), reinterpret_cast<const layer_handle *>(&layer),
+                    reinterpret_cast<const layer_island_handle *>(&island), &context, &run_region_group_callback,
+                    &set_region_island_extrusion_callback, &run_pipeline_island});
+            }
+    pipeline_perimeter_payload payload{uint32_t(records.size()), records.data()};
+    try {
+        Detail::run_pipeline_plugin(host, print, STEP_PERIMETER, plugin, table, &payload, {}, &first_error);
+    } catch (const Detail::PluginStopped &) {
+        // The runner has finalized the session and joined its workers. Rethrow a
+        // native cancellation held by an island unless a cause is already recorded.
+        if (host.plugin_stop_cause(&print).kind == Orchestrator::PluginStopCause::Kind::Unknown)
+            for (const PerimeterRunContext &context : contexts)
+                throw_deferred_perimeter_cancellation(context);
+        throw;
+    }
+}
+
+int32_t run_pipeline_island(const run_ctx_generate_perimeter *record, const plugin_call_context *call,
+                            void *user, perimeter_generate_island_fn generate) noexcept
+{
+    if (record == nullptr || record->host_context == nullptr || call == nullptr || generate == nullptr)
+        return 0;
+    PerimeterRunContext &run = *static_cast<PerimeterRunContext *>(record->host_context);
+    const PluginExecution &execution = *reinterpret_cast<const PluginExecution *>(call);
+    plugin_run_context context = execution.legacy_context(const_cast<run_ctx_generate_perimeter *>(record));
+    run.generator_run_context = &context;
+    const ActivePerimeterRunGuard active_run(run);
+    bool success = false;
+    try {
+        if (!has_deferred_stop(run)) {
+            const bool generated = generate(user, &context) != 0;
+            if (run.region_group_failed || (!generated && !has_deferred_stop(run)))
+                execution.report_error("Perimeter island generation failed without a diagnostic.");
+            else if (!has_deferred_stop(run))
+                success = !run.used_region_group || assign_island_outputs(*run.island, run);
+        }
+    } catch (...) {
+        defer_current_perimeter_exception(run, &context);
+    }
+    run.generator_run_context = nullptr;
+    return success ? 1 : 0;
 }
 
 void collect_extrusions(PerimeterTreeNode &node, ExtrusionEntity &out)
@@ -1341,6 +1460,10 @@ void run_step(Orchestrator &orchestrator, Print &print)
     const std::vector<PerimeterModuleExecution> modules =
         create_perimeter_generation_modules(orchestrator, print, *run, first_error);
     const size_t run_count = count_layer_islands(print);
+    if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
+        run_pipeline_perimeters(orchestrator, print, *plugin, *table, run_count, modules, first_error);
+        return;
+    }
     std::atomic_bool execution_error { false };
     plugin_host_context host_context =
         Detail::prepare_guarded_plugin_host_context(orchestrator, STEP_PERIMETER, *plugin, print, execution_error);

@@ -301,12 +301,14 @@ inline void run_single_run_plugin(Orchestrator &orchestrator, Print &print, slic
 
 // Borrow this Print's run context, table and payload for one synchronous
 // execution. Release execution storage after finalizing a returned session.
+// When supplied, first_error is shared with services called by the plugin.
 // On success or a null session without a stop, run the optional host callable
 // before completing progress. Propagate cancellation or failure instead.
 // Throw std::logic_error if the Print has no bound run context.
 inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicing_step_t step,
                                 Plugin &plugin, const raw_pipeline_interface &table, void *payload,
-                                const std::function<void()> &after_run = {})
+                                const std::function<void()> &after_run = {},
+                                std::atomic_bool *first_error = nullptr)
 {
     Orchestrator::RunContext *context = orchestrator.find_run_context(&print);
     if (context == nullptr)
@@ -317,7 +319,7 @@ inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicin
     bool stopped;
     Orchestrator::PluginStopCause cause;
     {
-        PluginExecution execution(orchestrator, plugin, print, step, *context);
+        PluginExecution execution(orchestrator, plugin, print, step, *context, first_error);
         void *session = nullptr;
         if (!execution.stopped()) {
             try {

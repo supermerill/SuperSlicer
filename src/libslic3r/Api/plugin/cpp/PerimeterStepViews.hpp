@@ -2,6 +2,18 @@
 ///|/
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
+/*
+C++ helpers for perimeter generators and the modules that adjust their trees.
+For a STEP_PERIMETER 1.1 pipeline, reserve progress in pipeline_setup, then
+schedule the same borrowed island batch in pipeline_run. The host binds each
+island before invoking the generator body. The module hooks declared here are a
+separate interface; the host calls them during each island's tree traversal.
+
+    pipeline_setup(call, payload)  [payload is pipeline_perimeter_payload]
+        return make_perimeter_island_progress(call, payload, "Perimeters: %u / %u islands");
+    pipeline_run(call, payload, progress)
+        run_perimeter_islands(call, payload, progress, &generate_island);
+*/
 #ifndef slic3r_Api_plugin_cpp_PerimeterStepViews_hpp_
 #define slic3r_Api_plugin_cpp_PerimeterStepViews_hpp_
 
@@ -15,6 +27,7 @@
 #include <cassert>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -23,6 +36,31 @@
 #include "libslic3r/Api/plugin/cpp/RegionSettingsViews.hpp"
 
 namespace slic3r_api {
+
+// In pipeline_setup, reserve one progress unit per island record. The format
+// takes two unsigned values (completed and total) and must outlive the progress
+// object.
+inline std::unique_ptr<PluginCallProgress> make_perimeter_island_progress(
+    PluginCall call, const pipeline_perimeter_payload &payload, const char *format)
+{
+    auto progress = std::make_unique<PluginCallProgress>(call);
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, format);
+    progress->add_max(payload.count);
+    return progress;
+}
+
+// In pipeline_run, invoke generate with null user data and the host's borrowed island context.
+// Count the islands whose generation succeeds. The loop joins every call before
+// returning or propagating a stop.
+inline void run_perimeter_islands(PluginCall call, const pipeline_perimeter_payload &payload,
+                                  PluginCallProgress &progress, perimeter_generate_island_fn generate)
+{
+    call.parallel_for(0, payload.count, [&](PluginCall worker, uint32_t i, storage_handle *) {
+        const run_ctx_generate_perimeter &record = payload.islands[i];
+        if (record.run_island(&record, worker.context(), nullptr, generate) != 0)
+            progress.increment();
+    });
+}
 
 // Build a table from optional C++ hooks; report exceptions without crossing the C ABI.
 template<raw_perimeter_generation_module_start_fn Start,

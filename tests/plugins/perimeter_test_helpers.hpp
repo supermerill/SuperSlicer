@@ -1,6 +1,7 @@
 #ifndef slic3r_tests_plugins_perimeter_test_helpers_hpp_
 #define slic3r_tests_plugins_perimeter_test_helpers_hpp_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -93,6 +94,8 @@ struct PerimeterCancellationCapture
     size_t perimeter_output_count = 0;
     size_t infill_area_count = 0;
     size_t infill_free_area_count = 0;
+    // Counts of paths, fill areas and free fill areas for each island on the inspected layer.
+    std::vector<std::array<size_t, 3>> island_output_counts;
     std::string runtime_error_message;
     std::vector<Error> error_messages;
 };
@@ -174,10 +177,13 @@ PerimeterRunCapture run_perimeter_case(
     std::initializer_list<std::pair<std::string, std::string>> region_overrides = {},
     const ExPolygon *region_area = nullptr);
 
+// Run a small print and count remaining outputs on the inspected layer after a stop.
+// When supplied, test_islands replaces the islands of a single-layer print.
 PerimeterCancellationCapture run_perimeter_cancellation_case(
     const DynamicPrintConfig &config,
     std::initializer_list<const char *> active_plugins,
-    size_t layer_idx = 0);
+    size_t layer_idx = 0,
+    const ExPolygons *test_islands = nullptr);
 
 PerimeterRunCapture run_perimeter_and_post_case(
     const DynamicPrintConfig &config,
@@ -224,11 +230,13 @@ PerimeterRunCapture run_perimeter_and_post_case_with_generic_facet_painting(
     size_t layer_idx,
     const std::vector<GenericFacetPaintingOverride> &paintings);
 
+// Replace one layer with the supplied islands and capture their outputs in input order.
 PerimeterMultiIslandRunCapture run_perimeter_multi_island_case(
     const DynamicPrintConfig &config,
     std::initializer_list<const char *> active_plugins,
     const ExPolygons &areas,
-    size_t layer_idx);
+    size_t layer_idx,
+    double height_mm = 10.);
 
 /* Role and flow of one published perimeter loop (the path carried by its loop wrapper). */
 struct PerimeterLoopPayload

@@ -45,12 +45,16 @@
    scopes and child handles, and removes cleared buckets. Source destruction must
    not invalidate published owned text. This callback service is tested separately
    from the region-group traversal that computes perimeter and fill domains.
+   A pipeline probe also uses direct publication from within a scheduled island.
 
        TEST_CASE -> public step runner -> recording_run()
            |-- record callbacks, object indexes and step payloads
            |-- inspect post-slicing progress and post-perimeter/post-infill mutable outputs
            `-- check_direct_publication()
                `-- set_region_island_extrusion(): replace, donate children, then clear
+
+       PipelinePerimeterPublisher::pipeline_run() -> schedule all island bodies
+           `-- publish() -> check the borrowed legacy view and publish one path
 */
 
 namespace {
@@ -763,6 +767,70 @@ void check_direct_publication(RecordingPluginState &state, const plugin_run_cont
     ++state.direct_publications;
 }
 
+constexpr char pipeline_publisher_id[] = "test.perimeter.pipeline_publication";
+
+class PipelinePerimeterPublisher final :
+    public slic3r_api::PluginPipeline<pipeline_perimeter_payload, slic3r_api::EmptySession>
+{
+public:
+    // Create the pipeline provider that publishes one path per island.
+    explicit PipelinePerimeterPublisher(orchestrator_handle *host) : PluginPipeline(host) {}
+
+private:
+    // Identify this selectable generator without depending on other plugins.
+    const char *id_impl() const noexcept override { return pipeline_publisher_id; }
+    slicing_step_t step_impl() const noexcept override { return STEP_PERIMETER; }
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    int32_t priority_impl() const noexcept override { return 0; }
+
+    struct IslandCall {
+        const plugin_call_context *call;
+        layer_region_island_handle *group = nullptr;
+    };
+
+    // Create a session for the island tasks.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, pipeline_perimeter_payload &) const override
+    { return std::make_unique<slic3r_api::EmptySession>(); }
+
+    // Schedule each record and check that direct output cannot be cleared after leaving its scope.
+    void pipeline_run(slic3r_api::PluginCall call, pipeline_perimeter_payload &payload,
+                      slic3r_api::EmptySession &) const override
+    {
+        call.parallel_for(0, payload.count, [&](slic3r_api::PluginCall worker, uint32_t i, storage_handle *) {
+            const run_ctx_generate_perimeter &island = payload.islands[i];
+            IslandCall task{worker.context()};
+            if (island.run_island(&island, worker.context(), &task, &publish) != 0 &&
+                island.set_region_island_extrusion(task.group, RAW_EXTRUSION_ROLE_PERIMETER, nullptr) != 0)
+                worker.error("Direct publication accepted outside the island scope.");
+        });
+    }
+
+    // Check the synthetic context, then use the task-bound direct publication callback.
+    static int32_t publish(void *user, const plugin_run_context *context) noexcept
+    {
+        try {
+            IslandCall &task = *static_cast<IslandCall *>(user);
+            const run_ctx_generate_perimeter *island = plugin_ctx_as_generate_perimeter(context);
+            if (island == nullptr || context->print != island->print || context->progress_context != nullptr ||
+                context->plugin_storage != plugin_call_execution_storage(task.call))
+                return 0;
+            task.group = layer_island_get_or_create_region_island(
+                const_cast<layer_island_handle *>(island->island), nullptr, 0, -1);
+            ExtrusionPath source = straight_test_path(ExtrusionRole::Perimeter, 2.);
+            LayerSliceIsland other(rectangle_expolygon(-4., -4., 4., 4.));
+            LayerRegionIsland &foreign = other.get_or_add_region_island({}, -1);
+            if (island->set_region_island_extrusion(reinterpret_cast<layer_region_island_handle *>(&foreign),
+                    RAW_EXTRUSION_ROLE_PERIMETER, reinterpret_cast<extrusion_entity_handle *>(&source)) != 0 ||
+                foreign.has_extrusion(LayerRegionIsland::PERIMETERS) || !source.has_polyline())
+                return 0;
+            return task.group != nullptr && island->set_region_island_extrusion(
+                task.group, RAW_EXTRUSION_ROLE_PERIMETER, reinterpret_cast<extrusion_entity_handle *>(&source)) != 0;
+        } catch (...) {
+            return 0;
+        }
+    }
+};
+
 const Steps::StepExclusivePluginGroup *find_exclusive_group(const std::vector<Steps::StepExclusivePluginGroup> &groups,
                                                             const char *group_id)
 {
@@ -826,20 +894,66 @@ TEST_CASE("Perimeter publication replaces whole buckets and preserves source sco
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &orchestrator = Orchestrator::instance();
     if (orchestrator.get_plugin(g_direct_publisher.id) == nullptr) {
+        // Rank the probe first when the configured Classic provider is not active.
         g_direct_publisher.descriptor = {sizeof(raw_plugin_descriptor), g_direct_publisher.step,
             g_direct_publisher.id, g_direct_publisher.id, "", g_direct_publisher.exclusive_group,
-            g_direct_publisher.priority, g_direct_publisher.group_priority, {}, 0, 0, nullptr, nullptr};
+            g_direct_publisher.priority, 0, {}, 0, 0, nullptr, nullptr};
         plugin_instance instance = {};
         instance.ctx = &g_direct_publisher;
         instance.vt = recording_vtable();
         REQUIRE(orchestrator.register_plugin(instance));
     }
     PreparedPerimeterPrint prepared;
-    prepare_cube_print(prepared, perimeter_config({}));
+    prepare_cube_print(prepared, perimeter_config({{"step_perimeter_plugin", CLASSIC_PERIMETER_GENERATOR}}));
+    PreparedPerimeterPrint pipeline;
+    prepare_cube_print(pipeline, perimeter_config({{"step_perimeter_plugin", SIMPLE_PERIMETER_GENERATOR}}));
     g_direct_publisher.direct_publications = 0;
-    ScopedActivePlugins active({g_direct_publisher.id});
+    ScopedActivePlugins active({g_direct_publisher.id, SIMPLE_PERIMETER_GENERATOR});
+    const Plugin *simple = orchestrator.get_plugin(SIMPLE_PERIMETER_GENERATOR);
+    const Plugin *legacy = orchestrator.get_plugin(g_direct_publisher.id);
+    REQUIRE(simple != nullptr);
+    REQUIRE(legacy != nullptr);
+    CHECK_FALSE(simple->has_legacy_lifecycle());
+    REQUIRE(simple->pipeline_interface() != nullptr);
+    CHECK(legacy->has_legacy_lifecycle());
+    CHECK(legacy->pipeline_interface() == nullptr);
+    const uint64_t legacy_before = legacy->get_run_count();
+    const uint64_t simple_before = simple->get_run_count();
+    uint64_t legacy_islands = 0;
+    for (const Layer &layer : prepared.print.object(0).layers())
+        legacy_islands += layer.islands().size();
+    REQUIRE(legacy_islands > 1);
     Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
     CHECK(g_direct_publisher.direct_publications == 1);
+    CHECK(legacy->get_run_count() == legacy_before + legacy_islands);
+    CHECK(simple->get_run_count() == simple_before);
+
+    Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, pipeline.print);
+    CHECK(simple->get_run_count() == simple_before + 1);
+    CHECK(legacy->get_run_count() == legacy_before + legacy_islands);
+}
+
+// Exercise the direct callback inside an island task and check the published output after joining.
+TEST_CASE("A pipeline perimeter task can publish an extrusion only within its island scope", "[plugins][perimeter][steps]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static PipelinePerimeterPublisher provider(host.handle());
+    if (host.get_plugin(pipeline_publisher_id) == nullptr)
+        REQUIRE(host.register_plugin(provider.c_instance()));
+    PreparedPerimeterPrint prepared;
+    prepare_cube_print(prepared, perimeter_config({}));
+    const ScopedActivePlugins scope({pipeline_publisher_id});
+    Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, host, prepared.print);
+    const LayerSliceIsland &island = prepared.print.object(0).layer(0).island(0);
+    REQUIRE(island.regions_islands().size() == 1);
+    const LayerRegionIsland &group = island.regions_islands().front();
+    REQUIRE(group.has_extrusion(LayerRegionIsland::PERIMETERS));
+    const ExtrusionEntityCollection &paths = group.extrusion(LayerRegionIsland::PERIMETERS);
+    REQUIRE(paths.child_count() == 1);
+    CHECK(paths.child(0).length() == scale_d(8.));
+    CHECK(island.infill_areas().empty());
+    CHECK(island.infill_free_areas().empty());
 }
 
 // "Empty perimeter boundary steps" are the pre/post perimeter extension points.

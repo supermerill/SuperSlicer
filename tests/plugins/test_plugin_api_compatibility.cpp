@@ -471,6 +471,20 @@ TEST_CASE("Perimeter module interface has an independent 1.0 ABI", "[plugins][ab
     }
 }
 
+// Verify that an older perimeter generator remains ABI compatible with the island batch.
+TEST_CASE("Perimeter 1.1 accepts generators built for perimeter 1.0", "[plugins][abi][perimeter]")
+{
+    const std::string prefix = "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
+        plugin_types_abi + "steps/slic3r_step_perimeter.h=";
+    for (const char *version : {"1.0", "1.1", "1.2", "2.0"}) {
+        CAPTURE(version);
+        PluginPackageMetadata metadata;
+        std::string error;
+        REQUIRE(parse_plugin_package_metadata(prefix + version + "\n", metadata, error));
+        CHECK(metadata.compatibility.compatible() == (std::string_view(version) == "1.0" || std::string_view(version) == "1.1"));
+    }
+}
+
 TEST_CASE("Volume, run context, call context and clipper headers compile as C", "[plugins][abi][c-headers]")
 {
     REQUIRE(test_plugin_api_headers_c() == 1);

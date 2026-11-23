@@ -678,15 +678,24 @@ PerimeterRunCapture run_perimeter_case(
 PerimeterCancellationCapture run_perimeter_cancellation_case(
     const DynamicPrintConfig &config,
     std::initializer_list<const char *> active_plugins,
-    const size_t layer_idx)
+    const size_t layer_idx,
+    const ExPolygons *test_islands)
 {
     // Preserve the cancelled island long enough to inspect the publication
     // boundary after the runner has safely rethrown deferred cancellation.
     PreparedPerimeterPrint prepared;
-    prepare_cube_print(prepared, config);
+    if (test_islands == nullptr)
+        prepare_cube_print(prepared, config);
+    else
+        prepare_box_print(prepared, config, 1.);
     PrintObject &object = prepared.print.object(0);
     REQUIRE(layer_idx < object.layer_count());
-    LayerSliceIsland &island = object.layer(layer_idx).island(0);
+    Layer &layer = object.layer(layer_idx);
+    if (test_islands != nullptr) {
+        REQUIRE(object.layer_count() == 1);
+        replace_layer_islands(layer, *test_islands);
+        rebuild_island_overlap_graph(object);
+    }
 
     Orchestrator &orchestrator = Orchestrator::instance();
     ScopedActivePlugins active_scope(active_plugins);
@@ -713,11 +722,17 @@ PerimeterCancellationCapture run_perimeter_cancellation_case(
             capture.error_messages.push_back({message.message, message.plugin_id, message.step});
     orchestrator.reset_plugin_cancel();
 
-    for (const LayerRegionIsland &region_island : island.regions_islands())
-        if (region_island.has_extrusion(LayerRegionIsland::PERIMETERS))
-            capture.perimeter_output_count += region_island.extrusion(LayerRegionIsland::PERIMETERS).child_count();
-    capture.infill_area_count = island.infill_areas().size();
-    capture.infill_free_area_count = island.infill_free_areas().size();
+    for (const LayerSliceIsland &island : layer.islands()) {
+        size_t paths = 0;
+        for (const LayerRegionIsland &group : island.regions_islands())
+            if (group.has_extrusion(LayerRegionIsland::PERIMETERS))
+                paths += group.extrusion(LayerRegionIsland::PERIMETERS).child_count();
+        capture.island_output_counts.push_back({paths, island.infill_areas().size(), island.infill_free_areas().size()});
+    }
+    REQUIRE_FALSE(capture.island_output_counts.empty());
+    capture.perimeter_output_count = capture.island_output_counts.front()[0];
+    capture.infill_area_count = capture.island_output_counts.front()[1];
+    capture.infill_free_area_count = capture.island_output_counts.front()[2];
     return capture;
 }
 
@@ -905,10 +920,11 @@ PerimeterMultiIslandRunCapture run_perimeter_multi_island_case(
     const DynamicPrintConfig &config,
     std::initializer_list<const char *> active_plugins,
     const ExPolygons &areas,
-    const size_t layer_idx)
+    const size_t layer_idx,
+    const double height_mm)
 {
     PreparedPerimeterPrint prepared;
-    prepare_cube_print(prepared, config);
+    prepare_box_print(prepared, config, height_mm);
     PrintObject &object = prepared.print.object(0);
     REQUIRE(layer_idx < object.layer_count());
     Layer &layer = object.layer(layer_idx);
@@ -917,7 +933,7 @@ PerimeterMultiIslandRunCapture run_perimeter_multi_island_case(
 
     ScopedActivePlugins active_scope(active_plugins);
     Orchestrator &orchestrator = Orchestrator::instance();
-        Steps::StepGeneratePerimeter::clear(prepared.print);
+    Steps::StepGeneratePerimeter::clear(prepared.print);
     Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
 
     PerimeterMultiIslandRunCapture out;

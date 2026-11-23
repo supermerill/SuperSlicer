@@ -160,11 +160,13 @@ ExPolygon &ApiInternal::LayerIslandAccess::slice_mutable(LayerSliceIsland &islan
 
 void ApiInternal::LayerIslandAccess::set_infill_areas(LayerSliceIsland &island, ExPolygons &&infill_areas)
 {
-    // Sets the island infill areas and their bounding boxes. Transactional: the
-    // boxes are computed from the incoming areas first (the only step that can
-    // allocate), then both members are moved in, so if an allocation fails the
-    // island is unchanged.
     BoundingBoxes bboxes = get_extents_vector(infill_areas);
+    set_infill_areas(island, std::move(infill_areas), std::move(bboxes));
+}
+
+void ApiInternal::LayerIslandAccess::set_infill_areas(LayerSliceIsland &island, ExPolygons &&infill_areas, BoundingBoxes &&bboxes) noexcept
+{
+    assert(infill_areas.size() == bboxes.size());
     island.m_infill_areas = std::move(infill_areas);
     island.m_infill_areas_bboxes = std::move(bboxes);
 }

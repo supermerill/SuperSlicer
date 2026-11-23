@@ -1,23 +1,137 @@
 #include <catch2/catch.hpp>
 
 #include "perimeter_test_helpers.hpp"
+#include "plugin_test_helpers.hpp"
 
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <future>
+#include <mutex>
+#include <thread>
+#include <utility>
 #include <vector>
+
+#include <tbb/global_control.h>
+#include <tbb/task_arena.h>
+
+#include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/plugin/cpp/PerimeterStepViews.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/PrintObject.hpp"
+#include "libslic3r/Steps/StepGeneratePerimeter.hpp"
 
 /*
 These tests inspect the native simple provider's loop wrappers, shell indices,
 role-specific flow and remaining fill areas on contours and holes. Captures own
 the generated paths; SimpleLoopInfo only borrows them for the current assertion.
+An optional module lets two island tasks meet before either returns from its
+start hook. It records their thread, Print and storage identities without
+sharing mutable geometry. The tests compare serial and parallel paths and check
+that a stop in either hook prevents both admitted tasks from publishing.
 
     TEST_CASE
     |-- run_perimeter_case(): generate a tree for an explicit layer polygon
     |-- simple_loops(): borrow each loop wrapper and its path
-    `-- require_loop_payloads_match_role_flow(): check shell roles and physical flow
+    |-- require_loop_payloads_match_role_flow(): check shell roles and physical flow
+    `-- MeetingHooks::start(): wait for another task, optionally request a stop
 */
 
 namespace {
 using namespace Slic3r;
 using namespace Slic3r::Test::PerimeterPluginTests;
+
+constexpr char meeting_module_id[] = "tests.perimeter.parallel_meeting";
+
+struct IslandMeeting
+{
+    std::mutex mutex;
+    std::condition_variable ready;
+    const layer_island_handle *islands[2]{};
+    const print_handle *prints[2]{};
+    storage_handle *storage[2]{};
+    std::thread::id threads[2];
+    unsigned arrivals = 0;
+    bool timed_out = false;
+    bool fail = false;
+    bool cancel = false;
+    bool first_layer_only = false;
+};
+
+struct MeetingHooks
+{
+    static IslandMeeting *meeting;
+
+    // Admit two trees before either leaves start. Never assert through Catch on a worker.
+    static void *start(void *, const plugin_call_context *call, perimeter_generation_context *tree)
+    {
+        IslandMeeting &gate = *meeting;
+        if (gate.first_layer_only && slic3r_api::PerimeterGenerationContextView(tree, call).layer_id_from_object() != 0)
+            return nullptr;
+        {
+            std::unique_lock<std::mutex> lock(gate.mutex);
+            if (gate.arrivals == 2)
+                return nullptr;
+            const unsigned idx = gate.arrivals++;
+            gate.islands[idx] = tree->island;
+            gate.prints[idx] = tree->print;
+            gate.storage[idx] = plugin_call_execution_storage(call);
+            gate.threads[idx] = std::this_thread::get_id();
+            gate.ready.notify_all();
+            if (!gate.ready.wait_for(lock, std::chrono::seconds(5), [&] { return gate.arrivals == 2; }))
+                gate.timed_out = true;
+        }
+        if (gate.fail)
+            plugin_call_report_error(call, "parallel perimeter module failure");
+        if (gate.cancel)
+            const_cast<Print *>(reinterpret_cast<const Print *>(tree->print))->cancel();
+        return nullptr;
+    }
+
+    // Publish only the start hook, which borrows the meeting and owns no state.
+    static raw_perimeter_generation_module_interface table(void *ctx) noexcept
+    {
+        return slic3r_api::PerimeterModuleHooks<start, nullptr, nullptr, nullptr>::table(ctx);
+    }
+};
+IslandMeeting *MeetingHooks::meeting = nullptr;
+
+class MeetingModule final : public slic3r_api::PerimeterModulePlugin<MeetingHooks>
+{
+public:
+    // Tie the test hook to its registered instance.
+    explicit MeetingModule(orchestrator_handle *host) : PerimeterModulePlugin(host) {}
+private:
+    // Identify the independent test module and its step.
+    const char *id_impl() const noexcept override { return meeting_module_id; }
+    const char *exclusive_group_impl() const noexcept override { return ""; }
+    slicing_step_t step_impl() const noexcept override { return PERIMETER_GENERATION_MODULE; }
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    int32_t priority_impl() const noexcept override { return 0; }
+};
+
+class ScopedIslandMeeting
+{
+public:
+    // Register once and borrow the meeting until both workers have joined.
+    ScopedIslandMeeting(Orchestrator &host, IslandMeeting &meeting) : host(host)
+    {
+        static MeetingModule provider(host.handle());
+        if (host.get_plugin(meeting_module_id) == nullptr)
+            REQUIRE(host.register_plugin(provider.c_instance()));
+        REQUIRE(host.set_plugin_active(meeting_module_id, true));
+        MeetingHooks::meeting = &meeting;
+    }
+
+    // Disable the probe after use so unrelated generations cannot reach it.
+    ~ScopedIslandMeeting()
+    {
+        host.set_plugin_active(meeting_module_id, false);
+        MeetingHooks::meeting = nullptr;
+    }
+private:
+    Orchestrator &host;
+};
 
 struct SimpleLoopInfo
 {
@@ -429,4 +543,137 @@ TEST_CASE("SimplePerimeterGenerator publishes the perimeter-node tree shape", "[
 
         require_published_tree_matches_perimeter_tree(generated, 2, 2);
     }
+}
+
+// Prove that island tasks overlap and compare stored paths and fill areas with serial output.
+TEST_CASE("Simple perimeter pipeline overlaps islands and preserves serial output", "[plugins][perimeter][simple-generator]")
+{
+    if (tbb::this_task_arena::max_concurrency() < 2 ||
+        tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) < 2) {
+        WARN("Two TBB slots are needed for the perimeter island rendezvous");
+        return;
+    }
+    DynamicPrintConfig config = perimeter_config({{"perimeters", "2"}});
+    Orchestrator &host = Orchestrator::instance();
+    IslandMeeting meeting;
+    meeting.first_layer_only = true;
+    const ScopedIslandMeeting module(host, meeting);
+    const ExPolygons areas{rectangle_expolygon(-9., -6., -1., 6.), rectangle_expolygon(1., -6., 9., 6.)};
+    PerimeterMultiIslandRunCapture serial;
+    {
+        const tbb::global_control serial_tasks(tbb::global_control::max_allowed_parallelism, 1);
+        serial = run_perimeter_multi_island_case(config, {SIMPLE_PERIMETER_GENERATOR}, areas, 0, 1.);
+    }
+    const PerimeterMultiIslandRunCapture parallel =
+        run_perimeter_multi_island_case(config, {SIMPLE_PERIMETER_GENERATOR, meeting_module_id}, areas, 0, 1.);
+    REQUIRE_FALSE(meeting.timed_out);
+    REQUIRE(meeting.arrivals == 2);
+    CHECK(meeting.islands[0] != meeting.islands[1]);
+    CHECK(meeting.prints[0] == meeting.prints[1]);
+    CHECK(meeting.threads[0] != meeting.threads[1]);
+    REQUIRE(meeting.storage[0] != nullptr);
+    CHECK(meeting.storage[0] == meeting.storage[1]);
+    REQUIRE(serial.islands.size() == 2);
+    REQUIRE(parallel.islands.size() == serial.islands.size());
+    for (size_t i = 0; i < serial.islands.size(); ++i) {
+        const PerimeterRunCapture &a = serial.islands[i];
+        const PerimeterRunCapture &b = parallel.islands[i];
+        const std::vector<SimpleLoopInfo> a_loops = simple_loops(a);
+        const std::vector<SimpleLoopInfo> b_loops = simple_loops(b);
+        REQUIRE(a_loops.size() == 2);
+        REQUIRE(b_loops.size() == a_loops.size());
+        for (size_t j = 0; j < a_loops.size(); ++j) {
+            CHECK(a_loops[j].path->polyline_ref().to_polyline().points == b_loops[j].path->polyline_ref().to_polyline().points);
+            CHECK(*a_loops[j].attributes == *b_loops[j].attributes);
+            CHECK(a_loops[j].perimeter->perimeter_flags == b_loops[j].perimeter->perimeter_flags);
+            CHECK(a_loops[j].perimeter->perimeter_idx == b_loops[j].perimeter->perimeter_idx);
+        }
+        CHECK(to_expolygons(a.fill_surfaces.surfaces) == to_expolygons(b.fill_surfaces.surfaces));
+        CHECK(to_expolygons(a.fill_no_overlap_surfaces.surfaces) == to_expolygons(b.fill_no_overlap_surfaces.surfaces));
+    }
+}
+
+// Two independent island hooks can race to report an error, but only one may publish a diagnostic.
+TEST_CASE("Parallel perimeter island failure or cancellation stops publication", "[plugins][perimeter][simple-generator]")
+{
+    if (tbb::this_task_arena::max_concurrency() < 2 ||
+        tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) < 2) {
+        WARN("Two TBB slots are needed for the perimeter failure rendezvous");
+        return;
+    }
+    const tbb::global_control two_tasks(tbb::global_control::max_allowed_parallelism, 2);
+    const bool cancel = GENERATE(false, true);
+    DynamicPrintConfig config = perimeter_config({});
+    Orchestrator &host = Orchestrator::instance();
+    IslandMeeting meeting;
+    meeting.fail = !cancel;
+    meeting.cancel = cancel;
+    const ScopedIslandMeeting module(host, meeting);
+    const ExPolygons areas{rectangle_expolygon(-9., -6., -1., 6.), rectangle_expolygon(1., -6., 9., 6.)};
+    const PerimeterCancellationCapture capture =
+        run_perimeter_cancellation_case(config, {SIMPLE_PERIMETER_GENERATOR, meeting_module_id}, 0, &areas);
+    REQUIRE_FALSE(meeting.timed_out);
+    REQUIRE(meeting.arrivals == 2);
+    CHECK(meeting.islands[0] != meeting.islands[1]);
+    CHECK(meeting.threads[0] != meeting.threads[1]);
+    CHECK(capture.runtime_error == !cancel);
+    CHECK(capture.host_cancelled == cancel);
+    REQUIRE(capture.island_output_counts.size() == 2);
+    for (const std::array<size_t, 3> &counts : capture.island_output_counts) {
+        CHECK(counts[0] == 0);
+        CHECK(counts[1] == 0);
+        CHECK(counts[2] == 0);
+    }
+    if (cancel)
+        CHECK(capture.error_messages.empty());
+    else {
+        REQUIRE(capture.error_messages.size() == 1);
+        CHECK(capture.error_messages.front().plugin_id == meeting_module_id);
+        CHECK(capture.error_messages.front().step == PERIMETER_GENERATION_MODULE);
+        CHECK(capture.error_messages.front().message == "parallel perimeter module failure");
+    }
+}
+
+// Two callers can execute Simple and the same module at once without sharing either execution's storage.
+TEST_CASE("Simple perimeter handles two independent Prints concurrently", "[plugins][perimeter][simple-generator]")
+{
+    const DynamicPrintConfig config = perimeter_config({{"step_perimeter_plugin", SIMPLE_PERIMETER_GENERATOR}});
+    PreparedPerimeterPrint a;
+    PreparedPerimeterPrint b;
+    prepare_cube_print(a, config);
+    prepare_cube_print(b, config);
+    REQUIRE(a.print.object(0).layer(0).islands().size() == 1);
+    REQUIRE(b.print.object(0).layer(0).islands().size() == 1);
+
+    Orchestrator &host = Orchestrator::instance();
+    IslandMeeting meeting;
+    meeting.first_layer_only = true;
+    const ScopedIslandMeeting module(host, meeting);
+    std::string last_a, last_b;
+    const auto status = [](std::string &last, const PrintBase::SlicingStatus &update) {
+        if (update.main_text.rfind("Simple perimeter generator:", 0) == 0)
+            last = update.main_text;
+    };
+    a.print.set_status_callback([&](const PrintBase::SlicingStatus &update) { status(last_a, update); });
+    b.print.set_status_callback([&](const PrintBase::SlicingStatus &update) { status(last_b, update); });
+    const auto run = [&host](Print &print) {
+        Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, host, print);
+    };
+    std::future<void> first = std::async(std::launch::async, run, std::ref(a.print));
+    run(b.print);
+    first.get();
+
+    CHECK_FALSE(meeting.timed_out);
+    REQUIRE(meeting.arrivals == 2);
+    CHECK(meeting.prints[0] != meeting.prints[1]);
+    CHECK(meeting.storage[0] != meeting.storage[1]);
+    CHECK(meeting.threads[0] != meeting.threads[1]);
+    for (const auto &[print, last] : {std::pair{&a.print, &last_a}, std::pair{&b.print, &last_b}}) {
+        const PrintObject &object = print->object(0);
+        CHECK_FALSE(object.layer(0).island(0).infill_areas().empty());
+        const std::string total = std::to_string(object.layer_count());
+        CHECK(*last == "Simple perimeter generator: " + total + " / " + total + " islands");
+    }
+    a.print.set_status_silent();
+    b.print.set_status_silent();
 }

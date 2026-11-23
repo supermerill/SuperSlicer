@@ -23,8 +23,9 @@ Simple perimeter generation
 ===========================
 
 This plugin provides the fixed-width implementation of STEP_PERIMETER. The
-host invokes it for one LayerIsland and supplies a callback that traverses one
-region group and calls generate_node() for each perimeter node.
+host supplies all layer islands in one batch. The plugin visits them in
+parallel and lends each task's generator body to the host's island callback.
+The host traverses each region group and calls generate_node() for each node.
 
 One perimeter tree uses one external flow, one internal flow, one perimeter
 count and one extruder, and the host publishes each region group in a
@@ -52,27 +53,26 @@ The normal call flow is:
     `-- SimplePerimeterGenerator::instance()
         `-- orchestrator_register_plugin()
 
-    SimplePerimeterGenerator::setup_run_impl()
-    `-- reserve one progress unit for the island
-
-    SimplePerimeterGenerator::run_impl()
-    `-- validate the perimeter context
-        |-- RegionSettings::segregate(): areas whose regions agree on the settings
-        `-- for each area and each connected piece of it
-            |-- the group's flows and perimeter count
-            `-- run_region_group(group regions, piece, &generate_node)
-                `-- generate_node() for each perimeter node
-                    |-- apply the requested perimeter count
-                    |-- no more perimeters needed?
-                    |   `-- publish the existing inner and fill areas
-                    `-- otherwise
-                        |-- make_perimeter_extrusion()
-                        |   |-- offset the node area
-                        |   |-- create contour and hole loops
-                        |   `-- attach perimeter and extrusion attributes
-                        |-- move the extrusion into the node
-                        |-- compute inner perimeter area
-                        `-- compute fill/anchor area
+    SimplePerimeterGenerator::pipeline_setup() [reserve all island progress units]
+    SimplePerimeterGenerator::pipeline_run()
+    `-- parallel_for -> run_island
+        `-- generate_island() [group regions using the borrowed legacy view]
+            |-- RegionSettings::segregate(): areas whose regions agree on the settings
+            `-- for each area and each connected piece of it
+                |-- the group's flows and perimeter count
+                `-- run_region_group(group regions, piece, &generate_node)
+                    `-- generate_node() for each perimeter node
+                        |-- apply the requested perimeter count
+                        |-- no more perimeters needed?
+                        |   `-- publish the existing inner and fill areas
+                        `-- otherwise
+                            |-- make_perimeter_extrusion()
+                            |   |-- offset the node area
+                            |   |-- create contour and hole loops
+                            |   `-- attach perimeter and extrusion attributes
+                            |-- move the extrusion into the node
+                            |-- compute inner perimeter area
+                            `-- compute fill/anchor area
 
 Only the region grouping and the perimeter geometry conversion are implemented
 here. Region traversal, node ownership, and publication of the resulting area
@@ -96,6 +96,9 @@ StoredExtrusionEntity make_perimeter_extrusion(storage_handle *storage, const Ex
 // Return zero for an incomplete context; geometry failures reach the plugin runner.
 int32_t generate_node(void *generator_context, perimeter_generation_context *context, perimeter_node *node,
                      expolygon_collection_handle *inner_areas_out, expolygon_collection_handle *inner_fill_areas_out);
+// Group this borrowed island's compatible regions and generate their shells.
+// The host owns the context and all publication; report errors without leaving the ABI.
+int32_t generate_island(void *unused, const plugin_run_context *run_ctx) noexcept;
 
 const char *k_simple_perimeter_generator_id = "perimeter.generator.simple";
 const char *k_no_dependencies[] = { nullptr };
@@ -299,31 +302,30 @@ int32_t SimplePerimeterGenerator::used_config_keys(raw_used_config_key *keys) co
     return int32_t(sizeof(k_used_config_keys) / sizeof(k_used_config_keys[0]));
 }
 
-const char *SimplePerimeterGenerator::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> SimplePerimeterGenerator::pipeline_setup(
+    PluginCall call, pipeline_perimeter_payload &payload) const
 {
-    return "Simple perimeter generator: %u / %u islands";
+    return make_perimeter_island_progress(call, payload, "Simple perimeter generator: %u / %u islands");
 }
 
-void SimplePerimeterGenerator::setup_run_impl(const plugin_run_context *run_ctx) const
+void SimplePerimeterGenerator::pipeline_run(
+    PluginCall call, pipeline_perimeter_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_generate_perimeter *ctx = plugin_ctx_as_generate_perimeter(run_ctx);
-    if (ctx != nullptr && ctx->island != nullptr)
-        progress().add_max(1);
+    run_perimeter_islands(call, payload, progress, &generate_island);
 }
 
-void SimplePerimeterGenerator::run_impl(const plugin_run_context *run_ctx) const
+namespace {
+int32_t generate_island(void *, const plugin_run_context *run_ctx) noexcept
+try
 {
     throw_if_cancelled(run_ctx);
     const run_ctx_generate_perimeter *ctx = plugin_ctx_as_generate_perimeter(run_ctx);
     if (ctx == nullptr || ctx->island == nullptr || ctx->run_region_group == nullptr)
-        return;
-
-    throw_if_cancelled(run_ctx);
+        return 0;
 
     const LayerIsland island(ctx->island);
     if (island.region_count() == 0)
-        return;
+        return 1;
 
     // The flows read the widths, spacings, odd-layer changes and overlaps of
     // both perimeter roles, the extruder gives their nozzle, and the loop
@@ -367,18 +369,31 @@ void SimplePerimeterGenerator::run_impl(const plugin_run_context *run_ctx) const
         StoredExPolygonCollection root_areas = clip.intersections(island.slice());
         for (ExPolygon root_area : root_areas) {
             throw_if_cancelled(run_ctx);
-            ctx->run_region_group(ctx,
+            if (ctx->run_region_group(ctx,
                                   handles.data(),
                                   uint32_t(handles.size()),
                                   root_area.handle(),
                                   &state,
-                                  &generate_node);
+                                  &generate_node) == 0)
+                return 0;
             throw_if_cancelled(run_ctx);
         }
     }
 
-    progress().increment();
+    return 1;
 }
+catch (const PluginCancelled &) {
+    return 0;
+}
+catch (const std::exception &error) {
+    report_error(run_ctx, error.what());
+    return 0;
+}
+catch (...) {
+    report_error(run_ctx, "Unknown exception in simple perimeter generation");
+    return 0;
+}
+} // namespace
 
 void register_simple_perimeter_generator_plugin(orchestrator_handle *orch)
 {

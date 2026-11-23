@@ -6,7 +6,8 @@
 #ifndef plugins_perimeter_simpleperimetergenerator_hpp_
 #define plugins_perimeter_simpleperimetergenerator_hpp_
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 namespace slic3r_api { namespace Perimeter { namespace SimplePerimeterGeneratorPlugin {
 
@@ -16,13 +17,14 @@ namespace slic3r_api { namespace Perimeter { namespace SimplePerimeterGeneratorP
 // internal perimeters (internal role and flow, spaced at the internal
 // spacing). It publishes, for each node, the area left inside the loops and the
 // slightly larger fill/anchor area that the later steps use.
-class SimplePerimeterGenerator : public PluginBase
+class SimplePerimeterGenerator : public PluginPipeline<pipeline_perimeter_payload, PluginCallProgress>
 {
 public:
     static SimplePerimeterGenerator &instance(orchestrator_handle *orch);
 
 private:
-    SimplePerimeterGenerator(orchestrator_handle *orch) : PluginBase(orch) {}
+    // Tie the pipeline table to this generator.
+    SimplePerimeterGenerator(orchestrator_handle *orch) : PluginPipeline(orch) {}
 
     const char *id_impl() const noexcept override;
     slicing_step_t step_impl() const noexcept override;
@@ -31,10 +33,11 @@ private:
     int32_t priority_impl() const noexcept override;
     // Use Simple after Classic and Arachne when resolving a default provider.
     int32_t exclusive_group_priority_impl() const noexcept override { return 20; }
-    const char *progress_message_format_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Reserve a progress unit for each borrowed island record.
+    std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_perimeter_payload &payload) const override;
+    // Schedule and join one task per island, reporting each completed unit.
+    void pipeline_run(PluginCall call, pipeline_perimeter_payload &payload, PluginCallProgress &progress) const override;
 };
 
 void register_simple_perimeter_generator_plugin(orchestrator_handle *orch);

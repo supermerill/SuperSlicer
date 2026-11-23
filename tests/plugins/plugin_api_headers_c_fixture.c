@@ -64,6 +64,15 @@ _Static_assert(offsetof(plugin_vtable, get_plugin_data) == 8, "Table getter offs
 _Static_assert(offsetof(plugin_vtable, get_interface) < offsetof(plugin_vtable, setup), "Interface precedes legacy callbacks");
 _Static_assert(SLIC3R_PLUGIN_API_PIPELINE_INTERFACE == 63, "Pipeline interface ABI ID");
 _Static_assert(SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE == 64, "Perimeter module interface ABI ID");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR == 1u &&
+               SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR == 1u, "Perimeter island batch ABI");
+_Static_assert(offsetof(pipeline_perimeter_payload, count) == 0 &&
+               _Generic(((pipeline_perimeter_payload *)0)->count, uint32_t: 1, default: 0) &&
+               _Generic(((pipeline_perimeter_payload *)0)->islands, const run_ctx_generate_perimeter *: 1, default: 0),
+               "The perimeter batch borrows an array of island records");
+_Static_assert(_Generic(((run_ctx_generate_perimeter *)0)->run_island,
+                        int32_t (*)(const run_ctx_generate_perimeter *, const plugin_call_context *, void *,
+                                    perimeter_generate_island_fn): 1, default: 0), "Island entry signature");
 _Static_assert(SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR == 1u &&
                SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MINOR == 0u, "Perimeter module ABI");
 _Static_assert(offsetof(raw_perimeter_generation_module_interface, header) == 0, "Interface header comes first");

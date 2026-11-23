@@ -218,6 +218,7 @@ public:
     const ExtrusionEntityCollection &extrusion(ExtrusionRole role) const;
 
     // Remove only geometrically empty buckets using the same presence contract.
+    // Erase buckets without stored geometry in place, without allocating.
     void remove_empty_extrusions();
 
     ExtrusionEntityCollection & mutable_extrusion(ExtrusionRole role);

@@ -7,6 +7,8 @@
 #include <functional>
 #include <stdexcept>
 
+#include <tbb/global_control.h>
+
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
@@ -17,19 +19,18 @@
 #include <cstring>
 
 /*
-These tests run the packaged Python simple provider through the native host.
-They compare shell roles and flows with the native provider and exercise module
-cancellation and exception reporting. Each fixture owns copied output trees.
+These tests compare the packaged Python and native Simple providers. They
+check shell roles and flows and exercise native module cancellation under
+both providers. Each fixture owns copied output trees.
 
     TEST_CASE
     |-- run_perimeter_case(): invoke the Python provider through its public bridge
-    `-- require_loop_role_and_flow_per_shell(): compare physical shell attributes
+    |-- require_loop_role_and_flow_per_shell(): compare physical shell attributes
+    `-- run_perimeter_cancellation_case(): capture the stop, diagnostics and unpublished island
 
 Test-only modules request cancellation or raise errors inside the host's normal
 perimeter-module lifecycle; none replaces the production error reporting path.
 */
-
-#ifdef SLIC3R_TEST_PYTHON_PLUGINS
 
 namespace {
 using namespace Slic3r;
@@ -114,15 +115,16 @@ CancelBeforeRemoveGapFill &registered_cancel_before_remove_gap_fill()
     return plugin;
 }
 
-// Exercises exceptions raised by native module hooks while the host traversal
-// is executing as a callback of a Python ctypes call.
+// Raise inside a native module hook reached through a native or Python generator.
 class BoundaryExceptionModule : public slic3r_api::PluginBase
 {
 public:
     enum class Failure
     {
+        PluginCancellation,
         HostCancellation,
-        Ordinary
+        Ordinary,
+        CancelWithAttributedDiagnostic
     };
 
     static BoundaryExceptionModule &instance(orchestrator_handle *orchestrator)
@@ -167,6 +169,7 @@ private:
         return plugin_context;
     }
 
+    // Throw after a node was generated but before the host publishes its group.
     static void module_after(void *plugin_context,
                              void *,
                              const plugin_call_context *,
@@ -177,15 +180,29 @@ private:
         plugin.m_after_calls.fetch_add(1, std::memory_order_relaxed);
         if (plugin.m_failure == Failure::HostCancellation)
             throw CanceledException();
+        if (plugin.m_failure == Failure::PluginCancellation ||
+            plugin.m_failure == Failure::CancelWithAttributedDiagnostic)
+            throw slic3r_api::PluginCancelled{};
         throw std::runtime_error("ordinary perimeter module failure");
     }
 
-    static void module_end(void *plugin_context, void *, const plugin_call_context *, perimeter_generation_context *)
+    // Count cleanup and, when requested, attach an attributed cause to the stop
+    // the island already captured.
+    static void module_end(void *plugin_context, void *, const plugin_call_context *, perimeter_generation_context *tree)
     {
         BoundaryExceptionModule &plugin = *static_cast<BoundaryExceptionModule *>(plugin_context);
         plugin.m_end_calls.fetch_add(1, std::memory_order_relaxed);
         if (plugin.m_failure == Failure::Ordinary)
             throw std::runtime_error("secondary perimeter cleanup failure");
+        if (plugin.m_failure == Failure::CancelWithAttributedDiagnostic) {
+            // Supply the cause explicitly: an ordinary shared report would
+            // be ignored after cancellation, leaving the priority untested.
+            Orchestrator &host = Orchestrator::instance();
+            const Plugin &provider = *host.get_plugin(BOUNDARY_EXCEPTION_MODULE);
+            host.request_plugin_cancel(provider, reinterpret_cast<const Print *>(tree->print));
+            host.add_plugin_message(Orchestrator::PluginMessageLevel::Error, &provider,
+                                    PERIMETER_GENERATION_MODULE, "attributed module failure");
+        }
     }
 
     // Return this singleton's intentionally throwing test hooks.
@@ -218,6 +235,7 @@ BoundaryExceptionModule &registered_boundary_exception_module()
     return plugin;
 }
 
+#ifdef SLIC3R_TEST_PYTHON_PLUGINS
 bool has_error_message(const PerimeterCancellationCapture &capture, const std::string &expected)
 {
     for (const PerimeterCancellationCapture::Error &error : capture.error_messages)
@@ -225,13 +243,60 @@ bool has_error_message(const PerimeterCancellationCapture &capture, const std::s
             return true;
     return false;
 }
+#endif
 }
 
+// Exercise the native Simple pipeline and the runner's two stop paths.
+TEST_CASE("Native Simple perimeter pipeline restores deferred module cancellation",
+          "[plugins][perimeter][simple-generator][cancellation]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const Plugin *provider = Orchestrator::instance().get_plugin(SIMPLE_PERIMETER_GENERATOR);
+    REQUIRE(provider != nullptr);
+    REQUIRE(provider->pipeline_interface() != nullptr);
+    REQUIRE_FALSE(provider->has_legacy_lifecycle());
+    BoundaryExceptionModule &probe = registered_boundary_exception_module();
+    const tbb::global_control one_island_at_a_time(tbb::global_control::max_allowed_parallelism, 1);
+    using Failure = BoundaryExceptionModule::Failure;
+    struct Scenario {
+        const char *name;
+        Failure failure;
+    };
+    for (const Scenario &scenario : {Scenario{"plugin cancellation", Failure::PluginCancellation},
+                                     Scenario{"host cancellation", Failure::HostCancellation},
+                                     Scenario{"attributed failure wins", Failure::CancelWithAttributedDiagnostic}}) {
+        DYNAMIC_SECTION(scenario.name) {
+            probe.reset(scenario.failure);
+            const ExPolygons islands{rectangle_expolygon(-8., -6., 8., 6.)};
+            const PerimeterCancellationCapture capture = run_perimeter_cancellation_case(
+                perimeter_config({}), {SIMPLE_PERIMETER_GENERATOR, BOUNDARY_EXCEPTION_MODULE}, 0, &islands);
+            REQUIRE(probe.after_calls() == 1);
+            REQUIRE(probe.end_calls() == 1);
+            CHECK(capture.plugin_cancelled == (scenario.failure == Failure::PluginCancellation));
+            CHECK(capture.host_cancelled == (scenario.failure == Failure::HostCancellation));
+            CHECK(capture.perimeter_output_count == 0);
+            CHECK(capture.infill_area_count == 0);
+            CHECK(capture.infill_free_area_count == 0);
+            if (scenario.failure == Failure::CancelWithAttributedDiagnostic) {
+                REQUIRE(capture.runtime_error);
+                CHECK(capture.runtime_error_message.find(BOUNDARY_EXCEPTION_MODULE) != std::string::npos);
+                REQUIRE(capture.error_messages.size() == 1);
+                CHECK(capture.error_messages.front().plugin_id == BOUNDARY_EXCEPTION_MODULE);
+                CHECK(capture.error_messages.front().step == PERIMETER_GENERATION_MODULE);
+                CHECK(capture.error_messages.front().message == "attributed module failure");
+            } else {
+                CHECK_FALSE(capture.runtime_error);
+                CHECK(capture.error_messages.empty());
+            }
+        }
+    }
+}
+
+#ifdef SLIC3R_TEST_PYTHON_PLUGINS
 TEST_CASE("Python SimplePerimeterGenerator publishes perimeter and fill output", "[plugins][perimeter][python]")
 {
-    // Python exercises the same STEP_PERIMETER host loop as the native simple
-    // generator. The plugin should generate one external loop and return child
-    // fill surfaces through run_region_group().
+    // The Python generator runs one island at a time through the legacy path.
+    // It should generate one external loop and return fill through run_region_group().
     REQUIRE(Slic3r::Test::Plugins::python_plugin_test_runtime_available());
 
     const DynamicPrintConfig config = perimeter_config({});
@@ -556,6 +621,9 @@ TEST_CASE("A failing perimeter module reports only its own error",
                                                       FailingNativeModule::Phase::After);
     CAPTURE(int(phase));
     module.set_phase(phase);
+    // Isolate one tree so the exact end count tests its hook lifecycle. The
+    // Simple generator tests exercise concurrent reporting separately.
+    const tbb::global_control serial_tasks(tbb::global_control::max_allowed_parallelism, 1);
     const PerimeterCancellationCapture capture =
         run_perimeter_cancellation_case(perimeter_config({}), {SIMPLE_PERIMETER_GENERATOR, FAILING_NATIVE_MODULE});
 

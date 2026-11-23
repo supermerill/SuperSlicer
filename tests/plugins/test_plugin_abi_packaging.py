@@ -198,6 +198,19 @@ class AbiPackagingTests(unittest.TestCase):
             ["header", "start", "before", "after", "end"],
         )
 
+    def test_perimeter_island_batch(self):
+        """Keep the original island fields before the new callback and include perimeter 1.1 in the manifest."""
+        import ctypes
+        namespace = {}
+        exec(self.generator.generate(), namespace)
+        island = namespace["RunCtxGeneratePerimeter"]
+        batch = namespace["PipelinePerimeterPayload"]
+        self.assertEqual(batch._fields_, [("count", ctypes.c_uint32), ("islands", ctypes.POINTER(island))])
+        self.assertEqual([name for name, _ in island._fields_],
+                         ["print", "object", "layer", "island", "host_context", "run_region_group",
+                          "set_region_island_extrusion", "run_island"])
+        self.assertIn("steps/slic3r_step_perimeter.h = 1.1\n", self.generator.generate_abi_manifest())
+
     def test_union_and_failed_generation_never_publish_partial_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

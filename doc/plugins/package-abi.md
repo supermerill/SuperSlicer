@@ -267,6 +267,19 @@ version and then stable archive identifier.
 
 ## Perimeter generation modules
 
+`steps/slic3r_step_perimeter.h` 1.1 lets a pipeline generator receive the
+Print's ordered island batch. Each island task calls `run_island` with its
+generator body. The host binds that island and, if generation succeeds and
+used `run_region_group` to process a group, publishes its fill areas before the
+task returns. Direct extrusion publication does not compute fill areas. Other
+islands' outputs are not readable during this step. Island work shares
+execution storage, not mutable tree state;
+the first reported failure stops the Print. Legacy 1.0 generators retain the
+same payload prefix and execute one island at a time. On both paths,
+`set_region_island_extrusion` now returns `0` if a generator publishes
+outside its current island or from another thread. It leaves the source
+and destination unchanged when it refuses the call for either reason.
+
 `slic3r_perimeter_generation_module.h` adds ABI slot 64 (`1.0`). For
 `PERIMETER_GENERATION_MODULE`, return the constant table header from
 `get_interface("slic3r.perimeter_generation_module")`. The host validates and

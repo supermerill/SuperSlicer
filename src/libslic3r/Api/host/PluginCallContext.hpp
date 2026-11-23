@@ -45,6 +45,9 @@ public:
     void report_progress(double fraction, const char *message) const;
     // Borrow the storage owned by this execution; it and its allocations live until the execution is destroyed.
     storage_handle *execution_storage() const noexcept;
+    // Return a legacy view borrowing the payload and this execution's storage and host callbacks.
+    // No ownership is transferred. Legacy progress counters are absent.
+    plugin_run_context legacy_context(void *data) const noexcept;
 
 private:
     Orchestrator::RunContext &m_run_context;
