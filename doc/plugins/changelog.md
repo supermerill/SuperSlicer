@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `INFILL_SURFACE_RECIPE_MODIFIER` now requires the typed
+  `slic3r.infill_surface_recipe_modifier` 1.0 interface (slot 66). Its single
+  `modify` hook replaces the legacy lifecycle. Old recipe modifiers must be
+  rebuilt and migrated; the global plugin ABI version is unchanged.
 - `STEP_PERIMETER` 1.1 supports pipeline generators with independent island
   tasks. The built-in Simple, Classic and Arachne generators use this interface; legacy generators
   retain their per-island lifecycle. On both paths, direct extrusion

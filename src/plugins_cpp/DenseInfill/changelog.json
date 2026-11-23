@@ -1,6 +1,9 @@
 {
   "format_version": 1,
   "versions": {
+    "1.0.5": [
+      "The infill recipe modifier requires the typed slic3r.infill_surface_recipe_modifier interface (slic3r_infill_recipe_modifier.h 1.0)."
+    ],
     "1.0.4": [
       "The surface marker requires a host that dispatches STEP_SURFACE_GENERATION through the pipeline runner with the 1.1 payload.",
       "The infill recipe modifier still uses the legacy callback interface."

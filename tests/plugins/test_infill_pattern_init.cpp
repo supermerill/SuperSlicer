@@ -15,8 +15,11 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillRecipeModifier.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/Steps/StepGenerateInfill.hpp"
 #include "libslic3r/Steps/StepGeneratePerimeter.hpp"
@@ -84,7 +87,7 @@ constexpr const char *k_recipe_modifier_b = "test.infill.recipe_modifier.b";
 constexpr const char *k_recipe_modifier_c = "test.infill.recipe_modifier.c";
 constexpr const char *k_recipe_modifier_pattern_callback = "test.infill.recipe_modifier.pattern_callback";
 constexpr const char *k_recipe_modifier_pattern_cancellation = "test.infill.recipe_modifier.pattern_cancellation";
-constexpr const char *k_recipe_modifier_setup_failure = "test.infill.recipe_modifier.setup_failure";
+constexpr const char *k_recipe_modifier_zero_return = "test.infill.recipe_modifier.zero_return";
 const char *k_recipe_modifier_dependencies[] = { nullptr };
 std::vector<std::string> recipe_modifier_calls;
 float recipe_modifier_density_seen = -1.f;
@@ -100,7 +103,7 @@ struct RecipeModifierPatternCallbackRecord {
 };
 RecipeModifierPatternCallbackRecord recipe_modifier_pattern_callback_record;
 
-enum class RecipeModifierAction { ChangeDensity, Fail, FailSetupRun, Observe, CallFailingPattern, CallCancelingPattern };
+enum class RecipeModifierAction { ChangeDensity, Fail, ReturnZero, Observe, CallFailingPattern, CallCancelingPattern };
 
 // Register ordered recipe modifiers that edit or fail a shared recipe and two modifiers that exercise pattern callbacks.
 void register_recipe_modifier_probes();
@@ -108,11 +111,10 @@ void register_recipe_modifier_probes();
 // Resolve the active probe through the parent STEP_INFILL table, pass borrowed surface/recipe inputs to generate_pattern,
 // and record results from fresh empty modifier-owned collections before destruction. Missing context or callbacks leave
 // the record untouched; resolution writes pattern_id before rejecting INVALID, and contained failures return statuses.
-void call_probe_pattern_from_modifier(const plugin_run_context *context,
-                                      const run_ctx_infill_surface_recipe_modifier &payload,
+void call_probe_pattern_from_modifier(const run_ctx_infill_surface_recipe_modifier &payload,
                                       bool call_after_failure)
 {
-    if (context == nullptr || context->plugin_storage == nullptr || payload.generate_infill_ctx == nullptr ||
+    if (payload.generate_infill_ctx == nullptr ||
         payload.params == nullptr)
         return;
 
@@ -145,13 +147,13 @@ void call_probe_pattern_from_modifier(const plugin_run_context *context,
     record.resolve_after = generator->resolve_pattern_id(generator, Test::ProbePatternPlugin::probe_pattern_id);
 }
 
-class RecipeModifierProbe final : public slic3r_api::PluginBase
+class RecipeModifierProbe final : public slic3r_api::InfillRecipeModifier
 {
 public:
     // Store the borrowed id and action; the static provider outlives registry use, and construction does not run a recipe.
     RecipeModifierProbe(orchestrator_handle *orchestrator, const char *id, int32_t priority,
                         RecipeModifierAction action)
-        : PluginBase(orchestrator), m_id(id), m_priority(priority), m_action(action) {}
+        : InfillRecipeModifier(orchestrator), m_id(id), m_priority(priority), m_action(action) {}
 
     // Return the borrowed stable id used by test activation and registration; no provider state changes.
     const char *id() const { return m_id; }
@@ -165,20 +167,13 @@ private:
     const char *const *dependencies_impl() const noexcept override { return k_recipe_modifier_dependencies; }
     // Return the constructor-supplied order; the host uses it to sort calls and this query does not mutate state.
     int32_t priority_impl() const noexcept override { return m_priority; }
-    // Throw from the per-surface setup phase for FailSetupRun, before run_impl can record a call; other actions do nothing.
-    void setup_run_impl(const plugin_run_context *) const override
-    {
-        if (m_action == RecipeModifierAction::FailSetupRun)
-            throw std::runtime_error("infill recipe modifier setup_run probe failure");
-    }
     // Ignore malformed borrowed payloads; otherwise record this provider and apply its action. A edits shared params,
     // B records then throws, and callback actions retain only results from temporary outputs, never borrowed handles.
-    void run_impl(const plugin_run_context *context) const override
+    int32_t modify(slic3r_api::PluginCall, const run_ctx_infill_surface_recipe_modifier &recipe) const override
     {
-        const run_ctx_infill_surface_recipe_modifier *payload =
-            plugin_ctx_as_infill_surface_recipe_modifier(context);
-        if (payload == nullptr || payload->params == nullptr)
-            return;
+        const auto *payload = &recipe;
+        if (m_action == RecipeModifierAction::ReturnZero)
+            return 0;
 
         recipe_modifier_calls.emplace_back(m_id);
         if (m_action == RecipeModifierAction::ChangeDensity) {
@@ -186,11 +181,14 @@ private:
         } else if (m_action == RecipeModifierAction::Fail) {
             recipe_modifier_density_seen = payload->params->density;
             throw std::runtime_error("infill recipe modifier probe failure");
+        } else if (m_action == RecipeModifierAction::Observe) {
+            recipe_modifier_density_seen = payload->params->density;
         } else if (m_action == RecipeModifierAction::CallFailingPattern) {
-            call_probe_pattern_from_modifier(context, *payload, true);
+            call_probe_pattern_from_modifier(*payload, true);
         } else if (m_action == RecipeModifierAction::CallCancelingPattern) {
-            call_probe_pattern_from_modifier(context, *payload, false);
+            call_probe_pattern_from_modifier(*payload, false);
         }
+        return 1;
     }
 
     const char *m_id;
@@ -254,9 +252,9 @@ void register_recipe_modifier_probes()
     static RecipeModifierProbe modifier_c(
         reinterpret_cast<orchestrator_handle *>(&orchestrator), k_recipe_modifier_c, 30,
         RecipeModifierAction::Observe);
-    static RecipeModifierProbe modifier_setup_failure(
-        reinterpret_cast<orchestrator_handle *>(&orchestrator), k_recipe_modifier_setup_failure, 60,
-        RecipeModifierAction::FailSetupRun);
+    static RecipeModifierProbe modifier_zero_return(
+        reinterpret_cast<orchestrator_handle *>(&orchestrator), k_recipe_modifier_zero_return, 60,
+        RecipeModifierAction::ReturnZero);
     static RecipeModifierProbe modifier_pattern_callback(
         reinterpret_cast<orchestrator_handle *>(&orchestrator), k_recipe_modifier_pattern_callback, 40,
         RecipeModifierAction::CallFailingPattern);
@@ -264,7 +262,7 @@ void register_recipe_modifier_probes()
         reinterpret_cast<orchestrator_handle *>(&orchestrator), k_recipe_modifier_pattern_cancellation, 50,
         RecipeModifierAction::CallCancelingPattern);
 
-    for (RecipeModifierProbe *probe : { &modifier_a, &modifier_b, &modifier_c, &modifier_setup_failure,
+    for (RecipeModifierProbe *probe : { &modifier_c, &modifier_a, &modifier_b, &modifier_zero_return,
                                         &modifier_pattern_callback, &modifier_pattern_cancellation }) {
         if (orchestrator.get_plugin(probe->id()) == nullptr && !orchestrator.register_plugin(probe->c_instance()))
             throw std::runtime_error("Cannot register infill recipe modifier probe");
@@ -470,6 +468,8 @@ TEST_CASE("STEP_INFILL contains a failing pattern callback", "[plugins][infill][
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
 
+    Orchestrator::RunContext run;
+    const auto scope = orchestrator.enter_run(run, &prepared.print);
     std::string failure;
     try {
         Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
@@ -488,15 +488,16 @@ TEST_CASE("STEP_INFILL contains a failing pattern callback", "[plugins][infill][
     }) == 1);
 }
 
-// Run the modifier chain on a test-owned print: A edits the borrowed recipe, B observes then throws, and C must not run;
+// Run the ordered chain on a test-owned Print: C observes A, unless B first fails;
 // the test captures the setup_run stop and drains diagnostics after the runner returns or throws.
-TEST_CASE("STEP_INFILL stops the recipe modifier chain at its first failure",
+TEST_CASE("STEP_INFILL publishes ordered recipe edits or stops at the first failure",
           "[plugins][infill][patterns][recipe-modifier-failure]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     register_recipe_modifier_probes();
     recipe_modifier_calls.clear();
     recipe_modifier_density_seen = -1.f;
+    const bool fail = GENERATE(false, true);
 
     PreparedPerimeterPrint prepared;
     prepare_cube_print(prepared, perimeter_config({
@@ -514,11 +515,12 @@ TEST_CASE("STEP_INFILL stops the recipe modifier chain at its first failure",
         "infill.generator.default",
         "rectilinear",
         k_recipe_modifier_a,
-        k_recipe_modifier_b,
         k_recipe_modifier_c
     });
     ScopedInfillStepDiagnostics diagnostics;
     Orchestrator &orchestrator = Orchestrator::instance();
+    if (fail)
+        REQUIRE(orchestrator.set_plugin_active(k_recipe_modifier_b, true));
 
     Steps::StepGeneratePerimeter::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
@@ -526,6 +528,11 @@ TEST_CASE("STEP_INFILL stops the recipe modifier chain at its first failure",
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
 
+    const Plugin *pattern = orchestrator.get_plugin("rectilinear");
+    REQUIRE(pattern != nullptr);
+    const uint64_t pattern_calls = pattern->get_run_count();
+    Orchestrator::RunContext run;
+    const auto scope = orchestrator.enter_run(run, &prepared.print);
     std::string failure;
     try {
         Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
@@ -534,8 +541,40 @@ TEST_CASE("STEP_INFILL stops the recipe modifier chain at its first failure",
     }
     const std::vector<Orchestrator::PluginMessage> messages = orchestrator.consume_plugin_messages();
 
+    if (!fail) {
+        REQUIRE(failure.empty());
+        REQUIRE(recipe_modifier_calls.size() >= 2);
+        REQUIRE(recipe_modifier_calls.size() % 2 == 0);
+        for (size_t index = 0; index < recipe_modifier_calls.size(); index += 2) {
+            CHECK(recipe_modifier_calls[index] == k_recipe_modifier_a);
+            CHECK(recipe_modifier_calls[index + 1] == k_recipe_modifier_c);
+        }
+        CHECK(recipe_modifier_density_seen == Approx(0.375f));
+        CHECK(pattern->get_run_count() > pattern_calls);
+        size_t published = 0;
+        for (const PrintObject &object : prepared.print.objects())
+            for (const Layer &layer : object.layers())
+                for (const LayerSliceIsland &island : layer.islands())
+                    for (const LayerRegionIsland &group : island.regions_islands())
+                        for (const auto &[role, bucket] : group.extrusion_buckets())
+                            for (const auto &child : bucket.children())
+                                if (const auto *recipe = child->get_property<ExtrusionPropertyInfill>()) {
+                                    CHECK(recipe->density == Approx(0.375f));
+                                    ++published;
+                                }
+        CHECK(published > 0);
+        CHECK_FALSE(orchestrator.is_plugin_cancelled());
+        return;
+    }
+
     CHECK(recipe_modifier_calls == std::vector<std::string>{ k_recipe_modifier_a, k_recipe_modifier_b });
     CHECK(recipe_modifier_density_seen == Approx(0.375f));
+    CHECK(pattern->get_run_count() == pattern_calls);
+    for (const PrintObject &object : prepared.print.objects())
+        for (const Layer &layer : object.layers())
+            for (const LayerSliceIsland &island : layer.islands())
+                for (const LayerRegionIsland &group : island.regions_islands())
+                    CHECK(group.extrusion_buckets().count(LayerRegionIsland::INFILLS) == 0);
     CHECK(failure.find("STEP_INFILL stopped during setup_run of plugin 'infill.generator.default' after plugin '" +
                        std::string(k_recipe_modifier_b) + "' reported an error.") != std::string::npos);
     CHECK(orchestrator.is_plugin_cancelled());
@@ -550,9 +589,9 @@ TEST_CASE("STEP_INFILL stops the recipe modifier chain at its first failure",
     }));
 }
 
-// A modifier failing in setup_run keeps its own diagnostic: the callback returns before run and without blaming it.
-TEST_CASE("STEP_INFILL contains a recipe modifier failing in setup_run",
-          "[plugins][infill][patterns][recipe-modifier-setup-failure]")
+// A zero return without a diagnostic is attributed to the modifier and stops discovery.
+TEST_CASE("STEP_INFILL diagnoses a recipe modifier returning zero",
+          "[plugins][infill][patterns][recipe-modifier-zero]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     register_recipe_modifier_probes();
@@ -573,7 +612,7 @@ TEST_CASE("STEP_INFILL contains a recipe modifier failing in setup_run",
         INITIAL_TYPED_SURFACE_BUILDER,
         "infill.generator.default",
         "rectilinear",
-        k_recipe_modifier_setup_failure
+        k_recipe_modifier_zero_return
     });
     ScopedInfillStepDiagnostics diagnostics;
     Orchestrator &orchestrator = Orchestrator::instance();
@@ -584,6 +623,8 @@ TEST_CASE("STEP_INFILL contains a recipe modifier failing in setup_run",
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
 
+    Orchestrator::RunContext run;
+    const auto scope = orchestrator.enter_run(run, &prepared.print);
     std::string failure;
     try {
         Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
@@ -594,15 +635,15 @@ TEST_CASE("STEP_INFILL contains a recipe modifier failing in setup_run",
 
     CHECK(recipe_modifier_calls.empty());
     CHECK(failure.find("STEP_INFILL stopped during setup_run of plugin 'infill.generator.default' after plugin '" +
-                       std::string(k_recipe_modifier_setup_failure) + "' reported an error.") != std::string::npos);
+                       std::string(k_recipe_modifier_zero_return) + "' reported an error.") != std::string::npos);
     CHECK(orchestrator.is_plugin_cancelled());
     CHECK(std::count_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
         return message.level == Orchestrator::PluginMessageLevel::Error &&
-               message.plugin_id == k_recipe_modifier_setup_failure &&
-               message.message.find("infill recipe modifier setup_run probe failure") != std::string::npos;
+               message.plugin_id == k_recipe_modifier_zero_return &&
+               message.message.find("Recipe modifier failed without a diagnostic.") != std::string::npos;
     }) == 1);
     CHECK(std::none_of(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
-        return message.message.find("stopped after plugin '" + std::string(k_recipe_modifier_setup_failure) + "'") !=
+        return message.message.find("stopped after plugin '" + std::string(k_recipe_modifier_zero_return) + "'") !=
                std::string::npos;
     }));
 }
@@ -642,6 +683,8 @@ TEST_CASE("STEP_INFILL recipe modifiers observe a contained pattern failure",
     Steps::StepGenerateInfill::clear(prepared.print);
     (void) orchestrator.consume_plugin_messages();
 
+    Orchestrator::RunContext run;
+    const auto scope = orchestrator.enter_run(run, &prepared.print);
     std::string failure;
     try {
         Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
@@ -718,7 +761,13 @@ TEST_CASE("STEP_INFILL recipe modifiers leave pattern print cancellation to the 
     Steps::StepGenerateInfill::clear(prepared.print);
     (void) orchestrator.consume_plugin_messages();
 
-    CHECK_THROWS_AS(Steps::StepGenerateInfill::run_step(orchestrator, prepared.print), CanceledException);
+    Orchestrator::RunContext run;
+    {
+        const auto scope = orchestrator.enter_run(run, &prepared.print);
+        CHECK_THROWS_AS(Steps::StepGenerateInfill::run_step(orchestrator, prepared.print), CanceledException);
+        CHECK_FALSE(orchestrator.is_plugin_cancelled());
+    }
+    CHECK_FALSE(orchestrator.is_plugin_cancelled());
     const std::vector<Orchestrator::PluginMessage> messages = orchestrator.consume_plugin_messages();
 
     CHECK(recipe_modifier_calls == std::vector<std::string>{ k_recipe_modifier_pattern_cancellation });
@@ -727,7 +776,6 @@ TEST_CASE("STEP_INFILL recipe modifiers leave pattern print cancellation to the 
     CHECK(recipe_modifier_pattern_callback_record.first_result == 0);
     CHECK(recipe_modifier_pattern_callback_record.first_output_empty);
     CHECK(prepared.print.canceled());
-    CHECK_FALSE(orchestrator.is_plugin_cancelled());
     CHECK(std::none_of(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
         return message.level == Orchestrator::PluginMessageLevel::Error;
     }));

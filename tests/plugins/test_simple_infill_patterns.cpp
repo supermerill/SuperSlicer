@@ -14,6 +14,7 @@
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillRecipeModifier.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Layer.hpp"
@@ -94,10 +95,10 @@ size_t count_paths_in_bucket(const Print &print, ExtrusionRole role);
 constexpr const char *SUPPORT_BASE_SELECTOR = "tests.infill.supportbase_selector";
 const char *k_no_dependencies[] = { nullptr };
 
-class SupportBaseSelector final : public slic3r_api::PluginBase
+class SupportBaseSelector final : public slic3r_api::InfillRecipeModifier
 {
 public:
-    explicit SupportBaseSelector(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    explicit SupportBaseSelector(orchestrator_handle *orchestrator) : InfillRecipeModifier(orchestrator) {}
 
     void reset()
     {
@@ -120,17 +121,17 @@ private:
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return 0; }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Redirect borrowed sparse recipes and record the resolved stable ID.
+    int32_t modify(slic3r_api::PluginCall, const run_ctx_infill_surface_recipe_modifier &recipe) const override
     {
-        const run_ctx_infill_surface_recipe_modifier *ctx =
-            plugin_ctx_as_infill_surface_recipe_modifier(run_ctx);
-        if (ctx == nullptr || ctx->params == nullptr || ctx->generate_infill_ctx == nullptr ||
+        const auto *ctx = &recipe;
+        if (ctx->generate_infill_ctx == nullptr ||
             ctx->resolve_pattern_id == nullptr)
-            return;
+            return 0;
 
         // Support-base connection is defined only for sparse, non-bridge recipes.
         if (ctx->params->flow.is_bridge != 0 || ctx->params->density >= 0.9999f)
-            return;
+            return 1;
 
         ctx->params->anchor_length = 2.f;
         ctx->params->anchor_length_max = 5.f;
@@ -146,6 +147,7 @@ private:
         ctx->params->pattern_id = resolved_pattern_id;
         ctx->params->extrusion_role = RAW_EXTRUSION_ROLE_SUPPORT_MATERIAL;
         ++m_run_count;
+        return 1;
     }
 
     mutable std::atomic_uint32_t m_run_count{ 0 };
@@ -211,7 +213,7 @@ void run_until_infill(PreparedPerimeterPrint &prepared)
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
-    Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, orchestrator, prepared.print);
 }
 
 size_t count_paths_in_bucket(const Print &print, const ExtrusionRole role)

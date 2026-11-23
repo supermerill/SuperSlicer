@@ -114,7 +114,7 @@ void run_until_infill(PreparedPerimeterPrint &prepared)
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
-    Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, orchestrator, prepared.print);
 }
 
 size_t count_infill_paths(const Print &print)

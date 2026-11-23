@@ -924,7 +924,7 @@ TEST_CASE("STEP_INFILL generates Lightning on two objects without modifying surf
     INFO("Lightning setup and infill");
     const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     Steps::StepGenerateInfill::clear(prepared.print);
-    Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, orchestrator, prepared.print);
     CHECK(surface_snapshot(prepared.print) == before);
     REQUIRE(prepared.print.objects().size() == 2);
     for (const PrintObject &object : prepared.print.objects()) {

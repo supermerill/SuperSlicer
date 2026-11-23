@@ -130,6 +130,7 @@ set(SLIC3R_SOURCES
 	Api/plugin/c/slic3r_plugin_api_version_entries.inc
 	Api/plugin/c/slic3r_pipeline_interface.h
 	Api/plugin/c/slic3r_perimeter_generation_module.h
+	Api/plugin/c/slic3r_infill_recipe_modifier.h
 	Api/plugin/c/slic3r_plugin_call_context.h
 	Api/plugin/c/slic3r_plugin_register_version.h
 	Api/plugin/c/slic3r_plugin_run_context.h
@@ -245,6 +246,7 @@ set(SLIC3R_SOURCES
 	Api/plugin/cpp/OrchestratorViews.hpp
 	Api/plugin/cpp/ParallelFor.hpp
 	Api/plugin/cpp/PerimeterStepViews.hpp
+	Api/plugin/cpp/InfillRecipeModifier.hpp
 	Api/plugin/cpp/PluginBase.hpp
 	Api/plugin/cpp/PluginCall.hpp
 	Api/plugin/cpp/PluginPipeline.hpp

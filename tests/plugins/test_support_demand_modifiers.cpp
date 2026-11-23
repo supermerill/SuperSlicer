@@ -543,7 +543,7 @@ ThinStrip run_with_thin_strip(const Scene &scene, const double strip_width_in_li
     Steps::StepGroupInfillRegions::prepare(print);
     Steps::StepGroupInfillRegions::run_step(host, print);
     Steps::StepGenerateInfill::prepare(print);
-    Steps::StepGenerateInfill::run_step(host, print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, print);
 
     // The island with the most demand is the one of the bridge layer.
     LayerSliceIsland *bridge_island = nullptr;

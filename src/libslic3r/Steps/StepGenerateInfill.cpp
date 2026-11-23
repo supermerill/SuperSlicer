@@ -17,6 +17,7 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Layer.hpp"
@@ -155,13 +156,18 @@ struct InfillStepHostContext
     // Recipe modifiers are called as a priority-ordered chain for every fill
     // surface. They share the same mutable raw_infill_pattern_params so each
     // modifier sees the changes made by the previous one.
-    std::vector<Plugin *> recipe_modifier_plugins;
-    std::map<Plugin *, plugin_host_context> recipe_modifier_host_contexts;
-    std::map<Plugin *, std::unique_ptr<std::atomic_bool>> recipe_modifier_execution_errors;
+    struct RecipeModifier {
+        Plugin *plugin;
+        std::unique_ptr<PluginExecution> execution;
+    };
+    std::atomic_bool first_modifier_error {false};
+    std::vector<RecipeModifier> recipe_modifiers;
 };
 
 // Check whether the plugin runner or the current print has requested a stop.
 bool step_is_stopping(const InfillStepHostContext &host) noexcept;
+// Bind active modifiers to this Print's run in priority order without invoking them.
+void prepare_recipe_modifier_plugins(InfillStepHostContext &host);
 // Resolve a stable pattern id, returning INVALID for refusal, cancellation or a contained failure.
 infill_pattern_runtime_id resolve_pattern_id_callback(const run_ctx_generate_infill *ctx,
                                                       const char *pattern_plugin_id) noexcept;
@@ -184,8 +190,10 @@ int32_t generate_pattern_callback(const run_ctx_generate_infill *ctx,
                                   const expolygon_collection_handle *no_overlap_areas,
                                   const raw_infill_pattern_params *params,
                                   extrusion_entity_handle *output) noexcept;
-// Run recipe modifiers in priority order and return 0 when the step is stopping (including after a modifier call) or
-// at the first contained failure.
+// Lend the recipe parameters and surface handles to each modifier in priority order.
+// Return 1 after the chain, or 0 at the first failure or cancellation. Changes
+// already made to the caller's recipe are not rolled back; after a zero return,
+// the caller must not use the recipe.
 int32_t modify_surface_recipe_callback(const run_ctx_generate_infill *ctx,
                                        const layer_handle *layer,
                                        const layer_island_handle *island,
@@ -206,15 +214,6 @@ bool step_is_stopping(const InfillStepHostContext &host) noexcept
 {
     return (host.orchestrator != nullptr && host.orchestrator->is_plugin_cancelled(host.print)) ||
            (host.print != nullptr && host.print->canceled());
-}
-
-std::atomic_bool &execution_error_for(std::map<Plugin *, std::unique_ptr<std::atomic_bool>> &errors,
-                                      Plugin &plugin)
-{
-    std::unique_ptr<std::atomic_bool> &error = errors[&plugin];
-    if (error == nullptr)
-        error = std::make_unique<std::atomic_bool>(false);
-    return *error;
 }
 
 // All callbacks stored in run_ctx_generate_infill use this helper to recover
@@ -366,55 +365,43 @@ int32_t modify_surface_recipe_callback(const run_ctx_generate_infill *ctx,
     try {
         if (step_is_stopping(host))
             return 0;
-        if (host.recipe_modifier_plugins.empty())
-            return 1;
-
-        for (Plugin *plugin : host.recipe_modifier_plugins) {
-            if (plugin == nullptr)
-                continue;
-
-            std::map<Plugin *, plugin_host_context>::iterator host_context =
-                host.recipe_modifier_host_contexts.find(plugin);
-            assert(host_context != host.recipe_modifier_host_contexts.end());
-            if (host_context == host.recipe_modifier_host_contexts.end())
-                continue;
-
-            plugin_run_context run_context =
-                host.orchestrator->prepare_plugin_run_context(
-                    INFILL_SURFACE_RECIPE_MODIFIER, plugin, &host_context->second);
-
-            run_ctx_infill_surface_recipe_modifier payload = {};
-            payload.print = ctx->print;
-            payload.object = ctx->object;
-            payload.layer = layer;
-            payload.island = island;
-            payload.region_island = region_island;
-            payload.primary_region = primary_region;
-            payload.surface = surface;
-            payload.no_overlap_areas = no_overlap_areas;
-            payload.generate_infill_ctx = ctx;
-            payload.resolve_pattern_id = &resolve_pattern_id_callback;
-            payload.pattern_plugin_id = &pattern_plugin_id_callback;
-            payload.params = params;
-            run_context.data = &payload;
-
-            plugin->setup_run(run_context);
+        run_ctx_infill_surface_recipe_modifier payload = {};
+        payload.print = ctx->print;
+        payload.object = ctx->object;
+        payload.layer = layer;
+        payload.island = island;
+        payload.region_island = region_island;
+        payload.primary_region = primary_region;
+        payload.surface = surface;
+        payload.no_overlap_areas = no_overlap_areas;
+        payload.generate_infill_ctx = ctx;
+        payload.resolve_pattern_id = &resolve_pattern_id_callback;
+        payload.pattern_plugin_id = &pattern_plugin_id_callback;
+        payload.params = params;
+        for (const InfillStepHostContext::RecipeModifier &modifier : host.recipe_modifiers) {
             if (step_is_stopping(host))
                 return 0;
-            Detail::throw_if_plugin_stopped(
-                *host.orchestrator, *host.print, INFILL_SURFACE_RECIPE_MODIFIER, *plugin,
-                execution_error_for(host.recipe_modifier_execution_errors, *plugin), "setup_run");
-            plugin->run(run_context);
-            if (step_is_stopping(host))
+            const Orchestrator::RunScope scope = modifier.execution->bind_run();
+            int32_t result = 0;
+            try {
+                result = modifier.plugin->modify_infill_recipe(modifier.execution->handle(), payload);
+            } catch (const std::exception &error) {
+                if (!modifier.execution->stopped())
+                    plugin_call_report_error(modifier.execution->handle(), error.what());
+            } catch (...) {
+                if (!modifier.execution->stopped())
+                    plugin_call_report_error(modifier.execution->handle(), "Recipe modifier threw an unknown exception.");
+            }
+            if (result == 0 && !modifier.execution->stopped())
+                plugin_call_report_error(modifier.execution->handle(), "Recipe modifier failed without a diagnostic.");
+            if (modifier.execution->stopped())
                 return 0;
-            Detail::throw_if_plugin_stopped(
-                *host.orchestrator, *host.print, INFILL_SURFACE_RECIPE_MODIFIER, *plugin,
-                execution_error_for(host.recipe_modifier_execution_errors, *plugin), "run");
         }
 
         return 1;
     } catch (...) {
-        contain_pattern_callback_failure(*host.orchestrator, STEP_INFILL, nullptr);
+        if (!step_is_stopping(host))
+            Detail::contain_callback_failure(*host.orchestrator, STEP_INFILL, host.print);
         return 0;
     }
 }
@@ -520,39 +507,19 @@ void initialize_pattern_plugins(InfillStepHostContext &host)
 
 void prepare_recipe_modifier_plugins(InfillStepHostContext &host)
 {
-    assert(host.orchestrator != nullptr);
-    assert(host.print != nullptr);
-
-    // Recipe modifiers are another service chain owned by STEP_INFILL. They do
-    // not traverse the print by themselves: the generator asks the host to run
-    // them for each surface after it has built the default recipe and before it
-    // calls the selected pattern plugin.
-    const size_t run_count = count_candidate_surfaces(*host.print);
-    host.recipe_modifier_plugins =
-        host.orchestrator->get_active_plugins_for_step(INFILL_SURFACE_RECIPE_MODIFIER);
-
-    for (Plugin *plugin : host.recipe_modifier_plugins) {
-        if (plugin == nullptr)
+    const std::vector<Plugin *> plugins = host.orchestrator->get_active_plugins_for_step(INFILL_SURFACE_RECIPE_MODIFIER);
+    Orchestrator::RunContext *run = nullptr;
+    for (Plugin *plugin : plugins) {
+        if (plugin == nullptr || plugin->infill_recipe_modifier_interface() == nullptr)
             continue;
-
-        // Use the number of candidate surfaces as the advertised run count
-        // because each modifier can be called once for every fillable surface.
-        // The actual call order still follows the generator traversal.
-        std::atomic_bool &execution_error = execution_error_for(host.recipe_modifier_execution_errors, *plugin);
-        plugin_host_context plugin_host =
-            Detail::prepare_guarded_plugin_host_context(
-                *host.orchestrator, INFILL_SURFACE_RECIPE_MODIFIER, *plugin, *host.print, execution_error);
-        plugin_host.object_count = run_count;
-        host.recipe_modifier_host_contexts.emplace(plugin, plugin_host);
-
-        plugin_run_context setup_context =
-            host.orchestrator->prepare_plugin_run_context(
-                INFILL_SURFACE_RECIPE_MODIFIER,
-                plugin,
-                &host.recipe_modifier_host_contexts.find(plugin)->second);
-        plugin->setup(setup_context, uint32_t(run_count));
-        Detail::throw_if_plugin_stopped(
-            *host.orchestrator, *host.print, INFILL_SURFACE_RECIPE_MODIFIER, *plugin, execution_error, "setup");
+        if (run == nullptr) {
+            run = host.orchestrator->find_run_context(host.print);
+            if (run == nullptr)
+                throw std::logic_error("Recipe modifiers require a Print run scope.");
+        }
+        host.recipe_modifiers.push_back({plugin, std::make_unique<PluginExecution>(
+            *host.orchestrator, *plugin, *host.print, INFILL_SURFACE_RECIPE_MODIFIER, *run,
+            &host.first_modifier_error)});
     }
 }
 

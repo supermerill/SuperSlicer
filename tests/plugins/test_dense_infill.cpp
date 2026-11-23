@@ -5,6 +5,8 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -181,23 +183,26 @@ void run_dense_surface_pipeline(PreparedPerimeterPrint &prepared)
     REQUIRE(valid_surface_tree);
 }
 
+// Invoke the active DenseInfill table on a borrowed surface with Print-local diagnostics.
+void run_recipe_modifier_on_surface(Surface &surface, raw_infill_pattern_params &params);
+
 void run_recipe_modifier_on_surface(Surface &surface, raw_infill_pattern_params &params)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
     Plugin *plugin = orchestrator.get_plugin(DENSE_INFILL_RECIPE_MODIFIER);
     REQUIRE(plugin != nullptr);
 
-    plugin_host_context host_context =
-        orchestrator.prepare_plugin_host_context(INFILL_SURFACE_RECIPE_MODIFIER, plugin, nullptr);
-    plugin_run_context run_context =
-        orchestrator.prepare_plugin_run_context(INFILL_SURFACE_RECIPE_MODIFIER, plugin, &host_context);
+    Print print;
+    Orchestrator::RunContext run;
+    const auto scope = orchestrator.enter_run(run, &print);
+    PluginExecution execution(orchestrator, *plugin, print, INFILL_SURFACE_RECIPE_MODIFIER, run);
+    const auto *table = plugin->infill_recipe_modifier_interface();
+    REQUIRE(table != nullptr);
 
     run_ctx_infill_surface_recipe_modifier payload = {};
     payload.surface = reinterpret_cast<const surface_handle *>(&surface);
     payload.params = &params;
-    run_context.data = &payload;
-
-    plugin->run(run_context);
+    REQUIRE(table->modify(table->header.ctx, execution.handle(), &payload) != 0);
 }
 
 Surface &append_post_infill_test_surface(LayerRegionIsland &region_island,
@@ -260,7 +265,9 @@ TEST_CASE("Dense infill declares its processing dependencies",
     CHECK(marker->pipeline_interface()->setup != nullptr);
     CHECK(marker->pipeline_interface()->run != nullptr);
     CHECK(marker->pipeline_interface()->finalize != nullptr);
-    CHECK(recipe->has_legacy_lifecycle());
+    CHECK_FALSE(recipe->has_legacy_lifecycle());
+    REQUIRE(recipe->infill_recipe_modifier_interface() != nullptr);
+    CHECK(recipe->infill_recipe_modifier_interface()->modify != nullptr);
     CHECK(recipe->pipeline_interface() == nullptr);
     CHECK_FALSE(order->has_legacy_lifecycle());
     REQUIRE(order->pipeline_interface() != nullptr);
@@ -273,6 +280,79 @@ TEST_CASE("Dense infill declares its processing dependencies",
     CHECK(recipe->get_dependencies() == std::vector<std::string>{"dense_infill.surface_marker"});
     CHECK(order->get_dependencies() == std::vector<std::string>{
         "dense_infill.recipe_modifier", "dense_infill.surface_marker"});
+}
+
+// Load only the packaged providers and check admission without running their callbacks.
+TEST_CASE("The DenseInfill DLL exposes typed tables and admits its activation group",
+          "[.][dense-infill-dll]")
+{
+    const char *repository = std::getenv("SLIC3R_TEST_DENSE_INFILL_REPOSITORY");
+    REQUIRE(repository != nullptr);
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    const PluginPackageLoadReport *report = host.plugin_package_load_report("dense_infill");
+    REQUIRE(report != nullptr);
+    std::string details;
+    for (const PluginPackageLoadIssue &issue : report->issues)
+        details += issue.detail + " (" + std::to_string(issue.system_error) + ")\n";
+    INFO(details);
+    REQUIRE(report->issues.empty());
+    const Plugin *marker = host.get_plugin(DENSE_INFILL_SURFACE_MARKER);
+    const Plugin *recipe = host.get_plugin(DENSE_INFILL_RECIPE_MODIFIER);
+    const Plugin *order = host.get_plugin(DENSE_INFILL_POST_INFILL_ORDER);
+    REQUIRE(marker != nullptr);
+    REQUIRE(recipe != nullptr);
+    REQUIRE(order != nullptr);
+    REQUIRE_FALSE(order->get_package_root().empty());
+    CHECK(marker->get_package_root() == order->get_package_root());
+    CHECK(recipe->get_package_root() == order->get_package_root());
+    ScopedActivePlugins active({});
+    REQUIRE(host.set_plugin_active(order->get_id(), true));
+    host.block_unsatisfied_plugin_dependencies();
+    CHECK_FALSE(host.is_plugin_active(order->get_id()));
+    std::vector<std::string> closure;
+    std::string error;
+    REQUIRE(host.plugin_dependency_closure({order->get_id()}, closure, error));
+    REQUIRE(closure == std::vector<std::string>{order->get_id(), recipe->get_id(), marker->get_id()});
+    for (const std::string &id : closure)
+        REQUIRE(host.set_plugin_active(id, true));
+    host.block_unsatisfied_plugin_dependencies();
+    for (const std::string &id : closure)
+        CHECK(host.is_plugin_active(id));
+    CHECK(host.active_plugins().size() == 3);
+    CHECK(host.blocked_plugin_activations().empty());
+    CHECK_FALSE(recipe->has_legacy_lifecycle());
+    REQUIRE(recipe->infill_recipe_modifier_interface() != nullptr);
+    const auto &table = *recipe->infill_recipe_modifier_interface();
+    CHECK(table.header.major == 1);
+    CHECK(table.header.minor == 0);
+    CHECK(table.modify != nullptr);
+    CHECK(marker->pipeline_interface() != nullptr);
+    CHECK(order->pipeline_interface() != nullptr);
+}
+
+// A direct call without an admitted table must stop the supplied execution.
+TEST_CASE("Direct recipe modification reports a missing table", "[plugins][dense-infill][infill]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("infill.generator.default");
+    REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->infill_recipe_modifier_interface() == nullptr);
+    (void) host.consume_plugin_messages();
+    Print print;
+    Orchestrator::RunContext run;
+    const auto scope = host.enter_run(run, &print);
+    PluginExecution execution(host, *plugin, print, INFILL_SURFACE_RECIPE_MODIFIER, run);
+    const uint64_t calls = plugin->get_run_count();
+    CHECK(plugin->modify_infill_recipe(execution.handle(), {}) == 0);
+    CHECK(execution.failed());
+    CHECK(plugin->get_run_count() == calls);
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().plugin_id == plugin->get_id());
+    CHECK(messages.front().level == Orchestrator::PluginMessageLevel::Error);
+    CHECK(messages.front().message == "Recipe modifier has no validated modify callback.");
 }
 
 TEST_CASE("Dense infill blocks incomplete activation transitively",

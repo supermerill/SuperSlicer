@@ -7,6 +7,7 @@
 #include "Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
+#include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
 #include "libslic3r/Steps/StepPipeline.hpp"
 
 #include <cstddef>
@@ -34,7 +35,9 @@ On activation, validate_execution_interface() checks the applicable table.
 validate_pipeline_interface() checks the table returned for
 SLIC3R_PIPELINE_INTERFACE_ID and retains a borrowed pointer only for steps with
 a pipeline runner. Perimeter modules must provide their own hook table even when
-they supply legacy callbacks.
+they supply legacy callbacks. Infill recipe modifiers publish a table with a
+single operation that edits a borrowed surface recipe. The host retains the
+table, not the recipe.
 All calls still borrow plugin-owned context and code, which must remain alive.
 The host context links a callback to one execution's progress and stop state.
 setup(), setup_run() and run() install this link on their calling thread.
@@ -55,7 +58,11 @@ Representative direct calls (branches are not a timeline):
 
     Plugin::validate_execution_interface()
         |-- validate_pipeline_interface() [check size, version and required callbacks]
-        `-- validate_perimeter_module_interface() [check size and version; hooks are optional]
+        |-- validate_perimeter_module_interface() [check size and version; hooks are optional]
+        `-- validate_infill_recipe_modifier_interface() [require a complete table and its modify hook]
+
+    Plugin::modify_infill_recipe()
+        `-- table.modify() [count the call, then lend the recipe to its provider]
 
     Plugin::setup()
         |-- bind_run()
@@ -207,7 +214,8 @@ Plugin::Plugin(plugin_instance c_api,
     this->m_exclusive_group = data->exclusive_group != nullptr ? data->exclusive_group : this->m_id;
     this->m_step = data->step;
     if (!has_legacy_lifecycle() &&
-        ((!Steps::step_uses_pipeline_runner(m_step) && m_step != PERIMETER_GENERATION_MODULE) ||
+        ((!Steps::step_uses_pipeline_runner(m_step) && m_step != PERIMETER_GENERATION_MODULE &&
+          m_step != INFILL_SURFACE_RECIPE_MODIFIER) ||
          m_validated_vtable.get_interface == nullptr))
         throw std::runtime_error("Plugin '" + m_id + "' has no supported execution path.");
     // Service kinds have no checkpoint-owned execution lifetime to pair with a clear callback.
@@ -231,9 +239,12 @@ const char *Plugin::validate_execution_interface() noexcept
 {
     m_pipeline_interface = nullptr;
     m_perimeter_module_interface = nullptr;
+    m_infill_recipe_modifier_interface = nullptr;
     m_interface_error = nullptr;
     if (m_step == PERIMETER_GENERATION_MODULE)
         return m_interface_error = validate_perimeter_module_interface();
+    if (m_step == INFILL_SURFACE_RECIPE_MODIFIER)
+        return m_interface_error = validate_infill_recipe_modifier_interface();
     return validate_pipeline_interface();
 }
 
@@ -290,6 +301,44 @@ const char *Plugin::validate_perimeter_module_interface() noexcept
         return "slic3r.perimeter_generation_module has an incomplete table";
     m_perimeter_module_interface = reinterpret_cast<const raw_perimeter_generation_module_interface *>(header);
     return nullptr;
+}
+
+const char *Plugin::validate_infill_recipe_modifier_interface() noexcept
+{
+    const raw_interface_header *header = nullptr;
+    try {
+        if (m_validated_vtable.get_interface != nullptr)
+            header = m_validated_vtable.get_interface(m_c_api.ctx, SLIC3R_INFILL_RECIPE_MODIFIER_INTERFACE_ID);
+    } catch (...) {
+        return "slic3r.infill_surface_recipe_modifier: get_interface threw an exception";
+    }
+    if (header == nullptr)
+        return "slic3r.infill_surface_recipe_modifier is required";
+    if (header->struct_size < sizeof(raw_interface_header))
+        return "slic3r.infill_surface_recipe_modifier has an incomplete header";
+    if (header->major != SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MAJOR ||
+        header->minor > SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MINOR)
+        return "slic3r.infill_surface_recipe_modifier has an incompatible version";
+    if (header->struct_size < offsetof(raw_infill_surface_recipe_modifier_interface, modify) +
+                             sizeof(raw_infill_recipe_modify_fn))
+        return "slic3r.infill_surface_recipe_modifier has an incomplete table";
+    const auto *table = reinterpret_cast<const raw_infill_surface_recipe_modifier_interface *>(header);
+    if (table->modify == nullptr)
+        return "slic3r.infill_surface_recipe_modifier has no modify callback";
+    m_infill_recipe_modifier_interface = table;
+    return nullptr;
+}
+
+int32_t Plugin::modify_infill_recipe(const plugin_call_context *call,
+                                    const run_ctx_infill_surface_recipe_modifier &recipe) const
+{
+    const raw_infill_surface_recipe_modifier_interface *table = m_infill_recipe_modifier_interface;
+    if (table == nullptr || table->modify == nullptr) {
+        plugin_call_report_error(call, "Recipe modifier has no validated modify callback.");
+        return 0;
+    }
+    m_run_count.value.fetch_add(1, std::memory_order_relaxed);
+    return table->modify(table->header.ctx, call, &recipe);
 }
 
 void Plugin::setup(const plugin_run_context &context, uint32_t run_count) const

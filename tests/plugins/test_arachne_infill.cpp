@@ -435,7 +435,7 @@ std::vector<float> top_infill_widths(const char *perimeter_generator)
     Steps::StepSurfaceGeneration::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, orchestrator, prepared.print);
     Steps::StepGenerateInfill::clear(prepared.print);
-    Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, orchestrator, prepared.print);
 
     // The initial typed surface builder makes the last layer top-solid.
     std::vector<float> widths;

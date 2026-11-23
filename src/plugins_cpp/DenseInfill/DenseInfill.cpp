@@ -35,7 +35,7 @@ property survive; the recipe modifier reads that property from the host.
 
 surface marker pipeline_run()
     `-- mark_object_surfaces() -> process_surface_marker_layer() -> publish
-recipe modifier run_impl() -> read the surface hint and adjust the recipe
+recipe modifier modify() -> read the surface hint and adjust the recipe
 post-infill pipeline_run() -> order the dense extrusion buckets
 */
 
@@ -1056,7 +1056,7 @@ DenseInfillRecipeModifier &DenseInfillRecipeModifier::instance(orchestrator_hand
 }
 
 DenseInfillRecipeModifier::DenseInfillRecipeModifier(orchestrator_handle *orch) :
-    PluginBase(orch),
+    InfillRecipeModifier(orch),
     m_hint_property(PluginPropertyKey<SurfaceDenseInfillHint>::register_dynamic(
         orch, DENSE_INFILL_HINT_PROPERTY_NAME, DENSE_INFILL_HINT_PROPERTY_VERSION))
 {
@@ -1072,24 +1072,22 @@ slicing_step_t DenseInfillRecipeModifier::step_impl() const noexcept { return IN
 const char *const *DenseInfillRecipeModifier::dependencies_impl() const noexcept { return k_recipe_dependencies; }
 int32_t DenseInfillRecipeModifier::priority_impl() const noexcept { return 0; }
 
-void DenseInfillRecipeModifier::run_impl(const plugin_run_context *run_ctx) const
+int32_t DenseInfillRecipeModifier::modify(PluginCall, const run_ctx_infill_surface_recipe_modifier &recipe) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_infill_surface_recipe_modifier *ctx =
-        plugin_ctx_as_infill_surface_recipe_modifier(run_ctx);
-    if (ctx == nullptr || ctx->surface == nullptr || ctx->params == nullptr)
-        return;
+    if (recipe.surface == nullptr)
+        return 1;
 
-    const Surface surface(ctx->surface);
+    const Surface surface(recipe.surface);
     const SurfaceDenseInfillHint *hint = m_hint_property.get(surface.properties());
     if (hint == nullptr)
-        return;
+        return 1;
 
     // Dense infill is not solid infill. It keeps the selected sparse pattern
     // but asks the pattern for a denser local recipe, just like the legacy
     // dense-under-bridge pass.
-    ctx->params->density = 0.5f;
-    ctx->params->priority = int32_t(hint->priority);
+    recipe.params->density = 0.5f;
+    recipe.params->priority = int32_t(hint->priority);
+    return 1;
 }
 
 DenseInfillPostInfillOrder &DenseInfillPostInfillOrder::instance(orchestrator_handle *orch)

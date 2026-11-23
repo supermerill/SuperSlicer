@@ -597,7 +597,7 @@ TEST_CASE("Surface finalization stays coarse and independent of experimental act
         slic3r_api::SupportPipelineInfo &state=object.get_or_add_property<slic3r_api::SupportPipelineInfo>();state.demand_computed=1;state.material_generated=1;
         {
             Active active({"infill.generator.default","infill.recipe.bridge_preparation","surface.bridge_preparation","surface.solid_shells","rectilinear"});
-            Steps::StepGenerateInfill::run_step(Orchestrator::instance(),fixture.prepared.print);
+            Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, Orchestrator::instance(), fixture.prepared.print);
         }
         size_t rows=0;
         for (const LayerRegionIsland &group : fixture.island().regions_islands()) if (group.has_extrusion(LayerRegionIsland::INFILLS))
@@ -1038,7 +1038,7 @@ TEST_CASE("Real bridge patterns generate and finalize the new peripheral rows","
                     if (region.has_extrusion(LayerRegionIsland::INFILLS)) region.mutable_extrusion(LayerRegionIsland::INFILLS).clear();
         Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells",
             "infill.generator.default","rectilinear","monotonic","infill.post_process.full_fill_volume","infill.post_process.gap_fill"});
-        Steps::StepGenerateInfill::run_step(Orchestrator::instance(),fixture.prepared.print);
+        Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, Orchestrator::instance(), fixture.prepared.print);
         Test::Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, Orchestrator::instance(), fixture.prepared.print);
         size_t peripheral=0;
         for (const LayerRegionIsland &region : fixture.island().regions_islands()) if (region.has_extrusion(LayerRegionIsland::INFILLS))
@@ -1209,7 +1209,7 @@ TEST_CASE("Prepared bridge recipes generate actual parallel rectilinear and mono
         ApiInternal::LayerIslandAccess::support_demand_mutable(fixture.island())=ExPolygons{fixture.bridge().expolygon};
         Active active({"bridge.finalize_volume","surface.bridge_preparation","infill.recipe.bridge_preparation","surface.solid_shells",
             "infill.generator.default","rectilinear","monotonic","infill.post_process.full_fill_volume","infill.post_process.gap_fill"});
-        Steps::StepGenerateInfill::run_step(Orchestrator::instance(),fixture.prepared.print);
+        Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, Orchestrator::instance(), fixture.prepared.print);
         Test::Plugins::run_print_step(Steps::StepPostInfillGeneration::run_step, Orchestrator::instance(), fixture.prepared.print);
         size_t strands=0;
         for (const LayerRegionIsland &region : fixture.island().regions_islands())
@@ -1478,7 +1478,7 @@ TEST_CASE("Prepared bridge destinations keep distinct region flows through actua
     fixture.prepare();
     {
         Active active({"infill.generator.default","infill.recipe.bridge_preparation","surface.bridge_preparation","surface.solid_shells","rectilinear"});
-        Steps::StepGenerateInfill::run_step(Orchestrator::instance(),fixture.prepared.print);
+        Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, Orchestrator::instance(), fixture.prepared.print);
     }
     size_t regions=0;
     for (const LayerRegionIsland &region : fixture.island().regions_islands()) {

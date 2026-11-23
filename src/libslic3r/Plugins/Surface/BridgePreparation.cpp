@@ -40,7 +40,7 @@
            |       `-- append_prepared() [internal classification and metadata]
            `-- set_region_island_fill_surfaces() [host callback, one collection at a time]
 
-   Recipe::run_impl() sets the direction and requests separate rows. It runs as
+   Recipe::modify() sets the direction and requests separate rows. It runs as
    an infill-recipe modifier, not as a call from the surface pass. The infill
    generator calls validate_recipe() after every modifier has run, so a later
    modifier cannot silently replace the prepared direction or parallel rows.
@@ -52,6 +52,7 @@
    objects in parallel.
 */
 #include "BridgePreparation.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillRecipeModifier.hpp"
 #include "BridgeGeometry.hpp"
 #include <algorithm>
 #include <cmath>
@@ -192,10 +193,10 @@ private:
     void prepare_object(PluginCall call, const run_ctx_surface_generation &context, storage_handle *scratch) const;
 };
 
-class Recipe final : public PluginBase {
+class Recipe final : public InfillRecipeModifier {
 public:
     // Bind the recipe provider to the same long-lived host as preparation.
-    explicit Recipe(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit Recipe(orchestrator_handle *orch) : InfillRecipeModifier(orch) {}
 private:
     // Identify the recipe member of the shared activation group.
     const char *id_impl() const noexcept override { return "infill.recipe.bridge_preparation"; }
@@ -207,9 +208,8 @@ private:
     const char *const *dependencies_impl() const noexcept override { return recipe_dependencies; }
     // Place the modifier in the normal recipe chain; final validation follows all modifiers.
     int32_t priority_impl() const noexcept override { return 20; }
-    // Use the chosen bridge angle and request separate parallel rows. Ignore
-    // a missing run payload or a surface without BridgeSurfaceInfo.
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Use the chosen angle and disconnected rows for a marked bridge.
+    int32_t modify(PluginCall call, const run_ctx_infill_surface_recipe_modifier &recipe) const override;
 };
 
 void Preparation::inilialize_impl(storage_handle *) const
@@ -715,15 +715,15 @@ void prepare_internal(orchestrator_handle *orch,const run_ctx_surface_generation
     }
 }
 
-void Recipe::run_impl(const plugin_run_context *run_ctx) const
+int32_t Recipe::modify(PluginCall, const run_ctx_infill_surface_recipe_modifier &recipe) const
 {
-    const run_ctx_infill_surface_recipe_modifier *ctx=plugin_ctx_as_infill_surface_recipe_modifier(run_ctx);
-    if (ctx==nullptr || ctx->surface==nullptr || Surface(ctx->surface).get(BridgeSurfaceInfo::key)==nullptr) return;
-    raw_infill_pattern_params &params=*ctx->params;
-    params.bridge_angle=surface_get_bridge_angle(ctx->surface);
+    if (recipe.surface==nullptr || Surface(recipe.surface).get(BridgeSurfaceInfo::key)==nullptr) return 1;
+    raw_infill_pattern_params &params=*recipe.params;
+    params.bridge_angle=surface_get_bridge_angle(recipe.surface);
     params.connection=C_INFILL_CONNECTION_NOT_CONNECTED;
     params.anchor_length=0.; params.anchor_length_max=0.; params.link_max_length=0;
     params.infill_flags &= ~C_INFILL_FLAG_CAN_ANGLE_CROSS;
+    return 1;
 }
 }
 

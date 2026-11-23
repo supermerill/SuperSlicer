@@ -471,6 +471,27 @@ TEST_CASE("Perimeter module interface has an independent 1.0 ABI", "[plugins][ab
     }
 }
 
+// Check that only versions supported by the new additive slot are accepted.
+TEST_CASE("Infill recipe modifier has an independent 1.0 ABI", "[plugins][abi][infill]")
+{
+    static_assert(SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER == 66);
+    std::vector<slic3r_major_minor_version> table(SLIC3R_PLUGIN_API_COUNT);
+    table[SLIC3R_PLUGIN_API_PLUGIN_TYPES] = {
+        SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR};
+    const std::string prefix = "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
+        plugin_types_abi + "slic3r_infill_recipe_modifier.h=";
+    for (const slic3r_major_minor_version version : {slic3r_major_minor_version{1, 0}, {1, 1}, {2, 0}}) {
+        const bool expected = version.major == 1 && version.minor == 0;
+        table[SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER] = version;
+        CHECK(validate_plugin_api_table(table).compatible() == expected);
+        PluginPackageMetadata metadata;
+        std::string error;
+        REQUIRE(parse_plugin_package_metadata(prefix + std::to_string(version.major) + "." +
+            std::to_string(version.minor) + "\n", metadata, error));
+        CHECK(metadata.compatibility.compatible() == expected);
+    }
+}
+
 // Verify that an older perimeter generator remains ABI compatible with the island batch.
 TEST_CASE("Perimeter 1.1 accepts generators built for perimeter 1.0", "[plugins][abi][perimeter]")
 {

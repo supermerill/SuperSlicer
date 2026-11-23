@@ -59,6 +59,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Api/plugin/c/slic3r_gcode_thumbnail.h"
 #include "libslic3r/Api/plugin/c/slic3r_gcode_script.h"
 #include "libslic3r/Api/plugin/c/slic3r_geometry.h"
+#include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"

@@ -280,6 +280,13 @@ same payload prefix and execute one island at a time. On both paths,
 outside its current island or from another thread. It leaves the source
 and destination unchanged when it refuses the call for either reason.
 
+`slic3r_infill_recipe_modifier.h` adds ABI slot 66 (`1.0`).
+Packages providing `INFILL_SURFACE_RECIPE_MODIFIER` must declare that header
+and publish its typed table through `get_interface`. The host no longer runs
+legacy callbacks for these modifiers. This does not bump `PLUGIN_TYPES` or
+affect packages that do not provide a recipe modifier. Python bindings can
+describe the table, but the Python loader does not yet publish it.
+
 `slic3r_perimeter_generation_module.h` adds ABI slot 64 (`1.0`). For
 `PERIMETER_GENERATION_MODULE`, return the constant table header from
 `get_interface("slic3r.perimeter_generation_module")`. The host validates and

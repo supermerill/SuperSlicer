@@ -198,6 +198,23 @@ class AbiPackagingTests(unittest.TestCase):
             ["header", "start", "before", "after", "end"],
         )
 
+    def test_infill_recipe_modifier_contract(self):
+        """Check the additive slot, ctypes callback and inferred manifest contract."""
+        import ctypes
+        namespace = {}
+        exec(self.generator.generate(), namespace)
+        header = "slic3r_infill_recipe_modifier.h"
+        catalog = json.loads(self.generator.generate_abi_catalog())
+        self.assertEqual(namespace["SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER"], 66)
+        self.assertEqual(catalog["headers"][header]["version"], [1, 0])
+        self.assertIn(header + " = 1.0\n", self.generator.generate_abi_manifest())
+        callback = namespace[self.generator.callback_name("raw_infill_recipe_modify_fn")]
+        self.assertEqual(callback._restype_, ctypes.c_int32)
+        self.assertEqual(callback._argtypes_, (
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(namespace["RunCtxInfillSurfaceRecipeModifier"])))
+        self.assertEqual([name for name, _ in namespace["RawInfillSurfaceRecipeModifierInterface"]._fields_],
+                         ["header", "modify"])
+
     def test_perimeter_island_batch(self):
         """Keep the original island fields before the new callback and include perimeter 1.1 in the manifest."""
         import ctypes

@@ -281,7 +281,7 @@ TEST_CASE("Infill generation preserves multiple successful empty solid recipes",
     f.add_surface(stPosInternal | stDensSolid, false, 1.f, 1.);
     f.region->mutable_extrusion(LayerRegionIsland::INFILLS).clear();
     ActiveGapPlugins active({"infill.generator.default", "rectilinear"});
-    Steps::StepGenerateInfill::run_step(Orchestrator::instance(), f.prepared.print);
+    Slic3r::Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, Orchestrator::instance(), f.prepared.print);
     auto &bucket = f.region->mutable_extrusion(LayerRegionIsland::INFILLS);
     REQUIRE(bucket.child_count() == 2);
     for (const auto &child : bucket.children()) {

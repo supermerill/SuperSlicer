@@ -21,6 +21,7 @@
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
+#include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_pre_perimeter.h"
 #include "libslic3r/GCodeReader.hpp"
@@ -143,6 +144,12 @@ struct LegacyProbe {
     bool throws_module_lookup = false;
     raw_perimeter_generation_module_interface module {
         {sizeof(raw_perimeter_generation_module_interface), 1, 0, this}, nullptr, nullptr, nullptr, nullptr
+    };
+    raw_infill_surface_recipe_modifier_interface modifier {
+        {sizeof(raw_infill_surface_recipe_modifier_interface), 1, 0, this},
+        [](void *, const plugin_call_context *, const run_ctx_infill_surface_recipe_modifier *) -> int32_t {
+            return 1;
+        }
     };
     raw_pipeline_interface pipeline {
         {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
@@ -363,6 +370,65 @@ void legacy_setup(void *, const plugin_run_context *, uint32_t) {}
 void legacy_setup_run(void *, const plugin_run_context *) {}
 void legacy_run(void *ctx, const plugin_run_context *) { ++static_cast<LegacyProbe *>(ctx)->calls; }
 int32_t legacy_clear(void *, const print_handle *, storage_handle *) { return PLUGIN_ERROR_OK; }
+}
+
+// Return the borrowed modifier table for the service lookup, or null when disabled.
+const raw_interface_header *recipe_modifier_interface(void *ctx, const char *id);
+const raw_interface_header *recipe_modifier_interface(void *ctx, const char *id)
+{
+    const LegacyProbe &probe = *static_cast<LegacyProbe *>(ctx);
+    return probe.publishes_module && std::strcmp(id, SLIC3R_INFILL_RECIPE_MODIFIER_INTERFACE_ID) == 0 ?
+        &probe.modifier.header : nullptr;
+}
+
+TEST_CASE("Activation validates the typed infill recipe modifier table", "[plugins][pipeline-v2][infill][abi]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static LegacyProbe modifier("test.infill.admission.typed");
+    static LegacyProbe legacy("test.infill.admission.legacy");
+    static const bool registered = [&] {
+        modifier.data.step = legacy.data.step = INFILL_SURFACE_RECIPE_MODIFIER;
+        plugin_vtable typed = legacy_table;
+        typed.get_interface = &recipe_modifier_interface;
+        typed.setup = nullptr;
+        typed.setup_run = nullptr;
+        typed.run = nullptr;
+        plugin_vtable legacy_with_lookup = legacy_table;
+        legacy_with_lookup.get_interface = &recipe_modifier_interface;
+        return host.register_plugin({&modifier, &typed}) && host.register_plugin({&legacy, &legacy_with_lookup});
+    }();
+    REQUIRE(registered);
+    const raw_infill_surface_recipe_modifier_interface original = modifier.modifier;
+    const ScopeGuard cleanup([&] {
+        modifier.modifier = original;
+        modifier.publishes_module = legacy.publishes_module = true;
+        for (const char *id : {modifier.data.id, legacy.data.id}) {
+            if (host.blocked_plugin_activations().count(id) != 0)
+                host.set_plugin_active(id, true);
+            host.set_plugin_active(id, false);
+        }
+    });
+    legacy.publishes_module = false;
+    REQUIRE_FALSE(host.set_plugin_active(legacy.data.id, true));
+    CHECK(host.blocked_plugin_activations().at(legacy.data.id).find("is required") != std::string::npos);
+    REQUIRE(host.set_plugin_active(modifier.data.id, true));
+    const Plugin *provider = host.get_plugin(modifier.data.id);
+    REQUIRE(provider != nullptr);
+    CHECK_FALSE(provider->has_legacy_lifecycle());
+    CHECK(provider->infill_recipe_modifier_interface() == &modifier.modifier);
+    const std::string invalid = GENERATE("incomplete header", "incomplete table", "incompatible version", "no modify");
+    if (invalid == "incomplete header")
+        modifier.modifier.header.struct_size = sizeof(raw_interface_header) - 1;
+    else if (invalid == "incomplete table")
+        modifier.modifier.header.struct_size = sizeof(raw_interface_header);
+    else if (invalid == "incompatible version")
+        ++modifier.modifier.header.major;
+    else
+        modifier.modifier.modify = nullptr;
+    REQUIRE_FALSE(host.set_plugin_active(modifier.data.id, true));
+    CHECK(provider->infill_recipe_modifier_interface() == nullptr);
+    CHECK(host.blocked_plugin_activations().at(modifier.data.id).find(invalid) != std::string::npos);
 }
 
 // Exercise the service lookup, rejection, dependants and reactivation through the host.

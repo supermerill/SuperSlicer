@@ -7,6 +7,7 @@
 #define plugins_cpp_denseinfill_hpp_
 
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillRecipeModifier.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
@@ -57,7 +58,7 @@ private:
     PluginPropertyKey<SurfaceDenseInfillHint> m_hint_property;
 };
 
-class DenseInfillRecipeModifier : public PluginBase
+class DenseInfillRecipeModifier : public InfillRecipeModifier
 {
 public:
     static DenseInfillRecipeModifier &instance(orchestrator_handle *orch);
@@ -71,7 +72,8 @@ private:
     slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Densify the borrowed recipe when its surface carries a dense hint.
+    int32_t modify(PluginCall call, const run_ctx_infill_surface_recipe_modifier &recipe) const override;
 
     PluginPropertyKey<SurfaceDenseInfillHint> m_hint_property;
 };
