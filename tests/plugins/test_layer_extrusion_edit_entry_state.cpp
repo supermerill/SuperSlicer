@@ -34,11 +34,12 @@ order, while every parallel run may write only the properties of its assigned
 layer-group.
 Fixture trees acquire canonical storage when they enter the plan, before the
 stage validates them. Identity assertions borrow the published root thereafter.
-The mixed-dispatch test registers a typed probe after the legacy producer and
-checks that one pipeline session can read all published layer positions.
+The mixed-dispatch test uses the pipeline producer and a legacy consumer before
+a typed probe. It checks that the consumer sees every published position and
+that the probe receives all layers in one session.
 
     Mixed-dispatch test
-    `-- run_step() dispatches the entry-state provider, then the typed probe
+    `-- run_step() dispatches the producer, legacy consumer and typed probe in order
         |-- prepare() checks the batch and builds a session
         `-- edit_group() marks each position with its batch index
 */
@@ -98,8 +99,8 @@ private:
     const char *id_impl() const noexcept override { return TYPED_PROBE; }
     // The test selects both providers explicitly.
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
-    // Place the probe after the entry-state producer.
-    int32_t priority_impl() const noexcept override { return -60; }
+    // Place the probe after both the entry-state producer and the legacy consumer.
+    int32_t priority_impl() const noexcept override { return -59; }
     // Check that the whole plan, not just the first layer, is available before editing.
     std::unique_ptr<uint32_t> prepare(slic3r_api::PluginCall, const slic3r_api::LayerExtrusionEdit::LayerEditBatch &batch)
         const override
@@ -235,9 +236,10 @@ void run_entry_state(Print &print, const bool with_consumer = false)
         std::initializer_list<const char *>{ENTRY_STATE_PLUGIN, ENTRY_STATE_CONSUMER} :
         std::initializer_list<const char *>{ENTRY_STATE_PLUGIN});
     Orchestrator &orchestrator = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
     orchestrator.reset_plugin_cancel();
     Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
-    REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
+    REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
 }
 
 /* Resolve the two shared keys from the same orchestrator as the producer. */
@@ -493,8 +495,8 @@ TEST_CASE("Layer entry state is replaced on rerun and visible to later plugins",
     CHECK_FALSE(replaced_tool->has_active_tool());
 }
 
-// Run a typed provider after the real legacy entry-state provider and inspect its edits.
-TEST_CASE("Layer edit dispatch runs a legacy provider before a typed batch",
+// Run the pipeline producer, legacy consumer and typed probe and inspect their effects.
+TEST_CASE("Layer edit dispatch completes each provider before starting the next",
           "[plugins][layer-extrusion-edit][pipeline-v2]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -502,10 +504,16 @@ TEST_CASE("Layer edit dispatch runs a legacy provider before a typed batch",
     static TypedProbe probe(host.handle());
     if (host.get_plugin(TYPED_PROBE) == nullptr)
         REQUIRE(host.register_plugin(probe.c_instance()));
-    const ScopedActivePlugins active({ENTRY_STATE_PLUGIN, TYPED_PROBE});
+    EntryStateConsumerProbe &consumer = registered_consumer();
+    consumer.reset();
+    const ScopedActivePlugins active({ENTRY_STATE_PLUGIN, ENTRY_STATE_CONSUMER, TYPED_PROBE});
+    const Plugin *producer = host.get_plugin(ENTRY_STATE_PLUGIN);
     const Plugin *provider = host.get_plugin(TYPED_PROBE);
+    REQUIRE(producer != nullptr);
+    REQUIRE(producer->pipeline_interface() != nullptr);
     REQUIRE(provider != nullptr);
     REQUIRE(provider->pipeline_interface() != nullptr);
+    const uint64_t producer_runs = producer->get_run_count();
     const uint64_t runs = provider->get_run_count();
     Print print;
     PrintingPlan &plan = print.mutable_printing_plan();
@@ -514,9 +522,10 @@ TEST_CASE("Layer edit dispatch runs a legacy provider before a typed batch",
         group.layers.emplace_back();
         group.layers.back().print_z = scale_i(0.2);
     }
-    Orchestrator::RunContext context;
-    const auto scope = host.enter_run(context, &print);
-    Steps::StepLayerExtrusionEdition::run_step(host, print);
+    Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, host, print);
+    CHECK(producer->get_run_count() == producer_runs + 1);
+    CHECK(consumer.run_count() == 2);
+    CHECK(consumer.missing_count() == 0);
     CHECK(provider->get_run_count() == runs + 1);
     const PluginPropertyKey<PrintingLayerEntryPositionProperty> key = position_key();
     for (size_t i = 0; i < plan.groups.size(); ++i) {

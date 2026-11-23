@@ -29,8 +29,9 @@ Input requirements
 
 - PrintingGroup, PrintingLayerGroup, PrintingToolGroup and PrintingExtrusion
   order must already be final.
-- Printable geometry and inherited extrusion properties must remain unchanged
-  while this provider executes.
+- Printable geometry and inherited extrusion properties must not change
+  concurrently while this provider scans the batch. After the scan barrier,
+  this provider may wrap the scope roots it owns.
 - Extrusion trees must already be in their final execution order. Their
   entities should be non-sortable and non-reversible at this stage.
 - Existing Travel, Wipe, Retract and Unretract entities may already be present;

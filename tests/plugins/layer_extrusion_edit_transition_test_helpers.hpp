@@ -239,15 +239,16 @@ inline c_extrusion_segment first_leaf_segment(const slic3r_api::ExtrusionEntity 
     return segment;
 }
 
-/* Run the selected layer plugins through the real parallel host. */
+/* Run the selected layer plugins and check for a stop in this Print's context. */
 inline void run_layer_plugins(
     Print &print, std::initializer_list<const char *> plugin_ids)
 {
     ScopedActivePlugins active(plugin_ids);
     Orchestrator &orchestrator = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
     orchestrator.reset_plugin_cancel();
     Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
-    REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
+    REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
 }
 
 /* Run the selected sequential extrusion-edit plugins. */

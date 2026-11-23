@@ -809,7 +809,7 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
         host.block_unsatisfied_plugin_dependencies();
         CHECK(host.blocked_plugin_activations().count(CROSSING_WIPE_PLUGIN) == 1);
         CHECK_FALSE(host.is_plugin_active(CROSSING_WIPE_PLUGIN));
-        Steps::StepLayerExtrusionEdition::run_step(host, print);
+        Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, host, print);
     } else
         run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, WIPE_PLUGIN, CROSSING_WIPE_PLUGIN});
     const slic3r_api::MutableExtrusionEntity wipe = find_role(source_root, RAW_EXTRUSION_ROLE_WIPE);

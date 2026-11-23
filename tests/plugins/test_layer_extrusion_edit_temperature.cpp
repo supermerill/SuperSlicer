@@ -183,7 +183,7 @@ void prepare_temperature_source_layers(PreparedPerimeterPrint &prepared,
 void run_temperature_plugins(Print &print)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, orchestrator, print);
     Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, orchestrator, print);
 }
 
@@ -192,7 +192,7 @@ void run_temperature_layer_plugin_only(Print &print)
 {
     ScopedActivePlugins active({"layer_extrusion_edit.temperature.default"});
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, orchestrator, print);
 }
 
 // Run both temperature steps with only startup temperature disabled, restoring its original activation even when a step throws.

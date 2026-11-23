@@ -183,9 +183,10 @@ void run_layer_edit_plugins(Print &print,
 {
     ScopedActivePlugins active(plugin_ids);
     Orchestrator &orchestrator = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
     orchestrator.reset_plugin_cancel();
     Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
-    REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
+    REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
 }
 
 void run_travel_plugins(Print &print, const char *travel_plugin = TRAVEL_PLUGIN)

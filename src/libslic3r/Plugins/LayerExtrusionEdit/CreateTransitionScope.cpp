@@ -5,19 +5,19 @@
 
 #include "CreateTransitionScope.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include "ExtrusionScopeHelpers.hpp"
-#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/ExtrusionProperties.hpp"
 
@@ -25,10 +25,10 @@
 Parallel compact transition-scope preparation
 =============================================
 
-setup() allocates one cache slot per final PrintingLayerGroup. setup_run()
-fills those slots independently by reading immutable extrusion trees. After the
-host barrier, run() may inspect neighbouring scalar descriptions but wraps only
-scope roots owned by its layer.
+The session owns one cache slot per final layer group and the settings
+resolved for each visited tool. Workers fill those slots independently by
+reading the extrusion trees. After they join, the editing workers may inspect
+neighbouring scalar descriptions but wrap only scope roots owned by their layer.
 
 The scan emits a small execution stream containing tool selections, process
 operations and maximal continuous printable candidates. It never stores
@@ -38,15 +38,15 @@ without reading a neighbouring tree while that layer is being restructured.
 Execution sequence
 ------------------
 
-1. setup_impl() maps every {PrintingGroup, PrintingLayerGroup} pair to one flat
-   cache index. It performs no extrusion-tree work.
-2. setup_run_impl() runs independently for each layer. It converts that layer
-   into an immutable stream of Scope, Process and ToolSelection entries.
-3. The layer-extrusion-edit step places a barrier between all setup_run() calls
-   and all run() calls. The complete stream is therefore read-only afterwards.
-4. run_impl() finds the previous and next Scope entries in the global stream,
-   replays the intervening scalar entries and derives compact boundary flags.
-5. ensure_scope() finally mutates only roots belonging to the current layer.
+    prepare() allocates slots in batch order and reads the layer-change
+      retraction setting for each visited tool without opening extrusion trees
+    prepare_groups() joins one read-only scan per layer
+    `-- collect_layer_stream() emits Scope, Process and ToolSelection entries
+        `-- append_entity_stream() finds maximal printable candidates
+    edit_group() derives boundary flags for each local scope
+    |-- previous_scope() and next_scope() find neighbours in the joined stream
+    |-- transition_between() replays scalar entries between those neighbours
+    `-- ensure_scope() edits only roots belonging to the current layer
 
 Why use a stream instead of neighbouring trees?
 -----------------------------------------------
@@ -88,8 +88,8 @@ struct LeafBoundary
 /*
 Immutable description of one maximal printable scope candidate.
 
-entity is retained only so the owning layer can wrap that exact stable root in
-run_impl(). All data needed to compare it with another layer is copied by
+entity is borrowed from the plan so the owning worker can wrap that exact
+stable root. All data needed to compare it with another layer is copied by
 value.
 */
 struct ScopeDescriptor
@@ -126,10 +126,18 @@ struct StreamEntry
     extruder_index_t selected_extruder = EXTRUDER_ID_UNKNOWN;
 };
 
-/* Cache slot written by one setup_run worker and read after the barrier. */
+/* Cache slot written by one scan worker and read after all scans join. */
 struct LayerScan
 {
     std::vector<StreamEntry> entries;
+};
+
+// Layer streams and per-tool settings shared by the workers of one execution.
+struct TransitionSession
+{
+    std::vector<LayerScan> layers;
+    std::map<extruder_index_t, bool> retract_on_layer_change;
+    std::atomic_uint32_t finished{0};
 };
 
 /* Direct properties resolved over the inherited extrusion-tree state. */
@@ -203,7 +211,7 @@ bool needs_geometric_or_semantic_boundary(const LeafBoundary &source,
 EntityAnalysis analyze_entity(const ExtrusionEntity &entity,
                               coord_t print_z,
                               const EffectiveState &parent,
-                              const plugin_run_context *run_ctx);
+                              PluginCall call);
 
 /*
 Append maximal non-nested candidates and process tokens in execution order.
@@ -218,23 +226,23 @@ EntityAnalysis append_entity_stream(
     extruder_index_t extruder_id,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
     std::vector<StreamEntry> &output,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Scan one complete layer and preserve empty tool selections in the stream. */
 std::vector<StreamEntry> collect_layer_stream(
     PrintingLayerGroup layer,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 
 /* Find the nearest scope before one stream location across layer boundaries. */
 ScopeLocation previous_scope(const std::vector<LayerScan> &layers,
                              ScopeLocation current,
-                             const plugin_run_context *run_ctx);
+                             PluginCall call);
 
 /* Find the nearest scope after one stream location across layer boundaries. */
 ScopeLocation next_scope(const std::vector<LayerScan> &layers,
                          ScopeLocation current,
-                         const plugin_run_context *run_ctx);
+                         PluginCall call);
 
 /* Read one scope descriptor from a validated stream location. */
 const ScopeDescriptor &scope_at(const std::vector<LayerScan> &layers,
@@ -249,17 +257,16 @@ boundary even when source and target use the same extruder.
 TransitionFacts transition_between(const std::vector<LayerScan> &layers,
                                    ScopeLocation source,
                                    ScopeLocation target,
-                                   const Config &print_config,
-                                   const plugin_run_context *run_ctx);
+                                   const std::map<extruder_index_t, bool> &retract_on_layer_change,
+                                   PluginCall call);
 
 /*
 Built-in producer of compact transition scopes.
 
-The instance owns the dynamic property key and per-execution scan cache. The
-host calls setup_impl(), every setup_run_impl(), then every run_impl(). See the
-file introduction for the synchronization contract between those methods.
+The instance owns the dynamic property key. Each execution owns its streams,
+and completes all scans before any worker edits the plan.
 */
-class CreateTransitionScope : public PluginBase
+class CreateTransitionScope : public LayerExtrusionEditPlugin<TransitionSession>
 {
 public:
     /* Return the process-wide built-in instance registered in one orchestrator. */
@@ -274,38 +281,20 @@ private:
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
-    slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    const char *progress_message_format_impl() const noexcept override;
+    // Allocate the ordered slots and resolve per-tool settings before starting workers.
+    std::unique_ptr<TransitionSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
 
-    /* Allocate the flat cache without traversing extrusion geometry. */
-    void setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const override;
+    // Scan one layer per slot and join before any extrusion tree is edited.
+    void prepare_groups(PluginCall call, const LayerEditBatch &batch, TransitionSession &session) const override;
 
-    /* Scan one immutable layer into the worker's exclusive cache slot. */
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-
-    /* Derive neighbour flags and wrap only roots owned by the current layer. */
-    void run_impl(const plugin_run_context *run_ctx) const override;
-
-    /* Convert a stable group/layer location into the pre-sized cache index. */
-    size_t flat_layer_index(uint32_t group_idx, uint32_t layer_idx) const;
+    // Derive neighbour flags and wrap only roots owned by the current layer.
+    void edit_group(PluginCall call, LayerEditGroup group, TransitionSession &session, storage_handle *) const override;
 
     /* Runtime property identity shared with downstream transition plugins. */
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
-
-    /* False until setup_impl() has published a complete cache topology. */
-    mutable bool m_setup_valid = false;
-
-    /* Maps final PrintingPlan group/layer indexes to m_layers. */
-    mutable std::vector<std::vector<size_t>> m_flat_indices;
-
-    /* One independently written scan slot per final PrintingLayerGroup. */
-    mutable std::vector<LayerScan> m_layers;
-
-    /* Borrowed print configuration used only after setup publishes it. */
-    mutable std::optional<Config> m_print_config;
 };
 
 /* Add scaled coordinates without permitting signed overflow. */
@@ -415,9 +404,9 @@ bool needs_geometric_or_semantic_boundary(const LeafBoundary &source,
 EntityAnalysis analyze_entity(const ExtrusionEntity &entity,
                               const coord_t print_z,
                               const EffectiveState &parent,
-                              const plugin_run_context *run_ctx)
+                              PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     const EffectiveState state = resolved_state(entity, parent);
 
     // A geometric entity, or an empty event leaf, has no child sequence to
@@ -430,9 +419,9 @@ EntityAnalysis analyze_entity(const ExtrusionEntity &entity,
     // Merge children in execution order. A gap between consecutive printable
     // children prevents their parent from becoming one maximal scope.
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const EntityAnalysis child = analyze_entity(
-            entity.child(child_idx), print_z, state, run_ctx);
+            entity.child(child_idx), print_z, state, call);
         result.has_process = result.has_process || child.has_process;
         result.has_internal_boundary =
             result.has_internal_boundary || child.has_internal_boundary;
@@ -463,9 +452,9 @@ EntityAnalysis append_entity_stream(
     const extruder_index_t extruder_id,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
     std::vector<StreamEntry> &output,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     const EffectiveState state = resolved_state(entity.readonly(), parent);
 
     // A marker from an earlier execution is already a scope boundary. Validate
@@ -475,9 +464,9 @@ EntityAnalysis append_entity_stream(
         const PrintingExtrusionScopeProperty *existing = entity.get(scope_key);
         if (existing == nullptr)
             throw std::runtime_error("An existing extrusion scope lost its marker.");
-        const MutableExtrusionEntity content = scope.content();
+        const ExtrusionEntity content = scope.content().readonly();
         const EntityAnalysis analysis = analyze_entity(
-            content.readonly(), print_z, state, run_ctx);
+            content, print_z, state, call);
         if (!analysis.has_printable || analysis.has_process ||
             analysis.has_internal_boundary || !content.continuous())
             throw std::runtime_error(
@@ -525,10 +514,10 @@ EntityAnalysis append_entity_stream(
     // Preserve prefix order while aggregating process facts and detecting gaps
     // between consecutive printable descendants.
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const EntityAnalysis child = append_entity_stream(
             entity.child_mutable(child_idx), print_z, state, extruder_id,
-            scope_key, output, run_ctx);
+            scope_key, output, call);
         result.has_process = result.has_process || child.has_process;
         result.has_internal_boundary =
             result.has_internal_boundary || child.has_internal_boundary;
@@ -551,7 +540,7 @@ EntityAnalysis append_entity_stream(
         result.has_printable && !result.has_process &&
         !result.has_internal_boundary;
     if (can_be_one_scope) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         output.resize(output_begin);
         StreamEntry entry;
         entry.kind = StreamEntryKind::Scope;
@@ -566,16 +555,16 @@ EntityAnalysis append_entity_stream(
 std::vector<StreamEntry> collect_layer_stream(
     PrintingLayerGroup layer,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
-    const plugin_run_context *run_ctx)
+    PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     std::vector<StreamEntry> output;
     const EffectiveState empty_state;
 
     // Emit every tool selection, including empty tool-groups. A temporary tool
     // change may be semantically important even when no extrusion follows it.
     for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingToolGroup tool = layer.tool_group(tool_idx);
         StreamEntry selection;
         selection.kind = StreamEntryKind::ToolSelection;
@@ -586,11 +575,11 @@ std::vector<StreamEntry> collect_layer_stream(
         // candidates may be geometrically contiguous but are never coalesced.
         for (uint32_t extrusion_idx = 0;
              extrusion_idx < tool.extrusion_count(); ++extrusion_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             PrintingExtrusion extrusion = tool.extrusion(extrusion_idx);
             append_entity_stream(extrusion.mutable_root(), layer.print_z(),
                                  empty_state, tool.extruder_id(), scope_key,
-                                 output, run_ctx);
+                                 output, call);
         }
     }
     return output;
@@ -599,15 +588,15 @@ std::vector<StreamEntry> collect_layer_stream(
 /* Walk backward through immutable streams until the preceding Scope entry. */
 ScopeLocation previous_scope(const std::vector<LayerScan> &layers,
                              ScopeLocation current,
-                             const plugin_run_context *run_ctx)
+                             PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     size_t layer_idx = current.layer_idx;
     size_t entry_idx = current.entry_idx;
     while (true) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         while (entry_idx > 0) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             --entry_idx;
             if (layers[layer_idx].entries[entry_idx].kind == StreamEntryKind::Scope)
                 return ScopeLocation{layer_idx, entry_idx};
@@ -622,15 +611,15 @@ ScopeLocation previous_scope(const std::vector<LayerScan> &layers,
 /* Walk forward through immutable streams until the following Scope entry. */
 ScopeLocation next_scope(const std::vector<LayerScan> &layers,
                          ScopeLocation current,
-                         const plugin_run_context *run_ctx)
+                         PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     size_t layer_idx = current.layer_idx;
     size_t entry_idx = current.entry_idx + 1;
     while (layer_idx < layers.size()) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         while (entry_idx < layers[layer_idx].entries.size()) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             if (layers[layer_idx].entries[entry_idx].kind == StreamEntryKind::Scope)
                 return ScopeLocation{layer_idx, entry_idx};
             ++entry_idx;
@@ -658,15 +647,15 @@ Reconstruct transition facts between two adjacent printable scope entries.
 
 The function replays only copied scalar tokens. It never opens either scope's
 tree, which is what allows different layer runs to mutate their own roots in
-parallel after setup_run's barrier.
+parallel after the scans join.
 */
 TransitionFacts transition_between(const std::vector<LayerScan> &layers,
                                    const ScopeLocation source,
                                    const ScopeLocation target,
-                                   const Config &print_config,
-                                   const plugin_run_context *run_ctx)
+                                   const std::map<extruder_index_t, bool> &retract_on_layer_change,
+                                   PluginCall call)
 {
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     const ScopeDescriptor &source_scope = scope_at(layers, source);
     const ScopeDescriptor &target_scope = scope_at(layers, target);
     TransitionFacts facts;
@@ -676,12 +665,12 @@ TransitionFacts transition_between(const std::vector<LayerScan> &layers,
     // A pure Travel marks an already materialized connection; Wipe remains a
     // process boundary but is not the target scope's reserved travel.
     for (size_t layer_idx = source.layer_idx; layer_idx <= target.layer_idx; ++layer_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         const std::vector<StreamEntry> &entries = layers[layer_idx].entries;
         const size_t begin = layer_idx == source.layer_idx ? source.entry_idx + 1 : 0;
         const size_t end = layer_idx == target.layer_idx ? target.entry_idx : entries.size();
         for (size_t entry_idx = begin; entry_idx < end; ++entry_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             const StreamEntry &entry = entries[entry_idx];
             if (entry.kind == StreamEntryKind::ToolSelection) {
                 if (entry.selected_extruder != selected_extruder) {
@@ -712,8 +701,7 @@ TransitionFacts transition_between(const std::vector<LayerScan> &layers,
     // endpoints happen to be exactly contiguous. Reserving its phases here
     // keeps the later retraction provider purely additive.
     if (source.layer_idx != target.layer_idx &&
-        print_config.vector_bool_or_default(
-            "retract_layer_change", source_scope.extruder_id, false))
+        retract_on_layer_change.at(source_scope.extruder_id))
         facts.boundary = true;
     return facts;
 }
@@ -728,9 +716,8 @@ CreateTransitionScope &CreateTransitionScope::instance(
     return plugin;
 }
 
-/* Initialize PluginBase and register the shared private scope payload. */
 CreateTransitionScope::CreateTransitionScope(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator),
+    LayerExtrusionEditPlugin(orchestrator),
     m_scope_property(printing_extrusion_scope_property_key(orchestrator))
 {
 }
@@ -759,12 +746,6 @@ const char *CreateTransitionScope::exclusive_group_impl() const noexcept
     return "layer_extrusion_edit.transition_scope";
 }
 
-/* Run once per final PrintingLayerGroup in the parallel extrusion-edit step. */
-slicing_step_t CreateTransitionScope::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
-}
-
 /* Declare no provider dependency: this is the first transition pipeline stage. */
 const char *const *CreateTransitionScope::dependencies_impl() const noexcept
 {
@@ -788,130 +769,47 @@ int32_t CreateTransitionScope::used_config_keys(
     return 1;
 }
 
-/* Return the progress text used while layer workers publish their scans. */
-const char *CreateTransitionScope::progress_message_format_impl() const noexcept
+std::unique_ptr<TransitionSession> CreateTransitionScope::prepare(
+    PluginCall call, const LayerEditBatch &batch) const
 {
-    return "Preparing compact extrusion scopes: %u / %u layers";
-}
-
-/* Translate structural indexes from a run context into the flat scan cache. */
-size_t CreateTransitionScope::flat_layer_index(const uint32_t group_idx,
-                                               const uint32_t layer_idx) const
-{
-    if (group_idx >= m_flat_indices.size() ||
-        layer_idx >= m_flat_indices[group_idx].size())
-        return size_t(-1);
-    return m_flat_indices[group_idx][layer_idx];
-}
-
-/*
-Prepare cache topology for one complete execution.
-
-This deliberately performs only cheap structural counting. Geometry remains in
-setup_run_impl(), where each PrintingLayerGroup can be scanned in parallel.
-*/
-void CreateTransitionScope::setup_impl(const plugin_run_context *run_ctx,
-                                       const uint32_t run_count) const
-{
-    throw_if_cancelled(run_ctx);
-    // Invalidate previous topology before inspecting the new context so an
-    // early return cannot expose stale scan entries to later callbacks.
-    m_setup_valid = false;
-    m_flat_indices.clear();
-    m_layers.clear();
-    m_print_config.reset();
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->plan == nullptr || ctx->print == nullptr)
-        return;
-
-    m_print_config = Print(ctx->print).config();
-
-    // Build a deterministic flat order matching PrintingPlan group/layer order.
-    // This order is later used to find neighbours across layer and group edges.
-    PrintingPlan plan(ctx->plan);
-    m_flat_indices.resize(plan.group_count());
-    size_t flat_idx = 0;
-    for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        throw_if_cancelled(run_ctx);
-        const PrintingGroup group = plan.group(group_idx);
-        m_flat_indices[group_idx].resize(group.layer_group_count());
-        for (uint32_t layer_idx = 0;
-             layer_idx < group.layer_group_count(); ++layer_idx) {
-            throw_if_cancelled(run_ctx);
-            m_flat_indices[group_idx][layer_idx] = flat_idx++;
+    std::unique_ptr<TransitionSession> session = std::make_unique<TransitionSession>();
+    session->layers.resize(batch.size());
+    const Config print_config = batch.group(0).print.config();
+    for (uint32_t i = 0; i < batch.size(); ++i) {
+        call.throw_if_cancelled();
+        const PrintingLayerGroup layer = batch.group(i).layer;
+        for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
+            const extruder_index_t tool = layer.tool_group(tool_idx).extruder_id();
+            const auto [entry, inserted] = session->retract_on_layer_change.try_emplace(tool, false);
+            if (inserted)
+                entry->second = print_config.vector_bool_or_default("retract_layer_change", tool, false);
         }
     }
-    if (flat_idx != run_count)
-        throw std::runtime_error(
-            "The transition-scope run count does not match the PrintingPlan.");
-    m_layers.resize(flat_idx);
-
-    // Publish validity only after every mapping and cache slot exists.
-    m_setup_valid = true;
+    return session;
 }
 
-/* Scan one layer into the cache element exclusively owned by this worker. */
-void CreateTransitionScope::setup_run_impl(
-    const plugin_run_context *run_ctx) const
+void CreateTransitionScope::prepare_groups(PluginCall call, const LayerEditBatch &batch, TransitionSession &session) const
 {
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr)
-        return;
-    throw_if_cancelled(run_ctx);
-    const size_t flat_idx = flat_layer_index(
-        ctx->group_idx, ctx->layer_group_idx);
-    if (flat_idx >= m_layers.size())
-        throw std::runtime_error(
-            "A transition-scope run references an unknown layer.");
-
-    // Every worker owns one pre-sized element. The host barrier completes all
-    // writes before any run reads neighbouring descriptions.
-    m_layers[flat_idx].entries = collect_layer_stream(
-        PrintingLayerGroup(ctx->layer_group), m_scope_property, run_ctx);
-    throw_if_cancelled(run_ctx);
-    progress().add_max(1);
+    for_each_group(call, batch, [&](PluginCall worker, LayerEditGroup group, storage_handle *) {
+        session.layers[group.index].entries = collect_layer_stream(group.layer, m_scope_property, worker);
+    });
 }
 
-/*
-Apply compact scope layouts to roots owned by one layer.
-
-All setup-run workers have completed before this method starts. It may inspect
-neighbouring immutable stream entries, but it never mutates the entity handles
-stored in another layer's cache slot.
-*/
-void CreateTransitionScope::run_impl(const plugin_run_context *run_ctx) const
+void CreateTransitionScope::edit_group(PluginCall call, LayerEditGroup group, TransitionSession &session,
+                                       storage_handle *) const
 {
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr)
-        return;
-    throw_if_cancelled(run_ctx);
-    const size_t flat_idx = flat_layer_index(
-        ctx->group_idx, ctx->layer_group_idx);
-    if (flat_idx >= m_layers.size())
-        throw std::runtime_error(
-            "A transition-scope run references an unknown layer.");
-
-    const std::vector<StreamEntry> &entries = m_layers[flat_idx].entries;
-    if (!m_print_config)
-        throw std::runtime_error(
-            "Transition-scope configuration was not prepared by setup.");
+    const std::vector<LayerScan> &layers = session.layers;
+    const std::vector<StreamEntry> &entries = layers[group.index].entries;
 
     // Process only Scope tokens. Tool selections and process operations exist
     // solely to explain the boundaries between successive Scope tokens.
     for (size_t entry_idx = 0; entry_idx < entries.size(); ++entry_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (entries[entry_idx].kind != StreamEntryKind::Scope)
             continue;
-        const ScopeLocation current{flat_idx, entry_idx};
-        const ScopeLocation previous = previous_scope(m_layers, current, run_ctx);
-        const ScopeLocation next = next_scope(m_layers, current, run_ctx);
+        const ScopeLocation current{group.index, entry_idx};
+        const ScopeLocation previous = previous_scope(layers, current, call);
+        const ScopeLocation next = next_scope(layers, current, call);
         uint8_t flags = 0;
 
         // The first global scope has no incoming phases. Otherwise derive its
@@ -921,7 +819,7 @@ void CreateTransitionScope::run_impl(const plugin_run_context *run_ctx) const
             flags = uint8_t(flags | PRINTING_EXTRUSION_SCOPE_START);
         } else {
             const TransitionFacts incoming = transition_between(
-                m_layers, previous, current, *m_print_config, run_ctx);
+                layers, previous, current, session.retract_on_layer_change, call);
             if (incoming.boundary)
                 flags = uint8_t(flags |
                     PRINTING_EXTRUSION_SCOPE_INCOMING_TRANSITION);
@@ -939,7 +837,7 @@ void CreateTransitionScope::run_impl(const plugin_run_context *run_ctx) const
             flags = uint8_t(flags | PRINTING_EXTRUSION_SCOPE_TERMINAL);
         } else {
             const TransitionFacts outgoing = transition_between(
-                m_layers, current, next, *m_print_config, run_ctx);
+                layers, current, next, session.retract_on_layer_change, call);
             if (outgoing.boundary)
                 flags = uint8_t(flags |
                     PRINTING_EXTRUSION_SCOPE_OUTGOING_TRANSITION);
@@ -966,11 +864,11 @@ void CreateTransitionScope::run_impl(const plugin_run_context *run_ctx) const
         if ((flags & PRINTING_EXTRUSION_SCOPE_OUTGOING_TRANSITION) != 0)
             flags = uint8_t(flags | (descriptor.preserved_materialized_flags &
                 PRINTING_EXTRUSION_SCOPE_OUTGOING_TRAVEL_MATERIALIZED));
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         ExtrusionScope::ensure_scope(
             MutableExtrusionEntity(descriptor.entity), m_scope_property, flags);
     }
-    progress().increment();
+    call.progress(++session.finished, uint32_t(layers.size()), "Preparing compact extrusion scopes");
 }
 
 } // namespace

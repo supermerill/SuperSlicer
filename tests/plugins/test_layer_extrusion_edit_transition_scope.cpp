@@ -107,7 +107,7 @@ PrintingLayerGroup &append_layer(PrintingGroup &group,
                                  coord_t print_z,
                                  extruder_index_t extruder_id);
 
-/* Run only transition preparation, optionally for a second idempotence pass. */
+/* Run transition editing in one pipeline session per pass and check for cancellation. */
 void run_transition_scopes(Print &print, uint32_t run_count = 1);
 
 /* Wrap a host-owned core root in the mutable plugin API. */
@@ -192,10 +192,16 @@ void run_transition_scopes(Print &print, const uint32_t run_count)
 {
     ScopedActivePlugins active({TRANSITION_SCOPE_PLUGIN});
     Orchestrator &orchestrator = Orchestrator::instance();
+    const Plugin *provider = orchestrator.get_plugin(TRANSITION_SCOPE_PLUGIN);
+    REQUIRE(provider != nullptr);
+    REQUIRE(provider->pipeline_interface() != nullptr);
     for (uint32_t run_idx = 0; run_idx < run_count; ++run_idx) {
+        const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
+        const uint64_t calls = provider->get_run_count();
         orchestrator.reset_plugin_cancel();
         Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
-        REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
+        REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
+        CHECK(provider->get_run_count() == calls + 1);
     }
 }
 
@@ -770,9 +776,10 @@ TEST_CASE("Current straight travel remains compatible with compact scopes",
     ScopedActivePlugins active({
         TRANSITION_SCOPE_PLUGIN, ENTRY_STATE_PLUGIN, STRAIGHT_TRAVEL_PLUGIN});
     Orchestrator &orchestrator = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
     orchestrator.reset_plugin_cancel();
     Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
-    REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
+    REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
 
     CHECK(scope_count(*first) == 1);
     CHECK(scope_count(*second) == 1);
@@ -781,7 +788,7 @@ TEST_CASE("Current straight travel remains compatible with compact scopes",
     // Re-running the complete chain validates the existing scopes and keeps
     // the final travel-provider flags instead of deriving them from scratch.
     Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
-    REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
+    REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
     CHECK(scope_count(*first) == 1);
     CHECK(scope_count(*second) == 1);
     CHECK(travel_count(*first) + travel_count(*second) == 1);

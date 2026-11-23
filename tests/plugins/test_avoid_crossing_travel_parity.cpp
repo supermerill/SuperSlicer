@@ -219,9 +219,10 @@ TEST_CASE("Avoid-crossing keeps global adhesion travels direct",
         Slic3r::Test::TransitionPipeline::ScopedActivePlugins active({
             "layer_extrusion_edit.transition_scope.default", "layer_extrusion_edit.entry_state.default",
             "layer_extrusion_edit.travel.avoid_crossing_perimeters"});
+        const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
         Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
+        REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
     }
-    REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
     std::vector<Leaf> leaves;
     for (const PrintingGroup &group : print.printing_plan()->groups)
         for (const PrintingLayerGroup &layer : group.layers)
@@ -426,7 +427,7 @@ TEST_CASE("Avoid-crossing resolves a sliced modifier boundary with an interior p
         Slic3r::Test::TransitionPipeline::ScopedActivePlugins active({
             "layer_extrusion_edit.transition_scope.default", "layer_extrusion_edit.entry_state.default",
             "layer_extrusion_edit.travel.avoid_crossing_perimeters"});
-        Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
+        Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, orchestrator, print);
     }
     std::vector<Leaf> leaves;
     for (const PrintingExtrusion &extrusion : tool.extrusions)
@@ -517,9 +518,10 @@ TEST_CASE("Default travel with avoidance disabled equals explicit straight trave
             REQUIRE(selected != nullptr);
             REQUIRE(selected->get_id() == (pass == 0 ?
                 "layer_extrusion_edit.travel.avoid_crossing_perimeters" : "layer_extrusion_edit.travel.default"));
+            const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
             Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
+            REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
         }
-        REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
         REQUIRE(print.printing_plan() != nullptr);
         std::vector<Leaf> leaves;
         for (const PrintingGroup &group : print.printing_plan()->groups)
@@ -812,9 +814,10 @@ void check_scene(const Scene scenario)
             REQUIRE(Steps::selected_active_plugin_from_group(orchestrator, STEP_LAYER_EXTRUSION_EDIT,
                 "layer_extrusion_edit.travel", &print.config())->get_id() ==
                 "layer_extrusion_edit.travel.avoid_crossing_perimeters");
+            const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
             Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
+            REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
         }
-        REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
         REQUIRE(print.printing_plan() != nullptr);
         const PrintingPlan &plan = *print.printing_plan();
         std::vector<Leaf> leaves;

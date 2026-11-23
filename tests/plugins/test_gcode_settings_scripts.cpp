@@ -122,7 +122,7 @@ PrintingPlan &install_mixed_height_plan(Print &print)
 void prepare_mixed_height_gcode_plan(Print &print)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
-    Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
+    Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, orchestrator, print);
     Steps::StepExtrusionEdition::clear(print);
     Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, orchestrator, print);
 }

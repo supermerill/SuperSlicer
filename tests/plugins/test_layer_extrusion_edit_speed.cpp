@@ -449,9 +449,10 @@ void run_editors(PreparedSpeedPrint &prepared,
 {
     ScopedActivePlugins active(plugin_ids);
     Orchestrator &orchestrator = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, prepared.print);
     orchestrator.reset_plugin_cancel();
     Steps::StepLayerExtrusionEdition::run_step(orchestrator, prepared.print);
-    REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
+    REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&prepared.print));
 }
 
 // Activate the complete fan chain explicitly. Passing the reverse activation

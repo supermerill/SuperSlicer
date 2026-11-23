@@ -5,14 +5,14 @@
 
 #include "DefaultLayerEntryState.hpp"
 #include "ExtrusionScopeHelpers.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <vector>
 
-#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/ExtrusionProperties.hpp"
 #include "libslic3r/Plugins/PrintingPlan/PrintingLayerEntryStateProperties.h"
@@ -42,12 +42,15 @@ G-code position. Firmware events and synthetic moves added by other plugins
 are not part of the scan. Travel plugins use the snapshot to decide whether
 such a move still needs to be materialized.
 
-The host calls setup() once, then calls setup_run() and run() for each
-PrintingLayerGroup. Because an entry state depends on all preceding groups,
-setup() performs one sequential prefix scan and stores a value copy indexed by
-{group_idx, layer_group_idx}. After the host's setup barrier, each run only
-reads its own cache entry and writes its own layer-group properties. No worker
-needs to inspect or modify a predecessor or successor.
+An entry state depends on all preceding groups. Serial preparation scans
+the plan once and saves value copies in the session, indexed by group and
+layer. Parallel workers read those copies and update only their own layer
+properties. No worker needs to inspect a predecessor or successor.
+
+    prepare() builds the session and records the number of layers
+    `-- collect_layer_entry_states() records each prefix in plan order
+        `-- update_position_from_entity() follows printable endpoints
+    edit_group() publishes the saved position and tool for one layer
 */
 
 struct LayerEntryState
@@ -57,6 +60,14 @@ struct LayerEntryState
 
     // Tool selected immediately before that layer-group starts.
     PrintingLayerEntryToolProperty tool = {};
+};
+
+// One execution's prefix values and progress counter.
+struct EntryStateSession
+{
+    std::vector<std::vector<LayerEntryState>> entries;
+    uint32_t total = 0;
+    std::atomic_uint32_t finished{0};
 };
 
 /* This producer reads the ordered plan directly; its consumers declare the dependency. */
@@ -89,11 +100,7 @@ continues across group boundaries.
 */
 std::vector<std::vector<LayerEntryState>> collect_layer_entry_states(const PrintingPlan &plan);
 
-/*
-PluginBase adapter for the default entry-state producer. The cache is rebuilt
-for each setup and is read-only once the host starts parallel run callbacks.
-*/
-class DefaultLayerEntryState : public PluginBase
+class DefaultLayerEntryState : public LayerExtrusionEditPlugin<EntryStateSession>
 {
 public:
     static DefaultLayerEntryState &instance(orchestrator_handle *orchestrator);
@@ -104,23 +111,17 @@ private:
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
-    slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Build and return the owned prefix cache before any layer properties are edited.
+    std::unique_ptr<EntryStateSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
+
+    // Copy this layer's prefix values into its property bag and report progress.
+    void edit_group(PluginCall call, LayerEditGroup group, EntryStateSession &session, storage_handle *) const override;
 
     // Runtime keys for the two properties consumed by later layer-edit plugins.
     PluginPropertyKey<PrintingLayerEntryPositionProperty> m_position_property;
     PluginPropertyKey<PrintingLayerEntryToolProperty> m_tool_property;
-
-    // Setup is invalid until a complete cache has been built for the current plan.
-    mutable bool m_setup_valid = false;
-
-    // [group_idx][layer_group_idx], with one value copy per planned layer-group.
-    mutable std::vector<std::vector<LayerEntryState>> m_entry_states;
 };
 
 coord_t checked_add(const coord_t lhs, const coord_t rhs)
@@ -197,7 +198,7 @@ DefaultLayerEntryState &DefaultLayerEntryState::instance(orchestrator_handle *or
 }
 
 DefaultLayerEntryState::DefaultLayerEntryState(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator),
+    LayerExtrusionEditPlugin(orchestrator),
     m_position_property(printing_layer_entry_position_property_key(orchestrator)),
     m_tool_property(printing_layer_entry_tool_property_key(orchestrator))
 {}
@@ -222,11 +223,6 @@ const char *DefaultLayerEntryState::exclusive_group_impl() const noexcept
     return "layer_extrusion_edit.entry_state";
 }
 
-slicing_step_t DefaultLayerEntryState::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
-}
-
 const char *const *DefaultLayerEntryState::dependencies_impl() const noexcept
 {
     // The plan already exists when this provider runs; only downstream
@@ -240,55 +236,22 @@ int32_t DefaultLayerEntryState::priority_impl() const noexcept
     return -70;
 }
 
-const char *DefaultLayerEntryState::progress_message_format_impl() const noexcept
+std::unique_ptr<EntryStateSession> DefaultLayerEntryState::prepare(PluginCall, const LayerEditBatch &batch) const
 {
-    return "Publishing layer entry state: %u / %u layers";
+    std::unique_ptr<EntryStateSession> session = std::make_unique<EntryStateSession>();
+    session->entries = collect_layer_entry_states(batch.group(0).plan);
+    session->total = batch.size();
+    return session;
 }
 
-void DefaultLayerEntryState::setup_impl(const plugin_run_context *run_ctx, uint32_t) const
+void DefaultLayerEntryState::edit_group(PluginCall call, LayerEditGroup group, EntryStateSession &session,
+                                        storage_handle *) const
 {
-    // Discard the previous plan's cache before validating the new context.
-    m_setup_valid = false;
-    m_entry_states.clear();
-
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->plan == nullptr)
-        return;
-
-    // Build every entry state before any parallel worker starts. Only value
-    // copies are retained, and run callbacks address them by context index.
-    m_entry_states = collect_layer_entry_states(ConstPrintingPlan(ctx->plan));
-    m_setup_valid = true;
-}
-
-void DefaultLayerEntryState::setup_run_impl(const plugin_run_context *run_ctx) const
-{
-    // State computation is already complete. This phase only accounts for one
-    // future run so the progress total matches the number of layer-groups.
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx != nullptr && ctx->layer_group != nullptr)
-        progress().add_max(1);
-}
-
-void DefaultLayerEntryState::run_impl(const plugin_run_context *run_ctx) const
-{
-    // Runs may be concurrent. The cache is immutable after setup, and each
-    // context identifies a distinct layer-group whose property bag it updates.
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr || ctx->group_idx >= m_entry_states.size() ||
-        ctx->layer_group_idx >= m_entry_states[ctx->group_idx].size())
-        return;
-
-    const LayerEntryState &entry = m_entry_states[ctx->group_idx][ctx->layer_group_idx];
-    PrintingLayerGroup layer(ctx->layer_group);
-    PluginProperties properties = layer.properties();
+    const LayerEntryState &entry = session.entries[group.group_idx][group.layer_group_idx];
+    PluginProperties properties = group.layer.properties();
     m_position_property.get_or_add(properties) = entry.position;
     m_tool_property.get_or_add(properties) = entry.tool;
-    progress().increment();
+    call.progress(++session.finished, session.total, "Publishing layer entry state");
 }
 
 } // namespace
