@@ -8,8 +8,13 @@
 #include <typeinfo>
 #include <vector>
 
+#include <tbb/global_control.h>
+#include <tbb/task_arena.h>
+
+#include "gcode_test_helpers.hpp"
 #include "perimeter_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
+#include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_utils.h"
@@ -30,6 +35,7 @@
 #include "libslic3r/Steps/StepSurfaceGeneration.hpp"
 #include "libslic3r/Surface.hpp"
 #include "libslic3r/Thread.hpp"
+#include "libslic3r/Utils.hpp"
 
 /*
 Sawtooth rectilinear plugin tests
@@ -38,7 +44,15 @@ Sawtooth rectilinear plugin tests
 The direct tests compare the storage-backed plugin tree with the native
 FillRectilinearSawtooth tree, including each path's Z profile and flow. The
 remaining tests cover the public random utility and the normal STEP_INFILL
-activation path.
+activation path. The export test requires a raised horizontal segment before
+export and checks that the export produces a nonempty file. It uses a seeded
+single-thread run and owns the Print and its temporary destination.
+
+    Export test
+    |-- Print::process() slices the cube and generates top infill
+    |-- inspect_pipeline_print()
+    |   `-- inspect_pipeline_entity() reads each path's Z offsets
+    `-- Orchestrator::export_gcode() writes the temporary G-code file
 */
 
 using namespace Slic3r;
@@ -264,7 +278,11 @@ struct PipelineInspection
     size_t z_profiled_paths = 0;
     size_t volume_targets = 0;
     size_t profiled_volume_targets = 0;
+    size_t raised_horizontal_paths = 0;
 };
+
+// Inspect borrowed paths and targets, including raised horizontal segments with distinct XY endpoints.
+void inspect_pipeline_entity(const ExtrusionEntity &entity, PipelineInspection &inspection);
 
 bool contains_z_profile(const ExtrusionEntity &entity)
 {
@@ -289,8 +307,13 @@ void inspect_pipeline_entity(const ExtrusionEntity &entity,
     }
     if (entity.is_leaf()) {
         const ArcPolyline *polyline = entity.polyline_or_null();
-        if (polyline != nullptr && polyline->has_z_offset())
+        if (polyline != nullptr && polyline->has_z_offset()) {
             ++inspection.z_profiled_paths;
+            if (polyline->size() == 2 &&
+                polyline->z_offset(0) > 0 && polyline->z_offset(0) == polyline->z_offset(1) &&
+                polyline->get_point(0) != polyline->get_point(1))
+                ++inspection.raised_horizontal_paths;
+        }
         return;
     }
     for (const ExtrusionEntityUPtr &child : entity.children())
@@ -457,4 +480,42 @@ TEST_CASE("Sawtooth is registered as a top pattern and generates profiled infill
     CHECK(sawtooth.z_profiled_paths > 0);
     CHECK(sawtooth.profiled_volume_targets == 0);
     CHECK(rectilinear.volume_targets > 0);
+}
+
+// Known defect: the speed validator rejects the zero-flow offset segment.
+TEST_CASE("Sawtooth exports G-code with raised teeth",
+          "[plugins][plugin-e2e][infill-e2e][sawtooth][!shouldfail]")
+{
+    namespace GC = Slic3r::Test::GCode;
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    const std::string width = GENERATE("0.45", "0.6", "0.8");
+    CAPTURE(width);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        {"fill_pattern", "rectilinear"}, {"top_fill_pattern", "sawtooth"},
+        {"fill_density", "20%"}, {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"nozzle_diameter", "0.4"}, {"top_infill_extrusion_width", width},
+        {"top_solid_layers", "1"}, {"bottom_solid_layers", "0"},
+        {"gcode_firmware_plugin", "gcode.firmware.marlin2"}, {"gcode_exporter_plugin", "gcode.exporter.simple"},
+        {"binary_gcode", "0"}
+    });
+    Model model;
+    Print print;
+    Test::init_print({make_cube(20., 20., 5.)}, print, model, config);
+    const boost::filesystem::path path = GC::temporary_gcode_path();
+    const ScopeGuard cleanup([&] {
+        GC::remove_output_pair(path);
+        (void) host.consume_plugin_messages();
+    });
+    const tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
+    tbb::task_arena arena(1);
+    arena.execute([&] {
+        thread_data().seed_random_generator(0x9B9u);
+        print.process();
+        REQUIRE(inspect_pipeline_print(print).raised_horizontal_paths > 0);
+        REQUIRE_NOTHROW(host.export_gcode(print, path.string(), nullptr));
+    });
+    REQUIRE(boost::filesystem::is_regular_file(path));
+    CHECK(boost::filesystem::file_size(path) > 0);
 }

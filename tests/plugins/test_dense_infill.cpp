@@ -1,7 +1,10 @@
 #include <catch2/catch.hpp>
 
+#include "gcode_test_helpers.hpp"
 #include "perimeter_test_helpers.hpp"
+#include "plugin_e2e_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
+#include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
@@ -11,6 +14,7 @@
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExtrusionProperty.hpp"
+#include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/PrintObject.hpp"
@@ -19,6 +23,7 @@
 #include "libslic3r/Steps/StepSurfaceGeneration.hpp"
 #include "libslic3r/Surface.hpp"
 #include "libslic3r/SurfaceCollection.hpp"
+#include "libslic3r/Utils.hpp"
 #include "plugins_cpp/DenseInfill/DenseInfill.hpp"
 
 #include <cmath>
@@ -26,6 +31,22 @@
 #include <initializer_list>
 #include <string>
 #include <vector>
+
+/*
+Check DenseInfill's surface markers, recipe changes and extrusion order, and
+exercise the three providers together from an STL cube through G-code.
+
+    Focused tests
+    |-- prepare_cube_print() and run_dense_surface_pipeline() build and mark surfaces
+    `-- the recipe and ordering tests inspect Print-owned surfaces and paths
+    Export matrix
+    |-- stl_fixture(), linear_cases() and apply_case() provide independent inputs
+    |-- Print::process() marks surfaces and generates infill
+    |-- dense_hint_count() reads the marks without mutating the Print
+    `-- export_gcode_cli() writes a temporary file; GCodeReader checks extrusion moves
+
+Each matrix row owns its Model and Print and deletes the output files on exit.
+*/
 
 namespace {
 using namespace Slic3r;
@@ -454,6 +475,84 @@ TEST_CASE("Dense infill marks sparse areas under upper solid surfaces",
         CHECK(hint->priority >= 1);
     }
     CHECK(saw_dense_surface);
+}
+
+// Export each declared DenseInfill setting variation with an otherwise fixed profile.
+// Known defect: CleanInfillSurfaces (100) runs after the dense infill marker (30)
+// and rebuilds the surfaces without their properties.
+TEST_CASE("Dense infill settings pass a linear STL export matrix",
+          "[plugins][plugin-e2e][dense-infill][infill-e2e][!shouldfail]")
+{
+    namespace E2E = Slic3r::Test::PluginE2E;
+    namespace GC = Slic3r::Test::GCode;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    // Keep a solid cover after the full shell pipeline so DenseInfill has
+    // material to reinforce on the sparse layer below.
+    DynamicPrintConfig baseline = dense_infill_config({
+        {"perimeters", "2"}, {"top_solid_layers", "2"}, {"bottom_solid_layers", "2"}, {"fill_pattern", "rectilinear"},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"nozzle_diameter", "0.4"},
+        {"infill_extruder", "1"}, {"solid_infill_extruder", "1"}, {"support_material", "0"},
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"},
+        {"gcode_firmware_plugin", "gcode.firmware.marlin2"}, {"gcode_exporter_plugin", "gcode.exporter.simple"},
+        {"binary_gcode", "0"}, {"use_relative_e_distances", "0"}
+    });
+    // Margin affects the anchored algorithm; select it only for those rows.
+    const std::vector<E2E::Domain> domains{
+        {{"infill_dense"}, {{"disabled", {{"infill_dense", "0"}}}}},
+        E2E::enum_domain("infill_dense_algo"),
+        {{"fill_density"}, {{"low density", {{"fill_density", "5%"}}},
+                             {"above dense threshold", {{"fill_density", "45%"}}}}},
+        {{"external_infill_margin", "infill_dense_algo"}, {
+            {"tight anchored margin", {{"infill_dense_algo", "enlarged"}, {"external_infill_margin", "0"}}},
+            {"wide anchored margin", {{"infill_dense_algo", "enlarged"}, {"external_infill_margin", "100%"}}}}},
+        {{"perimeters"}, {{"one perimeter", {{"perimeters", "1"}}}, {"four perimeters", {{"perimeters", "4"}}}}},
+        {{"nozzle_diameter"}, {{"wide nozzle", {{"nozzle_diameter", "0.6"}}}}},
+        {{"resolution"}, {{"coarse resolution", {{"resolution", "0.1"}}}}},
+        {{"infill_extruder", "solid_infill_extruder", "nozzle_diameter", "min_layer_height", "max_layer_height"}, {
+            {"sparse on tool two", {{"infill_extruder", "2"}, {"nozzle_diameter", "0.4,0.4"},
+                                   {"min_layer_height", "5%,5%"}, {"max_layer_height", "75%,75%"}}},
+            {"solid on tool two", {{"solid_infill_extruder", "2"}, {"nozzle_diameter", "0.4,0.4"},
+                                  {"min_layer_height", "5%,5%"}, {"max_layer_height", "75%,75%"}}}}}
+    };
+    const std::vector<E2E::Case> cases = E2E::linear_cases(host,
+        {DENSE_INFILL_SURFACE_MARKER, DENSE_INFILL_RECIPE_MODIFIER, DENSE_INFILL_POST_INFILL_ORDER},
+        baseline, domains);
+    TriangleMesh mesh = E2E::stl_fixture(false);
+    mesh.scale(3.f);
+    (void) host.consume_plugin_messages();
+    for (const E2E::Case &test : cases) {
+        INFO(test.name);
+        Model model;
+        Print print;
+        const DynamicPrintConfig config = E2E::apply_case(baseline, test);
+        Test::init_print({mesh}, print, model, config);
+        const Plugin *recipe = host.get_plugin(DENSE_INFILL_RECIPE_MODIFIER);
+        REQUIRE(recipe != nullptr);
+        const uint64_t calls = recipe->get_run_count();
+        print.process();
+        if (test.name == "default") {
+            REQUIRE(dense_hint_count(print.object(0)) > 0);
+            CHECK(recipe->get_run_count() > calls);
+        } else if (test.name == "disabled" || test.name == "above dense threshold") {
+            CHECK(dense_hint_count(print.object(0)) == 0);
+        }
+
+        const boost::filesystem::path path = GC::temporary_gcode_path();
+        const ScopeGuard cleanup([&] { GC::remove_output_pair(path); });
+        const std::string code = GC::read_text_file(host.export_gcode_cli(print, path.string()));
+        bool deposits = false;
+        GCodeReader reader;
+        reader.apply_config(config);
+        reader.parse_buffer(code, [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+            deposits |= line.extruding(state) && line.dist_XY(state) > 0.;
+        });
+        CHECK(deposits);
+        for (const Orchestrator::PluginMessage &message : host.consume_plugin_messages()) {
+            INFO(message.plugin_id << ": " << message.message);
+            CHECK(message.level != Orchestrator::PluginMessageLevel::Error);
+        }
+    }
 }
 
 TEST_CASE("Dense infill surface marker is a no-op when disabled or too dense already",

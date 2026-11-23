@@ -15,13 +15,13 @@
        TEST_CASE
            |-- bridge_mesh(), bridge_config() [controlled model and settings]
            |-- Print::process() [run actual slicing providers]
-           |-- measure_object() [inspect source extrusions]
+           |-- measure_object() or visit_paths() [inspect source extrusions]
            |   `-- measure_tree()
            |-- export_code()
            |   `-- Orchestrator::export_gcode_cli() [reference and final file exporter]
            |-- measure_plan() [inspect the plan after export's edits]
            |   `-- measure_tree()
-           `-- check_export() [local emitted sections and relative-E volume]
+           `-- check_export() or GCodeReader::parse_buffer() [inspect emitted moves]
 
    These sibling calls are separate test operations. Measurement never feeds
    expected flow back into the production correction; visit_paths() supplies
@@ -31,6 +31,11 @@
    running each independent configuration through process/export. They are test
    setup helpers, not calls made by Print::process(). measure_all_bridges() then
    inspects every bridge, including compensation-disabled rows.
+
+   The infill catalogue uses the same STL fixtures and export route. Its
+   cases vary the five pattern selectors and the settings of the concentric and
+   ironing patterns. The source infill buckets must contain positive-flow paths
+   before export; GCodeReader then checks that the file deposits material.
 
    Depth-budget cases call depth_budget_config(), cavity_mesh(), Print::process()
    and check_depth_budget() as separate operations. check_depth_budget() directly
@@ -63,6 +68,7 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/BridgeProperties.hpp"
+#include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Steps/StepExtrusionOrdering.hpp"
 #include "libslic3r/Steps/StepFinalizeSlicing.hpp"
@@ -1158,6 +1164,99 @@ TEST_CASE("Bridge and ensuring declared settings pass a linear STL slicing and e
                 report << "ended\t" << fixture << '\t' << test.name << '\t' << ms << '\t' << measured.pieces << std::endl;
                 REQUIRE(report.good());
             }
+        }
+    }
+}
+
+// Vary the generator's selectors and pattern settings on a cube with sparse and solid layers.
+TEST_CASE("Default infill and pattern settings pass a linear STL export matrix",
+          "[plugins][plugin-e2e][infill-e2e]")
+{
+    namespace E2E = Slic3r::Test::PluginE2E;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Activation active(true);
+    Orchestrator &host = Orchestrator::instance();
+    DynamicPrintConfig baseline = bridge_config(false);
+    baseline.set_deserialize_strict({
+        {"fill_pattern", "rectilinear"}, {"top_fill_pattern", "smooth"},
+        {"bottom_fill_pattern", "concentric"}, {"solid_fill_pattern", "ensuring"},
+        {"bridge_fill_pattern", "rectilinear"}, {"top_solid_layers", "3"},
+        {"bottom_solid_layers", "2"}, {"infill_dense", "0"}, {"binary_gcode", "0"}
+    });
+    const std::vector<E2E::Domain> domains{
+        {{"fill_pattern"}, {{"gyroid", {{"fill_pattern", "gyroid"}}},
+                            {"adaptive cubic", {{"fill_pattern", "adaptivecubic"}}},
+                            {"support cubic", {{"fill_pattern", "supportcubic"}}},
+                            {"lightning", {{"fill_pattern", "lightning"}}}}},
+        {{"top_fill_pattern"}, {{"monotonic top", {{"top_fill_pattern", "monotonic"}}}}},
+        {{"bottom_fill_pattern"}, {{"rectilinear bottom", {{"bottom_fill_pattern", "rectilinear"}}}}},
+        {{"solid_fill_pattern"}, {{"concentric solid", {{"solid_fill_pattern", "concentric"}}}}},
+        E2E::enum_domain("bridge_fill_pattern"),
+        {{"fill_smooth_width"}, {{"narrow ironing", {{"fill_smooth_width", "25%"}}}}},
+        {{"fill_smooth_distribution"}, {{"more ironing flow", {{"fill_smooth_distribution", "20%"}}}}},
+        {{"min_feature_size"}, {{"small features", {{"min_feature_size", "10%"}}}}},
+        {{"min_bead_width"}, {{"wide minimum bead", {{"min_bead_width", "100%"}}}}},
+        {{"wall_transition_filter_deviation"}, {{"unfiltered transitions", {{"wall_transition_filter_deviation", "0"}}}}},
+        {{"wall_transition_length"}, {{"long transitions", {{"wall_transition_length", "200%"}}}}},
+        {{"wall_transition_angle"}, {{"shallow transitions", {{"wall_transition_angle", "5"}}}}},
+        {{"wall_distribution_count"}, {{"four distributed walls", {{"wall_distribution_count", "4"}}}}},
+        {{"nozzle_diameter"}, {{"wide nozzle", {{"nozzle_diameter", "0.6,0.6"}}}}}
+    };
+    // Include patterns without settings so a new declaration cannot bypass the catalogue.
+    const std::vector<E2E::Case> cases = E2E::linear_cases(host,
+        {"infill.generator.default", "rectilinear", "monotonic", "alignedrectilinear", "grid", "triangles",
+         "stars", "cubic", "scatteredrectilinear", "sawtooth", "supportbase", "rectiwithperimeter", "line",
+         "honeycomb", "3dhoneycomb", "hilbertcurve", "archimedeanchords", "octagramspiral", "concentric",
+         "gyroid", "ensuring", "smooth", "adaptivecubic", "supportcubic", "lightning"}, baseline, domains);
+    TriangleMesh cube = E2E::stl_fixture(false);
+    cube.scale(3.f);
+    const TriangleMesh frame = E2E::stl_fixture(true);
+    (void) host.consume_plugin_messages();
+    for (const E2E::Case &test : cases) {
+        INFO(test.name);
+        const DynamicPrintConfig config = E2E::apply_case(baseline, test);
+        const bool bridge_case = config.optptr("bridge_fill_pattern")->serialize() != "rectilinear";
+        const Plugin *pattern = host.get_plugin(config.optptr(bridge_case ? "bridge_fill_pattern" : "fill_pattern")->serialize());
+        REQUIRE(pattern != nullptr);
+        const uint64_t calls = pattern->get_run_count();
+        Model model;
+        Print print;
+        Test::init_print({bridge_case ? frame : cube}, print, model, config);
+        print.process();
+        CHECK(pattern->get_run_count() > calls);
+
+        // Inspect the source buckets so the perimeter alone cannot satisfy the export check.
+        bool has_infill = false, has_ironing = false;
+        for (const Layer &layer : print.object(0).layers())
+            for (const LayerSliceIsland &island : layer.islands())
+                for (const LayerRegionIsland &region : island.regions_islands())
+                    if (region.has_extrusion(LayerRegionIsland::INFILLS))
+                        visit_paths(region.extrusion(LayerRegionIsland::INFILLS),
+                            [&](const ExtrusionEntity &, const ExtrusionAttributes &attributes) {
+                                has_infill |= attributes.extrusion_role().is_infill() && attributes.mm3_per_mm > 0.;
+                                has_ironing |= attributes.extrusion_role() == ExtrusionRole::Ironing && attributes.mm3_per_mm > 0.;
+                            });
+        REQUIRE(has_infill);
+        if (test.name == "default" || test.name == "narrow ironing" || test.name == "more ironing flow")
+            CHECK(has_ironing);
+
+        const std::string code = export_code(print);
+        if (bridge_case) {
+            REQUIRE(print.printing_plan() != nullptr);
+            const Measure measured = measure_all_bridges(*print.printing_plan());
+            REQUIRE(measured.pieces > 0);
+            check_export(code, measured);
+        }
+        bool deposits = false;
+        GCodeReader reader;
+        reader.apply_config(config);
+        reader.parse_buffer(code, [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+            deposits |= line.extruding(state) && line.dist_XY(state) > 0.;
+        });
+        CHECK(deposits);
+        for (const Orchestrator::PluginMessage &message : host.consume_plugin_messages()) {
+            INFO(message.plugin_id << ": " << message.message);
+            CHECK(message.level != Orchestrator::PluginMessageLevel::Error);
         }
     }
 }
