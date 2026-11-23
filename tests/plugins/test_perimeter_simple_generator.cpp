@@ -8,6 +8,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -24,8 +25,8 @@
 /*
 These tests inspect Simple's loop wrappers, shell indices, role-specific flow
 and remaining fill areas on contours and holes. Captures own the generated
-paths; SimpleLoopInfo only borrows them for the current assertion. For Simple
-or Classic, an optional module lets two island tasks meet inside its start
+paths; SimpleLoopInfo only borrows them for the current assertion. For Simple,
+Classic and Arachne, an optional module lets two island tasks meet inside its start
 hook. It records their thread, Print and storage identities without
 sharing mutable geometry. The tests compare serial and parallel paths and check
 that a stop in either hook prevents both admitted tasks from publishing.
@@ -40,6 +41,73 @@ that a stop in either hook prevents both admitted tasks from publishing.
 namespace {
 using namespace Slic3r;
 using namespace Slic3r::Test::PerimeterPluginTests;
+
+// Compare ordered nodes, path segments and perimeter properties without using extrusion IDs.
+void check_perimeter_tree(const ExtrusionEntity &a, const ExtrusionEntity &b);
+// Find one open path sequence whose directly stored path pieces have different widths.
+bool has_open_variable_width(const ExtrusionEntity &entity);
+// Report the leaf widths and node flags when a shape fails to exercise the expected path.
+void describe_widths(const ExtrusionEntity &entity, std::ostream &out);
+
+void check_perimeter_tree(const ExtrusionEntity &a, const ExtrusionEntity &b)
+{
+    CHECK(a.is_leaf() == b.is_leaf());
+    CHECK(a.is_loop() == b.is_loop());
+    CHECK(a.is_continuous() == b.is_continuous());
+    CHECK(a.can_sort() == b.can_sort());
+    CHECK(a.can_reverse() == b.can_reverse());
+    CHECK(a.can_rotate() == b.can_rotate());
+    REQUIRE(a.has_polyline() == b.has_polyline());
+    if (a.has_polyline())
+        CHECK(a.polyline_ref().get_arc() == b.polyline_ref().get_arc());
+    const ExtrusionAttributes *a_attributes = a.get_property<ExtrusionAttributes>();
+    const ExtrusionAttributes *b_attributes = b.get_property<ExtrusionAttributes>();
+    REQUIRE((a_attributes == nullptr) == (b_attributes == nullptr));
+    if (a_attributes != nullptr)
+        CHECK(*a_attributes == *b_attributes);
+    const ExtrusionPropertyLoopRole *a_loop = a.get_property<ExtrusionPropertyLoopRole>();
+    const ExtrusionPropertyLoopRole *b_loop = b.get_property<ExtrusionPropertyLoopRole>();
+    REQUIRE((a_loop == nullptr) == (b_loop == nullptr));
+    if (a_loop != nullptr) {
+        CHECK(a_loop->perimeter_idx == b_loop->perimeter_idx);
+        CHECK(a_loop->perimeter_flags == b_loop->perimeter_flags);
+    }
+    REQUIRE(a.child_count() == b.child_count());
+    for (size_t i = 0; i < a.child_count(); ++i)
+        check_perimeter_tree(a.child(i), b.child(i));
+}
+
+bool has_open_variable_width(const ExtrusionEntity &entity)
+{
+    // Require a continuous, non-rotatable sequence with distinct endpoints.
+    if (entity.child_count() >= 2 && !entity.can_rotate() && !entity.is_loop() && entity.is_continuous()) {
+        const ExtrusionEntity &first = entity.child(0);
+        const ExtrusionEntity &last = entity.child(entity.child_count() - 1);
+        const ExtrusionAttributes *attributes = first.get_property<ExtrusionAttributes>();
+        if (attributes != nullptr && first.has_polyline() && last.has_polyline() && first.first_point() != last.last_point()) {
+            for (size_t i = 1; i < entity.child_count(); ++i) {
+                const ExtrusionEntity &piece = entity.child(i);
+                const ExtrusionAttributes *piece_attributes = piece.get_property<ExtrusionAttributes>();
+                if (piece.has_polyline() && piece_attributes != nullptr && piece_attributes->width != attributes->width)
+                    return true;
+            }
+        }
+    }
+    for (size_t i = 0; i < entity.child_count(); ++i)
+        if (has_open_variable_width(entity.child(i)))
+            return true;
+    return false;
+}
+
+void describe_widths(const ExtrusionEntity &entity, std::ostream &out)
+{
+    out << '(' << entity.can_rotate() << ',' << entity.is_loop();
+    if (const ExtrusionAttributes *attributes = entity.get_property<ExtrusionAttributes>())
+        out << ", width=" << attributes->width;
+    for (size_t i = 0; i < entity.child_count(); ++i)
+        describe_widths(entity.child(i), out);
+    out << ')';
+}
 
 constexpr char meeting_module_id[] = "tests.perimeter.parallel_meeting";
 
@@ -546,14 +614,14 @@ TEST_CASE("SimplePerimeterGenerator publishes the perimeter-node tree shape", "[
 }
 
 // Prove that island tasks overlap and compare stored paths and fill areas with serial output.
-TEST_CASE("Fixed-width perimeter pipelines overlap islands and preserve serial output", "[plugins][perimeter][simple-generator][classic-generator]")
+TEST_CASE("Perimeter pipelines overlap islands and preserve serial output", "[plugins][perimeter][simple-generator][classic-generator][arachne]")
 {
     if (tbb::this_task_arena::max_concurrency() < 2 ||
         tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) < 2) {
         WARN("Two TBB slots are needed for the perimeter island rendezvous");
         return;
     }
-    const char *provider = GENERATE(SIMPLE_PERIMETER_GENERATOR, CLASSIC_PERIMETER_GENERATOR);
+    const char *provider = GENERATE(SIMPLE_PERIMETER_GENERATOR, CLASSIC_PERIMETER_GENERATOR, ARACHNE_PERIMETER_GENERATOR);
     CAPTURE(provider);
     DynamicPrintConfig config = perimeter_config({{"perimeters", "2"}});
     Orchestrator &host = Orchestrator::instance();
@@ -589,10 +657,74 @@ TEST_CASE("Fixed-width perimeter pipelines overlap islands and preserve serial o
             CHECK(*a_loops[j].attributes == *b_loops[j].attributes);
             CHECK(a_loops[j].perimeter->perimeter_flags == b_loops[j].perimeter->perimeter_flags);
             CHECK(a_loops[j].perimeter->perimeter_idx == b_loops[j].perimeter->perimeter_idx);
+            const ExtrusionEntity &a_loop = *a_loops[j].loop;
+            const ExtrusionEntity &b_loop = *b_loops[j].loop;
+            REQUIRE(a_loop.child_count() == b_loop.child_count());
+            for (size_t k = 0; k < a_loop.child_count(); ++k) {
+                const ExtrusionEntity &a_path = a_loop.child(k);
+                const ExtrusionEntity &b_path = b_loop.child(k);
+                REQUIRE(a_path.has_polyline());
+                REQUIRE(b_path.has_polyline());
+                CHECK(a_path.polyline_ref().to_polyline().points == b_path.polyline_ref().to_polyline().points);
+                REQUIRE(a_path.get_property<ExtrusionAttributes>() != nullptr);
+                REQUIRE(b_path.get_property<ExtrusionAttributes>() != nullptr);
+                CHECK(*a_path.get_property<ExtrusionAttributes>() == *b_path.get_property<ExtrusionAttributes>());
+            }
         }
         CHECK(to_expolygons(a.fill_surfaces.surfaces) == to_expolygons(b.fill_surfaces.surfaces));
         CHECK(to_expolygons(a.fill_no_overlap_surfaces.surfaces) == to_expolygons(b.fill_no_overlap_surfaces.surfaces));
     }
+}
+
+// Verify that an open variable-width Arachne path and its full tree survive overlapping island tasks.
+TEST_CASE("Arachne preserves open variable-width paths when islands overlap in time", "[plugins][perimeter][arachne]")
+{
+    if (tbb::this_task_arena::max_concurrency() < 2 ||
+        tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) < 2) {
+        WARN("Two TBB slots are needed for the perimeter island rendezvous");
+        return;
+    }
+    const DynamicPrintConfig config = perimeter_config({
+        {"perimeters", "1"}, {"min_bead_width", "0.15"}, {"min_feature_size", "0.08"}
+    });
+    const ExPolygon ribbon(Polygon({
+        Point(scale_i(-14.), scale_i(-0.08)), Point(scale_i(-7.), scale_i(-0.08)),
+        Point(scale_i(7.), scale_i(-0.20)), Point(scale_i(14.), scale_i(-0.20)),
+        Point(scale_i(14.), scale_i(0.20)), Point(scale_i(7.), scale_i(0.20)),
+        Point(scale_i(-7.), scale_i(0.08)), Point(scale_i(-14.), scale_i(0.08))
+    }));
+    const ExPolygons areas{ribbon, rectangle_expolygon(-8., 2., 8., 6.)};
+    PerimeterMultiIslandRunCapture serial;
+    {
+        const tbb::global_control serial_tasks(tbb::global_control::max_allowed_parallelism, 1);
+        serial = run_perimeter_multi_island_case(config, {ARACHNE_PERIMETER_GENERATOR}, areas, 0, 1.);
+    }
+    Orchestrator &host = Orchestrator::instance();
+    IslandMeeting meeting;
+    const ScopedIslandMeeting module(host, meeting);
+    const PerimeterMultiIslandRunCapture parallel =
+        run_perimeter_multi_island_case(config, {ARACHNE_PERIMETER_GENERATOR, meeting_module_id}, areas, 0, 1.);
+    REQUIRE_FALSE(meeting.timed_out);
+    REQUIRE(meeting.arrivals == 2);
+    CHECK(meeting.islands[0] != meeting.islands[1]);
+    CHECK(meeting.threads[0] != meeting.threads[1]);
+    REQUIRE(serial.islands.size() == 2);
+    REQUIRE(parallel.islands.size() == serial.islands.size());
+    bool found_variable_path = false;
+    for (size_t i = 0; i < serial.islands.size(); ++i) {
+        const PerimeterRunCapture &a = serial.islands[i];
+        const PerimeterRunCapture &b = parallel.islands[i];
+        found_variable_path |= has_open_variable_width(a.external_perimeters);
+        check_perimeter_tree(a.external_perimeters, b.external_perimeters);
+        CHECK(to_expolygons(a.fill_surfaces.surfaces) == to_expolygons(b.fill_surfaces.surfaces));
+        CHECK(to_expolygons(a.fill_no_overlap_surfaces.surfaces) == to_expolygons(b.fill_no_overlap_surfaces.surfaces));
+    }
+    std::ostringstream details;
+    if (!found_variable_path)
+        for (const PerimeterRunCapture &island : serial.islands)
+            describe_widths(island.external_perimeters, details);
+    INFO("Nodes as (rotatable, loop, optional width, children): " << details.str());
+    REQUIRE(found_variable_path);
 }
 
 // Compare Classic on a partly supported upper island while its lower island can still be running.
@@ -657,7 +789,7 @@ TEST_CASE("Classic perimeter overhangs use lower slices independently of task or
 
 // Two independent island hooks can race to report an error, but only one may publish a diagnostic.
 TEST_CASE("Parallel perimeter island failure or cancellation stops publication",
-          "[plugins][perimeter][simple-generator][classic-generator]")
+          "[plugins][perimeter][simple-generator][classic-generator][arachne]")
 {
     if (tbb::this_task_arena::max_concurrency() < 2 ||
         tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) < 2) {
@@ -666,7 +798,7 @@ TEST_CASE("Parallel perimeter island failure or cancellation stops publication",
     }
     const tbb::global_control two_tasks(tbb::global_control::max_allowed_parallelism, 2);
     const bool cancel = GENERATE(false, true);
-    const char *provider = GENERATE(SIMPLE_PERIMETER_GENERATOR, CLASSIC_PERIMETER_GENERATOR);
+    const char *provider = GENERATE(SIMPLE_PERIMETER_GENERATOR, CLASSIC_PERIMETER_GENERATOR, ARACHNE_PERIMETER_GENERATOR);
     CAPTURE(provider, cancel);
     DynamicPrintConfig config = perimeter_config({});
     Orchestrator &host = Orchestrator::instance();
@@ -699,12 +831,13 @@ TEST_CASE("Parallel perimeter island failure or cancellation stops publication",
     }
 }
 
-// Two callers can execute Simple or Classic and the same module without sharing storage between Prints.
-TEST_CASE("Fixed-width perimeter pipelines track progress for two concurrent Prints", "[plugins][perimeter][simple-generator][classic-generator]")
+// Two callers can execute the same pipeline generator and module without sharing storage between Prints.
+TEST_CASE("Perimeter pipelines track progress for two concurrent Prints", "[plugins][perimeter][simple-generator][classic-generator][arachne]")
 {
-    const char *provider = GENERATE(SIMPLE_PERIMETER_GENERATOR, CLASSIC_PERIMETER_GENERATOR);
+    const char *provider = GENERATE(SIMPLE_PERIMETER_GENERATOR, CLASSIC_PERIMETER_GENERATOR, ARACHNE_PERIMETER_GENERATOR);
     CAPTURE(provider);
-    const std::string prefix = provider == SIMPLE_PERIMETER_GENERATOR ? "Simple perimeter generator:" : "Classic perimeter generator:";
+    const std::string prefix = provider == SIMPLE_PERIMETER_GENERATOR ? "Simple perimeter generator:" :
+        provider == CLASSIC_PERIMETER_GENERATOR ? "Classic perimeter generator:" : "Arachne perimeter generator:";
     const DynamicPrintConfig config = perimeter_config({{"step_perimeter_plugin", provider}});
     PreparedPerimeterPrint a;
     PreparedPerimeterPrint b;

@@ -10,10 +10,10 @@ ArachnePerimeterGenerator.cpp
 Implementation of the Arachne perimeter generator declared in
 ArachnePerimeterGenerator.hpp.
 
-The file holds the plugin metadata, the Arachne-to-host conversion helpers, the
-run callbacks and the registration entry point. run() converts host nodes into Arachne wall passes and
-publishes the closed and open extrusion entities back into the node property
-collections.
+This file provides the registration entry point and the generator callbacks.
+pipeline_run() schedules island tasks. generate_node() converts each node into
+an Arachne wall pass and hands the resulting paths and fill areas to the host
+for publication.
 */
 
 #include "ArachnePerimeterGenerator.hpp"
@@ -31,6 +31,7 @@ collections.
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PerimeterStepViews.hpp"
 #include "libslic3r/Api/plugin/cpp/RegionSettingsViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExPolygon.hpp"
@@ -69,31 +70,37 @@ closed contours or reversible open sequences. It also computes the inner
 areas and inner fill areas that the following perimeter and surface stages
 will use. Invalid or empty geometry is returned without creating extrusion.
 
+The pipeline receives a batch of islands. Each task enters its island through
+run_island, then calls run_region_group for each compatible region area.
+Island tasks read stable input settings and write only their own host tree.
+WallToolPaths and its intermediate geometry belong to one node invocation.
+
 The normal call flow is:
 
     register_arachne_perimeter_generator_plugin()
     `-- ArachnePerimeterGenerator::instance()
         `-- orchestrator_register_plugin()
 
-    ArachnePerimeterGenerator::setup_run_impl()
-    `-- reserve one progress unit for the island
+    ArachnePerimeterGenerator::pipeline_setup()
+    `-- reserve one progress unit per record
 
-    ArachnePerimeterGenerator::run_impl()
-    `-- validate and unwrap the perimeter context
-        |-- RegionSettings::segregate(): areas whose regions agree on the settings
-        `-- for each area and each connected piece of it
-            |-- build ArachneGeneratorState from the group's first region
-            |   `-- resolve layer, print, flows, and requested perimeter count
-            `-- run_region_group(group regions, piece, &generate_node)
-                `-- generate_node() for each perimeter tree node
-                    |-- build Arachne::WallToolPaths from the node area
-                    |-- make_arachne_extrusions()
-                    |   |-- convert variable-width lines to paths
-                    |   `-- append generic closed contours or open sequences
-                    |       `-- make_path_sequence(): transfer attributed leaves and set parent permissions
-                    |-- move generated extrusion into the node
-                    |-- compute inner areas and fill areas
-                    `-- publish both area collections to the host
+    ArachnePerimeterGenerator::pipeline_run()
+    `-- run_perimeter_islands() -> run_island [bind each scheduled island]
+        `-- generate_island() [borrow the island context]
+            |-- RegionSettings::segregate(): areas whose regions agree on the settings
+            `-- for each area and each connected piece of it
+                |-- build ArachneGeneratorState from the group's first region
+                |   `-- resolve layer, print, flows, and requested perimeter count
+                `-- run_region_group(group regions, piece, &generate_node)
+                    `-- generate_node() for each perimeter tree node
+                        |-- build Arachne::WallToolPaths from the node area
+                        |-- make_arachne_extrusions()
+                        |   |-- convert variable-width lines to paths
+                        |   `-- append generic closed contours or open sequences
+                        |       `-- make_path_sequence(): transfer attributed leaves and set parent permissions
+                        |-- move generated extrusion into the node
+                        |-- compute inner areas and fill areas
+                        `-- publish both area collections to the host
 
 Closed loops keep the direction of the Arachne lines; the loop direction
 post-process gives them their configured direction. Loop endpoints that are
@@ -109,6 +116,10 @@ trees release unpublished output on cancellation or allocation failure.
 namespace slic3r_api { namespace Perimeter { namespace ArachnePerimeterGeneratorPlugin {
 
 namespace {
+
+// Group the borrowed island's regions and lend state to its host traversal.
+// Return zero on stop or failure and report exceptions without crossing the C ABI.
+int32_t generate_island(void *, const plugin_run_context *run_ctx) noexcept;
 
 const char *k_arachne_perimeter_generator_id = "perimeter.generator.arachne";
 const char *k_no_dependencies[] = { nullptr };
@@ -467,34 +478,33 @@ int32_t ArachnePerimeterGenerator::used_config_keys(raw_used_config_key *keys) c
     return int32_t(sizeof(k_used_config_keys) / sizeof(k_used_config_keys[0]));
 }
 
-const char *ArachnePerimeterGenerator::progress_message_format_impl() const noexcept
+std::unique_ptr<PluginCallProgress> ArachnePerimeterGenerator::pipeline_setup(
+    PluginCall call, pipeline_perimeter_payload &payload) const
 {
-    return "Arachne perimeter generator: %u / %u islands";
+    return make_perimeter_island_progress(call, payload, "Arachne perimeter generator: %u / %u islands");
 }
 
-void ArachnePerimeterGenerator::setup_run_impl(const plugin_run_context *run_ctx) const
+void ArachnePerimeterGenerator::pipeline_run(
+    PluginCall call, pipeline_perimeter_payload &payload, PluginCallProgress &progress) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_generate_perimeter *ctx = plugin_ctx_as_generate_perimeter(run_ctx);
-    if (ctx != nullptr && ctx->island != nullptr)
-        progress().add_max(1);
+    run_perimeter_islands(call, payload, progress, &generate_island);
 }
 
-void ArachnePerimeterGenerator::run_impl(const plugin_run_context *run_ctx) const
+namespace {
+int32_t generate_island(void *, const plugin_run_context *run_ctx) noexcept
+try
 {
     throw_if_cancelled(run_ctx);
     const run_ctx_generate_perimeter *ctx = plugin_ctx_as_generate_perimeter(run_ctx);
     if (ctx == nullptr || ctx->island == nullptr || ctx->layer == nullptr || ctx->print == nullptr ||
         ctx->run_region_group == nullptr)
-        return;
-
-    throw_if_cancelled(run_ctx);
+        return 0;
 
     const LayerIsland island(ctx->island);
     const Slic3r::Layer *layer = to_layer(ctx->layer);
     const Slic3r::Print *print = to_print(ctx->print);
-    if (island.region_count() == 0 || layer == nullptr || print == nullptr)
-        return;
+    if (island.region_count() == 0)
+        return 1;
 
     // The flows read the widths, spacings, odd-layer changes and overlaps of
     // both perimeter roles, the extruder gives their nozzle, the loop direction
@@ -550,18 +560,31 @@ void ArachnePerimeterGenerator::run_impl(const plugin_run_context *run_ctx) cons
         StoredExPolygonCollection root_areas = clip.intersections(island.slice());
         for (ExPolygon root_area : root_areas) {
             throw_if_cancelled(run_ctx);
-            ctx->run_region_group(ctx,
-                                  handles.data(),
-                                  uint32_t(handles.size()),
-                                  root_area.handle(),
-                                  &state,
-                                  &generate_node);
+            if (ctx->run_region_group(ctx,
+                                      handles.data(),
+                                      uint32_t(handles.size()),
+                                      root_area.handle(),
+                                      &state,
+                                      &generate_node) == 0)
+                return 0;
             throw_if_cancelled(run_ctx);
         }
     }
 
-    progress().increment();
+    return 1;
 }
+catch (const PluginCancelled &) {
+    return 0;
+}
+catch (const std::exception &error) {
+    report_error(run_ctx, error.what());
+    return 0;
+}
+catch (...) {
+    report_error(run_ctx, "Unknown exception in Arachne perimeter generation");
+    return 0;
+}
+} // namespace
 
 void register_arachne_perimeter_generator_plugin(orchestrator_handle *orch)
 {
