@@ -220,9 +220,10 @@ Plugin::Plugin(plugin_instance c_api,
     // An explicit empty group opts out of the generated selector for a service.
     this->m_exclusive_group = data->exclusive_group != nullptr ? data->exclusive_group : this->m_id;
     this->m_step = data->step;
+    const bool internal_layer_pipeline = m_step == STEP_LAYER_EXTRUSION_EDIT && m_package_root.empty();
     if (!has_legacy_lifecycle() &&
         ((!Steps::step_uses_pipeline_runner(m_step) && m_step != PERIMETER_GENERATION_MODULE &&
-          m_step != INFILL_SURFACE_RECIPE_MODIFIER && m_step != INFILL_PATTERN) ||
+          m_step != INFILL_SURFACE_RECIPE_MODIFIER && m_step != INFILL_PATTERN && !internal_layer_pipeline) ||
          m_validated_vtable.get_interface == nullptr))
         throw std::runtime_error("Plugin '" + m_id + "' has no supported execution path.");
     // Service kinds have no checkpoint-owned execution lifetime to pair with a clear callback.
@@ -286,7 +287,10 @@ const char *Plugin::validate_pipeline_interface() noexcept
     if (table->setup == nullptr || table->run == nullptr || table->finalize == nullptr)
         return m_interface_error = "slic3r.pipeline has missing callbacks";
 
-    if (Steps::step_uses_pipeline_runner(m_step)) {
+    // Only built-in layer editors may publish the internal batch before a public
+    // payload exists.
+    if (Steps::step_uses_pipeline_runner(m_step) ||
+        (m_step == STEP_LAYER_EXTRUSION_EDIT && m_package_root.empty())) {
         if (has_clear())
             return m_interface_error = "slic3r.pipeline cannot use a legacy clear callback";
         if (m_step == STEP_PERIMETER && !declares_payload("steps/slic3r_step_perimeter.h", 1, 1))

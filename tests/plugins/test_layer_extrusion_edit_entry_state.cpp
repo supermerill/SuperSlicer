@@ -20,6 +20,7 @@
 #include "libslic3r/ExtrusionProperty.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Plugins/PrintingPlan/PrintingLayerEntryStateProperties.h"
 #include "libslic3r/Steps/StepLayerExtrusionEdition.hpp"
 
@@ -33,6 +34,13 @@ order, while every parallel run may write only the properties of its assigned
 layer-group.
 Fixture trees acquire canonical storage when they enter the plan, before the
 stage validates them. Identity assertions borrow the published root thereafter.
+The mixed-dispatch test registers a typed probe after the legacy producer and
+checks that one pipeline session can read all published layer positions.
+
+    Mixed-dispatch test
+    `-- run_step() dispatches the entry-state provider, then the typed probe
+        |-- prepare() checks the batch and builds a session
+        `-- edit_group() marks each position with its batch index
 */
 
 namespace {
@@ -49,6 +57,7 @@ using slic3r_api::printing_layer_entry_tool_property_key;
 
 constexpr const char *ENTRY_STATE_PLUGIN = "layer_extrusion_edit.entry_state.default";
 constexpr const char *ENTRY_STATE_CONSUMER = "tests.layer_extrusion_edit.entry_state.consumer";
+constexpr const char *TYPED_PROBE = "tests.layer_extrusion_edit.pipeline-probe";
 const char *k_no_dependencies[] = { nullptr };
 
 /* Restore the process-wide active plugin set after one host-runner scenario. */
@@ -75,6 +84,42 @@ public:
 private:
     Orchestrator &m_orchestrator;
     std::vector<Plugin *> m_previous;
+};
+
+class TypedProbe : public slic3r_api::LayerExtrusionEdit::LayerExtrusionEditPlugin<uint32_t>
+{
+public:
+    // Bind this probe's pipeline table and its position key to the borrowed host.
+    explicit TypedProbe(orchestrator_handle *host)
+        : LayerExtrusionEditPlugin(host), m_position(printing_layer_entry_position_property_key(host)) {}
+
+private:
+    // Identify this test-only provider.
+    const char *id_impl() const noexcept override { return TYPED_PROBE; }
+    // The test selects both providers explicitly.
+    const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
+    // Place the probe after the entry-state producer.
+    int32_t priority_impl() const noexcept override { return -60; }
+    // Check that the whole plan, not just the first layer, is available before editing.
+    std::unique_ptr<uint32_t> prepare(slic3r_api::PluginCall, const slic3r_api::LayerExtrusionEdit::LayerEditBatch &batch)
+        const override
+    {
+        if (batch.size() != 2 || batch.group(0).plan.group_count() != 2)
+            throw std::runtime_error("Expected two groups in one layer edit batch.");
+        return std::make_unique<uint32_t>(batch.size());
+    }
+    // Read the preceding producer's position and mark only the current layer.
+    void edit_group(slic3r_api::PluginCall, slic3r_api::LayerExtrusionEdit::LayerEditGroup group,
+                    uint32_t &count, storage_handle *) const override
+    {
+        const ConstPluginProperties properties = std::as_const(group.layer).properties();
+        if (group.index >= count || group.layer_group_idx != 0 || group.group_idx != group.index ||
+            m_position.get(properties) == nullptr)
+            throw std::runtime_error("Missing layer location or entry state.");
+        m_position.get_or_add(group.layer.properties()).x = coord_t(group.index + 1);
+    }
+
+    PluginPropertyKey<PrintingLayerEntryPositionProperty> m_position;
 };
 
 /*
@@ -446,4 +491,38 @@ TEST_CASE("Layer entry state is replaced on rerun and visible to later plugins",
     REQUIRE(replaced_tool != nullptr);
     CHECK_FALSE(replaced_position->is_known());
     CHECK_FALSE(replaced_tool->has_active_tool());
+}
+
+// Run a typed provider after the real legacy entry-state provider and inspect its edits.
+TEST_CASE("Layer edit dispatch runs a legacy provider before a typed batch",
+          "[plugins][layer-extrusion-edit][pipeline-v2]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static TypedProbe probe(host.handle());
+    if (host.get_plugin(TYPED_PROBE) == nullptr)
+        REQUIRE(host.register_plugin(probe.c_instance()));
+    const ScopedActivePlugins active({ENTRY_STATE_PLUGIN, TYPED_PROBE});
+    const Plugin *provider = host.get_plugin(TYPED_PROBE);
+    REQUIRE(provider != nullptr);
+    REQUIRE(provider->pipeline_interface() != nullptr);
+    const uint64_t runs = provider->get_run_count();
+    Print print;
+    PrintingPlan &plan = print.mutable_printing_plan();
+    plan.groups.resize(2);
+    for (PrintingGroup &group : plan.groups) {
+        group.layers.emplace_back();
+        group.layers.back().print_z = scale_i(0.2);
+    }
+    Orchestrator::RunContext context;
+    const auto scope = host.enter_run(context, &print);
+    Steps::StepLayerExtrusionEdition::run_step(host, print);
+    CHECK(provider->get_run_count() == runs + 1);
+    const PluginPropertyKey<PrintingLayerEntryPositionProperty> key = position_key();
+    for (size_t i = 0; i < plan.groups.size(); ++i) {
+        const slic3r_api::PrintingLayerGroup layer = layer_view(plan.groups[i].layers.front());
+        const PrintingLayerEntryPositionProperty *position = key.get(layer.properties());
+        REQUIRE(position != nullptr);
+        CHECK(position->x == coord_t(i + 1));
+    }
 }

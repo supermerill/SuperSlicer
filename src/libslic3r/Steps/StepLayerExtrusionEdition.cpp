@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
@@ -13,22 +14,26 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Printing/PrintingPlanValidation.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Steps/StepRunner.hpp"
 #include "libslic3r/Thread.hpp"
 
 /* Run layer-editing plugins on the Print's owned, ordered PrintingPlan. Each
    plugin finishes all its layer groups before the next plugin starts. Numeric
-   locations, not borrowed child pointers, survive across plugin calls. setup()
-   prepares shared data; each run may mutate only its assigned layer group.
+   locations survive across plugin calls. Pipeline providers borrow one batch
+   with freshly constructed records until their session is finalized. Other
+   providers prepare and run each layer group using the legacy callbacks.
    Debug boundary checks diagnose legacy or null owned nodes without repairing
    them. Plugin errors and cancellation propagate through the normal host runner.
 
        run_step()
            |-- validate_pre() [canonical plan storage in Debug]
            |-- collect_layer_run_locations()
-           |-- run_plugin() [one complete pass per selected provider]
-           |   |-- make_layer_run_context()
-           |   `-- plugin setup/setup_run/run with StepRunner error guards
+           |-- run_provider() [select the dispatch for one complete pass]
+           |   |-- Detail::run_pipeline_plugin() [lend records through finalization]
+           |   `-- run_plugin() [legacy callbacks with the original barriers]
+           |       |-- make_layer_run_context()
+           |       `-- plugin setup/setup_run/run with StepRunner error guards
            `-- validate_post() [canonical output in Debug]
 */
 
@@ -58,6 +63,13 @@ void run_plugin(Orchestrator &orchestrator,
                 Printing::PrintingPlan &plan,
                 Plugin &plugin,
                 const std::vector<LayerRunLocation> &locations);
+
+// Run one provider to completion. A pipeline provider borrows plan records until
+// finalization and shares the first plugin error with the Print's run context.
+// A legacy provider gets its original callbacks and progress completion.
+// Allocation, cancellation and provider failures propagate to the caller.
+void run_provider(Orchestrator &orchestrator, Print &print, Printing::PrintingPlan &plan,
+                  Plugin &plugin, const std::vector<LayerRunLocation> &locations);
 
 std::vector<LayerRunLocation> collect_layer_run_locations(const Printing::PrintingPlan &plan)
 {
@@ -145,6 +157,29 @@ void run_plugin(Orchestrator &orchestrator,
     Detail::throw_if_plugin_stopped(orchestrator, print, STEP_LAYER_EXTRUSION_EDIT, plugin, execution_error, "run");
 }
 
+void run_provider(Orchestrator &orchestrator, Print &print, Printing::PrintingPlan &plan,
+                  Plugin &plugin, const std::vector<LayerRunLocation> &locations)
+{
+    const raw_pipeline_interface *table = plugin.pipeline_interface();
+    if (table == nullptr) {
+        run_plugin(orchestrator, print, plan, plugin, locations);
+        print.pipeline_progress().complete_plugin(STEP_LAYER_EXTRUSION_EDIT, plugin.get_id());
+    } else if (locations.empty()) {
+        print.pipeline_progress().complete_plugin(STEP_LAYER_EXTRUSION_EDIT, plugin.get_id());
+    } else {
+        if (locations.size() > (std::numeric_limits<uint32_t>::max)())
+            throw std::overflow_error("Layer edit group count exceeds the pipeline batch limit.");
+        std::vector<run_ctx_layer_extrusion_edition> records;
+        records.reserve(locations.size());
+        for (const LayerRunLocation &location : locations)
+            records.push_back(make_layer_run_context(print, plan, location));
+        slic3r_api::LayerExtrusionEdit::LayerEditPayload payload{uint32_t(records.size()), records.data()};
+        std::atomic_bool first_error{false};
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_LAYER_EXTRUSION_EDIT, plugin, *table, &payload,
+                                    {}, &first_error);
+    }
+}
+
 } // namespace
 
 void clear(Print &) {}
@@ -195,8 +230,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
         if (plugin == nullptr)
             continue;
 
-        run_plugin(orchestrator, print, plan, *plugin, locations);
-        print.pipeline_progress().complete_plugin(STEP_LAYER_EXTRUSION_EDIT, plugin->get_id());
+        run_provider(orchestrator, print, plan, *plugin, locations);
     }
 #ifndef NDEBUG
     if (!validate_post(print, &validation_error))
