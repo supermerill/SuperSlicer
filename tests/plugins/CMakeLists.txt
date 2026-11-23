@@ -361,6 +361,14 @@ target_compile_definitions(${_TEST_NAME}_tests PRIVATE
     SLIC3R_TEST_PLUGIN_METADATA_DLL=R"\($<TARGET_FILE:plugin_loader_metadata_fixture>\)")
 
 target_link_libraries(${_TEST_NAME}_tests test_common test_common_data libslic3r)
+if (SLIC3R_PCH AND NOT SLIC3R_SYNTAXONLY)
+    # Catch's implementation macros must be set before its first include.
+    set_source_files_properties(${_TEST_NAME}_tests.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    # Exercise the public KD-tree header without Eigen or other forced includes.
+    set_source_files_properties(test_public_kdtree.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    target_precompile_headers(${_TEST_NAME}_tests PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/plugins_test_pch.hpp>")
+endif()
 # Scoped to the strict-freeze tests so toggling the option rebuilds only them.
 if (SLIC3R_STRICT_FREEZE)
     set_source_files_properties(test_plugin_property.cpp test_python_plugin_clear.cpp
