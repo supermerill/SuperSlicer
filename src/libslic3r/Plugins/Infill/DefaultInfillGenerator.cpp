@@ -38,11 +38,11 @@ Default infill generation
 ==========================
 
 Generate extrusion paths for each fill surface using its selected infill pattern.
-This is the default STEP_INFILL plugin, run once per PrintObject after earlier
+This is the default STEP_INFILL plugin, run once per Print after earlier
 steps have classified its fill surfaces. It does not use one fixed algorithm:
 each surface selects a pattern plugin through its configured pattern id.
 
-setup_run_impl() performs a discovery pass over the object: it visits layers,
+Pipeline setup performs a discovery pass over each object: it visits layers,
 islands, region islands, and their fill surfaces. For each usable surface,
 make_surface_recipe() resolves its flow, density, pattern, connection, bridge
 data, and overlap area; the optional recipe callback may change those values.
@@ -52,9 +52,9 @@ only when they still exactly match the pattern's transported flow.
 Surfaces of one region island that end up with identical raw parameters are
 grouped, and every group is reported to the host through
 report_pattern_assignments() so the used pattern plugins can be initialized
-once for the print. The recipes are kept in m_object_caches until run().
+once for the Print. The pipeline session owns the recipes until finalization.
 
-run_impl() replays the cached groups instead of recomputing the recipes. Each
+Pipeline run opens islands in discovery order and replays their groups. Each
 surface still results in one pattern call, and the generated subtree is kept
 only when the pattern and density are valid. It receives an
 ExtrusionPropertyInfill containing the source surface id, the raw fill recipe
@@ -66,7 +66,7 @@ is deliberately left for the post-infill step.
 
 Representative direct calls, not loop nesting or a timeline:
 
-    DefaultInfillGenerator::setup_run_impl()
+    DefaultInfillGenerator::pipeline_setup() -> discover_object()
         |-- make_surface_recipe()
         |   |-- resolve_pattern_id() [host callback]
         |   |-- modify_surface_recipe() [optional host callback]
@@ -74,19 +74,20 @@ Representative direct calls, not loop nesting or a timeline:
         |-- params_key() [group equal effective recipes]
         `-- report_pattern_assignments() [host callback]
 
-    DefaultInfillGenerator::run_impl()
-        |-- make_surface_recipe() [only for an uncached direct run]
-        `-- generate_surface_from_recipe()
+    DefaultInfillGenerator::pipeline_run()
+        `-- run_island() [host opens one island and invokes its body]
+          `-- generate_surface_from_recipe()
             |-- generate_pattern() [host callback]
             |-- restore_prepared_bridge_dimensions() [matching transport only]
             `-- append_region_island_extrusion() [host callback]
 
 Discovery visits layers, islands, region groups and surfaces, skipping empty,
 void or invalid recipes. It accumulates progress totals and reports each pattern.
-Normal execution reuses that cache; an uncached direct run rebuilds recipes.
+Emission uses only that discovered work and counts each surface on the session's progress.
 Temporary pattern output uses a generic owned Children root. A usable result
 receives its source-surface identity, recipe values and optional target area
-before host publication. Empty or failed results are discarded without publishing
+before host publication. Empty solid results can retain their recipe for gap fill;
+failed results are discarded without publishing
 partial output. Prepared bridge dimensions are restored only for matching
 transport, independently of this root's representation.
 
@@ -119,11 +120,18 @@ struct DefaultInfillWorkGroup
     std::vector<DefaultInfillSurfaceWork> surfaces;
 };
 
-// Recipes discovered by setup_run() for one object. The pattern plugins receive
-// pointers into this cache, so it must stay alive until run() for the object.
-struct DefaultInfillObjectWorkCache
+// Recipe groups in the order discovered for one object.
+struct DefaultInfillObjectWork
 {
     std::vector<DefaultInfillWorkGroup> groups;
+};
+
+// Own all recipes through finalize; borrow the call to report surface progress.
+struct DefaultInfillSession
+{
+    explicit DefaultInfillSession(PluginCall call) : progress(call) {}
+    PluginCallProgress progress;
+    std::vector<DefaultInfillObjectWork> objects;
 };
 
 namespace {
@@ -131,7 +139,7 @@ namespace {
 // Restore native circular dimensions only for attributes matching the pattern's
 // scaled transport exactly. Other physical models retain their incoming attributes.
 void restore_prepared_bridge_dimensions(Slic3r::ExtrusionEntity &output, const c_flow &transport,
-                                       const Slic3r::Flow &native, const plugin_run_context *run_ctx);
+                                       const Slic3r::Flow &native, PluginCall call);
 
 const char *k_default_infill_generator_id = "infill.generator.default";
 const char *k_no_dependencies[] = { nullptr };
@@ -148,7 +156,7 @@ void generate_surface_from_recipe(const run_ctx_generate_infill &ctx,
                                   const raw_infill_pattern_params &params,
                                   const Slic3r::ExPolygons &no_overlap_areas,
                                   double area_to_fill_mm2,
-                                  const plugin_run_context *run_ctx);
+                                  PluginCall call);
 
 // The generator owns the five infill pattern lists. Pattern plugins may extend
 // them through orchestrator_modify_option_def(); every value is a plugin id.
@@ -464,7 +472,7 @@ Slic3r::ExPolygons make_no_overlap_areas(const Slic3r::LayerSliceIsland &island,
                                          const Slic3r::Surface &surface,
                                          const Slic3r::PrintRegionConfig &region_config,
                                          double overlap,
-                                         const plugin_run_context *run_ctx)
+                                         PluginCall call)
 {
     if (region_config.perimeters <= 0 || overlap == 0.)
         return Slic3r::ExPolygons{surface.expolygon};
@@ -472,10 +480,10 @@ Slic3r::ExPolygons make_no_overlap_areas(const Slic3r::LayerSliceIsland &island,
     // Pattern extrusion may encroach into perimeters, but volume accounting and
     // bridge placement still need the strictly free area. The island owns that
     // free area because region-level free areas can overlap after offsetting.
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     Slic3r::ExPolygons result =
         Slic3r::intersection_ex(island.infill_free_areas(), Slic3r::ExPolygons{surface.expolygon});
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     return result;
 }
 
@@ -487,7 +495,7 @@ SurfaceInfillRecipe make_surface_recipe(const run_ctx_generate_infill &ctx,
                                         const Slic3r::LayerRegionIsland &region_island,
                                         const Slic3r::LayerRegion &region,
                                         const Slic3r::Surface &surface,
-                                        const plugin_run_context *run_ctx)
+                                        PluginCall call)
 {
     const Slic3r::PrintRegionConfig &region_config = region.region().config();
     const bool bridge = layer.id() > 0 && surface.has_mod_bridge();
@@ -578,18 +586,18 @@ SurfaceInfillRecipe make_surface_recipe(const run_ctx_generate_infill &ctx,
     recipe.raw.link_max_length = (!flow.bridge() && recipe.raw.density > .8f) ?
         Slic3r::scale_i(3. * recipe.raw.spacing) :
         0;
-    recipe.no_overlap_areas = make_no_overlap_areas(island, surface, region_config, recipe.raw.overlap, run_ctx);
+    recipe.no_overlap_areas = make_no_overlap_areas(island, surface, region_config, recipe.raw.overlap, call);
 
     // Config stores the selected pattern as a stable plugin id string. The
     // infill ABI uses a compact runtime id so recipe modifiers can switch
     // patterns without editing caller-owned text buffers.
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     recipe.raw.pattern_id = ctx.resolve_pattern_id != nullptr ?
         ctx.resolve_pattern_id(&ctx, recipe.pattern_plugin_id.c_str()) :
         INFILL_PATTERN_RUNTIME_ID_INVALID;
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     if (ctx.modify_surface_recipe != nullptr) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         ctx.modify_surface_recipe(&ctx,
                                   reinterpret_cast<const layer_handle *>(&layer),
                                   reinterpret_cast<const layer_island_handle *>(&island),
@@ -598,7 +606,7 @@ SurfaceInfillRecipe make_surface_recipe(const run_ctx_generate_infill &ctx,
                                   reinterpret_cast<const surface_handle *>(&surface),
                                   reinterpret_cast<const expolygon_collection_handle *>(&recipe.no_overlap_areas),
                                   &recipe.raw);
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
     }
 
     // A late modifier cannot silently replace the prepared bridge's directional contract.
@@ -658,12 +666,12 @@ void generate_surface_from_recipe(const run_ctx_generate_infill &ctx,
                                   const raw_infill_pattern_params &params,
                                   const Slic3r::ExPolygons &no_overlap_areas,
                                   double area_to_fill_mm2,
-                                  const plugin_run_context *run_ctx)
+                                  PluginCall call)
 {
     Slic3r::ExtrusionEntity output(Slic3r::ExtrusionEntity::Children{}, true, true, false);
     output.set_can_sort_reverse(false, false);
 
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     const int32_t generated = ctx.generate_pattern(&ctx,
                                                    pattern_id,
                                                    reinterpret_cast<const layer_handle *>(&layer),
@@ -674,20 +682,20 @@ void generate_surface_from_recipe(const run_ctx_generate_infill &ctx,
                                                    reinterpret_cast<const expolygon_collection_handle *>(&no_overlap_areas),
                                                    &params,
                                                    reinterpret_cast<extrusion_entity_handle *>(&output));
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     // A successful solid pattern may leave the whole narrow surface uncovered.
     // Keep its recipe until post-infill can turn that residual into gap fill.
     if (!generated || (output.empty() && (!surface.has_fill_solid() || surface.has_mod_bridge())))
         return;
 
     if (surface.get_property<BridgeSurfaceInfo>() != nullptr)
-        restore_prepared_bridge_dimensions(output, params.flow, Slic3r::infill_bridge_flow(layer, region, Slic3r::frSolidInfill), run_ctx);
+        restore_prepared_bridge_dimensions(output, params.flow, Slic3r::infill_bridge_flow(layer, region, Slic3r::frSolidInfill), call);
 
     // Keep a direct link from the extrusion subtree to the Surface recipe that
     // produced it, together with useful data for next plugins. The property is inherited by
     // every child path, so later post-infill plugins can split or reorder paths
     // and still recover the recipe from the closest parent.
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     Slic3r::ExtrusionPropertyInfill &infill_property =
         output.get_or_add_property<Slic3r::ExtrusionPropertyInfill>();
     infill_property.source_surface_id = surface.id();
@@ -704,7 +712,7 @@ void generate_surface_from_recipe(const run_ctx_generate_infill &ctx,
     // callback is explicitly the publication channel. The const_cast is limited
     // to building the opaque handle expected by that callback; the plugin never
     // mutates the LayerRegionIsland directly.
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     ctx.append_region_island_extrusion(
         reinterpret_cast<layer_region_island_handle *>(const_cast<Slic3r::LayerRegionIsland *>(&region_island)),
         params.extrusion_role,
@@ -712,11 +720,11 @@ void generate_surface_from_recipe(const run_ctx_generate_infill &ctx,
 }
 
 void restore_prepared_bridge_dimensions(Slic3r::ExtrusionEntity &output, const c_flow &transport,
-                                       const Slic3r::Flow &native, const plugin_run_context *run_ctx)
+                                       const Slic3r::Flow &native, PluginCall call)
 {
     std::vector<Slic3r::ExtrusionEntity *> pending{&output};
     while (!pending.empty()) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         Slic3r::ExtrusionEntity &entity = *pending.back();
         pending.pop_back();
         if (Slic3r::ExtrusionAttributes *attributes = entity.get_property<Slic3r::ExtrusionAttributes>()) {
@@ -797,44 +805,44 @@ void DefaultInfillGenerator::inilialize_impl(storage_handle *) const
     register_infill_pattern_rules(m_orchestrator);
 }
 
-const char *DefaultInfillGenerator::progress_message_format_impl() const noexcept
-{
-    return "Generating infill: %u / %u surfaces";
-}
+DefaultInfillGenerator::DefaultInfillGenerator(orchestrator_handle *orch) : PluginPipeline(orch) {}
 
-void DefaultInfillGenerator::setup_run_impl(const plugin_run_context *run_ctx) const
+// Discover one object's groups and report their borrowed assignments before setup returns.
+static void discover_object(PluginCall call, const run_ctx_generate_infill &record,
+                            DefaultInfillObjectWork &cache, PluginCallProgress &progress);
+
+static void discover_object(PluginCall call, const run_ctx_generate_infill &record,
+                            DefaultInfillObjectWork &work_cache, PluginCallProgress &progress)
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_generate_infill *ctx = plugin_ctx_as_generate_infill(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->object == nullptr)
-        return;
+    call.throw_if_cancelled();
+    const run_ctx_generate_infill *ctx = &record;
 
     const Slic3r::Print &print = *reinterpret_cast<const Slic3r::Print *>(ctx->print);
     const Slic3r::PrintObject &object = *reinterpret_cast<const Slic3r::PrintObject *>(ctx->object);
 
     // Discovery pass. Surfaces of one region island are grouped by their full
     // raw parameters, so a group is exactly the set of surfaces that one
-    // pattern initialization must cover. The groups are kept for run().
-    std::shared_ptr<DefaultInfillObjectWorkCache> cache = std::make_shared<DefaultInfillObjectWorkCache>();
+    // pattern initialization must cover. The groups are kept for pipeline_run().
+    DefaultInfillObjectWork *cache = &work_cache;
     uint32_t surface_count = 0;
     for (const Slic3r::Layer &layer : object.layers()) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         for (const Slic3r::LayerSliceIsland &island : layer.islands()) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             for (const Slic3r::LayerRegionIsland &region_island : island.regions_islands()) {
-                throw_if_cancelled(run_ctx);
+                call.throw_if_cancelled();
                 const Slic3r::LayerRegion *region = primary_region(region_island);
                 if (region == nullptr)
                     continue;
 
                 std::map<std::string, size_t> group_index_by_key;
                 for (const Slic3r::Surface &surface : region_island.fill_surfaces()) {
-                    throw_if_cancelled(run_ctx);
+                    call.throw_if_cancelled();
                     if (!surface_needs_infill(surface))
                         continue;
 
                     SurfaceInfillRecipe recipe =
-                        make_surface_recipe(*ctx, print, object, layer, island, region_island, *region, surface, run_ctx);
+                        make_surface_recipe(*ctx, print, object, layer, island, region_island, *region, surface, call);
                     if (recipe.raw.pattern_id == INFILL_PATTERN_RUNTIME_ID_INVALID || recipe.raw.density <= 0.f)
                         continue;
 
@@ -867,11 +875,9 @@ void DefaultInfillGenerator::setup_run_impl(const plugin_run_context *run_ctx) c
         }
     }
 
-    progress().add_max(surface_count);
+    progress.add_max(surface_count);
 
-    // Report the groups per pattern plugin. The host copies everything, but
-    // the params pointers must stay valid until run() for this object, which is
-    // guaranteed by storing the cache in m_object_caches.
+    // Report the groups per pattern; the host copies the borrowed arrays.
     if (ctx->report_pattern_assignments != nullptr) {
         std::map<infill_pattern_runtime_id, std::vector<raw_infill_pattern_assignment>> assignments_by_pattern;
         std::vector<std::vector<const surface_handle *>> surface_lists;
@@ -896,73 +902,72 @@ void DefaultInfillGenerator::setup_run_impl(const plugin_run_context *run_ctx) c
              assignments_by_pattern) {
             if (entry.second.empty())
                 continue;
-            ctx->report_pattern_assignments(ctx, entry.first, entry.second.data(), uint32_t(entry.second.size()));
+            if (!ctx->report_pattern_assignments(ctx, entry.first, entry.second.data(), uint32_t(entry.second.size()))) {
+                call.throw_if_cancelled();
+                throw std::runtime_error("Infill discovery assignments were refused.");
+            }
         }
     }
-
-    m_object_caches[&object] = std::move(cache);
 }
 
-void DefaultInfillGenerator::run_impl(const plugin_run_context *run_ctx) const
+std::unique_ptr<DefaultInfillSession> DefaultInfillGenerator::pipeline_setup(
+    PluginCall call, pipeline_infill_payload &payload) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_generate_infill *ctx = plugin_ctx_as_generate_infill(run_ctx);
-    assert(ctx != nullptr);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->object == nullptr ||
-        ctx->generate_pattern == nullptr || ctx->append_region_island_extrusion == nullptr) {
-        return;
-    }
+    auto session = std::make_unique<DefaultInfillSession>(call);
+    session->progress.set_phase_format(PluginCallProgress::DefaultPhase, "Generating infill: %u / %u surfaces");
+    session->objects.resize(payload.count);
+    for (uint32_t index = 0; index < payload.count; ++index)
+        discover_object(call, payload.objects[index], session->objects[index], session->progress);
+    return session;
+}
 
-    const Slic3r::Print &print = *reinterpret_cast<const Slic3r::Print *>(ctx->print);
-    const Slic3r::PrintObject &object = *reinterpret_cast<const Slic3r::PrintObject *>(ctx->object);
-
-    const std::map<const Slic3r::PrintObject *, std::shared_ptr<DefaultInfillObjectWorkCache>>::iterator cached =
-        m_object_caches.find(&object);
-    if (cached != m_object_caches.end() && cached->second) {
-        for (const DefaultInfillWorkGroup &group : cached->second->groups) {
-            for (const DefaultInfillSurfaceWork &work : group.surfaces) {
-                throw_if_cancelled(run_ctx);
-                generate_surface_from_recipe(*ctx, *group.layer, *group.island, *group.region_island, *group.region,
-                                             *work.surface, group.pattern_id, group.params, work.no_overlap_areas,
-                                             work.area_to_fill_mm2, run_ctx);
-                progress().increment();
-            }
-        }
-        // The recipes are no longer needed once the object has been filled.
-        m_object_caches.erase(cached);
-        return;
-    }
-
-    // Defensive fallback for a generator run without a prior discovery pass:
-    // rebuild each recipe on the fly.
-    for (const Slic3r::Layer &layer : object.layers()) {
-        throw_if_cancelled(run_ctx);
-        for (const Slic3r::LayerSliceIsland &island : layer.islands()) {
-            throw_if_cancelled(run_ctx);
-            for (const Slic3r::LayerRegionIsland &region_island : island.regions_islands()) {
-                throw_if_cancelled(run_ctx);
-                const Slic3r::LayerRegion *region = primary_region(region_island);
-                if (region == nullptr)
-                    continue;
-
-                for (const Slic3r::Surface &surface : region_island.fill_surfaces()) {
-                    throw_if_cancelled(run_ctx);
-                    if (!surface_needs_infill(surface))
-                        continue;
-
-                    SurfaceInfillRecipe recipe =
-                        make_surface_recipe(*ctx, print, object, layer, island, region_island, *region, surface, run_ctx);
-                    progress().increment();
-                    if (recipe.raw.pattern_id == INFILL_PATTERN_RUNTIME_ID_INVALID || recipe.raw.density <= 0.f)
-                        continue;
-
-                    generate_surface_from_recipe(*ctx, layer, island, region_island, *region, surface,
-                                                 recipe.raw.pattern_id, recipe.raw, recipe.no_overlap_areas,
-                                                 recipe.area_to_fill_mm2, run_ctx);
+void DefaultInfillGenerator::pipeline_run(PluginCall call, pipeline_infill_payload &payload,
+                                         DefaultInfillSession &session) const
+{
+    struct IslandWork {
+        PluginCall call;
+        PluginCallProgress &progress;
+        const DefaultInfillWorkGroup *begin;
+        const DefaultInfillWorkGroup *end;
+    };
+    for (uint32_t index = 0; index < payload.count; ++index) {
+        const run_ctx_generate_infill &record = payload.objects[index];
+        const std::vector<DefaultInfillWorkGroup> &groups = session.objects[index].groups;
+        for (size_t begin = 0; begin < groups.size();) {
+            call.throw_if_cancelled();
+            const Slic3r::LayerSliceIsland *island = groups[begin].island;
+            size_t end = begin + 1;
+            while (end < groups.size() && groups[end].island == island)
+                ++end;
+            IslandWork work{call, session.progress, groups.data() + begin, groups.data() + end};
+            const auto generate = [](void *user, const run_ctx_generate_infill *ctx) noexcept -> int32_t {
+                const IslandWork &work = *static_cast<const IslandWork *>(user);
+                try {
+                    for (const DefaultInfillWorkGroup *group = work.begin; group != work.end; ++group)
+                        for (const DefaultInfillSurfaceWork &surface : group->surfaces) {
+                            generate_surface_from_recipe(*ctx, *group->layer, *group->island,
+                                *group->region_island, *group->region, *surface.surface, group->pattern_id,
+                                group->params, surface.no_overlap_areas, surface.area_to_fill_mm2, work.call);
+                            work.progress.increment();
+                        }
+                    return 1;
+                } catch (const PluginCancelled &) {
+                } catch (const std::exception &error) {
+                    work.call.error(error.what());
+                } catch (...) {
+                    work.call.error("Infill island generation threw an unknown exception.");
                 }
+                return 0;
+            };
+            if (!record.run_island(&record, call.context(), reinterpret_cast<const layer_island_handle *>(island),
+                                   &work, generate)) {
+                call.throw_if_cancelled();
+                throw std::runtime_error("Infill island emission was refused.");
             }
+            begin = end;
         }
     }
+    session.progress.finish_run();
 }
 
 void register_default_infill_generator_plugin(orchestrator_handle *orch)

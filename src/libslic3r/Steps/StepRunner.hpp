@@ -74,6 +74,7 @@ Representative direct calls (branches are not a timeline):
 
     run_pipeline_plugin()
         |-- setup() [skip if stopped; NULL means no session]
+        |-- after_setup() [optional host preparation for an opened session]
         |-- note_pipeline_run() [count only a run callback that is about to be invoked]
         |-- run() [only with a session and no stop]
         |-- finalize() [once per returned session; cancellation, local failure, then external stop]
@@ -302,13 +303,16 @@ inline void run_single_run_plugin(Orchestrator &orchestrator, Print &print, slic
 // Borrow this Print's run context, table and payload for one synchronous
 // execution. Release execution storage after finalizing a returned session.
 // When supplied, first_error opts into the same RunContext arbitration as the services.
+// After setup opens a session, after_setup may prepare host resources; false
+// means a local failure already diagnosed by the host or a called service.
 // On success or a null session without a stop, run the optional host callable
 // before completing progress. Propagate cancellation or failure instead.
 // Throw std::logic_error if the Print has no bound run context.
 inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicing_step_t step,
                                 Plugin &plugin, const raw_pipeline_interface &table, void *payload,
                                 const std::function<void()> &after_run = {},
-                                std::atomic_bool *first_error = nullptr)
+                                std::atomic_bool *first_error = nullptr,
+                                const std::function<bool(const PluginExecution &)> &after_setup = {})
 {
     Orchestrator::RunContext *context = orchestrator.find_run_context(&print);
     if (context == nullptr)
@@ -330,11 +334,25 @@ inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicin
             }
         }
         raw_pipeline_status failure = RAW_PIPELINE_SETUP_FAILED;
-        if (session != nullptr && !execution.stopped()) {
+        bool preparation_failed = false;
+        if (session != nullptr && !execution.stopped() && after_setup) {
+            phase = "after_setup";
+            try {
+                preparation_failed = !after_setup(execution);
+            } catch (const CanceledException &) {
+                // The Print's cancellation already determines the outcome.
+            } catch (...) {
+                preparation_failed = true;
+                if (!execution.stopped())
+                    contain_callback_failure(orchestrator, step, &print);
+            }
+        }
+        if (session != nullptr && !preparation_failed && !execution.stopped()) {
             phase = "run";
             failure = RAW_PIPELINE_RUN_FAILED;
             try {
                 plugin.note_pipeline_run();
+                execution.set_pipeline_running(true);
                 if (table.run(table.header.ctx, execution.handle(), payload, session) != 0 &&
                     !execution.failed())
                     plugin_call_report_error(execution.handle(), "Pipeline run failed without a diagnostic.");
@@ -342,18 +360,19 @@ inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicin
                 if (!execution.failed())
                     plugin_call_report_error(execution.handle(), "Pipeline run threw an exception.");
             }
+            execution.set_pipeline_running(false);
         }
         // Print cancellation wins over a local failure, which wins over an
         // external stop. If already stopped, keep the setup or run phase and the
         // cause recorded then; only an execution not yet stopped can fail during finalize.
         cancelled = print.canceled();
         failed = execution.failed();
-        stopped = cancelled || failed || execution.stopped();
+        stopped = cancelled || failed || preparation_failed || execution.stopped();
         if (stopped && !cancelled && !failed)
             cause = context->plugin_stop_cause();
         if (session != nullptr) {
             const raw_pipeline_status status = cancelled ? RAW_PIPELINE_CANCELLED :
-                failed ? failure : stopped ? RAW_PIPELINE_CANCELLED : RAW_PIPELINE_SUCCESS;
+                (failed || preparation_failed) ? failure : stopped ? RAW_PIPELINE_CANCELLED : RAW_PIPELINE_SUCCESS;
             try {
                 table.finalize(table.header.ctx, execution.handle(), payload, session, status);
             } catch (...) {

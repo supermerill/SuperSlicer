@@ -26,6 +26,7 @@
 
 #include <stdexcept>
 #include <cstddef>
+#include <string>
 
 #ifdef SLIC3R_TEST_PLUGIN_LEGACY_ABI
 // Deliberately retain the old signature without including its new declaration.
@@ -44,6 +45,12 @@ extern "C" SLIC3R_PLUGIN_API uint32_t slic3r_plugin_abi_version(void) { return 5
 #else
 #include "libslic3r/Api/plugin/c/slic3r_plugin.h"
 #ifdef SLIC3R_TEST_CONTRACT_VERSION
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
+#if SLIC3R_TEST_CONTRACT_VERSION == 1
+#undef SLIC3R_PLUGIN_API_STEP_INFILL_MINOR
+#define SLIC3R_PLUGIN_API_STEP_INFILL_MINOR 0u
+#endif
 // Set the guard directly to publish this library's selected contract version
 // without including the shared payload header.
 #define SLIC3R_PLUGIN_CONTRACT_FIXTURE_SHARED(F) F("fixture.shared", SLIC3R_TEST_CONTRACT_VERSION)
@@ -203,6 +210,44 @@ private:
     void run_impl(const plugin_run_context *) const override {}
     bool m_invalid;
 };
+}
+#endif
+
+#ifdef SLIC3R_TEST_CONTRACT_VERSION
+// Register a typed infill provider at the supplied package root after the loader has returned.
+// The host copies the id and table pointers. No callbacks execute slicing.
+extern "C" SLIC3R_PLUGIN_API void register_deferred_infill_fixture(
+    orchestrator_handle *host, const char *root, const char *id);
+
+extern "C" SLIC3R_PLUGIN_API void register_deferred_infill_fixture(
+    orchestrator_handle *host, const char *root, const char *id)
+{
+    static const std::string provider_id(id);
+    static const raw_plugin_descriptor descriptor = [] {
+        raw_plugin_descriptor result{};
+        result.struct_size = sizeof(result);
+        result.step = STEP_INFILL;
+        result.id = provider_id.c_str();
+        return result;
+    }();
+    static const raw_pipeline_interface pipeline{
+        {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+         SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, nullptr},
+        [](void *, const plugin_call_context *, void *) -> void * { return nullptr; },
+        [](void *, const plugin_call_context *, void *, void *) -> int32_t { return 0; },
+        [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
+    static const plugin_vtable vtable = [] {
+        plugin_vtable table{};
+        table.struct_size = sizeof(table);
+        table.api_version = {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR};
+        table.get_plugin_data = [](void *ctx) -> const raw_plugin_descriptor * {
+            return static_cast<const raw_plugin_descriptor *>(ctx);
+        };
+        table.initialize = [](void *, storage_handle *) -> int32_t { return PLUGIN_ERROR_OK; };
+        table.get_interface = [](void *, const char *) -> const raw_interface_header * { return &pipeline.header; };
+        return table;
+    }();
+    orchestrator_register_plugin_from_package(host, {const_cast<raw_plugin_descriptor *>(&descriptor), &vtable}, root);
 }
 #endif
 

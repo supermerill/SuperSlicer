@@ -169,7 +169,7 @@ const char *InfillPatternService::pattern_plugin_id(infill_pattern_runtime_id pa
 }
 
 void InfillPatternService::initialize_pattern(infill_pattern_runtime_id pattern_id,
-                                             const run_ctx_infill_pattern_init &payload)
+                                             const run_ctx_infill_pattern_init &payload, bool *prepare_failed)
 {
     const std::map<infill_pattern_runtime_id, Pattern>::iterator found = m_patterns.find(pattern_id);
     if (found == m_patterns.end())
@@ -190,7 +190,13 @@ void InfillPatternService::initialize_pattern(infill_pattern_runtime_id pattern_
             plugin_call_report_error(pattern.execution->handle(), "Infill pattern prepare threw an exception.");
         }
     }
-    check_result(m_orchestrator, m_print, *pattern.plugin, *pattern.execution, result, "initialize_object");
+    try {
+        check_result(m_orchestrator, m_print, *pattern.plugin, *pattern.execution, result, "initialize_object");
+    } catch (...) {
+        if (prepare_failed != nullptr)
+            *prepare_failed = pattern.execution->failed();
+        throw;
+    }
     pattern.prepared = true;
 }
 

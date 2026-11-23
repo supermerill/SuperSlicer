@@ -30,6 +30,10 @@ public:
     const Print &print() const noexcept { return *m_context.print; }
     // Return the step for which this call was created.
     slicing_step_t step() const noexcept { return m_context.step; }
+    // Whether the pipeline runner is inside its run callback.
+    bool pipeline_running() const noexcept { return m_pipeline_running; }
+    // Set the run phase at the callback boundary, with no workers active.
+    void set_pipeline_running(bool running) noexcept { m_pipeline_running = running; }
     // Test whether this plugin execution reported an error.
     bool failed() const noexcept;
     // Test local failure, Print cancellation and stop requests on the borrowed run.
@@ -53,6 +57,8 @@ private:
     Orchestrator::RunContext &m_run_context;
     mutable std::atomic_bool m_failed {false};
     // Borrowed host state passed to the orchestrator callbacks; execution_error points at m_failed.
+    // True only while the pipeline runner is inside its run callback.
+    bool m_pipeline_running = false;
     mutable plugin_host_context m_context;
     mutable PluginStorage m_storage;
     mutable std::mutex m_progress_mutex;

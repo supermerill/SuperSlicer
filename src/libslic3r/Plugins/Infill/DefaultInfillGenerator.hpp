@@ -6,17 +6,15 @@
 #ifndef plugins_infill_defaultinfillgenerator_hpp_
 #define plugins_infill_defaultinfillgenerator_hpp_
 
-#include <map>
 #include <memory>
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
-
-namespace Slic3r { class PrintObject; }
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 
 namespace slic3r_api { namespace Infill { namespace DefaultInfillGeneratorPlugin {
 
-// Recipes discovered by setup_run() for one object, reused by run().
-struct DefaultInfillObjectWorkCache;
+// Recipes and progress owned by one pipeline execution.
+struct DefaultInfillSession;
 
 // Baseline STEP_INFILL plugin.
 //
@@ -26,17 +24,18 @@ struct DefaultInfillObjectWorkCache;
 // resulting extrusion tree. The host still owns plugin selection and data-tree
 // mutation through callbacks exposed in run_ctx_generate_infill.
 //
-// setup_run() performs a discovery pass per object: it resolves every fill
+// Pipeline setup performs a discovery pass per object: it resolves every fill
 // surface recipe, groups surfaces that share one recipe and reports the groups
-// so the host can initialize the used pattern plugins. run() generates from
-// that cache instead of recomputing the recipes.
-class DefaultInfillGenerator : public PluginBase
+// so the host can prepare the used patterns. Pipeline run replays the recipes
+// in order, asking the host to open one island at a time.
+class DefaultInfillGenerator : public PluginPipeline<pipeline_infill_payload, DefaultInfillSession>
 {
 public:
     static DefaultInfillGenerator &instance(orchestrator_handle *orch);
 
 private:
-    DefaultInfillGenerator(orchestrator_handle *orch) : PluginBase(orch) {}
+    // Register one immutable provider that creates a session for each Print.
+    DefaultInfillGenerator(orchestrator_handle *orch);
 
     const char *id_impl() const noexcept override;
     const char *name_impl() const noexcept override;
@@ -47,12 +46,10 @@ private:
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *storage) const override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
-
-    // Recipes discovered during setup_run() and reused by run().
-    mutable std::map<const Slic3r::PrintObject *, std::shared_ptr<DefaultInfillObjectWorkCache>> m_object_caches;
+    // Discover recipes in object order and report the borrowed assignments.
+    std::unique_ptr<DefaultInfillSession> pipeline_setup(PluginCall call, pipeline_infill_payload &payload) const override;
+    // Emit each island in discovery order and count completed surfaces.
+    void pipeline_run(PluginCall call, pipeline_infill_payload &payload, DefaultInfillSession &session) const override;
 };
 
 void register_default_infill_generator_plugin(orchestrator_handle *orch);

@@ -68,8 +68,9 @@ public:
     const char *pattern_plugin_id(infill_pattern_runtime_id pattern_id) const noexcept;
 
     // Prepare one pattern for subsequent generation. Ignore unknown ids.
+    // When requested, record a failure of this pattern before propagating the stop.
     void initialize_pattern(infill_pattern_runtime_id pattern_id,
-                            const run_ctx_infill_pattern_init &payload);
+                            const run_ctx_infill_pattern_init &payload, bool *prepare_failed = nullptr);
 
     // Invoke the selected pattern on one surface. Returns
     // 0 without generating anything for an unknown id or a refused pattern,

@@ -75,6 +75,7 @@ Representative direct calls (branches are not a timeline):
 #include <dlfcn.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <iterator>
@@ -361,7 +362,13 @@ Read the package table before registration. Its length is not a compatibility
 version: newer SDKs can append unused entries. Keep allocation failures and
 inconsistent exports as package diagnostics rather than aborting startup.
 */
-bool read_plugin_api_versions(PluginAbiVersionFn version_fn, std::string &error_message)
+// Validate the DLL's table and retain only versions declared by both the manifest and the DLL.
+// Update the caller's copy of the manifest after validation; report invalid exports before registration.
+bool read_plugin_api_versions(PluginAbiVersionFn version_fn, std::vector<PluginApiRequirement> &declared_abi,
+                              std::string &error_message);
+
+bool read_plugin_api_versions(PluginAbiVersionFn version_fn, std::vector<PluginApiRequirement> &declared_abi,
+                              std::string &error_message)
 {
     try {
         const int32_t count = version_fn(nullptr);
@@ -376,7 +383,21 @@ bool read_plugin_api_versions(PluginAbiVersionFn version_fn, std::string &error_
         }
         const PluginApiCompatibility compatibility = validate_plugin_api_table(versions);
         error_message = compatibility.message();
-        return compatibility.compatible();
+        if (!compatibility.compatible())
+            return false;
+        const auto &host = host_plugin_api_contracts();
+        for (PluginApiRequirement &requirement : declared_abi) {
+            const auto slot = std::find_if(host.begin(), host.end(), [&](const PluginApiRequirement &entry) {
+                return entry.header == requirement.header;
+            });
+            const size_t index = size_t(slot - host.begin());
+            if (slot == host.end() || index >= versions.size() ||
+                versions[index].major != requirement.version.major)
+                requirement.version = {};
+            else
+                requirement.version.minor = (std::min)(requirement.version.minor, versions[index].minor);
+        }
+        return true;
     } catch (const std::bad_alloc &) {
         error_message = "Unable to allocate the library's API header version table.";
     } catch (const std::length_error &) {
@@ -470,7 +491,8 @@ void load_plugin_library(const boost::filesystem::path &plugin_path,
 
     PluginAbiVersionFn abi_version_fn = reinterpret_cast<PluginAbiVersionFn>(abi_farproc);
     std::string api_version_error;
-    if (!read_plugin_api_versions(abi_version_fn, api_version_error)) {
+    std::vector<PluginApiRequirement> declared_abi = metadata.abi;
+    if (!read_plugin_api_versions(abi_version_fn, declared_abi, api_version_error)) {
         PluginPackageLoadIssue issue;
         issue.code = PluginPackageLoadErrorCode::ApiHeaderVersionMismatch;
         issue.detail = std::move(api_version_error);
@@ -505,7 +527,7 @@ void load_plugin_library(const boost::filesystem::path &plugin_path,
     RegisterPluginFn register_plugin_fn = reinterpret_cast<RegisterPluginFn>(farproc);
     try {
         Orchestrator::PluginRegistrationScope registration_scope(
-            host.plugin_registration_scope(package_root.string(), true));
+            host.plugin_registration_scope(package_root.string(), true, &declared_abi));
         register_plugin_fn(orchestrator);
     } catch (const std::exception &error) {
         PluginPackageLoadIssue issue;
@@ -556,7 +578,8 @@ void load_plugin_library(const boost::filesystem::path &plugin_path,
 
     PluginAbiVersionFn abi_version_fn = reinterpret_cast<PluginAbiVersionFn>(abi_symbol);
     std::string api_version_error;
-    if (!read_plugin_api_versions(abi_version_fn, api_version_error)) {
+    std::vector<PluginApiRequirement> declared_abi = metadata.abi;
+    if (!read_plugin_api_versions(abi_version_fn, declared_abi, api_version_error)) {
         PluginPackageLoadIssue issue;
         issue.code = PluginPackageLoadErrorCode::ApiHeaderVersionMismatch;
         issue.detail = std::move(api_version_error);
@@ -594,7 +617,7 @@ void load_plugin_library(const boost::filesystem::path &plugin_path,
     RegisterPluginFn register_plugin_fn = reinterpret_cast<RegisterPluginFn>(symbol);
     try {
         Orchestrator::PluginRegistrationScope registration_scope(
-            host.plugin_registration_scope(package_root.string(), true));
+            host.plugin_registration_scope(package_root.string(), true, &declared_abi));
         register_plugin_fn(orchestrator);
     } catch (const std::exception &error) {
         PluginPackageLoadIssue issue;

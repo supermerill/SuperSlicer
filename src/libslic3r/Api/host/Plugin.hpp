@@ -13,6 +13,7 @@
 
 #include "libslic3r/Api/plugin/c/slic3r_plugin.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_types.h"
+#include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 
 /*
 Plugin copies a validated C function table and its metadata for the slicer application.
@@ -83,7 +84,11 @@ protected:
     const raw_infill_surface_recipe_modifier_interface *m_infill_recipe_modifier_interface = nullptr;
     const raw_infill_pattern_interface *m_infill_pattern_interface = nullptr;
     const char *m_interface_error = nullptr;
+    // The ABI that the source declared, retained beyond registration.
+    std::vector<PluginApiRequirement> m_declared_abi;
 
+    // Check whether this provider declared at least the required payload version.
+    bool declares_payload(const char *header, uint32_t major, uint32_t minor) const noexcept;
     // Cache a perimeter module table or return the reason it cannot be used.
     const char *validate_perimeter_module_interface() noexcept;
     // Cache the recipe modifier table or return the reason it cannot be used.
@@ -123,7 +128,8 @@ public:
     // Invalid table or descriptor fields and allocation failures throw before registration.
     Plugin(plugin_instance c_api,
            std::string default_translation_domain,
-           std::string package_root);
+           std::string package_root,
+           const std::vector<PluginApiRequirement> &declared_abi = host_plugin_api_contracts());
 
     const std::string& get_id() const noexcept { return m_id; }
     const std::string& get_translation_domain() const noexcept { return m_translation_domain; }

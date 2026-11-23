@@ -5,6 +5,8 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 #include "perimeter_test_helpers.hpp"
@@ -13,6 +15,7 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_data_tree.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/InfillRecipeModifier.hpp"
@@ -31,7 +34,7 @@ Infill pattern discovery and initialization
 ===========================================
 
 The default STEP_INFILL generator performs a discovery pass during its
-setup_run() phase: it resolves every fill surface recipe, groups the surfaces
+pipeline setup: it resolves every fill surface recipe, groups the surfaces
 that share one recipe and reports the groups through
 run_ctx_generate_infill::report_pattern_assignments(). The host turns that into
 one run_ctx_infill_pattern_init payload per pattern plugin.
@@ -396,13 +399,6 @@ TEST_CASE("STEP_INFILL discovery groups surfaces and replays them from the cache
     REQUIRE(generator != nullptr);
 
     DiscoveryRecorder recorder;
-    plugin_host_context host;
-    host.orchestrator = &orchestrator;
-    host.print = &prepared.print;
-    host.plugin = generator;
-    host.step = STEP_INFILL;
-    plugin_run_context run_ctx = orchestrator.prepare_plugin_run_context(STEP_INFILL, generator, &host);
-
     run_ctx_generate_infill payload = {};
     payload.print = reinterpret_cast<const print_handle *>(&prepared.print);
     payload.object = reinterpret_cast<const object_handle *>(&prepared.print.object(0));
@@ -413,31 +409,310 @@ TEST_CASE("STEP_INFILL discovery groups surfaces and replays them from the cache
     payload.modify_surface_recipe = &record_modify_surface_recipe;
     payload.append_region_island_extrusion = &record_append_region_island_extrusion;
     payload.report_pattern_assignments = &record_report;
-    run_ctx.data = &payload;
+    payload.run_island = [](const run_ctx_generate_infill *object, const plugin_call_context *,
+                            const layer_island_handle *, void *user, infill_generate_island_fn body) {
+        return body(user, object);
+    };
+    pipeline_infill_payload batch{1, &payload};
+    const auto *table = generator->pipeline_interface();
+    REQUIRE(table != nullptr);
+    CHECK_FALSE(generator->has_legacy_lifecycle());
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, prepared.print);
+    size_t discovered_surfaces = 0;
+    for (int execution = 0; execution < 2; ++execution) {
+        recorder = DiscoveryRecorder{};
+        bool discovered = false;
+        Steps::Detail::run_pipeline_plugin(orchestrator, prepared.print, STEP_INFILL, *generator, *table, &batch,
+            {}, nullptr, [&](const PluginExecution &) {
+                discovered = true;
+                CHECK_FALSE(recorder.invalid_assignment);
+                CHECK(recorder.report_calls > 0);
+                CHECK(recorder.reported_groups > 0);
+                CHECK(recorder.reported_surfaces > 0);
+                CHECK(recorder.reported_pattern_id == k_gyroid_runtime_id);
+                CHECK(recorder.generate_calls == 0);
+                return true;
+            });
+        CHECK(discovered);
+        if (execution == 0)
+            discovered_surfaces = recorder.reported_surfaces;
+        CHECK(recorder.generate_calls == discovered_surfaces);
+        CHECK(recorder.all_reported_params_used);
+        CHECK(recorder.append_calls == 0);
+    }
+}
 
-    generator->setup(run_ctx, 1);
-    generator->setup_run(run_ctx);
+// The same activation path that caches the typed table rejects legacy-only generators.
+TEST_CASE("STEP_INFILL admission requires a pipeline table", "[plugins][infill][abi]")
+{
+    class InfillAdmissionProbe final : public slic3r_api::PluginBase {
+    public:
+        // Borrow a valid table from Default without running its callbacks.
+        InfillAdmissionProbe(orchestrator_handle *host, const raw_pipeline_interface &table) : PluginBase(host), table(table) {}
+        bool publishes = false;
+    private:
+        // Expose the pipeline only when the test enables it.
+        plugin_get_interface_fn get_interface_impl() const noexcept override {
+            return [](void *ctx, const char *id) -> const raw_interface_header * {
+                const auto &probe = *static_cast<const InfillAdmissionProbe *>(static_cast<const PluginBase *>(ctx));
+                return probe.publishes && std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID ? &probe.table.header : nullptr;
+            };
+        }
+        const char *id_impl() const noexcept override { return "test.infill.legacy_generator"; }
+        slicing_step_t step_impl() const noexcept override { return STEP_INFILL; }
+        const char *const *dependencies_impl() const noexcept override { return nullptr; }
+        int32_t priority_impl() const noexcept override { return 0; }
+        void run_impl(const plugin_run_context *) const override {}
+        const raw_pipeline_interface &table;
+    };
+    struct VersionAccess : Plugin {
+        // Repair the package declaration after observing the refusal.
+        static void repair(Plugin &plugin) {
+            (plugin.*(&VersionAccess::m_declared_abi)).front().version.minor = 1;
+        }
+    };
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    const auto *table = host.get_plugin("infill.generator.default")->pipeline_interface();
+    REQUIRE(table != nullptr);
+    static InfillAdmissionProbe probe(host.handle(), *table);
+    constexpr const char *id = "test.infill.legacy_generator";
+    {
+        const std::vector<PluginApiRequirement> abi{{"steps/slic3r_step_infill.h", {2, 0}}};
+        const auto registration = host.plugin_registration_scope({}, false, &abi);
+        REQUIRE(host.register_plugin(probe.c_instance()));
+    }
+    Plugin *plugin = host.get_plugin(id);
+    REQUIRE(plugin != nullptr);
+    const ScopeGuard cleanup([&] {
+        probe.publishes = true;
+        VersionAccess::repair(*plugin);
+        if (host.blocked_plugin_activations().count(id) != 0)
+            host.set_plugin_active(id, true);
+        host.set_plugin_active(id, false);
+    });
+    REQUIRE_FALSE(host.set_plugin_active(id, true));
+    CHECK_THAT(host.blocked_plugin_activations().at(id), Catch::Contains("slic3r.pipeline is missing"));
+    CHECK(plugin->pipeline_interface() == nullptr);
+    CHECK_FALSE(host.is_plugin_active(plugin));
+    probe.publishes = true;
+    REQUIRE_FALSE(host.set_plugin_active(id, true));
+    CHECK_THAT(host.blocked_plugin_activations().at(id), Catch::Contains("steps/slic3r_step_infill.h 2.1"));
+    CHECK(plugin->pipeline_interface() == nullptr);
+    CHECK_FALSE(host.is_plugin_active(plugin));
+    VersionAccess::repair(*plugin);
+    REQUIRE(host.set_plugin_active(id, true));
+    CHECK(plugin->pipeline_interface() == table);
+    REQUIRE(host.set_plugin_active(id, false));
+    CHECK_FALSE(host.is_plugin_active(plugin));
+    CHECK(host.blocked_plugin_activations().count(id) == 0);
+    CHECK(host.plugin_package_load_report(id) == nullptr);
+}
 
-    // Discovery must report at least one complete group for the used pattern.
-    CHECK_FALSE(recorder.invalid_assignment);
-    CHECK(recorder.report_calls > 0);
-    CHECK(recorder.reported_groups > 0);
-    CHECK(recorder.reported_surfaces > 0);
-    CHECK(recorder.reported_pattern_id == k_gyroid_runtime_id);
+// Drive the host's phases with a C pipeline table, using actual Print islands.
+TEST_CASE("STEP_INFILL restricts publication to the active island and discovery reports to setup",
+          "[plugins][infill][pipeline-v2]")
+{
+    using namespace Test::ProbePatternPlugin;
+    const int mode = GENERATE(0, 1, 2, 3);
+    CAPTURE(mode);
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    PreparedPerimeterPrint prepared;
+    prepare_cube_print(prepared, gyroid_test_config());
+    ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER,
+                               "infill.generator.default", probe_pattern_id});
+    Orchestrator &host = Orchestrator::instance();
+    Steps::StepGeneratePerimeter::clear(prepared.print);
+    Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, host, prepared.print);
+    Steps::StepSurfaceGeneration::clear(prepared.print);
+    Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, host, prepared.print);
+    auto &object = prepared.print.object(0);
+    auto &island = object.layer(0).islands().front();
+    auto &foreign = object.layer(1).islands().front();
+    REQUIRE_FALSE(island.regions_islands().empty());
+    REQUIRE_FALSE(foreign.regions_islands().empty());
+    struct Probe {
+        const layer_island_handle *island;
+        layer_region_island_handle *region;
+        layer_region_island_handle *foreign;
+        ExtrusionEntityCollection source;
+        bool ran = false;
+        int finalize_count = 0;
+        raw_pipeline_status status = RAW_PIPELINE_SETUP_FAILED;
+        int mode = 0;
+        Print *print = nullptr;
+        int prepared = 0;
+        int finished = 0;
+    } probe{reinterpret_cast<const layer_island_handle *>(&island),
+            reinterpret_cast<layer_region_island_handle *>(&island.regions_island(0)),
+            reinterpret_cast<layer_region_island_handle *>(&foreign.regions_island(0))};
+    probe.mode = mode;
+    probe.print = &prepared.print;
+    probe.source.append(std::make_unique<ExtrusionEntityCollection>());
+    struct TableAccess : Plugin {
+        // Replace the admitted table only while the probe runs.
+        static const raw_pipeline_interface *&table(Plugin &plugin)
+        { return plugin.*(&TableAccess::m_pipeline_interface); }
+        // Replace the admitted pattern table only while callbacks use this probe.
+        static const raw_infill_pattern_interface *&pattern(Plugin &plugin)
+        { return plugin.*(&TableAccess::m_infill_pattern_interface); }
+    };
+    auto &cached = TableAccess::table(*host.get_plugin("infill.generator.default"));
+    const auto *original = cached;
+    raw_pipeline_interface table = *original;
+    table.header.ctx = &probe;
+    table.setup = [](void *user, const plugin_call_context *call, void *payload) -> void * {
+        auto &probe = *static_cast<Probe *>(user);
+        const auto &batch = *static_cast<const pipeline_infill_payload *>(payload);
+        CHECK(batch.count == 1);
+        const auto &record = batch.objects[0];
+        CHECK(record.run_island(&record, call, probe.island, nullptr,
+            [](void *, const run_ctx_generate_infill *) -> int32_t { return 1; }) == 0);
+        CHECK(record.append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
+            reinterpret_cast<extrusion_entity_handle *>(&probe.source)) == 0);
+        CHECK(probe.source.child_count() == 1);
+        CHECK(layer_region_island_get_mutable_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL) == nullptr);
+        CHECK(layer_island_get_or_create_region_island(const_cast<layer_island_handle *>(probe.island), nullptr, 0, 0) == nullptr);
+        const auto id = record.resolve_pattern_id(&record, probe_pattern_id);
+        CHECK(id != INFILL_PATTERN_RUNTIME_ID_INVALID);
+        CHECK(record.report_pattern_assignments(&record, id, nullptr, 0) == 1);
+        if (probe.mode == 3)
+            plugin_call_report_error(call, "probe infill setup failure");
+        return user;
+    };
+    table.run = [](void *, const plugin_call_context *call, void *payload, void *state) -> int32_t {
+        auto &probe = *static_cast<Probe *>(state);
+        const auto &record = static_cast<const pipeline_infill_payload *>(payload)->objects[0];
+        const auto id = record.resolve_pattern_id(&record, probe_pattern_id);
+        raw_infill_pattern_params params{};
+        raw_infill_pattern_assignment assignment{};
+        assignment.params = &params;
+        CHECK(record.report_pattern_assignments(&record, id, &assignment, 1) == 0);
+        CHECK(assignment.params == &params);
+        CHECK(record.run_island(&record, call, probe.island, &probe,
+            [](void *user, const run_ctx_generate_infill *record) -> int32_t {
+                auto &probe = *static_cast<Probe *>(user);
+                probe.ran = true;
+                CHECK(layer_region_island_get_mutable_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL) == nullptr);
+                CHECK(layer_region_island_get_mutable_extrusion(probe.foreign, RAW_EXTRUSION_ROLE_INTERNAL_INFILL) == nullptr);
+                CHECK(layer_island_get_or_create_region_island(const_cast<layer_island_handle *>(probe.island), nullptr, 0, 0) == nullptr);
+                CHECK(record->append_region_island_extrusion(probe.foreign, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
+                    reinterpret_cast<extrusion_entity_handle *>(&probe.source)) == 0);
+                CHECK(probe.source.child_count() == 1);
+                extrusion_entity_handle *mutable_on_worker = nullptr;
+                int32_t appended_on_worker = -1;
+                std::thread worker([&] {
+                    mutable_on_worker = layer_region_island_get_mutable_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL);
+                    appended_on_worker = record->append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
+                        reinterpret_cast<extrusion_entity_handle *>(&probe.source));
+                });
+                worker.join();
+                CHECK(mutable_on_worker == nullptr);
+                CHECK(appended_on_worker == 0);
+                CHECK(probe.source.child_count() == 1);
+                return 1;
+            }) == 1);
+        CHECK(record.append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
+            reinterpret_cast<extrusion_entity_handle *>(&probe.source)) == 0);
+        return 0;
+    };
+    table.finalize = [](void *, const plugin_call_context *call, void *payload, void *state, raw_pipeline_status status) {
+        auto &probe = *static_cast<Probe *>(state);
+        ++probe.finalize_count;
+        probe.status = status;
+        const auto &record = static_cast<const pipeline_infill_payload *>(payload)->objects[0];
+        CHECK(record.run_island(&record, call, probe.island, nullptr,
+            [](void *, const run_ctx_generate_infill *) -> int32_t { return 1; }) == 0);
+    };
+    auto &cached_pattern = TableAccess::pattern(*host.get_plugin(probe_pattern_id));
+    const auto *original_pattern = cached_pattern;
+    raw_infill_pattern_interface pattern = *original_pattern;
+    pattern.header.ctx = &probe;
+    pattern.prepare = [](void *user, const plugin_call_context *, const run_ctx_infill_pattern_init *, void **out) -> int32_t {
+        auto &probe = *static_cast<Probe *>(user);
+        ++probe.prepared;
+        *out = user;
+        if (probe.mode == 2)
+            probe.print->cancel();
+        return probe.mode == 0;
+    };
+    pattern.finish = [](void *user, const plugin_call_context *, void *state) {
+        CHECK(state == user);
+        ++static_cast<Probe *>(user)->finished;
+    };
+    cached = &table;
+    cached_pattern = &pattern;
+    const ScopeGuard restore([&] { cached = original; cached_pattern = original_pattern; });
+    prepared.print.set_running_step(STEP_INFILL);
+    const ScopeGuard reset_step([&] { prepared.print.set_running_step(STEP_NONE); });
+    const auto count = [](const LayerRegionIsland &region) {
+        return region.has_extrusion(LayerRegionIsland::INFILLS) ?
+            region.extrusion(LayerRegionIsland::INFILLS).child_count() : size_t(0);
+    };
+    const size_t before = count(island.regions_island(0));
+    const size_t foreign_before = count(foreign.regions_island(0));
+    (void) host.consume_plugin_messages();
+    const auto run = [&] { Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, prepared.print); };
+    if (mode == 0)
+        REQUIRE_NOTHROW(run());
+    else if (mode == 2)
+        CHECK_THROWS_AS(run(), CanceledException);
+    else
+        CHECK_THROWS_AS(run(), Steps::Detail::PluginStopped);
+    CHECK(probe.ran == (mode == 0));
+    CHECK(probe.prepared == (mode == 3 ? 0 : 1));
+    CHECK(probe.finished == probe.prepared);
+    CHECK(probe.source.child_count() == 1);
+    CHECK(probe.finalize_count == 1);
+    CHECK(probe.status == (mode == 0 ? RAW_PIPELINE_SUCCESS : mode == 2 ? RAW_PIPELINE_CANCELLED : RAW_PIPELINE_SETUP_FAILED));
+    CHECK(count(island.regions_island(0)) == before);
+    CHECK(count(foreign.regions_island(0)) == foreign_before);
+    const auto messages = host.consume_plugin_messages();
+    CHECK(messages.size() == (mode == 1 || mode == 3 ? 1 : 0));
+    if (mode == 1 || mode == 3) {
+        REQUIRE_FALSE(messages.empty());
+        CHECK(messages.front().plugin_id == (mode == 1 ? probe_pattern_id : "infill.generator.default"));
+    }
+}
 
-    // The run phase replays the discovery result: one pattern call per reported
-    // surface, with the exact params pointer that was reported.
-    const size_t discovered_surfaces = recorder.reported_surfaces;
-    generator->run(run_ctx);
-    CHECK(recorder.generate_calls == discovered_surfaces);
-    CHECK(recorder.all_reported_params_used);
-    CHECK(recorder.append_calls == 0);
-
-    // The cache is consumed by the run. A later run falls back to rebuilding
-    // the recipes and still produces the same pattern calls.
-    recorder.generate_calls = 0;
-    generator->run(run_ctx);
-    CHECK(recorder.generate_calls == discovered_surfaces);
+// A host exception after setup finalizes the open session without starting run.
+TEST_CASE("Pipeline after_setup host failure finalizes the session", "[plugins][infill][pipeline-v2]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    Orchestrator &host = Orchestrator::instance();
+    Plugin &plugin = *host.get_plugin("infill.generator.default");
+    const Test::Plugins::ScopedPrintRun scope(host, print);
+    struct Probe {
+        bool ran = false;
+        int finalizations = 0;
+        raw_pipeline_status status = RAW_PIPELINE_SUCCESS;
+    } probe;
+    raw_pipeline_interface table = *plugin.pipeline_interface();
+    table.header.ctx = &probe;
+    table.setup = [](void *user, const plugin_call_context *, void *) { return user; };
+    table.run = [](void *, const plugin_call_context *, void *, void *state) -> int32_t {
+        static_cast<Probe *>(state)->ran = true;
+        return 0;
+    };
+    table.finalize = [](void *, const plugin_call_context *, void *, void *state, raw_pipeline_status status) {
+        auto &probe = *static_cast<Probe *>(state);
+        ++probe.finalizations;
+        probe.status = status;
+    };
+    (void) host.consume_plugin_messages();
+    CHECK_THROWS_AS(Steps::Detail::run_pipeline_plugin(host, print, STEP_INFILL, plugin, table, nullptr,
+        {}, nullptr, [](const PluginExecution &) -> bool { throw std::runtime_error("probe host preparation failure"); }),
+        Steps::Detail::PluginStopped);
+    CHECK_FALSE(probe.ran);
+    CHECK(probe.finalizations == 1);
+    CHECK(probe.status == RAW_PIPELINE_SETUP_FAILED);
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(host.plugin_stop_cause(&print).kind == Orchestrator::PluginStopCause::Kind::Host);
+    CHECK(messages.front().plugin_id == "<unknown>");
+    CHECK(messages.front().step == STEP_INFILL);
+    CHECK(messages.front().message == "probe host preparation failure");
 }
 
 // Build a test-owned gyroid-configured print, then activate only the shared partial-write pattern so the host's normal
@@ -489,7 +764,7 @@ TEST_CASE("STEP_INFILL contains a failing pattern callback", "[plugins][infill][
 }
 
 // Run the ordered chain on a test-owned Print: C observes A, unless B first fails;
-// the test captures the setup_run stop and drains diagnostics after the runner returns or throws.
+// the test captures the setup stop and drains diagnostics after the runner returns or throws.
 TEST_CASE("STEP_INFILL publishes ordered recipe edits or stops at the first failure",
           "[plugins][infill][patterns][recipe-modifier-failure]")
 {
@@ -575,7 +850,7 @@ TEST_CASE("STEP_INFILL publishes ordered recipe edits or stops at the first fail
             for (const LayerSliceIsland &island : layer.islands())
                 for (const LayerRegionIsland &group : island.regions_islands())
                     CHECK(group.extrusion_buckets().count(LayerRegionIsland::INFILLS) == 0);
-    CHECK(failure.find("STEP_INFILL stopped during setup_run of plugin 'infill.generator.default' after plugin '" +
+    CHECK(failure.find("STEP_INFILL stopped during setup of plugin 'infill.generator.default' after plugin '" +
                        std::string(k_recipe_modifier_b) + "' reported an error.") != std::string::npos);
     CHECK(orchestrator.is_plugin_cancelled());
     CHECK(std::count_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
@@ -634,7 +909,7 @@ TEST_CASE("STEP_INFILL diagnoses a recipe modifier returning zero",
     const std::vector<Orchestrator::PluginMessage> messages = orchestrator.consume_plugin_messages();
 
     CHECK(recipe_modifier_calls.empty());
-    CHECK(failure.find("STEP_INFILL stopped during setup_run of plugin 'infill.generator.default' after plugin '" +
+    CHECK(failure.find("STEP_INFILL stopped during setup of plugin 'infill.generator.default' after plugin '" +
                        std::string(k_recipe_modifier_zero_return) + "' reported an error.") != std::string::npos);
     CHECK(orchestrator.is_plugin_cancelled());
     CHECK(std::count_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
@@ -704,7 +979,7 @@ TEST_CASE("STEP_INFILL recipe modifiers observe a contained pattern failure",
     CHECK(recipe_modifier_pattern_callback_record.second_result == 0);
     CHECK(recipe_modifier_pattern_callback_record.second_output_empty);
     CHECK(recipe_modifier_pattern_callback_record.resolve_after == INFILL_PATTERN_RUNTIME_ID_INVALID);
-    CHECK(failure.find("STEP_INFILL stopped during setup_run of plugin 'infill.generator.default' after plugin '" +
+    CHECK(failure.find("STEP_INFILL stopped during setup of plugin 'infill.generator.default' after plugin '" +
                        std::string(probe_pattern_id) + "' reported an error.") != std::string::npos);
     CHECK(orchestrator.is_plugin_cancelled());
     // The contained PluginStopped adds no host message: its cause is the probe's own error.

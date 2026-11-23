@@ -658,8 +658,10 @@ public:
 
     // The dynamic library loader establishes this scope while it calls a
     // plugin's register_plugin() export. It gives catalog registration a
-    // package-relative root without exposing filesystem details through C.
-    PluginRegistrationScope plugin_registration_scope(std::string package_root, bool external_plugin);
+    // package-relative root. Retain validated declarations for deferred
+    // registrations from that root and copy them into each provider.
+    PluginRegistrationScope plugin_registration_scope(std::string package_root, bool external_plugin,
+                                                      const std::vector<PluginApiRequirement> *declared_abi = nullptr);
     // Register a package-relative catalog while a registration scope is active.
     int32_t register_translation_catalog(const char *domain, const char *locale_directory);
     // Return the registered translation catalogs by borrowed reference.
@@ -883,6 +885,7 @@ private:
         std::string package_root;
         std::string package_id;
         bool external_plugin = false;
+        std::vector<PluginApiRequirement> declared_abi;
         // Scope-local observations are attributed to every registered module member.
         std::map<std::string, uint32_t> property_contracts;
         std::set<slic3r_property_type> property_types;
@@ -925,6 +928,8 @@ private:
     std::map<std::string, std::vector<OptionDefPatch>> m_option_def_patches;
     std::vector<TranslationCatalog> m_translation_catalogs;
     std::vector<PluginRegistrationSource> m_plugin_registration_sources;
+    // Remember validated declarations by package root after the loading scope ends.
+    std::map<std::string, std::vector<PluginApiRequirement>> m_package_abi_by_root;
     std::map<std::string, PluginRegistrationSource> m_plugin_sources;
     std::map<std::string, PluginPackageLoadReport> m_plugin_package_load_reports;
     std::vector<PropertyInfo> m_custom_property_infos;

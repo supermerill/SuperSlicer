@@ -1646,7 +1646,8 @@ bool Orchestrator::register_plugin(plugin_instance plugin) {
             nullptr : &m_plugin_registration_sources.back();
         new_plugin.reset(new Plugin(plugin,
                                     source != nullptr && source->external_plugin ? std::string() : "Slic3r",
-                                    source != nullptr ? source->package_root : std::string()));
+                                    source != nullptr ? source->package_root : std::string(),
+                                    source != nullptr ? source->declared_abi : host_plugin_api_contracts()));
     } catch (const std::exception &error) {
         BOOST_LOG_TRIVIAL(error) << "Cannot register plugin: " << error.what() << std::endl;
         if (!m_plugin_registration_sources.empty() &&
@@ -1714,7 +1715,7 @@ bool Orchestrator::register_plugin(plugin_instance plugin) {
     return true;
 }
 
-// Replace any previous report and begin collecting load results for one package.
+// Replace the previous report and drop the superseded ABI for this package root.
 void Orchestrator::begin_plugin_package_load(const std::string &package_id,
                                              const std::string &package_path,
                                              bool allows_no_plugins,
@@ -1722,6 +1723,9 @@ void Orchestrator::begin_plugin_package_load(const std::string &package_id,
 {
     if (package_id.empty())
         return;
+    if (!package_path.empty())
+        m_package_abi_by_root.erase(boost::filesystem::absolute(boost::filesystem::path(package_path))
+                                        .lexically_normal().generic_string());
     PluginPackageLoadReport report;
     report.package_id = package_id;
     report.package_path = package_path;
@@ -1817,7 +1821,8 @@ Orchestrator::PluginRegistrationScope::~PluginRegistrationScope()
 
 // Record the package context until the returned scope is destroyed.
 Orchestrator::PluginRegistrationScope Orchestrator::plugin_registration_scope(std::string package_root,
-                                                                                bool external_plugin)
+                                                                                bool external_plugin,
+                                                                                const std::vector<PluginApiRequirement> *declared_abi)
 {
     PluginRegistrationSource source;
     if (!package_root.empty()) {
@@ -1827,6 +1832,17 @@ Orchestrator::PluginRegistrationScope Orchestrator::plugin_registration_scope(st
         source.package_id = boost::filesystem::path(source.package_root).filename().string();
     }
     source.external_plugin = external_plugin;
+    if (declared_abi != nullptr) {
+        source.declared_abi = *declared_abi;
+        if (external_plugin && !source.package_root.empty())
+            m_package_abi_by_root[source.package_root] = source.declared_abi;
+    } else if (!external_plugin) {
+        source.declared_abi = host_plugin_api_contracts();
+    } else {
+        const auto package = m_package_abi_by_root.find(source.package_root);
+        if (package != m_package_abi_by_root.end())
+            source.declared_abi = package->second;
+    }
     m_plugin_registration_sources.emplace_back(std::move(source));
     return PluginRegistrationScope(this);
 }

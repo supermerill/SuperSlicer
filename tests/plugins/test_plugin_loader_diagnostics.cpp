@@ -10,6 +10,7 @@
 #include <catch2/catch.hpp>
 
 #include <string>
+#include <string_view>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -91,6 +92,8 @@ TEST_CASE("Extrusion ABI loads frozen-header packages and preserves rotation dur
 }
 
 namespace {
+// Return the installed library name for this platform.
+const char *plugin_library_filename();
 // Write package identity/version files using the current ABI under the borrowed directory; directory errors propagate.
 void write_package_metadata(const boost::filesystem::path &package_root, const std::string &package_id);
 #ifdef _WIN32
@@ -121,7 +124,8 @@ TEST_CASE("Shared contracts resolve across native package activation", "[plugins
         write_package_metadata(package, id);
         {
             boost::nowide::ofstream stream((package / "version.ini").string(), std::ios::app);
-            stream << "\n[contracts]\nfixture.shared=" << (index == 0 ? 1 : 2) << "\n";
+            stream << "steps/slic3r_step_infill.h = 2." << (index == 2 ? 0 : 1)
+                   << "\n[contracts]\nfixture.shared=" << (index == 0 ? 1 : 2) << "\n";
         }
 #ifdef _WIN32
         const char *filename = "plugin.dll";
@@ -141,6 +145,48 @@ TEST_CASE("Shared contracts resolve across native package activation", "[plugins
     REQUIRE_FALSE(mismatch->issues.empty());
     CHECK(mismatch->issues.front().code == Slic3r::PluginPackageLoadErrorCode::InvalidPackage);
     CHECK(mismatch->issues.front().detail.find("manifest/runtime") != std::string::npos);
+    // Register after the native loader has closed its scopes. Either an old
+    // manifest or an old DLL export must still prevent pipeline activation.
+    struct VersionAccess : Slic3r::Plugin {
+        // Repair an isolated probe's ABI before deactivating it.
+        static void repair(Slic3r::Plugin &plugin) {
+            for (Slic3r::PluginApiRequirement &requirement : plugin.*(&VersionAccess::m_declared_abi))
+                if (requirement.header == "steps/slic3r_step_infill.h")
+                    requirement.version.minor = 1;
+        }
+    };
+    for (const char *package_id : {"fixture.contract.v1", "fixture.contract.v2", "fixture.contract.vfailed"}) {
+        CAPTURE(package_id);
+        const auto package = repository / package_id;
+        const std::string id = std::string(package_id) + ".deferred.infill";
+        const boost::dll::shared_library module(package / plugin_library_filename());
+        using RegisterDeferred = void(orchestrator_handle *, const char *, const char *);
+        auto &register_deferred = module.get<RegisterDeferred>("register_deferred_infill_fixture");
+        {
+            const auto other_scope = host.plugin_registration_scope((repository / "different-package").string(), true);
+            register_deferred(host.handle(), package.string().c_str(), id.c_str());
+        }
+        Slic3r::Plugin *plugin = host.get_plugin(id);
+        REQUIRE(plugin != nullptr);
+        const Slic3r::ScopeGuard cleanup([&] {
+            VersionAccess::repair(*plugin);
+            if (host.blocked_plugin_activations().count(id) != 0)
+                host.set_plugin_active(id, true);
+            host.set_plugin_active(id, false);
+        });
+        const bool current = std::string_view(package_id) == "fixture.contract.v2";
+        CHECK(host.set_plugin_active(id, true) == current);
+        CHECK((plugin->pipeline_interface() != nullptr) == current);
+        if (!current) {
+            REQUIRE(host.blocked_plugin_activations().count(id) == 1);
+            CHECK_THAT(host.blocked_plugin_activations().at(id), Catch::Contains("steps/slic3r_step_infill.h 2.1"));
+            VersionAccess::repair(*plugin);
+            REQUIRE(host.set_plugin_active(id, true));
+        }
+        REQUIRE(host.set_plugin_active(id, false));
+        CHECK_FALSE(host.is_plugin_active(id));
+        CHECK(host.blocked_plugin_activations().count(id) == 0);
+    }
     host.clear_active_plugins();
     REQUIRE(host.set_plugin_active("fixture.contract.v1", true));
     REQUIRE(host.set_plugin_active("fixture.contract.v2", true));

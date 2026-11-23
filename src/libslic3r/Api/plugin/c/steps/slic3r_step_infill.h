@@ -6,7 +6,7 @@
 #define slic3r_step_infill_h_
 
 #define SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR 2u
-#define SLIC3R_PLUGIN_API_STEP_INFILL_MINOR 0u
+#define SLIC3R_PLUGIN_API_STEP_INFILL_MINOR 1u
 
 #include "slic3r_step_common.h"
 
@@ -19,15 +19,15 @@ STEP_INFILL plugin interface
 ============================
 
 The host runs one selected generator over the print's fill surfaces. The
-generator resolves a recipe and applies surface modifiers during setup_run(),
-reports grouped work to the host, and calls the selected INFILL_PATTERN plugin
-during run(). The host owns pattern selection, plugin contexts and extrusion
-publication. Payload handles borrow print data for the current callback; the
-recipe modifier edits the generator-owned recipe before the pattern consumes it.
+generator receives a pipeline_infill_payload. In setup it discovers recipes
+and reports the groups to the host. The host prepares the selected patterns
+before run opens islands and publishes generated surfaces. Finalize receives
+the result of the execution and releases the generator's session.
 */
 
 /* Declare the payload tag here so C callback prototypes do not introduce distinct prototype-scope types. */
 struct run_ctx_generate_infill;
+struct plugin_call_context;
 
 /*
 Runtime id for an active INFILL_PATTERN plugin.
@@ -163,7 +163,7 @@ state by themselves.
 The callback never lets a C++ exception cross the ABI. It returns INVALID when
 the step is already stopping or when a failure is contained; an inactive id may
 still produce the documented warning and fallback. The runner observes the
-requested stop after setup_run() returns.
+requested stop when the pipeline callback returns.
 */
 // Resolve a configured pattern id to the runtime id used by the current step run.
 typedef infill_pattern_runtime_id (*infill_resolve_pattern_id_fn)(
@@ -192,7 +192,8 @@ STEP_INFILL plugins should call this instead of directly looking up pattern
 plugins. The host owns plugin selection, stale-pattern fallback, per-pattern
 typed dispatch and error reporting. output must be an empty
 mutable extrusion entity owned by the caller for the duration of the call; the
-selected pattern writes its generated paths into it. An ordinary refusal
+selected pattern writes its generated paths into it. In discovery only patterns
+without required preparation can run. An ordinary refusal
 returns 0 with output unchanged. A C++ failure returns 0 with output empty;
 except for print cancellation, the host records the exception and requests
 plugin cancellation. An already requested stop returns 0 with output empty and
@@ -215,7 +216,7 @@ typedef int32_t (*infill_generate_pattern_fn)(
 /*
 Run all active INFILL_SURFACE_RECIPE_MODIFIER plugins for one fill surface.
 
-STEP_INFILL generators should call this after creating the default
+In pipeline setup, call this after creating the default
 raw_infill_pattern_params and before calling generate_pattern(). The host calls
 the active recipe modifiers in plugin priority order. Each modifier receives the
 same mutable params, so later modifiers see changes made by earlier modifiers.
@@ -243,9 +244,10 @@ reuse or destroy extrusion after the function returns, but must not expect it to
 still contain the moved paths. The host stages children before publication; if
 staging fails, the callback returns 0, previously published destination paths
 remain unchanged, and the source may be partly consumed. The failure is
-reported and requests plugin cancellation. Null inputs or an existing plugin
-stop return 0 without publication. This callback has no print handle; the
-generator and runner handle print cancellation.
+reported and requests plugin cancellation. The host accepts only a bucket of
+the island opened by run_island on this thread. A wrong phase, wrong target,
+null input or an already observed stop returns 0 without consuming the source.
+There is no rollback of published surfaces.
 */
 // Append the source extrusion's generated children to its role bucket.
 typedef int32_t (*infill_append_region_island_extrusion_fn)(
@@ -258,9 +260,8 @@ One work group discovered by a STEP_INFILL generator for one INFILL_PATTERN
 plugin: all surfaces of one LayerRegionIsland that share the same resolved
 recipe.
 
-The generator owns this data. It stays valid from the discovery pass until the
-generator run for the same object completes; pattern plugins must copy anything
-they need beyond their prepare call.
+The host copies the generator's data on report. Patterns borrow the copy only
+for prepare and must copy what they retain.
 */
 typedef struct raw_infill_pattern_assignment {
     const layer_island_handle *layer_island;
@@ -281,7 +282,7 @@ typedef struct raw_infill_pattern_object_init {
 Per-print initialization payload delivered to an INFILL_PATTERN plugin.
 
 A generator reports its discovery result through
-run_ctx_generate_infill::report_pattern_assignments() during its setup_run()
+run_ctx_generate_infill::report_pattern_assignments() during its pipeline setup
 phase. The host aggregates the groups by pattern and calls its optional
 prepare function before any generator run. The pattern may process the objects
 in parallel; the data only describes work that the current print will generate.
@@ -304,13 +305,15 @@ plugin_ctx_as_infill_pattern_init(const plugin_run_context *ctx)
 Report the work groups one STEP_INFILL generator discovered for one pattern
 plugin in one object.
 
-Generators call this once per used pattern during their setup_run() phase. The
+Generators serialize reports in Print object order and call this once per
+used pattern for each object during pipeline setup. The
 host copies the groups into its own storage, so the arrays only need to be valid
 for the duration of the call. Unused patterns are never reported and therefore
-do not receive an initialization call. Null or invalid inputs and an existing
+do not receive an initialization call. Calls outside discovery return 0 without
+changing or consuming the inputs. Null or invalid inputs and an existing
 stop return 0 without another message. A contained C++ failure returns 0,
 records the failure and requests plugin cancellation; the runner sees the stop
-after setup_run() and before pattern initialization.
+after setup and before pattern preparation.
 */
 // Copy this object's discovered groups for one pattern into host-owned storage.
 typedef int32_t (*infill_report_pattern_assignments_fn)(
@@ -323,24 +326,31 @@ typedef int32_t (*infill_report_pattern_assignments_fn)(
 Payload for STEP_INFILL.
 
 Normal usage:
-- setup_run() phase: walk the object, build one raw_infill_pattern_params per
+- Setup: walk the object, build one raw_infill_pattern_params per
   fill surface, apply modify_surface_recipe(), group surfaces that share one
   recipe and report each group with report_pattern_assignments(). The host then
   initializes every used INFILL_PATTERN plugin once for the print;
-- run() phase: iterate the object layers, islands, region islands and fill
-  surfaces;
-- call generate_pattern() to delegate line creation to the selected
-  INFILL_PATTERN plugin;
-- call append_region_island_extrusion() to publish non-empty output.
-
-A generator may keep the recipes it discovered between setup_run() and run()
-instead of recomputing them; the reported params must stay valid until the run
-for that object completes.
+- Run: call run_island() for each island to emit. In its body, use
+  generate_pattern() and publish one surface at a time via
+  append_region_island_extrusion(). Mutable extrusion getters and creation of
+  region islands are not allowed on this Print during STEP_INFILL.
 
 host_context is an opaque pointer reserved for the host callbacks. Plugins must
 pass the original run_ctx_generate_infill pointer back to callbacks and must not
 inspect or store host_context.
 */
+/* A body borrows the object record and returns nonzero on success. */
+typedef int32_t (*infill_generate_island_fn)(void *user, const struct run_ctx_generate_infill *object);
+
+/* Open one island of this record during emission; the call must belong to the
+   same execution as the record. Call it once per island unless stopped. The
+   body runs synchronously on the caller's thread and must not throw. The host
+   restores the previous island and contains failures. Return zero on refusal,
+   failure or stop. */
+typedef int32_t (*infill_run_island_fn)(const struct run_ctx_generate_infill *object,
+                                      const struct plugin_call_context *call, const layer_island_handle *island,
+                                      void *user, infill_generate_island_fn generate);
+
 typedef struct run_ctx_generate_infill {
     const print_handle *print;
     const object_handle *object;
@@ -352,21 +362,22 @@ typedef struct run_ctx_generate_infill {
     infill_modify_surface_recipe_fn modify_surface_recipe;
     infill_append_region_island_extrusion_fn append_region_island_extrusion;
     /*
-    Discovery reporting used during setup_run(). The generator walks the object,
+    Discovery reporting used during pipeline setup. The generator walks the object,
     resolves every fill surface recipe, groups surfaces that share one recipe,
     and reports each group for its pattern plugin. The host aggregates the
     groups and initializes the used patterns before the first run.
     */
     infill_report_pattern_assignments_fn report_pattern_assignments;
+    /* Added in 2.1. Publish only inside the body for the island being opened. */
+    infill_run_island_fn run_island;
 } run_ctx_generate_infill;
 
-static inline const run_ctx_generate_infill *
-plugin_ctx_as_generate_infill(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_INFILL)
-        return NULL;
-    return (const run_ctx_generate_infill *)ctx->data;
-}
+/* Borrow count contiguous, read-only object records in Print order until
+   finalize; when count is zero, objects may be NULL. */
+typedef struct pipeline_infill_payload {
+    uint32_t count;
+    const run_ctx_generate_infill *objects;
+} pipeline_infill_payload;
 
 /*
 Payload for INFILL_PATTERN service plugins.

@@ -572,7 +572,9 @@ void orchestrator_begin_plugin_package_load(orchestrator_handle *orch, const cha
             metadata.contracts.clear();
         }
         host->begin_plugin_package_load(root.filename().string(), root.string(), false, metadata.contracts);
-        package_registration_scopes.push_back({host, package_root, host->plugin_registration_scope(root.string(), true)});
+        const std::vector<Slic3r::PluginApiRequirement> no_valid_abi;
+        package_registration_scopes.push_back({host, package_root, host->plugin_registration_scope(
+            root.string(), true, metadata.compatibility.compatible() ? &metadata.abi : &no_valid_abi)});
     } catch (...) {
     }
 }

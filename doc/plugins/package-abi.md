@@ -280,6 +280,19 @@ same payload prefix and execute one island at a time. On both paths,
 outside its current island or from another thread. It leaves the source
 and destination unchanged when it refuses the call for either reason.
 
+## Infill
+
+`steps/slic3r_step_infill.h` 2.1 adds a pipeline batch of borrowed object
+records and appends `run_island` to each record. A provider of `STEP_INFILL`
+must publish `slic3r.pipeline`; the host no longer runs legacy generators.
+A pipeline generator must declare 2.1; activation refuses older or missing
+declarations. The general ABI checker still accepts 2.0 requirements, but
+legacy generators fail normal table admission.
+Discovery reports recipes during setup; only emission can publish, one surface
+at a time, via the current island's append callback. The two direct APIs that
+create region islands or lend mutable extrusion buckets refuse Print edits in
+this step. The Python loader does not yet publish the generator table.
+
 `slic3r_infill_pattern.h` adds ABI slot 65 (`1.0`). A package that provides
 `INFILL_PATTERN` declares this header and publishes the typed table through
 `get_interface`. The host will not dispatch legacy pattern callbacks.
@@ -293,6 +306,8 @@ and publish its typed table through `get_interface`. The host no longer runs
 legacy callbacks for these modifiers. This does not bump `PLUGIN_TYPES` or
 affect packages that do not provide a recipe modifier. Python bindings can
 describe the table, but the Python loader does not yet publish it.
+
+## Typed perimeter module table
 
 `slic3r_perimeter_generation_module.h` adds ABI slot 64 (`1.0`). For
 `PERIMETER_GENERATION_MODULE`, return the constant table header from

@@ -6,7 +6,9 @@
 #include "StepGenerateInfill.hpp"
 #include "libslic3r/ExtrusionSourcePublication.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 #include <cassert>
 #include <iterator>
 #include <map>
@@ -28,26 +30,29 @@
 #include "libslic3r/Steps/StepPipeline.hpp"
 #include "libslic3r/Steps/StepRunner.hpp"
 #include "libslic3r/Surface.hpp"
+#include "libslic3r/Utils.hpp"
 
 /*
 STEP_INFILL runs the selected generator over fill surfaces.
 Its callbacks find filling patterns, collect their work, modify pattern parameters,
 run INFILL_PATTERN plugins and store the generated extrusion for each region island.
 A region island is the part of a layer island assigned to one print region.
-Work discovery finishes before pattern initialization begins.
+Pipeline setup discovers the work, then a host callback prepares the patterns
+before the generator can open islands for emission.
 
 The host retains the C++ step state behind the data passed to C callbacks.
 It catches callback failures before returning through C. Stop checks pass the
 owning Print to Orchestrator. A registered execution uses its own stop flag;
 an unregistered Print uses the shared flag.
-Publication stages owned scopes in a generic Children root. Existing buckets
-retain their prefixes; a new bucket receives the prepared base state. Source
-scopes and child order survive without a compatibility collection staging object.
+Publication stages owned scopes in a generic Children root before appending to
+the current island's bucket. Existing buckets retain their prefixes. A thread
+borrows the island only during the generator's body; that body cannot publish
+to another island or lend its guard to other threads.
 This source publication is distinct from canonical acquisition into PrintingPlan.
 
 Operation notes:
 - run_step: coordinate the generator and pattern work
-- Plugin::setup / setup_run / run: run the generator; the service prepares and calls patterns
+- Pipeline setup / run / finalize: discover recipes, emit islands, release the session
 - Host callbacks: resolve patterns, collect work and publish extrusion
 - Phase-boundary stop checks: stop before starting the next phase
 
@@ -55,20 +60,21 @@ Representative direct calls (branches are not a timeline):
 
     run_step()
         |-- prepare_recipe_modifier_plugins()
-        |-- Detail::prepare_guarded_plugin_host_context()
-        |-- plugin->setup()
-        |-- prepare_generator_for_object()
-        |-- initialize_pattern_plugins()
-        `-- run_generator_for_object()
+        |-- make_record() [lend one record per object]
+        `-- Detail::run_pipeline_plugin()
+            |-- setup [discover and report assignments]
+            |-- initialize_pattern_plugins() [prepare the used patterns]
+            |-- run [open islands with run_pipeline_island()]
+            |-- finalize [release the generator's session]
+            `-- InfillPatternService::finish() [close pattern states]
 
-    run_generator_for_object()
-        |-- orchestrator.prepare_plugin_run_context()
-        |-- plugin.run()
-        `-- Detail::throw_if_plugin_stopped()
+    run_pipeline_island()
+        |-- validate the execution, record and island
+        `-- generator body [with a thread-local publication guard]
 
     append_region_island_extrusion_callback()
         |-- append_source_extrusions() [prepare owned scopes before touching output]
-        `-- append prepared children or exchange an empty bucket's base state
+        `-- append prepared children to the matching bucket
 */
 
 namespace Slic3r::Steps::StepGenerateInfill {
@@ -113,8 +119,12 @@ struct InfillStepHostContext
     // strings through resolve_pattern_id_callback() before filling each
     // surface.
     InfillPatternService patterns;
+    std::vector<run_ctx_generate_infill> records;
+    enum class Phase { Discovery, Prepare, Emit };
+    Phase phase = Phase::Discovery;
+    const PluginExecution *generator = nullptr;
 
-    // Discovery result reported by the generator during its setup_run() phase.
+    // Discovery result reported by the generator during pipeline setup.
     // The host owns a copy of every group so the arrays stay valid until the
     // per-pattern initialization call.
     struct HostAssignment
@@ -145,6 +155,13 @@ struct InfillStepHostContext
     std::atomic_bool first_modifier_error {false};
     std::vector<RecipeModifier> recipe_modifiers;
 };
+
+// Bind the active island only on the thread running its emission body.
+struct IslandEmission {
+    InfillStepHostContext &host;
+    const LayerSliceIsland &island;
+};
+thread_local const IslandEmission *active_emission = nullptr;
 
 // Check whether the plugin runner or the current print has requested a stop.
 bool step_is_stopping(const InfillStepHostContext &host) noexcept;
@@ -184,12 +201,17 @@ int32_t modify_surface_recipe_callback(const run_ctx_generate_infill *ctx,
                                        const surface_handle *surface,
                                        const expolygon_collection_handle *no_overlap_areas,
                                        raw_infill_pattern_params *params) noexcept;
-// Append staged source scopes to the selected bucket; return 1 on success and 0 on a stop or contained failure.
-// Borrow handles under exclusive access for this call. Preparation may partly consume the source before publication.
+// On the active island, move source scopes to the selected bucket; return 1 on success.
+// A scope or phase refusal leaves both trees intact. Staging may consume the source before a stop or failure.
 // The host records failures and requests plugin cancellation; print cancellation is handled by the runner.
 int32_t append_region_island_extrusion_callback(layer_region_island_handle *region_island_handle,
                                                 raw_extrusion_role role,
                                                 extrusion_entity_handle *extrusion_handle) noexcept;
+// Run a body only for a borrowed record and call from the same emitting execution.
+int32_t run_pipeline_island(const run_ctx_generate_infill *record, const plugin_call_context *call,
+                            const layer_island_handle *island, void *user, infill_generate_island_fn generate) noexcept;
+// Prepare each reported pattern once, exposing any local failure before it propagates.
+void initialize_pattern_plugins(InfillStepHostContext &host, bool &prepare_failed);
 
 // Read this Print's user-cancel and execution-stop flags without changing them.
 bool step_is_stopping(const InfillStepHostContext &host) noexcept
@@ -239,14 +261,15 @@ const char *pattern_plugin_id_callback(const run_ctx_generate_infill *ctx,
 
 // Copy borrowed discovery arrays into step-owned vectors. Invalid payloads return 0 without mutation; an existing
 // stop returns 0 without a message. Allocation failure is contained and requests cancellation, and any partial
-// copy remains private to this step because pattern initialization follows the generator's setup_run() check.
+// copy remains private to this step because preparation follows a successful pipeline setup.
 int32_t report_pattern_assignments_callback(const run_ctx_generate_infill *ctx,
                                             infill_pattern_runtime_id pattern_id,
                                             const raw_infill_pattern_assignment *assignments,
                                             uint32_t assignment_count) noexcept
 {
     InfillStepHostContext *host = host_from_context(ctx);
-    if (host == nullptr || ctx->object == nullptr || pattern_id == INFILL_PATTERN_RUNTIME_ID_INVALID ||
+    if (host == nullptr || host->phase != InfillStepHostContext::Phase::Discovery ||
+        ctx->object == nullptr || pattern_id == INFILL_PATTERN_RUNTIME_ID_INVALID ||
         (assignment_count != 0 && assignments == nullptr))
         return 0;
 
@@ -304,7 +327,8 @@ int32_t generate_pattern_callback(const run_ctx_generate_infill *ctx,
             empty_output(output);
             return 0;
         }
-        if (params == nullptr)
+        if (params == nullptr || (host.phase != InfillStepHostContext::Phase::Discovery &&
+            (host.generator == nullptr || !host.generator->pipeline_running())))
             return 0;
 
         run_ctx_infill_pattern payload = {};
@@ -345,7 +369,7 @@ int32_t modify_surface_recipe_callback(const run_ctx_generate_infill *ctx,
 
     InfillStepHostContext &host = *reinterpret_cast<InfillStepHostContext *>(ctx->host_context);
     try {
-        if (step_is_stopping(host))
+        if (host.phase != InfillStepHostContext::Phase::Discovery || step_is_stopping(host))
             return 0;
         run_ctx_infill_surface_recipe_modifier payload = {};
         payload.print = ctx->print;
@@ -408,21 +432,22 @@ int32_t append_region_island_extrusion_callback(layer_region_island_handle *regi
                                                 raw_extrusion_role role,
                                                 extrusion_entity_handle *extrusion_handle) noexcept
 {
-    if (region_island_handle == nullptr || extrusion_handle == nullptr)
+    if (active_emission == nullptr || region_island_handle == nullptr || extrusion_handle == nullptr)
         return 0;
 
-    Orchestrator &orchestrator = Orchestrator::instance();
-    if (orchestrator.is_plugin_cancelled())
+    InfillStepHostContext &host = active_emission->host;
+    const auto &regions = active_emission->island.regions_islands();
+    LayerRegionIsland *region_island = reinterpret_cast<LayerRegionIsland *>(region_island_handle);
+    if (step_is_stopping(host) || std::none_of(regions.begin(), regions.end(),
+            [region_island](const LayerRegionIsland &region) { return &region == region_island; }))
         return 0;
 
     try {
-        LayerRegionIsland *region_island = reinterpret_cast<LayerRegionIsland *>(region_island_handle);
         ExtrusionEntity *extrusion = reinterpret_cast<ExtrusionEntity *>(extrusion_handle);
-        if (region_island == nullptr || extrusion == nullptr)
-            return 0;
-
         ExtrusionEntity prepared(ExtrusionEntity::Children{}, true, true, false);
         append_source_extrusions(prepared, *extrusion);
+        if (step_is_stopping(host))
+            return 0;
         if (prepared.child_count() == 0)
             return 1;
 
@@ -437,16 +462,48 @@ int32_t append_region_island_extrusion_callback(layer_region_island_handle *regi
         src_children.clear();
         return 1;
     } catch (...) {
-        contain_pattern_callback_failure(orchestrator, STEP_INFILL, nullptr);
+        Detail::contain_callback_failure(*host.orchestrator, STEP_INFILL, host.print);
         return 0;
     }
 }
 
-// Call optional prepare once per pattern that the generator actually uses. The
-// payload lists every object of the print and the work groups discovered for
-// that pattern, so the plugin can precompute per-object state and parallelize
-// the initialization itself.
-void initialize_pattern_plugins(InfillStepHostContext &host)
+int32_t run_pipeline_island(const run_ctx_generate_infill *record, const plugin_call_context *call,
+                            const layer_island_handle *island, void *user, infill_generate_island_fn generate) noexcept
+{
+    InfillStepHostContext *host = host_from_context(record);
+    if (host == nullptr || host->phase != InfillStepHostContext::Phase::Emit ||
+        host->generator == nullptr || call != host->generator->handle() ||
+        !host->generator->pipeline_running() || island == nullptr ||
+        generate == nullptr || step_is_stopping(*host) ||
+        std::none_of(host->records.begin(), host->records.end(),
+                     [record](const run_ctx_generate_infill &candidate) { return &candidate == record; }))
+        return 0;
+
+    const auto *target = reinterpret_cast<const LayerSliceIsland *>(island);
+    const Layer *layer = target->layer();
+    if (layer == nullptr || reinterpret_cast<const object_handle *>(layer->object()) != record->object)
+        return 0;
+    const auto &islands = layer->islands();
+    if (std::none_of(islands.begin(), islands.end(),
+                     [target](const LayerSliceIsland &candidate) { return &candidate == target; }))
+        return 0;
+
+    try {
+        const Orchestrator::RunScope run = host->generator->bind_run();
+        const IslandEmission emission{*host, *target};
+        const IslandEmission *previous = std::exchange(active_emission, &emission);
+        const ScopeGuard restore([previous] { active_emission = previous; });
+        const int32_t result = generate(user, record);
+        if (result == 0 && !step_is_stopping(*host))
+            plugin_call_report_error(call, "Infill island failed without a diagnostic.");
+        return result != 0 && !step_is_stopping(*host);
+    } catch (...) {
+        Detail::contain_callback_failure(*host->orchestrator, STEP_INFILL, host->print);
+        return 0;
+    }
+}
+
+void initialize_pattern_plugins(InfillStepHostContext &host, bool &prepare_failed)
 {
     assert(host.orchestrator != nullptr);
     assert(host.print != nullptr);
@@ -481,7 +538,7 @@ void initialize_pattern_plugins(InfillStepHostContext &host)
         payload.print = reinterpret_cast<const print_handle *>(host.print);
         payload.objects = objects.empty() ? nullptr : objects.data();
         payload.object_count = uint32_t(objects.size());
-        host.patterns.initialize_pattern(entry.first, payload);
+        host.patterns.initialize_pattern(entry.first, payload, &prepare_failed);
     }
 }
 
@@ -503,64 +560,23 @@ void prepare_recipe_modifier_plugins(InfillStepHostContext &host)
     }
 }
 
-void prepare_generator_for_object(Orchestrator &orchestrator,
-                                  Plugin &plugin,
-                                  Print &print,
-                                  PrintObject &object,
-                                  plugin_host_context &host_context,
-                                  InfillStepHostContext &infill_context,
-                                  std::atomic_bool &execution_error)
-{
-    plugin_run_context run_context =
-        orchestrator.prepare_plugin_run_context(STEP_INFILL, &plugin, &host_context);
+// Build the borrowed object record using callbacks backed by this step's state.
+run_ctx_generate_infill make_record(InfillStepHostContext &host, const PrintObject &object);
 
-    // Discovery pass: the generator resolves every fill surface recipe, groups
-    // surfaces that share one recipe and reports the groups so the host can
-    // initialize the used pattern plugins before any extrusion is generated.
+run_ctx_generate_infill make_record(InfillStepHostContext &host, const PrintObject &object)
+{
     run_ctx_generate_infill payload = {};
-    payload.print = reinterpret_cast<const print_handle *>(&print);
+    payload.print = reinterpret_cast<const print_handle *>(host.print);
     payload.object = reinterpret_cast<const object_handle *>(&object);
-    payload.host_context = &infill_context;
+    payload.host_context = &host;
     payload.resolve_pattern_id = &resolve_pattern_id_callback;
     payload.pattern_plugin_id = &pattern_plugin_id_callback;
     payload.generate_pattern = &generate_pattern_callback;
     payload.modify_surface_recipe = &modify_surface_recipe_callback;
     payload.append_region_island_extrusion = &append_region_island_extrusion_callback;
     payload.report_pattern_assignments = &report_pattern_assignments_callback;
-    run_context.data = &payload;
-
-    plugin.setup_run(run_context);
-    Detail::throw_if_plugin_stopped(orchestrator, print, STEP_INFILL, plugin, execution_error, "setup_run");
-}
-
-void run_generator_for_object(Orchestrator &orchestrator,
-                              Plugin &plugin,
-                              Print &print,
-                              PrintObject &object,
-                              plugin_host_context &host_context,
-                              InfillStepHostContext &infill_context,
-                              std::atomic_bool &execution_error)
-{
-    plugin_run_context run_context =
-        orchestrator.prepare_plugin_run_context(STEP_INFILL, &plugin, &host_context);
-
-    // The generator receives a small callback table instead of direct access to
-    // host internals. This keeps pattern selection, recipe modifier ordering
-    // and publication into LayerRegionIsland owned by the host step.
-    run_ctx_generate_infill payload = {};
-    payload.print = reinterpret_cast<const print_handle *>(&print);
-    payload.object = reinterpret_cast<const object_handle *>(&object);
-    payload.host_context = &infill_context;
-    payload.resolve_pattern_id = &resolve_pattern_id_callback;
-    payload.pattern_plugin_id = &pattern_plugin_id_callback;
-    payload.generate_pattern = &generate_pattern_callback;
-    payload.modify_surface_recipe = &modify_surface_recipe_callback;
-    payload.append_region_island_extrusion = &append_region_island_extrusion_callback;
-    payload.report_pattern_assignments = &report_pattern_assignments_callback;
-    run_context.data = &payload;
-
-    plugin.run(run_context);
-    Detail::throw_if_plugin_stopped(orchestrator, print, STEP_INFILL, plugin, execution_error, "run");
+    payload.run_island = &run_pipeline_island;
+    return payload;
 }
 
 } // namespace
@@ -607,38 +623,26 @@ void run_step(Orchestrator &orchestrator, Print &print)
         return;
     }
 
-    std::atomic_bool execution_error { false };
-    plugin_host_context host_context =
-        Detail::prepare_guarded_plugin_host_context(orchestrator, STEP_INFILL, *plugin, print, execution_error);
-    host_context.object_count = print.objects().size();
-    plugin_run_context setup_context = orchestrator.prepare_plugin_run_context(STEP_INFILL, plugin, &host_context);
-    plugin->setup(setup_context, uint32_t(print.objects().size()));
-    Detail::throw_if_plugin_stopped(orchestrator, print, STEP_INFILL, *plugin, execution_error, "setup");
-
-    // Discovery: the generator resolves every fill surface recipe and reports
-    // its work groups. This must finish for every object before the used
-    // pattern plugins are initialized.
-    for (size_t object_idx = 0; object_idx < print.objects().size(); ++object_idx) {
-        host_context.object_idx = object_idx;
-        if (setup_context.is_cancelled != nullptr && setup_context.is_cancelled(setup_context.host_context))
-            Detail::throw_if_plugin_stopped(orchestrator, print, STEP_INFILL, *plugin, execution_error, "setup_run");
-        prepare_generator_for_object(
-            orchestrator, *plugin, print, print.object(object_idx), host_context, infill_context, execution_error);
-    }
-
-    // Per-object initialization of every pattern plugin the generator uses.
-    initialize_pattern_plugins(infill_context);
-
-    // Generation uses the recipes cached by the discovery pass.
-    for (size_t object_idx = 0; object_idx < print.objects().size(); ++object_idx) {
-        host_context.object_idx = object_idx;
-        if (setup_context.is_cancelled != nullptr && setup_context.is_cancelled(setup_context.host_context))
-            Detail::throw_if_plugin_stopped(orchestrator, print, STEP_INFILL, *plugin, execution_error, "run");
-        run_generator_for_object(
-            orchestrator, *plugin, print, print.object(object_idx), host_context, infill_context, execution_error);
-    }
-    infill_context.patterns.finish();
-    print.pipeline_progress().complete_plugin(STEP_INFILL, plugin->get_id());
+    if (print.objects().size() > (std::numeric_limits<uint32_t>::max)())
+        throw std::overflow_error("STEP_INFILL object count exceeds the pipeline payload limit.");
+    infill_context.records.reserve(print.objects().size());
+    for (const PrintObject &object : print.objects())
+        infill_context.records.push_back(make_record(infill_context, object));
+    pipeline_infill_payload payload{uint32_t(infill_context.records.size()), infill_context.records.data()};
+    Detail::run_pipeline_plugin(orchestrator, print, STEP_INFILL, *plugin, *plugin->pipeline_interface(), &payload,
+        [&] { infill_context.patterns.finish(); }, &infill_context.first_modifier_error,
+        [&](const PluginExecution &execution) {
+            infill_context.phase = InfillStepHostContext::Phase::Prepare;
+            bool prepare_failed = false;
+            try {
+                initialize_pattern_plugins(infill_context, prepare_failed);
+            } catch (const Detail::PluginStopped &) {
+                return !prepare_failed;
+            }
+            infill_context.generator = &execution;
+            infill_context.phase = InfillStepHostContext::Phase::Emit;
+            return true;
+        });
 }
 
 } // namespace Slic3r::Steps::StepGenerateInfill

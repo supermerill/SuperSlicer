@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `STEP_INFILL` now requires `slic3r.pipeline` and a 2.1 payload declaration.
+  The 2.0 header remains ABI-compatible for other uses. Payload 2.1
+  supplies object records with `run_island`; Default discovers recipes in setup
+  and emits islands in order after host pattern preparation. Publication is
+  allowed only through the current island's append callback. Legacy and Python
+  infill generators are unavailable until the Python loader supports the pipeline.
 - `INFILL_PATTERN` now requires `slic3r.infill_pattern` 1.0 (slot 65).
   Patterns may prepare immutable state for a Print, work on surfaces in
   parallel and release that state after generation. Legacy pattern

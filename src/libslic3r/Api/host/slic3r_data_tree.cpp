@@ -205,6 +205,14 @@ static bool island_outputs_editable(const LayerSliceIsland &island, const char *
     return object == nullptr || data_tree_editable(*object, what);
 }
 
+// Infill publishes only through its host callback, not by lending mutable Print buckets.
+static bool is_print_infill(const Layer *layer)
+{
+    const PrintObject *object = layer == nullptr ? nullptr : layer->object();
+    const Print *print = object == nullptr ? nullptr : object->print();
+    return print != nullptr && print->running_step() == STEP_INFILL;
+}
+
 static bool region_island_editable(const LayerRegionIsland &island, const char *what)
 {
     // Region-islands borrow their Print ownership through their associated regions.
@@ -1131,7 +1139,8 @@ layer_region_island_handle *layer_island_get_or_create_region_island(
     Slic3r::LayerSliceIsland *island = Slic3r::to_layer_island(island_handle);
     if (island == nullptr)
         return nullptr;
-    if (!Slic3r::island_outputs_editable(*island, "layer_island_get_or_create_region_island"))
+    if (Slic3r::is_print_infill(island->layer()) ||
+        !Slic3r::island_outputs_editable(*island, "layer_island_get_or_create_region_island"))
         return nullptr;
 
     Slic3r::LayerRegionSetCPtrs regions;
@@ -1223,7 +1232,11 @@ extrusion_entity_handle *layer_region_island_get_mutable_extrusion(layer_region_
 {
     if (me == nullptr)
         return nullptr;
-    if (!Slic3r::region_island_editable(*Slic3r::to_layer_region_island(me), "layer_region_island_get_mutable_extrusion"))
+    const Slic3r::LayerRegionIsland &island = *Slic3r::to_layer_region_island(me);
+    for (const Slic3r::LayerRegion *region : island.regions())
+        if (Slic3r::is_print_infill(region->layer()))
+            return nullptr;
+    if (!Slic3r::region_island_editable(island, "layer_region_island_get_mutable_extrusion"))
         return nullptr;
     Slic3r::ExtrusionEntity &collection = Slic3r::to_layer_region_island(me)->mutable_extrusion(Slic3r::to_extrusion_role(role));
     return reinterpret_cast<extrusion_entity_handle*>(&collection);

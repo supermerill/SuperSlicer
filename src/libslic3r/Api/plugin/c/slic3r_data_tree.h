@@ -809,6 +809,8 @@ extruder_id is a zero-based extruder index. EXTRUDER_ID_UNKNOWN stores the
 generic "no single extruder" value. Any other negative value is rejected.
 
 Editing is allowed through STEP_FINALIZE_SLICING inclusive, before any bucket creation.
+On a Print during STEP_INFILL this returns NULL. Publish through run_island and
+append_region_island_extrusion instead.
 Returns NULL when island is invalid, when any region is invalid or belongs to a
 different island, or when the final region set is empty.
 */
@@ -851,6 +853,8 @@ Borrow the mutable extrusion collection for role, creating the role bucket when
 needed, through STEP_FINALIZE_SLICING inclusive. The same root capability grants
 geometry and extrusion-property editing. Null returns null. Mutating its tree may invalidate descendant extrusion
 handles; do not free the returned root.
+On a Print during STEP_INFILL this returns NULL. Publish through run_island and
+append_region_island_extrusion instead.
 */
 SLIC3R_HOST_API extrusion_entity_handle *layer_region_island_get_mutable_extrusion(layer_region_island_handle *me, raw_extrusion_role role);
 /* Borrow the role's extrusion root, or return null when that role is absent. */

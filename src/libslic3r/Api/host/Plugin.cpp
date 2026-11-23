@@ -11,6 +11,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
 #include "libslic3r/Steps/StepPipeline.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
@@ -172,8 +173,10 @@ void read_plugin_defined_config_keys(const raw_plugin_descriptor &data,
 
 Plugin::Plugin(plugin_instance c_api,
                std::string default_translation_domain,
-               std::string package_root)
-    : m_c_api(c_api)
+               std::string package_root,
+               const std::vector<PluginApiRequirement> &declared_abi)
+    : m_declared_abi(declared_abi)
+    , m_c_api(c_api)
     , m_package_root(std::move(package_root))
 {
     validate_plugin_instance(c_api);
@@ -260,7 +263,7 @@ const char *Plugin::validate_pipeline_interface() noexcept
     m_pipeline_interface = nullptr;
     m_interface_error = nullptr;
     if (m_validated_vtable.get_interface == nullptr)
-        return nullptr;
+        return m_step == STEP_INFILL ? (m_interface_error = "slic3r.pipeline is required for STEP_INFILL") : nullptr;
     const raw_interface_header *header;
     try {
         header = m_validated_vtable.get_interface(m_c_api.ctx, SLIC3R_PIPELINE_INTERFACE_ID);
@@ -268,7 +271,8 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_interface_error = "get_interface threw an exception";
     }
     if (header == nullptr)
-        return has_legacy_lifecycle() ? nullptr : (m_interface_error = "slic3r.pipeline is missing");
+        return m_step != STEP_INFILL && has_legacy_lifecycle() ? nullptr :
+            (m_interface_error = "slic3r.pipeline is missing");
     if (header->struct_size < sizeof(raw_interface_header))
         return m_interface_error = "slic3r.pipeline has an incomplete header";
     if (header->major != SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR ||
@@ -276,6 +280,8 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_interface_error = "slic3r.pipeline has an incompatible version";
     if (header->struct_size < offsetof(raw_pipeline_interface, finalize) + sizeof(raw_pipeline_finalize_fn))
         return m_interface_error = "slic3r.pipeline has an incomplete table";
+    if (m_step == STEP_INFILL && !declares_payload("steps/slic3r_step_infill.h", 2, 1))
+        return m_interface_error = "STEP_INFILL pipeline requires steps/slic3r_step_infill.h 2.1 or later within major 2";
     const raw_pipeline_interface *table = reinterpret_cast<const raw_pipeline_interface *>(header);
     if (table->setup == nullptr || table->run == nullptr || table->finalize == nullptr)
         return m_interface_error = "slic3r.pipeline has missing callbacks";
@@ -285,6 +291,13 @@ const char *Plugin::validate_pipeline_interface() noexcept
         m_pipeline_interface = table;
     }
     return nullptr;
+}
+
+bool Plugin::declares_payload(const char *header, uint32_t major, uint32_t minor) const noexcept
+{
+    return std::any_of(m_declared_abi.begin(), m_declared_abi.end(), [&](const PluginApiRequirement &requirement) {
+        return requirement.header == header && requirement.version.major == major && requirement.version.minor >= minor;
+    });
 }
 
 const char *Plugin::validate_perimeter_module_interface() noexcept

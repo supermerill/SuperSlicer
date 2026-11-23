@@ -242,6 +242,31 @@ class AbiPackagingTests(unittest.TestCase):
                           "set_region_island_extrusion", "run_island"])
         self.assertIn("steps/slic3r_step_perimeter.h = 1.1\n", self.generator.generate_abi_manifest())
 
+    def test_infill_object_batch(self):
+        """Check that infill keeps its record prefix and publishes the 2.1 island callback."""
+        import ctypes
+        namespace = {}
+        exec(self.generator.generate(), namespace)
+        record = namespace["RunCtxGenerateInfill"]
+        batch = namespace["PipelineInfillPayload"]
+        self.assertEqual(batch._fields_, [("count", ctypes.c_uint32), ("objects", ctypes.POINTER(record))])
+        self.assertEqual(
+            [name for name, _ in record._fields_],
+            ["print", "object", "host_context", "resolve_pattern_id", "pattern_plugin_id",
+             "generate_pattern", "modify_surface_recipe", "append_region_island_extrusion",
+             "report_pattern_assignments", "run_island"],
+        )
+        callback = record._fields_[-1][1]
+        self.assertEqual(callback._restype_, ctypes.c_int32)
+        # Forward C struct tags are opaque in generated callback signatures.
+        self.assertEqual(callback._argtypes_[:4], (ctypes.c_void_p,) * 4)
+        body = callback._argtypes_[4]
+        self.assertEqual(body._restype_, ctypes.c_int32)
+        self.assertEqual(body._argtypes_, (ctypes.c_void_p, ctypes.c_void_p))
+        header = "steps/slic3r_step_infill.h"
+        self.assertEqual(json.loads(self.generator.generate_abi_catalog())["headers"][header]["version"], [2, 1])
+        self.assertIn(header + " = 2.1\n", self.generator.generate_abi_manifest())
+
     def test_union_and_failed_generation_never_publish_partial_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

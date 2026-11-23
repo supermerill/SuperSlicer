@@ -77,6 +77,16 @@ _Static_assert(offsetof(raw_infill_surface_recipe_modifier_interface, header) ==
                "Infill recipe modifier begins with the interface header");
 _Static_assert(SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR == 1u &&
                SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR == 1u, "Perimeter island batch ABI");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR == 2u && SLIC3R_PLUGIN_API_STEP_INFILL_MINOR == 1u &&
+               offsetof(pipeline_infill_payload, count) == 0 &&
+               _Generic(((pipeline_infill_payload *)0)->count, uint32_t: 1, default: 0) &&
+               _Generic(((pipeline_infill_payload *)0)->objects, const run_ctx_generate_infill *: 1, default: 0),
+               "Infill pipeline 2.1 object batch");
+_Static_assert(_Generic(((run_ctx_generate_infill *)0)->run_island,
+                        int32_t (*)(const run_ctx_generate_infill *, const plugin_call_context *,
+                                    const layer_island_handle *, void *, infill_generate_island_fn): 1, default: 0) &&
+               offsetof(run_ctx_generate_infill, run_island) > offsetof(run_ctx_generate_infill, report_pattern_assignments),
+               "Infill island dispatch extends the object record");
 _Static_assert(offsetof(pipeline_perimeter_payload, count) == 0 &&
                _Generic(((pipeline_perimeter_payload *)0)->count, uint32_t: 1, default: 0) &&
                _Generic(((pipeline_perimeter_payload *)0)->islands, const run_ctx_generate_perimeter *: 1, default: 0),
