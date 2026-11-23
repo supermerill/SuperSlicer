@@ -243,7 +243,7 @@ infill_pattern_runtime_id resolve_pattern_id_callback(const run_ctx_generate_inf
             return INFILL_PATTERN_RUNTIME_ID_INVALID;
         return host->patterns.resolve_pattern_id(pattern_plugin_id);
     } catch (...) {
-        contain_pattern_callback_failure(*host->orchestrator, STEP_INFILL, nullptr);
+        contain_pattern_callback_failure(*host->orchestrator, STEP_INFILL, nullptr, host->print);
         return INFILL_PATTERN_RUNTIME_ID_INVALID;
     }
 }
@@ -297,16 +297,15 @@ int32_t report_pattern_assignments_callback(const run_ctx_generate_infill *ctx,
         }
         return 1;
     } catch (...) {
-        contain_pattern_callback_failure(*host->orchestrator, STEP_INFILL, nullptr);
+        contain_pattern_callback_failure(*host->orchestrator, STEP_INFILL, nullptr, host->print);
         return 0;
     }
 }
 
 // Build a borrowed pattern payload and run it through the step-owned service. Null required inputs are ordinary
 // refusals; a pending stop returns 0 after emptying output. A failure empties output and requests a plugin stop.
-// A PluginStopped adds no diagnostic (a known cause already has its own message; an Unknown cause has none, and
-// the final step error says a stop was requested); any other exception is recorded as a host failure, unless the
-// print was cancelled. The service owns its contexts; output stays caller-owned.
+// A contained pattern stop and a host exception both clear the caller-owned output.
+// The host reports its exception only when it claims the first stop.
 int32_t generate_pattern_callback(const run_ctx_generate_infill *ctx,
                                   infill_pattern_runtime_id pattern_id,
                                   const layer_handle *layer,
@@ -344,7 +343,7 @@ int32_t generate_pattern_callback(const run_ctx_generate_infill *ctx,
         payload.output = output;
         return host.patterns.generate_pattern(pattern_id, payload);
     } catch (...) {
-        contain_pattern_callback_failure(*host.orchestrator, STEP_INFILL, output);
+        contain_pattern_callback_failure(*host.orchestrator, STEP_INFILL, output, host.print);
         return 0;
     }
 }

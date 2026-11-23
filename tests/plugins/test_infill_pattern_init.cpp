@@ -1,17 +1,23 @@
 #include <catch2/catch.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <future>
 #include <initializer_list>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <tbb/global_control.h>
+#include <tbb/task_arena.h>
 
 #include "perimeter_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
 #include "probe_pattern_plugin.hpp"
+#include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
@@ -21,6 +27,7 @@
 #include "libslic3r/Api/plugin/cpp/InfillRecipeModifier.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/ExtrusionProperty.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/PrintObject.hpp"
@@ -374,6 +381,251 @@ int32_t record_append_region_island_extrusion(layer_region_island_handle *, raw_
 
 } // namespace
 
+// Compare stored island, group and leaf order without process-global identities.
+static std::string infill_snapshot(const Print &print);
+
+static std::string infill_snapshot(const Print &print)
+{
+    std::ostringstream result;
+    result.precision(17);
+    const auto write = [&](const ExtrusionEntity &node, const auto &self) -> void {
+        result << '(' << node.is_leaf();
+        if (const auto *recipe = node.get_property<ExtrusionPropertyInfill>())
+            result << " recipe " << recipe->density << ' ' << recipe->spacing << ' ' << recipe->area_to_fill_mm2;
+        if (node.is_leaf()) {
+            if (const auto *attributes = node.get_property<ExtrusionAttributes>())
+                result << ' ' << attributes->mm3_per_mm << ' ' << attributes->width << ' ' << attributes->height;
+            if (node.has_polyline())
+                for (const auto &segment : node.polyline_ref().get_arc())
+                    result << ' ' << segment.point.x() << ',' << segment.point.y();
+        } else
+            for (const auto &child : node.children())
+                self(*child, self);
+        result << ')';
+    };
+    for (const PrintObject &object : print.objects())
+        for (const Layer &layer : object.layers())
+            for (const LayerSliceIsland &island : layer.islands()) {
+                result << '|';
+                for (const LayerRegionIsland &region : island.regions_islands()) {
+                    result << '[';
+                    for (const auto &[role, bucket] : region.extrusion_buckets()) {
+                        result << static_cast<int>(role());
+                        write(bucket, write);
+                    }
+                    result << ']';
+                }
+            }
+    return result.str();
+}
+
+// Build infill surfaces from the sliced fixture using the selected providers.
+static void prepare_infill_inputs(PreparedPerimeterPrint &fixture, Orchestrator &host);
+
+static void prepare_infill_inputs(PreparedPerimeterPrint &fixture, Orchestrator &host)
+{
+    Steps::StepGeneratePerimeter::clear(fixture.print);
+    Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, host, fixture.print);
+    Steps::StepSurfaceGeneration::clear(fixture.print);
+    Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, host, fixture.print);
+}
+
+TEST_CASE("Default overlaps independent islands and preserves deterministic emission", "[plugins][infill][parallel-infill]")
+{
+    using namespace Test::ProbePatternPlugin;
+    const bool rendezvous_only = GENERATE(false, true);
+    CAPTURE(rendezvous_only);
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    PreparedPerimeterPrint ordered, parallel;
+    // Use the two disconnected boxes from the perimeter test in one mesh and region.
+    TriangleMesh geometry = make_cube(10., 10., 3.);
+    geometry.translate(-24.f, -5.f, 0.f);
+    TriangleMesh right = make_cube(10., 8., 3.);
+    right.translate(14.f, -4.f, 0.f);
+    geometry.merge(right);
+    prepare_objects_print(ordered.print, ordered.model, {geometry}, gyroid_test_config());
+    prepare_objects_print(parallel.print, parallel.model, {geometry}, gyroid_test_config());
+    ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER,
+                               "infill.generator.default", probe_pattern_id});
+    prepare_infill_inputs(ordered, host);
+    prepare_infill_inputs(parallel, host);
+    if (rendezvous_only) {
+        // With more work, TBB may put both target islands in the same range.
+        // Leave exactly the two target tasks for the blocking rendezvous.
+        for (Print *print : {&ordered.print, &parallel.print}) {
+            PrintObject &object = print->object(0);
+            for (size_t index = 1; index < object.layer_count(); ++index)
+                for (LayerSliceIsland &island : object.layer(index).islands())
+                    for (LayerRegionIsland &region : island.regions_islands())
+                        region.set_fill_surfaces().clear();
+        }
+    }
+    pattern_setup_count = 0;
+    pattern_finish_count = 0;
+    {
+        const tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
+        Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, ordered.print);
+    }
+    const Layer &layer = ordered.print.object(0).layer(0);
+    REQUIRE(layer.islands().size() == 2);
+    for (const LayerSliceIsland &island : layer.islands()) {
+        REQUIRE(island.regions_islands().size() == 1);
+        CHECK(island.regions_island(0).extrusion_buckets().count(LayerRegionIsland::INFILLS) == 1);
+    }
+    const std::string expected = infill_snapshot(ordered.print);
+    REQUIRE(expected.find("recipe") != std::string::npos);
+    const Layer &parallel_layer = parallel.print.object(0).layer(0);
+    REQUIRE(parallel_layer.islands().size() == 2);
+    struct Overlap {
+        const raw_infill_pattern_interface *original;
+        const layer_handle *layer;
+        const layer_island_handle *left;
+        const layer_island_handle *right;
+        std::atomic_uint seen{0};
+        std::atomic_bool timed_out{false};
+        bool enabled = false;
+    };
+    struct TableAccess : Plugin {
+        // Swap the admitted pattern table only for the duration of this test.
+        static const raw_infill_pattern_interface *&table(Plugin &plugin)
+        { return plugin.*(&TableAccess::m_infill_pattern_interface); }
+    };
+    auto &cached = TableAccess::table(*host.get_plugin(probe_pattern_id));
+    REQUIRE(cached != nullptr);
+    Overlap overlap{cached, reinterpret_cast<const layer_handle *>(&parallel_layer),
+        reinterpret_cast<const layer_island_handle *>(&parallel_layer.islands()[0]),
+        reinterpret_cast<const layer_island_handle *>(&parallel_layer.islands()[1])};
+    raw_infill_pattern_interface table = *cached;
+    table.header.ctx = &overlap;
+    table.prepare = [](void *ctx, const plugin_call_context *call, const run_ctx_infill_pattern_init *batch, void **out) {
+        const auto *original = static_cast<Overlap *>(ctx)->original;
+        return original->prepare(original->header.ctx, call, batch, out);
+    };
+    table.generate = [](void *ctx, const plugin_call_context *call, const void *state, const run_ctx_infill_pattern *surface) {
+        auto &probe = *static_cast<Overlap *>(ctx);
+        // Only the two distinct tasks for this layer can satisfy the rendezvous.
+        if (probe.enabled && surface->layer == probe.layer) {
+            const unsigned bit = surface->island == probe.left ? 1u : surface->island == probe.right ? 2u : 0u;
+            if (bit != 0) {
+                probe.seen.fetch_or(bit);
+                const auto deadline = std::chrono::steady_clock::now() + wait_limit;
+                while (probe.seen != 3 && std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::yield();
+                if (probe.seen != 3)
+                    probe.timed_out = true;
+            }
+        }
+        return probe.original->generate(probe.original->header.ctx, call, state, surface);
+    };
+    table.finish = [](void *ctx, const plugin_call_context *call, void *state) {
+        const auto *original = static_cast<Overlap *>(ctx)->original;
+        original->finish(original->header.ctx, call, state);
+    };
+    cached = &table;
+    const ScopeGuard restore([&] { cached = overlap.original; });
+    tbb::task_arena arena(2);
+    arena.execute([&] {
+        const bool can_overlap = tbb::this_task_arena::max_concurrency() >= 2 &&
+            tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) >= 2;
+        overlap.enabled = rendezvous_only && can_overlap;
+        parallel.print.pipeline_progress().initialize({{STEP_INFILL, {"infill.generator.default"}}});
+        Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, parallel.print);
+        if (overlap.enabled) {
+            CHECK(overlap.seen == 3);
+            CHECK_FALSE(overlap.timed_out);
+        } else if (rendezvous_only)
+            WARN("The scheduler cannot overlap two island tasks.");
+    });
+    CHECK(infill_snapshot(parallel.print) == expected);
+    CHECK(pattern_setup_count == 2);
+    CHECK(pattern_finish_count == 2);
+    CHECK(parallel.print.pipeline_progress().percent() == 100);
+    CHECK_NOTHROW(parallel.print.pipeline_progress().verify_step_complete(STEP_INFILL));
+}
+
+TEST_CASE("Two Default infill executions keep their recipes and adaptive caches separate", "[plugins][infill][parallel-infill]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    PreparedPerimeterPrint first, second, first_reference, second_reference;
+    DynamicPrintConfig low = gyroid_test_config(), high = gyroid_test_config();
+    low.set_deserialize("fill_pattern", "adaptivecubic");
+    high.set_deserialize("fill_pattern", "adaptivecubic");
+    high.set_deserialize("fill_density", "33%");
+    prepare_cube_print(first, low);
+    prepare_cube_print(second, high);
+    prepare_cube_print(first_reference, low);
+    prepare_cube_print(second_reference, high);
+    ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER,
+                               "infill.generator.default", "adaptivecubic"});
+    prepare_infill_inputs(first, host);
+    prepare_infill_inputs(second, host);
+    prepare_infill_inputs(first_reference, host);
+    prepare_infill_inputs(second_reference, host);
+    Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, first_reference.print);
+    Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, second_reference.print);
+    const std::string a = infill_snapshot(first_reference.print), b = infill_snapshot(second_reference.print);
+    REQUIRE(a.find("recipe") != std::string::npos);
+    REQUIRE(b.find("recipe") != std::string::npos);
+    REQUIRE(a != b);
+
+    // Hold both actual prepare hooks open to establish overlapping Print sessions.
+    struct PairedPrepare {
+        const raw_infill_pattern_interface *original;
+        std::atomic_int entered{0};
+        std::atomic_bool timed_out{false};
+    };
+    struct TableAccess : Plugin {
+        // Swap only the admitted test table for this scope.
+        static const raw_infill_pattern_interface *&table(Plugin &plugin)
+        { return plugin.*(&TableAccess::m_infill_pattern_interface); }
+    };
+    auto &cached = TableAccess::table(*host.get_plugin("adaptivecubic"));
+    REQUIRE(cached != nullptr);
+    PairedPrepare state{cached};
+    raw_infill_pattern_interface table = *cached;
+    table.header.ctx = &state;
+    table.prepare = [](void *ctx, const plugin_call_context *call, const run_ctx_infill_pattern_init *batch, void **out) {
+        auto *paired = static_cast<PairedPrepare *>(ctx);
+        const auto *original = paired->original;
+        void *prepared = nullptr;
+        const int32_t result = original->prepare(original->header.ctx, call, batch, &prepared);
+        if (result != 0) {
+            ++paired->entered;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (paired->entered < 2 && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            if (paired->entered < 2)
+                paired->timed_out = true;
+        }
+        *out = prepared;
+        return result;
+    };
+    table.generate = [](void *ctx, const plugin_call_context *call, const void *cache, const run_ctx_infill_pattern *surface) {
+        const auto *original = static_cast<PairedPrepare *>(ctx)->original;
+        return original->generate(original->header.ctx, call, cache, surface);
+    };
+    table.finish = [](void *ctx, const plugin_call_context *call, void *cache) {
+        const auto *original = static_cast<PairedPrepare *>(ctx)->original;
+        original->finish(original->header.ctx, call, cache);
+    };
+    cached = &table;
+    const ScopeGuard restore([&] { cached = state.original; });
+    auto first_run = std::async(std::launch::async, [&] {
+        Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, first.print);
+    });
+    auto second_run = std::async(std::launch::async, [&] {
+        Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, second.print);
+    });
+    REQUIRE_NOTHROW(first_run.get());
+    REQUIRE_NOTHROW(second_run.get());
+    CHECK(state.entered == 2);
+    CHECK_FALSE(state.timed_out);
+    CHECK(infill_snapshot(first.print) == a);
+    CHECK(infill_snapshot(second.print) == b);
+}
+
 TEST_CASE("STEP_INFILL discovery groups surfaces and replays them from the cache",
           "[plugins][infill][init]")
 {
@@ -418,6 +670,7 @@ TEST_CASE("STEP_INFILL discovery groups surfaces and replays them from the cache
     REQUIRE(table != nullptr);
     CHECK_FALSE(generator->has_legacy_lifecycle());
     const Test::Plugins::ScopedPrintRun scope(orchestrator, prepared.print);
+    const tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
     size_t discovered_surfaces = 0;
     for (int execution = 0; execution < 2; ++execution) {
         recorder = DiscoveryRecorder{};
@@ -514,7 +767,7 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
           "[plugins][infill][pipeline-v2]")
 {
     using namespace Test::ProbePatternPlugin;
-    const int mode = GENERATE(0, 1, 2, 3);
+    const int mode = GENERATE(0, 1, 2, 3, 4, 5, 6);
     CAPTURE(mode);
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     PreparedPerimeterPrint prepared;
@@ -543,11 +796,17 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
         Print *print = nullptr;
         int prepared = 0;
         int finished = 0;
+        int before_stop = 0;
+        int after_stop = -1;
+        const plugin_call_context *call = nullptr;
+        const layer_island_handle *foreign_island = nullptr;
+        const plugin_call_context *foreign_call = nullptr;
     } probe{reinterpret_cast<const layer_island_handle *>(&island),
             reinterpret_cast<layer_region_island_handle *>(&island.regions_island(0)),
             reinterpret_cast<layer_region_island_handle *>(&foreign.regions_island(0))};
     probe.mode = mode;
     probe.print = &prepared.print;
+    probe.foreign_island = reinterpret_cast<const layer_island_handle *>(&foreign);
     probe.source.append(std::make_unique<ExtrusionEntityCollection>());
     struct TableAccess : Plugin {
         // Replace the admitted table only while the probe runs.
@@ -583,19 +842,30 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
     table.run = [](void *, const plugin_call_context *call, void *payload, void *state) -> int32_t {
         auto &probe = *static_cast<Probe *>(state);
         const auto &record = static_cast<const pipeline_infill_payload *>(payload)->objects[0];
+        probe.call = call;
         const auto id = record.resolve_pattern_id(&record, probe_pattern_id);
         raw_infill_pattern_params params{};
         raw_infill_pattern_assignment assignment{};
         assignment.params = &params;
         CHECK(record.report_pattern_assignments(&record, id, &assignment, 1) == 0);
         CHECK(assignment.params == &params);
-        CHECK(record.run_island(&record, call, probe.island, &probe,
+        const auto unexpected = [](void *, const run_ctx_generate_infill *) -> int32_t {
+            FAIL_CHECK("A refused island must not invoke its body");
+            return 1;
+        };
+        const auto copied_record = record;
+        CHECK(record.run_island(&copied_record, call, probe.island, nullptr, unexpected) == 0);
+        CHECK(record.run_island(&record, nullptr, probe.island, nullptr, unexpected) == 0);
+        CHECK(record.run_island(&record, probe.foreign_call, probe.island, nullptr, unexpected) == 0);
+        const int32_t result = record.run_island(&record, call, probe.island, &probe,
             [](void *user, const run_ctx_generate_infill *record) -> int32_t {
                 auto &probe = *static_cast<Probe *>(user);
                 probe.ran = true;
                 CHECK(layer_region_island_get_mutable_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL) == nullptr);
                 CHECK(layer_region_island_get_mutable_extrusion(probe.foreign, RAW_EXTRUSION_ROLE_INTERNAL_INFILL) == nullptr);
                 CHECK(layer_island_get_or_create_region_island(const_cast<layer_island_handle *>(probe.island), nullptr, 0, 0) == nullptr);
+                CHECK(layer_island_get_or_create_region_island(
+                    const_cast<layer_island_handle *>(probe.foreign_island), nullptr, 0, 0) == nullptr);
                 CHECK(record->append_region_island_extrusion(probe.foreign, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
                     reinterpret_cast<extrusion_entity_handle *>(&probe.source)) == 0);
                 CHECK(probe.source.child_count() == 1);
@@ -603,6 +873,11 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
                 int32_t appended_on_worker = -1;
                 std::thread worker([&] {
                     mutable_on_worker = layer_region_island_get_mutable_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL);
+                    CHECK(layer_region_island_get_mutable_extrusion(probe.foreign, RAW_EXTRUSION_ROLE_INTERNAL_INFILL) == nullptr);
+                    CHECK(layer_island_get_or_create_region_island(
+                        const_cast<layer_island_handle *>(probe.island), nullptr, 0, 0) == nullptr);
+                    CHECK(layer_island_get_or_create_region_island(
+                        const_cast<layer_island_handle *>(probe.foreign_island), nullptr, 0, 0) == nullptr);
                     appended_on_worker = record->append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
                         reinterpret_cast<extrusion_entity_handle *>(&probe.source));
                 });
@@ -610,8 +885,27 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
                 CHECK(mutable_on_worker == nullptr);
                 CHECK(appended_on_worker == 0);
                 CHECK(probe.source.child_count() == 1);
+                if (probe.mode >= 4) {
+                    auto *source = reinterpret_cast<extrusion_entity_handle *>(&probe.source);
+                    probe.source.children().front() = std::make_unique<ExtrusionEntity>(true);
+                    auto *child = reinterpret_cast<extrusion_entity_handle *>(probe.source.children().front().get());
+                    const c_point points[] = {{0, 0}, {1000000, 0}};
+                    CHECK(extrusion_polyline_set_points(child, points, 2) != 0);
+                    probe.before_stop = record->append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL, source);
+                    CHECK(probe.source.child_count() == 0);
+                    probe.source.append(std::make_unique<ExtrusionEntityCollection>());
+                    if (probe.mode == 4)
+                        plugin_call_report_error(probe.call, "probe infill emission failure");
+                    else if (probe.mode == 5)
+                        probe.print->cancel();
+                    else
+                        return 0;
+                    probe.after_stop = record->append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL, source);
+                    CHECK(probe.source.child_count() == 1);
+                }
                 return 1;
-            }) == 1);
+            });
+        CHECK(result == (probe.mode == 0 ? 1 : 0));
         CHECK(record.append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
             reinterpret_cast<extrusion_entity_handle *>(&probe.source)) == 0);
         return 0;
@@ -634,7 +928,7 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
         *out = user;
         if (probe.mode == 2)
             probe.print->cancel();
-        return probe.mode == 0;
+        return probe.mode == 0 || probe.mode >= 4;
     };
     pattern.finish = [](void *user, const plugin_call_context *, void *state) {
         CHECK(state == user);
@@ -646,32 +940,53 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
     prepared.print.set_running_step(STEP_INFILL);
     const ScopeGuard reset_step([&] { prepared.print.set_running_step(STEP_NONE); });
     const auto count = [](const LayerRegionIsland &region) {
-        return region.has_extrusion(LayerRegionIsland::INFILLS) ?
-            region.extrusion(LayerRegionIsland::INFILLS).child_count() : size_t(0);
+        const auto &buckets = region.extrusion_buckets();
+        const auto found = buckets.find(LayerRegionIsland::INFILLS);
+        return found != buckets.end() ? found->second.child_count() : size_t(0);
     };
     const size_t before = count(island.regions_island(0));
     const size_t foreign_before = count(foreign.regions_island(0));
+    const size_t buckets_before = island.regions_island(0).extrusion_buckets().size();
+    const size_t foreign_buckets_before = foreign.regions_island(0).extrusion_buckets().size();
+    const size_t regions_before = island.regions_islands().size();
+    const size_t foreign_regions_before = foreign.regions_islands().size();
+    Print separate_print;
+    Orchestrator::RunContext separate_run;
+    PluginExecution separate_execution(host, *host.get_plugin("infill.generator.default"), separate_print, STEP_INFILL, separate_run);
+    probe.foreign_call = separate_execution.handle();
     (void) host.consume_plugin_messages();
     const auto run = [&] { Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, prepared.print); };
     if (mode == 0)
         REQUIRE_NOTHROW(run());
-    else if (mode == 2)
+    else if (mode == 2 || mode == 5)
         CHECK_THROWS_AS(run(), CanceledException);
     else
         CHECK_THROWS_AS(run(), Steps::Detail::PluginStopped);
-    CHECK(probe.ran == (mode == 0));
+    CHECK(probe.ran == (mode == 0 || mode >= 4));
     CHECK(probe.prepared == (mode == 3 ? 0 : 1));
     CHECK(probe.finished == probe.prepared);
     CHECK(probe.source.child_count() == 1);
     CHECK(probe.finalize_count == 1);
-    CHECK(probe.status == (mode == 0 ? RAW_PIPELINE_SUCCESS : mode == 2 ? RAW_PIPELINE_CANCELLED : RAW_PIPELINE_SETUP_FAILED));
-    CHECK(count(island.regions_island(0)) == before);
+    CHECK(probe.status == (mode == 0 ? RAW_PIPELINE_SUCCESS : mode == 2 || mode == 5 ? RAW_PIPELINE_CANCELLED :
+        mode >= 4 ? RAW_PIPELINE_RUN_FAILED : RAW_PIPELINE_SETUP_FAILED));
+    if (mode >= 4) {
+        CHECK(probe.before_stop == 1);
+        CHECK(probe.after_stop == (mode == 6 ? -1 : 0));
+    }
+    CHECK(count(island.regions_island(0)) == before + (mode >= 4 ? 1 : 0));
     CHECK(count(foreign.regions_island(0)) == foreign_before);
+    if (mode < 4)
+        CHECK(island.regions_island(0).extrusion_buckets().size() == buckets_before);
+    CHECK(foreign.regions_island(0).extrusion_buckets().size() == foreign_buckets_before);
+    CHECK(island.regions_islands().size() == regions_before);
+    CHECK(foreign.regions_islands().size() == foreign_regions_before);
     const auto messages = host.consume_plugin_messages();
-    CHECK(messages.size() == (mode == 1 || mode == 3 ? 1 : 0));
-    if (mode == 1 || mode == 3) {
+    CHECK(messages.size() == (mode == 1 || mode == 3 || mode == 4 || mode == 6 ? 1 : 0));
+    if (mode == 1 || mode == 3 || mode == 4 || mode == 6) {
         REQUIRE_FALSE(messages.empty());
         CHECK(messages.front().plugin_id == (mode == 1 ? probe_pattern_id : "infill.generator.default"));
+        if (mode == 6)
+            CHECK(messages.front().message == "Infill island failed without a diagnostic.");
     }
 }
 
@@ -715,6 +1030,74 @@ TEST_CASE("Pipeline after_setup host failure finalizes the session", "[plugins][
     CHECK(messages.front().message == "probe host preparation failure");
 }
 
+// Race the two diagnostic paths on one Print's run; the retained cause must match the only message.
+TEST_CASE("Infill host and pattern failures share the first diagnostic", "[plugins][infill][parallel-infill]")
+{
+    using namespace Test::ProbePatternPlugin;
+    enum class First { Host, Pattern, Race };
+    const First first = GENERATE(First::Host, First::Pattern, First::Race);
+    CAPTURE(static_cast<int>(first));
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Print print;
+    Orchestrator::RunContext run;
+    const auto scope = host.enter_run(run, &print);
+    Plugin *pattern = host.get_plugin(probe_pattern_id);
+    REQUIRE(pattern != nullptr);
+    std::atomic_bool first_error{false};
+    PluginExecution execution(host, *pattern, print, INFILL_PATTERN, run, &first_error);
+    (void) host.consume_plugin_messages();
+    std::atomic_int ready{0};
+    const auto rendezvous = [&] {
+        ++ready;
+        while (ready.load() != 2)
+            std::this_thread::yield();
+    };
+    const auto report_host_failure = [&] {
+        try {
+            throw std::runtime_error("infill host failure");
+        } catch (...) {
+            Steps::Detail::contain_callback_failure(host, STEP_INFILL, &print);
+        }
+    };
+    const auto report_pattern_failure = [&] {
+        plugin_call_report_error(execution.handle(), "infill pattern failure");
+    };
+    if (first == First::Host) {
+        report_host_failure();
+        report_pattern_failure();
+    } else if (first == First::Pattern) {
+        report_pattern_failure();
+        report_host_failure();
+    } else {
+        auto host_failure = std::async(std::launch::async, [&] {
+            rendezvous();
+            report_host_failure();
+        });
+        rendezvous();
+        report_pattern_failure();
+        host_failure.get();
+    }
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().level == Orchestrator::PluginMessageLevel::Error);
+    REQUIRE(run.plugin_cancel_requested());
+    const auto cause = run.plugin_stop_cause();
+    if (first != First::Race)
+        CHECK(cause.kind == (first == First::Host ? Orchestrator::PluginStopCause::Kind::Host :
+            Orchestrator::PluginStopCause::Kind::Plugin));
+    if (cause.kind == Orchestrator::PluginStopCause::Kind::Host) {
+        CHECK(cause.plugin == nullptr);
+        CHECK(messages.front().plugin_id == "<unknown>");
+        CHECK(messages.front().message == "infill host failure");
+    } else {
+        CHECK(cause.kind == Orchestrator::PluginStopCause::Kind::Plugin);
+        CHECK(cause.plugin == pattern);
+        CHECK(messages.front().plugin_id == probe_pattern_id);
+        CHECK(messages.front().message == "infill pattern failure");
+    }
+}
+
 // Build a test-owned gyroid-configured print, then activate only the shared partial-write pattern so the host's normal
 // inactive-id fallback selects it. The probe confirms its write before failure, while the test captures the stop
 // of the healthy generator, whose text names the pattern plugin as the cause, and checks the original diagnostic appears once.
@@ -745,6 +1128,13 @@ TEST_CASE("STEP_INFILL contains a failing pattern callback", "[plugins][infill][
 
     Orchestrator::RunContext run;
     const auto scope = orchestrator.enter_run(run, &prepared.print);
+    (void) orchestrator.consume_plugin_messages();
+    pattern_max_active_runs = 0;
+    rendezvous_timed_out = false;
+    const bool can_overlap = tbb::this_task_arena::max_concurrency() >= 2 &&
+        tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) >= 2;
+    pattern_rendezvous = can_overlap;
+    const ScopeGuard restore_overlap([] { pattern_rendezvous = false; });
     std::string failure;
     try {
         Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
@@ -754,9 +1144,16 @@ TEST_CASE("STEP_INFILL contains a failing pattern callback", "[plugins][infill][
     const std::vector<Orchestrator::PluginMessage> messages = orchestrator.consume_plugin_messages();
 
     CHECK(pattern_wrote_before_failure);
+    if (can_overlap) {
+        CHECK(pattern_max_active_runs >= 2);
+        CHECK_FALSE(rendezvous_timed_out);
+    }
     CHECK(failure.find("STEP_INFILL stopped during run of plugin 'infill.generator.default' after plugin '" +
                        std::string(probe_pattern_id) + "' reported an error.") != std::string::npos);
     CHECK(orchestrator.is_plugin_cancelled());
+    CHECK(std::count_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
+        return message.level == Orchestrator::PluginMessageLevel::Error;
+    }) == 1);
     CHECK(std::count_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
         return message.level == Orchestrator::PluginMessageLevel::Error &&
                message.plugin_id == probe_pattern_id && message.message.find("probe pattern run failure") != std::string::npos;

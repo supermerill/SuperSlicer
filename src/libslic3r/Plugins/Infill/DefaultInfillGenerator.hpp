@@ -26,8 +26,8 @@ struct DefaultInfillSession;
 //
 // Pipeline setup performs a discovery pass per object: it resolves every fill
 // surface recipe, groups surfaces that share one recipe and reports the groups
-// so the host can prepare the used patterns. Pipeline run replays the recipes
-// in order, asking the host to open one island at a time.
+// so the host can prepare the used patterns. Pipeline run replays one group
+// range per island, borrowing the recipes until its tasks join.
 class DefaultInfillGenerator : public PluginPipeline<pipeline_infill_payload, DefaultInfillSession>
 {
 public:
@@ -48,7 +48,7 @@ private:
     void inilialize_impl(storage_handle *storage) const override;
     // Discover recipes in object order and report the borrowed assignments.
     std::unique_ptr<DefaultInfillSession> pipeline_setup(PluginCall call, pipeline_infill_payload &payload) const override;
-    // Emit each island in discovery order and count completed surfaces.
+    // Join island tasks before returning and count completed surfaces.
     void pipeline_run(PluginCall call, pipeline_infill_payload &payload, DefaultInfillSession &session) const override;
 };
 

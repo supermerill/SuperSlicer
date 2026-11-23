@@ -162,19 +162,36 @@ public:
     using RuntimeError::RuntimeError;
 };
 
+// Claim the first infill failure for this Print or for the execution bound to this thread.
+// Without a registered execution, retain the host's usual stop behavior.
+inline bool claim_infill_host_failure(Orchestrator &orchestrator, const Print *print)
+{
+    if (print != nullptr && print->canceled())
+        return false;
+    if (Orchestrator::RunContext *run = orchestrator.find_run_context(print))
+        return run->try_stop_on_host_error();
+    orchestrator.request_plugin_cancel_after_host_failure(print);
+    return true;
+}
+
 // Handle the current exception inside a host callback. Call only from an active catch block.
 // No C++ exception escapes to the C caller. A supplied Print selects its execution on any thread.
 // PluginStopped keeps the stop requested without adding a message.
 // CanceledException is left for the runner to rethrow at the next phase boundary.
 // Other exceptions request a host-failure stop, then try to log and queue an error message.
+// Infill shares the first-stop arbitration with its plugins; only the winner reports.
 // Failure to build or record that message must not undo the stop request.
 inline void contain_callback_failure(Orchestrator &orchestrator, slicing_step_t step, const Print *print = nullptr) noexcept
 {
     // Request the cancellation first (the request functions are noexcept); logging and message creation
     // allocate, so their failure is swallowed: it must neither escape nor undo the cancellation request.
     const auto record = [&orchestrator, step, print](const char *message) noexcept {
-        orchestrator.request_plugin_cancel_after_host_failure(print);
         try {
+            if (step == STEP_INFILL) {
+                if (!claim_infill_host_failure(orchestrator, print))
+                    return;
+            } else
+                orchestrator.request_plugin_cancel_after_host_failure(print);
             const char *step_name = builtin_step_name(step);
             BOOST_LOG_TRIVIAL(error) << (step_name != nullptr ? step_name : "step") << " host callback error: " << message;
             orchestrator.add_plugin_message(Orchestrator::PluginMessageLevel::Error, nullptr, step, message);
@@ -189,15 +206,17 @@ inline void contain_callback_failure(Orchestrator &orchestrator, slicing_step_t 
     } catch (const std::exception &error) {
         record(error.what());
     } catch (...) {
-        try {
-            const char *step_name = builtin_step_name(step);
-            const std::string message = std::string("Unknown C++ exception in a host callback called from ") +
-                                        (step_name != nullptr ? step_name : "a step");
-            record(message.c_str());
-        } catch (...) {
-            // Building the text failed: still stop the step.
-            orchestrator.request_plugin_cancel_after_host_failure(print);
-        }
+        if (step == STEP_INFILL)
+            record("Unknown C++ exception in an infill host callback");
+        else
+            try {
+                const char *step_name = builtin_step_name(step);
+                const std::string message = std::string("Unknown C++ exception in a host callback called from ") +
+                                            (step_name != nullptr ? step_name : "a step");
+                record(message.c_str());
+            } catch (...) {
+                orchestrator.request_plugin_cancel_after_host_failure(print);
+            }
     }
 }
 

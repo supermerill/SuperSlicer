@@ -30,7 +30,9 @@ typedef int32_t (*raw_infill_pattern_prepare_fn)(void *ctx, const plugin_call_co
 
 /* Generate into the borrowed output for one surface. State is read-only.
    Required preparation must have succeeded, but may have yielded NULL. Concurrent calls
-   have distinct outputs. Return nonzero on success, zero on failure or stop. */
+   have distinct outputs. During infill emission, read only stable data from
+   other islands, not their extrusion buckets. The host does not lock those
+   buckets for readers. Return nonzero on success, zero on failure or stop. */
 typedef int32_t (*raw_infill_pattern_generate_fn)(void *ctx, const plugin_call_context *call,
     const void *state, const run_ctx_infill_pattern *surface);
 

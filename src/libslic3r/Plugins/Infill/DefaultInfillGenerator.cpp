@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -54,7 +55,8 @@ grouped, and every group is reported to the host through
 report_pattern_assignments() so the used pattern plugins can be initialized
 once for the Print. The pipeline session owns the recipes until finalization.
 
-Pipeline run opens islands in discovery order and replays their groups. Each
+Pipeline run joins one task per island; each task opens its own island
+and replays its groups in discovery order. Each
 surface still results in one pattern call, and the generated subtree is kept
 only when the pattern and density are valid. It receives an
 ExtrusionPropertyInfill containing the source surface id, the raw fill recipe
@@ -75,11 +77,12 @@ Representative direct calls, not loop nesting or a timeline:
         `-- report_pattern_assignments() [host callback]
 
     DefaultInfillGenerator::pipeline_run()
-        `-- run_island() [host opens one island and invokes its body]
-          `-- generate_surface_from_recipe()
-            |-- generate_pattern() [host callback]
-            |-- restore_prepared_bridge_dimensions() [matching transport only]
-            `-- append_region_island_extrusion() [host callback]
+        `-- parallel_for() [join all island work before returning]
+            `-- run_island() [host opens one island and invokes its body]
+                `-- generate_surface_from_recipe()
+                    |-- generate_pattern() [host callback]
+                    |-- restore_prepared_bridge_dimensions() [matching transport only]
+                    `-- append_region_island_extrusion() [host callback]
 
 Discovery visits layers, islands, region groups and surfaces, skipping empty,
 void or invalid recipes. It accumulates progress totals and reports each pattern.
@@ -930,6 +933,12 @@ void DefaultInfillGenerator::pipeline_run(PluginCall call, pipeline_infill_paylo
         const DefaultInfillWorkGroup *begin;
         const DefaultInfillWorkGroup *end;
     };
+    struct IslandRange {
+        const run_ctx_generate_infill *record;
+        const DefaultInfillWorkGroup *begin;
+        const DefaultInfillWorkGroup *end;
+    };
+    std::vector<IslandRange> islands;
     for (uint32_t index = 0; index < payload.count; ++index) {
         const run_ctx_generate_infill &record = payload.objects[index];
         const std::vector<DefaultInfillWorkGroup> &groups = session.objects[index].groups;
@@ -939,7 +948,18 @@ void DefaultInfillGenerator::pipeline_run(PluginCall call, pipeline_infill_paylo
             size_t end = begin + 1;
             while (end < groups.size() && groups[end].island == island)
                 ++end;
-            IslandWork work{call, session.progress, groups.data() + begin, groups.data() + end};
+            islands.push_back({&record, groups.data() + begin, groups.data() + end});
+            begin = end;
+        }
+    }
+    if (islands.size() > (std::numeric_limits<uint32_t>::max)())
+        throw std::overflow_error("Infill island count exceeds the parallel loop limit.");
+    // One range per island gives each task exclusive access to its buckets.
+    // The host checks that each publication targets the island opened by the task.
+    const auto emit = [&](PluginCall worker, uint32_t index, storage_handle *) {
+            worker.throw_if_cancelled();
+            const IslandRange &range = islands[index];
+            IslandWork work{worker, session.progress, range.begin, range.end};
             const auto generate = [](void *user, const run_ctx_generate_infill *ctx) noexcept -> int32_t {
                 const IslandWork &work = *static_cast<const IslandWork *>(user);
                 try {
@@ -959,14 +979,14 @@ void DefaultInfillGenerator::pipeline_run(PluginCall call, pipeline_infill_paylo
                 }
                 return 0;
             };
-            if (!record.run_island(&record, call.context(), reinterpret_cast<const layer_island_handle *>(island),
+            if (!range.record->run_island(range.record, worker.context(),
+                                   reinterpret_cast<const layer_island_handle *>(range.begin->island),
                                    &work, generate)) {
-                call.throw_if_cancelled();
+                worker.throw_if_cancelled();
                 throw std::runtime_error("Infill island emission was refused.");
             }
-            begin = end;
-        }
-    }
+    };
+    call.parallel_for(0, uint32_t(islands.size()), emit);
     session.progress.finish_run();
 }
 

@@ -194,11 +194,10 @@ typed dispatch and error reporting. output must be an empty
 mutable extrusion entity owned by the caller for the duration of the call; the
 selected pattern writes its generated paths into it. In discovery only patterns
 without required preparation can run. An ordinary refusal
-returns 0 with output unchanged. A C++ failure returns 0 with output empty;
-except for print cancellation, the host records the exception and requests
-plugin cancellation. An already requested stop returns 0 with output empty and
-no new message. CanceledException is left for the runner to rethrow as print
-cancellation.
+returns 0 with output unchanged. A contained pattern failure or a host
+exception returns 0 with output empty. The host reports an exception only if
+it claims the first stop. An already requested stop also returns 0 with
+output empty and no new message. The runner propagates Print cancellation.
 */
 // Generate paths for one surface into the caller-owned output entity.
 typedef int32_t (*infill_generate_pattern_fn)(
@@ -334,6 +333,8 @@ Normal usage:
   generate_pattern() and publish one surface at a time via
   append_region_island_extrusion(). Mutable extrusion getters and creation of
   region islands are not allowed on this Print during STEP_INFILL.
+  Read only stable inputs, such as surfaces, on other islands. Do not read
+  another island's extrusion buckets while tasks are emitting.
 
 host_context is an opaque pointer reserved for the host callbacks. Plugins must
 pass the original run_ctx_generate_infill pointer back to callbacks and must not

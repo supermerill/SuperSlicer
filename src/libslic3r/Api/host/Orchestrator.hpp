@@ -265,6 +265,8 @@ public:
         void request_plugin_cancel(const Plugin *failed_plugin = nullptr) noexcept;
         // Accept the first error and publish its cause and stop in one locked operation.
         bool try_stop_on_plugin_error(const Plugin *plugin, std::atomic_bool *execution_error) noexcept;
+        // Claim the first stop and publish the host as its cause.
+        bool try_stop_on_host_error() noexcept;
         // Stop this execution because the host failed, unless a cause is already recorded.
         void request_plugin_cancel_after_host_failure() noexcept;
         // Read the stop flag without taking the diagnostic mutex.

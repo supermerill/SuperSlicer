@@ -19,6 +19,11 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef SLIC3R_DEBUG_ANTS
+#include <iostream>
+#include "libslic3r/format.hpp"
+#endif
+
 #include <boost/log/trivial.hpp>
 #include <boost/random/mersenne_twister.hpp>
 #include <boost/random/uniform_real_distribution.hpp>
@@ -2307,7 +2312,7 @@ void monotonic_3_opt(std::vector<MonotonicRegionLink> & path, const std::vector<
 template<typename... TArgs>
 inline void print_ant(const std::string & fmt, TArgs &&... args) {
 #ifdef SLIC3R_DEBUG_ANTS
-    std::cout << format(fmt, std::forward<TArgs>(args)...) << std::endl;
+    std::cout << Slic3r::format(fmt, std::forward<TArgs>(args)...) << std::endl;
 #endif
 }
 
@@ -2498,11 +2503,6 @@ static std::vector<MonotonicRegionLink> chain_monotonic_regions(
         ](AntPath &path) {
 		return pow(path.pheromone, pheromone_alpha) * pow(path.visibility, pheromone_beta);
 	};
-
-#ifdef SLIC3R_DEBUG_ANTS
-    static int irun = 0;
-    ++irun;
-#endif /* SLIC3R_DEBUG_ANTS */
 
     int num_rounds_no_change = 0;
     for (int round = 0; round < num_rounds && num_rounds_no_change < num_rounds_no_change_exit; ++round)

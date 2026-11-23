@@ -170,17 +170,23 @@ static bool check_freeze(const Print *print, slicing_step_t last_editor_step, co
 #if defined(SLIC3R_STRICT_FREEZE)
     if (!allowed) {
         Orchestrator &orchestrator = Orchestrator::instance();
-        orchestrator.request_plugin_cancel_after_host_failure(print);
-        if (!print->claim_freeze_diagnostic())
-            return false;
         try {
+            const slicing_step_t step = print->running_step();
+            if (step == STEP_INFILL) {
+                if (!Steps::Detail::claim_infill_host_failure(orchestrator, print))
+                    return false;
+            } else {
+                orchestrator.request_plugin_cancel_after_host_failure(print);
+                if (!print->claim_freeze_diagnostic())
+                    return false;
+            }
             const std::string message = std::string("Frozen data-tree edit refused: ") + what +
-                " (running step " + Steps::Detail::step_name_for_diagnostic(orchestrator, print->running_step()) +
+                " (running step " + Steps::Detail::step_name_for_diagnostic(orchestrator, step) +
                 ", last editor " + Steps::Detail::step_name_for_diagnostic(orchestrator, last_editor_step) + ").";
             const int32_t id = orchestrator.store_error_message(message.c_str());
             // No plugin context reaches these getters; only the owning Print's step is attributable.
             orchestrator.add_plugin_message(Orchestrator::PluginMessageLevel::Error,
-                                            nullptr, print->running_step(), message.c_str(), id);
+                                            nullptr, step, message.c_str(), id);
         } catch (...) {
             // Cancellation survives diagnostic allocation failures at the C boundary.
         }
