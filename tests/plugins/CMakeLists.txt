@@ -387,22 +387,67 @@ if (WIN32)
 endif()
 set_target_properties(${_TEST_NAME}_tests PROPERTIES ENABLE_EXPORTS ON)
 
-# Exercise the metadata generated for an actual external plugin target. The
-# same test follows plugin.dll, plugin.so or plugin.dylib through the package
-# cache without duplicating version constants.
+target_compile_definitions(${_TEST_NAME}_tests PRIVATE
+    SLIC3R_TEST_BUILD_SLICER_VERSION=R"\(${SLIC3R_VERSION_FULL}\)")
+
+add_executable(plugins_external_tests plugins_external_tests.cpp test_external_polyholes.cpp)
+target_link_libraries(plugins_external_tests test_common libslic3r)
+set_target_properties(plugins_external_tests PROPERTIES FOLDER "tests")
+target_compile_definitions(plugins_external_tests PRIVATE
+    SLIC3R_TEST_EXTERNAL_WORK_DIRECTORY=R"\(${CMAKE_CURRENT_BINARY_DIR}\)")
+if (WIN32)
+    prusaslicer_copy_dlls(plugins_external_tests)
+endif()
+
+# Only this test target needs the real package and application.
 if (TARGET polyholes_plugin)
-    add_dependencies(${_TEST_NAME}_tests polyholes_plugin)
+    add_dependencies(plugins_external_tests polyholes_plugin)
     get_target_property(_polyholes_package_version
         polyholes_plugin SLIC3R_PLUGIN_PACKAGE_VERSION)
     get_target_property(_polyholes_slicer_version
         polyholes_plugin SLIC3R_PLUGIN_SLICER_VERSION)
-    target_compile_definitions(${_TEST_NAME}_tests PRIVATE
+    target_compile_definitions(plugins_external_tests PRIVATE
         SLIC3R_TEST_POLYHOLES_PLUGIN_DLL=R"\($<TARGET_FILE:polyholes_plugin>\)"
         SLIC3R_TEST_POLYHOLES_PACKAGE_VERSION=R"\(${_polyholes_package_version}\)"
         SLIC3R_TEST_POLYHOLES_SLICER_VERSION=R"\(${_polyholes_slicer_version}\)"
         SLIC3R_TEST_BUILD_SLICER_VERSION=R"\(${SLIC3R_VERSION_FULL}\)"
-        SLIC3R_TEST_BUILD_RC_VERSION=R"\(${SLIC3R_RC_VERSION_DOTS}\)"
     )
+endif()
+
+set(_plugins_external_cli_available FALSE)
+if (WIN32 AND TARGET polyholes_plugin AND TARGET Slic3r_app_console
+    AND TARGET python_plugin_loader AND TARGET python_polyholes_package)
+    set(_plugins_external_cli_available TRUE)
+    add_dependencies(plugins_external_tests Slic3r_app_console python_plugin_loader python_polyholes_package)
+    if (TARGET slic3rDllsCopy)
+        add_dependencies(plugins_external_tests slic3rDllsCopy)
+    endif()
+    target_compile_definitions(plugins_external_tests PRIVATE
+        SLIC3R_TEST_EXTERNAL_POLYHOLES_CLI=1
+        SLIC3R_TEST_CLI_EXECUTABLE=R"\($<TARGET_FILE:Slic3r_app_console>\)"
+        SLIC3R_TEST_DEFAULT_ACTIVATED_INI=R"\(${CMAKE_BINARY_DIR}/src/generated-resources/plugins/default_activated.ini\)")
+else()
+    message(STATUS "plugins_external_tests CLI comparison disabled: requires Windows with polyholes_plugin, Slic3r_app_console, python_plugin_loader, and python_polyholes_package.")
+endif()
+
+add_test(NAME plugins_external_metadata
+    COMMAND plugins_external_tests "[plugins][external][repository]" ${CATCH_EXTRA_ARGS})
+set_tests_properties(plugins_external_metadata PROPERTIES
+    LABELS "plugins;plugins-external"
+    TIMEOUT 120
+    FAIL_REGULAR_EXPRESSION "No tests ran")
+if (NOT TARGET polyholes_plugin)
+    set_tests_properties(plugins_external_metadata PROPERTIES DISABLED TRUE)
+endif()
+
+add_test(NAME plugins_external_tests
+    COMMAND plugins_external_tests "[plugins][external][polyholes][cli]" ${CATCH_EXTRA_ARGS})
+set_tests_properties(plugins_external_tests PROPERTIES
+    LABELS "plugins;plugins-external"
+    TIMEOUT 300
+    FAIL_REGULAR_EXPRESSION "No tests ran")
+if (NOT _plugins_external_cli_available)
+    set_tests_properties(plugins_external_tests PROPERTIES DISABLED TRUE)
 endif()
 
 if (TARGET flat_area_layer_height_plugin)
