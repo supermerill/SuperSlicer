@@ -6,28 +6,56 @@
 /* This library supplies controlled compatibility and registration cases to loader tests.
    The host is the slicer application. Its package loader opens a native shared
    library and looks up exported functions, functions available by name outside
-   the library. Build definitions select which deliberately invalid library this
+   the library. Build definitions select which test library this
    source represents; it is not a plugin used for normal slicing.
 
-   The loader queries slic3r_plugin_abi_version() before register_plugin(). The
-   former describes required versions of the C ABI, the binary calling interface
+   The loader queries slic3r_plugin_abi_version() before register_plugin().
+   slic3r_plugin_abi_version() describes required versions of the C ABI, the binary calling interface
    between library and application. Build definitions select incompatible versions,
    missing functions or invalid table sizes. The incompatible table is never
    passed to normal application execution.
 
+   A shared contract is a name and version checked across packages. The contract
+   variants publish the name "fixture.shared" with their build-selected version
+   through the list in plugin_loader_contract_entries.inc.
+
    When available, register_plugin() supplies the selected registration behavior,
-   including a deliberate exception or a no-op provider with typed metadata.
-   Loader tests open these libraries through
-   normal package discovery and inspect application-owned diagnostic reports.
+   including a deliberate exception or registration through a function found in
+   the running application without linking against it. The contract variants
+   register a no-op provider with a typed operation table. The host's Plugin object
+   copies the callback table fields. The library must stay loaded because the
+   copied function pointers still point to its callback code. Loader tests open
+   these libraries through normal package discovery and inspect application-owned reports.
 
    Loader call order:
      slic3r_plugin_abi_version
-     register_plugin, only after compatibility checks */
+     slic3r_plugin_contract_versions, if exported, to read the contract name and version
+     register_plugin, only after compatibility checks
+       For SLIC3R_TEST_CONTRACT_VERSION variants only:
+         Look up orchestrator_register_plugin, or throw if it is unavailable.
+         Pass the callback table to that function.
+     register_deferred_infill_fixture, when requested by a contract test:
+         Look up orchestrator_register_plugin_from_package, or throw if unavailable.
+         Register the typed infill provider with its package root. */
 
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+
+#ifdef SLIC3R_TEST_CONTRACT_VERSION
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#endif
 
 #ifdef SLIC3R_TEST_PLUGIN_LEGACY_ABI
 // Deliberately retain the old signature without including its new declaration.
@@ -68,7 +96,13 @@ static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES == 0, "Vtable version must be first
 extern "C" SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(slic3r_major_minor_version *requirements);
 #endif
 #ifndef SLIC3R_TEST_PLUGIN_MISSING_REGISTER
-// Register the configured probes with the borrowed host, or throw in the deliberate failure variants.
+// For the contract variants, look up orchestrator_register_plugin and use it
+// to register a static callback table with the borrowed orchestrator, which
+// manages plugins. Pass a null context pointer: get_plugin_data ignores it and
+// returns the static descriptor. On Windows,
+// search the executable first and then Slic3r.dll if it is already loaded.
+// No ownership is transferred. Throw to the C++ loader if the symbol is missing.
+// Other variants register metadata probes, do nothing or throw a deliberate test error.
 extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *host);
 #endif
 
@@ -223,8 +257,33 @@ private:
 #endif
 
 #ifdef SLIC3R_TEST_CONTRACT_VERSION
-// Register a typed infill provider at the supplied package root after the loader has returned.
-// The host copies the id and table pointers. No callbacks execute slicing.
+namespace {
+// Return the named host entry point without loading a library. On Windows,
+// search the executable and then the loaded Slic3r DLL. Throw if neither
+// provides the symbol, or if it is absent from the Unix global symbol scope.
+template <class Function>
+Function require_host_function(const char *name)
+{
+#ifdef _WIN32
+    FARPROC symbol = GetProcAddress(GetModuleHandleW(nullptr), name);
+    if (symbol == nullptr) {
+        HMODULE slic3r = GetModuleHandleW(L"Slic3r.dll");
+        if (slic3r != nullptr)
+            symbol = GetProcAddress(slic3r, name);
+    }
+#else
+    void *symbol = dlsym(RTLD_DEFAULT, name);
+#endif
+    if (symbol == nullptr)
+        throw std::runtime_error(std::string("Cannot find ") + name + " in the running host.");
+    return reinterpret_cast<Function>(symbol);
+}
+}
+
+// Register a typed infill provider at the supplied package root after the loader returns.
+// The descriptor is passed as the context, and the first call fixes the id for this loaded library.
+// The host copies the table fields and the id text; the module stays loaded for its callbacks,
+// which execute no slicing. Throw to the C++ caller if the host registration symbol is missing.
 extern "C" SLIC3R_PLUGIN_API void register_deferred_infill_fixture(
     orchestrator_handle *host, const char *root, const char *id);
 
@@ -256,7 +315,9 @@ extern "C" SLIC3R_PLUGIN_API void register_deferred_infill_fixture(
         table.get_interface = [](void *, const char *) -> const raw_interface_header * { return &pipeline.header; };
         return table;
     }();
-    orchestrator_register_plugin_from_package(host, {const_cast<raw_plugin_descriptor *>(&descriptor), &vtable}, root);
+    require_host_function<decltype(&orchestrator_register_plugin_from_package)>(
+        "orchestrator_register_plugin_from_package")(
+        host, {const_cast<raw_plugin_descriptor *>(&descriptor), &vtable}, root);
 }
 #endif
 
@@ -301,7 +362,8 @@ extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *host)
         };
         return result;
     }();
-    orchestrator_register_plugin(host, plugin_instance{nullptr, &table});
+    require_host_function<decltype(&orchestrator_register_plugin)>(
+        "orchestrator_register_plugin")(host, plugin_instance{nullptr, &table});
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_THROW_REGISTER
     throw std::runtime_error("Registration fixture failure.");

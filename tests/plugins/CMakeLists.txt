@@ -239,10 +239,11 @@ foreach(_contract_variant 1 2 failed)
         SLIC3R_PLUGIN_EXPORTS SLIC3R_TEST_CONTRACT_VERSION=${_contract_version}
         SLIC3R_TEST_CONTRACT_ID="fixture.contract.v${_contract_variant}")
     target_include_directories(plugin_loader_contract_v${_contract_variant}_fixture PRIVATE ../..)
-    if(WIN32)
-        target_link_libraries(plugin_loader_contract_v${_contract_variant}_fixture PRIVATE Slic3r)
-    else()
-        target_link_libraries(plugin_loader_contract_v${_contract_variant}_fixture PRIVATE libslic3r)
+    if(MSVC)
+        target_compile_options(plugin_loader_contract_v${_contract_variant}_fixture PRIVATE /EHs)
+    endif()
+    if(NOT WIN32)
+        target_link_libraries(plugin_loader_contract_v${_contract_variant}_fixture PRIVATE ${CMAKE_DL_LIBS})
     endif()
     set_target_properties(plugin_loader_contract_v${_contract_variant}_fixture PROPERTIES FOLDER "tests/plugins")
     add_dependencies(${_TEST_NAME}_tests plugin_loader_contract_v${_contract_variant}_fixture)
@@ -383,8 +384,8 @@ set_target_properties(${_TEST_NAME}_tests PROPERTIES C_STANDARD 11 C_STANDARD_RE
 if (WIN32)
     target_sources(${_TEST_NAME}_tests PRIVATE plugin_version_metadata.rc)
     prusaslicer_copy_dlls(${_TEST_NAME}_tests)
-    set_target_properties(${_TEST_NAME}_tests PROPERTIES ENABLE_EXPORTS ON)
 endif()
+set_target_properties(${_TEST_NAME}_tests PROPERTIES ENABLE_EXPORTS ON)
 
 # Exercise the metadata generated for an actual external plugin target. The
 # same test follows plugin.dll, plugin.so or plugin.dylib through the package

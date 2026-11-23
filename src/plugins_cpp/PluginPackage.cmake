@@ -301,7 +301,7 @@ function(slic3r_package_python_plugin target package_name entry_file)
             "${SLIC3R_PYTHON_ABI_CATALOG}"
         VERBATIM
     )
-    add_dependencies(${target} Slic3r slic3r_python_api_generated)
+    add_dependencies(${target} slic3r_python_api_generated)
     set_target_properties(${target} PROPERTIES
         FOLDER "plugins"
         SLIC3R_PLUGIN_PACKAGE_VERSION "${_package_version}"
