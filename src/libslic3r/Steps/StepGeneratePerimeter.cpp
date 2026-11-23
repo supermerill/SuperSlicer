@@ -382,9 +382,7 @@ thread_local PerimeterRunContext *g_active_perimeter_run = nullptr;
 bool has_deferred_stop(const PerimeterRunContext &run)
 {
     const plugin_run_context &generator = *run.generator_run_context;
-    const std::atomic_bool *first_error = generator.host_context != nullptr ? generator.host_context->first_error : nullptr;
     return run.region_group_failed || run.deferred_exception.captured() ||
-        (first_error != nullptr && first_error->load(std::memory_order_relaxed)) ||
         (generator.is_cancelled != nullptr && generator.is_cancelled(generator.host_context));
 }
 
@@ -392,10 +390,8 @@ void defer_current_perimeter_exception(PerimeterRunContext &run,
                                        const plugin_run_context *report_context) noexcept
 {
     // A C report may have won before an exception reaches the host.
-    const plugin_host_context *host_context = run.generator_run_context != nullptr ?
-        run.generator_run_context->host_context : nullptr;
-    const std::atomic_bool *first_error = host_context != nullptr ? host_context->first_error : nullptr;
-    if (first_error != nullptr && first_error->load(std::memory_order_relaxed))
+    if (run.orchestrator != nullptr &&
+        run.orchestrator->plugin_stop_cause(run.print).kind != Orchestrator::PluginStopCause::Kind::Unknown)
         return;
     if (!run.deferred_exception.capture_current())
         return;

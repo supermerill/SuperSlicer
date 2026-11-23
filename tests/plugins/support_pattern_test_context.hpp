@@ -1,11 +1,11 @@
-/* An isolated STEP_SUPPORT execution for code that samples infill patterns from a support family (the tip sampler of the tree
+/* A STEP_SUPPORT execution for code that samples infill patterns from a support family (the tip sampler of the tree
    family, slic3r_api::Support::Common::PatternService), without running the support step.
 
    The host builds the pattern callbacks of run_ctx_generate_support (ABI 1.2) in StepGenerateSupport.cpp over a lazy
    InfillPatternService. This fixture builds the same payload over a service that the test owns, as test_support_common.cpp does for
    the toolpath step: resolve_pattern_id() and generate_pattern() forward to the service. A failure inside a pattern is contained
-   like the host does (the call returns 0 and the message is kept in errors()); the host additionally requests the plugin
-   cancellation, which the test requests on its own pipeline execution too.
+   like the host does (the call returns 0 and the message is kept in errors()). Both the service and the family use the
+   Print's existing execution, or share a new execution when there is none.
 
        Print print; ... SupportGrid::prefix(print);
        PluginStorage storage;
@@ -26,6 +26,7 @@
 
 #include <catch2/catch.hpp>
 
+#include "plugin_test_helpers.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
@@ -38,10 +39,12 @@ namespace Slic3r::Test::SupportTree {
 class SupportPatternContext
 {
 public:
-    // Open an isolated family execution for callbacks borrowing this print.
+    // Bind the Print's execution before constructing the pattern service and family callbacks.
     explicit SupportPatternContext(Print &print)
-        : m_supportbase(), m_service(Orchestrator::instance(), print, 1, Steps::InfillPatternService::SetupPatterns::Refuse),
-          m_execution(Orchestrator::instance(), *Orchestrator::instance().get_plugin("support.family.tree"), print, STEP_SUPPORT, m_run)
+        : m_supportbase(), m_scope(Orchestrator::instance(), print),
+          m_service(Orchestrator::instance(), print, Steps::InfillPatternService::SetupPatterns::Refuse),
+          m_execution(Orchestrator::instance(), *Orchestrator::instance().get_plugin("support.family.tree"), print, STEP_SUPPORT,
+                      *Orchestrator::instance().find_run_context(&print))
     {
         m_payload.print = reinterpret_cast<const print_handle *>(&print);
         m_payload.object = print.objects().empty() ? nullptr : reinterpret_cast<const object_handle *>(&print.object(0));
@@ -138,9 +141,9 @@ private:
     }
 
     ActiveSupportBase m_supportbase;
+    Plugins::ScopedPrintRun m_scope;
     Steps::InfillPatternService m_service;
     run_ctx_generate_support m_payload = {};
-    Orchestrator::RunContext m_run;
     PluginExecution m_execution;
     mutable std::mutex m_mutex;
     std::map<std::string, size_t> m_calls;

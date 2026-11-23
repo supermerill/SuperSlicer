@@ -583,7 +583,7 @@ struct PatternServiceFixture
     PatternServiceFixture()
     {
         Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
-        service = std::make_unique<Steps::InfillPatternService>(Orchestrator::instance(), print, 1,
+        service = std::make_unique<Steps::InfillPatternService>(Orchestrator::instance(), print,
                                                                 Steps::InfillPatternService::SetupPatterns::Refuse);
         payload.print = reinterpret_cast<const print_handle *>(&print);
         payload.object = reinterpret_cast<const object_handle *>(&print.object(0));
@@ -593,6 +593,7 @@ struct PatternServiceFixture
     // The plugin runtime and its configuration caches must exist before the Print is built.
     bool runtime_ready = (Test::Plugins::ensure_plugin_test_runtime_initialized(), true);
     Print print;
+    Slic3r::Test::Plugins::ScopedPrintRun scope{Orchestrator::instance(), print};
     Model model;
     std::unique_ptr<Steps::InfillPatternService> service;
     run_ctx_support_toolpath payload = {};
@@ -1323,7 +1324,8 @@ TEST_CASE("Honeycomb plugin pieces equal the native honeycomb without connection
     Print print;
     Model model;
     Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
-    Steps::InfillPatternService service(host, print, 1, Steps::InfillPatternService::SetupPatterns::Refuse);
+    const Slic3r::Test::Plugins::ScopedPrintRun scope(host, print);
+    Steps::InfillPatternService service(host, print, Steps::InfillPatternService::SetupPatterns::Refuse);
     run_ctx_support_toolpath payload = {};
     payload.print = reinterpret_cast<const print_handle *>(&print);
     payload.object = reinterpret_cast<const object_handle *>(&print.object(0));
@@ -1463,7 +1465,7 @@ struct SmoothPrint
         Steps::StepLayerHeightGeneration::prepare(print);
         Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
         Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, print);
-        service = std::make_unique<Steps::InfillPatternService>(host, print, 1, Steps::InfillPatternService::SetupPatterns::Refuse);
+        service = std::make_unique<Steps::InfillPatternService>(host, print, Steps::InfillPatternService::SetupPatterns::Refuse);
         payload.print = reinterpret_cast<const print_handle *>(&print);
         payload.object = reinterpret_cast<const object_handle *>(&print.object(0));
         payload.host_context = service.get();
@@ -1471,6 +1473,7 @@ struct SmoothPrint
     }
     Print print;
     Model model;
+    Slic3r::Test::Plugins::ScopedPrintRun scope{Orchestrator::instance(), print};
     std::unique_ptr<Steps::InfillPatternService> service;
     run_ctx_support_toolpath payload = {};
 };

@@ -1,11 +1,15 @@
 #include <catch2/catch.hpp>
+#include "infill_pattern_test_session.hpp"
+#include "libslic3r/Steps/InfillPatternService.hpp"
 
 #include <array>
+#include <chrono>
 #include <initializer_list>
 #include <future>
 #include <random>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #include "perimeter_test_helpers.hpp"
@@ -29,6 +33,7 @@
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Plugins/Infill/AdaptiveCubic/AdaptiveFill.hpp"
+#include "libslic3r/Plugins/Infill/AdaptiveCubic/AdaptiveCubicPattern.hpp"
 #include "libslic3r/Plugins/Infill/AdaptiveCubic/AdaptivePaths.hpp"
 #include "libslic3r/Plugins/Infill/InfillPaths.hpp"
 #include "libslic3r/Steps/StepGenerateInfill.hpp"
@@ -286,7 +291,7 @@ TEST_CASE("Adaptive chaining matches native greedy and two exchanges", "[plugins
                 core.emplace_back(a, b);
                 plugin.emplace_back(work::Point(a.x(), a.y()), work::Point(b.x(), b.y()));
             }
-            require_paths(Slic3r::chain_polylines(std::move(core)), slic3r_api::Infill::Paths::chain_polylines(std::move(plugin), nullptr));
+            require_paths(Slic3r::chain_polylines(std::move(core)), slic3r_api::Infill::Paths::chain_polylines(std::move(plugin), {}));
         }
     }
 }
@@ -396,7 +401,7 @@ TEST_CASE("Adaptive complete paths match the native filler", "[plugins][adaptive
                 context.surface = reinterpret_cast<const surface_handle *>(&surface);
                 context.params = &raw;
                 context.output = output.mutable_handle();
-                adaptive::fill_surface(context, cache, handle, nullptr);
+                adaptive::fill_surface(context, cache, handle, {});
                 work::Polylines actual;
                 collect_paths(output.readonly(), actual);
                 require_paths(expected, actual, false);
@@ -570,7 +575,7 @@ TEST_CASE("Configured Cubic preparation reads only marked bridges", "[plugins][a
     const slic3r_api::Print print(reinterpret_cast<const print_handle *>(&prepared.print));
     const slic3r_api::Object view(reinterpret_cast<const object_handle *>(&object));
     std::unique_ptr<adaptive::AdaptiveCache> initial = adaptive::prepare_cache(
-        print, view, mode, nullptr);
+        print, view, mode, {});
     REQUIRE(initial->octree != nullptr);
     CHECK(initial->line_spacing == Approx(0.45 / (0.8 * 0.333333333f)));
 
@@ -580,16 +585,16 @@ TEST_CASE("Configured Cubic preparation reads only marked bridges", "[plugins][a
                                                     rectangle_with_hole_expolygon());
     Surface &extra = region.set_fill_surfaces().surfaces.back();
     const std::unique_ptr<adaptive::AdaptiveCache> solid = adaptive::prepare_cache(
-        print, view, mode, nullptr);
+        print, view, mode, {});
     CHECK(lines_snapshot(*initial->octree, 2.35) == lines_snapshot(*solid->octree, 2.35));
     extra.surface_type |= stModOverBridge;
     const std::unique_ptr<adaptive::AdaptiveCache> over = adaptive::prepare_cache(
-        print, view, mode, nullptr);
+        print, view, mode, {});
     CHECK(lines_snapshot(*initial->octree, 2.35) == lines_snapshot(*over->octree, 2.35));
     extra.surface_type = stPosInternal | stDensSolid | stModBridge;
     const std::string snapshot = surfaces_snapshot(object);
     const std::unique_ptr<adaptive::AdaptiveCache> bridge = adaptive::prepare_cache(
-        print, view, mode, nullptr);
+        print, view, mode, {});
     CHECK(surfaces_snapshot(object) == snapshot);
     const double bottom_z = unscaled(layer.scaled_bottom_z());
     CHECK(lines_snapshot(*initial->octree, bottom_z) != lines_snapshot(*bridge->octree, bottom_z));
@@ -598,7 +603,7 @@ TEST_CASE("Configured Cubic preparation reads only marked bridges", "[plugins][a
     PluginStorage storage;
     plugin_run_context context = probe_context(probe, storage);
     probe.cancel_at = 8;
-    CHECK_THROWS_AS(adaptive::prepare_cache(print, view, mode, &context),
+    CHECK_THROWS_AS(adaptive::prepare_cache(print, view, mode, slic3r_api::CancellationToken(&context)),
                     slic3r_api::PluginCancelled);
     CHECK(surfaces_snapshot(object) == snapshot);
     }
@@ -611,11 +616,21 @@ TEST_CASE("Adaptive setup owns generation caches without a pre-infill step", "[p
     prepare_surfaces(prepared);
     PrintObject &object = prepared.print.object(0);
     const std::string snapshot = surfaces_snapshot(object);
-    Plugin *plugin = Orchestrator::instance().get_plugin("adaptivecubic");
+    Orchestrator &orchestrator = Orchestrator::instance();
+    Plugin *plugin = orchestrator.get_plugin("adaptivecubic");
     REQUIRE(plugin != nullptr);
-    PluginStorage storage;
-    CallbackProbe probe;
-    plugin_run_context context = probe_context(probe, storage);
+    REQUIRE(plugin->infill_pattern_interface() != nullptr);
+    Test::Plugins::PatternTestSession session(orchestrator, *plugin, prepared.print);
+    static thread_local int builds = 0;
+    static thread_local Print *cancel_after_build = nullptr;
+    using slic3r_api::Infill::AdaptiveCubicPatternPlugin::observe_adaptive_cache_built;
+    const ScopeGuard detach([] { observe_adaptive_cache_built = nullptr; cancel_after_build = nullptr; });
+    observe_adaptive_cache_built = [] {
+        ++builds;
+        if (cancel_after_build != nullptr)
+            cancel_after_build->cancel();
+    };
+    builds = 0;
     raw_infill_pattern_params raw = test_recipe();
     raw_infill_pattern_assignment assignment = {};
     assignment.params = &raw;
@@ -628,39 +643,38 @@ TEST_CASE("Adaptive setup owns generation caches without a pre-infill step", "[p
     init.print = reinterpret_cast<const print_handle *>(&prepared.print);
     init.objects = objects.data();
     init.object_count = 1;
-    context.data = &init;
-    plugin->setup(context, 2);
-    REQUIRE(probe.error.empty());
-    const size_t preparation_checks = probe.checks;
-    REQUIRE(preparation_checks > 10);
-    probe.checks = 0;
-    init.object_count = 2;
-    plugin->setup(context, 2);
-    CHECK(probe.checks == preparation_checks + 1);
+    REQUIRE(session.prepare(init) != 0);
+    REQUIRE(session.has_state());
+    CHECK(builds == 1);
 
     Surface surface(stPosInternal | stDensSparse, rectangle_expolygon(-9., -9., 9., 9.));
     run_ctx_infill_pattern run = {};
     run.object = object_init.object;
     run.params = &raw;
     run.surface = reinterpret_cast<const surface_handle *>(&surface);
-    const auto render = [&]() {
-        slic3r_api::StoredExtrusionEntity output(context.plugin_storage);
+    const auto render = [&](bool succeeds = true) {
+        slic3r_api::StoredExtrusionEntity output(session.storage());
         run.output = output.mutable_handle();
-        context.data = &run;
-        plugin->setup_run(context);
-        plugin->run(context);
+        CHECK(bool(session.generate(run)) == succeeds);
         work::Polylines paths;
         collect_paths(output.readonly(), paths);
         return paths;
     };
     const work::Polylines first = render();
     REQUIRE_FALSE(first.empty());
+    init.object_count = 2;
+    builds = 0;
+    REQUIRE(session.prepare(init) != 0);
+    CHECK(builds == 1);
+    using Caches = std::map<const object_handle *, std::unique_ptr<adaptive::AdaptiveCache>>;
+    REQUIRE(session.has_state());
+    CHECK(static_cast<const Caches *>(session.state())->size() == 1);
     CHECK(paths_snapshot(first) == paths_snapshot(render()));
     CHECK(surfaces_snapshot(object) == snapshot);
+    session.finish();
     prepared.model.objects().front().volumes.front()->config.set_deserialize_strict("fill_density", "20%");
     prepared.print.apply(prepared.model, perimeter_config({{"fill_pattern", "adaptivecubic"}, {"fill_density", "80%"},
         {"infill_extrusion_width", "0.45"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}}));
-    Orchestrator &orchestrator = Orchestrator::instance();
     Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
@@ -675,20 +689,24 @@ TEST_CASE("Adaptive setup owns generation caches without a pre-infill step", "[p
         entry.object = reinterpret_cast<const object_handle *>(&prepared.print.object(0));
     run.object = objects.front().object;
     const std::string rebuilt_snapshot = surfaces_snapshot(prepared.print.object(0));
-    context.data = &init;
-    plugin->setup(context, 2);
+    REQUIRE(session.prepare(init) != 0);
     const work::Polylines changed = render();
     CHECK(paths_snapshot(first) != paths_snapshot(changed));
-    CHECK(probe.error.empty());
     CHECK(surfaces_snapshot(prepared.print.object(0)) == rebuilt_snapshot);
 
-    probe.checks = 0;
-    probe.cancel_at = 8;
-    context.data = &init;
-    plugin->setup(context, 2);
-    probe.cancel_at = 0;
-    CHECK(render().empty());
-    CHECK(probe.error.find("was not prepared") != std::string::npos);
+    builds = 0;
+    cancel_after_build = &prepared.print;
+    CHECK(session.prepare(init) == 0);
+    cancel_after_build = nullptr;
+    CHECK(builds == 1);
+    CHECK(prepared.print.canceled());
+    CHECK_FALSE(session.has_state());
+    prepared.print.restart();
+    (void) orchestrator.consume_plugin_messages();
+    CHECK(render(false).empty());
+    const auto messages = orchestrator.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().message.find("was not prepared") != std::string::npos);
     CHECK(surfaces_snapshot(prepared.print.object(0)) == rebuilt_snapshot);
 }
 
@@ -704,9 +722,6 @@ TEST_CASE("Adaptive and Support keep separate setup caches for one object", "[pl
     REQUIRE(adaptive_plugin != nullptr);
     REQUIRE(support_plugin != nullptr);
 
-    PluginStorage storage;
-    CallbackProbe probe;
-    plugin_run_context context = probe_context(probe, storage);
     raw_infill_pattern_params raw = test_recipe();
     raw_infill_pattern_assignment assignment = {};
     assignment.params = &raw;
@@ -720,32 +735,103 @@ TEST_CASE("Adaptive and Support keep separate setup caches for one object", "[pl
     init.object_count = 1;
 
     const Surface surface(stPosInternal | stDensSparse, rectangle_expolygon(-9., -9., 9., 9.));
-    const auto render = [&](Plugin &plugin) {
-        slic3r_api::StoredExtrusionEntity output(context.plugin_storage);
+    const auto render = [&](Test::Plugins::PatternTestSession &session) {
+        slic3r_api::StoredExtrusionEntity output(session.storage());
         run_ctx_infill_pattern run = {};
         run.object = object_init.object;
         run.params = &raw;
         run.surface = reinterpret_cast<const surface_handle *>(&surface);
         run.output = output.mutable_handle();
-        context.data = &run;
-        plugin.setup_run(context);
-        plugin.run(context);
+        CHECK(session.generate(run) != 0);
         work::Polylines paths;
         collect_paths(output.readonly(), paths);
         return paths;
     };
 
-    context.data = &init;
-    adaptive_plugin->setup(context, 1);
-    const work::Polylines adaptive_before = render(*adaptive_plugin);
+    Test::Plugins::PatternTestSession adaptive_session(Orchestrator::instance(), *adaptive_plugin, prepared.print);
+    REQUIRE(adaptive_session.prepare(init) != 0);
+    const work::Polylines adaptive_before = render(adaptive_session);
     CHECK_FALSE(adaptive_before.empty());
 
-    context.data = &init;
-    support_plugin->setup(context, 1);
-    CHECK_FALSE(render(*support_plugin).empty());
-    CHECK(paths_snapshot(adaptive_before) == paths_snapshot(render(*adaptive_plugin)));
-    CHECK(probe.error.empty());
+    Test::Plugins::PatternTestSession support_session(Orchestrator::instance(), *support_plugin, prepared.print);
+    REQUIRE(support_session.prepare(init) != 0);
+    CHECK_FALSE(render(support_session).empty());
+    CHECK(paths_snapshot(adaptive_before) == paths_snapshot(render(adaptive_session)));
     CHECK(surfaces_snapshot(object) == snapshot);
+}
+
+// Keep two prepared services live together and generate from both object caches.
+TEST_CASE("Prepared infill pattern services isolate simultaneous Prints", "[plugins][infill][pattern-sessions]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const char *id = GENERATE("adaptivecubic", "supportcubic", "lightning");
+    CAPTURE(id);
+    PreparedPerimeterPrint first, second;
+    prepare_surfaces(first, perimeter_config({{"fill_pattern", id}, {"fill_density", "20%"},
+        {"top_solid_layers", "3"}, {"bottom_solid_layers", "0"}}));
+    prepare_surfaces(second, perimeter_config({{"fill_pattern", id}, {"fill_density", "32%"},
+        {"top_solid_layers", "3"}, {"bottom_solid_layers", "0"}}));
+    Orchestrator &host = Orchestrator::instance();
+    const auto run_service = [&](Print &print, std::shared_future<void> start, std::atomic_int &prepared_count) {
+        Test::Plugins::ScopedPrintRun scope(host, print);
+        Steps::InfillPatternService service(host, print, Steps::InfillPatternService::SetupPatterns::Allow);
+        const auto pattern_id = service.resolve_pattern_id(id);
+        raw_infill_pattern_params recipe = test_recipe();
+        const PrintObject &object = print.object(0);
+        raw_infill_pattern_assignment assignment{};
+        assignment.params = &recipe;
+        raw_infill_pattern_object_init job{reinterpret_cast<const object_handle *>(&object), &assignment, 1};
+        run_ctx_infill_pattern_init batch{reinterpret_cast<const print_handle *>(&print), &job, 1};
+        run_ctx_infill_pattern surface{};
+        surface.print = batch.print;
+        surface.object = job.object;
+        surface.params = &recipe;
+        ExtrusionEntityCollection output;
+        surface.output = reinterpret_cast<extrusion_entity_handle *>(&output);
+        start.wait();
+        if (service.generate_pattern(pattern_id, surface) != 0 || !output.empty())
+            return size_t(0);
+        service.initialize_pattern(pattern_id, batch);
+        ++prepared_count;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (prepared_count.load() != 2 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        if (prepared_count.load() != 2)
+            return size_t(0);
+        size_t generated = 0;
+        for (const Layer &layer : object.layers()) {
+            surface.layer = reinterpret_cast<const layer_handle *>(&layer);
+            recipe.layer_id = uint32_t(layer.id());
+            recipe.z = layer.slice_z;
+            for (const LayerSliceIsland &island : layer.islands())
+                for (const LayerRegionIsland &group : island.regions_islands())
+                    for (const Surface &input : group.fill_surfaces()) {
+                        if (!input.has_fill_sparse())
+                            continue;
+                        surface.surface = reinterpret_cast<const surface_handle *>(&input);
+                        if (service.generate_pattern(pattern_id, surface) == 0)
+                            return size_t(0);
+                        generated += output.child_count();
+                        output.clear();
+                    }
+        }
+        return generated;
+    };
+    (void) host.consume_plugin_messages();
+    std::promise<void> gate;
+    const auto start = gate.get_future().share();
+    std::atomic_int prepared{0};
+    auto a = std::async(std::launch::async, run_service, std::ref(first.print), start, std::ref(prepared));
+    auto b = std::async(std::launch::async, run_service, std::ref(second.print), start, std::ref(prepared));
+    gate.set_value();
+    CHECK(a.get() > 0);
+    CHECK(b.get() > 0);
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 2);
+    for (const auto &message : messages) {
+        CHECK(message.plugin_id == id);
+        CHECK(message.message.find("needs preparation before generation") != std::string::npos);
+    }
 }
 
 TEST_CASE("Adaptive marked bridges stay in slicing coordinates for offset objects", "[plugins][adaptive-cubic]")
@@ -773,7 +859,7 @@ TEST_CASE("Adaptive marked bridges stay in slicing coordinates for offset object
     const std::string snapshot = surfaces_snapshot(object);
     const std::unique_ptr<adaptive::AdaptiveCache> cache = adaptive::prepare_cache(
         slic3r_api::Print(reinterpret_cast<const print_handle *>(&prepared.print)),
-        slic3r_api::Object(reinterpret_cast<const object_handle *>(&object)), adaptive::CubicMode::Adaptive, nullptr);
+        slic3r_api::Object(reinterpret_cast<const object_handle *>(&object)), adaptive::CubicMode::Adaptive, {});
 
     indexed_triangle_set model_mesh = object.model_object()->raw_indexed_triangle_set();
     std::vector<adaptive::Triangle> triangles;
@@ -892,7 +978,7 @@ TEST_CASE("Support Cubic preserves oriented paths through model transforms", "[p
         const slic3r_api::Print api_print(reinterpret_cast<const print_handle *>(&prepared.print));
         const slic3r_api::Object api_object(reinterpret_cast<const object_handle *>(&object));
         const std::unique_ptr<adaptive::AdaptiveCache> support_cache = adaptive::prepare_cache(
-            api_print, api_object, adaptive::CubicMode::Support, nullptr);
+            api_print, api_object, adaptive::CubicMode::Support, {});
         REQUIRE(support_cache->octree != nullptr);
 
         indexed_triangle_set model_mesh = object.model_object()->raw_indexed_triangle_set();
@@ -938,7 +1024,7 @@ TEST_CASE("Support Cubic preserves oriented paths through model transforms", "[p
                         context.surface = reinterpret_cast<const surface_handle *>(&surface);
                         context.params = &raw;
                         context.output = output.mutable_handle();
-                        adaptive::fill_surface(context, *support_cache, storage_handle_value, nullptr);
+                        adaptive::fill_surface(context, *support_cache, storage_handle_value, {});
                         work::Polylines actual;
                         collect_paths(output.readonly(), actual);
                         require_paths(expected, actual, false);
@@ -971,7 +1057,7 @@ TEST_CASE("Cubic modes use configured widths and maximum nozzle", "[plugins][ada
             prepare_surfaces(prepared, config);
             const std::unique_ptr<adaptive::AdaptiveCache> cache = adaptive::prepare_cache(
                 slic3r_api::Print(reinterpret_cast<const print_handle *>(&prepared.print)),
-                slic3r_api::Object(reinterpret_cast<const object_handle *>(&prepared.print.object(0))), mode, nullptr);
+                slic3r_api::Object(reinterpret_cast<const object_handle *>(&prepared.print.object(0))), mode, {});
             CHECK(cache->line_spacing == Approx(width.second / (0.2 * 0.333333333f)));
         }
     }
@@ -999,8 +1085,8 @@ TEST_CASE("Support Cubic spacing excludes Adaptive regions", "[plugins][support-
     const slic3r_api::Print api_print(reinterpret_cast<const print_handle *>(&prepared.print));
     const slic3r_api::Object api_object(reinterpret_cast<const object_handle *>(&object));
     const std::unique_ptr<adaptive::AdaptiveCache> support = adaptive::prepare_cache(
-        api_print, api_object, adaptive::CubicMode::Support, nullptr);
-    CHECK_THROWS_AS(adaptive::prepare_cache(api_print, api_object, adaptive::CubicMode::Adaptive, nullptr), std::runtime_error);
+        api_print, api_object, adaptive::CubicMode::Support, {});
+    CHECK_THROWS_AS(adaptive::prepare_cache(api_print, api_object, adaptive::CubicMode::Adaptive, {}), std::runtime_error);
 
     CHECK(support->mode == adaptive::CubicMode::Support);
     CHECK(support->line_spacing == Approx(7.5));
@@ -1030,25 +1116,30 @@ TEST_CASE("Cubic refuses recipe-only selection without a configured region", "[p
     init.object_count = 1;
     for (const char *id : {"adaptivecubic", "supportcubic"}) {
         INFO(id);
-        PluginStorage storage;
-        CallbackProbe probe;
-        plugin_run_context context = probe_context(probe, storage);
-        Plugin *plugin = Orchestrator::instance().get_plugin(id);
+        Orchestrator &host = Orchestrator::instance();
+        Plugin *plugin = host.get_plugin(id);
         REQUIRE(plugin != nullptr);
-        context.data = &init;
-        plugin->setup(context, 1);
-        CHECK(probe.error.find("requires a configured region") != std::string::npos);
-        probe.error.clear();
-        slic3r_api::StoredExtrusionEntity output(context.plugin_storage);
+        (void) host.consume_plugin_messages();
+        {
+            Test::Plugins::PatternTestSession session(host, *plugin, prepared.print);
+            CHECK(session.prepare(init) == 0);
+            CHECK_FALSE(session.has_state());
+            const auto messages = host.consume_plugin_messages();
+            REQUIRE(messages.size() == 1);
+            CHECK(messages.front().message.find("requires a configured region") != std::string::npos);
+        }
+        Test::Plugins::PatternTestSession session(host, *plugin, prepared.print);
+        slic3r_api::StoredExtrusionEntity output(session.storage());
         run_ctx_infill_pattern run = {};
         run.object = object_init.object;
         run.surface = reinterpret_cast<const surface_handle *>(&surface);
         run.params = &raw;
         run.output = output.mutable_handle();
-        context.data = &run;
-        plugin->run(context);
+        CHECK(session.generate(run) == 0);
         CHECK(output.empty());
-        CHECK(probe.error.find("was not prepared") != std::string::npos);
+        const auto messages = host.consume_plugin_messages();
+        REQUIRE(messages.size() == 1);
+        CHECK(messages.front().message.find("was not prepared") != std::string::npos);
         CHECK(surfaces_snapshot(object) == snapshot);
     }
 }
@@ -1150,10 +1241,10 @@ TEST_CASE("Adaptive and Support spacing remain separate in mixed regions", "[plu
     const slic3r_api::Object view(reinterpret_cast<const object_handle *>(&object));
     const std::unique_ptr<adaptive::AdaptiveCache> adaptive_cache = adaptive::prepare_cache(
         slic3r_api::Print(reinterpret_cast<const print_handle *>(&prepared.print)),
-        view, adaptive::CubicMode::Adaptive, nullptr);
+        view, adaptive::CubicMode::Adaptive, {});
     const std::unique_ptr<adaptive::AdaptiveCache> support_cache = adaptive::prepare_cache(
         slic3r_api::Print(reinterpret_cast<const print_handle *>(&prepared.print)),
-        view, adaptive::CubicMode::Support, nullptr);
+        view, adaptive::CubicMode::Support, {});
 
     CHECK(adaptive_cache->line_spacing == Approx(4.));
     CHECK(support_cache->line_spacing == Approx(5.4));

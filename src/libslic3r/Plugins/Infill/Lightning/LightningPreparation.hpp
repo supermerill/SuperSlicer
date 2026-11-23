@@ -7,6 +7,7 @@
 // Physical layer snapshots own outlines and parameters, never handles to mutable scratch geometry.
 #include "libslic3r/Plugins/Common/PolygonWorkBuffers.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 namespace slic3r_api { class Object; class Print; }
 
@@ -47,6 +48,6 @@ struct Inputs
 Parameters make_parameters(const std::vector<RegionSettings> &regions, double maximum_nozzle);
 // Copy all internal sparse/void outlines; views and scratch handles never escape setup preparation.
 Inputs read_inputs(const Print &print, const Object &object, storage_handle *scratch,
-                    const plugin_run_context *run_ctx);
+                    CancellationToken run_ctx);
 }}}
 #endif

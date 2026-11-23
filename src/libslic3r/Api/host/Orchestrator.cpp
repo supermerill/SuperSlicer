@@ -1539,6 +1539,24 @@ void Orchestrator::RunContext::request_plugin_cancel(const Plugin *failed_plugin
     }
 }
 
+bool Orchestrator::RunContext::try_stop_on_plugin_error(const Plugin *plugin, std::atomic_bool *execution_error) noexcept
+{
+    try {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->plugin_cancel_requested.load(std::memory_order_relaxed))
+            return false;
+        if (plugin != nullptr)
+            state_->stop_cause = {PluginStopCause::Kind::Plugin, plugin};
+        if (execution_error != nullptr)
+            execution_error->store(true, std::memory_order_relaxed);
+        state_->plugin_cancel_requested.store(true, std::memory_order_release);
+        return true;
+    } catch (...) {
+        // Even a failure to lock must prevent the run from continuing.
+        return !state_->plugin_cancel_requested.exchange(true, std::memory_order_acq_rel);
+    }
+}
+
 void Orchestrator::RunContext::request_plugin_cancel_after_host_failure() noexcept
 {
     try {

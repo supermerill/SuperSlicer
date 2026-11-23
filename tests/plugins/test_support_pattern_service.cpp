@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <future>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -32,6 +33,7 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/Steps/StepGenerateSupport.hpp"
+#include "libslic3r/Steps/StepRunner.hpp"
 #include "libslic3r/Steps/SupportPatternCallbacks.hpp"
 #include "libslic3r/Surface.hpp"
 
@@ -471,7 +473,8 @@ TEST_CASE("Support pattern relay preserves refusal order and contains probe fail
     Model model;
     Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
     Orchestrator &host = Orchestrator::instance();
-    Steps::InfillPatternService service(host, print, 1, Steps::InfillPatternService::SetupPatterns::Refuse);
+    const Slic3r::Test::Plugins::ScopedPrintRun scope(host, print);
+    Steps::InfillPatternService service(host, print, Steps::InfillPatternService::SetupPatterns::Refuse);
     RelayTestPolicy policy{nullptr, host};
     using Callbacks = Steps::SupportPatternCallbacks<run_ctx_support_toolpath, RelayTestPolicy, STEP_SUPPORT_TOOLPATH>;
     run_ctx_support_toolpath context{};
@@ -563,6 +566,8 @@ TEST_CASE("STEP_SUPPORT patterns fill a square with NULL island and region", "[p
 
 TEST_CASE("STEP_SUPPORT builds its pattern service on the first callback only", "[plugins][support-pattern-service]")
 {
+    pattern_empty_batch_count = 0;
+    pattern_finish_count = 0;
     {
         // A family that never samples a pattern does not pay for the setup() of the patterns.
         const ScopedPatternFamily activation(ProbeMode::None);
@@ -570,6 +575,8 @@ TEST_CASE("STEP_SUPPORT builds its pattern service on the first callback only", 
         Model model;
         run_support_step(print, model, {Test::TestMesh::cube_20x20x20});
         CHECK(pattern_setup_count == 0);
+        CHECK(pattern_empty_batch_count == 0);
+        CHECK(pattern_finish_count == 0);
     }
     // Two threads make their first call together (the family holds them at a barrier, and the test fails
     // if the barrier times out): one builds the service, once.
@@ -584,6 +591,187 @@ TEST_CASE("STEP_SUPPORT builds its pattern service on the first callback only", 
     if (concurrent)
         CHECK(threads_at_barrier == 2);
     CHECK(pattern_setup_count == 1);
+    CHECK(pattern_empty_batch_count == 1);
+    CHECK(pattern_finish_count == 1);
+}
+
+TEST_CASE("A support pattern session finishes even without a surface", "[plugins][support-pattern-service]")
+{
+    const ScopedPatternFamily activation(ProbeMode::None);
+    pattern_empty_batch_count = 0;
+    pattern_finish_count = 0;
+    Print print;
+    Model model;
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
+    Orchestrator &host = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(host, print);
+    {
+        Steps::InfillPatternService service(host, print, Steps::InfillPatternService::SetupPatterns::Refuse);
+        CHECK(service.resolve_pattern_id(probe_pattern_id) != INFILL_PATTERN_RUNTIME_ID_INVALID);
+        CHECK(pattern_setup_count == 1);
+        CHECK(pattern_empty_batch_count == 1);
+        CHECK(pattern_finish_count == 0);
+    }
+    CHECK(pattern_finish_count == 1);
+}
+
+TEST_CASE("A pattern finish error prevents support completion", "[plugins][support-pattern-service]")
+{
+    // Sample only the probe: the full matrix also emits deliberate refusal errors.
+    const ScopedPatternFamily activation(ProbeMode::Fail);
+    pattern_finish_count = 0;
+    pattern_fail_finish = true;
+    const ScopeGuard reset([] { pattern_fail_finish = false; });
+    Print print;
+    Model model;
+    Orchestrator &host = Orchestrator::instance();
+    (void) host.consume_plugin_messages();
+    CHECK_THROWS_WITH(run_support_step(print, model, {Test::TestMesh::cube_20x20x20}),
+        Catch::Contains("reported an error during finish"));
+    CHECK(pattern_finish_count == 1);
+    const auto messages = host.consume_plugin_messages();
+    CHECK(std::count_if(messages.begin(), messages.end(), [](const auto &message) {
+        return message.level == Orchestrator::PluginMessageLevel::Error;
+    }) == 1);
+    CHECK(has_error_message(messages, "probe pattern finish failure", probe_pattern_id));
+}
+
+TEST_CASE("A C support runner failure preserves the pattern diagnostic", "[plugins][support-pattern-service]")
+{
+    const ScopedPatternFamily activation(ProbeMode::None);
+    Orchestrator &host = Orchestrator::instance();
+    struct TableAccess : Plugin {
+        // Borrow the registered family's table cache to dispatch a raw C callback in this test.
+        static const raw_pipeline_interface *&table(Plugin &plugin)
+        { return plugin.*(&TableAccess::m_pipeline_interface); }
+    };
+    auto &cached = TableAccess::table(*host.get_plugin(SupportPatternFamilyProbe::k_id));
+    const auto *original = cached;
+    raw_pipeline_interface table = *original;
+    table.run = [](void *, const plugin_call_context *, void *payload, void *) -> int32_t {
+        const auto &batch = *static_cast<const pipeline_generate_support_payload *>(payload);
+        const auto *record = &batch.objects[0];
+        const auto id = record->resolve_pattern_id(record, probe_pattern_id);
+        return fill_square(record, probe_pattern_id, id).code == 0 ? 1 : 0;
+    };
+    cached = &table;
+    const ScopeGuard restore([&] { cached = original; });
+    pattern_fail_run = 1;
+    Print print;
+    Model model;
+    (void) host.consume_plugin_messages();
+    CHECK_THROWS_WITH(run_support_step(print, model, {Test::TestMesh::cube_20x20x20}),
+        Catch::Contains("after plugin '" + std::string(probe_pattern_id) + "' reported an error."));
+    CHECK(pattern_wrote_before_failure);
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(has_error_message(messages, "probe pattern run failure", probe_pattern_id));
+}
+
+TEST_CASE("Concurrent failed patterns clear both partial outputs and report once", "[plugins][support-pattern-service]")
+{
+    const ScopedPatternFamily activation(ProbeMode::None);
+    Print print;
+    Model model;
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
+    Orchestrator &host = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(host, print);
+    Steps::InfillPatternService service(host, print, Steps::InfillPatternService::SetupPatterns::Refuse);
+    const auto id = service.resolve_pattern_id(probe_pattern_id);
+    const raw_infill_pattern_params params = pattern_params(id, get_extents(test_square()));
+    static std::atomic_int partial{0};
+    partial = 0;
+    after_pattern_partial_write = [] {
+        ++partial;
+        const auto deadline = std::chrono::steady_clock::now() + wait_limit;
+        while (partial.load() != 2 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+    };
+    const ScopeGuard reset([] { after_pattern_partial_write = nullptr; });
+    pattern_fail_run = 1;
+    (void) host.consume_plugin_messages();
+    const auto generate = [&] {
+        ExtrusionEntityCollection output;
+        run_ctx_infill_pattern payload{};
+        payload.params = &params;
+        payload.output = reinterpret_cast<extrusion_entity_handle *>(&output);
+        try {
+            return std::make_pair(service.generate_pattern(id, payload) != 0, output.empty());
+        } catch (const Steps::Detail::PluginStopped &) {
+            return std::make_pair(false, output.empty());
+        }
+    };
+    auto first = std::async(std::launch::async, generate);
+    auto second = std::async(std::launch::async, generate);
+    CHECK(first.get() == std::make_pair(false, true));
+    CHECK(second.get() == std::make_pair(false, true));
+    CHECK(partial == 2);
+    CHECK(host.plugin_stop_cause(&print).plugin == host.get_plugin(probe_pattern_id));
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(has_error_message(messages, "probe pattern run failure", probe_pattern_id));
+}
+
+TEST_CASE("Partially prepared C pattern state is finished once", "[plugins][support-pattern-service]")
+{
+    const ScopedPatternFamily activation(ProbeMode::None);
+    Orchestrator &host = Orchestrator::instance();
+    struct TableAccess : Plugin {
+        // Replace the admitted table for this test without changing the provider.
+        static const raw_infill_pattern_interface *&table(Plugin &plugin)
+        { return plugin.*(&TableAccess::m_infill_pattern_interface); }
+    };
+    struct Probe {
+        Print *print;
+        bool cancel;
+        int finished = 0;
+        int generated = 0;
+        bool original_state = false;
+    };
+    const bool cancel = GENERATE(false, true);
+    Print print;
+    Model model;
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
+    Probe probe{&print, cancel};
+    auto &cached = TableAccess::table(*host.get_plugin(probe_pattern_id));
+    const auto *original = cached;
+    raw_infill_pattern_interface table = *original;
+    table.header.ctx = &probe;
+    table.prepare = [](void *ctx, const plugin_call_context *, const run_ctx_infill_pattern_init *, void **state) -> int32_t {
+        Probe &p = *static_cast<Probe *>(ctx);
+        *state = &p.finished;
+        if (p.cancel)
+            p.print->cancel();
+        return 0;
+    };
+    table.generate = [](void *ctx, const plugin_call_context *, const void *, const run_ctx_infill_pattern *) -> int32_t {
+        ++static_cast<Probe *>(ctx)->generated;
+        return 1;
+    };
+    table.finish = [](void *ctx, const plugin_call_context *, void *state) {
+        Probe &p = *static_cast<Probe *>(ctx);
+        p.original_state = state == &p.finished;
+        ++p.finished;
+    };
+    cached = &table;
+    const ScopeGuard restore([&] { cached = original; });
+    const Test::Plugins::ScopedPrintRun scope(host, print);
+    (void) host.consume_plugin_messages();
+    const auto build = [&] {
+        Steps::InfillPatternService service(host, print, Steps::InfillPatternService::SetupPatterns::Refuse);
+        service.generate_pattern(service.resolve_pattern_id(probe_pattern_id), {});
+    };
+    if (cancel)
+        CHECK_THROWS_AS(build(), CanceledException);
+    else
+        CHECK_THROWS_AS(build(), Steps::Detail::PluginStopped);
+    CHECK(probe.generated == 0);
+    CHECK(probe.finished == 1);
+    CHECK(probe.original_state);
+    const auto messages = host.consume_plugin_messages();
+    CHECK(messages.size() == (cancel ? 0 : 1));
+    if (!cancel)
+        CHECK(has_error_message(messages, "Infill pattern failed without a diagnostic.", probe_pattern_id));
 }
 
 TEST_CASE("STEP_SUPPORT patterns called by two threads of one family match a serial run", "[plugins][support-pattern-service]")

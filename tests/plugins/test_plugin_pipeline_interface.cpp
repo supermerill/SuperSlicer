@@ -22,6 +22,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
+#include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_pre_perimeter.h"
 #include "libslic3r/GCodeReader.hpp"
@@ -429,6 +430,55 @@ TEST_CASE("Activation validates the typed infill recipe modifier table", "[plugi
     REQUIRE_FALSE(host.set_plugin_active(modifier.data.id, true));
     CHECK(provider->infill_recipe_modifier_interface() == nullptr);
     CHECK(host.blocked_plugin_activations().at(modifier.data.id).find(invalid) != std::string::npos);
+}
+
+TEST_CASE("Activation validates pattern session callbacks", "[plugins][pipeline-v2][infill][abi]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static LegacyProbe probe("test.infill.admission.pattern");
+    static const raw_infill_pattern_interface valid{
+        {sizeof(raw_infill_pattern_interface), 1, 0, &probe}, false, nullptr,
+        [](void *, const plugin_call_context *, const void *, const run_ctx_infill_pattern *) -> int32_t { return 1; },
+        nullptr
+    };
+    static raw_infill_pattern_interface table = valid;
+    static const bool registered = [&] {
+        probe.data.step = INFILL_PATTERN;
+        plugin_vtable provider = legacy_table;
+        provider.get_interface = [](void *, const char *id) -> const raw_interface_header * {
+            return std::strcmp(id, SLIC3R_INFILL_PATTERN_INTERFACE_ID) == 0 && probe.publishes_module ?
+                &table.header : nullptr;
+        };
+        return host.register_plugin({&probe, &provider});
+    }();
+    REQUIRE(registered);
+    const ScopeGuard cleanup([&] {
+        table = valid;
+        probe.publishes_module = true;
+        host.set_plugin_active(probe.data.id, true);
+        host.set_plugin_active(probe.data.id, false);
+    });
+    const Plugin *plugin = host.get_plugin(probe.data.id);
+    REQUIRE(plugin != nullptr);
+    REQUIRE(host.set_plugin_active(probe.data.id, true));
+    CHECK(plugin->infill_pattern_interface() == &table);
+    const int invalid = GENERATE(0, 1, 2, 3, 4, 5);
+    if (invalid == 0)
+        probe.publishes_module = false;
+    else if (invalid == 1)
+        table.header.struct_size = offsetof(raw_infill_pattern_interface, finish);
+    else if (invalid == 2)
+        ++table.header.major;
+    else if (invalid == 3)
+        table.generate = nullptr;
+    else if (invalid == 4)
+        table.requires_preparation = true;
+    else
+        table.finish = [](void *, const plugin_call_context *, void *) {};
+    REQUIRE_FALSE(host.set_plugin_active(probe.data.id, true));
+    CHECK(plugin->infill_pattern_interface() == nullptr);
+    CHECK(host.blocked_plugin_activations().at(probe.data.id).find(SLIC3R_INFILL_PATTERN_INTERFACE_ID) != std::string::npos);
 }
 
 // Exercise the service lookup, rejection, dependants and reactivation through the host.

@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillPattern.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Plugins/Infill/ArachneInfill.hpp"
@@ -46,11 +46,11 @@ bool uses_arachne(const raw_infill_pattern_params &params);
 // Fill one component with Arachne walls, outer walls first, and append them to the group.
 void fill_component_arachne(storage_handle *storage, const ExPolygon &component, const Spacing &spacing,
                             const raw_infill_pattern_params &params,
-                            const Slic3r::Arachne::WallToolPathsSettings &settings, const plugin_run_context *run_ctx,
+                            const Slic3r::Arachne::WallToolPathsSettings &settings, CancellationToken run_ctx,
                             StoredExtrusionEntity &group);
 // Build the onion of one component as a ring nesting tree, then print it outside-in.
 void fill_component(storage_handle *storage, const ExPolygon &component, const Spacing &spacing,
-                    const raw_infill_pattern_params &params, const plugin_run_context *run_ctx, work::Polylines &out);
+                    const raw_infill_pattern_params &params, CancellationToken run_ctx, work::Polylines &out);
 // Store the rings of one level counter-clockwise, each with an empty child list.
 LevelRings append_level(const ExPolygonCollection &level, StoredPolygonCollection &rings,
                         std::vector<std::vector<uint32_t>> &children);
@@ -60,14 +60,14 @@ void link_levels(const ExPolygonCollection &outer_level, const LevelRings &outer
 // Walk the nesting tree depth first, printing each ring before the rings it encloses.
 void walk_rings(storage_handle *storage, StoredPolygonCollection &rings,
                 const std::vector<std::vector<uint32_t>> &children, const raw_infill_pattern_params &params,
-                const plugin_run_context *run_ctx, work::Polylines &out);
+                CancellationToken run_ctx, work::Polylines &out);
 // Reduced-bit integer distances retain the first candidate on equal distances, like nearest_point_index().
-NearestVertex nearest_vertex(const Polygon &polygon, c_point reference, const plugin_run_context *run_ctx);
+NearestVertex nearest_vertex(const Polygon &polygon, c_point reference, CancellationToken run_ctx);
 // Whether a box contains a point, borders included.
 bool box_contains(const c_bounding_box &box, c_point point);
 // Fixed group order preserves outside-in adhesion and keeps closed paths eligible for loop publication.
 void publish(const run_ctx_infill_pattern &ctx, storage_handle *storage, const work::Polylines &lines,
-             const plugin_run_context *run_ctx);
+             CancellationToken run_ctx);
 class ConcentricPattern;
 // One stateless provider serves independent surface calls.
 ConcentricPattern &instance(orchestrator_handle *orchestrator);
@@ -99,7 +99,7 @@ to the end of the previous one, before loop clipping.
 */
 void fill_component_arachne(storage_handle *storage, const ExPolygon &component, const Spacing &spacing,
                             const raw_infill_pattern_params &params,
-                            const Slic3r::Arachne::WallToolPathsSettings &settings, const plugin_run_context *run_ctx,
+                            const Slic3r::Arachne::WallToolPathsSettings &settings, CancellationToken run_ctx,
                             StoredExtrusionEntity &group)
 {
     const c_bounding_box box = component.contour().bounding_box();
@@ -140,7 +140,7 @@ every ring after the ring around it, for adhesion, and finishes a branch before
 moving to a sibling.
 */
 void fill_component(storage_handle *storage, const ExPolygon &component, const Spacing &spacing,
-                    const raw_infill_pattern_params &params, const plugin_run_context *run_ctx, work::Polylines &out)
+                    const raw_infill_pattern_params &params, CancellationToken run_ctx, work::Polylines &out)
 {
     StoredPolygonCollection rings(storage);
     std::vector<std::vector<uint32_t>> children;
@@ -220,7 +220,7 @@ void link_levels(const ExPolygonCollection &outer_level, const LevelRings &outer
 
 void walk_rings(storage_handle *storage, StoredPolygonCollection &rings,
                 const std::vector<std::vector<uint32_t>> &children, const raw_infill_pattern_params &params,
-                const plugin_run_context *run_ctx, work::Polylines &out)
+                CancellationToken run_ctx, work::Polylines &out)
 {
     // Each stack entry holds the rings of one sibling set that are still to print.
     c_point last_position{0, 0};
@@ -266,7 +266,7 @@ void walk_rings(storage_handle *storage, StoredPolygonCollection &rings,
         out.push_back(std::move(path));
 }
 
-NearestVertex nearest_vertex(const Polygon &polygon, c_point reference, const plugin_run_context *run_ctx)
+NearestVertex nearest_vertex(const Polygon &polygon, c_point reference, CancellationToken run_ctx)
 {
     NearestVertex nearest{0, std::numeric_limits<lengthsqr_t>::max()};
     const multipoint_const_view points = polygon.view();
@@ -291,7 +291,7 @@ bool box_contains(const c_bounding_box &box, c_point point)
 }
 
 void publish(const run_ctx_infill_pattern &ctx, storage_handle *storage, const work::Polylines &lines,
-             const plugin_run_context *run_ctx)
+             CancellationToken run_ctx)
 {
     StoredExtrusionEntity group(storage);
     for (size_t index = 0; index < lines.size(); ++index) {
@@ -306,10 +306,10 @@ void publish(const run_ctx_infill_pattern &ctx, storage_handle *storage, const w
         MutableExtrusionEntity(ctx.output).append_child_move(group.mutable_view());
 }
 
-class ConcentricPattern : public PluginBase
+class ConcentricPattern : public InfillPattern
 {
 public:
-    explicit ConcentricPattern(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    explicit ConcentricPattern(orchestrator_handle *orchestrator) : InfillPattern(orchestrator) {}
 
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override {
         if (keys != nullptr)
@@ -326,21 +326,19 @@ private:
         return none;
     }
     int32_t priority_impl() const noexcept override { return 9; }
-    const char *progress_message_format_impl() const noexcept override { return "Generating concentric infill: %u / %u surfaces"; }
     void inilialize_impl(storage_handle *) const override {
         PatternHelpers::add_self_to_pattern_list(m_orchestrator, "concentric", "Concentric",
             {"fill_pattern", "top_fill_pattern", "bottom_fill_pattern", "solid_fill_pattern"});
     }
-    void run_impl(const plugin_run_context *run_ctx) const override {
-        throw_if_cancelled(run_ctx);
-        const run_ctx_infill_pattern *ctx = plugin_ctx_as_infill_pattern(run_ctx);
-        if (ctx == nullptr || ctx->surface == nullptr || ctx->params == nullptr || ctx->output == nullptr ||
-            run_ctx->plugin_storage == nullptr)
+    // Add concentric paths to one borrowed surface output.
+    void fill(PluginCall call, const run_ctx_infill_pattern &surface, const void *) const override {
+        call.throw_if_cancelled();
+        storage_handle *storage = call.storage();
+        if (surface.surface == nullptr || surface.params == nullptr || surface.output == nullptr || storage == nullptr)
             return;
-        const Slic3r::Arachne::WallToolPathsSettings arachne_settings = uses_arachne(*ctx->params) ?
-            ArachneInfill::read_settings(*ctx) : Slic3r::Arachne::WallToolPathsSettings{};
-        fill_concentric_surface(*ctx, run_ctx->plugin_storage, run_ctx, arachne_settings);
-        progress().increment();
+        const Slic3r::Arachne::WallToolPathsSettings arachne_settings = uses_arachne(*surface.params) ?
+            ArachneInfill::read_settings(surface) : Slic3r::Arachne::WallToolPathsSettings{};
+        fill_concentric_surface(surface, storage, CancellationToken(call), arachne_settings);
     }
 };
 
@@ -351,7 +349,7 @@ ConcentricPattern &instance(orchestrator_handle *orchestrator)
 }
 } // namespace
 
-void fill_concentric_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, const plugin_run_context *run_ctx,
+void fill_concentric_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, CancellationToken run_ctx,
                              const Slic3r::Arachne::WallToolPathsSettings &arachne_settings)
 {
     throw_if_cancelled(run_ctx);

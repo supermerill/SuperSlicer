@@ -112,22 +112,8 @@ struct HostContext
     }
 };
 
-// Number of auxiliary fill surfaces of the print, advertised to the pattern
-// plugins as their maximum run count.
-size_t count_auxiliary_surfaces(const Print &print);
 // Bind the shared noexcept relay to this step's prebuilt service policy.
 using PatternCallbacks = SupportPatternCallbacks<run_ctx_support_toolpath, HostContext, STEP_SUPPORT_TOOLPATH>;
-
-size_t count_auxiliary_surfaces(const Print &print)
-{
-    size_t count = 0;
-    for (const PrintObject &object : print.objects())
-        for (const Layer &layer : object.auxiliary_layers())
-            for (const LayerSliceIsland &island : layer.islands())
-                for (const LayerRegionIsland &region_island : island.regions_islands())
-                    count += region_island.fill_surfaces().size();
-    return count;
-}
 
 } // namespace
 
@@ -162,8 +148,9 @@ void run_step(Orchestrator &orchestrator, Print &print)
     // initialization pass are refused because this step has none. The service
     // sets up the patterns, so it is skipped when no algorithm can call them.
     std::optional<InfillPatternService> patterns;
+    std::atomic_bool first_error{false};
     if (!orchestrator.get_active_plugins_for_step(STEP_SUPPORT_TOOLPATH).empty())
-        patterns.emplace(orchestrator, print, count_auxiliary_surfaces(print),
+        patterns.emplace(orchestrator, print,
                          InfillPatternService::SetupPatterns::Refuse);
     // Without an active algorithm the runner never builds a payload; the null
     // check keeps the factory safe even if that selection rule changes.
@@ -206,16 +193,19 @@ void run_step(Orchestrator &orchestrator, Print &print)
             }
             pipeline_support_toolpath_payload payload{uint32_t(objects.size()), objects.data(), object_indices.data(),
                                                        uint32_t(print.objects().size())};
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT_TOOLPATH, *entry.plugin, *table, &payload);
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT_TOOLPATH, *entry.plugin, *table, &payload,
+                                        {}, &first_error);
         } else {
             Detail::run_object_step_plugin(orchestrator, print, STEP_SUPPORT_TOOLPATH, *entry.plugin,
-                                           entry.object_indices, print.objects().size(), make_record);
+                                           entry.object_indices, print.objects().size(), make_record, &first_error);
             print.pipeline_progress().complete_plugin(STEP_SUPPORT_TOOLPATH, entry.plugin->get_id());
         }
         // Only a joined, successful provider contributes its exclusive role group.
         for (const size_t idx : entry.object_indices)
             provided[idx].insert(entry.plugin->get_exclusive_group());
     }
+    if (patterns)
+        patterns->finish();
     Detail::validate_or_report(validate_post, print, "Support-toolpath post-step validation");
     // Empty paths are complete only after the matching family and required roles
     // finish. When no material is expected, no producer is required.

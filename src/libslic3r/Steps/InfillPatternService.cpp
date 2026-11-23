@@ -6,11 +6,22 @@
 /* Implementation of the shared INFILL_PATTERN service (see the header for the
    usage sequence and the concurrency rules).
 
-   The constructor is the only writer: it walks the active pattern plugins once
-   and stores, per plugin, the runtime id, the guarded host context, the error
-   flag and a ready-made plugin_run_context. Every later call only reads those
-   entries and copies the run context, so no map insertion can happen while
-   step plugins call patterns from several threads.
+   The constructor assigns compact runtime IDs to the active typed providers.
+   Each entry owns an execution for diagnostics and allocations, and an
+   optional state returned by prepare. Generation reads that state without
+   modifying the entry, so different surfaces may generate at once. Destruction
+   finishes any opened state after generation, including a partial preparation.
+
+       InfillPatternService()
+           `-- initialize_pattern() [empty support batch if eligible]
+               `-- table.prepare() [open provider state]
+       generate_pattern()
+           |-- pattern_for_generation() [resolve the runtime ID]
+           |-- Plugin::generate_infill_pattern() [borrow state and output]
+           `-- check_result() [attribute failure; clear failed output]
+       Pattern::~Pattern()
+           `-- close() -> table.finish() [fallback during unwinding]
+       finish() -> close() [release all states before checking for a stop]
 
    The file also holds failure containment for the host payload callbacks of
    steps that offer the pattern callbacks, and for the STEP_INFILL assignment,
@@ -20,8 +31,8 @@
 #include "InfillPatternService.hpp"
 
 #include <cassert>
-#include <set>
 #include <string>
+#include <utility>
 
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -31,23 +42,56 @@
 namespace Slic3r::Steps {
 namespace {
 
-// True for pattern plugins that build their state in setup() from the
-// discovery payload of STEP_INFILL and fail without it.
-bool pattern_requires_setup(const Plugin &plugin);
-// The C ABI has no flag telling that a pattern needs setup-time
-// initialization, so the known ones are listed by stable id. A pattern added to
-// this family must be added here to get a clear refusal outside STEP_INFILL.
-bool pattern_requires_setup(const Plugin &plugin)
+// Attribute a zero result to its provider unless an earlier failure or stop won.
+void check_result(Orchestrator &host, Print &print, const Plugin &plugin,
+                  PluginExecution &execution, int32_t result, const char *phase);
+
+void check_result(Orchestrator &host, Print &print, const Plugin &plugin,
+                  PluginExecution &execution, int32_t result, const char *phase)
 {
-    static const std::set<std::string> ids { "lightning", "adaptivecubic", "supportcubic" };
-    return ids.count(plugin.get_id()) != 0;
+    if (result == 0 && !execution.stopped())
+        plugin_call_report_error(execution.handle(), "Infill pattern failed without a diagnostic.");
+    const std::atomic_bool failed {execution.failed()};
+    Detail::throw_if_plugin_stopped(host, print, INFILL_PATTERN, plugin, failed, phase);
 }
 
 } // namespace
 
+InfillPatternService::Pattern::~Pattern() noexcept
+{
+    close();
+}
+
+void InfillPatternService::Pattern::close() noexcept
+{
+    if (state != nullptr) {
+        void *owned = std::exchange(state, nullptr);
+        try {
+            const auto scope = execution->bind_run();
+            table->finish(table->header.ctx, execution->handle(), owned);
+        } catch (...) {
+            if (!execution->stopped())
+                plugin_call_report_error(execution->handle(), "Infill pattern finish threw an exception.");
+        }
+    }
+}
+
+void InfillPatternService::finish()
+{
+    for (auto &[id, pattern] : m_patterns)
+        pattern.close();
+    m_print.throw_if_canceled();
+    if (!m_orchestrator.is_plugin_cancelled(&m_print))
+        return;
+    const auto cause = m_orchestrator.plugin_stop_cause(&m_print);
+    for (const auto &[id, pattern] : m_patterns)
+        if (pattern.execution->failed() || cause.plugin == pattern.plugin)
+            check_result(m_orchestrator, m_print, *pattern.plugin, *pattern.execution, 1, "finish");
+    throw Detail::PluginStopped("Infill pattern service stopped during finish.");
+}
+
 InfillPatternService::InfillPatternService(Orchestrator &orchestrator,
                                            Print &print,
-                                           size_t run_count,
                                            SetupPatterns setup_patterns)
     : m_orchestrator(orchestrator), m_print(print), m_setup_patterns(setup_patterns)
 {
@@ -55,33 +99,29 @@ InfillPatternService::InfillPatternService(Orchestrator &orchestrator,
     // the C ABI. They are rebuilt for each run; plugin config and UI keep using
     // plugin->get_id().
     infill_pattern_runtime_id next_runtime_id = 1;
+    Orchestrator::RunContext *run = orchestrator.find_run_context(&print);
     for (Plugin *plugin : orchestrator.get_active_plugins_for_step(INFILL_PATTERN)) {
-        if (plugin == nullptr)
+        if (plugin == nullptr || plugin->infill_pattern_interface() == nullptr)
             continue;
+        if (run == nullptr)
+            throw std::logic_error("Infill patterns require a Print run scope.");
 
         const infill_pattern_runtime_id runtime_id = next_runtime_id++;
         m_runtime_ids_by_plugin_id.emplace(plugin->get_id(), runtime_id);
         Pattern &pattern = m_patterns[runtime_id];
         pattern.plugin = plugin;
-        pattern.host_context = Detail::prepare_guarded_plugin_host_context(
-            orchestrator, INFILL_PATTERN, *plugin, print, pattern.execution_error);
-        pattern.host_context.object_count = run_count;
-        // Preparing the run context here also creates the plugin storage entry,
-        // so concurrent calls never insert into the orchestrator storage map.
-        pattern.run_context = orchestrator.prepare_plugin_run_context(INFILL_PATTERN, plugin, &pattern.host_context);
+        pattern.table = plugin->infill_pattern_interface();
+        pattern.execution = std::make_unique<PluginExecution>(orchestrator, *plugin, print, INFILL_PATTERN, *run,
+                                                              &m_first_error);
     }
 
-    // Without an initialization pass, setup() must still run once before the
-    // first call: it binds per-run plugin state such as the progress reporter
-    // to this run's host context, which would otherwise point to a context of
-    // an earlier, destroyed run. The empty payload tells the pattern that no
-    // work group was discovered.
+    // Support has no discovery batch, but may open Print-local optional state.
     if (setup_patterns == SetupPatterns::Refuse) {
         run_ctx_infill_pattern_init payload = {};
         payload.print = reinterpret_cast<const print_handle *>(&print);
         for (const std::pair<const infill_pattern_runtime_id, Pattern> &entry : m_patterns)
-            if (!pattern_requires_setup(*entry.second.plugin))
-                this->initialize_pattern(entry.first, payload, uint32_t(run_count));
+            if (!entry.second.table->requires_preparation)
+                this->initialize_pattern(entry.first, payload);
     }
 }
 
@@ -129,19 +169,29 @@ const char *InfillPatternService::pattern_plugin_id(infill_pattern_runtime_id pa
 }
 
 void InfillPatternService::initialize_pattern(infill_pattern_runtime_id pattern_id,
-                                              run_ctx_infill_pattern_init payload,
-                                              uint32_t surface_count)
+                                             const run_ctx_infill_pattern_init &payload)
 {
     const std::map<infill_pattern_runtime_id, Pattern>::iterator found = m_patterns.find(pattern_id);
     if (found == m_patterns.end())
         return;
 
     Pattern &pattern = found->second;
-    plugin_run_context setup_context = pattern.run_context;
-    setup_context.data = &payload;
-    pattern.plugin->setup(setup_context, surface_count);
-    Detail::throw_if_plugin_stopped(
-        m_orchestrator, m_print, INFILL_PATTERN, *pattern.plugin, pattern.execution_error, "initialize_object");
+    if (pattern.prepared || pattern.table->prepare == nullptr ||
+        (m_setup_patterns == SetupPatterns::Refuse && pattern.table->requires_preparation))
+        return;
+    const auto scope = pattern.execution->bind_run();
+    int32_t result = 0;
+    if (!pattern.execution->stopped()) {
+        try {
+            result = pattern.table->prepare(pattern.table->header.ctx, pattern.execution->handle(), &payload, &pattern.state);
+        } catch (const std::exception &error) {
+            plugin_call_report_error(pattern.execution->handle(), error.what());
+        } catch (...) {
+            plugin_call_report_error(pattern.execution->handle(), "Infill pattern prepare threw an exception.");
+        }
+    }
+    check_result(m_orchestrator, m_print, *pattern.plugin, *pattern.execution, result, "initialize_object");
+    pattern.prepared = true;
 }
 
 int32_t InfillPatternService::generate_pattern(infill_pattern_runtime_id pattern_id, run_ctx_infill_pattern payload)
@@ -150,13 +200,12 @@ int32_t InfillPatternService::generate_pattern(infill_pattern_runtime_id pattern
     if (pattern == nullptr)
         return 0;
 
-    // Without the STEP_INFILL initialization pass these patterns have no
-    // per-object cache and would fail inside run(). Refuse them up front with
-    // an error the user can act on instead.
-    if (m_setup_patterns == SetupPatterns::Refuse && pattern_requires_setup(*pattern->plugin)) {
+    // Refuse required preparation that has not completed, without dispatching generation.
+    if (pattern->table->requires_preparation && !pattern->prepared) {
         const std::string message = "Infill pattern '" + pattern->plugin->get_id() +
-                                    "' needs the STEP_INFILL initialization pass and cannot be called "
-                                    "from this step; no path was generated.";
+            (m_setup_patterns == SetupPatterns::Refuse ?
+                "' needs the STEP_INFILL initialization pass and cannot be called from this step; no path was generated." :
+                "' needs preparation before generation; no path was generated.");
         m_orchestrator.add_plugin_message(Orchestrator::PluginMessageLevel::Error,
                                           pattern->plugin,
                                           INFILL_PATTERN,
@@ -167,15 +216,27 @@ int32_t InfillPatternService::generate_pattern(infill_pattern_runtime_id pattern
     // The pattern plugin receives the exact surface recipe and an empty output
     // extrusion root. It does not know how it was selected; that remains the
     // responsibility of the calling step and the runtime registry above.
-    plugin_run_context run_context = pattern->run_context;
-    run_context.data = &payload;
-    pattern->plugin->setup_run(run_context);
-    Detail::throw_if_plugin_stopped(
-        m_orchestrator, m_print, INFILL_PATTERN, *pattern->plugin, pattern->execution_error, "setup_run");
-    pattern->plugin->run(run_context);
-    Detail::throw_if_plugin_stopped(
-        m_orchestrator, m_print, INFILL_PATTERN, *pattern->plugin, pattern->execution_error, "run");
-    return 1;
+    const auto scope = pattern->execution->bind_run();
+    try {
+        int32_t result = 0;
+        if (!pattern->execution->stopped()) {
+            try {
+                result = pattern->plugin->generate_infill_pattern(pattern->execution->handle(), pattern->state, payload);
+            } catch (const std::exception &error) {
+                plugin_call_report_error(pattern->execution->handle(), error.what());
+            } catch (...) {
+                plugin_call_report_error(pattern->execution->handle(), "Infill pattern generate threw an exception.");
+            }
+        }
+        if (result == 0 && payload.output != nullptr)
+            empty_output(payload.output);
+        check_result(m_orchestrator, m_print, *pattern->plugin, *pattern->execution, result, "run");
+        return result != 0;
+    } catch (...) {
+        if (payload.output != nullptr)
+            empty_output(payload.output);
+        throw;
+    }
 }
 
 InfillPatternService::Pattern *InfillPatternService::pattern_for_generation(infill_pattern_runtime_id pattern_id)

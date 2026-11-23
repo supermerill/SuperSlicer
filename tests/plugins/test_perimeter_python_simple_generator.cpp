@@ -512,6 +512,8 @@ class StoppingGenerator final : public slic3r_api::PluginBase
 public:
     // Build a provider with the normal legacy generator lifecycle.
     explicit StoppingGenerator(orchestrator_handle *host) : PluginBase(host) {}
+    // Also unwind from the node callback when requested by the test.
+    bool throw_after_report = false;
 
 private:
     // Identify the test generator and the step it serves.
@@ -527,14 +529,16 @@ private:
         const run_ctx_generate_perimeter *payload = plugin_ctx_as_generate_perimeter(run);
         const slic3r_api::LayerIsland island(payload->island);
         const layer_region_handle *region = island.region(0).handle();
-        payload->run_region_group(payload, &region, 1, nullptr, nullptr, &generate);
+        payload->run_region_group(payload, &region, 1, nullptr, const_cast<StoppingGenerator *>(this), &generate);
     }
 
-    // Fail the generator and return normally so the host must observe cancellation before publishing.
-    static int32_t generate(void *, perimeter_generation_context *context, perimeter_node *,
-                            expolygon_collection_handle *, expolygon_collection_handle *) noexcept
+    // Fail the generator and optionally unwind before the host checks the stop.
+    static int32_t generate(void *user, perimeter_generation_context *context, perimeter_node *,
+                            expolygon_collection_handle *, expolygon_collection_handle *)
     {
         slic3r_api::report_error(context->run_ctx, "generator stopped during node generation");
+        if (static_cast<const StoppingGenerator *>(user)->throw_after_report)
+            throw slic3r_api::PluginCancelled{};
         return 1;
     }
 };
@@ -659,6 +663,7 @@ TEST_CASE("A perimeter module sees a generator failure in its end hook", "[plugi
         REQUIRE(host.register_plugin(module.c_instance()));
 
     module.set_phase(FailingNativeModule::Phase::ObserveGenerator);
+    generator.throw_after_report = GENERATE(false, true);
     const PerimeterCancellationCapture capture =
         run_perimeter_cancellation_case(perimeter_config({}), {STOPPING_GENERATOR, FAILING_NATIVE_MODULE});
     CHECK(capture.runtime_error);

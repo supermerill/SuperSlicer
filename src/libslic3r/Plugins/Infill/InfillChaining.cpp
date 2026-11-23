@@ -45,9 +45,9 @@ struct Cost
 using Span = std::pair<size_t, size_t>;
 
 // Whole paths remain independent; endpoint links describe travel order, not extruded connectors.
-Polylines greedy_chain(Polylines lines, const plugin_run_context *run_ctx);
+Polylines greedy_chain(Polylines lines, CancellationToken run_ctx);
 // Two exchanges shorten travel while retaining each source path and its possible reversal.
-void improve(std::vector<Edge> &edges, const plugin_run_context *run_ctx);
+void improve(std::vector<Edge> &edges, CancellationToken run_ctx);
 // Search native span permutations and reversal bits without changing equal-cost choices.
 std::pair<double, size_t> minimum_crossover(const std::vector<Edge> &edges, const std::array<Span, 3> &spans,
                                            const std::array<Cost, 3> &costs, double current);
@@ -170,7 +170,7 @@ struct Chain
     }
 };
 
-Polylines greedy_chain(Polylines lines, const plugin_run_context *run_ctx)
+Polylines greedy_chain(Polylines lines, CancellationToken run_ctx)
 {
     if (lines.size() < 2)
         return lines;
@@ -348,7 +348,7 @@ std::pair<double, size_t> minimum_crossover(const std::vector<Edge> &edges, cons
     return {best, best_flip};
 }
 
-void improve(std::vector<Edge> &edges, const plugin_run_context *run_ctx)
+void improve(std::vector<Edge> &edges, CancellationToken run_ctx)
 {
     std::vector<Cost> costs(edges.size());
     std::vector<Edge> temporary(edges);
@@ -417,7 +417,7 @@ void improve(std::vector<Edge> &edges, const plugin_run_context *run_ctx)
 } // namespace
 
 StoredPolylineCollection store_polylines(storage_handle *storage, const work::Polylines &lines,
-                                         const plugin_run_context *run_ctx)
+                                         CancellationToken run_ctx)
 {
     throw_if_cancelled(run_ctx);
     StoredPolylineCollection result(storage);
@@ -434,7 +434,7 @@ StoredPolylineCollection store_polylines(storage_handle *storage, const work::Po
     return result;
 }
 
-work::Polylines read_polylines(const PolylineCollection &lines, const plugin_run_context *run_ctx)
+work::Polylines read_polylines(const PolylineCollection &lines, CancellationToken run_ctx)
 {
     throw_if_cancelled(run_ctx);
     work::Polylines result;
@@ -453,7 +453,7 @@ work::Polylines read_polylines(const PolylineCollection &lines, const plugin_run
     return result;
 }
 
-work::Polylines chain_polylines(work::Polylines lines, const plugin_run_context *run_ctx)
+work::Polylines chain_polylines(work::Polylines lines, CancellationToken run_ctx)
 {
     lines = greedy_chain(std::move(lines), run_ctx);
     if (lines.size() < 2)

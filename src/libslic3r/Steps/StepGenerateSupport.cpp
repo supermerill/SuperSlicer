@@ -50,7 +50,7 @@ so only a completed matching family can certify its surface result.
 The first pattern request constructs the shared service. Other requests wait for
 construction to finish before using the service.
 No service is built when the families never request a pattern. Building it runs
-setup() for every available pattern and can fail on pattern errors or print
+prepare with an empty batch for eligible patterns and can fail on pattern errors or print
 cancellation. The first caller contains a construction failure before leaving
 std::call_once; waiting callers receive a refusal without trying setup again.
 
@@ -124,7 +124,7 @@ namespace {
 class LazyPatternService
 {
 public:
-    // The service is built with the object count as the run count advertised to the pattern progress.
+    // Construction prepares eligible patterns with an empty batch.
     LazyPatternService(Orchestrator &orchestrator, Print &print) : m_orchestrator(orchestrator), m_print(print) {}
     LazyPatternService(const LazyPatternService &) = delete;
     LazyPatternService &operator=(const LazyPatternService &) = delete;
@@ -137,7 +137,7 @@ public:
     {
         std::call_once(m_built, [this, print] {
             try {
-                m_service.emplace(m_orchestrator, m_print, m_print.objects().size(),
+                m_service.emplace(m_orchestrator, m_print,
                                   InfillPatternService::SetupPatterns::Refuse);
             } catch (...) {
                 contain_pattern_callback_failure(m_orchestrator, STEP_SUPPORT, nullptr, reinterpret_cast<const Print *>(print));
@@ -155,6 +155,8 @@ public:
     // Read this service's Print cancellation and execution-stop flags; ignore the payload Print.
     // A stopped call returns failure without constructing the service or adding a message.
     bool stop_requested(const print_handle *) const noexcept { return m_orchestrator.is_plugin_cancelled(&m_print) || m_print.canceled(); }
+    // Close the service after all family callbacks return, without constructing it if unused.
+    void finish() { if (m_service) m_service->finish(); }
 private:
     Orchestrator &m_orchestrator;
     Print &m_print;
@@ -310,6 +312,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
     clear(print);
     // Lives for the whole step; only built when a family calls a pattern callback.
     LazyPatternService patterns(orchestrator, print);
+    std::atomic_bool first_error{false};
     // Borrow the Print, its indexed object and the step-owned pattern service.
     const auto make_record = [&print, &patterns](const size_t object_idx) {
         run_ctx_generate_support context = {};
@@ -327,12 +330,14 @@ void run_step(Orchestrator &orchestrator, Print &print)
             for (size_t idx = 0; idx < print.objects().size(); ++idx)
                 records.push_back(make_record(idx));
             pipeline_generate_support_payload payload{uint32_t(records.size()), records.data()};
-            Steps::Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT, *plugin, *table, &payload);
+            Steps::Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT, *plugin, *table, &payload, {}, &first_error);
         } else {
-            Steps::Detail::run_object_step_plugin(orchestrator, print, STEP_SUPPORT, *plugin, print.objects().size(), make_record);
+            Steps::Detail::run_object_step_plugin(orchestrator, print, STEP_SUPPORT, *plugin, print.objects().size(),
+                                                 make_record, &first_error);
             print.pipeline_progress().complete_plugin(STEP_SUPPORT, plugin->get_id());
         }
     }
+    patterns.finish();
     print.throw_if_canceled();
     std::vector<PrintObject *> objects;
     for (size_t idx = 0; idx < print.objects().size(); ++idx)

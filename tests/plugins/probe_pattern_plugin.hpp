@@ -26,7 +26,7 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillPattern.hpp"
 #include "libslic3r/Plugins/Infill/PatternPluginHelpers.hpp"
 #include "libslic3r/Print.hpp"
 
@@ -37,6 +37,11 @@ inline constexpr const char *probe_pattern_id = "test.pattern.probe";
 
 // State of the probe pattern, set by the tests.
 inline std::atomic<int> pattern_setup_count { 0 };
+inline std::atomic<int> pattern_empty_batch_count { 0 };
+inline std::atomic<int> pattern_finish_count { 0 };
+inline std::atomic_bool pattern_fail_finish { false };
+// Run after the failing test output has been written and before throwing.
+inline void (*after_pattern_partial_write)() = nullptr;
 inline std::atomic<int> pattern_active_runs { 0 };
 inline std::atomic<int> pattern_max_active_runs { 0 };
 // Each run waits until another run is seen, so that the overlap of two callers is forced.
@@ -57,11 +62,11 @@ inline constexpr std::chrono::seconds wait_limit { 10 };
 
 // The pattern the tests control: it counts its setup() calls, writes three lines across the bounding box of the
 // recipe, and can observe overlapping runs, fail, or cancel the print.
-class ProbePattern final : public slic3r_api::PluginBase
+class ProbePattern final : public slic3r_api::InfillPattern
 {
 public:
     // Create the pattern; it joins no user option list.
-    explicit ProbePattern(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    explicit ProbePattern(orchestrator_handle *orchestrator) : InfillPattern(orchestrator, true) {}
 
 private:
     // This provider's plugin id.
@@ -74,14 +79,25 @@ private:
     int32_t priority_impl() const noexcept override { return 10000; }
 
     // Count the call and throw when pattern_fail_setup is set.
-    void setup_impl(const plugin_run_context *, uint32_t) const override
+    void *prepare_pattern(slic3r_api::PluginCall, const run_ctx_infill_pattern_init &batch) const override
     {
         ++pattern_setup_count;
+        if (batch.print != nullptr && batch.objects == nullptr && batch.object_count == 0)
+            ++pattern_empty_batch_count;
         if (pattern_fail_setup) {
             if (before_pattern_setup_failure != nullptr)
                 before_pattern_setup_failure();
             throw std::runtime_error("probe pattern setup failure");
         }
+        return new int(1);
+    }
+    // Release the test state and record that finishing ran.
+    void finish_pattern(slic3r_api::PluginCall call, void *state) const noexcept override
+    {
+        delete static_cast<int *>(state);
+        ++pattern_finish_count;
+        if (pattern_fail_finish)
+            call.error("probe pattern finish failure");
     }
 
     // Record the highest number of runs seen at the same time and wait (wait_limit at most) until it is two.
@@ -100,10 +116,10 @@ private:
 
     // Write three lines into the output (after the rendezvous when asked), or cancel the print, or fail after
     // a partial write as pattern_fail_run says.
-    void run_impl(const plugin_run_context *run_ctx) const override
+    void fill(slic3r_api::PluginCall call, const run_ctx_infill_pattern &surface, const void *) const override
     {
-        const run_ctx_infill_pattern *ctx = plugin_ctx_as_infill_pattern(run_ctx);
-        if (ctx == nullptr || ctx->params == nullptr || ctx->output == nullptr || run_ctx->plugin_storage == nullptr)
+        storage_handle *storage = call.storage();
+        if (surface.params == nullptr || surface.output == nullptr || storage == nullptr)
             return;
         if (Print *print = pattern_cancel_print.load()) {
             print->cancel();
@@ -114,29 +130,31 @@ private:
 
         // Three lines across the bounding box of the recipe.
         // The lines are published as a sortable group, like the real patterns do.
-        const c_bounding_box &box = ctx->params->object_bounding_box;
-        slic3r_api::StoredExtrusionEntity group(run_ctx->plugin_storage);
+        const c_bounding_box &box = surface.params->object_bounding_box;
+        slic3r_api::StoredExtrusionEntity group(storage);
         group.set_flags(group.flags() | RAW_EXTRUSION_FLAG_SORTABLE | RAW_EXTRUSION_FLAG_REVERSIBLE);
         for (int line = 1; line <= 3; ++line) {
             const coord_t y = box.min.y + (box.max.y - box.min.y) * line / 4;
-            slic3r_api::Infill::PatternHelpers::append_polyline(group.mutable_view(), run_ctx->plugin_storage,
-                                                                std::vector<c_point>{{box.min.x, y}, {box.max.x, y}}, *ctx->params);
+            slic3r_api::Infill::PatternHelpers::append_polyline(group.mutable_view(), storage,
+                                                                std::vector<c_point>{{box.min.x, y}, {box.max.x, y}}, *surface.params);
             if (line == 1 && pattern_fail_run == 1) {
                 // Fail after a partial write: the first line is already in the output, in a child.
-                slic3r_api::MutableExtrusionEntity(ctx->output).append_child_move(group.mutable_view());
+                slic3r_api::MutableExtrusionEntity(surface.output).append_child_move(group.mutable_view());
                 pattern_wrote_before_failure = true;
+                if (after_pattern_partial_write != nullptr)
+                    after_pattern_partial_write();
                 throw std::runtime_error("probe pattern run failure");
             }
             if (line == 1 && pattern_fail_run == 2) {
                 // Write a leaf without replacing the root identity the caller is testing.
                 const c_point points[] = {{box.min.x, y}, {box.max.x, y}};
-                if (!extrusion_clear_content(ctx->output) || !extrusion_polyline_set_points(ctx->output, points, 2))
+                if (!extrusion_clear_content(surface.output) || !extrusion_polyline_set_points(surface.output, points, 2))
                     throw std::runtime_error("Cannot write the failing pattern's test path");
                 pattern_wrote_before_failure = true;
                 throw std::runtime_error("probe pattern run failure");
             }
         }
-        slic3r_api::MutableExtrusionEntity(ctx->output).append_child_move(group.mutable_view());
+        slic3r_api::MutableExtrusionEntity(surface.output).append_child_move(group.mutable_view());
     }
 };
 

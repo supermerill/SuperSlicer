@@ -8,6 +8,7 @@
 
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 /*
 Simple infill pattern plugins
@@ -22,7 +23,7 @@ namespace slic3r_api { namespace Infill {
 
 void register_line_pattern_plugin(orchestrator_handle *orch);
 // Fill one surface with the line pattern; exposed for the parity tests.
-void fill_line_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, const plugin_run_context *run_ctx);
+void fill_line_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, CancellationToken run_ctx);
 void register_honeycomb_pattern_plugin(orchestrator_handle *orch);
 void register_honeycomb_3d_pattern_plugin(orchestrator_handle *orch);
 void register_hilbert_curve_pattern_plugin(orchestrator_handle *orch);

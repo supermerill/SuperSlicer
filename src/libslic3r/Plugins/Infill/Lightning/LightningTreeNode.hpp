@@ -8,6 +8,7 @@
 #include <optional>
 #include <functional>
 #include "LightningGeometry.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 namespace slic3r_api { namespace Infill { namespace Lightning {
 class Node;
@@ -36,22 +37,24 @@ public:
     work::BoundingBox bounds() const;
     // Clone before pruning so the upper layer remains immutable when shared by surface workers.
     void propagate(std::vector<NodePtr> &next, const work::Polygons &outlines, const grid::Grid &locator,
-                    coord_t prune_length, coord_t straightening_distance, const plugin_run_context *run_ctx) const;
+                    coord_t prune_length, coord_t straightening_distance, CancellationToken run_ctx) const;
     // Host randomness selects branch order; junction overlap trims paths without mutating nodes.
-    work::Polylines paths(coord_t overlap, const plugin_run_context *run_ctx = nullptr) const;
+    work::Polylines paths(coord_t overlap, CancellationToken run_ctx = {}) const;
 
 private:
     struct Junction { coord_t distance; work::Point point; };
-    NodePtr clone(const plugin_run_context *run_ctx) const;
+    // Copy the subtree so propagation can edit the descendants independently.
+    NodePtr clone(CancellationToken run_ctx) const;
     // Leaf-first pruning spends the physical layer delta across consecutive branch segments.
-    coord_t prune(coord_t distance, const plugin_run_context *run_ctx);
+    coord_t prune(coord_t distance, CancellationToken run_ctx);
     // Junction movement is bounded while nearly collinear short chains may collapse.
     Junction straighten(coord_t magnitude, const work::Point &above, coord_t distance,
-                         int64_t maximum_squared_distance, const plugin_run_context *run_ctx);
+                         int64_t maximum_squared_distance, CancellationToken run_ctx);
     // Disconnected interior fragments become separate roots requiring new grounding below.
     bool realign(const work::Polygons &outlines, const grid::Grid &locator,
-                  std::vector<NodePtr> &parts, const plugin_run_context *run_ctx);
-    void convert(size_t path, work::Polylines &output, const plugin_run_context *run_ctx) const;
+                  std::vector<NodePtr> &parts, CancellationToken run_ctx);
+    // Convert one subtree to independent paths, polling for stop before visiting each node.
+    void convert(size_t path, work::Polylines &output, CancellationToken run_ctx) const;
 };
 }}}
 #endif

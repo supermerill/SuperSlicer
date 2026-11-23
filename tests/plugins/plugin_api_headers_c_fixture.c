@@ -38,6 +38,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
+#include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
 #include "libslic3r/Api/plugin/c/slic3r_clipper.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
@@ -66,6 +67,10 @@ _Static_assert(offsetof(plugin_vtable, get_interface) < offsetof(plugin_vtable, 
 _Static_assert(SLIC3R_PLUGIN_API_PIPELINE_INTERFACE == 63, "Pipeline interface ABI ID");
 _Static_assert(SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE == 64, "Perimeter module interface ABI ID");
 _Static_assert(SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER == 66, "Infill recipe modifier ABI ID");
+_Static_assert(SLIC3R_PLUGIN_API_INFILL_PATTERN_INTERFACE == 65, "Infill pattern interface ABI ID");
+_Static_assert(SLIC3R_PLUGIN_API_INFILL_PATTERN_INTERFACE_MAJOR == 1u &&
+               SLIC3R_PLUGIN_API_INFILL_PATTERN_INTERFACE_MINOR == 0u, "Infill pattern ABI");
+_Static_assert(offsetof(raw_infill_pattern_interface, header) == 0, "Infill pattern begins with the interface header");
 _Static_assert(SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MAJOR == 1u &&
                SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MINOR == 0u, "Infill recipe modifier ABI");
 _Static_assert(offsetof(raw_infill_surface_recipe_modifier_interface, header) == 0,

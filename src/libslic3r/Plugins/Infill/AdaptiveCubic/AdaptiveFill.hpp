@@ -22,7 +22,7 @@ namespace slic3r_api { namespace Infill { namespace AdaptiveCubic {
 void fill_surface(const run_ctx_infill_pattern &ctx,
                   const AdaptiveCache &cache,
                   storage_handle *storage,
-                  const plugin_run_context *run_ctx);
+                  CancellationToken run_ctx);
 
 }}} // namespace slic3r_api::Infill::AdaptiveCubic
 

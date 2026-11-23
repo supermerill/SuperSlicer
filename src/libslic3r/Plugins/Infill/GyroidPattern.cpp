@@ -291,21 +291,14 @@ void GyroidPattern::inilialize_impl(storage_handle *) const
     add_self_to_pattern_list(m_orchestrator, k_gyroid_id, "Gyroid", { k_fill_pattern_key });
 }
 
-const char *GyroidPattern::progress_message_format_impl() const noexcept
+void GyroidPattern::fill(PluginCall call, const run_ctx_infill_pattern &surface, const void *) const
 {
-    return "Generating gyroid pattern: %u / %u surfaces";
-}
-
-void GyroidPattern::run_impl(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    const run_ctx_infill_pattern *ctx = plugin_ctx_as_infill_pattern(run_ctx);
-    if (ctx == nullptr || ctx->surface == nullptr || ctx->params == nullptr || ctx->output == nullptr ||
-        run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
+    call.throw_if_cancelled();
+    storage_handle *storage = call.storage();
+    if (surface.surface == nullptr || surface.params == nullptr || surface.output == nullptr || storage == nullptr)
         return;
 
-    generate_gyroid_surface(*ctx, run_ctx->plugin_storage);
-    progress().increment();
+    generate_gyroid_surface(surface, storage);
 }
 
 void register_gyroid_pattern_plugin(orchestrator_handle *orch)

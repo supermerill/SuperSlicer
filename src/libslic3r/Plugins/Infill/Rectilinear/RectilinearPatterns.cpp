@@ -17,7 +17,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillPattern.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Plugins/Infill/PatternPluginHelpers.hpp"
@@ -158,11 +158,11 @@ void publish_pattern_paths(const run_ctx_infill_pattern &ctx, storage_handle *st
     }
 }
 
-class RectilinearPattern : public PluginBase
+class RectilinearPattern : public InfillPattern
 {
 public:
     RectilinearPattern(orchestrator_handle *orch, const PatternDefinition &definition)
-        : PluginBase(orch), m_definition(definition) {}
+        : InfillPattern(orch), m_definition(definition) {}
 
 private:
     const char *id_impl() const noexcept override { return m_definition.id; }
@@ -171,17 +171,6 @@ private:
     slicing_step_t step_impl() const noexcept override { return INFILL_PATTERN; }
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return m_definition.priority; }
-    const char *progress_message_format_impl() const noexcept override { return "Generating infill pattern: %u / %u"; }
-
-    void setup_run_impl(const plugin_run_context *run_ctx) const override
-    {
-        throw_if_cancelled(run_ctx);
-        const run_ctx_infill_pattern *ctx = plugin_ctx_as_infill_pattern(run_ctx);
-        if (run_ctx != nullptr && run_ctx->plugin_storage != nullptr && ctx != nullptr && ctx->surface != nullptr &&
-            ctx->params != nullptr && ctx->output != nullptr)
-            progress().add_max(1);
-    }
-
     void inilialize_impl(storage_handle *) const override
     {
         for (const char *const *key = m_definition.list_keys; *key != nullptr; ++key) {
@@ -196,49 +185,46 @@ private:
         }
     }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Fill one borrowed surface with this provider's variant.
+    void fill(PluginCall call, const run_ctx_infill_pattern &surface, const void *) const override
     {
-        throw_if_cancelled(run_ctx);
-        const run_ctx_infill_pattern *ctx = plugin_ctx_as_infill_pattern(run_ctx);
-        if (ctx == nullptr || ctx->surface == nullptr || ctx->params == nullptr || ctx->output == nullptr ||
-            run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
+        call.throw_if_cancelled();
+        storage_handle *storage = call.storage();
+        if (surface.surface == nullptr || surface.params == nullptr || surface.output == nullptr || storage == nullptr)
             return;
 
-        const raw_infill_pattern_params &raw = *ctx->params;
+        const raw_infill_pattern_params &raw = *surface.params;
 
         // The ported algorithms use this plugin storage for transient Clipper operations.
-        const slic3r_api::ExPolygon expolygon = Surface(ctx->surface).expolygon();
+        const slic3r_api::ExPolygon expolygon = Surface(surface.surface).expolygon();
 
         std::unique_ptr<rect_fills::FillRectilinear> pattern = make_pattern(m_definition.kind);
         if (pattern == nullptr)
             return;
-        rect_fills::configure_filler(*pattern, raw, run_ctx->plugin_storage);
+        rect_fills::configure_filler(*pattern, raw, storage);
 
 
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         if (m_definition.kind == PatternKind::RectilinearWithPerimeter) {
             StoredExtrusionEntity root = recti::RectiWithPerimeter::fill_with_perimeter(
-                run_ctx->plugin_storage, expolygon, *pattern, raw);
+                storage, expolygon, *pattern, raw);
             if (!root.empty()) {
-                MutableExtrusionEntity output(ctx->output);
+                MutableExtrusionEntity output(surface.output);
                 output.append_child_move(root.mutable_view());
             }
-            throw_if_cancelled(run_ctx);
-            progress().increment();
+            call.throw_if_cancelled();
             return;
         }
 
         const rect_work::Polylines lines = pattern->fill_surface(expolygon, raw);
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
 
         if (m_definition.kind == PatternKind::Sawtooth) {
-            sawtooth::publish_sawtooth(*ctx, run_ctx->plugin_storage, lines, raw, pattern->angle);
-            progress().increment();
+            sawtooth::publish_sawtooth(surface, storage, lines, raw, pattern->angle);
             return;
         }
 
-        publish_pattern_paths(*ctx, run_ctx->plugin_storage, lines, raw, pattern->no_sort());
-        progress().increment();
+        publish_pattern_paths(surface, storage, lines, raw, pattern->no_sort());
     }
 
     PatternDefinition m_definition;

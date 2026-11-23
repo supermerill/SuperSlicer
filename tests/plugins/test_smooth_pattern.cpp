@@ -222,7 +222,7 @@ slic3r_api::StoredExtrusionEntity render_plugin(PluginStorage &storage, const Ex
     ctx.no_overlap_areas = reinterpret_cast<const expolygon_collection_handle *>(no_overlap);
     ctx.params = &raw;
     ctx.output = output.mutable_handle();
-    slic3r_api::Infill::fill_smooth_surface(ctx, handle, nullptr, settings);
+    slic3r_api::Infill::fill_smooth_surface(ctx, handle, {}, settings);
     return output;
 }
 
@@ -455,7 +455,8 @@ TEST_CASE("Smooth cancellation discards the unpublished passes", "[plugins][infi
         }
         return 0;
     };
-    CHECK_THROWS_AS(slic3r_api::Infill::fill_smooth_surface(ctx, handle, &run, slic3r_api::Infill::SmoothSettings{}),
+    CHECK_THROWS_AS(slic3r_api::Infill::fill_smooth_surface(ctx, handle, slic3r_api::CancellationToken(&run),
+                                                         slic3r_api::Infill::SmoothSettings{}),
                     slic3r_api::PluginCancelled);
     CHECK(probe.ready);
     CHECK(output.empty());

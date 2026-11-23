@@ -14,7 +14,7 @@
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillPattern.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Plugins/Infill/PatternPluginHelpers.hpp"
@@ -51,7 +51,7 @@ reversible:
 
 The normal call flow is:
 
-    SmoothPattern::run_impl()
+    SmoothPattern::fill()
     |-- read_settings()
     `-- fill_smooth_surface()
         |-- pass_recipe() for each pass
@@ -85,7 +85,7 @@ StoredExPolygonCollection deposit_areas(storage_handle *storage, const run_ctx_i
 // Fill each area and append the pass collection, one group per filled area, to the root.
 void fill_pass(storage_handle *storage, const rect_fills::FillRectilinear &filler, const ExPolygonCollection &areas,
                const raw_infill_pattern_params &params, bool keep_pass_order, StoredExtrusionEntity &root,
-               const plugin_run_context *run_ctx);
+               CancellationToken run_ctx);
 // Give a filled collection the native sortable and reversible state.
 void set_order(StoredExtrusionEntity &collection, bool keep_order);
 class SmoothPattern;
@@ -125,7 +125,7 @@ StoredExPolygonCollection deposit_areas(storage_handle *storage, const run_ctx_i
 
 void fill_pass(storage_handle *storage, const rect_fills::FillRectilinear &filler, const ExPolygonCollection &areas,
                const raw_infill_pattern_params &params, bool keep_pass_order, StoredExtrusionEntity &root,
-               const plugin_run_context *run_ctx)
+               CancellationToken run_ctx)
 {
     StoredExtrusionEntity pass(storage);
     for (const ExPolygon area : areas) {
@@ -160,10 +160,10 @@ void set_order(StoredExtrusionEntity &collection, bool keep_order)
     }
 }
 
-class SmoothPattern : public PluginBase
+class SmoothPattern : public InfillPattern
 {
 public:
-    explicit SmoothPattern(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    explicit SmoothPattern(orchestrator_handle *orchestrator) : InfillPattern(orchestrator) {}
 
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override
     {
@@ -182,19 +182,19 @@ private:
         return none;
     }
     int32_t priority_impl() const noexcept override { return 17; }
-    const char *progress_message_format_impl() const noexcept override { return "Generating ironing infill: %u / %u surfaces"; }
     void inilialize_impl(storage_handle *) const override {
         PatternHelpers::add_self_to_pattern_list(m_orchestrator, "smooth", "Ironing",
             {"top_fill_pattern", "bottom_fill_pattern", "solid_fill_pattern"});
     }
-    void run_impl(const plugin_run_context *run_ctx) const override {
-        throw_if_cancelled(run_ctx);
-        const run_ctx_infill_pattern *ctx = plugin_ctx_as_infill_pattern(run_ctx);
-        if (ctx == nullptr || ctx->surface == nullptr || ctx->params == nullptr || ctx->output == nullptr ||
-            ctx->primary_region == nullptr || run_ctx->plugin_storage == nullptr)
+    // Add smooth filling paths using the borrowed region settings.
+    // Build the fill and smoothing passes in the worker's storage.
+    void fill(PluginCall call, const run_ctx_infill_pattern &surface, const void *) const override {
+        call.throw_if_cancelled();
+        storage_handle *storage = call.storage();
+        if (surface.surface == nullptr || surface.params == nullptr || surface.output == nullptr ||
+            surface.primary_region == nullptr || storage == nullptr)
             return;
-        fill_smooth_surface(*ctx, run_ctx->plugin_storage, run_ctx, read_settings(ctx->primary_region));
-        progress().increment();
+        fill_smooth_surface(surface, storage, CancellationToken(call), read_settings(surface.primary_region));
     }
 };
 
@@ -205,7 +205,7 @@ SmoothPattern &instance(orchestrator_handle *orchestrator)
 }
 } // namespace
 
-void fill_smooth_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, const plugin_run_context *run_ctx,
+void fill_smooth_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, CancellationToken run_ctx,
                          const SmoothSettings &settings)
 {
     throw_if_cancelled(run_ctx);

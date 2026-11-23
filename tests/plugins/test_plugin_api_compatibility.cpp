@@ -472,17 +472,19 @@ TEST_CASE("Perimeter module interface has an independent 1.0 ABI", "[plugins][ab
 }
 
 // Check that only versions supported by the new additive slot are accepted.
-TEST_CASE("Infill recipe modifier has an independent 1.0 ABI", "[plugins][abi][infill]")
+TEST_CASE("Infill services have independent 1.0 ABIs", "[plugins][abi][infill]")
 {
     static_assert(SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER == 66);
     std::vector<slic3r_major_minor_version> table(SLIC3R_PLUGIN_API_COUNT);
     table[SLIC3R_PLUGIN_API_PLUGIN_TYPES] = {
         SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR};
+    const bool pattern = GENERATE(false, true);
+    const auto slot = pattern ? SLIC3R_PLUGIN_API_INFILL_PATTERN_INTERFACE : SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER;
     const std::string prefix = "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
-        plugin_types_abi + "slic3r_infill_recipe_modifier.h=";
+        plugin_types_abi + (pattern ? "slic3r_infill_pattern.h=" : "slic3r_infill_recipe_modifier.h=");
     for (const slic3r_major_minor_version version : {slic3r_major_minor_version{1, 0}, {1, 1}, {2, 0}}) {
         const bool expected = version.major == 1 && version.minor == 0;
-        table[SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER] = version;
+        table[slot] = version;
         CHECK(validate_plugin_api_table(table).compatible() == expected);
         PluginPackageMetadata metadata;
         std::string error;

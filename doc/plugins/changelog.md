@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `INFILL_PATTERN` now requires `slic3r.infill_pattern` 1.0 (slot 65).
+  Patterns may prepare immutable state for a Print, work on surfaces in
+  parallel and release that state after generation. Legacy pattern
+  callbacks are no longer dispatched. Python pattern providers are unavailable
+  until the Python loader can publish typed interfaces.
 - `INFILL_SURFACE_RECIPE_MODIFIER` now requires the typed
   `slic3r.infill_surface_recipe_modifier` 1.0 interface (slot 66). Its single
   `modify` hook replaces the legacy lifecycle. Old recipe modifiers must be

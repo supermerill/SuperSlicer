@@ -7,8 +7,12 @@
 Adaptive Cubic pattern plugin implementation
 =============================================
 
-setup() owns preparation and run() owns only per-surface clipping and
-publication. The cache never stores borrowed surface handles.
+The provider prepares object octrees in the Print's session, then fills each
+borrowed surface without changing octrees or retaining surface handles.
+
+    prepare_pattern() -> prepare_cache() [build each distinct object's cache]
+    fill() -> fill_surface() [clip paths with the read-only cache]
+    finish_pattern() -> release caches after all surfaces finish
 */
 
 #include "AdaptiveCubicPattern.hpp"
@@ -22,16 +26,10 @@ publication. The cache never stores borrowed surface handles.
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Plugins/Infill/PatternPluginHelpers.hpp"
 
-/*
-Adaptive Cubic INFILL_PATTERN plugin
-====================================
-
-setup() builds one owned object cache for every object reported by the default
-infill generator. run() only reads that immutable cache and publishes the
-surface-local paths. Preparation never modifies the source surfaces.
-*/
-
 namespace slic3r_api { namespace Infill { namespace AdaptiveCubicPatternPlugin {
+#ifdef SLIC3R_INFILL_TESTING
+thread_local void (*observe_adaptive_cache_built)() = nullptr;
+#endif
 namespace {
 
 const char *k_adaptive_id = "adaptivecubic";
@@ -96,61 +94,50 @@ void AdaptiveCubicPattern::inilialize_impl(storage_handle *) const
     PatternHelpers::add_self_to_pattern_list(m_orchestrator, m_id, m_name, { k_fill_pattern_key });
 }
 
-const char *AdaptiveCubicPattern::progress_message_format_impl() const noexcept
+void *AdaptiveCubicPattern::prepare_pattern(PluginCall call, const run_ctx_infill_pattern_init &batch) const
 {
-    return m_mode == AdaptiveCubic::CubicMode::Adaptive ?
-        "Generating adaptive cubic infill: %u / %u surfaces" :
-        "Generating support cubic infill: %u / %u surfaces";
-}
-
-void AdaptiveCubicPattern::setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const
-{
-    m_caches.clear();
-    const run_ctx_infill_pattern_init *ctx = plugin_ctx_as_infill_pattern_init(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr)
-        return;
-
-    throw_if_cancelled(run_ctx);
-    const Print print(ctx->print);
-    if (ctx->objects == nullptr)
-        return;
-
-    std::map<const object_handle *, std::unique_ptr<AdaptiveCubic::AdaptiveCache>> pending;
-    for (uint32_t object_index = 0; object_index < ctx->object_count; ++object_index) {
-        throw_if_cancelled(run_ctx);
-        const raw_infill_pattern_object_init &object_init = ctx->objects[object_index];
+    if (batch.print == nullptr || batch.objects == nullptr)
+        return nullptr;
+    const Print print(batch.print);
+    auto pending = std::make_unique<Caches>();
+    for (uint32_t object_index = 0; object_index < batch.object_count; ++object_index) {
+        call.throw_if_cancelled();
+        const raw_infill_pattern_object_init &object_init = batch.objects[object_index];
         if (object_init.object == nullptr || object_init.assignment_count == 0 ||
-            pending.find(object_init.object) != pending.end())
+            pending->find(object_init.object) != pending->end())
             continue;
         const Object object(object_init.object);
-        pending.emplace(object_init.object,
-                        AdaptiveCubic::prepare_cache(print, object, m_mode, run_ctx));
+        pending->emplace(object_init.object, AdaptiveCubic::prepare_cache(print, object, m_mode, CancellationToken(call)));
+#ifdef SLIC3R_INFILL_TESTING
+        if (observe_adaptive_cache_built != nullptr)
+            observe_adaptive_cache_built();
+#endif
     }
-    throw_if_cancelled(run_ctx);
-    m_caches = std::move(pending);
-    progress().add_max(run_count);
+    call.throw_if_cancelled();
+    return pending.release();
 }
 
-void AdaptiveCubicPattern::setup_run_impl(const plugin_run_context *run_ctx) const
+void AdaptiveCubicPattern::finish_pattern(PluginCall, void *state) const noexcept
 {
-    throw_if_cancelled(run_ctx);
+    delete static_cast<Caches *>(state);
 }
 
-void AdaptiveCubicPattern::run_impl(const plugin_run_context *run_ctx) const
+void AdaptiveCubicPattern::fill(PluginCall call, const run_ctx_infill_pattern &surface, const void *state) const
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_infill_pattern *ctx = plugin_ctx_as_infill_pattern(run_ctx);
-    if (ctx == nullptr || ctx->object == nullptr || ctx->surface == nullptr ||
-        ctx->params == nullptr || ctx->output == nullptr || run_ctx->plugin_storage == nullptr)
+    call.throw_if_cancelled();
+    storage_handle *storage = call.storage();
+    if (surface.object == nullptr || surface.surface == nullptr ||
+        surface.params == nullptr || surface.output == nullptr || storage == nullptr)
         return;
 
-    const std::map<const object_handle *, std::unique_ptr<AdaptiveCubic::AdaptiveCache>>::const_iterator cache_it =
-        m_caches.find(ctx->object);
-    if (cache_it == m_caches.end() || cache_it->second == nullptr)
+    const auto *caches = static_cast<const Caches *>(state);
+    if (caches == nullptr)
+        throw std::runtime_error(std::string(m_name) + " object cache was not prepared before generation.");
+    const auto cache_it = caches->find(surface.object);
+    if (cache_it == caches->end() || cache_it->second == nullptr)
         throw std::runtime_error(std::string(m_name) + " object cache was not prepared before generation.");
 
-    AdaptiveCubic::fill_surface(*ctx, *cache_it->second, run_ctx->plugin_storage, run_ctx);
-    progress().increment();
+    AdaptiveCubic::fill_surface(surface, *cache_it->second, storage, CancellationToken(call));
 }
 
 void register_adaptive_cubic_pattern_plugin(orchestrator_handle *orch)

@@ -12,7 +12,7 @@
 namespace slic3r_api { namespace Infill { namespace Lightning {
 
 DistanceField::DistanceField(coord_t radius, const work::BoundingBox &bounds, const work::Polygons &overhang,
-                              storage_handle *scratch, const plugin_run_context *run_ctx)
+                              storage_handle *scratch, CancellationToken run_ctx)
     : m_radius(radius), m_spacing(radius / 6), m_bounds(bounds)
 {
     namespace clipper = PluginCommon::clipper;

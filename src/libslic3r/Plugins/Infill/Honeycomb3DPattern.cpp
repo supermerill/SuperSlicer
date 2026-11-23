@@ -15,7 +15,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/GeometryViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillPattern.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Plugins/Infill/PatternPluginHelpers.hpp"
@@ -192,10 +192,10 @@ void generate_honeycomb_3d_surface(const run_ctx_infill_pattern &ctx, storage_ha
     publish_infill_paths(ctx, storage, pieces, params);
 }
 
-class Honeycomb3DPattern : public PluginBase
+class Honeycomb3DPattern : public InfillPattern
 {
 public:
-    explicit Honeycomb3DPattern(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit Honeycomb3DPattern(orchestrator_handle *orch) : InfillPattern(orch) {}
 
 private:
     const char *id_impl() const noexcept override { return k_id; }
@@ -207,26 +207,20 @@ private:
     slicing_step_t step_impl() const noexcept override { return INFILL_PATTERN; }
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return 11; }
-    const char *progress_message_format_impl() const noexcept override
-    {
-        return "Generating 3D honeycomb pattern: %u / %u surfaces";
-    }
-
     void inilialize_impl(storage_handle *) const override
     {
         add_self_to_pattern_list(m_orchestrator, k_id, "3D Honeycomb", { "fill_pattern" });
     }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Add honeycomb paths at the current height to the borrowed output.
+    void fill(PluginCall call, const run_ctx_infill_pattern &surface, const void *) const override
     {
-        throw_if_cancelled(run_ctx);
-        const run_ctx_infill_pattern *ctx = plugin_ctx_as_infill_pattern(run_ctx);
-        if (ctx == nullptr || ctx->surface == nullptr || ctx->params == nullptr || ctx->output == nullptr ||
-            run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
+        call.throw_if_cancelled();
+        storage_handle *storage = call.storage();
+        if (surface.surface == nullptr || surface.params == nullptr || surface.output == nullptr || storage == nullptr)
             return;
 
-        generate_honeycomb_3d_surface(*ctx, run_ctx->plugin_storage);
-        progress().increment();
+        generate_honeycomb_3d_surface(surface, storage);
     }
 };
 

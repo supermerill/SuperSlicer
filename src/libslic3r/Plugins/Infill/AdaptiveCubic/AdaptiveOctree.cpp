@@ -255,6 +255,19 @@ BoundingBox child_box(const BoundingBox &parent, Vec3 parent_center, Vec3 child_
     return result;
 }
 
+// Allocate intersected child cubes under this node and recurse until the requested depth.
+// A stop or allocation failure unwinds with ownership still held by the tree being built.
+void insert_triangle(Cube *current, const Vec3 &a, const Vec3 &b, const Vec3 &c,
+                     const Vec3 &current_min, const Vec3 &current_max, int depth,
+                     const std::vector<CubeProperties> &properties, CancellationToken run_ctx);
+
+// Transform the centers of this subtree in place; a stop discards the unfinished tree.
+void transform_centers(Cube *cube, CancellationToken run_ctx);
+
+// Collect the lines intersecting the requested height in the caller's work buffers.
+// A stop unwinds before the caller can publish the partially collected lines.
+void append_line(LineContext &context, const Cube &cube, int address, int depth, CancellationToken run_ctx);
+
 void insert_triangle(Cube *current,
                      const Vec3 &a,
                      const Vec3 &b,
@@ -263,7 +276,7 @@ void insert_triangle(Cube *current,
                      const Vec3 &current_max,
                      int depth,
                       const std::vector<CubeProperties> &properties,
-                      const plugin_run_context *run_ctx)
+                      CancellationToken run_ctx)
 {
     assert(current != nullptr);
     throw_if_cancelled(run_ctx);
@@ -284,7 +297,7 @@ void insert_triangle(Cube *current,
     }
 }
 
-void transform_centers(Cube *cube, const plugin_run_context *run_ctx)
+void transform_centers(Cube *cube, CancellationToken run_ctx)
 {
     if (cube == nullptr)
         return;
@@ -295,7 +308,7 @@ void transform_centers(Cube *cube, const plugin_run_context *run_ctx)
 }
 
 void append_line(LineContext &context, const Cube &cube, int address, int depth,
-                 const plugin_run_context *run_ctx)
+                 CancellationToken run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const CubeProperties &property = context.cubes_properties[size_t(depth)];
@@ -351,7 +364,7 @@ std::unique_ptr<Octree> Octree::build(const std::vector<Triangle> &triangle_mesh
                                       const std::vector<Triangle> &overhang_triangles,
                                       double line_spacing,
                                       const CubicMode mode,
-                                      const plugin_run_context *run_ctx)
+                                      CancellationToken run_ctx)
 {
     if (triangle_mesh.empty() || line_spacing <= 0. || !std::isfinite(line_spacing))
         return nullptr;
@@ -419,7 +432,7 @@ std::unique_ptr<Octree> Octree::build(const std::vector<Triangle> &triangle_mesh
 }
 
 std::vector<std::pair<c_point, c_point>> Octree::generate_lines(double z_position,
-                                                             const plugin_run_context *run_ctx) const
+                                                             CancellationToken run_ctx) const
 {
     std::vector<std::pair<c_point, c_point>> lines;
     if (m_root_cube == nullptr || m_cubes_properties.empty())

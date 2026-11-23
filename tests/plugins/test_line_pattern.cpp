@@ -145,7 +145,7 @@ DirectedPaths run_plugin(const LineCase &line_case, const BoundingBox &bbox)
     context.surface = reinterpret_cast<const surface_handle *>(&surface);
     context.params = &raw;
     context.output = output.mutable_handle();
-    slic3r_api::Infill::fill_line_surface(context, handle, nullptr);
+    slic3r_api::Infill::fill_line_surface(context, handle, {});
     DirectedPaths paths;
     collect_api_paths(output.readonly(), paths);
     std::sort(paths.begin(), paths.end());
@@ -294,7 +294,8 @@ TEST_CASE("Line plugin discards ready extrusion when publication is cancelled", 
         return 0;
     };
 
-    CHECK_THROWS_AS(slic3r_api::Infill::fill_line_surface(context, handle, &run_ctx), slic3r_api::PluginCancelled);
+    CHECK_THROWS_AS(slic3r_api::Infill::fill_line_surface(context, handle, slic3r_api::CancellationToken(&run_ctx)),
+                    slic3r_api::PluginCancelled);
     CHECK(probe.ready_group_seen);
     CHECK(probe.checks > 1);
     CHECK(output.empty());

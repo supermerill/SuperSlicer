@@ -301,7 +301,7 @@ inline void run_single_run_plugin(Orchestrator &orchestrator, Print &print, slic
 
 // Borrow this Print's run context, table and payload for one synchronous
 // execution. Release execution storage after finalizing a returned session.
-// When supplied, first_error is shared with services called by the plugin.
+// When supplied, first_error opts into the same RunContext arbitration as the services.
 // On success or a null session without a stop, run the optional host callable
 // before completing progress. Propagate cancellation or failure instead.
 // Throw std::logic_error if the Print has no bound run context.
@@ -412,12 +412,14 @@ void run_object_step_plugin(Orchestrator &orchestrator,
                             Plugin &plugin,
                             const std::vector<size_t> &object_indices,
                             size_t object_count,
-                            PayloadFactory payload_factory)
+                            PayloadFactory payload_factory,
+                            std::atomic_bool *first_error = nullptr)
 {
     assert(object_indices.size() <= UINT32_MAX);
     std::atomic_bool execution_error { false };
     plugin_host_context host_context =
         prepare_guarded_plugin_host_context(orchestrator, step, plugin, print, execution_error);
+    host_context.first_error = first_error;
     host_context.object_count = object_count;
     plugin_run_context run_context = orchestrator.prepare_plugin_run_context(step, &plugin, &host_context);
     plugin.setup(run_context, uint32_t(object_indices.size()));
@@ -464,11 +466,12 @@ void run_object_step_plugin(Orchestrator &orchestrator,
                             slicing_step_t step,
                             Plugin &plugin,
                             size_t run_count,
-                            PayloadFactory payload_factory)
+                            PayloadFactory payload_factory,
+                            std::atomic_bool *first_error = nullptr)
 {
     std::vector<size_t> object_indices(run_count);
     std::iota(object_indices.begin(), object_indices.end(), size_t(0));
-    run_object_step_plugin(orchestrator, print, step, plugin, object_indices, run_count, payload_factory);
+    run_object_step_plugin(orchestrator, print, step, plugin, object_indices, run_count, payload_factory, first_error);
 }
 
 } // namespace Slic3r::Steps::Detail

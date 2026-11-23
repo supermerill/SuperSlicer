@@ -7,15 +7,16 @@
 #include "libslic3r/Api/plugin/cpp/GeometryViews.hpp"
 #include "libslic3r/Plugins/Common/PolygonWorkBuffers.hpp"
 
-struct plugin_run_context;
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 namespace slic3r_api { namespace Infill { namespace AdaptiveCubic {
 
 namespace work = PluginCommon::polygon_work;
 
+// Join nearby paths with hooks that remain inside the supplied boundary.
 work::Polylines connect_hooks(work::Polylines lines, const ExPolygon &boundary,
                               double spacing, double hook_length, double hook_length_max,
-                              const plugin_run_context *run_ctx);
+                              CancellationToken run_ctx);
 
 }}}
 #endif

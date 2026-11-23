@@ -165,7 +165,7 @@ void add_hook(const Intersection &intersection, double offset, double hook_lengt
 } // namespace
 
 work::Polylines connect_hooks(work::Polylines lines, const ExPolygon &boundary, double spacing,
-                              double hook_length, double hook_length_max, const plugin_run_context *run_ctx)
+                              double hook_length, double hook_length_max, CancellationToken run_ctx)
 {
     Tree tree;
     size_t index = 0;

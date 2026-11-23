@@ -45,7 +45,7 @@ here the chained lines are emitted without being joined.
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/GeometryViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillPattern.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Plugins/Infill/InfillPaths.hpp"
@@ -94,18 +94,18 @@ LineDirection line_direction(const raw_infill_pattern_params &params, const ExPo
 // Fill one shrunk island and append its paths, in the surface frame, to out.
 void fill_component(storage_handle *storage, const ExPolygon &component, const LineSpacing &spacing,
                     const LineDirection &direction, const raw_infill_pattern_params &params,
-                    const plugin_run_context *run_ctx, work::Polylines &out);
+                    CancellationToken run_ctx, work::Polylines &out);
 // Rotate the contour and holes of one stored expolygon around the origin.
 void rotate_expolygon(expolygon_handle *expolygon, double angle);
 // Build the vertical lines of the pattern over the rotated bounding box.
 StoredPolylineCollection make_lines(storage_handle *storage, const work::BoundingBox &bounding_box,
-                                    const LineSpacing &spacing, const plugin_run_context *run_ctx);
+                                    const LineSpacing &spacing, CancellationToken run_ctx);
 // Join consecutive chained lines when the connecting segment is short and inside boundary.
 work::Polylines connect_lines(storage_handle *storage, work::Polylines chained, const LineSpacing &spacing,
-                              const ExPolygonCollection &boundary, const plugin_run_context *run_ctx);
+                              const ExPolygonCollection &boundary, CancellationToken run_ctx);
 // Publish the paths into the pattern output as one sortable group.
 void publish_lines(const run_ctx_infill_pattern &ctx, storage_handle *storage, const work::Polylines &lines,
-                   const raw_infill_pattern_params &params, const plugin_run_context *run_ctx);
+                   const raw_infill_pattern_params &params, CancellationToken run_ctx);
 class LinePattern;
 // Single plugin instance registered with the orchestrator.
 LinePattern &instance(orchestrator_handle *orch);
@@ -157,7 +157,7 @@ LineDirection line_direction(const raw_infill_pattern_params &params, const ExPo
 
 void fill_component(storage_handle *storage, const ExPolygon &component, const LineSpacing &spacing,
                     const LineDirection &direction, const raw_infill_pattern_params &params,
-                    const plugin_run_context *run_ctx, work::Polylines &out)
+                    CancellationToken run_ctx, work::Polylines &out)
 {
     // Legacy quick hack: move the island inward, but only when it stays one island.
     StoredExPolygonCollection island(storage);
@@ -233,7 +233,7 @@ void rotate_expolygon(expolygon_handle *expolygon, double angle)
 }
 
 StoredPolylineCollection make_lines(storage_handle *storage, const work::BoundingBox &bounding_box,
-                                    const LineSpacing &spacing, const plugin_run_context *run_ctx)
+                                    const LineSpacing &spacing, CancellationToken run_ctx)
 {
     StoredPolylineCollection lines(storage);
     const coord_t x_max = bounding_box.max.x() + SCALED_EPSILON;
@@ -252,7 +252,7 @@ StoredPolylineCollection make_lines(storage_handle *storage, const work::Boundin
 }
 
 work::Polylines connect_lines(storage_handle *storage, work::Polylines chained, const LineSpacing &spacing,
-                              const ExPolygonCollection &boundary, const plugin_run_context *run_ctx)
+                              const ExPolygonCollection &boundary, CancellationToken run_ctx)
 {
     const coord_t tolerance = coord_t(10 * SCALED_EPSILON);
     work::Polylines out;
@@ -287,7 +287,7 @@ work::Polylines connect_lines(storage_handle *storage, work::Polylines chained, 
 }
 
 void publish_lines(const run_ctx_infill_pattern &ctx, storage_handle *storage, const work::Polylines &lines,
-                   const raw_infill_pattern_params &params, const plugin_run_context *run_ctx)
+                   const raw_infill_pattern_params &params, CancellationToken run_ctx)
 {
     StoredExtrusionEntity group(storage);
     for (size_t index = 0; index < lines.size(); ++index) {
@@ -304,10 +304,10 @@ void publish_lines(const run_ctx_infill_pattern &ctx, storage_handle *storage, c
     MutableExtrusionEntity(ctx.output).append_child_move(group.mutable_view());
 }
 
-class LinePattern : public PluginBase
+class LinePattern : public InfillPattern
 {
 public:
-    explicit LinePattern(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit LinePattern(orchestrator_handle *orch) : InfillPattern(orch) {}
 
 private:
     const char *id_impl() const noexcept override { return k_id; }
@@ -316,26 +316,19 @@ private:
     slicing_step_t step_impl() const noexcept override { return INFILL_PATTERN; }
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return 7; }
-    const char *progress_message_format_impl() const noexcept override
-    {
-        return "Generating line pattern: %u / %u surfaces";
-    }
-
     void inilialize_impl(storage_handle *) const override
     {
         PatternHelpers::add_self_to_pattern_list(m_orchestrator, k_id, "Line", { "fill_pattern" });
     }
 
-    // Shrink the surface, fill each island and publish the paths.
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Shrink and fill each island using the worker's storage, then publish the paths.
+    void fill(PluginCall call, const run_ctx_infill_pattern &surface, const void *) const override
     {
-        throw_if_cancelled(run_ctx);
-        const run_ctx_infill_pattern *ctx = plugin_ctx_as_infill_pattern(run_ctx);
-        if (ctx == nullptr || ctx->surface == nullptr || ctx->params == nullptr || ctx->output == nullptr ||
-            run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
+        call.throw_if_cancelled();
+        storage_handle *storage = call.storage();
+        if (surface.surface == nullptr || surface.params == nullptr || surface.output == nullptr || storage == nullptr)
             return;
-        fill_line_surface(*ctx, run_ctx->plugin_storage, run_ctx);
-        progress().increment();
+        fill_line_surface(surface, storage, CancellationToken(call));
     }
 };
 
@@ -347,7 +340,7 @@ LinePattern &instance(orchestrator_handle *orch)
 
 } // namespace
 
-void fill_line_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, const plugin_run_context *run_ctx)
+void fill_line_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, CancellationToken run_ctx)
 {
     const raw_infill_pattern_params &params = *ctx.params;
     if (params.spacing <= 0. || params.density <= 0.f)

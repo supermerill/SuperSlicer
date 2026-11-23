@@ -28,7 +28,7 @@ std::vector<Triangle> triangulate_boundary(const ExPolygon &boundary, double bot
 std::unique_ptr<AdaptiveCache> prepare_cache(
     const Print &print, const Object &object,
     CubicMode mode,
-    const plugin_run_context *run_ctx);
+    CancellationToken run_ctx);
 
 }}}
 

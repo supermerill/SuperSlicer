@@ -35,6 +35,8 @@ it does not destroy the registered provider.
 struct raw_pipeline_interface;
 struct raw_perimeter_generation_module_interface;
 struct raw_infill_surface_recipe_modifier_interface;
+struct raw_infill_pattern_interface;
+struct run_ctx_infill_pattern;
 struct run_ctx_infill_surface_recipe_modifier;
 struct plugin_call_context;
 
@@ -79,12 +81,15 @@ protected:
     const raw_pipeline_interface *m_pipeline_interface = nullptr;
     const raw_perimeter_generation_module_interface *m_perimeter_module_interface = nullptr;
     const raw_infill_surface_recipe_modifier_interface *m_infill_recipe_modifier_interface = nullptr;
+    const raw_infill_pattern_interface *m_infill_pattern_interface = nullptr;
     const char *m_interface_error = nullptr;
 
     // Cache a perimeter module table or return the reason it cannot be used.
     const char *validate_perimeter_module_interface() noexcept;
     // Cache the recipe modifier table or return the reason it cannot be used.
     const char *validate_infill_recipe_modifier_interface() noexcept;
+    // Cache the pattern table or return the reason it cannot be used.
+    const char *validate_infill_pattern_interface() noexcept;
     plugin_instance m_c_api;
     std::string m_id;
     std::string m_translation_domain;
@@ -171,11 +176,17 @@ public:
     void run(const plugin_run_context &context) const;
     // Count an invocation immediately before entering the pipeline run callback.
     void note_pipeline_run() const noexcept { m_run_count.value.fetch_add(1, std::memory_order_relaxed); }
-    // Return the number of legacy, pipeline and recipe modify invocations, whatever their outcome.
+    // Return the number of legacy, pipeline, pattern generation and recipe modify
+    // invocations, whatever their outcome.
     uint64_t get_run_count() const noexcept { return m_run_count.value.load(std::memory_order_relaxed); }
     // Borrow the validated recipe modifier table, or null if unavailable.
     const raw_infill_surface_recipe_modifier_interface *infill_recipe_modifier_interface() const noexcept
     { return m_infill_recipe_modifier_interface; }
+    // Borrow the admitted pattern table, or null if unavailable.
+    const raw_infill_pattern_interface *infill_pattern_interface() const noexcept { return m_infill_pattern_interface; }
+    // Count and invoke the admitted pattern with the borrowed surface and state.
+    int32_t generate_infill_pattern(const plugin_call_context *call, const void *state,
+                                    const run_ctx_infill_pattern &surface) const;
     // Count and invoke the recipe modifier with the borrowed call and recipe.
     // Return zero and report an error through call if there is no usable table.
     int32_t modify_infill_recipe(const plugin_call_context *call,

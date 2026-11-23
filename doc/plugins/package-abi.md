@@ -280,6 +280,13 @@ same payload prefix and execute one island at a time. On both paths,
 outside its current island or from another thread. It leaves the source
 and destination unchanged when it refuses the call for either reason.
 
+`slic3r_infill_pattern.h` adds ABI slot 65 (`1.0`). A package that provides
+`INFILL_PATTERN` declares this header and publishes the typed table through
+`get_interface`. The host will not dispatch legacy pattern callbacks.
+Optional state belongs to a Print and is released after generation joins.
+This does not change `PLUGIN_TYPES`. Python providers cannot publish this
+table yet.
+
 `slic3r_infill_recipe_modifier.h` adds ABI slot 66 (`1.0`).
 Packages providing `INFILL_SURFACE_RECIPE_MODIFIER` must declare that header
 and publish its typed table through `get_interface`. The host no longer runs

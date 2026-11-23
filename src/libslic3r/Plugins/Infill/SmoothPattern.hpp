@@ -8,6 +8,7 @@
 
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 /*
 Smooth (Ironing) pattern plugin
@@ -31,7 +32,7 @@ struct SmoothSettings
 
 void register_smooth_pattern_plugin(orchestrator_handle *orch);
 // Fill one surface with the deposit and ironing passes; exposed for the parity tests.
-void fill_smooth_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, const plugin_run_context *run_ctx,
+void fill_smooth_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, CancellationToken run_ctx,
                          const SmoothSettings &settings);
 
 }} // namespace slic3r_api::Infill

@@ -190,7 +190,7 @@ Generate one surface with the INFILL_PATTERN plugin selected by pattern_id.
 
 STEP_INFILL plugins should call this instead of directly looking up pattern
 plugins. The host owns plugin selection, stale-pattern fallback, per-pattern
-setup_run(), progress plumbing and error reporting. output must be an empty
+typed dispatch and error reporting. output must be an empty
 mutable extrusion entity owned by the caller for the duration of the call; the
 selected pattern writes its generated paths into it. An ordinary refusal
 returns 0 with output unchanged. A C++ failure returns 0 with output empty;
@@ -260,7 +260,7 @@ recipe.
 
 The generator owns this data. It stays valid from the discovery pass until the
 generator run for the same object completes; pattern plugins must copy anything
-they need beyond their setup() call.
+they need beyond their prepare call.
 */
 typedef struct raw_infill_pattern_assignment {
     const layer_island_handle *layer_island;
@@ -282,8 +282,8 @@ Per-print initialization payload delivered to an INFILL_PATTERN plugin.
 
 A generator reports its discovery result through
 run_ctx_generate_infill::report_pattern_assignments() during its setup_run()
-phase. The host aggregates the groups per pattern plugin and calls setup() once
-with this payload before any generator run. The plugin may process the objects
+phase. The host aggregates the groups by pattern and calls its optional
+prepare function before any generator run. The pattern may process the objects
 in parallel; the data only describes work that the current print will generate.
 */
 typedef struct run_ctx_infill_pattern_init {
@@ -371,12 +371,8 @@ plugin_ctx_as_generate_infill(const plugin_run_context *ctx)
 /*
 Payload for INFILL_PATTERN service plugins.
 
-Normal usage:
-- setup() receives a run_ctx_infill_pattern_init describing every object and
-  work group this plugin will fill in the current print. Use it to precompute
-  per-object state (grids, bounding boxes, synchronization) before any run;
-- setup_run() is called once per surface with the run_ctx_infill_pattern below;
-- run() reads surface and no_overlap_areas as the geometry to fill, reads params
+The generate callback declared in slic3r_infill_pattern.h reads surface and
+no_overlap_areas as the geometry to fill, reads params
   as the already-resolved process settings, writes generated extrusion into
   output, and returns with output empty when this surface produces no extrusion.
 

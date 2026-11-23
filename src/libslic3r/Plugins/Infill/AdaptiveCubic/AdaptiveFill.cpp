@@ -36,7 +36,7 @@ namespace slic3r_api { namespace Infill { namespace AdaptiveCubic {
 void fill_surface(const run_ctx_infill_pattern &ctx,
                   const AdaptiveCache &cache,
                   storage_handle *storage,
-                  const plugin_run_context *run_ctx)
+                  CancellationToken run_ctx)
 {
     const raw_infill_pattern_params &params = *ctx.params;
     if (cache.octree == nullptr || params.density <= 0.f || params.spacing <= 0.)

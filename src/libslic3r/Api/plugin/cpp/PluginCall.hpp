@@ -151,5 +151,8 @@ private:
     bool (*m_cancelled)(const void *) = nullptr;
 };
 
+// Poll a borrowed cancellation token without exposing its underlying context.
+inline void throw_if_cancelled(CancellationToken token) { token.throw_if_cancelled(); }
+
 } // namespace slic3r_api
 #endif

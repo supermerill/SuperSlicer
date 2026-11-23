@@ -13,24 +13,35 @@ shared `PatternPluginHelpers.hpp` utilities.
 
 Before the first run, the generator performs a discovery pass and reports the
 work groups of every pattern through `report_pattern_assignments()`. The host
-aggregates them and calls `setup()` once per used pattern with a
-`run_ctx_infill_pattern_init` payload listing the objects and their groups. Use
-it to precompute per-object state (grids, bounding boxes, synchronization); the
-payload stays valid until the run for the same object completes.
+aggregates them and invokes the optional
+`prepare_pattern(PluginCall, const run_ctx_infill_pattern_init &)` once per used
+pattern. The batch lists assigned objects and their work groups and is borrowed
+only during preparation. Return owned state, such as per-object grids or
+bounding boxes. Supply `finish_pattern(PluginCall, void *) noexcept` to release
+it after generation has joined, including on stop. To publish these two hooks,
+construct `InfillPattern(host, true, requires_preparation)`. A provider without
+state can use `InfillPattern(host)`.
 
 ## Step contract
 
-A pattern plugin is a `PluginBase` subclass with `step_impl()` returning
-`INFILL_PATTERN` and `run_impl()` reading `run_ctx_infill_pattern`:
+A C++ provider derives from `InfillPattern`, returns `INFILL_PATTERN` from
+`step_impl()`, and implements the required typed `fill()` override. The call
+and surface are borrowed until return, with separate outputs for concurrent
+workers. Treat prepared state as read-only during generation.
 
 ```cpp
-const run_ctx_infill_pattern *ctx = plugin_ctx_as_infill_pattern(run_ctx);
-if (ctx == nullptr || ctx->surface == nullptr || ctx->params == nullptr || ctx->output == nullptr)
-    return;
+void fill(slic3r_api::PluginCall call, const run_ctx_infill_pattern &input,
+          const void *state) const override
+{
+    call.throw_if_cancelled();
+    storage_handle *storage = call.storage();
+    if (input.surface == nullptr || input.params == nullptr || input.output == nullptr || storage == nullptr)
+        return;
 
-const raw_infill_pattern_params &params = *ctx->params;
-const slic3r_api::Surface surface(ctx->surface);
-const slic3r_api::ExPolygon area = surface.expolygon();
+    const raw_infill_pattern_params &params = *input.params;
+    const slic3r_api::ExPolygon area = slic3r_api::Surface(input.surface).expolygon();
+    // Generate using area, params and optional state, then publish to input.output.
+}
 ```
 
 `params` is the complete per-surface recipe: role, flow, density, spacing,
@@ -113,7 +124,7 @@ like the legacy `Fill` implementations did. The honeycomb, 3D honeycomb, gyroid
 and plane-path patterns do this; sparse plane-path and gyroid frames stay tight
 to the surface, and only their minimum corner is snapped.
 
-`run_ctx->plugin_storage` owns every temporary `Stored*` object. The gyroid
+Use `call.storage()` for temporary `Stored*` objects. The gyroid
 plugin, for example, shrinks the surface by half the line spacing, clips each
 generated wave against it and drops the pieces shorter than one extrusion
 width.
@@ -138,14 +149,14 @@ components is unspecified.
 
 ## Publishing extrusion
 
-Wrap `ctx->output` in a `MutableExtrusionEntity` and move a storage-owned child
+Wrap `input.output` in a `MutableExtrusionEntity` and move a storage-owned child
 into it. Set the printable attributes on each leaf:
 
 ```cpp
-slic3r_api::StoredExtrusionEntity group(run_ctx->plugin_storage);
+slic3r_api::StoredExtrusionEntity group(call.storage());
 group.set_flags(group.flags() | RAW_EXTRUSION_FLAG_SORTABLE | RAW_EXTRUSION_FLAG_REVERSIBLE);
 
-slic3r_api::StoredExtrusionEntity path(run_ctx->plugin_storage);
+slic3r_api::StoredExtrusionEntity path(call.storage());
 path.set_polyline(piece);   // piece is a Polyline view, transferred without a point copy
 path.get_or_add(slic3r_api::EPropertyAttributes::key)
     .extrusion_role(int32_t(params.extrusion_role))
@@ -154,7 +165,7 @@ path.get_or_add(slic3r_api::EPropertyAttributes::key)
     .height(float(unscaled(params.flow.height)));
 group.append_child_move(path.mutable_view());
 
-slic3r_api::MutableExtrusionEntity output(ctx->output);
+slic3r_api::MutableExtrusionEntity output(input.output);
 output.append_child_move(group.mutable_view());
 ```
 
@@ -206,7 +217,7 @@ add or replace a stage on top of it:
   materializes only contours that need cleanup or inserted junction points.
 - `RectilinearPatterns.cpp` configures each filler from the recipe with
   `fills::configure_filler()`, then passes the API geometry view, raw recipe,
-  and `plugin_storage` directly to the pattern implementation. The monotonic
+  and `call.storage()` directly to the pattern implementation. The monotonic
   patterns publish their group without `SORTABLE` / `REVERSIBLE` so the path
   order and direction survive `STEP_ORDERING`; the other patterns stay
   sortable.
@@ -383,9 +394,9 @@ assertion in Debug builds; the tests leave that case out.
 implementation in `Plugins/Infill/AdaptiveCubic`, while retaining separate
 per-instance caches and progress state.
 
-Each plugin's `setup()` prepares one owned octree per assigned object, then
+Each plugin's `prepare_pattern()` prepares one owned octree per assigned object, then
 publishes the complete cache only after preparation succeeds. Repeated surfaces
-for that object share the mode-specific immutable octree. The next `setup()`
+for that object share the mode-specific immutable octree. The next `prepare_pattern()`
 starts a new generation and discards the previous caches; object handles are
 generation-local lookup keys, not persistent cache identities. There is no
 preparatory pipeline step or global cache registry.
@@ -436,7 +447,7 @@ polylines without requiring their order within the output group to match.
 Adaptive parity covers both inputs without additional bridges and projected
 bridge surfaces with holes across the connection and anchor settings.
 
-Adaptive, Support Cubic and Lightning prepare their own caches in `setup()`;
+Adaptive, Support Cubic and Lightning prepare their own caches in `prepare_pattern()`;
 none requires an additional pipeline preparation step.
 
 ## Lightning
@@ -447,11 +458,11 @@ surfaces of each assigned object, including non-Lightning regions, without
 changing any source surface. It neither reconstructs the model mesh nor creates
 internal bridge candidates.
 
-`setup()` builds independent object jobs in parallel using per-job scratch
+`prepare_pattern()` builds independent object jobs in parallel using per-job scratch
 storage. Each object's trees are constructed from top to bottom: new branches,
 root reconnection, deep copying, pruning, straightening and boundary realignment.
 Only a fully successful generation is published. Caches own ordinary C++ memory
-and are discarded at the next setup; no temporary views or scratch handles are
+and are discarded at the next preparation; no temporary views or scratch handles are
 retained. Shared child nodes and weak parents allow rerooting without ownership
 cycles.
 

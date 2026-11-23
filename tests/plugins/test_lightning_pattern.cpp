@@ -1,4 +1,5 @@
 #include <catch2/catch.hpp>
+#include "infill_pattern_test_session.hpp"
 
 #include <tuple>
 #include <set>
@@ -261,13 +262,15 @@ TEST_CASE("Infill work conversions own their points and unwind cancelled copies"
     };
     for (const uint32_t cancel_at : {1u, 4u}) {
         probe = {0, cancel_at};
-        CHECK_THROWS_AS(paths::store_polylines(handle, subjects, &context), slic3r_api::PluginCancelled);
+        CHECK_THROWS_AS(paths::store_polylines(handle, subjects, slic3r_api::CancellationToken(&context)),
+                        slic3r_api::PluginCancelled);
         CHECK(probe.checks == cancel_at);
     }
     slic3r_api::StoredPolylineCollection stored = paths::store_polylines(handle, subjects);
     for (const uint32_t cancel_at : {1u, 4u}) {
         probe = {0, cancel_at};
-        CHECK_THROWS_AS(paths::read_polylines(stored, &context), slic3r_api::PluginCancelled);
+        CHECK_THROWS_AS(paths::read_polylines(stored, slic3r_api::CancellationToken(&context)),
+                        slic3r_api::PluginCancelled);
         CHECK(probe.checks == cancel_at);
     }
     subjects.front().points.front() = work::Point(99, 99);
@@ -316,7 +319,7 @@ TEST_CASE("Lightning input snapshots use current surfaces and physical layer dis
     const lightning::Inputs inputs = lightning::read_inputs(
         slic3r_api::Print(reinterpret_cast<const print_handle *>(&prepared.print)),
         slic3r_api::Object(reinterpret_cast<const object_handle *>(&object)),
-        reinterpret_cast<storage_handle *>(&storage), nullptr);
+        reinterpret_cast<storage_handle *>(&storage), {});
     REQUIRE(inputs.layers.size() == object.layer_count());
     CHECK(inputs.parameters.supporting_radius > 0);
     size_t populated_layers = 0;
@@ -397,7 +400,7 @@ TEST_CASE("Lightning snapshots mixed regions and propagates physical middle-laye
     storage_handle *scratch = reinterpret_cast<storage_handle *>(&storage);
     const lightning::Inputs inputs = lightning::read_inputs(
         slic3r_api::Print(reinterpret_cast<const print_handle *>(&prepared.print)),
-        slic3r_api::Object(reinterpret_cast<const object_handle *>(&object)), scratch, nullptr);
+        slic3r_api::Object(reinterpret_cast<const object_handle *>(&object)), scratch, {});
     const double expected_width = (0.3 + double(1.125f * 0.4f) * 1.2) / 2.;
     CHECK(inputs.parameters.width_scaled == Approx(scale_d(expected_width)));
     CHECK(inputs.parameters.supporting_radius == Approx(scale_d(expected_width / 0.3)).margin(1.));
@@ -443,7 +446,7 @@ TEST_CASE("Lightning snapshots mixed regions and propagates physical middle-laye
     CHECK(populated_regions.size() == 4);
     CHECK(void_surfaces > 0);
     CHECK(other_pattern_surfaces > 0);
-    const std::unique_ptr<lightning::Cache> cache = lightning::build_cache(inputs, scratch, nullptr);
+    const std::unique_ptr<lightning::Cache> cache = lightning::build_cache(inputs, scratch, {});
     REQUIRE(cache->layers.size() == inputs.layers.size());
     size_t layers_with_roots = 0;
     for (const lightning::LayerTree &layer : cache->layers)
@@ -463,7 +466,7 @@ TEST_CASE("Lightning snapshots mixed regions and propagates physical middle-laye
         const lightning::NodePtr child = root->add_child(work::Point(bend.x(), bend.y()));
         child->add_child(work::Point(leaf.x(), leaf.y()));
         std::vector<lightning::NodePtr> below;
-        root->propagate(below, outlines, locator, delta, delta, nullptr);
+        root->propagate(below, outlines, locator, delta, delta, {});
         REQUIRE(below.size() == 1);
         REQUIRE(below.front()->children.size() == 1);
         const lightning::NodePtr moved = below.front()->children.front();
@@ -504,7 +507,7 @@ TEST_CASE("Lightning distance field matches native samples and removal", "[plugi
         }
         InspectableField native(scale_i(2.), outlines, bounds, outlines);
         const work::BoundingBox box(work::Point(bounds.min.x(), bounds.min.y()), work::Point(bounds.max.x(), bounds.max.y()));
-        lightning::DistanceField field(scale_i(2.), box, input, reinterpret_cast<storage_handle *>(&storage), nullptr);
+        lightning::DistanceField field(scale_i(2.), box, input, reinterpret_cast<storage_handle *>(&storage), {});
         const std::vector<std::pair<Point, coord_t>> cells = native.cells();
         REQUIRE(cells.size() == field.cells().size());
         for (size_t index = 0; index < cells.size(); ++index) {
@@ -556,7 +559,7 @@ TEST_CASE("Lightning layer trees match native top-down generation", "[plugins][l
         }
     }
     PluginStorage storage;
-    const std::unique_ptr<lightning::Cache> cache = lightning::build_cache(inputs, reinterpret_cast<storage_handle *>(&storage), nullptr);
+    const std::unique_ptr<lightning::Cache> cache = lightning::build_cache(inputs, reinterpret_cast<storage_handle *>(&storage), {});
     FillLightning::Generator reference(object, 20., [] {});
     thread_data().seed_random_generator(111);
     Polylines raw_native;
@@ -624,13 +627,13 @@ TEST_CASE("Lightning propagation copies its source and drops empty destinations"
     lightning::grid::Grid locator;
     locator.create(outlines, lightning::locator_cell_size);
     std::vector<lightning::NodePtr> lower;
-    root->propagate(lower, outlines, locator, scale_i(1.), scale_i(0.2), nullptr);
+    root->propagate(lower, outlines, locator, scale_i(1.), scale_i(0.2), {});
     REQUIRE_FALSE(lower.empty());
     CHECK(lower.front() != root);
     CHECK(child->location == original);
     CHECK(child->parent.lock() == root);
     std::vector<lightning::NodePtr> empty;
-    root->propagate(empty, {}, locator, scale_i(1.), scale_i(0.2), nullptr);
+    root->propagate(empty, {}, locator, scale_i(1.), scale_i(0.2), {});
     CHECK(empty.empty());
     CHECK(root->children.size() == 1);
 }
@@ -680,7 +683,7 @@ TEST_CASE("Lightning surface filling matches native paths and connections", "[pl
     }
     PluginStorage storage;
     storage_handle *handle = reinterpret_cast<storage_handle *>(&storage);
-    const std::unique_ptr<lightning::Cache> cache = lightning::build_cache(inputs, handle, nullptr);
+    const std::unique_ptr<lightning::Cache> cache = lightning::build_cache(inputs, handle, {});
     FillLightning::Generator reference(object, 20., [] {});
     const ExPolygons narrow_bridge = union_ex(ExPolygons{rectangle_expolygon(-10., -5., -4., 5.),
         rectangle_expolygon(-4., -0.1, 4., 0.1), rectangle_expolygon(4., -5., 10., 5.)});
@@ -769,7 +772,7 @@ TEST_CASE("Lightning surface filling matches native paths and connections", "[pl
         context.params = &raw;
         context.output = output.mutable_handle();
         thread_data().seed_random_generator(111);
-        lightning::fill_surface(context, *cache, handle, nullptr);
+        lightning::fill_surface(context, *cache, handle, {});
         std::vector<PathCoordinates> actual, core;
         collect_output(output.readonly(), actual);
         for (const Polyline &path : expected) {
@@ -808,7 +811,7 @@ TEST_CASE("Lightning surface filling matches native paths and connections", "[pl
             slic3r_api::StoredExtrusionEntity counted(handle);
             context.output = counted.mutable_handle();
             thread_data().seed_random_generator(111);
-            lightning::fill_surface(context, *cache, handle, &run);
+            lightning::fill_surface(context, *cache, handle, slic3r_api::CancellationToken(&run));
             REQUIRE_FALSE(counted.empty());
             REQUIRE(probe.checks > 1);
             // Cancel at the final checkpoint after earlier components have built their unpublished paths.
@@ -817,7 +820,8 @@ TEST_CASE("Lightning surface filling matches native paths and connections", "[pl
             slic3r_api::StoredExtrusionEntity cancelled(handle);
             context.output = cancelled.mutable_handle();
             thread_data().seed_random_generator(111);
-            CHECK_THROWS_AS(lightning::fill_surface(context, *cache, handle, &run), slic3r_api::PluginCancelled);
+            CHECK_THROWS_AS(lightning::fill_surface(context, *cache, handle, slic3r_api::CancellationToken(&run)),
+                            slic3r_api::PluginCancelled);
             CHECK(probe.checks == probe.cancel_at);
             CHECK(cancelled.empty());
         }
@@ -846,8 +850,8 @@ TEST_CASE("Lightning setup builds isolated generation caches and clears cancelle
         for (LayerSliceIsland &island : layer.islands())
             for (LayerRegionIsland &region : island.regions_islands())
                 region.set_fill_surfaces().set(ExPolygons{rectangle_expolygon(-9., -9., 9., 9.)}, stPosInternal | stDensSparse);
-    lightning::LightningPattern pattern(reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
-    const plugin_instance instance = pattern.c_instance();
+    Plugin *provider = orchestrator.get_plugin("lightning");
+    REQUIRE(provider != nullptr);
     raw_infill_pattern_assignment assignment = {};
     raw_infill_pattern_object_init job = {};
     job.object = reinterpret_cast<const object_handle *>(&object);
@@ -857,42 +861,36 @@ TEST_CASE("Lightning setup builds isolated generation caches and clears cancelle
     init.print = reinterpret_cast<const print_handle *>(&prepared.print);
     init.objects = &job;
     init.object_count = 1;
-    struct Probe { std::atomic_bool cancel{false}; std::string error; } probe;
-    PluginStorage storage;
-    plugin_run_context context = {};
-    context.step = INFILL_PATTERN;
-    context.data = &init;
-    context.plugin_storage = reinterpret_cast<storage_handle *>(&storage);
-    context.host_context = reinterpret_cast<plugin_host_context *>(&probe);
-    context.is_cancelled = [](plugin_host_context *ctx) { return int(reinterpret_cast<Probe *>(ctx)->cancel.load()); };
-    context.report_error = [](plugin_host_context *ctx, const char *message) { reinterpret_cast<Probe *>(ctx)->error = message; };
-    instance.vt->setup(instance.ctx, &context, 1);
-    REQUIRE(probe.error.empty());
+    Test::Plugins::PatternTestSession session(orchestrator, *provider, prepared.print);
+    REQUIRE(session.prepare(init) != 0);
+    REQUIRE(session.has_state());
     raw_infill_pattern_params raw = {};
     raw.spacing = 0.4;
     raw.connection = C_INFILL_CONNECTION_NOT_CONNECTED;
     raw.fill_resolution = scale_i(0.0125);
     raw.flow_mult = 1.;
     Surface surface(stPosInternal | stDensSparse, rectangle_expolygon(-9., -9., 9., 9.));
-    const auto render = [&]() {
-        slic3r_api::StoredExtrusionEntity output(context.plugin_storage);
+    const auto render = [&](bool succeeds) {
+        slic3r_api::StoredExtrusionEntity output(session.storage());
         run_ctx_infill_pattern run = {};
         run.object = job.object;
         run.layer = reinterpret_cast<const layer_handle *>(&object.layer(object.layer_count() - 1));
         run.surface = reinterpret_cast<const surface_handle *>(&surface);
         run.params = &raw;
         run.output = output.mutable_handle();
-        context.data = &run;
-        instance.vt->run(instance.ctx, &context);
+        CHECK(bool(session.generate(run)) == succeeds);
         return output.child_count();
     };
-    CHECK(render() > 0);
-    probe.cancel = true;
-    context.data = &init;
-    instance.vt->setup(instance.ctx, &context, 1);
-    probe.cancel = false;
-    CHECK(render() == 0);
-    CHECK(probe.error.find("was not prepared") != std::string::npos);
+    CHECK(render(true) > 0);
+    prepared.print.cancel();
+    CHECK(session.prepare(init) == 0);
+    CHECK_FALSE(session.has_state());
+    prepared.print.restart();
+    (void) orchestrator.consume_plugin_messages();
+    CHECK(render(false) == 0);
+    const auto messages = orchestrator.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().message.find("was not prepared") != std::string::npos);
 }
 
 TEST_CASE("STEP_INFILL generates Lightning on two objects without modifying surfaces", "[plugins][lightning][infill]")
@@ -1010,8 +1008,9 @@ TEST_CASE("Lightning refuses recipe-only selection without a configured region",
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     PreparedPerimeterPrint prepared;
     prepare_cube_print(prepared, perimeter_config({{"fill_pattern", "rectilinear"}}));
-    lightning::LightningPattern pattern(reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
-    const plugin_instance instance = pattern.c_instance();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *provider = host.get_plugin("lightning");
+    REQUIRE(provider != nullptr);
     raw_infill_pattern_assignment assignment = {};
     raw_infill_pattern_object_init object = {};
     object.object = reinterpret_cast<const object_handle *>(&prepared.print.object(0));
@@ -1021,12 +1020,11 @@ TEST_CASE("Lightning refuses recipe-only selection without a configured region",
     init.print = reinterpret_cast<const print_handle *>(&prepared.print);
     init.objects = &object;
     init.object_count = 1;
-    std::string error;
-    plugin_run_context context = {};
-    context.step = INFILL_PATTERN;
-    context.data = &init;
-    context.host_context = reinterpret_cast<plugin_host_context *>(&error);
-    context.report_error = [](plugin_host_context *host, const char *message) { *reinterpret_cast<std::string *>(host) = message; };
-    instance.vt->setup(instance.ctx, &context, 1);
-    CHECK(error.find("configured Lightning region") != std::string::npos);
+    (void) host.consume_plugin_messages();
+    Test::Plugins::PatternTestSession session(host, *provider, prepared.print);
+    CHECK(session.prepare(init) == 0);
+    CHECK_FALSE(session.has_state());
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().message.find("configured Lightning region") != std::string::npos);
 }

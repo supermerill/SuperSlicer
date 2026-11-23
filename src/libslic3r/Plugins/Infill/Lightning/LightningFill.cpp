@@ -14,7 +14,7 @@
 namespace slic3r_api { namespace Infill { namespace Lightning {
 
 void fill_surface(const run_ctx_infill_pattern &ctx, const Cache &cache,
-                   storage_handle *storage, const plugin_run_context *run_ctx)
+                   storage_handle *storage, CancellationToken run_ctx)
 {
     const std::map<const layer_handle *, size_t>::const_iterator layer = cache.layer_indices.find(ctx.layer);
     if (layer == cache.layer_indices.end())

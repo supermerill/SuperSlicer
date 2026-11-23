@@ -128,7 +128,8 @@ struct plugin_host_context
     // Generic executions point this at invocation-local state so a reported
     // plugin error can be distinguished from an unrelated cancellation.
     std::atomic_bool *execution_error = nullptr;
-    // When supplied, only the first error from the generator or its modules may be reported.
+    // Opt into first-error arbitration on the RunContext. Only without a
+    // cancellable run is this flag itself used to select a single report.
     std::atomic_bool *first_error = nullptr;
     // Normal pipeline failures cancel dependent work. Independent detection
     // probes set this false so one malformed candidate cannot suppress the
@@ -262,6 +263,8 @@ public:
 
         // Stop this execution, retaining the first known cause; a null plugin adds no cause.
         void request_plugin_cancel(const Plugin *failed_plugin = nullptr) noexcept;
+        // Accept the first error and publish its cause and stop in one locked operation.
+        bool try_stop_on_plugin_error(const Plugin *plugin, std::atomic_bool *execution_error) noexcept;
         // Stop this execution because the host failed, unless a cause is already recorded.
         void request_plugin_cancel_after_host_failure() noexcept;
         // Read the stop flag without taking the diagnostic mutex.

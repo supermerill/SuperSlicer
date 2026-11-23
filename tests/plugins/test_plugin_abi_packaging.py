@@ -198,6 +198,20 @@ class AbiPackagingTests(unittest.TestCase):
             ["header", "start", "before", "after", "end"],
         )
 
+    def test_infill_pattern_interface_contract(self):
+        """Check the independent pattern slot and generated session table."""
+        import ctypes
+        namespace = {}
+        exec(self.generator.generate(), namespace)
+        header = "slic3r_infill_pattern.h"
+        catalog = json.loads(self.generator.generate_abi_catalog())
+        self.assertEqual(namespace["SLIC3R_PLUGIN_API_INFILL_PATTERN_INTERFACE"], 65)
+        self.assertEqual(catalog["headers"][header]["version"], [1, 0])
+        self.assertIn(header + " = 1.0\n", self.generator.generate_abi_manifest())
+        fields = namespace["RawInfillPatternInterface"]._fields_
+        self.assertEqual([name for name, _ in fields], ["header", "requires_preparation", "prepare", "generate", "finish"])
+        self.assertIs(fields[1][1], ctypes.c_bool)
+
     def test_infill_recipe_modifier_contract(self):
         """Check the additive slot, ctypes callback and inferred manifest contract."""
         import ctypes

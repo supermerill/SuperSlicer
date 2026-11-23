@@ -20,7 +20,7 @@ void LayerTree::populate(NodeGrid &nodes, const work::BoundingBox &bounds)
 
 LayerTree::Ground LayerTree::best_ground(const work::Point &point, const work::Polygons &outlines,
                                          const grid::Grid &locator, coord_t radius, coord_t wall_radius,
-                                         const NodeGrid &nodes, const NodePtr &exclude, const plugin_run_context *run_ctx)
+                                         const NodeGrid &nodes, const NodePtr &exclude, CancellationToken run_ctx)
 {
     const work::BoundingBox bounds = PluginCommon::clipper::get_extents(outlines);
     work::Point ground;
@@ -79,7 +79,7 @@ LayerTree::Ground LayerTree::best_ground(const work::Point &point, const work::P
 }
 
 void LayerTree::generate(const work::Polygons &overhang, const work::Polygons &outlines, const grid::Grid &locator,
-                         coord_t radius, coord_t wall_radius, storage_handle *scratch, const plugin_run_context *run_ctx)
+                         coord_t radius, coord_t wall_radius, storage_handle *scratch, CancellationToken run_ctx)
 {
     const work::BoundingBox bounds = PluginCommon::clipper::get_extents(outlines);
     DistanceField field(radius, bounds, overhang, scratch, run_ctx);
@@ -107,7 +107,7 @@ void LayerTree::generate(const work::Polygons &overhang, const work::Polygons &o
 }
 
 void LayerTree::reconnect(const std::vector<NodePtr> &previous, const work::Polygons &outlines, const grid::Grid &locator,
-                          coord_t radius, coord_t wall_radius, const plugin_run_context *run_ctx)
+                          coord_t radius, coord_t wall_radius, CancellationToken run_ctx)
 {
     NodeGrid nodes;
     const work::BoundingBox bounds = PluginCommon::clipper::get_extents(outlines);
@@ -147,7 +147,7 @@ void LayerTree::reconnect(const std::vector<NodePtr> &previous, const work::Poly
     }
 }
 
-work::Polylines LayerTree::paths(coord_t overlap, const plugin_run_context *run_ctx) const
+work::Polylines LayerTree::paths(coord_t overlap, CancellationToken run_ctx) const
 {
     work::Polylines output;
     for (const NodePtr &root : roots) {

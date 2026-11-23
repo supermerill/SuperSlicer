@@ -131,6 +131,7 @@ set(SLIC3R_SOURCES
 	Api/plugin/c/slic3r_pipeline_interface.h
 	Api/plugin/c/slic3r_perimeter_generation_module.h
 	Api/plugin/c/slic3r_infill_recipe_modifier.h
+	Api/plugin/c/slic3r_infill_pattern.h
 	Api/plugin/c/slic3r_plugin_call_context.h
 	Api/plugin/c/slic3r_plugin_register_version.h
 	Api/plugin/c/slic3r_plugin_run_context.h
@@ -247,6 +248,7 @@ set(SLIC3R_SOURCES
 	Api/plugin/cpp/ParallelFor.hpp
 	Api/plugin/cpp/PerimeterStepViews.hpp
 	Api/plugin/cpp/InfillRecipeModifier.hpp
+	Api/plugin/cpp/InfillPattern.hpp
 	Api/plugin/cpp/PluginBase.hpp
 	Api/plugin/cpp/PluginCall.hpp
 	Api/plugin/cpp/PluginPipeline.hpp
@@ -1333,6 +1335,8 @@ if (SLIC3R_STRICT_FREEZE)
 endif()
 
 if (SLIC3R_BUILD_TESTS)
+    set_property(SOURCE Plugins/Infill/AdaptiveCubic/AdaptiveCubicPattern.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS SLIC3R_INFILL_TESTING)
     target_compile_definitions(libslic3r PUBLIC SLIC3R_PLUGIN_REPOSITORY_TESTING)
     target_compile_definitions(libslic3r PRIVATE SLIC3R_FILESYSTEM_TRANSACTION_TESTING)
 endif()

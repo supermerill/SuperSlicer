@@ -11,38 +11,18 @@
    payload (other steps may offer the same callbacks). Those callbacks
    forward to one InfillPatternService owned by the step run.
 
-   How to use it from a step:
-   1. Build one service before any plugin of the step can call a pattern, or
-      build it on the first call and make that construction complete before
-      any other thread reads the service (STEP_SUPPORT builds it lazily under
-      std::call_once, because its setup() calls are only worth paying when a
-      family samples a pattern; see StepGenerateSupport.cpp). The constructor
-      gives every active
-      pattern plugin a compact runtime id (1, 2, ...; 0 stays
-      INFILL_PATTERN_RUNTIME_ID_INVALID), its guarded host context, its error
-      flag and a prepared plugin_run_context. It throws when a setup() fails;
-      a lazy owner must keep the exception from crossing the C ABI. The same
-      holds for the later calls: generate_pattern() throws when a pattern fails
-      or the print is cancelled, and resolve_pattern_id() only when allocating
-      its diagnostics fails. Every owner of a payload callback that forwards to
-      them must catch everything and call contain_pattern_callback_failure()
-      (declared below) from its catch block. STEP_INFILL uses the same helper
-      for failures from its pattern, discovery, modifier and extrusion callbacks.
-   2. Let the step plugin translate the configured string id with
-      resolve_pattern_id(), then fill a run_ctx_infill_pattern and call
-      generate_pattern().
-   3. setup() of a pattern must run once in the step before its first call,
-      because it binds per-run plugin state such as progress reporting.
-      STEP_INFILL calls initialize_pattern() once per used pattern with its
-      discovered work groups (lightning builds per-object caches there); a
-      service built with SetupPatterns::Refuse does it in the constructor with
-      an empty payload.
+   Bind the Print's run before construction and keep it bound until destruction.
+   Translate the configured string with resolve_pattern_id(), then pass each
+   surface and its output to generate_pattern(). Infill prepares each used
+   pattern with its discovered groups before generation. Support prepares
+   eligible patterns with an empty batch at construction, which STEP_SUPPORT
+   defers until first use. Required preparation is unavailable
+   in support. A pattern not requiring preparation can also run in discovery.
 
-   Concurrency: after construction the service is never modified. Lookups only
-   read its maps, a call copies the prepared run context, and the orchestrator
-   message list and plugin storage have their own locks. Several threads may
-   therefore call resolve_pattern_id() and generate_pattern() at the same time,
-   which a step that runs objects in parallel relies on. */
+   Join all generation before destroying the service. Lookups and generation
+   read the registry and provider states; preparation does not overlap those
+   calls. The execution serializes storage bookkeeping and diagnostic writes.
+   Catch failures from the service at step callbacks before returning to C. */
 #ifndef steps_infillpatternservice_hpp_
 #define steps_infillpatternservice_hpp_
 
@@ -50,9 +30,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 
 namespace Slic3r {
@@ -64,18 +47,12 @@ namespace Steps {
 class InfillPatternService
 {
 public:
-    // Whether patterns that need setup-time initialization (lightning,
-    // adaptive cubic, support cubic) may be generated. Only STEP_INFILL runs
-    // the discovery and initialization pass these patterns depend on; it then
-    // calls initialize_pattern() itself. With Refuse, the constructor calls
-    // setup() of every other pattern with an empty initialization payload.
-    // STEP_INFILL uses Allow; Refuse is the mode planned for the steps that do not run that pass (the support steps).
+    // Allow uses the infill discovery batch. Refuse prepares non-required
+    // patterns with an empty batch and never generates required patterns.
     enum class SetupPatterns { Allow, Refuse };
 
-    // Prepare every active INFILL_PATTERN plugin for this run. run_count is the
-    // number of calls advertised to each pattern's progress reporting. Throws
-    // like initialize_pattern() when a setup() call fails.
-    InfillPatternService(Orchestrator &orchestrator, Print &print, size_t run_count, SetupPatterns setup_patterns);
+    // Build the registry and, in Refuse mode, prepare eligible patterns with an empty batch.
+    InfillPatternService(Orchestrator &orchestrator, Print &print, SetupPatterns setup_patterns);
     InfillPatternService(const InfillPatternService &) = delete;
     InfillPatternService &operator=(const InfillPatternService &) = delete;
 
@@ -90,27 +67,31 @@ public:
     // Return the stable plugin id; never NULL, and "" for an unknown id.
     const char *pattern_plugin_id(infill_pattern_runtime_id pattern_id) const noexcept;
 
-    // Call setup() of one pattern with the initialization payload built by
-    // STEP_INFILL. Unknown ids are ignored.
+    // Prepare one pattern for subsequent generation. Ignore unknown ids.
     void initialize_pattern(infill_pattern_runtime_id pattern_id,
-                            run_ctx_infill_pattern_init payload,
-                            uint32_t surface_count);
+                            const run_ctx_infill_pattern_init &payload);
 
-    // Run setup_run() and run() of the selected pattern on one surface. Returns
+    // Invoke the selected pattern on one surface. Returns
     // 0 without generating anything for an unknown id or a refused pattern,
     // and 1 otherwise. Throws when the pattern reports an error or the print is
     // cancelled, like every guarded plugin phase.
     int32_t generate_pattern(infill_pattern_runtime_id pattern_id, run_ctx_infill_pattern payload);
+    // After all generation has joined, close every session and propagate any stop.
+    void finish();
 
 private:
-    // Everything one call of a pattern needs, created by the constructor. The
-    // map node never moves, so run_context.host_context stays valid.
+    // Own the execution and any provider state until the service is destroyed.
     struct Pattern
     {
+        // Release provider state even when construction or generation failed.
+        ~Pattern() noexcept;
+        // Release an opened state once, consuming it even when finish fails.
+        void close() noexcept;
         Plugin *plugin = nullptr;
-        std::atomic_bool execution_error { false };
-        plugin_host_context host_context = {};
-        plugin_run_context run_context = {};
+        const struct raw_infill_pattern_interface *table = nullptr;
+        std::unique_ptr<PluginExecution> execution;
+        void *state = nullptr;
+        bool prepared = false;
     };
 
     // Look up a runtime id for generation, warning when it is unknown.
@@ -119,6 +100,7 @@ private:
     Orchestrator &m_orchestrator;
     Print &m_print;
     SetupPatterns m_setup_patterns;
+    std::atomic_bool m_first_error {false};
     std::map<std::string, infill_pattern_runtime_id> m_runtime_ids_by_plugin_id;
     std::map<infill_pattern_runtime_id, Pattern> m_patterns;
 };

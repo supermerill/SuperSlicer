@@ -19,8 +19,9 @@ public:
         coord_t distance;
         bool erased = false;
     };
+    // Sample unsupported points inside the overhang in distance-band order.
     DistanceField(coord_t radius, const work::BoundingBox &bounds, const work::Polygons &overhang,
-                   storage_handle *scratch, const plugin_run_context *run_ctx);
+                   storage_handle *scratch, CancellationToken run_ctx);
     // Stable cell order survives erasure so branch-growth priorities do not change.
     bool next(work::Point &point, size_t &index, size_t begin = 0) const;
     // The native reduced-bit distance test decides which supported cells stop requesting branches.

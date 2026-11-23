@@ -47,7 +47,7 @@ This source publication is distinct from canonical acquisition into PrintingPlan
 
 Operation notes:
 - run_step: coordinate the generator and pattern work
-- Plugin::setup / setup_run / run: prepare and execute plugin calls
+- Plugin::setup / setup_run / run: run the generator; the service prepares and calls patterns
 - Host callbacks: resolve patterns, collect work and publish extrusion
 - Phase-boundary stop checks: stop before starting the next phase
 
@@ -89,24 +89,6 @@ void register_selector_traits(Orchestrator &orchestrator)
 }
 namespace {
 
-bool surface_needs_infill(const Surface &surface)
-{
-    return !surface.empty() && !surface.has_fill_void();
-}
-
-size_t count_candidate_surfaces(const Print &print)
-{
-    size_t count = 0;
-    for (const PrintObject &object : print.objects())
-        for (const Layer &layer : object.layers())
-            for (const LayerSliceIsland &island : layer.islands())
-                for (const LayerRegionIsland &region_island : island.regions_islands())
-                    for (const Surface &surface : region_island.fill_surfaces())
-                        if (surface_needs_infill(surface))
-                            ++count;
-    return count;
-}
-
 // STEP_INFILL has three kinds of plugins involved in one run:
 // - one exclusive STEP_INFILL generator, selected by the step setting;
 // - many INFILL_PATTERN service plugins, one per available fill pattern;
@@ -120,7 +102,7 @@ struct InfillStepHostContext
     // Build the pattern service before any generator callback can run.
     InfillStepHostContext(Orchestrator &orchestrator, Print &print)
         : orchestrator(&orchestrator), print(&print),
-          patterns(orchestrator, print, count_candidate_surfaces(print), InfillPatternService::SetupPatterns::Allow)
+          patterns(orchestrator, print, InfillPatternService::SetupPatterns::Allow)
     {}
 
     Orchestrator *orchestrator = nullptr;
@@ -460,7 +442,7 @@ int32_t append_region_island_extrusion_callback(layer_region_island_handle *regi
     }
 }
 
-// Call setup() once per pattern plugin that the generator actually uses. The
+// Call optional prepare once per pattern that the generator actually uses. The
 // payload lists every object of the print and the work groups discovered for
 // that pattern, so the plugin can precompute per-object state and parallelize
 // the initialization itself.
@@ -471,7 +453,6 @@ void initialize_pattern_plugins(InfillStepHostContext &host)
 
     for (std::pair<const infill_pattern_runtime_id, std::vector<InfillStepHostContext::HostObjectInit>> &entry :
          host.pattern_assignments) {
-        uint32_t surface_count = 0;
         for (InfillStepHostContext::HostObjectInit &object : entry.second) {
             object.raw_assignments.clear();
             object.raw_assignments.reserve(object.assignments.size());
@@ -482,7 +463,6 @@ void initialize_pattern_plugins(InfillStepHostContext &host)
                 raw.params = &assignment.params;
                 raw.surfaces = assignment.surfaces.empty() ? nullptr : assignment.surfaces.data();
                 raw.surface_count = uint32_t(assignment.surfaces.size());
-                surface_count += raw.surface_count;
                 object.raw_assignments.emplace_back(raw);
             }
         }
@@ -501,7 +481,7 @@ void initialize_pattern_plugins(InfillStepHostContext &host)
         payload.print = reinterpret_cast<const print_handle *>(host.print);
         payload.objects = objects.empty() ? nullptr : objects.data();
         payload.object_count = uint32_t(objects.size());
-        host.patterns.initialize_pattern(entry.first, payload, surface_count);
+        host.patterns.initialize_pattern(entry.first, payload);
     }
 }
 
@@ -657,6 +637,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
         run_generator_for_object(
             orchestrator, *plugin, print, print.object(object_idx), host_context, infill_context, execution_error);
     }
+    infill_context.patterns.finish();
     print.pipeline_progress().complete_plugin(STEP_INFILL, plugin->get_id());
 }
 

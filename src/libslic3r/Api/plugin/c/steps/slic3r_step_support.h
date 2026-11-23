@@ -30,9 +30,9 @@ INFILL_PATTERN_RUNTIME_ID_INVALID is returned only when no pattern is active.
 Runtime ids are valid only for the current step run; never store them.
 
 The first call of either callback in the step builds the pattern service, which
-runs the setup() of every active pattern that this step may call.
+prepares eligible active patterns with an empty batch.
 INFILL_PATTERN_RUNTIME_ID_INVALID is also returned when that construction fails
-(a pattern setup() reports an error) or the print is cancelled; see
+(a pattern prepare hook fails) or the print is cancelled; see
 support_generate_pattern_fn for what an error does to the step.
 
 ctx is the run_ctx_generate_support received by the plugin.
@@ -141,18 +141,17 @@ finalize. Never free the handles.
 Infill patterns: a family may sample any active INFILL_PATTERN plugin through
 resolve_pattern_id() and generate_pattern(), passing this payload back as ctx,
 for example to place the tips of a tree. The first callback of the step builds
-the pattern service, which runs the setup() of every active pattern that this
-step may call (not lightning, adaptivecubic and supportcubic, which need the
-STEP_INFILL initialization pass); a run that never calls them pays nothing. When
+the pattern service, which calls optional prepare hooks with an empty batch.
+Patterns requiring the STEP_INFILL discovery batch are refused. A run that
+never calls the service does not prepare any pattern. When
 several threads make the first call together, one builds it and the others wait.
 If construction fails, the host stops the Print before releasing the waiting
 callers. All callers receive 0 (or INFILL_PATTERN_RUNTIME_ID_INVALID); no
 caller tries to build the service again in that step.
 Once built, both callbacks may be called concurrently, from several objects and
 from the family's own worker threads. Unlike STEP_INFILL there is no recipe
-modifier and no pattern initialization pass. The run count advertised to the
-progress of the patterns is the object count of the print; their progress
-display is clamped, so more calls than that are harmless.
+modifier and no discovery batch for patterns. The host finishes opened states
+after callers have joined, before reporting step success.
 
 The caller builds raw_infill_pattern_params itself; the host fills nothing. The
 fields to set are described in steps/slic3r_step_support_toolpath.h, above

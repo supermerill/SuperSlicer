@@ -1,4 +1,5 @@
 #include <catch2/catch.hpp>
+#include "infill_pattern_test_session.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -503,15 +504,8 @@ PatternStats direct_pattern_stats(Print &print, const object_handle *object, con
     Orchestrator &host = Orchestrator::instance();
     Plugin *plugin = host.get_plugin(pattern_plugin_id);
     REQUIRE(plugin != nullptr);
-    std::atomic_bool execution_error { false };
-    plugin_host_context host_context =
-        Steps::Detail::prepare_guarded_plugin_host_context(host, INFILL_PATTERN, *plugin, print, execution_error);
-    plugin_run_context context = host.prepare_plugin_run_context(INFILL_PATTERN, plugin, &host_context);
-    // Like STEP_INFILL, run setup() first so the pattern's progress state is bound to this context.
-    run_ctx_infill_pattern_init init = {};
-    init.print = reinterpret_cast<const print_handle *>(&print);
-    context.data = &init;
-    plugin->setup(context, 1);
+    REQUIRE(plugin->infill_pattern_interface() != nullptr);
+    Test::Plugins::PatternTestSession session(host, *plugin, print);
 
     // The runtime id is not read by the pattern, which is selected here directly.
     const SupportSurface support = find_support_surface(object);
@@ -526,10 +520,7 @@ PatternStats direct_pattern_stats(Print &print, const object_handle *object, con
     payload.surface = support.surface;
     payload.params = &params;
     payload.output = reinterpret_cast<extrusion_entity_handle *>(&output);
-    context.data = &payload;
-    plugin->setup_run(context);
-    plugin->run(context);
-    CHECK_FALSE(execution_error.load());
+    CHECK(session.generate(payload) != 0);
     return pattern_stats(output);
 }
 
@@ -1316,7 +1307,7 @@ TEST_CASE("A failing pattern clears the pipeline worker's perimeter fill output"
     REQUIRE(toolpath != nullptr);
     Orchestrator::RunContext run;
     const Orchestrator::RunScope scope = host.enter_run(run, &supported.print);
-    Steps::InfillPatternService service(host, supported.print, 1, Steps::InfillPatternService::SetupPatterns::Refuse);
+    Steps::InfillPatternService service(host, supported.print, Steps::InfillPatternService::SetupPatterns::Refuse);
     struct PatternAccess {
         Orchestrator &host;
         Steps::InfillPatternService &service;

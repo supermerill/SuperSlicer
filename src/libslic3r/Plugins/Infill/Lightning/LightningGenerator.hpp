@@ -14,6 +14,6 @@ struct Cache
 };
 // Build top-down with private scratch, then discard all input geometry and mutable query grids.
 std::unique_ptr<Cache> build_cache(const Inputs &inputs, storage_handle *scratch,
-                                  const plugin_run_context *run_ctx);
+                                  CancellationToken run_ctx);
 }}}
 #endif

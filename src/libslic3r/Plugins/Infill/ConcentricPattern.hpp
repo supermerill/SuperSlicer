@@ -8,6 +8,7 @@
 
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Arachne/WallToolPaths.hpp"
 
 /*
@@ -24,7 +25,7 @@ namespace slic3r_api { namespace Infill {
 
 void register_concentric_pattern_plugin(orchestrator_handle *orch);
 // Fill one surface with outside-in loops of each component, classic or Arachne walls.
-void fill_concentric_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, const plugin_run_context *run_ctx,
+void fill_concentric_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, CancellationToken run_ctx,
                              const Slic3r::Arachne::WallToolPathsSettings &arachne_settings);
 
 }} // namespace slic3r_api::Infill

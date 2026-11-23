@@ -8,6 +8,6 @@
 namespace slic3r_api { namespace Infill { namespace Lightning {
 // Conversion consumes the host random sequence without mutating cached trees.
 void fill_surface(const run_ctx_infill_pattern &ctx, const Cache &cache,
-                   storage_handle *storage, const plugin_run_context *run_ctx);
+                   storage_handle *storage, CancellationToken run_ctx);
 }}}
 #endif

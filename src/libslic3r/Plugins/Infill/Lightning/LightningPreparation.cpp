@@ -36,7 +36,7 @@ Parameters make_parameters(const std::vector<RegionSettings> &regions, double ma
 }
 
 Inputs read_inputs(const Print &print, const Object &object, storage_handle *scratch,
-                    const plugin_run_context *run_ctx)
+                    CancellationToken run_ctx)
 {
     namespace clipper = PluginCommon::clipper;
     Inputs inputs;

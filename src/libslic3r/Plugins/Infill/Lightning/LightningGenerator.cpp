@@ -10,7 +10,7 @@
 namespace slic3r_api { namespace Infill { namespace Lightning {
 
 std::unique_ptr<Cache> build_cache(const Inputs &inputs, storage_handle *scratch,
-                                  const plugin_run_context *run_ctx)
+                                  CancellationToken run_ctx)
 {
     namespace clipper = PluginCommon::clipper;
     std::unique_ptr<Cache> cache = std::make_unique<Cache>();

@@ -22,7 +22,7 @@ the two pattern instances share geometry mechanics without sharing caches.
 
 #include "libslic3r/Api/plugin/c/slic3r_geometry_types.h"
 
-struct plugin_run_context;
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 /*
 Cubic octree
@@ -80,10 +80,10 @@ public:
                                          const std::vector<Triangle> &overhang_triangles,
                                          double line_spacing,
                                          CubicMode mode,
-                                         const plugin_run_context *run_ctx = nullptr);
+                                         CancellationToken run_ctx = {});
 
     std::vector<std::pair<c_point, c_point>> generate_lines(double z_position,
-                                                          const plugin_run_context *run_ctx = nullptr) const;
+                                                          CancellationToken run_ctx = {}) const;
 
 private:
     Octree(Vec3 origin, std::vector<CubeProperties> properties);

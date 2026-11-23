@@ -62,7 +62,7 @@ public:
     }
 
     // The runtime id of a pattern plugin id such as "rectilinear" (INFILL_PATTERN_RUNTIME_ID_INVALID when no pattern is
-    // active). The first call of the step builds the pattern service of the host, which runs the setup() of every pattern.
+    // active). STEP_SUPPORT builds the service on the first call and prepares eligible patterns with an empty batch.
     infill_pattern_runtime_id resolve(const std::string &pattern_plugin_id) const
     {
         return m_payload->resolve_pattern_id(m_payload, pattern_plugin_id.c_str());

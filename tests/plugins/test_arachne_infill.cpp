@@ -281,7 +281,7 @@ std::vector<std::string> plugin_entities(const ExPolygon &polygon, const raw_inf
     ctx.surface = reinterpret_cast<const surface_handle *>(&surface);
     ctx.params = &raw;
     ctx.output = output.mutable_handle();
-    slic3r_api::Infill::fill_concentric_surface(ctx, handle, nullptr, settings);
+    slic3r_api::Infill::fill_concentric_surface(ctx, handle, {}, settings);
     std::vector<std::string> entities;
     REQUIRE(output.child_count() <= 1);
     const slic3r_api::ExtrusionEntity output_view = output.readonly();
@@ -358,7 +358,7 @@ std::string plugin_ensuring(const ExPolygon &polygon, const raw_infill_pattern_p
     ctx.surface = reinterpret_cast<const surface_handle *>(&surface);
     ctx.params = &raw;
     ctx.output = output.mutable_handle();
-    slic3r_api::Infill::fill_ensuring_surface(ctx, handle, nullptr, settings);
+    slic3r_api::Infill::fill_ensuring_surface(ctx, handle, {}, settings);
     REQUIRE(output.child_count() <= 1);
     std::string tree;
     const slic3r_api::ExtrusionEntity output_view = output.readonly();
@@ -711,7 +711,8 @@ TEST_CASE("Arachne concentric cancellation discards the unpublished group", "[pl
         }
         return 0;
     };
-    CHECK_THROWS_AS(slic3r_api::Infill::fill_concentric_surface(ctx, handle, &run, settings), slic3r_api::PluginCancelled);
+    CHECK_THROWS_AS(slic3r_api::Infill::fill_concentric_surface(ctx, handle, slic3r_api::CancellationToken(&run), settings),
+                    slic3r_api::PluginCancelled);
     CHECK(probe.ready);
     CHECK(output.empty());
     CHECK(storage.size() == initial);
@@ -833,7 +834,8 @@ TEST_CASE("Ensuring cancellation discards the unpublished group", "[plugins][inf
         }
         return 0;
     };
-    CHECK_THROWS_AS(slic3r_api::Infill::fill_ensuring_surface(ctx, handle, &run, settings), slic3r_api::PluginCancelled);
+    CHECK_THROWS_AS(slic3r_api::Infill::fill_ensuring_surface(ctx, handle, slic3r_api::CancellationToken(&run), settings),
+                    slic3r_api::PluginCancelled);
     CHECK(probe.ready);
     CHECK(output.empty());
     CHECK(storage.size() == initial);

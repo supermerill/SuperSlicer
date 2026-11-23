@@ -6,7 +6,7 @@
 #ifndef plugins_infill_gyroidpattern_hpp_
 #define plugins_infill_gyroidpattern_hpp_
 
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillPattern.hpp"
 
 namespace slic3r_api { namespace Infill { namespace GyroidPatternPlugin {
 
@@ -16,13 +16,13 @@ namespace slic3r_api { namespace Infill { namespace GyroidPatternPlugin {
 // API: the algorithm only reads the per-surface recipe and geometry through the
 // C ABI and the C++ view helpers, then publishes extrusion leaves into the host
 // output collection. It does not include any internal slicer header.
-class GyroidPattern : public PluginBase
+class GyroidPattern : public InfillPattern
 {
 public:
     static GyroidPattern &instance(orchestrator_handle *orch);
 
 private:
-    GyroidPattern(orchestrator_handle *orch) : PluginBase(orch) {}
+    GyroidPattern(orchestrator_handle *orch) : InfillPattern(orch) {}
 
     const char *id_impl() const noexcept override;
     const char *name_impl() const noexcept override;
@@ -31,8 +31,8 @@ private:
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     void inilialize_impl(storage_handle *storage) const override;
-    const char *progress_message_format_impl() const noexcept override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Add gyroid paths for one borrowed surface.
+    void fill(PluginCall call, const run_ctx_infill_pattern &surface, const void *) const override;
 };
 
 void register_gyroid_pattern_plugin(orchestrator_handle *orch);

@@ -21,7 +21,7 @@
 
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/KDTreeIndirect.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/InfillPattern.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Plugins/Infill/ArachneInfill.hpp"
@@ -53,7 +53,7 @@ through the API.
 
 The normal call flow is:
 
-    EnsuringPattern::run_impl()
+    EnsuringPattern::fill()
     `-- fill_ensuring_surface()
         |-- infill_direction(), rotated_surface()
         |-- inner_area()
@@ -112,7 +112,7 @@ Box extents(const Slic3r::Polygons &polygons);
 // The area wide enough for lines, shrunk to the line centers.
 Slic3r::Polygons inner_area(storage_handle *storage, const ExPolygonCollection &filled, coord_t spacing, double overlap);
 // Cut vertical lines, one spacing apart, by the inner area.
-Sections vertical_sections(const Boundary &walls, const Box &box, coord_t spacing, const plugin_run_context *run_ctx);
+Sections vertical_sections(const Boundary &walls, const Box &box, coord_t spacing, CancellationToken run_ctx);
 // Remove clusters of short sections that would make the nozzle vibrate.
 void stop_vibrations(Sections &sections);
 // Drop removed sections and sort each vertical line from bottom to top.
@@ -122,7 +122,7 @@ Slic3r::ThickPolylines section_lines(const Sections &sections, coord_t spacing);
 // Fill the gaps the sections leave in the surface with Arachne walls.
 void fill_gaps(storage_handle *storage, const Sections &sections, const ExPolygonCollection &filled, coord_t spacing,
                const raw_infill_pattern_params &params, const Slic3r::Arachne::WallToolPathsSettings &settings,
-               const plugin_run_context *run_ctx, Slic3r::ThickPolylines &lines);
+               CancellationToken run_ctx, Slic3r::ThickPolylines &lines);
 // Trace the area covered by the sections.
 Slic3r::Polygons reconstructed_area(const Sections &sections, coord_t spacing, double squared_reconnection);
 // Append the Arachne walls of one gap.
@@ -149,7 +149,7 @@ void connect_extrusions(Slic3r::ThickPolylines &lines, double squared_reconnecti
 void rotate_thick_polylines(Slic3r::ThickPolylines &lines, double cos_angle, double sin_angle);
 // Publish one extrusion per line in one group.
 void publish(const run_ctx_infill_pattern &ctx, storage_handle *storage, const Slic3r::ThickPolylines &lines,
-             const plugin_run_context *run_ctx);
+             CancellationToken run_ctx);
 // Length of a section.
 double length(const Section &section);
 class EnsuringPattern;
@@ -295,7 +295,7 @@ Slic3r::Polygons inner_area(storage_handle *storage, const ExPolygonCollection &
     return ArachneInfill::to_polygons(inner.readonly());
 }
 
-Sections vertical_sections(const Boundary &walls, const Box &box, coord_t spacing, const plugin_run_context *run_ctx)
+Sections vertical_sections(const Boundary &walls, const Box &box, coord_t spacing, CancellationToken run_ctx)
 {
     const size_t line_count = size_t((box.max.x() - box.min.x() + spacing - 1) / spacing);
     Sections sections(line_count);
@@ -416,7 +416,7 @@ Slic3r::ThickPolylines section_lines(const Sections &sections, coord_t spacing)
 
 void fill_gaps(storage_handle *storage, const Sections &sections, const ExPolygonCollection &filled, coord_t spacing,
                const raw_infill_pattern_params &params, const Slic3r::Arachne::WallToolPathsSettings &settings,
-               const plugin_run_context *run_ctx, Slic3r::ThickPolylines &lines)
+               CancellationToken run_ctx, Slic3r::ThickPolylines &lines)
 {
     const double reconnection = 2.0 * double(spacing);
     const StoredPolygonCollection traced =
@@ -808,7 +808,7 @@ void rotate_thick_polylines(Slic3r::ThickPolylines &lines, double cos_angle, dou
 }
 
 void publish(const run_ctx_infill_pattern &ctx, storage_handle *storage, const Slic3r::ThickPolylines &lines,
-             const plugin_run_context *run_ctx)
+             CancellationToken run_ctx)
 {
     StoredExtrusionEntity group(storage);
     for (size_t index = 0; index < lines.size(); ++index) {
@@ -836,10 +836,10 @@ double length(const Section &section)
     return (section.b - section.a).cast<double>().norm();
 }
 
-class EnsuringPattern : public PluginBase
+class EnsuringPattern : public InfillPattern
 {
 public:
-    explicit EnsuringPattern(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    explicit EnsuringPattern(orchestrator_handle *orchestrator) : InfillPattern(orchestrator) {}
 
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override {
         if (keys != nullptr)
@@ -858,18 +858,18 @@ private:
         return none;
     }
     int32_t priority_impl() const noexcept override { return 24; }
-    const char *progress_message_format_impl() const noexcept override { return "Generating ensuring infill: %u / %u surfaces"; }
     void inilialize_impl(storage_handle *) const override {
         PatternHelpers::add_self_to_pattern_list(m_orchestrator, "ensuring", "Ensuring", {"solid_fill_pattern"});
     }
-    void run_impl(const plugin_run_context *run_ctx) const override {
-        throw_if_cancelled(run_ctx);
-        const run_ctx_infill_pattern *ctx = plugin_ctx_as_infill_pattern(run_ctx);
-        if (ctx == nullptr || ctx->surface == nullptr || ctx->params == nullptr || ctx->output == nullptr ||
-            ctx->primary_region == nullptr || run_ctx->plugin_storage == nullptr)
+    // Add thin-area and regular paths to the borrowed surface output.
+    // Build the borrowed surface's variable-width infill in the worker's storage.
+    void fill(PluginCall call, const run_ctx_infill_pattern &surface, const void *) const override {
+        call.throw_if_cancelled();
+        storage_handle *storage = call.storage();
+        if (surface.surface == nullptr || surface.params == nullptr || surface.output == nullptr ||
+            surface.primary_region == nullptr || storage == nullptr)
             return;
-        fill_ensuring_surface(*ctx, run_ctx->plugin_storage, run_ctx, ArachneInfill::read_settings(*ctx));
-        progress().increment();
+        fill_ensuring_surface(surface, storage, CancellationToken(call), ArachneInfill::read_settings(surface));
     }
 };
 
@@ -880,7 +880,7 @@ EnsuringPattern &instance(orchestrator_handle *orchestrator)
 }
 } // namespace
 
-void fill_ensuring_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, const plugin_run_context *run_ctx,
+void fill_ensuring_surface(const run_ctx_infill_pattern &ctx, storage_handle *storage, CancellationToken run_ctx,
                            const Slic3r::Arachne::WallToolPathsSettings &arachne_settings)
 {
     throw_if_cancelled(run_ctx);

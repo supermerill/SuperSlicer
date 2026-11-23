@@ -91,7 +91,7 @@ work::BoundingBox Node::bounds() const
     return box;
 }
 
-NodePtr Node::clone(const plugin_run_context *run_ctx) const
+NodePtr Node::clone(CancellationToken run_ctx) const
 {
     throw_if_cancelled(run_ctx);
     NodePtr copy = std::make_shared<Node>(location);
@@ -106,7 +106,7 @@ NodePtr Node::clone(const plugin_run_context *run_ctx) const
     return copy;
 }
 
-coord_t Node::prune(coord_t distance, const plugin_run_context *run_ctx)
+coord_t Node::prune(coord_t distance, CancellationToken run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (distance <= 0)
@@ -135,7 +135,7 @@ coord_t Node::prune(coord_t distance, const plugin_run_context *run_ctx)
 }
 
 Node::Junction Node::straighten(coord_t magnitude, const work::Point &above, coord_t distance,
-                                int64_t maximum_squared_distance, const plugin_run_context *run_ctx)
+                                int64_t maximum_squared_distance, CancellationToken run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (children.size() == 1) {
@@ -184,7 +184,7 @@ Node::Junction Node::straighten(coord_t magnitude, const work::Point &above, coo
 }
 
 bool Node::realign(const work::Polygons &outlines, const grid::Grid &locator,
-                   std::vector<NodePtr> &parts, const plugin_run_context *run_ctx)
+                   std::vector<NodePtr> &parts, CancellationToken run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (outlines.empty())
@@ -220,7 +220,7 @@ bool Node::realign(const work::Polygons &outlines, const grid::Grid &locator,
 }
 
 void Node::propagate(std::vector<NodePtr> &next, const work::Polygons &outlines, const grid::Grid &locator,
-                     coord_t prune_length, coord_t straightening_distance, const plugin_run_context *run_ctx) const
+                     coord_t prune_length, coord_t straightening_distance, CancellationToken run_ctx) const
 {
     NodePtr copy = clone(run_ctx);
     copy->prune(prune_length, run_ctx);
@@ -230,7 +230,7 @@ void Node::propagate(std::vector<NodePtr> &next, const work::Polygons &outlines,
         next.push_back(std::move(copy));
 }
 
-void Node::convert(size_t path, work::Polylines &output, const plugin_run_context *run_ctx) const
+void Node::convert(size_t path, work::Polylines &output, CancellationToken run_ctx) const
 {
     throw_if_cancelled(run_ctx);
     if (children.empty()) {
@@ -248,7 +248,7 @@ void Node::convert(size_t path, work::Polylines &output, const plugin_run_contex
     }
 }
 
-work::Polylines Node::paths(coord_t overlap, const plugin_run_context *run_ctx) const
+work::Polylines Node::paths(coord_t overlap, CancellationToken run_ctx) const
 {
     work::Polylines output(1);
     convert(0, output, run_ctx);
