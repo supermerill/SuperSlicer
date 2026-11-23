@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <ctime>
 #include <locale>
+#include <mutex>
 
 #include <cstdarg>
 
@@ -278,52 +279,52 @@ std::string custom_shapes_dir()
     return (boost::filesystem::path(g_data_dir) / "shapes").string();
 }
 
-static std::atomic<bool> debug_out_path_called(false);
+namespace {
+// Create the shared trace directory before any caller receives a path into it.
+constexpr const char *debug_out_prefix = "out/";
+const char *prepare_debug_out_directory()
+{
+    static std::once_flag ready;
+    std::call_once(ready, [] {
+        const std::string path = boost::filesystem::system_complete(debug_out_prefix).string();
+        boost::filesystem::create_directories(path);
+        printf("Debugging output files will be written to %s\n", path.c_str());
+    });
+    return debug_out_prefix;
+}
+}
 
 std::string debug_out_path(const char *name, ...)
 {
-    static constexpr const char *SLIC3R_DEBUG_OUT_PATH_PREFIX = "out/";
-    if (!debug_out_path_called.exchange(true)) {
-        std::string path = boost::filesystem::system_complete(SLIC3R_DEBUG_OUT_PATH_PREFIX).string();
-        printf("Debugging output files will be written to %s\n", path.c_str());
-        if (!boost::filesystem::exists(path)) {
-            boost::filesystem::create_directories(path);
-        }
-    }
+    const char *prefix = prepare_debug_out_directory();
     char buffer[2048];
     va_list args;
     va_start(args, name);
     std::vsnprintf(buffer, 2048, name, args);
     va_end(args);
-    return std::string(SLIC3R_DEBUG_OUT_PATH_PREFIX) + std::string(buffer);
+    return std::string(prefix) + std::string(buffer);
 }
 std::string debug_out_path_uniqueid(std::string name, ...) {
-    static int uniqueid = 0;
+    static std::atomic<unsigned> next_id{0};
+    const unsigned uniqueid = next_id.fetch_add(1, std::memory_order_relaxed);
     //search for .svg
     size_t dot_pos = name.find_last_of('.');
     if (dot_pos == std::string::npos) {
         name += std::string("_");
-        name += std::to_string(uniqueid++);
+        name += std::to_string(uniqueid);
         name += std::string(".svg");
     } else {
-        name = name.substr(0, dot_pos) + std::string("_") + std::to_string(uniqueid++) + name.substr(dot_pos);
+        name = name.substr(0, dot_pos) + std::string("_") + std::to_string(uniqueid) + name.substr(dot_pos);
     }
     
-    static constexpr const char *SLIC3R_DEBUG_OUT_PATH_PREFIX = "out/";
-    if (!debug_out_path_called.exchange(true)) {
-        std::string path = boost::filesystem::system_complete(SLIC3R_DEBUG_OUT_PATH_PREFIX).string();
-        printf("Debugging output files will be written to %s\n", path.c_str());
-        if (!boost::filesystem::exists(path)) {
-            boost::filesystem::create_directories(path);
-        }
-    }
+    const char *prefix = prepare_debug_out_directory();
     char buffer[2048];
     va_list args;
     va_start(args, name);
     //name = debug_out_path(name.c_str(), args);
     std::vsnprintf(buffer, 2048, name.c_str(), args);
     va_end(args);
-    return std::string(SLIC3R_DEBUG_OUT_PATH_PREFIX) + std::string(buffer);
+    return std::string(prefix) + std::string(buffer);
 }
 
 #ifdef _WIN32

@@ -130,6 +130,11 @@ public:
 #ifdef ARACHNE_DEBUG
     Polygons outline;
 #endif
+#if defined(ARACHNE_DEBUG) || defined(ARACHNE_DEBUG_VORONOI)
+    // Trace id appended to debug output file names, shared by all traces of one
+    // wall generation.
+    unsigned m_trace_id = 0;
+#endif
 
 protected:
     /*!

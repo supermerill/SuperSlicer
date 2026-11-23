@@ -3,6 +3,7 @@
 
 #include "SkeletalTrapezoidation.hpp"
 
+#include <atomic>
 #include <stack>
 #include <functional>
 #include <sstream>
@@ -33,12 +34,12 @@ static void export_graph_to_svg(const std::string                               
                                 const bool                                         transition_ends    = true)
 {
     const std::vector<std::string> colors       = {"blue", "cyan", "red", "orange", "magenta", "pink", "purple", "green", "yellow"};
-    coordf_t                       stroke_width = scale_(0.03);
+    coordf_t                       stroke_width = scale_d(0.03);
     BoundingBox                    bbox         = get_extents(polys);
     for (const auto &node : graph.nodes)
         bbox.merge(node.p);
 
-    bbox.offset(scale_(1.));
+    bbox.offset(scale_i(1.));
 
     ::Slic3r::SVG svg(path.c_str(), bbox);
     for (const auto &line : to_lines(polys))
@@ -392,6 +393,10 @@ SkeletalTrapezoidation::SkeletalTrapezoidation(const Polygons& polys, const Bead
 
 void SkeletalTrapezoidation::constructFromPolygons(const Polygons& polys)
 {
+#if defined(ARACHNE_DEBUG) || defined(ARACHNE_DEBUG_VORONOI)
+    static std::atomic<unsigned> next_trace_id{0};
+    m_trace_id = next_trace_id.fetch_add(1, std::memory_order_relaxed);
+#endif
 #ifdef ARACHNE_DEBUG
     this->outline = polys;
 #endif
@@ -414,9 +419,8 @@ void SkeletalTrapezoidation::constructFromPolygons(const Polygons& polys)
 
 #ifdef ARACHNE_DEBUG
     {
-        static int iRun = 0;
         BoundingBox bbox = get_extents(polys);
-        SVG svg(debug_out_path("arachne_voronoi-input-%d.svg", iRun++).c_str(), bbox);
+        SVG svg(debug_out_path("arachne_voronoi-input-%u.svg", m_trace_id).c_str(), bbox);
         svg.draw_outline(polys, "black", scale_d(0.03f));
     }
 #endif
@@ -426,8 +430,7 @@ void SkeletalTrapezoidation::constructFromPolygons(const Polygons& polys)
 
 #ifdef ARACHNE_DEBUG_VORONOI
     {
-        static int iRun = 0;
-        dump_voronoi_to_svg(debug_out_path("arachne_voronoi-diagram-%d.svg", iRun++).c_str(), voronoi_diagram, to_points(polys), to_lines(polys));
+        dump_voronoi_to_svg(debug_out_path("arachne_voronoi-diagram-%u.svg", m_trace_id).c_str(), voronoi_diagram, to_points(polys), to_lines(polys));
     }
 #endif
 
@@ -538,22 +541,18 @@ void SkeletalTrapezoidation::separatePointyQuadEndNodes()
 
 void SkeletalTrapezoidation::generateToolpaths(std::vector<VariableWidthLines> &generated_toolpaths, bool filter_outermost_central_edges)
 {
-#ifdef ARACHNE_DEBUG
-    static int iRun = 0;
-#endif
-
     p_generated_toolpaths = &generated_toolpaths;
 
     updateIsCentral();
 
 #ifdef ARACHNE_DEBUG
-    export_graph_to_svg(debug_out_path("ST-updateIsCentral-final-%d.svg", iRun), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-updateIsCentral-final-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
     filterCentral(central_filter_dist);
 
 #ifdef ARACHNE_DEBUG
-    export_graph_to_svg(debug_out_path("ST-filterCentral-final-%d.svg", iRun), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-filterCentral-final-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
     if (filter_outermost_central_edges)
@@ -562,36 +561,33 @@ void SkeletalTrapezoidation::generateToolpaths(std::vector<VariableWidthLines> &
     updateBeadCount();
 
 #ifdef ARACHNE_DEBUG
-    export_graph_to_svg(debug_out_path("ST-updateBeadCount-final-%d.svg", iRun), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-updateBeadCount-final-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
     filterNoncentralRegions();
 
 #ifdef ARACHNE_DEBUG
-    export_graph_to_svg(debug_out_path("ST-filterNoncentralRegions-final-%d.svg", iRun), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-filterNoncentralRegions-final-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
     generateTransitioningRibs();
 
 #ifdef ARACHNE_DEBUG
-    export_graph_to_svg(debug_out_path("ST-generateTransitioningRibs-final-%d.svg", iRun), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-generateTransitioningRibs-final-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
     generateExtraRibs();
 
 #ifdef ARACHNE_DEBUG
-    export_graph_to_svg(debug_out_path("ST-generateExtraRibs-final-%d.svg", iRun), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-generateExtraRibs-final-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
     generateSegments();
 
 #ifdef ARACHNE_DEBUG
-    export_graph_to_svg(debug_out_path("ST-generateSegments-final-%d.svg", iRun), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-generateSegments-final-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
-#ifdef ARACHNE_DEBUG
-    ++iRun;
-#endif
 }
 
 void SkeletalTrapezoidation::updateIsCentral()
@@ -804,23 +800,19 @@ void SkeletalTrapezoidation::generateTransitioningRibs()
     filterTransitionMids();
 
 #ifdef ARACHNE_DEBUG
-    static int iRun = 0;
-    export_graph_to_svg(debug_out_path("ST-generateTransitioningRibs-mids-%d.svg", iRun++), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-generateTransitioningRibs-mids-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
     ptr_vector_t<std::list<TransitionEnd>> edge_transition_ends; // We only map the half edge in the upward direction. mapped items are not sorted
     generateAllTransitionEnds(edge_transition_ends);
 
 #ifdef ARACHNE_DEBUG
-    export_graph_to_svg(debug_out_path("ST-generateTransitioningRibs-ends-%d.svg", iRun++), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-generateTransitioningRibs-ends-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
     applyTransitions(edge_transition_ends);
     // Note that the shared pointer lists will be out of scope and thus destroyed here, since the remaining refs are weak_ptr.
 
-#ifdef ARACHNE_DEBUG
-    ++iRun;
-#endif
 }
 
 
@@ -1542,36 +1534,32 @@ void SkeletalTrapezoidation::generateSegments()
     }
 
 #ifdef ARACHNE_DEBUG
-    static int iRun = 0;
-    export_graph_to_svg(debug_out_path("ST-generateSegments-before-propagation-%d.svg", iRun), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-generateSegments-before-propagation-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
     propagateBeadingsUpward(upward_quad_mids, node_beadings);
 
 #ifdef ARACHNE_DEBUG
-    export_graph_to_svg(debug_out_path("ST-generateSegments-upward-propagation-%d.svg", iRun), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-generateSegments-upward-propagation-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
     propagateBeadingsDownward(upward_quad_mids, node_beadings);
 
 #ifdef ARACHNE_DEBUG
-    export_graph_to_svg(debug_out_path("ST-generateSegments-downward-propagation-%d.svg", iRun), this->graph, this->outline);
+    export_graph_to_svg(debug_out_path("ST-generateSegments-downward-propagation-%u.svg", m_trace_id), this->graph, this->outline);
 #endif
 
     ptr_vector_t<LineJunctions> edge_junctions; // junctions ordered high R to low R
     generateJunctions(node_beadings, edge_junctions);
 
 #ifdef ARACHNE_DEBUG
-    export_graph_to_svg(debug_out_path("ST-generateSegments-junctions-%d.svg", iRun), this->graph, this->outline, edge_junctions);
+    export_graph_to_svg(debug_out_path("ST-generateSegments-junctions-%u.svg", m_trace_id), this->graph, this->outline, edge_junctions);
 #endif
 
     connectJunctions(edge_junctions);
 
     generateLocalMaximaSingleBeads();
 
-#ifdef ARACHNE_DEBUG
-    ++iRun;
-#endif
 }
 
 SkeletalTrapezoidation::edge_t* SkeletalTrapezoidation::getQuadMaxRedgeTo(edge_t* quad_start_edge)

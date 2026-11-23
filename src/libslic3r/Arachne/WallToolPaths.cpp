@@ -2,6 +2,7 @@
 // CuraEngine is released under the terms of the AGPLv3 or higher.
 
 #include <algorithm> //For std::partition_copy and std::min_element.
+#include <atomic>
 
 #include "WallToolPaths.hpp"
 
@@ -561,6 +562,10 @@ const std::vector<VariableWidthLines> &WallToolPaths::generate()
 void WallToolPaths::stitchToolPaths(std::vector<VariableWidthLines> &toolpaths, const coord_t bead_width_x)
 {
     const coord_t stitch_distance = bead_width_x - 1; //In 0-width contours, junctions can cause up to 1-line-width gaps. Don't stitch more than 1 line width.
+#ifdef ARACHNE_STITCH_PATCH_DEBUG
+    static std::atomic<unsigned> next_trace_id{0};
+    const unsigned trace_id = next_trace_id.fetch_add(1, std::memory_order_relaxed);
+#endif
 
     for (unsigned int wall_idx = 0; wall_idx < toolpaths.size(); wall_idx++) {
         VariableWidthLines& wall_lines = toolpaths[wall_idx];
@@ -572,14 +577,12 @@ void WallToolPaths::stitchToolPaths(std::vector<VariableWidthLines> &toolpaths, 
         for (const ExtrusionLine& line : stitched_polylines) {
             if ( ! line.is_odd && line.polylineLength() > 3 * stitch_distance && line.size() > 3) {
                 BOOST_LOG_TRIVIAL(error) << "Some even contour lines could not be closed into polygons!";
-                assert(false && "Some even contour lines could not be closed into polygons!");
                 BoundingBox aabb;
                 for (auto line2 : wall_lines)
                     for (auto j : line2)
                         aabb.merge(j.p);
                 {
-                    static int iRun = 0;
-                    SVG svg(debug_out_path("contours_before.svg-%d.png", iRun), aabb);
+                    SVG svg(debug_out_path("arachne-stitch-before-%u-%u.svg", trace_id, wall_idx), aabb);
                     std::array<const char *, 8> colors    = {"gray", "black", "blue", "green", "lime", "purple", "red", "yellow"};
                     size_t                      color_idx = 0;
                     for (auto& inset : toolpaths)
@@ -602,8 +605,7 @@ void WallToolPaths::stitchToolPaths(std::vector<VariableWidthLines> &toolpaths, 
                         }
                 }
                 {
-                    static int iRun = 0;
-                    SVG svg(debug_out_path("contours-%d.svg", iRun), aabb);
+                    SVG svg(debug_out_path("arachne-stitch-after-%u-%u.svg", trace_id, wall_idx), aabb);
                     for (auto& inset : toolpaths)
                         for (auto& line2 : inset)
                             svg.draw_outline(line2.toPolygon(), "gray");
@@ -625,6 +627,8 @@ void WallToolPaths::stitchToolPaths(std::vector<VariableWidthLines> &toolpaths, 
                     for (auto line2 : closed_polygons)
                         svg.draw(line2.toPolygon());
                 }
+                assert(false && "Some even contour lines could not be closed into polygons!");
+                break;
             }
         }
 #endif // ARACHNE_STITCH_PATCH_DEBUG
