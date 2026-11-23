@@ -222,8 +222,6 @@ if (SLIC3R_GUI)
 #    target_link_libraries(PrusaSlicer ws2_32 uxtheme setupapi libslic3r_gui ${wxWidgets_LIBRARIES})
 target_link_libraries(Slic3r PRIVATE libslic3r_gui)
     if (MSVC)
-        # Generate debug symbols even in release mode.
-        target_link_options(Slic3r PRIVATE "$<$<CONFIG:RELEASE>:/DEBUG>")
         target_link_libraries(Slic3r PRIVATE user32.lib Setupapi.lib)
     elseif (MINGW)
         target_link_libraries(Slic3r PRIVATE ws2_32 uxtheme setupapi)
@@ -254,10 +252,6 @@ if (WIN32)
     if (SLIC3R_GUI)
         add_executable(Slic3r_app_gui WIN32 PrusaSlicer_app_msvc.cpp ${CMAKE_CURRENT_BINARY_DIR}/${SLIC3R_APP_KEY}.rc)
         target_include_directories(Slic3r_app_gui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
-        # Generate debug symbols even in release mode.
-        if(MSVC)
-            target_link_options(Slic3r_app_gui PUBLIC "$<$<CONFIG:RELEASE>:/DEBUG>")
-        endif()
         target_compile_definitions(Slic3r_app_gui PRIVATE -DSLIC3R_WRAPPER_NOCONSOLE)
         add_dependencies(Slic3r_app_gui Slic3r)
         set_target_properties(Slic3r_app_gui PROPERTIES
@@ -269,10 +263,6 @@ if (WIN32)
 
     add_executable(Slic3r_app_console PrusaSlicer_app_msvc.cpp ${CMAKE_CURRENT_BINARY_DIR}/${SLIC3R_APP_KEY}.rc)
     target_include_directories(Slic3r_app_console PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
-    # Generate debug symbols even in release mode.
-    if (MSVC)
-        target_link_options(Slic3r_app_console PUBLIC "$<$<CONFIG:RELEASE>:/DEBUG>")
-    endif ()
     target_compile_definitions(Slic3r_app_console PRIVATE -DSLIC3R_WRAPPER_CONSOLE)
     add_dependencies(Slic3r_app_console Slic3r)
     set_target_properties(Slic3r_app_console PROPERTIES
@@ -283,10 +273,6 @@ if (WIN32)
     if (SLIC3R_GUI)
         add_executable(PrusaSlicer_app_gcodeviewer WIN32 PrusaSlicer_app_msvc.cpp ${CMAKE_CURRENT_BINARY_DIR}/${SLIC3R_APP_KEY}-gcodeviewer.rc ${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h)
         target_include_directories(PrusaSlicer_app_gcodeviewer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
-        # Generate debug symbols even in release mode.
-        if (MSVC)
-            target_link_options(PrusaSlicer_app_gcodeviewer PUBLIC "$<$<CONFIG:RELEASE>:/DEBUG>")
-        endif ()
         target_compile_definitions(PrusaSlicer_app_gcodeviewer PRIVATE -DSLIC3R_WRAPPER_NOCONSOLE -DSLIC3R_WRAPPER_GCODEVIEWER)
         add_dependencies(PrusaSlicer_app_gcodeviewer Slic3r)
         set_target_properties(PrusaSlicer_app_gcodeviewer PROPERTIES
