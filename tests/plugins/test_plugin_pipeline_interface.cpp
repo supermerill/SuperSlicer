@@ -183,6 +183,56 @@ const plugin_vtable probe_vtable {
     descriptor, initialize, get_interface, nullptr, nullptr, nullptr, nullptr
 };
 
+// A pipeline generator cannot receive the 1.1 batch with only the 1.0 declaration.
+TEST_CASE("STEP_PERIMETER pipeline admission requires the island batch version", "[plugins][perimeter][pipeline-v2]")
+{
+    struct VersionAccess : Plugin {
+        // Correct the probe's declared version so it can be reactivated and removed.
+        static void repair(Plugin &plugin) {
+            (plugin.*(&VersionAccess::m_declared_abi)).front().version.minor = 1;
+        }
+    };
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    constexpr const char *id = "test.perimeter.old_pipeline_payload";
+    static Probe probe;
+    plugin_vtable vtable = probe_vtable;
+    vtable.get_plugin_data = [](void *) -> const raw_plugin_descriptor * {
+        static const raw_plugin_descriptor data = [] {
+            raw_plugin_descriptor data{};
+            data.struct_size = sizeof(data);
+            data.step = STEP_PERIMETER;
+            data.id = "test.perimeter.old_pipeline_payload";
+            return data;
+        }();
+        return &data;
+    };
+    {
+        const std::vector<PluginApiRequirement> abi{{"steps/slic3r_step_perimeter.h", {1, 0}}};
+        const auto registration = host.plugin_registration_scope({}, false, &abi);
+        REQUIRE(host.register_plugin({&probe, &vtable}));
+    }
+    Plugin *plugin = host.get_plugin(id);
+    REQUIRE(plugin != nullptr);
+    const ScopeGuard cleanup([&] {
+        VersionAccess::repair(*plugin);
+        if (host.blocked_plugin_activations().count(id) != 0)
+            host.set_plugin_active(id, true);
+        host.set_plugin_active(id, false);
+    });
+    REQUIRE_FALSE(host.set_plugin_active(id, true));
+    CHECK_THAT(host.blocked_plugin_activations().at(id), Catch::Contains("steps/slic3r_step_perimeter.h 1.1"));
+    CHECK(plugin->pipeline_interface() == nullptr);
+    CHECK_FALSE(host.is_plugin_active(plugin));
+    VersionAccess::repair(*plugin);
+    REQUIRE(host.set_plugin_active(id, true));
+    CHECK(plugin->pipeline_interface() == &probe.table);
+    REQUIRE(host.set_plugin_active(id, false));
+    CHECK_FALSE(host.is_plugin_active(plugin));
+    CHECK(host.blocked_plugin_activations().count(id) == 0);
+    CHECK(host.plugin_package_load_report(id) == nullptr);
+}
+
 // Register the native probe once and activate it for the lifetime of each test.
 class Activation {
 public:

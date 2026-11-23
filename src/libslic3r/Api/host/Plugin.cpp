@@ -285,9 +285,12 @@ const char *Plugin::validate_pipeline_interface() noexcept
     const raw_pipeline_interface *table = reinterpret_cast<const raw_pipeline_interface *>(header);
     if (table->setup == nullptr || table->run == nullptr || table->finalize == nullptr)
         return m_interface_error = "slic3r.pipeline has missing callbacks";
+
     if (Steps::step_uses_pipeline_runner(m_step)) {
         if (has_clear())
             return m_interface_error = "slic3r.pipeline cannot use a legacy clear callback";
+        if (m_step == STEP_PERIMETER && !declares_payload("steps/slic3r_step_perimeter.h", 1, 1))
+            return m_interface_error = "STEP_PERIMETER pipeline requires steps/slic3r_step_perimeter.h 1.1 or later within major 1";
         m_pipeline_interface = table;
     }
     return nullptr;

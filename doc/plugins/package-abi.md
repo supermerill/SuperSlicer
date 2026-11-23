@@ -274,7 +274,8 @@ used `run_region_group` to process a group, publishes its fill areas before the
 task returns. Direct extrusion publication does not compute fill areas. Other
 islands' outputs are not readable during this step. Island work shares
 execution storage, not mutable tree state;
-the first reported failure stops the Print. Legacy 1.0 generators retain the
+the first reported failure stops the Print. A pipeline generator must declare
+the 1.1 header or activation refuses it. Legacy 1.0 generators retain the
 same payload prefix and execute one island at a time. On both paths,
 `set_region_island_extrusion` now returns `0` if a generator publishes
 outside its current island or from another thread. It leaves the source
