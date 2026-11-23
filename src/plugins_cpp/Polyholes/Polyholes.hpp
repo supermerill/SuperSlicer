@@ -36,6 +36,10 @@ private:
     int32_t exclusive_group_priority_impl() const noexcept override { return 0; }
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
+    // Register the conversion, roundness margin and twist options in the
+    // shared "Slic3r" translation domain. Add the selector and settings UI.
+    // Enable the margin and twist controls only when conversion is on.
+    // Option and fragment return codes are ignored; GUI rule failures propagate.
     void initialize_impl() const override;
     // Set fixed search and grouping totals before the joined workers begin.
     std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_post_slicing_payload &payload) const override;

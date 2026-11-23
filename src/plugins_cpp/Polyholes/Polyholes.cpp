@@ -479,6 +479,7 @@ void Polyholes::initialize_impl() const {
 
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "hole_to_polyhole";
+    def.translation_domain = "Slic3r";
     def.type = RAW_CO_BOOL;
     def.container_type = RAW_CONTAINER_TYPE_REGION;
     def.option_preset_type = RAW_PRESET_TYPE_FFF_PRINT;
@@ -496,6 +497,7 @@ void Polyholes::initialize_impl() const {
 
     def = raw_config_option_def_init();
     def.opt_key = "hole_to_polyhole_threshold";
+    def.translation_domain = "Slic3r";
     def.type = RAW_CO_FLOAT_OR_PERCENT;
     def.container_type = RAW_CONTAINER_TYPE_REGION;
     def.option_preset_type = RAW_PRESET_TYPE_FFF_PRINT;
@@ -518,6 +520,7 @@ void Polyholes::initialize_impl() const {
 
     def = raw_config_option_def_init();
     def.opt_key = "hole_to_polyhole_twisted";
+    def.translation_domain = "Slic3r";
     def.type = RAW_CO_BOOL;
     def.container_type = RAW_CONTAINER_TYPE_REGION;
     def.option_preset_type = RAW_PRESET_TYPE_FFF_PRINT;
