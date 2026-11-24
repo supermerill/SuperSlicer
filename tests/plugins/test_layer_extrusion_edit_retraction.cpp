@@ -12,6 +12,7 @@ after, while the target owns Unretract in before. Physical tool selection is
 tested separately through CreateToolChange because it belongs to the target
 PrintingToolGroup rather than to a compact scope. Plan-terminal retraction is
 checked separately because it belongs to STEP_EXTRUSION_EDIT.
+Crossing suppression tests the direct gap whatever travel provider is selected.
 Fixture replacements acquire canonical nodes when they enter the plan, before
 the production stage validates them; plugin execution never repairs these trees.
 */
@@ -124,7 +125,7 @@ TEST_CASE("CreateRetraction honors interior crossing suppression and its first-l
     CHECK(incoming == (expected ? std::vector<std::string>{"unretract"} : std::vector<std::string>{}));
 }
 
-TEST_CASE("CreateRetraction classifies a routed hole crossing without bypassing thresholds or modifiers",
+TEST_CASE("CreateRetraction judges hole crossings by the direct gap without bypassing thresholds or modifiers",
           "[plugins][layer-extrusion-edit][retraction][crossing-policy]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -184,7 +185,8 @@ TEST_CASE("CreateRetraction classifies a routed hole crossing without bypassing 
     std::vector<std::string> incoming;
     collect_transition_events(source.after().readonly(), outgoing);
     collect_transition_events(target.before().readonly(), incoming);
-    const bool expected = mode == 2 || (mode == 0 && !avoiding);
+    // The direct gap crosses the hole, so the retraction stays even when the provider routes around it.
+    const bool expected = mode == 2 || mode == 0;
     CHECK(outgoing == (expected ? std::vector<std::string>{"retract"} : std::vector<std::string>{}));
     CHECK(incoming == (expected ? std::vector<std::string>{"unretract"} : std::vector<std::string>{}));
     if (avoiding)

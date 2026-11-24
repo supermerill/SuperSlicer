@@ -12,18 +12,21 @@ This module resolves the retraction settings at those boundaries and appends
 firmware-neutral E-axis requests to the existing ordered phases. Local scope
 pairs use their owner views directly. Layer-edge summaries contain endpoints and
 references to immutable sliced geometry, not extrusion-tree handles. A worker
-edits only its own layer. It previews the selected built-in travel path before
-wipe generation, then tests that path against perimeter contours. Missing
-provenance and unknown providers keep ordinary retractions. The crossing test
-does not suppress explicit requests, tool changes or configured layer changes.
+edits only its own layer. Before travel and wipe generation, it measures the
+direct gap between endpoints and tests that segment against perimeter contours,
+regardless of the travel provider. The generated route is not re-examined:
+an ordinary gap that crosses a perimeter can retain a retraction even if its
+route stays inside. Missing provenance keeps ordinary retractions. The crossing
+filter does not suppress explicit requests, tool changes or configured layer changes.
 
     CreateRetraction::prepare() [allocate session summaries in batch order]
     CreateRetraction::prepare_groups() [join the scans before editing]
         `-- prepare_group() -> boundary_state() [copy the first and last scope facts]
     CreateRetraction::edit_group() [use the joined neighbour summaries and edit local phases]
-        |-- decide_boundary() [preview the path and filter ordinary retractions]
-        |   |-- CompatibilityPlanner::path() / straight_path()
-        |   `-- CompatibilityPlanner::crosses()
+        |-- decide_boundary() [measure the direct gap and filter ordinary retractions]
+        |   |-- planar_gap_mm() [measure the XY distance between the endpoints]
+        |   |-- straight_path() [build the direct segment when a crossing test is needed]
+        |   `-- CompatibilityPlanner::crosses() [test that segment against perimeter contours]
         `-- write_outgoing_retraction() / write_incoming_retraction()
     CreateTerminalRetraction::pipeline_setup() [allocate an empty session]
     CreateTerminalRetraction::pipeline_run()
@@ -41,7 +44,6 @@ does not suppress explicit requests, tool changes or configured layer changes.
 #include <atomic>
 #include <cassert>
 #include <cmath>
-#include <cstring>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -254,7 +256,7 @@ BoundaryState boundary_state(const ScopeEntity &scope,
                              bool resolve_normal_target,
                              CancellationToken cancel);
 
-/* Return direct XY distance for discontinuity checks and unknown providers. */
+/* Return the direct XY distance in millimeters for the discontinuity and minimum-gap thresholds. */
 double planar_gap_mm(const BoundaryState &source,
                      const BoundaryState &target);
 
@@ -262,17 +264,15 @@ double planar_gap_mm(const BoundaryState &source,
 bool boundary_toolchange(const PrintingExtrusionScopeProperty &source,
                          const PrintingExtrusionScopeProperty &target);
 
-// Resolve semantic retraction for two valid endpoints. Preview built-in travel
-// through the worker's planner and suppress only ordinary interior travel.
-// Propagate route failures or cancellation; throw if the E-axis settings are invalid.
+// Resolve semantic retraction for two valid endpoints. Test the direct segment
+// through the worker's planner to suppress only ordinary interior travel.
+// Propagate crossing failures or cancellation; throw if the E-axis settings are invalid.
 RetractionDecision decide_boundary(const Config &print_config,
                                    const BoundaryState &source,
                                    const BoundaryState &target,
                                    bool layer_change,
                                    bool actual_toolchange,
-                                   AvoidCrossing::CompatibilityPlanner &planner,
-                                   bool known_travel_provider,
-                                   bool perimeter_avoiding);
+                                   AvoidCrossing::CompatibilityPlanner &planner);
 
 /* Configure one empty event with a process role and zero physical flow. */
 void set_event_attributes(MutableExtrusionEntity event,
@@ -323,7 +323,7 @@ private:
     void prepare_group(PluginCall run_ctx, LayerEditGroup group, RetractionSession &session) const;
 
     // Insert retractions and unretractions only in this group. Read joined neighbour
-    // summaries and use worker scratch for route queries; propagate cancellation and errors.
+    // summaries and use worker scratch for direct crossing queries; propagate cancellation and errors.
     void edit_group(PluginCall run_ctx, LayerEditGroup group, RetractionSession &session, storage_handle *scratch) const override;
 
     /* Find the nearest preceding non-empty prepared layer. */
@@ -651,9 +651,7 @@ RetractionDecision decide_boundary(const Config &print_config,
                                    const BoundaryState &target,
                                    const bool layer_change,
                                    const bool actual_toolchange,
-                                   AvoidCrossing::CompatibilityPlanner &planner,
-                                   const bool known_travel_provider,
-                                   const bool perimeter_avoiding)
+                                   AvoidCrossing::CompatibilityPlanner &planner)
 {
     if (!source.valid || !target.valid)
         throw std::invalid_argument("Retraction decisions need two valid scope endpoints.");
@@ -664,7 +662,7 @@ RetractionDecision decide_boundary(const Config &print_config,
         target.modifier.toolchange_retraction != 0;
     const extruder_index_t retracting_extruder = source.extruder_id != EXTRUDER_ID_UNKNOWN ?
         source.extruder_id : target.extruder_id;
-    double gap = planar_gap_mm(source, target);
+    const double gap = planar_gap_mm(source, target);
     const double minimum_gap = print_config.vector_float_or_default(
         "retract_before_travel", retracting_extruder, 0.0);
     const bool retract_on_layer = print_config.vector_bool_or_default(
@@ -676,14 +674,6 @@ RetractionDecision decide_boundary(const Config &print_config,
         (layer_change && retract_on_layer);
     const bool crossing_only = print_config.bool_or_default("only_retract_when_crossing_perimeters", false) &&
         !(target.first_object_layer && print_config.bool_or_default("enforce_retract_first_layer", true));
-    std::vector<c_point> route;
-    if (!forced && discontinuous && known_travel_provider && (perimeter_avoiding || crossing_only)) {
-        route = perimeter_avoiding ? planner.path(source.travel, target.travel, retracting_extruder) :
-            TravelConnection::straight_path(source.travel, target.travel, retracting_extruder);
-        gap = 0.;
-        for (size_t i = 1; i < route.size(); ++i)
-            gap += unscaled(c_point_distance_to(route[i - 1], route[i]));
-    }
     decision.requested = forced || (discontinuous && gap >= minimum_gap);
     if (source.modifier.disable_retraction != 0 ||
         target.modifier.disable_retraction != 0)
@@ -693,8 +683,9 @@ RetractionDecision decide_boundary(const Config &print_config,
 
     // Explicit requests and tool/layer transitions retain their own semantics.
     // Only an ordinary XY-travel request may be suppressed as hidden interior.
-    if (!forced && crossing_only && target.has_hidden_interior && known_travel_provider &&
-        !planner.crosses(source.travel, target.travel, retracting_extruder, route))
+    if (!forced && crossing_only && target.has_hidden_interior &&
+        !planner.crosses(source.travel, target.travel, retracting_extruder,
+            TravelConnection::straight_path(source.travel, target.travel, retracting_extruder)))
         return RetractionDecision{};
 
     decision.target = decision.toolchange_retraction ?
@@ -954,18 +945,11 @@ void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, Retr
     };
     AvoidCrossing::CompatibilityPlanner planner(
         group.print, group.plan, CancellationToken(run_ctx), scratch, group.group_idx, group.layer.print_z());
-    const orchestrator_plugin_handle *travel_provider = orchestrator_select_plugin(
-        m_orchestrator, print_config.handle(), STEP_LAYER_EXTRUSION_EDIT, "layer_extrusion_edit.travel");
-    const char *travel_id = orchestrator_plugin_id(travel_provider);
-    const bool perimeter_avoiding = travel_id != nullptr &&
-        std::strcmp(travel_id, "layer_extrusion_edit.travel.avoid_crossing_perimeters") == 0;
-    const bool known_travel_provider = perimeter_avoiding || (travel_id != nullptr &&
-        std::strcmp(travel_id, "layer_extrusion_edit.travel.default") == 0);
 
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,
         retraction_state_definition(),
-        [this, &print_config, &plan, &planner, known_travel_provider, perimeter_avoiding,
+        [this, &print_config, &plan, &planner,
          &complete_scope, preceding, following, run_ctx]
         (ScopeEntity *previous, ScopeEntity *next) {
             throw_if_cancelled(run_ctx);
@@ -981,7 +965,7 @@ void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, Retr
                         *next, print_config, plan, m_scope_property, true, false, CancellationToken(run_ctx));
                     const RetractionDecision decision = decide_boundary(
                         print_config, preceding->last, target, true,
-                        incoming_toolchange, planner, known_travel_provider, perimeter_avoiding);
+                        incoming_toolchange, planner);
                     write_incoming_retraction(*next, decision, m_scope_property, run_ctx);
                 }
                 complete_scope();
@@ -1006,7 +990,7 @@ void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, Retr
                     const RetractionDecision decision = decide_boundary(
                         print_config, source, target, false,
                         boundary_toolchange(*previous->property, *next->property),
-                        planner, known_travel_provider, perimeter_avoiding);
+                        planner);
                     write_outgoing_retraction(*previous, decision, m_scope_property, run_ctx);
                     write_incoming_retraction(*next, decision, m_scope_property, run_ctx);
                 }
@@ -1025,7 +1009,7 @@ void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, Retr
                     *previous, print_config, plan, m_scope_property, false, true, CancellationToken(run_ctx));
                 const RetractionDecision decision = decide_boundary(
                     print_config, source, following->first, true,
-                    outgoing_toolchange, planner, known_travel_provider, perimeter_avoiding);
+                    outgoing_toolchange, planner);
                 write_outgoing_retraction(*previous, decision, m_scope_property, run_ctx);
             }
         },

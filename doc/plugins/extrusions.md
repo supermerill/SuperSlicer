@@ -709,6 +709,10 @@ the target's shift. No object below means no crossing. Auxiliary geometry itself
 is not a blocker. A path that does not
 cross those boundaries remains straight.
 
+Retraction planning runs before any travel exists and does not depend on the
+selected travel provider: it asks the same planner whether the direct gap
+crosses a perimeter, and a routed travel is not re-examined.
+
 Within one object instance, the router uses internal rings around inset object
 interiors. Between objects or instances, it uses external rings: holes placed
 at instance positions, rather than outer obstacle outlines. The support boundary
