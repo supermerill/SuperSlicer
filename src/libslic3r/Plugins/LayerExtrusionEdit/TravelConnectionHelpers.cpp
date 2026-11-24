@@ -596,7 +596,7 @@ void ScopeTravelConnector::connect(PluginCall call, PrintingLayerGroup &layer, c
     const std::map<const extrusion_entity_handle *, coord_t> contexts =
         scope_z_contexts(layer, m_scope_property);
     const LayerBoundarySummary *following = next_nonempty_layer(index);
-    const double total = double(m_total.load(std::memory_order_relaxed));
+    const uint64_t total = m_total.load(std::memory_order_relaxed);
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,
         [this, &entry, &contexts, &planner, call, progress_message, following, total]
@@ -618,8 +618,7 @@ void ScopeTravelConnector::connect(PluginCall call, PrintingLayerGroup &layer, c
                     printing_extrusion_scope_set_flag(*source,
                         PRINTING_EXTRUSION_SCOPE_OUTGOING_TRAVEL_MATERIALIZED, materialized);
                 }
-                const uint64_t finished = m_finished.fetch_add(1, std::memory_order_relaxed) + 1;
-                call.progress(double(finished) / total, progress_message);
+                m_progress.advance(call, total, progress_message);
                 return;
             }
             if (previous != nullptr) {

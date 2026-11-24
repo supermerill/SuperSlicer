@@ -36,8 +36,7 @@ its outgoing flag from the next non-empty layer summary.
 #include <functional>
 #include <vector>
 
-#include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Plugins/PrintingPlan/PrintingExtrusionScopeProperty.h"
 #include "libslic3r/Plugins/PrintingPlan/PrintingLayerEntryStateProperties.h"
 
@@ -115,7 +114,7 @@ private:
     PluginPropertyKey<PrintingLayerEntryPositionProperty> m_entry_position_property;
     std::vector<LayerBoundarySummary> m_layers;
     std::atomic_uint64_t m_total{0};
-    std::atomic_uint64_t m_finished{0};
+    LayerEditProgress m_progress;
 };
 
 /* Build the direct two-point path used by the simple provider and fallbacks. */

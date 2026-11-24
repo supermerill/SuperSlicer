@@ -11,12 +11,12 @@
 //     read_context(): validate and copy the previous policy's public record
 //     closed_reference(): select the closed role fallback without editing it
 //     TreeProgress() -> extrusion_tree_count(): count roots before tasks start
-//     advance() -> PluginCall::progress(): report each task's visited roots
+//     advance() -> LayerEditProgress::advance(): count visited roots
 //
 // Traversal borrows the current layer's trees only. Actions must not mutate their
 // structure; cancellation and action exceptions propagate to the owning policy.
 // Each policy session counts its roots before starting tasks. Workers update
-// only the shared atomic counter; the host publishes progress monotonically.
+// the shared counter, which publishes only advancing whole percentages.
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace FanTreeHelpers {
 using namespace ProcessParameterHelpers;
 namespace {
@@ -65,10 +65,7 @@ TreeProgress::TreeProgress(PluginCall call, const LayerEditBatch &batch)
 
 void TreeProgress::advance(PluginCall call, const char *message, uint32_t count)
 {
-    if (count == 0)
-        return;
-    const uint64_t done = m_finished.fetch_add(count, std::memory_order_relaxed) + count;
-    call.progress(double(done) / double(m_total), message);
+    m_progress.advance(call, m_total, message, count);
 }
 
 void normalize_requests(MutableExtrusionEntity root, PluginCall run)

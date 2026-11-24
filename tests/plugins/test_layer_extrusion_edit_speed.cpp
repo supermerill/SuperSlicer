@@ -2551,6 +2551,56 @@ TEST_CASE("Layer extrusion edit runner orders complete provider batches and skip
     }
 }
 
+// Count edited leaves independently of the status callback's visible updates.
+TEST_CASE("Layer speed reports only advancing whole percentages",
+          "[plugins][layer-extrusion-edit][speed][progress]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    PreparedSpeedPrint prepared;
+    const DynamicPrintConfig config = speed_config({
+        {"perimeter_speed", "35"}, {"first_layer_speed", "100%"},
+        {"max_volumetric_speed", "0"}, {"filament_max_volumetric_speed", "0"}, {"filament_max_speed", "0"}
+    });
+    prepare_ordered_plan(prepared, config, {{{ExtrusionRole::Perimeter, 0.2}},
+                                            {{ExtrusionRole::Perimeter, 0.2}}});
+    PrintingPlan &plan = prepared.print.mutable_printing_plan();
+    REQUIRE(plan.groups.size() == 1);
+    REQUIRE(plan.groups.front().layers.size() == 2);
+    // Deliberately put more roots than visible percentages in the batch.
+    for (PrintingLayerGroup &layer : plan.groups.front().layers) {
+        REQUIRE(layer.tool_groups.size() == 1);
+        std::vector<PrintingExtrusion> &roots = layer.tool_groups.front().extrusions;
+        REQUIRE(roots.size() == 1);
+        roots.reserve(101);
+        const PrintingExtrusion &source = roots.front();
+        while (roots.size() < 101) {
+            PrintingExtrusion copy;
+            copy.region_island = source.region_island;
+            copy.sregion_island_role = source.sregion_island_role;
+            copy.printing_catalog_id = source.printing_catalog_id;
+            copy.root.reset(source.root->clone());
+            roots.push_back(std::move(copy));
+        }
+    }
+    std::vector<int> reported;
+    prepared.print.set_status_callback([&reported](const PrintBase::SlicingStatus &status) {
+        if (status.main_text == "Resolving extrusion speed")
+            reported.push_back(status.percent);
+    });
+    run_editors(prepared, {DEFAULT_SPEED_PLUGIN});
+    prepared.print.set_status_callback(nullptr);
+
+    const std::vector<ObservedLeaf> leaves = observed_plan_leaves(prepared.print);
+    REQUIRE(leaves.size() == 202);
+    for (const ObservedLeaf &leaf : leaves)
+        CHECK(leaf.speed == 35.f);
+    REQUIRE_FALSE(reported.empty());
+    CHECK(reported.size() <= 101);
+    CHECK(reported.back() == 100);
+    for (std::size_t i = 1; i < reported.size(); ++i)
+        CHECK(reported[i] > reported[i - 1]);
+}
+
 TEST_CASE("Layer edit table admission requires the batch ABI",
           "[plugins][abi][layer-extrusion-edit][runner]")
 {

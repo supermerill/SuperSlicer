@@ -31,7 +31,6 @@ release them when the session is destroyed at finalize, before that storage.
 #include "DefaultAcceleration.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -605,7 +604,7 @@ struct AccelerationSession
 {
     AccelerationPartitions partitions;
     uint64_t total = 0;
-    std::atomic_uint64_t finished{0};
+    LayerEditProgress progress;
 };
 
 // Resolve role acceleration, then apply first-layer and machine limits.
@@ -1027,8 +1026,7 @@ void DefaultAcceleration::edit_group(PluginCall call, LayerEditGroup group, Acce
             edit_extrusion(
                 group.print, group.plan, tool_group, tool_group.extrusion(extrusion_idx),
                 session.partitions, call);
-            const uint64_t done = session.finished.fetch_add(1, std::memory_order_relaxed) + 1;
-            call.progress(double(done) / double(session.total), "Resolving extrusion acceleration");
+            session.progress.advance(call, session.total, "Resolving extrusion acceleration");
         }
     }
 }

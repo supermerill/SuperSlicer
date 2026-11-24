@@ -1,5 +1,9 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
@@ -17,6 +21,42 @@
 // edit_group(). Store any retained allocation in call.storage(), not the scratch
 // passed to the group callback. All tasks join before the session is destroyed.
 namespace slic3r_api::LayerExtrusionEdit {
+
+// Keep one counter per session. After the total is fixed, workers call
+// progress.advance(call, total, "Editing layer") after each unit of work.
+class LayerEditProgress
+{
+public:
+    // Count completed units against the fixed total; all increments together
+    // must not exceed it. Publish only advancing whole percentages and borrow
+    // the message for this call only.
+    void advance(PluginCall call, uint64_t total, const char *message, uint64_t count = 1) noexcept
+    {
+        if (count == 0 || total == 0)
+            return;
+        const uint64_t done = m_done.fetch_add(count, std::memory_order_relaxed) + count;
+        const double fraction = double(done) / double(total);
+        const int percent = int(fraction * 100.0 + 0.5);
+        if (percent <= m_published.load(std::memory_order_relaxed))
+            return;
+        try {
+            // Serialize the check and publication so no late worker can
+            // publish a stale percentage after a newer one.
+            const std::lock_guard<std::mutex> lock(m_publish_mutex);
+            if (percent > m_published.load(std::memory_order_relaxed)) {
+                m_published.store(percent, std::memory_order_relaxed);
+                call.progress(fraction, message);
+            }
+        } catch (...) {
+            // A failure while publishing must not interrupt edits.
+        }
+    }
+
+private:
+    std::atomic_uint64_t m_done{0};
+    std::atomic_int m_published{-1};
+    std::mutex m_publish_mutex;
+};
 
 // The public C batch passed through the pipeline table.
 using LayerEditPayload = run_ctx_layer_extrusion_edition_batch;

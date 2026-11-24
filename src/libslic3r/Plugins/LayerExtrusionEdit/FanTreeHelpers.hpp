@@ -11,7 +11,6 @@
 //
 // Actions may edit only fan pairs, not the structure being traversed. Read a
 // context with read_context(tool, key, expected_phase) before applying a policy.
-#include <atomic>
 #include <functional>
 
 #include "ExtrusionProcessParameterHelpers.hpp"
@@ -34,7 +33,7 @@ public:
 
 private:
     uint64_t m_total = 0;
-    std::atomic_uint64_t m_finished{0};
+    LayerEditProgress m_progress;
 };
 
 // Materialize effective requests on eligible deposits, then clear collections.

@@ -76,7 +76,6 @@ listed "Custom", which only exists for custom G-code and never as a plan leaf.)
 #include "CoolingSlowdown.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <iterator>
 #include <map>
@@ -161,7 +160,7 @@ struct SlowdownSession
 {
     std::vector<std::vector<PrintingLayerTimeDetail>> details;
     uint64_t total = 0;
-    std::atomic_uint64_t finished{0};
+    LayerEditProgress progress;
 };
 
 class CoolingSlowdown : public LayerExtrusionEditPlugin<SlowdownSession> {
@@ -369,10 +368,7 @@ void CoolingSlowdown::edit_group(PluginCall run, LayerEditGroup group, SlowdownS
     PrintingLayerGroup &layer = group.layer;
     LayerLines lines = collect_layer(config, layer, details.at(group.group_idx).at(group.layer_group_idx), run);
     const uint32_t count = ProcessParameterHelpers::extrusion_tree_count(layer);
-    if (count != 0) {
-        const uint64_t done = session.finished.fetch_add(count, std::memory_order_relaxed) + count;
-        run.progress(double(done) / double(session.total), "Slowing down short layers");
-    }
+    session.progress.advance(run, session.total, "Slowing down short layers", count);
     // Layers where every threshold is 0 are neither slowed nor given a duration.
     if (!lines.any_threshold) return;
 

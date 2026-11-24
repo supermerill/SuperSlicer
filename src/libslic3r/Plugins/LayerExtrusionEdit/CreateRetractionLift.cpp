@@ -18,7 +18,6 @@ pass contract and the prerequisites on transition scopes.
 #include "libslic3r/Plugins/Common/SourceLayerIndices.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <iterator>
@@ -184,7 +183,7 @@ struct LiftSession
     SourceLayerIndices source_indices;
     IslandParents island_parents;
     std::vector<double> previous_max_z;
-    std::atomic_uint32_t finished{0};
+    LayerEditProgress progress;
 };
 
 /* Built-in provider which materializes progressive wipe and travel Z lift. */
@@ -1306,7 +1305,7 @@ void CreateRetractionLift::edit_group(PluginCall run_ctx, LayerEditGroup group, 
     throw_if_cancelled(run_ctx);
     traversal.process(group.layer);
     throw_if_cancelled(run_ctx);
-    run_ctx.progress(++session.finished, uint32_t(session.layers.size()), "Creating retraction lifts");
+    session.progress.advance(run_ctx, session.layers.size(), "Creating retraction lifts");
 }
 
 } // namespace

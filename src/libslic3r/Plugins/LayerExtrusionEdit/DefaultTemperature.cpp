@@ -8,7 +8,6 @@
 #include "libslic3r/Plugins/Common/SourceLayerIndices.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <iterator>
@@ -170,7 +169,7 @@ struct TemperatureSession
 {
     LayerDecisions decisions;
     uint32_t total = 0;
-    std::atomic_uint32_t finished{0};
+    LayerEditProgress progress;
 };
 
 struct PreviousVisit
@@ -868,7 +867,7 @@ void LayerTemperature::edit_group(PluginCall call, LayerEditGroup group, Tempera
                 root.second, EXTRUDER_ID_UNKNOWN, false);
         }
     }
-    call.progress(++session.finished, session.total, "Resolving extrusion temperatures");
+    session.progress.advance(call, session.total, "Resolving extrusion temperatures");
 }
 
 } // namespace

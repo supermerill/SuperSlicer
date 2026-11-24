@@ -40,6 +40,7 @@ namespace {
 using ScopeEntity = PrintingEntity<PrintingExtrusionScopeProperty>;
 using LayerExtrusionEdit::LayerEditBatch;
 using LayerExtrusionEdit::LayerEditGroup;
+using LayerExtrusionEdit::LayerEditProgress;
 using LayerExtrusionEdit::LayerExtrusionEditPlugin;
 
 const char *const k_dependencies[] = {
@@ -86,7 +87,7 @@ struct UnretractSession
     Config print_config;
     Config default_region_config;
     bool enabled = false;
-    std::atomic_uint32_t finished{0};
+    LayerEditProgress progress;
 };
 
 /* Built-in provider which rewrites the tower tool-change unretraction. */
@@ -638,7 +639,7 @@ void ToolChangeUnretract::edit_group(PluginCall call, LayerEditGroup group, Unre
         },
         MatchingEntityDescendants::Skip);
     traversal.process(group.layer);
-    call.progress(++session.finished, uint32_t(session.returns.size()), "Wiping tool-change unretractions");
+    session.progress.advance(call, session.returns.size(), "Wiping tool-change unretractions");
 }
 
 } // namespace

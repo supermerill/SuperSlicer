@@ -157,7 +157,7 @@ struct RetractionSession
 {
     std::vector<LayerBoundarySummary> layers;
     std::atomic_uint64_t total{0};
-    std::atomic_uint64_t finished{0};
+    LayerEditProgress progress;
 };
 
 /* Complete process decision calculated identically from either layer side. */
@@ -929,8 +929,7 @@ void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, Retr
     const ConstPrintingPlan &plan = group.plan;
     const Config print_config = group.print.config();
     const auto complete_scope = [&session, run_ctx]() {
-        const uint64_t done = session.finished.fetch_add(1, std::memory_order_relaxed) + 1;
-        run_ctx.progress(double(done) / double(session.total.load(std::memory_order_relaxed)), "Creating retractions");
+        session.progress.advance(run_ctx, session.total.load(std::memory_order_relaxed), "Creating retractions");
     };
 
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(

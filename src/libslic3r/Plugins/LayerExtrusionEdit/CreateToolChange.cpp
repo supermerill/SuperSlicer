@@ -18,7 +18,6 @@ documented in the header.
 #include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <iterator>
@@ -119,7 +118,7 @@ struct ToolChangeSession
     coord_t max_layer_z = 0;
     std::string script;
     std::mutex event_mutex;
-    std::atomic_uint32_t finished{0};
+    LayerEditProgress progress;
 };
 
 /* Find the initial tool for leading unconstrained visits; fall back to tool 0. */
@@ -365,7 +364,7 @@ void CreateToolChange::edit_group(PluginCall call, LayerEditGroup group, ToolCha
         }
         current_extruder = target_extruder;
     }
-    call.progress(++session.finished, uint32_t(session.layers.size()), "Creating tool changes");
+    session.progress.advance(call, session.layers.size(), "Creating tool changes");
 }
 
 } // namespace

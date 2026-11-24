@@ -5,7 +5,6 @@
 
 #include "CreateTransitionScope.hpp"
 
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -137,7 +136,7 @@ struct TransitionSession
 {
     std::vector<LayerScan> layers;
     std::map<extruder_index_t, bool> retract_on_layer_change;
-    std::atomic_uint32_t finished{0};
+    LayerEditProgress progress;
 };
 
 /* Direct properties resolved over the inherited extrusion-tree state. */
@@ -868,7 +867,7 @@ void CreateTransitionScope::edit_group(PluginCall call, LayerEditGroup group, Tr
         ExtrusionScope::ensure_scope(
             MutableExtrusionEntity(descriptor.entity), m_scope_property, flags);
     }
-    call.progress(++session.finished, uint32_t(layers.size()), "Preparing compact extrusion scopes");
+    session.progress.advance(call, layers.size(), "Preparing compact extrusion scopes");
 }
 
 } // namespace

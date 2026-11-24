@@ -35,7 +35,6 @@ Real-object output must retain its source regions.
 #include "DefaultTravelDeceleration.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -197,7 +196,7 @@ struct DecelerationSession
 {
     std::vector<std::vector<LayerEntrySpeed>> entry_speeds;
     uint64_t total = 0;
-    std::atomic_uint64_t finished{0};
+    LayerEditProgress progress;
 };
 
 /* Cache the movement speed visible immediately before every layer-group. */
@@ -443,8 +442,7 @@ std::vector<OrderedLeaf> ordered_tool_leaves(
             extrusion.mutable_root(), EffectiveTreeState{}, region_island,
             instance_shift, leaves, run_ctx);
         throw_if_cancelled(run_ctx);
-        const uint64_t done = session.finished.fetch_add(1, std::memory_order_relaxed) + 1;
-        run_ctx.progress(double(done) / double(session.total), "Applying target travel deceleration");
+        session.progress.advance(run_ctx, session.total, "Applying target travel deceleration");
     }
     return leaves;
 }

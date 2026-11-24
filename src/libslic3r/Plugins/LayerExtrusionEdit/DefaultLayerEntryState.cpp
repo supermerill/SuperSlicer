@@ -7,7 +7,6 @@
 #include "ExtrusionScopeHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 
-#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -67,7 +66,7 @@ struct EntryStateSession
 {
     std::vector<std::vector<LayerEntryState>> entries;
     uint32_t total = 0;
-    std::atomic_uint32_t finished{0};
+    LayerEditProgress progress;
 };
 
 /* This producer reads the ordered plan directly; its consumers declare the dependency. */
@@ -251,7 +250,7 @@ void DefaultLayerEntryState::edit_group(PluginCall call, LayerEditGroup group, E
     PluginProperties properties = group.layer.properties();
     m_position_property.get_or_add(properties) = entry.position;
     m_tool_property.get_or_add(properties) = entry.tool;
-    call.progress(++session.finished, session.total, "Publishing layer entry state");
+    session.progress.advance(call, session.total, "Publishing layer entry state");
 }
 
 } // namespace

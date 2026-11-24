@@ -6,7 +6,6 @@
 #include "CreateRetractionWipe.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <functional>
 #include <iterator>
@@ -205,7 +204,7 @@ private:
 struct WipeSession
 {
     uint32_t total = 0;
-    std::atomic_uint32_t finished{0};
+    LayerEditProgress progress;
 };
 
 /* Shared scope marker, without worker state. */
@@ -267,7 +266,7 @@ struct CrossingWipeSession
 {
     std::vector<FirstTravelSummary> layers;
     bool enabled = false;
-    std::atomic_uint32_t finished{0};
+    LayerEditProgress progress;
 };
 
 /* Add returning wipes after the travel provider has fixed each gap's geometry. */
@@ -1281,7 +1280,7 @@ void CreateRetractionWipe::edit_group(PluginCall call, LayerEditGroup group, Wip
         },
         MatchingEntityDescendants::Skip);
     traversal.process(group.layer);
-    call.progress(++session.finished, session.total, "Creating retraction wipes");
+    session.progress.advance(call, session.total, "Creating retraction wipes");
 }
 
 LayerIsland material_island(const ScopeEntity &scope)
@@ -1501,7 +1500,7 @@ void CreateCrossingWipe::edit_group(PluginCall call, LayerEditGroup group, Cross
             }
         }, MatchingEntityDescendants::Skip);
     traversal.process(group.layer);
-    call.progress(++session.finished, uint32_t(layers.size()), "Creating crossing wipes");
+    session.progress.advance(call, layers.size(), "Creating crossing wipes");
 }
 
 } // namespace

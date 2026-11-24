@@ -35,7 +35,6 @@ Workers read those partitions and edit only their own cloned roots.
 #include "DefaultSpeed.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -681,7 +680,7 @@ struct SpeedSession
     AutospeedTargets targets;
     SpeedPartitions partitions;
     uint64_t total = 0;
-    std::atomic_uint64_t finished{0};
+    LayerEditProgress progress;
 };
 
 // Resolve mm/s from borrowed regional/object settings. Percentages use their
@@ -1490,8 +1489,7 @@ void DefaultSpeed::edit_group(PluginCall call, LayerEditGroup group, SpeedSessio
             call.throw_if_cancelled();
             edit_extrusion(group.print, group.plan, tool_group, tool_group.extrusion(extrusion_idx),
                            group.group_idx, target, session.partitions, call);
-            const uint64_t done = session.finished.fetch_add(1, std::memory_order_relaxed) + 1;
-            call.progress(double(done) / double(session.total), "Resolving extrusion speed");
+            session.progress.advance(call, session.total, "Resolving extrusion speed");
         }
     }
 }
