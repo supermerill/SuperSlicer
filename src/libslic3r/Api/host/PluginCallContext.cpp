@@ -24,7 +24,8 @@
 // RunScope that restores the worker's previous run on return. Service calls
 // instead observe their explicit run and optional parent without binding
 // thread state. Local service calls can report an error without stopping the
-// enclosing run; shared service calls stop it.
+// enclosing run; shared service calls stop it. A legacy parent's cancellation
+// callback is polled with its opaque data unchanged.
 // The caller keeps the context and user data alive.
 //
 //   PluginExecution::PluginExecution -> bind the borrowed host state
@@ -147,8 +148,8 @@ PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Pri
 
 PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print *print, slicing_step_t step,
                                  Orchestrator::RunContext &run_context, ServiceFailurePolicy failure_policy,
-                                 const PluginExecution *parent)
-    : m_run_context(run_context), m_parent(parent)
+                                 const PluginExecution *parent, const plugin_run_context *legacy_parent)
+    : m_run_context(run_context), m_parent(parent), m_legacy_parent(legacy_parent)
 {
     assert(parent == nullptr || (&parent->m_run_context == &run_context && parent->m_context.print == print));
     m_context.orchestrator = &orchestrator;
@@ -191,6 +192,9 @@ bool PluginExecution::stopped() const noexcept
 bool PluginExecution::stopped_externally() const noexcept
 {
     if (m_context.print != nullptr && m_context.print->canceled())
+        return true;
+    if (m_legacy_parent != nullptr && m_legacy_parent->is_cancelled != nullptr &&
+        m_legacy_parent->is_cancelled(m_legacy_parent->host_context) != 0)
         return true;
     // A shared error also stops the run; only other causes cancel this caller.
     if (m_run_context.plugin_cancel_requested())

@@ -153,8 +153,8 @@ thumbnail_renderer, metadata, report_export_result and request_export_inputs. Fi
 operation are null except print and config, shared by both operations. In QUERY,
 print is supplied only in this payload; the exporter's own execution has no generic
 Print, so it ignores Print cancellation and does not register cleanup on that Print.
-A service acquired during QUERY, such as the thumbnail encoder, receives the Print
-and may refuse it when it is cancelled.
+An exporter may inspect the selected thumbnail provider's capabilities in
+QUERY without opening an encoder session or rendering.
 The configuration, Print, firmware identity and paths are
 borrowed read-only inputs. New fields are appended after the existing ones, in
 minor versions.

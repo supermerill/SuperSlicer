@@ -58,6 +58,7 @@ set(SLIC3R_SOURCES
 	Api/host/GCodeReaderService.hpp
 	Api/host/GCodeScriptProcessor.cpp
 	Api/host/GCodeScriptProcessor.hpp
+	Api/host/GCodeThumbnailEncoder.cpp
 	Api/host/GCodeThumbnailRenderer.cpp
 	Api/host/GCodeThumbnailRenderer.hpp
 	Api/host/ClipperShapes.cpp

@@ -88,7 +88,8 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         cls.generated = importlib.import_module("slic3r_api_generated")
         cls.reader_service = importlib.import_module("slic3r_gcode_reader_service")
         cls.firmware = importlib.import_module("steps.gcode_firmware")
-        cls.thumbnail = importlib.import_module("steps.gcode_thumbnail")
+        cls.thumbnail = importlib.import_module("thumbnail_v2_fixture")
+        cls.thumbnail_data = importlib.import_module("steps.gcode_thumbnail")
         cls.datatree = importlib.import_module("slic3r_datatree_views")
         cls.extrusion = importlib.import_module("slic3r_extrusion_views")
         cls.plan = importlib.import_module("slic3r_printing_plan_views")
@@ -396,14 +397,14 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         request.width = 2
         request.height = 1
         request.show_bed = True
-        wrapped = self.thumbnail.GCodeThumbnailRequest(request)
-        view = self.thumbnail.GCodeThumbnailRendererView(ctypes.pointer(raw))
+        wrapped = self.thumbnail_data.GCodeThumbnailRequest(request)
+        view = self.thumbnail_data.GCodeThumbnailRendererView(ctypes.pointer(raw))
         first = view.render(wrapped)
         pixels[0] = 99
         self.assertEqual(first.pixels, bytes(range(8)))
         self.assertEqual(first.origin, self.generated.RAW_GCODE_THUMBNAIL_ORIGIN_TOP_LEFT)
         self.assertEqual(seen, [(2, 1, 1)])
-        self.assertIsNone(self.thumbnail.GCodeThumbnailRendererView(None).render(wrapped))
+        self.assertIsNone(self.thumbnail_data.GCodeThumbnailRendererView(None).render(wrapped))
 
     def test_thumbnail_request_owns_its_ctypes_snapshot_and_validates_custom_pose(self):
         raw = self.generated.RawGcodeThumbnailRenderRequest()
@@ -411,7 +412,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         raw.width = 32
         raw.height = 16
         raw.custom_scale = 1.0
-        request = self.thumbnail.GCodeThumbnailRequest(raw)
+        request = self.thumbnail_data.GCodeThumbnailRequest(raw)
         raw.width = 99
         self.assertEqual(request.width, 32)
 
@@ -419,7 +420,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         invalid.struct_size = ctypes.sizeof(invalid)
         invalid.height = 16
         with self.assertRaisesRegex(ValueError, "render request is invalid"):
-            self.thumbnail.GCodeThumbnailRequest(invalid)
+            self.thumbnail_data.GCodeThumbnailRequest(invalid)
 
         custom = self.generated.RawGcodeThumbnailRenderRequest()
         custom.struct_size = ctypes.sizeof(custom)
@@ -428,7 +429,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         custom.camera = self.generated.RAW_GCODE_THUMBNAIL_CAMERA_CUSTOM
         custom.camera_up.z = 1.0
         custom.custom_scale = 1.0
-        self.thumbnail.GCodeThumbnailRequest(custom)  # Reserved camera fields are ignored.
+        self.thumbnail_data.GCodeThumbnailRequest(custom)  # Reserved camera fields are ignored.
 
     def test_thumbnail_encoder_copies_bytes_contains_errors_and_destroys_once(self):
         destroyed = []
@@ -663,7 +664,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             def encode(self, _request):
                 return b"block"
 
-        payload = self.generated.RunCtxGcodeThumbnail()
+        payload = thumbnail.RunCtxGcodeThumbnail()
         payload.print = ctypes.c_void_p(21)
         common = self.generated.PluginRunContext()
         common.step = self.generated.GCODE_THUMBNAIL
@@ -686,7 +687,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         header_attribute = "__slic3r_abi_headers__"
         self.assertIn(
             "slic3r_gcode_thumbnail.h",
-            getattr(self.thumbnail.GCodeThumbnailRendererView, header_attribute),
+            getattr(self.thumbnail_data.GCodeThumbnailRendererView, header_attribute),
         )
         self.assertIn(
             "slic3r_gcode_thumbnail.h",
@@ -696,6 +697,14 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             "steps/slic3r_step_gcode_thumbnail.h",
             getattr(self.thumbnail.GCodeThumbnailContext, header_attribute),
         )
+
+    def test_thumbnail_sdk_keeps_data_without_encoder_operations(self):
+        """Verify that only the test fixture exposes legacy encoder calls."""
+        self.assertTrue(hasattr(self.thumbnail_data, "GCodeThumbnailRendererView"))
+        self.assertTrue(hasattr(self.thumbnail_data, "GCodeThumbnailEncodedImage"))
+        self.assertFalse(hasattr(self.thumbnail_data, "GCodeThumbnailEncoder"))
+        self.assertFalse(hasattr(self.generated, "RawGcodeThumbnailEncoderInstance"))
+        self.assertFalse(hasattr(self.generated, "RunCtxGcodeThumbnail"))
 
     def setUp(self):
         self.api = types.SimpleNamespace(host=types.SimpleNamespace())
@@ -1031,7 +1040,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
 
         fixture = ctypes.CDLL(str(fixture_path))
         fixture.python_gcode_thumbnail_native_probe_create.argtypes = [
-            ctypes.POINTER(self.generated.RawGcodeThumbnailEncoderInstance),
+            ctypes.POINTER(self.thumbnail.RawGcodeThumbnailEncoderInstance),
             ctypes.POINTER(self.generated.RawGcodeThumbnailRenderRequest),
         ]
         fixture.python_gcode_thumbnail_native_probe_create.restype = ctypes.c_void_p

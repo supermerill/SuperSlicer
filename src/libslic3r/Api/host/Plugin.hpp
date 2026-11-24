@@ -39,6 +39,7 @@ struct raw_infill_surface_recipe_modifier_interface;
 struct raw_infill_pattern_interface;
 struct raw_seam_placer_interface;
 struct raw_bridge_detector_interface;
+struct raw_gcode_thumbnail_interface;
 struct run_ctx_infill_pattern;
 struct run_ctx_infill_surface_recipe_modifier;
 struct plugin_call_context;
@@ -87,6 +88,7 @@ protected:
     const raw_infill_pattern_interface *m_infill_pattern_interface = nullptr;
     const raw_seam_placer_interface *m_seam_placer_interface = nullptr;
     const raw_bridge_detector_interface *m_bridge_detector_interface = nullptr;
+    const raw_gcode_thumbnail_interface *m_gcode_thumbnail_interface = nullptr;
     const char *m_interface_error = nullptr;
     // The ABI that the source declared, retained beyond registration.
     std::vector<PluginApiRequirement> m_declared_abi;
@@ -103,6 +105,8 @@ protected:
     const char *validate_seam_placer_interface() noexcept;
     // Cache a complete bridge table or return the reason it cannot be admitted.
     const char *validate_bridge_detector_interface() noexcept;
+    // Cache a complete encoder table or return the reason it cannot be admitted.
+    const char *validate_gcode_thumbnail_interface() noexcept;
     plugin_instance m_c_api;
     std::string m_id;
     std::string m_translation_domain;
@@ -203,6 +207,8 @@ public:
     const raw_seam_placer_interface *seam_placer_interface() const noexcept { return m_seam_placer_interface; }
     // Borrow the admitted bridge table; null if no table has been admitted.
     const raw_bridge_detector_interface *bridge_detector_interface() const noexcept { return m_bridge_detector_interface; }
+    // Borrow the admitted thumbnail encoder table, or null if it was not admitted.
+    const raw_gcode_thumbnail_interface *gcode_thumbnail_interface() const noexcept { return m_gcode_thumbnail_interface; }
     // Count and invoke the admitted pattern with the borrowed surface and state.
     int32_t generate_infill_pattern(const plugin_call_context *call, const void *state,
                                     const run_ctx_infill_pattern &surface) const;

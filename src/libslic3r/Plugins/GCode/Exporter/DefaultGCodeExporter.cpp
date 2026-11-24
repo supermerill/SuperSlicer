@@ -154,7 +154,7 @@ void DefaultGCodeExporter::export_impl(const plugin_run_context &run_context,
         [&](std::ostream &output) {
             const GCodeTextEnvelope envelope = build_gcode_text_envelope(
                 OrchestratorView(m_orchestrator), print, config, thumbnail_renderer.handle(),
-                default_gcode_thumbnail_requests(config), metadata);
+                default_gcode_thumbnail_requests(config), metadata, &run_context);
             throw_if_cancelled(&run_context);
             write_gcode_text_file(run_context, reference_path_utf8, output, envelope);
             return true;

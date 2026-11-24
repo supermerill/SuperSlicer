@@ -24,6 +24,21 @@ checks the lifetime promised by raw_gcode_firmware_result.
 #include <mutex>
 #include <thread>
 
+// The Python v2 fixture supplies these records instead of the live encoder
+// table. Only its mock callbacks are invoked here.
+using thumbnail_v2_encode_fn = void (*)(void *, const raw_gcode_thumbnail_render_request *,
+                                        raw_gcode_thumbnail_encode_result *);
+struct ThumbnailV2Table {
+    uint32_t struct_size;
+    void (*destroy)(void *);
+    thumbnail_v2_encode_fn encode;
+};
+struct ThumbnailV2Instance {
+    uint32_t struct_size;
+    void *session;
+    const ThumbnailV2Table *vtable;
+};
+
 #if defined(_WIN32)
 #define SLIC3R_TEST_EXPORT __declspec(dllexport)
 #else
@@ -84,7 +99,7 @@ SLIC3R_TEST_EXPORT void python_gcode_firmware_native_probe_destroy(void *probe);
 // Invoke one Python thumbnail encoder from a native thread and retain its
 // borrowed result after ctypes detaches the temporary Python thread state.
 SLIC3R_TEST_EXPORT void *python_gcode_thumbnail_native_probe_create(
-    const raw_gcode_thumbnail_encoder_instance *instance,
+    const ThumbnailV2Instance *instance,
     const raw_gcode_thumbnail_render_request *request);
 SLIC3R_TEST_EXPORT int32_t python_gcode_thumbnail_native_probe_status(void *probe);
 SLIC3R_TEST_EXPORT uint32_t python_gcode_thumbnail_native_probe_copy_bytes(
@@ -158,7 +173,7 @@ SLIC3R_TEST_EXPORT void python_gcode_firmware_native_probe_destroy(void *probe)
 }
 
 SLIC3R_TEST_EXPORT void *python_gcode_thumbnail_native_probe_create(
-    const raw_gcode_thumbnail_encoder_instance *instance,
+    const ThumbnailV2Instance *instance,
     const raw_gcode_thumbnail_render_request *request)
 {
     if (instance == nullptr || instance->session == nullptr || instance->vtable == nullptr ||
@@ -168,7 +183,7 @@ SLIC3R_TEST_EXPORT void *python_gcode_thumbnail_native_probe_create(
     std::unique_ptr<NativeThumbnailProbe> probe = std::make_unique<NativeThumbnailProbe>();
     NativeThumbnailProbe *raw_probe = probe.get();
     void *session = instance->session;
-    const gcode_thumbnail_encode_fn encode = instance->vtable->encode;
+    const thumbnail_v2_encode_fn encode = instance->vtable->encode;
     const raw_gcode_thumbnail_render_request request_copy = *request;
     raw_probe->worker = std::thread([raw_probe, session, encode, request_copy]() {
         raw_probe->result.struct_size = sizeof(raw_gcode_thumbnail_encode_result);

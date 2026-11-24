@@ -662,9 +662,10 @@ private:
         if (g_exporter_probe_state.export_mode == ProbeExportMode::FailOpen)
             throw std::runtime_error("probe exporter could not open its output");
         if (g_exporter_probe_state.export_mode == ProbeExportMode::FailingEncoder) {
-            // The encoder refuses to start: the SDK reports it as an ordinary error of this export.
+            // The encoder's local error aborts this export without cancelling the Print.
             const slic3r_api::GCodeThumbnailEncoder encoder(slic3r_api::OrchestratorView(m_orchestrator), print, config,
-                                                            thumbnail_renderer.handle(), k_failing_encoder_id);
+                                                            thumbnail_renderer.handle(), k_failing_encoder_id, &run_context);
+            (void)encoder.encode(slic3r_api::gcode_thumbnail_request_for_size(config, 4, 4));
             return;
         }
 
@@ -836,34 +837,80 @@ private:
     }
 };
 
-// Thumbnail encoder whose session cannot be created; it is selected only by an explicit provider ID.
-class FailingEncoder final : public slic3r_api::PluginBase
+// Encoder selected only by explicit ID. It can fail either before or after publishing a session.
+class FailingEncoder final : public slic3r_api::GCodeThumbnailPluginBase
 {
 public:
     // Bind the failing encoder to the process-wide plugin-test orchestrator.
     explicit FailingEncoder(orchestrator_handle *orchestrator)
-        : PluginBase(orchestrator)
+        : GCodeThumbnailPluginBase(orchestrator, false)
     {}
 
+    bool fail_create = false;
+    bool fail_destroy = false;
+    bool encode_success = false;
+    mutable unsigned opened = 0;
+    bool *stop_parent_in_encode = nullptr;
+    mutable bool observed_parent_stop = false;
+    mutable unsigned destroyed = 0;
+    mutable bool live_at_destroy = false;
 private:
+    // Record the lifetime of the call and reject the borrowed request.
+    struct Session final : slic3r_api::GCodeThumbnailEncoderSession {
+        const FailingEncoder &provider;
+        const plugin_call_context *call;
+        storage_handle *storage;
+        Session(const FailingEncoder &owner, const plugin_call_context *ctx)
+            : provider(owner), call(ctx), storage(plugin_call_execution_storage(ctx)) {}
+        ~Session() override
+        {
+            ++provider.destroyed;
+            provider.live_at_destroy = storage != nullptr && plugin_call_execution_storage(call) == storage;
+            if (provider.fail_destroy)
+                plugin_call_report_error(call, "test thumbnail destruction failed");
+        }
+        std::vector<uint8_t> encode(const raw_gcode_thumbnail_render_request &) override
+        {
+            if (provider.stop_parent_in_encode != nullptr) {
+                *provider.stop_parent_in_encode = true;
+                const slic3r_api::PluginCall execution(call);
+                provider.observed_parent_stop = execution.cancelled();
+                execution.throw_if_cancelled();
+            }
+            if (provider.encode_success)
+                return {'o', 'k'};
+            throw std::runtime_error("test thumbnail encoding failed");
+        }
+    };
     // Return the stable test encoder identity.
     const char *id_impl() const noexcept override { return k_failing_encoder_id; }
     // Label the test encoder.
     const char *name_impl() const noexcept override { return "Failing thumbnail encoder"; }
     // Describe the encoder whose creation always fails.
-    const char *description_impl() const noexcept override { return "Fails when its session is created."; }
+    const char *description_impl() const noexcept override { return "Fails when opening or encoding a thumbnail."; }
     // Identify the provider as a thumbnail encoder service without an exclusive group.
     slicing_step_t step_impl() const noexcept override { return GCODE_THUMBNAIL; }
     // Use no dependencies for the failing encoder.
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     // Keep the provider at default priority.
     int32_t priority_impl() const noexcept override { return 0; }
-    // Fail instead of publishing an encoder session.
-    void run_impl(const plugin_run_context *) const override
+    // Either refuse creation or return a session that fails during encoding.
+    std::unique_ptr<slic3r_api::GCodeThumbnailEncoderSession> make_session(
+        const plugin_call_context *call, const print_handle *, const raw_gcode_thumbnail_renderer *) const override
     {
-        throw std::runtime_error("test encoder cannot create a session");
+        ++opened;
+        if (fail_create)
+            throw std::runtime_error("test encoder cannot create a session");
+        return std::make_unique<Session>(*this, call);
     }
 };
+
+// Return the process-lived test provider for registration and lifetime checks.
+FailingEncoder &failing_encoder_probe(orchestrator_handle *host)
+{
+    static FailingEncoder provider(host);
+    return provider;
+}
 
 // Registered but never activated, so option finalization prunes it from the exporter selector like any inactive provider.
 class PrunedExporter final : public slic3r_api::GCodeExporterPluginBase
@@ -1205,7 +1252,7 @@ void register_gcode_exporter_test_providers(orchestrator_handle *orchestrator_ha
     static NoFileExporter no_file(orchestrator_handle_value);
     static InputsExporter inputs(orchestrator_handle_value);
     static RawInputsExporter raw_inputs(orchestrator_handle_value);
-    static FailingEncoder failing_encoder(orchestrator_handle_value);
+    FailingEncoder &failing_encoder = failing_encoder_probe(orchestrator_handle_value);
     if (!orchestrator.register_plugin(probe.c_instance()) ||
         !orchestrator.register_plugin(raw_query.c_instance()) ||
         !orchestrator.register_plugin(pruned.c_instance()) ||
@@ -1714,23 +1761,26 @@ TEST_CASE("G-code exporter header is part of the plugin ABI registry", "[plugins
     CHECK_FALSE(manifest_is_compatible("slic3r_gcode_firmware.h=7.0\n"));
 }
 
-// The thumbnail service is at 2.0 because its encoder table grew after a size check that refuses shorter tables: a package built
-// against 1.0 is refused, while the context header, whose layout did not change, stays at 1.0.
-TEST_CASE("The thumbnail service header is at 2.0 in the plugin ABI registry",
+// Require the operation signatures and the typed provider table; reject both old majors and unknown minors.
+TEST_CASE("The thumbnail service requires encoder ABI 3.0 and step ABI 2.0",
           "[plugins][gcode][thumbnails][abi][raw-image]")
 {
     const std::vector<PluginApiRequirement> &host = host_plugin_api_contracts();
     REQUIRE(host.size() > size_t(SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL));
     CHECK(host[SLIC3R_PLUGIN_API_GCODE_THUMBNAIL].header == "slic3r_gcode_thumbnail.h");
-    CHECK(host[SLIC3R_PLUGIN_API_GCODE_THUMBNAIL].version.major == 2);
+    CHECK(host[SLIC3R_PLUGIN_API_GCODE_THUMBNAIL].version.major == 3);
     CHECK(host[SLIC3R_PLUGIN_API_GCODE_THUMBNAIL].version.minor == 0);
-    CHECK(manifest_is_compatible("slic3r_gcode_thumbnail.h=2.0\n"));
+    CHECK(manifest_is_compatible("slic3r_gcode_thumbnail.h=3.0\n"));
+    CHECK_FALSE(manifest_is_compatible("slic3r_gcode_thumbnail.h=3.1\n"));
+    CHECK_FALSE(manifest_is_compatible("slic3r_gcode_thumbnail.h=2.0\n"));
     CHECK_FALSE(manifest_is_compatible("slic3r_gcode_thumbnail.h=2.1\n"));
     CHECK_FALSE(manifest_is_compatible("slic3r_gcode_thumbnail.h=1.0\n"));
     CHECK(host[SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL].header == "steps/slic3r_step_gcode_thumbnail.h");
-    CHECK(host[SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL].version.major == 1);
+    CHECK(host[SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL].version.major == 2);
     CHECK(host[SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL].version.minor == 0);
-    CHECK(manifest_is_compatible("steps/slic3r_step_gcode_thumbnail.h=1.0\n"));
+    CHECK(manifest_is_compatible("steps/slic3r_step_gcode_thumbnail.h=2.0\n"));
+    CHECK_FALSE(manifest_is_compatible("steps/slic3r_step_gcode_thumbnail.h=2.1\n"));
+    CHECK_FALSE(manifest_is_compatible("steps/slic3r_step_gcode_thumbnail.h=1.0\n"));
 }
 
 // Construct short, extended, empty, and malformed records; assertions verify borrowed views accept the prefix and reject invalid sizes, lists, and strings without taking ownership.
@@ -3088,7 +3138,126 @@ TEST_CASE("Notes still replay the G-code when a script reads them", "[plugins][g
     CHECK(regenerated.find(";NOTES second") != std::string::npos);
     CHECK(regenerated.find(";NOTES first") == std::string::npos);
 }
-// A thumbnail encoder that cannot start fails its export only: the global stop flag stays down, and the next export works.
+// Validate admission using the built-in PNG table without changing global selection.
+TEST_CASE("Thumbnail admission requires the typed table and current package majors",
+          "[plugins][gcode][thumbnails][abi]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    const Plugin *png = host.get_plugin("PNG");
+    REQUIRE(png != nullptr);
+    REQUIRE(png->gcode_thumbnail_interface() != nullptr);
+    CHECK_FALSE(png->has_legacy_lifecycle());
+    CHECK(png->gcode_thumbnail_interface()->operations.encode_image != nullptr);
+
+    plugin_instance instance = failing_encoder_probe(host.handle()).c_instance();
+    const raw_interface_header *header = instance.vt->get_interface(instance.ctx, SLIC3R_GCODE_THUMBNAIL_INTERFACE_ID);
+    REQUIRE(header != nullptr);
+    static raw_gcode_thumbnail_interface supplied;
+    supplied = *reinterpret_cast<const raw_gcode_thumbnail_interface *>(header);
+    plugin_vtable callbacks = *instance.vt;
+    callbacks.get_interface = [](void *, const char *) -> const raw_interface_header * { return &supplied.header; };
+    instance.vt = &callbacks;
+    std::vector<PluginApiRequirement> requirements = host_plugin_api_contracts();
+    SECTION("Cache an admitted text-only table") {
+        Plugin provider(instance, {}, {}, requirements);
+        CHECK(provider.validate_execution_interface() == nullptr);
+        CHECK(provider.gcode_thumbnail_interface() == &supplied);
+        CHECK(supplied.operations.encode_image == nullptr);
+        return;
+    }
+    SECTION("Reject an absent table") {
+        callbacks.get_interface = [](void *, const char *) -> const raw_interface_header * { return nullptr; };
+    }
+    SECTION("Reject a truncated table") { supplied.header.struct_size = offsetof(raw_gcode_thumbnail_interface, operations); }
+    SECTION("Reject a v1 table") { supplied.header.major = 1; }
+    SECTION("Reject an absent mandatory callback") { supplied.operations.destroy = nullptr; }
+    SECTION("Reject old package majors") {
+        requirements[SLIC3R_PLUGIN_API_GCODE_THUMBNAIL].version = {2, 0};
+        requirements[SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL].version = {1, 0};
+        const PluginApiCompatibility compatibility = validate_plugin_api_requirements(requirements);
+        CHECK_FALSE(compatibility.compatible());
+        CHECK(compatibility.issues.size() == 2);
+    }
+    Plugin provider(instance, {}, {}, requirements);
+    CHECK(provider.validate_execution_interface() != nullptr);
+    CHECK(provider.gcode_thumbnail_interface() == nullptr);
+}
+
+// A legacy export borrows opaque callback data even without a registered Print run.
+TEST_CASE("Thumbnail operations observe export cancellation before and during encoding",
+          "[plugins][gcode][exporter][thumbnails][plugin-call-context]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    ScopedPluginActivation encoder_activation(host, k_failing_encoder_id);
+    Print print;
+    Model model;
+    initialize_fff_print(print, model, k_probe_exporter_id);
+    REQUIRE(host.find_run_context(&print) == nullptr);
+    const bool before_create = GENERATE(false, true);
+    bool stopped = before_create;
+    plugin_run_context parent{};
+    parent.step = STEP_EXPORT;
+    parent.host_context = reinterpret_cast<plugin_host_context *>(&stopped);
+    parent.is_cancelled = [](plugin_host_context *opaque) -> int {
+        return *reinterpret_cast<const bool *>(opaque);
+    };
+    FailingEncoder &provider = failing_encoder_probe(host.handle());
+    provider.fail_create = false;
+    provider.observed_parent_stop = false;
+    const unsigned opened = provider.opened;
+    const slic3r_api::Config config(ApiHost::to_config_handle(&print.full_print_config()));
+    const slic3r_api::GCodeThumbnailEncoder encoder(
+        slic3r_api::OrchestratorView(host.handle()), slic3r_api::Print(reinterpret_cast<const print_handle *>(&print)),
+        config, nullptr, k_failing_encoder_id, &parent);
+    host.consume_plugin_messages();
+    provider.stop_parent_in_encode = before_create ? nullptr : &stopped;
+    CHECK_THROWS_AS(encoder.encode(slic3r_api::gcode_thumbnail_request_for_size(config, 4, 4)),
+                    slic3r_api::PluginCancelled);
+    provider.stop_parent_in_encode = nullptr;
+    CHECK(stopped);
+    CHECK(provider.opened == opened + (before_create ? 0 : 1));
+    CHECK(provider.observed_parent_stop == !before_create);
+    CHECK_FALSE(host.is_plugin_cancelled());
+    CHECK(host.consume_plugin_messages().empty());
+}
+
+// Destroy before returning a successful block and retain the original encoding error if both fail.
+TEST_CASE("Thumbnail destruction can veto a successful export without masking an encoding failure",
+          "[plugins][gcode][exporter][thumbnails]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    ScopedPluginActivation encoder_activation(host, k_failing_encoder_id);
+    Print print;
+    Model model;
+    initialize_fff_print(print, model, k_probe_exporter_id);
+    FailingEncoder &provider = failing_encoder_probe(host.handle());
+    const bool encode_success = GENERATE(false, true);
+    const unsigned destroyed = provider.destroyed;
+    provider.fail_create = false;
+    provider.live_at_destroy = false;
+    const slic3r_api::Config config(ApiHost::to_config_handle(&print.full_print_config()));
+    const slic3r_api::GCodeThumbnailEncoder encoder(
+        slic3r_api::OrchestratorView(host.handle()), slic3r_api::Print(reinterpret_cast<const print_handle *>(&print)),
+        config, nullptr, k_failing_encoder_id);
+    host.consume_plugin_messages();
+    provider.fail_destroy = true;
+    provider.encode_success = encode_success;
+    CHECK_THROWS_WITH(encoder.encode(slic3r_api::gcode_thumbnail_request_for_size(config, 4, 4)),
+        Catch::Contains(encode_success ? "The encoder reported an error." : "test thumbnail encoding failed"));
+    provider.fail_destroy = provider.encode_success = false;
+    CHECK(provider.destroyed == destroyed + 1);
+    CHECK(provider.live_at_destroy);
+    CHECK_FALSE(host.is_plugin_cancelled());
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages[0].plugin_id == k_failing_encoder_id);
+    CHECK(messages[0].message == (encode_success ? "test thumbnail destruction failed" : "test thumbnail encoding failed"));
+}
+
+// A thumbnail failure aborts its export only. The same Print can export again.
 TEST_CASE("Encoder errors stay local to their export", "[plugins][gcode][exporter][thumbnails]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -3105,6 +3274,11 @@ TEST_CASE("Encoder errors stay local to their export", "[plugins][gcode][exporte
     write_binary_file(destination, "old destination bytes");
     const Orchestrator::GCodeExporterSelection selection = orchestrator.select_gcode_exporter(print, print.full_print_config());
     const std::map<std::string, std::string> original_files = snapshot_directory(directory.path());
+    FailingEncoder &provider = failing_encoder_probe(orchestrator.handle());
+    provider.fail_create = GENERATE(false, true);
+    provider.destroyed = 0;
+    provider.live_at_destroy = false;
+    orchestrator.consume_plugin_messages();
 
     g_exporter_probe_state.query_mode = ProbeQueryMode::Compatible;
     g_exporter_probe_state.export_mode = ProbeExportMode::FailingEncoder;
@@ -3112,6 +3286,15 @@ TEST_CASE("Encoder errors stay local to their export", "[plugins][gcode][exporte
                                                 destination.string(), selection),
                       Catch::Matchers::Contains("Thumbnail provider 'test.thumbnail.failing' failed"));
     CHECK_FALSE(orchestrator.is_plugin_cancelled());
+    CHECK_FALSE(print.canceled());
+    CHECK(provider.destroyed == (provider.fail_create ? 0 : 1));
+    CHECK(provider.live_at_destroy == !provider.fail_create);
+    const auto messages = orchestrator.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages[0].plugin_id == k_failing_encoder_id);
+    CHECK(messages[0].step == GCODE_THUMBNAIL);
+    CHECK(messages[0].message == (provider.fail_create ?
+        "test encoder cannot create a session" : "test thumbnail encoding failed"));
     CHECK(snapshot_directory(directory.path()) == original_files);
 
     g_exporter_probe_state.export_mode = ProbeExportMode::Copy;
@@ -3640,6 +3823,12 @@ TEST_CASE("Binary G-code QUERY checks thumbnail image capability", "[plugins][ex
     Model model;
     initialize_fff_print(print, model, "gcode.exporter.bgcode",
                          {{"thumbnails", "4x4"}, {"thumbnails_format", "BIQU"}});
+    const Plugin *png = orchestrator.get_plugin("PNG");
+    const Plugin *biqu = orchestrator.get_plugin("BIQU");
+    REQUIRE(png != nullptr);
+    REQUIRE(biqu != nullptr);
+    const uint64_t png_before = png->get_run_count();
+    const uint64_t biqu_before = biqu->get_run_count();
     DynamicPrintConfig config = print.full_print_config();
     CHECK_THROWS_WITH(orchestrator.select_gcode_exporter(print, config),
                       "Thumbnail provider 'BIQU' does not support raw images.");
@@ -3648,6 +3837,8 @@ TEST_CASE("Binary G-code QUERY checks thumbnail image capability", "[plugins][ex
     config.set_deserialize_strict("thumbnails_format", "BIQU");
     config.set_deserialize_strict("thumbnails", "");
     REQUIRE_NOTHROW(orchestrator.select_gcode_exporter(print, config));
+    CHECK(png->get_run_count() == png_before);
+    CHECK(biqu->get_run_count() == biqu_before);
 }
 
 // Deactivate every active thumbnail provider and require bgcode QUERY to name the configured encoder; guards restore activation even when an assertion fails.
@@ -6048,13 +6239,14 @@ public:
 };
 
 // Reserve PNG in a fresh child registry before builtin registration. The real PNG duplicate is refused there, leaving the parent registry and other tests untouched.
-class TextOnlyPngProvider final : public slic3r_api::PluginBase
+class TextOnlyPngProvider final : public slic3r_api::GCodeThumbnailPluginBase
 {
 public:
     // Borrow the child host for registration and own the later directory probe; base construction failures propagate.
-    explicit TextOnlyPngProvider(orchestrator_handle *host) : PluginBase(host) {}
+    explicit TextOnlyPngProvider(orchestrator_handle *host) : GCodeThumbnailPluginBase(host, false) {}
     boost::filesystem::path directory;
     mutable bool saw_private = false;
+    mutable unsigned opened = 0;
 private:
     // Publish the fixed service id required by the Bambu exporter, without effects or ownership transfer.
     const char *id_impl() const noexcept override { return "PNG"; }
@@ -6068,18 +6260,18 @@ private:
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     // Keep the test provider at default priority without effects or failure.
     int32_t priority_impl() const noexcept override { return 0; }
-    // Inspect the owned probe directory and publish a fresh text-only session to the borrowed payload; the host owns session destruction and invalid payload, filesystem or allocation failures propagate.
-    void run_impl(const plugin_run_context *context) const override
+    // Record unexpected creation and return a text-only session.
+    std::unique_ptr<slic3r_api::GCodeThumbnailEncoderSession> make_session(
+        const plugin_call_context *, const print_handle *print, const raw_gcode_thumbnail_renderer *) const override
     {
-        run_ctx_gcode_thumbnail *payload = plugin_ctx_as_gcode_thumbnail(context);
-        if (payload == nullptr || payload->print == nullptr)
+        ++opened;
+        if (print == nullptr)
             throw std::invalid_argument("The PNG capability probe needs a Print.");
         if (!directory.empty()) {
             for (const boost::filesystem::directory_entry &entry : boost::filesystem::directory_iterator(directory))
                 saw_private |= boost::starts_with(entry.path().filename().string(), "bambu3mf-");
         }
-        payload->instance = slic3r_api::make_gcode_thumbnail_encoder_instance(
-            std::unique_ptr<slic3r_api::GCodeThumbnailEncoderSession>(new TextOnlyPngSession()));
+        return std::make_unique<TextOnlyPngSession>();
     }
 };
 // Construct one child-process-owned provider using the borrowed host and return its reference; allocation/base failures propagate and no second instance is created.
@@ -6127,6 +6319,7 @@ TEST_CASE("Bambu rejects an active PNG provider without image capability", "[plu
     InputsPrint cube("gcode.exporter.simple", directory.path(), false,
         {{"seam_visibility", "0"}, {"gcode_firmware_plugin", "gcode.firmware.bambu"}});
     text_only.directory = directory.path();
+    const unsigned opened_before = text_only.opened;
     const std::string expected = "Thumbnail provider 'PNG' does not support raw images.";
     struct QueryAnswer {
         size_t calls = 0;
@@ -6154,6 +6347,7 @@ TEST_CASE("Bambu rejects an active PNG provider without image capability", "[plu
     CHECK(answer.calls == 1);
     CHECK(answer.status == RAW_GCODE_EXPORT_QUERY_INCOMPATIBLE);
     CHECK(answer.message == expected);
+    CHECK(text_only.opened == opened_before);
 
     const boost::filesystem::path destination = directory.path() / "keep.3mf";
     write_binary_file(destination, "keep destination");
@@ -6163,6 +6357,7 @@ TEST_CASE("Bambu rejects an active PNG provider without image capability", "[plu
     selection.extension = ".gcode.3mf";
     CHECK_THROWS_WITH(Test::export_print_to(host, cube.print, cube.print.full_print_config(), cube.reference.string(), destination.string(), selection), expected);
     CHECK_FALSE(text_only.saw_private);
+    CHECK(text_only.opened == opened_before);
     CHECK(snapshot_directory(directory.path()) == before);
 }
 

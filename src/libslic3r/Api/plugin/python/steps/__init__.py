@@ -27,15 +27,10 @@ from .gcode_firmware import (
 )
 from slic3r_gcode_reader_service import GCodeReaderService
 from .gcode_thumbnail import (
-    GCodeThumbnailContext,
     GCodeThumbnailEncodedImage,
-    GCodeThumbnailEncoderSession,
-    GCodeThumbnailEncoderView,
     GCodeThumbnailImage,
-    GCodeThumbnailEncoder,
     GCodeThumbnailRendererView,
     GCodeThumbnailRequest,
-    make_gcode_thumbnail_encoder_instance,
 )
 from .post_perimeter import PostPerimeterContext
 from .post_infill import PostInfillContext
@@ -83,15 +78,10 @@ __all__ = [
     "GCodeScriptProcessorView",
     "GCodeReaderService",
     "make_gcode_firmware_instance",
-    "GCodeThumbnailContext",
     "GCodeThumbnailEncodedImage",
-    "GCodeThumbnailEncoderSession",
-    "GCodeThumbnailEncoderView",
     "GCodeThumbnailImage",
-    "GCodeThumbnailEncoder",
     "GCodeThumbnailRendererView",
     "GCodeThumbnailRequest",
-    "make_gcode_thumbnail_encoder_instance",
     "PostPerimeterContext",
     "PostInfillContext",
     "SurfaceGenerationContext",

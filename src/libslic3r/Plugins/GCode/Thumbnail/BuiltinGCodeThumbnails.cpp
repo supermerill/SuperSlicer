@@ -40,9 +40,9 @@ publishes no image callback.
 
 Representative direct calls (branches are not a timeline):
 
-    BuiltinThumbnailPluginBase::run_impl()
-        |-- plugin_ctx_as_gcode_thumbnail()
-        `-- make_gcode_thumbnail_encoder_instance()
+    GCodeThumbnailPluginBase::create()
+        |-- BuiltinThumbnailPluginBase::make_session()
+        `-- adapt the owned session to the admitted encoder table
 
     BuiltinThumbnailEncoderSession::encode()
         |-- validate_gcode_thumbnail_render_request()
@@ -272,10 +272,12 @@ GCodeThumbnailEncodedImage BuiltinThumbnailEncoderSession::encode_image(
 
 // Common provider behavior: settings, group membership and session ownership.
 // Subclasses select a codec; the session continues to share image processing.
-class BuiltinThumbnailPluginBase : public PluginBase
+class BuiltinThumbnailPluginBase : public GCodeThumbnailPluginBase
 {
 public:
-    explicit BuiltinThumbnailPluginBase(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Publish the codec's image capability without opening an encoder.
+    explicit BuiltinThumbnailPluginBase(orchestrator_handle *orchestrator, bool with_image = true)
+        : GCodeThumbnailPluginBase(orchestrator, with_image) {}
 protected:
     virtual Slic3r::GCodeThumbnailsFormat format() const noexcept = 0;
 private:
@@ -296,23 +298,14 @@ private:
     }
     void inilialize_impl(storage_handle *) const override { register_shared_settings(m_orchestrator); }
     // Publish a fresh session which borrows the caller's renderer.
-    void run_impl(const plugin_run_context *) const override;
+    std::unique_ptr<GCodeThumbnailEncoderSession> make_session(
+        const plugin_call_context *, const print_handle *, const raw_gcode_thumbnail_renderer *) const override;
 };
 
-void BuiltinThumbnailPluginBase::run_impl(const plugin_run_context *run_context) const
+std::unique_ptr<GCodeThumbnailEncoderSession> BuiltinThumbnailPluginBase::make_session(
+    const plugin_call_context *, const print_handle *, const raw_gcode_thumbnail_renderer *renderer) const
 {
-    // The published encoder session intentionally outlives this callback and
-    // therefore cannot borrow its run context. Stop before creating that
-    // session; the writer performs the remaining checks around each encode.
-    throw_if_cancelled(run_context);
-    run_ctx_gcode_thumbnail *context = plugin_ctx_as_gcode_thumbnail(run_context);
-    if (context == nullptr || context->print == nullptr)
-        throw std::invalid_argument("Thumbnail encoder received an invalid run context.");
-    std::unique_ptr<GCodeThumbnailEncoderSession> session(
-        new BuiltinThumbnailEncoderSession(GCodeThumbnailRendererView(context->renderer),
-                                           format()));
-    throw_if_cancelled(run_context);
-    context->instance = make_gcode_thumbnail_encoder_instance(std::move(session));
+    return std::make_unique<BuiltinThumbnailEncoderSession>(GCodeThumbnailRendererView(renderer), format());
 }
 
 // PNG provider identity; shared settings and session publication come from the base.
@@ -367,7 +360,8 @@ private:
 class BIQUThumbnailPlugin final : public BuiltinThumbnailPluginBase
 {
 public:
-    using BuiltinThumbnailPluginBase::BuiltinThumbnailPluginBase;
+    // Advertise only text framing for BIQU.
+    explicit BIQUThumbnailPlugin(orchestrator_handle *host) : BuiltinThumbnailPluginBase(host, false) {}
 private:
     const char *id_impl() const noexcept override { return "BIQU"; }
     const char *name_impl() const noexcept override { return "BIQU"; }

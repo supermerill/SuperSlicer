@@ -371,16 +371,14 @@ GCodeExportQuery BambuGCodeExporter::query_impl(const Print &print, const Config
     query.supports_removable_media = true;
     return query;
 }
-// Check the active provider before acquiring its session, then inspect raw-image support without rendering; borrow all inputs, return owned diagnostic text and propagate other service or allocation failures.
+// Check the active provider's advertised raw-image support without creating a session or rendering.
 std::string png_incompatibility(const OrchestratorView &orchestrator, const Print &print, const Config &config)
 {
     const PluginView provider = orchestrator.find_plugin("PNG");
     if (!provider.valid() || provider.step() != GCODE_THUMBNAIL)
         return "The PNG thumbnail encoder is unavailable.";
-    std::string message;
-    const std::unique_ptr<GCodeThumbnailEncoder> encoder = acquire_gcode_thumbnail_image_encoder(
-        orchestrator, print, config, nullptr, "PNG", message);
-    return message;
+    const GCodeThumbnailEncoder encoder(orchestrator, print, config, nullptr, "PNG");
+    return gcode_thumbnail_image_incompatibility(encoder, config, "PNG");
 }
 // Validate destination before private-file creation, write through the borrowed publisher stream and report only the committed path; inputs stay borrowed and cancellation/rendering/translation/I/O failures propagate.
 void BambuGCodeExporter::export_impl(const plugin_run_context &context, const Print &print, const Config &config,
@@ -544,7 +542,7 @@ void write_bambu_gcode_archive(const plugin_run_context &context, const Orchestr
         std::vector<GCodeThumbnailRequest> requests;
         for (uint32_t size : {512u, 128u})
             requests.push_back({gcode_thumbnail_request_for_size(config, size, size), "PNG", RAW_GCODE_THUMBNAIL_BEFORE_START_GCODE, false});
-        const std::vector<GCodeThumbnailEncodedImage> images = encode_gcode_thumbnail_images(orchestrator, print, config, renderer, requests);
+        const std::vector<GCodeThumbnailEncodedImage> images = encode_gcode_thumbnail_images(orchestrator, print, config, renderer, requests, &context);
         bool large = false, small = false;
         add("[Content_Types].xml", "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
             "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"

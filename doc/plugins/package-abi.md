@@ -15,7 +15,7 @@ slic3r_config_def.h = 1.7
 slic3r_extrusion_entity.h = 1.0
 steps/slic3r_step_post_perimeter.h = 1.0
 steps/slic3r_step_gcode_export.h = 4.2
-slic3r_gcode_thumbnail.h = 2.0
+slic3r_gcode_thumbnail.h = 3.0
 
 [contracts]
 bridge_preparation.surface = 1
@@ -133,9 +133,9 @@ return types and requirements from the same headers.
 A contract whose structure is validated against its own `sizeof` (a vtable or
 a result checked by `struct_size >= sizeof`) cannot gain a member in a minor
 version: a table built before the change would be refused. Growing such a
-structure is a major version. The G-code thumbnail service
-(`slic3r_gcode_thumbnail.h`) is at 2.0 for this reason: its encoder table
-gained the optional `encode_image` callback.
+structure is a major version. The thumbnail encoder table keeps its
+optional `encode_image` callback in 3.0, but every operation now takes
+the provider's call context.
 
 Config-def 1.7 appends optional selector visibility flags (`has_mode`, `mode`)
 to `raw_exclusive_group_def`. The host reads them only when `struct_size`
@@ -283,6 +283,22 @@ outside its current island or from another thread. It leaves the source
 and destination unchanged when it refuses the call for either reason.
 
 ## Layer extrusion editing
+
+### `GCODE_THUMBNAIL`
+
+Providers declare `slic3r_gcode_thumbnail.h = 3.0` and
+`steps/slic3r_step_gcode_thumbnail.h = 2.0` and publish `slic3r.gcode_thumbnail`.
+The table declares raw-image support by providing `encode_image`.
+Each encode opens a session with a fresh provider context, performs one
+text or image operation, then destroys the session with its context and
+storage still valid. Encoders borrow the renderer and Print; consumers
+copy bytes before the operation ends. Errors remain local to the encode
+instead of cancelling its parent or Print.
+
+The `STEP_EXPORT` 4.2 payload and renderer signatures are unchanged. QUERY
+reads capabilities without opening a session or rendering. Native exporters
+calling the encoder declare its 3.0 and 2.0 headers; Python exposes the data
+and renderer views, not the encoder service.
 
 ### `BRIDGE_DETECTOR`
 

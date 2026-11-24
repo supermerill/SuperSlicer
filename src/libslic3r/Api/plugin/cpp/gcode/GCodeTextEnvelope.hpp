@@ -67,7 +67,8 @@ GCodeTextEnvelope build_gcode_text_envelope(const OrchestratorView &orchestrator
                                              const Config &config,
                                              const raw_gcode_thumbnail_renderer *renderer,
                                              const std::vector<GCodeThumbnailRequest> &requests,
-                                             const raw_gcode_export_metadata *metadata);
+                                             const raw_gcode_export_metadata *metadata,
+                                             const plugin_run_context *parent = nullptr);
 
 } // namespace slic3r_api
 

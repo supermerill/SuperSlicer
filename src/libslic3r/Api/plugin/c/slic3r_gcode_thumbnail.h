@@ -5,13 +5,14 @@
 #ifndef slic3r_gcode_thumbnail_h_
 #define slic3r_gcode_thumbnail_h_
 
-#define SLIC3R_PLUGIN_API_GCODE_THUMBNAIL_MAJOR 2u
+#define SLIC3R_PLUGIN_API_GCODE_THUMBNAIL_MAJOR 3u
 #define SLIC3R_PLUGIN_API_GCODE_THUMBNAIL_MINOR 0u
 
 #include <stdint.h>
 
 #include "slic3r_data_tree.h"
 #include "slic3r_def.h"
+#include "slic3r_plugin_call_context.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,9 +28,9 @@ the selected GCODE_THUMBNAIL provider copies or consumes that image during the
 same callback. encode() returns a complete byte block ready for the output file;
 encode_image() (below) returns the compressed image alone.
 
-Every pointer returned through a result remains valid only until the next call
-on the same renderer or encoder session. Callers must copy data they need to
-retain. No allocation crosses the ABI and plugins must never free host pixels.
+Renderer results are valid until the next render. Encoder results are borrowed
+from the provider until destroy; copy retained bytes before then. Each encode
+has a fresh call context and session. Plugins must never free host pixels.
 
 An encoder offers two outputs for the same render request. encode() returns a
 text block framed for the output file (placement markers, base64 or BIQU lines).
@@ -181,7 +182,7 @@ typedef enum raw_gcode_thumbnail_encoded_format {
 /* Result of encode_image(). On SUCCESS, format is not UNSET, bytes holds
    bytes_size > 0 bytes of that format, and width and height are those of the
    request. SKIPPED (no renderer) carries no image. bytes and error_message stay
-   valid until the next call on the same session. */
+   valid until the host destroys the encoder session. */
 typedef struct raw_gcode_thumbnail_encoded_image_result {
     uint32_t struct_size;
     raw_gcode_thumbnail_status status;
@@ -193,19 +194,23 @@ typedef struct raw_gcode_thumbnail_encoded_image_result {
     const char *error_message;
 } raw_gcode_thumbnail_encoded_image_result;
 
-typedef void (*gcode_thumbnail_encoder_destroy_fn)(void *session);
+/* Release a session without releasing the host's call storage. */
+typedef void (*gcode_thumbnail_encoder_destroy_fn)(const plugin_call_context *call, void *session);
+/* Borrow the request and fill the text result with bytes or a status. */
 typedef void (*gcode_thumbnail_encode_fn)(
+    const plugin_call_context *call,
     void *session,
     const raw_gcode_thumbnail_render_request *request,
     raw_gcode_thumbnail_encode_result *result);
+/* Borrow the request and fill the image result with bytes or a status. */
 typedef void (*gcode_thumbnail_encode_image_fn)(
+    const plugin_call_context *call,
     void *session,
     const raw_gcode_thumbnail_render_request *request,
     raw_gcode_thumbnail_encoded_image_result *result);
 
-/* destroy and encode are mandatory. encode_image may be null. A consumer checks
-   struct_size against the whole structure, so a vtable that stops after encode
-   (the layout of version 1) is refused. */
+/* destroy and encode are mandatory. encode_image may be null. These
+   operations use the same provider call supplied to create. */
 typedef struct raw_gcode_thumbnail_encoder_vtable {
     uint32_t struct_size;
     gcode_thumbnail_encoder_destroy_fn destroy;

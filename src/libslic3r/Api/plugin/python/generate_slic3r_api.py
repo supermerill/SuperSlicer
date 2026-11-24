@@ -74,10 +74,17 @@ HEADER_ORDER = [
 # Python does not expose the pipeline callback table or the native export step.
 PYTHON_EXCLUDED_HEADERS = {
     "slic3r_pipeline_interface.h", "slic3r_step_gcode_export.h", "slic3r_step_bridge_detector.h",
+    "slic3r_step_gcode_thumbnail.h",
 }
 
 # Bridge geometry records remain available without binding detector operations.
 PYTHON_EXCLUDED_FUNCTIONS = {"orchestrator_create_bridge_detector"}
+PYTHON_EXCLUDED_THUMBNAIL_CALLBACKS = {
+    "gcode_thumbnail_encoder_destroy_fn", "gcode_thumbnail_encode_fn", "gcode_thumbnail_encode_image_fn",
+}
+PYTHON_EXCLUDED_THUMBNAIL_STRUCTS = {
+    "raw_gcode_thumbnail_encoder_vtable", "raw_gcode_thumbnail_encoder_instance",
+}
 
 
 TYPE_ALIASES = {
@@ -653,8 +660,10 @@ def generate() -> str:
     raw_text = "\n".join(path.read_text(encoding="utf-8") for path in header_paths() if path.exists())
     text = join_continuations(strip_comments(raw_text))
     constants = parse_constants(text)
-    callbacks = parse_callbacks(text)
-    structs = parse_structs(text)
+    callbacks = [callback for callback in parse_callbacks(text)
+                 if callback.c_name not in PYTHON_EXCLUDED_THUMBNAIL_CALLBACKS]
+    structs = [struct for struct in parse_structs(text)
+               if struct.c_name not in PYTHON_EXCLUDED_THUMBNAIL_STRUCTS]
     functions = parse_functions(text)
 
     callback_names = {callback.c_name: callback_name(callback.c_name) for callback in callbacks}
@@ -825,9 +834,11 @@ def generate_abi_catalog() -> str:
         for constant, _value in parse_constants(text):
             add_symbol(symbols, constant, name)
         for struct in parse_structs(text):
-            add_symbol(symbols, class_name(struct.c_name), name)
+            if struct.c_name not in PYTHON_EXCLUDED_THUMBNAIL_STRUCTS:
+                add_symbol(symbols, class_name(struct.c_name), name)
         for callback in parse_callbacks(text):
-            add_symbol(symbols, callback_name(callback.c_name), name)
+            if callback.c_name not in PYTHON_EXCLUDED_THUMBNAIL_CALLBACKS:
+                add_symbol(symbols, callback_name(callback.c_name), name)
         for function in parse_functions(text):
             if function.c_name not in PYTHON_EXCLUDED_FUNCTIONS and not function.c_name.startswith("bridge_detector_"):
                 add_symbol(functions, function.c_name, name)

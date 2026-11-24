@@ -1070,11 +1070,6 @@ class Slic3rAPI:
         """Borrow the service payload used to publish a Python firmware session."""
         return GCodeFirmwareContext.from_gcode_firmware_run_context(self, run_ctx_address)
 
-    @abi_requires_headers("steps/slic3r_step_gcode_thumbnail.h")
-    def gcode_thumbnail_context(self, run_ctx_address: int) -> GCodeThumbnailContext | None:
-        """Borrow the service payload used to publish a Python thumbnail encoder."""
-        return GCodeThumbnailContext.from_gcode_thumbnail_run_context(self, run_ctx_address)
-
     @abi_requires_headers("steps/slic3r_step_surface_generation.h")
     def surface_generation_context(self, run_ctx_address: int) -> SurfaceGenerationContext | None:
         return SurfaceGenerationContext.from_surface_generation_run_context(self, run_ctx_address)

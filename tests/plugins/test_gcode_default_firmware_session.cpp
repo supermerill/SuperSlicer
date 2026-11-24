@@ -5300,7 +5300,7 @@ TEST_CASE("Thumbnail encoder adapter contains errors and owns its session once",
         request.width = 8;
         CHECK_THROWS_WITH(view.encode(request), "codec failed");
     }
-    instance.vtable->destroy(instance.session);
+    instance.vtable->destroy(nullptr, instance.session);
     CHECK(destroyed == 1);
 
     raw_gcode_thumbnail_encoder_instance incomplete = {};
@@ -5380,16 +5380,22 @@ TEST_CASE("Built-in encoders return the compressed image without framing",
         return ThumbnailsList{asymmetric_thumbnail(uint32_t(params.sizes.front().x()), uint32_t(params.sizes.front().y()))};
     });
     const slic3r_api::GCodeThumbnailEncoder encoder(orch, print_view, config_view, renderer.c_renderer(), codec.id);
-    const slic3r_api::GCodeThumbnailEncoderView view = encoder.view();
-    REQUIRE(view.supports_images());
+    const Plugin *provider = Orchestrator::instance().get_plugin(codec.id);
+    REQUIRE(provider != nullptr);
+    const uint64_t before = provider->get_run_count();
+    REQUIRE(encoder.supports_images());
+    CHECK(provider->get_run_count() == before);
 
     // A realistic thumbnail size.
     const raw_gcode_thumbnail_render_request request = raw_image_request(64, 48);
-    const slic3r_api::GCodeThumbnailEncodedBlock framed = view.encode(request);
+    const slic3r_api::GCodeThumbnailEncodedBlock framed = encoder.encode(request);
     REQUIRE(framed.status == RAW_GCODE_THUMBNAIL_STATUS_SUCCESS);
+    CHECK(provider->get_run_count() == before + 1);
     const std::string framed_payload = decoded_framed_payload(std::string(framed.bytes));
-    const slic3r_api::GCodeThumbnailEncodedImageBlock image = view.encode_image(request);
+    const slic3r_api::GCodeThumbnailEncodedImageBlock image = encoder.encode_image(request);
     REQUIRE(image.status == RAW_GCODE_THUMBNAIL_STATUS_SUCCESS);
+    CHECK(provider->get_run_count() == before + 2);
+    CHECK(decoded_framed_payload(framed.bytes) == framed_payload);
 
     const std::string raw(image.bytes);
     const std::unique_ptr<GCodeThumbnails::CompressedImageBuffer> expected =
@@ -5438,12 +5444,12 @@ TEST_CASE("Raw images are unavailable for BIQU and skipped without a renderer",
     const raw_gcode_thumbnail_render_request request = raw_image_request(8, 6);
 
     const slic3r_api::GCodeThumbnailEncoder biqu(orch, print_view, config_view, nullptr, "BIQU");
-    CHECK_FALSE(biqu.view().supports_images());
-    CHECK_THROWS_WITH(biqu.view().encode_image(request), "The G-code thumbnail encoder does not support raw images.");
+    CHECK_FALSE(biqu.supports_images());
+    CHECK_THROWS_WITH(biqu.encode_image(request), "The G-code thumbnail encoder does not support raw images.");
 
     const slic3r_api::GCodeThumbnailEncoder jpg(orch, print_view, config_view, nullptr, "JPG");
-    REQUIRE(jpg.view().supports_images());
-    CHECK(jpg.view().encode_image(request).status == RAW_GCODE_THUMBNAIL_STATUS_SKIPPED);
+    REQUIRE(jpg.supports_images());
+    CHECK(jpg.encode_image(request).status == RAW_GCODE_THUMBNAIL_STATUS_SKIPPED);
 }
 
 namespace {
@@ -5459,14 +5465,14 @@ struct HandImageAnswer
     const char *error = nullptr;
 };
 
-void hand_destroy(void *) {}
+void hand_destroy(const plugin_call_context *, void *) {}
 
-void hand_encode(void *, const raw_gcode_thumbnail_render_request *, raw_gcode_thumbnail_encode_result *result)
+void hand_encode(const plugin_call_context *, void *, const raw_gcode_thumbnail_render_request *, raw_gcode_thumbnail_encode_result *result)
 {
     result->status = RAW_GCODE_THUMBNAIL_STATUS_SKIPPED;
 }
 
-void hand_encode_image(void *session, const raw_gcode_thumbnail_render_request *,
+void hand_encode_image(const plugin_call_context *, void *session, const raw_gcode_thumbnail_render_request *,
                        raw_gcode_thumbnail_encoded_image_result *result)
 {
     const HandImageAnswer &answer = *static_cast<const HandImageAnswer *>(session);
@@ -5544,7 +5550,7 @@ TEST_CASE("The thumbnail adapter and view check raw image answers",
             CHECK(skipped.status == RAW_GCODE_THUMBNAIL_STATUS_SKIPPED);
             CHECK(skipped.bytes.empty());
         }
-        instance.vtable->destroy(instance.session);
+        instance.vtable->destroy(nullptr, instance.session);
         CHECK(destroyed == 1);
     }
 
@@ -5559,7 +5565,7 @@ TEST_CASE("The thumbnail adapter and view check raw image answers",
             CHECK_THROWS_WITH(view.encode_image(raw_image_request(4, 3)),
                               "The G-code thumbnail encoder does not support raw images.");
         }
-        instance.vtable->destroy(instance.session);
+        instance.vtable->destroy(nullptr, instance.session);
     }
 
     SECTION("the view checks the answer of any encoder")

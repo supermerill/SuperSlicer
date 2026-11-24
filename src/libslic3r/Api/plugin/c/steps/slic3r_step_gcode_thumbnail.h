@@ -5,33 +5,31 @@
 #ifndef slic3r_step_gcode_thumbnail_h_
 #define slic3r_step_gcode_thumbnail_h_
 
-#define SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL_MAJOR 1u
+#define SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL_MAJOR 2u
 #define SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL_MINOR 0u
+#define SLIC3R_GCODE_THUMBNAIL_INTERFACE_ID "slic3r.gcode_thumbnail"
 
-#include "slic3r_step_common.h"
 #include "../slic3r_gcode_thumbnail.h"
+#include "../slic3r_plugin_types.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Creation payload for one GCODE_THUMBNAIL encoder session. The Print and
-   renderer are borrowed until the returned instance is destroyed. Ownership
-   of the instance moves to the caller when the provider returns successfully.
-   The caller must also destroy any published instance on an execution error. */
-typedef struct run_ctx_gcode_thumbnail {
-    const print_handle *print;
-    const raw_gcode_thumbnail_renderer *renderer;
-    raw_gcode_thumbnail_encoder_instance instance;
-} run_ctx_gcode_thumbnail;
-
-static inline run_ctx_gcode_thumbnail *
-plugin_ctx_as_gcode_thumbnail(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != GCODE_THUMBNAIL)
-        return NULL;
-    return (run_ctx_gcode_thumbnail *)ctx->data;
-}
+/* Publish the table through get_interface. QUERY reads raw-image capability
+   from operations.encode_image without opening a session or rendering.
+   Create borrows Print and renderer and returns a session, or NULL on failure.
+   One text or image operation follows; the host then destroys the session
+   even after failure or cancellation. The call and its storage remain live
+   through destroy. The host copies results before releasing the session.
+   Distinct sessions may run concurrently; operations within one are serial.
+   Use a result status or report an error through call; never throw across C. */
+typedef struct raw_gcode_thumbnail_interface {
+    raw_interface_header header;
+    void *(*create)(void *ctx, const plugin_call_context *call, const print_handle *print,
+                    const raw_gcode_thumbnail_renderer *renderer);
+    raw_gcode_thumbnail_encoder_vtable operations;
+} raw_gcode_thumbnail_interface;
 
 #ifdef __cplusplus
 }

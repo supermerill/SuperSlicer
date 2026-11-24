@@ -8,13 +8,11 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
-#include <map>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -24,6 +22,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_gcode_thumbnail.h"
 #include "../OrchestratorViews.hpp"
 #include "../DataTreeViews.hpp"
+#include "../PluginBase.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h"
 
 /*
@@ -32,19 +31,16 @@ pixels and returns the selected format's bytes. The provider adapter implements
 the C callbacks for a C++ encoder, while the consumer view invokes an acquired
 session. These are separate roles even when they participate in the same export.
 
-Acquire the encoder, send a render/encode request, consume or copy its result,
-then release the session. Do not save a returned byte pointer for another call:
-the session may replace the buffer. The renderer's pixels stay host-owned.
+Select an encoder, check its advertised capabilities, then send a request.
+Each request owns its provider session and returns copied bytes. The
+renderer stays borrowed and its pixels stay host-owned.
 
 G-code thumbnail C++ adapters
 =============================
 
 The renderer view borrows host-owned RGBA8 pixels for one synchronous call.
-The encoder adapter owns one provider session per export and retains its last
-byte block, its last compressed image (returned by the optional encode_image
-callback) and its diagnostic. Each buffer is invalidated by the next call of
-its own callback. The writer-facing view copies neither ownership nor
-allocations across the C ABI.
+The encoder adapter owns one provider session per operation. It retains the
+bytes and diagnostic long enough for the caller to copy them before destroy.
 */
 
 namespace slic3r_api {
@@ -192,15 +188,16 @@ struct GCodeThumbnailEncoderHolder
     // The last compressed image; its bytes back the pointer returned by encode_image until the next call.
     GCodeThumbnailEncodedImage image;
     std::string error;
-    std::mutex mutex;
 };
 
-inline void destroy_thumbnail_encoder(void *opaque) noexcept
+// Destroy the session and its result buffers without freeing the call's storage.
+inline void destroy_thumbnail_encoder(const plugin_call_context *, void *opaque) noexcept
 {
     delete static_cast<GCodeThumbnailEncoderHolder *>(opaque);
 }
 
-inline void encode_thumbnail(void *opaque,
+// Fill the borrowed text result; the session retains any bytes or diagnostic.
+inline void encode_thumbnail(const plugin_call_context *call, void *opaque,
                              const raw_gcode_thumbnail_render_request *request,
                              raw_gcode_thumbnail_encode_result *result) noexcept
 {
@@ -217,10 +214,11 @@ inline void encode_thumbnail(void *opaque,
     }
 
     GCodeThumbnailEncoderHolder &holder = *static_cast<GCodeThumbnailEncoderHolder *>(opaque);
-    std::lock_guard<std::mutex> lock(holder.mutex);
     holder.bytes.clear();
     holder.error.clear();
     try {
+        if (plugin_call_is_cancelled(call))
+            return;
         holder.bytes = holder.session->encode(*request);
         result->bytes = holder.bytes.empty() ? nullptr : holder.bytes.data();
         result->bytes_size = holder.bytes.size();
@@ -243,7 +241,7 @@ inline void encode_thumbnail(void *opaque,
 
 // C callback of encode_image: same containment of exceptions as encode_thumbnail(). Bytes and diagnostic stay in the holder
 // (valid until the next call on the session); a session that returns no byte reports SKIPPED.
-inline void encode_thumbnail_image(void *opaque,
+inline void encode_thumbnail_image(const plugin_call_context *call, void *opaque,
                                    const raw_gcode_thumbnail_render_request *request,
                                    raw_gcode_thumbnail_encoded_image_result *result) noexcept
 {
@@ -263,10 +261,11 @@ inline void encode_thumbnail_image(void *opaque,
     }
 
     GCodeThumbnailEncoderHolder &holder = *static_cast<GCodeThumbnailEncoderHolder *>(opaque);
-    std::lock_guard<std::mutex> lock(holder.mutex);
     holder.image = GCodeThumbnailEncodedImage();
     holder.error.clear();
     try {
+        if (plugin_call_is_cancelled(call))
+            return;
         holder.image = holder.session->encode_image(*request);
         if (holder.image.bytes.empty()) {
             result->status = RAW_GCODE_THUMBNAIL_STATUS_SKIPPED;
@@ -313,6 +312,7 @@ inline const raw_gcode_thumbnail_encoder_vtable &thumbnail_encoder_vtable(bool w
 
 } // namespace detail
 
+// Transfer a C++ session to an ABI instance and advertise its image support.
 inline raw_gcode_thumbnail_encoder_instance make_gcode_thumbnail_encoder_instance(
     std::unique_ptr<GCodeThumbnailEncoderSession> session)
 {
@@ -325,27 +325,79 @@ inline raw_gcode_thumbnail_encoder_instance make_gcode_thumbnail_encoder_instanc
             &detail::thumbnail_encoder_vtable(with_image)};
 }
 
+// Adapt a C++ provider to the typed table. A provider advertises raw-image
+// support at registration; it must create sessions with that capability.
+class GCodeThumbnailPluginBase : public PluginBase
+{
+protected:
+    // Borrow the host and publish the codec's fixed capability.
+    GCodeThumbnailPluginBase(orchestrator_handle *host, bool with_image)
+        : PluginBase(host),
+          m_table{{sizeof(raw_gcode_thumbnail_interface), SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL_MAJOR,
+                   SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL_MINOR, this},
+                  &create, detail::thumbnail_encoder_vtable(with_image)}
+    {}
+
+    // Create a session borrowing the renderer for this operation.
+    virtual std::unique_ptr<GCodeThumbnailEncoderSession> make_session(
+        const plugin_call_context *call, const print_handle *print,
+        const raw_gcode_thumbnail_renderer *renderer) const = 0;
+
+private:
+    // Publish the encoder table instead of the legacy callbacks.
+    bool legacy_lifecycle_enabled_impl() const noexcept final { return false; }
+    // No legacy jobs are dispatched to this service.
+    void run_impl(const plugin_run_context *) const final {}
+    // Borrow the provider's table when the requested identity matches.
+    plugin_get_interface_fn get_interface_impl() const noexcept final
+    {
+        return [](void *ctx, const char *id) -> const raw_interface_header * {
+            return id != nullptr && std::string_view(id) == SLIC3R_GCODE_THUMBNAIL_INTERFACE_ID ?
+                &static_cast<GCodeThumbnailPluginBase *>(static_cast<PluginBase *>(ctx))->m_table.header : nullptr;
+        };
+    }
+    // Return owned state or report a provider error without throwing across C.
+    static void *create(void *ctx, const plugin_call_context *call, const print_handle *print,
+                        const raw_gcode_thumbnail_renderer *renderer) noexcept
+    {
+        try {
+            if (plugin_call_is_cancelled(call))
+                return nullptr;
+            const GCodeThumbnailPluginBase &provider = *static_cast<GCodeThumbnailPluginBase *>(ctx);
+            return make_gcode_thumbnail_encoder_instance(provider.make_session(call, print, renderer)).session;
+        } catch (const PluginCancelled &) {
+        } catch (const std::exception &error) {
+            plugin_call_report_error(call, error.what());
+        } catch (...) {
+            plugin_call_report_error(call, "Thumbnail provider failed to open a session.");
+        }
+        return nullptr;
+    }
+    const raw_gcode_thumbnail_interface m_table;
+};
+
 struct GCodeThumbnailEncodedBlock
 {
     raw_gcode_thumbnail_status status = RAW_GCODE_THUMBNAIL_STATUS_UNSET;
-    std::string_view bytes;
+    std::string bytes;
 };
 
-// A compressed image borrowed from an encoder until its next call; `bytes` is empty when the optional image was skipped.
+// An owned compressed image; bytes is empty when an optional image was skipped.
 struct GCodeThumbnailEncodedImageBlock
 {
     raw_gcode_thumbnail_status status = RAW_GCODE_THUMBNAIL_STATUS_UNSET;
     raw_gcode_thumbnail_encoded_format format = RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_UNSET;
     uint32_t width = 0;
     uint32_t height = 0;
-    std::string_view bytes;
+    std::string bytes;
 };
 
 class GCodeThumbnailEncoderView
 {
 public:
-    explicit GCodeThumbnailEncoderView(
-        const raw_gcode_thumbnail_encoder_instance *instance = nullptr) : m_instance(instance)
+    // Borrow one complete ABI instance and its call; reject incomplete instances.
+    explicit GCodeThumbnailEncoderView(const raw_gcode_thumbnail_encoder_instance *instance = nullptr,
+                                      const plugin_call_context *call = nullptr) : m_instance(instance), m_call(call)
     {
         if (m_instance != nullptr)
             validate();
@@ -372,7 +424,7 @@ public:
             throw std::runtime_error("The G-code thumbnail encoder does not support raw images.");
         raw_gcode_thumbnail_encoded_image_result result = {};
         result.struct_size = sizeof(result);
-        m_instance->vtable->encode_image(m_instance->session, &request, &result);
+        m_instance->vtable->encode_image(m_call, m_instance->session, &request, &result);
         if (result.status == RAW_GCODE_THUMBNAIL_STATUS_SKIPPED)
             return {result.status, RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_UNSET, 0, 0, {}};
         if (result.status != RAW_GCODE_THUMBNAIL_STATUS_SUCCESS)
@@ -387,9 +439,10 @@ public:
         if (result.width != request.width || result.height != request.height)
             throw std::runtime_error("The G-code thumbnail encoder returned an image of unexpected dimensions.");
         return {result.status, result.format, result.width, result.height,
-                std::string_view(reinterpret_cast<const char *>(result.bytes), size_t(result.bytes_size))};
+                std::string(reinterpret_cast<const char *>(result.bytes), size_t(result.bytes_size))};
     }
 
+    // Return an owned text block, or throw the provider's error.
     GCodeThumbnailEncodedBlock encode(
         const raw_gcode_thumbnail_render_request &request) const
     {
@@ -398,7 +451,7 @@ public:
             return {RAW_GCODE_THUMBNAIL_STATUS_SKIPPED, {}};
         raw_gcode_thumbnail_encode_result result = {};
         result.struct_size = sizeof(result);
-        m_instance->vtable->encode(m_instance->session, &request, &result);
+        m_instance->vtable->encode(m_call, m_instance->session, &request, &result);
         if (result.status == RAW_GCODE_THUMBNAIL_STATUS_SKIPPED)
             return {result.status, {}};
         if (result.status != RAW_GCODE_THUMBNAIL_STATUS_SUCCESS)
@@ -407,8 +460,8 @@ public:
         if (result.bytes_size != 0 && result.bytes == nullptr)
             throw std::runtime_error("The G-code thumbnail encoder returned missing bytes.");
         return {result.status,
-                result.bytes_size == 0 ? std::string_view() :
-                std::string_view(reinterpret_cast<const char *>(result.bytes),
+                result.bytes_size == 0 ? std::string() :
+                std::string(reinterpret_cast<const char *>(result.bytes),
                                  size_t(result.bytes_size))};
     }
 
@@ -423,6 +476,7 @@ private:
     }
 
     const raw_gcode_thumbnail_encoder_instance *m_instance = nullptr;
+    const plugin_call_context *m_call = nullptr;
 };
 
 // An owned request belongs to its consumer, not to the host writer. An empty
@@ -434,24 +488,27 @@ struct GCodeThumbnailRequest {
     bool required = false;
 };
 
-// Own one service session. The orchestrator, Print and renderer must outlive it.
-// The provider is the explicit provider_id, or the one that `config` selects: the caller
-// passes the configuration copy it exports with, never the Print's own. Encoders read no
-// setting; everything they need is in the render request. Calls are serial; copy encoded
-// bytes before another call. No copy or move may leave a borrowed view pointing at another
-// owner's instance record.
+// Select a provider using the export's configuration copy or an explicit ID.
+// Capability checks do not open a session. Each encode owns a local binding;
+// the host, optional parent, Print and renderer must outlive those operations.
 class GCodeThumbnailEncoder {
 public:
-    // Acquire an owned service session using borrowed host/Print/config/renderer inputs; report missing providers or execution failures by throwing.
-    GCodeThumbnailEncoder(const OrchestratorView &, const Print &, const Config &config,
-                          const raw_gcode_thumbnail_renderer *, const std::string &provider_id = {});
-    ~GCodeThumbnailEncoder();
-    GCodeThumbnailEncoder(const GCodeThumbnailEncoder &) = delete;
-    GCodeThumbnailEncoder &operator=(const GCodeThumbnailEncoder &) = delete;
-    GCodeThumbnailEncoderView view() const { return GCodeThumbnailEncoderView(&m_instance); }
+    // Select and borrow a provider, or throw if the requested provider is unavailable.
+    SLIC3R_HOST_API GCodeThumbnailEncoder(const OrchestratorView &, const Print &, const Config &config,
+        const raw_gcode_thumbnail_renderer *, const std::string &provider_id = {},
+        const plugin_run_context *parent = nullptr);
+    // Check the admitted table without creating a session or rendering.
+    SLIC3R_HOST_API bool supports_images() const;
+    // Encode and copy a text block, releasing the session even on failure.
+    SLIC3R_HOST_API GCodeThumbnailEncodedBlock encode(const raw_gcode_thumbnail_render_request &) const;
+    // Encode and copy a raw image, releasing the session even on failure.
+    SLIC3R_HOST_API GCodeThumbnailEncodedImageBlock encode_image(const raw_gcode_thumbnail_render_request &) const;
 private:
-    void close() noexcept;
-    raw_gcode_thumbnail_encoder_instance m_instance = {};
+    orchestrator_handle *m_host;
+    const orchestrator_plugin_handle *m_provider;
+    const print_handle *m_print;
+    const raw_gcode_thumbnail_renderer *m_renderer;
+    const plugin_run_context *m_parent;
 };
 
 // Build the standard requests once from config. Provider ids are serialized
@@ -464,19 +521,19 @@ std::vector<GCodeThumbnailRequest> default_gcode_thumbnail_requests(const Config
 // Encoders are selected with `config`, the caller's configuration copy.
 std::array<std::string, 3> encode_gcode_thumbnails(
     const OrchestratorView &, const Print &, const Config &config,
-    const raw_gcode_thumbnail_renderer *, const std::vector<GCodeThumbnailRequest> &requests);
+    const raw_gcode_thumbnail_renderer *, const std::vector<GCodeThumbnailRequest> &requests,
+    const plugin_run_context *parent = nullptr);
 
 // Render requested thumbnails as compressed images and return owned bytes; unsupported providers and required skipped requests throw.
 std::vector<GCodeThumbnailEncodedImage> encode_gcode_thumbnail_images(
     const OrchestratorView &, const Print &, const Config &config,
-    const raw_gcode_thumbnail_renderer *, const std::vector<GCodeThumbnailRequest> &requests);
+    const raw_gcode_thumbnail_renderer *, const std::vector<GCodeThumbnailRequest> &requests,
+    const plugin_run_context *parent = nullptr);
 
-// Return an owned encoder without rendering and set incompatibility to empty for raw-image support or its diagnostic otherwise; borrowed host, Print, config and renderer inputs must outlive the session, and acquisition failures throw.
-std::unique_ptr<GCodeThumbnailEncoder> acquire_gcode_thumbnail_image_encoder(
-    const OrchestratorView &, const Print &, const Config &config,
-    const raw_gcode_thumbnail_renderer *, const std::string &provider_id, std::string &incompatibility);
+// Return an empty string for raw-image support, otherwise name the incompatible provider.
+std::string gcode_thumbnail_image_incompatibility(const GCodeThumbnailEncoder &, const Config &,
+                                                  const std::string &provider_id);
 
-// Header-only definitions keep external consumers on the public C ABI.
 namespace detail {
 // Decode an RGB setting, preserving the supplied default when malformed.
 inline raw_gcode_thumbnail_color parse_thumbnail_color(const std::string &, raw_gcode_thumbnail_color);
@@ -558,58 +615,17 @@ inline std::vector<GCodeThumbnailRequest> default_gcode_thumbnail_requests(const
 }
 
 
-// Select a provider from the borrowed config or explicit ID and own its session until destruction; borrowed host, Print, config and renderer must outlive the session, and missing providers or failed execution throw without retaining a partial session.
-inline GCodeThumbnailEncoder::GCodeThumbnailEncoder(const OrchestratorView &orchestrator,
-    const Print &print, const Config &config, const raw_gcode_thumbnail_renderer *renderer,
-    const std::string &provider_id)
-{
-    std::string requested_id = provider_id;
-    PluginView plugin;
-    if (provider_id.empty()) {
-        if (config.has("thumbnails_format"))
-            requested_id = config.get("thumbnails_format").serialize();
-        plugin = orchestrator.select_plugin(config.handle(), GCODE_THUMBNAIL, "thumbnail_encoder_plugin");
-    } else {
-        plugin = orchestrator.find_plugin(provider_id);
-    }
-    if (provider_id.empty() && !plugin.valid() && !requested_id.empty())
-        throw std::invalid_argument("GCODE_THUMBNAIL provider '" + requested_id + "' is not active");
-    if (!plugin.valid() || plugin.step() != GCODE_THUMBNAIL)
-        throw std::invalid_argument(requested_id.empty() ? "No active G-code thumbnail encoder." :
-                                    "Unknown GCODE_THUMBNAIL provider: " + requested_id);
-    run_ctx_gcode_thumbnail payload = {};
-    payload.print = print.handle();
-    payload.renderer = renderer;
-    try {
-        const raw_plugin_execution_status status = orchestrator.execute(plugin, print.handle(), payload);
-        m_instance = payload.instance;
-        if (status != RAW_PLUGIN_EXECUTION_SUCCESS)
-            throw std::runtime_error("Thumbnail provider '" + plugin.id() + "' failed: " + std::to_string(int(status)));
-        (void)view();
-    } catch (...) { m_instance = payload.instance; close(); throw; }
-}
-inline GCodeThumbnailEncoder::~GCodeThumbnailEncoder() { close(); }
-inline void GCodeThumbnailEncoder::close() noexcept
-{
-    if (m_instance.session && m_instance.vtable &&
-        m_instance.vtable->struct_size >= offsetof(raw_gcode_thumbnail_encoder_vtable, destroy) + sizeof(gcode_thumbnail_encoder_destroy_fn) &&
-        m_instance.vtable->destroy)
-        m_instance.vtable->destroy(m_instance.session);
-    m_instance = {};
-}
 inline std::array<std::string, 3> encode_gcode_thumbnails(const OrchestratorView &orchestrator,
     const Print &print, const Config &config, const raw_gcode_thumbnail_renderer *renderer,
-    const std::vector<GCodeThumbnailRequest> &requests)
+    const std::vector<GCodeThumbnailRequest> &requests, const plugin_run_context *parent)
 {
     std::array<std::string, 3> blocks;
-    std::map<std::string, std::unique_ptr<GCodeThumbnailEncoder>> encoders;
     for (const GCodeThumbnailRequest &request : requests) {
         validate_gcode_thumbnail_render_request(request.render);
         if (int(request.placement) < 0 || int(request.placement) > 2)
             throw std::invalid_argument("Invalid thumbnail placement.");
-        std::unique_ptr<GCodeThumbnailEncoder> &encoder = encoders[request.provider_id];
-        if (!encoder) encoder.reset(new GCodeThumbnailEncoder(orchestrator, print, config, renderer, request.provider_id));
-        const GCodeThumbnailEncodedBlock block = encoder->view().encode(request.render);
+        const GCodeThumbnailEncoder encoder(orchestrator, print, config, renderer, request.provider_id, parent);
+        const GCodeThumbnailEncodedBlock block = encoder.encode(request.render);
         if (block.status == RAW_GCODE_THUMBNAIL_STATUS_SKIPPED) {
             if (request.required) throw std::runtime_error("A required thumbnail has no renderer.");
         } else if (!block.bytes.empty()) {
@@ -619,48 +635,40 @@ inline std::array<std::string, 3> encode_gcode_thumbnails(const OrchestratorView
     return blocks;
 }
 
-// Return an owned encoder after inspecting its capability without rendering; set incompatibility to empty for raw-image support or its diagnostic otherwise, and borrow host, Print, config and renderer for the session lifetime; acquisition failures throw.
-inline std::unique_ptr<GCodeThumbnailEncoder> acquire_gcode_thumbnail_image_encoder(
-    const OrchestratorView &orchestrator, const Print &print, const Config &config,
-    const raw_gcode_thumbnail_renderer *renderer, const std::string &provider_id, std::string &incompatibility)
+// Inspect the table without rendering or opening a session.
+inline std::string gcode_thumbnail_image_incompatibility(
+    const GCodeThumbnailEncoder &encoder, const Config &config, const std::string &provider_id)
 {
-    std::unique_ptr<GCodeThumbnailEncoder> encoder(new GCodeThumbnailEncoder(orchestrator, print, config, renderer, provider_id));
-    incompatibility.clear();
-    if (!encoder->view().supports_images()) {
-        const std::string provider = provider_id.empty() ?
-            (config.has("thumbnails_format") ? config.get("thumbnails_format").serialize() : "PNG") : provider_id;
-        incompatibility = "Thumbnail provider '" + provider + "' does not support raw images.";
-    }
-    return encoder;
+    if (encoder.supports_images())
+        return {};
+    const std::string provider = provider_id.empty() ?
+        (config.has("thumbnails_format") ? config.get("thumbnails_format").serialize() : "PNG") : provider_id;
+    return "Thumbnail provider '" + provider + "' does not support raw images.";
 }
 
 // Validate and acquire each requested provider before rendering any image, then copy successful borrowed bytes into owned results; unsupported providers and required skipped requests throw.
 inline std::vector<GCodeThumbnailEncodedImage> encode_gcode_thumbnail_images(
     const OrchestratorView &orchestrator, const Print &print, const Config &config,
     const raw_gcode_thumbnail_renderer *renderer,
-    const std::vector<GCodeThumbnailRequest> &requests)
+    const std::vector<GCodeThumbnailRequest> &requests, const plugin_run_context *parent)
 {
     std::vector<GCodeThumbnailEncodedImage> images;
     if (requests.empty())
         return images;
 
-    std::map<std::string, std::unique_ptr<GCodeThumbnailEncoder>> encoders;
+    std::vector<GCodeThumbnailEncoder> encoders;
+    encoders.reserve(requests.size());
     for (const GCodeThumbnailRequest &request : requests) {
         validate_gcode_thumbnail_render_request(request.render);
-        std::map<std::string, std::unique_ptr<GCodeThumbnailEncoder>>::iterator encoder =
-            encoders.find(request.provider_id);
-        if (encoder == encoders.end()) {
-            std::string incompatibility;
-            std::unique_ptr<GCodeThumbnailEncoder> acquired = acquire_gcode_thumbnail_image_encoder(
-                orchestrator, print, config, renderer, request.provider_id, incompatibility);
-            if (!incompatibility.empty())
-                throw std::runtime_error(incompatibility);
-            encoder = encoders.emplace(request.provider_id, std::move(acquired)).first;
-        }
+        encoders.emplace_back(orchestrator, print, config, renderer, request.provider_id, parent);
+        const std::string incompatibility = gcode_thumbnail_image_incompatibility(encoders.back(), config, request.provider_id);
+        if (!incompatibility.empty())
+            throw std::runtime_error(incompatibility);
     }
 
-    for (const GCodeThumbnailRequest &request : requests) {
-        const GCodeThumbnailEncodedImageBlock block = encoders.find(request.provider_id)->second->view().encode_image(request.render);
+    for (size_t index = 0; index < requests.size(); ++index) {
+        const GCodeThumbnailRequest &request = requests[index];
+        const GCodeThumbnailEncodedImageBlock block = encoders[index].encode_image(request.render);
         if (block.status == RAW_GCODE_THUMBNAIL_STATUS_SKIPPED) {
             if (request.required)
                 throw std::runtime_error("A required raw G-code thumbnail was skipped.");

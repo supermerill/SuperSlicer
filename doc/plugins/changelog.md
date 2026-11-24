@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `GCODE_THUMBNAIL` now requires `slic3r.gcode_thumbnail`, the step header
+  at 2.0 and the thumbnail header at 3.0. Native text and raw-image encodes
+  each run with their own provider context and report failures without
+  cancelling the Print. Export QUERY reads capabilities without opening an
+  encoder or rendering. The renderer and export 4.2 payload are unchanged.
+  Python retains the thumbnail data views but cannot use the encoder service.
+
 - `BRIDGE_DETECTOR` now requires `slic3r.bridge_detector` and both detector
   headers at 2.0. Orchestrator 5.0 takes an explicit parent call at creation;
   the detector keeps its provider context through destruction. Rebuild

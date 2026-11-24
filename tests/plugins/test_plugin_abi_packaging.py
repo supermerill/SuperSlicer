@@ -345,6 +345,10 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertEqual(catalog["python_symbols"]["BridgeDetectorCreateInput"], ["slic3r_bridge_detector.h"])
             self.assertNotIn("orchestrator_create_bridge_detector", catalog["c_functions"])
             self.assertFalse(any(name.startswith("bridge_detector_") for name in catalog["c_functions"]))
+            self.assertEqual(catalog["headers"]["slic3r_gcode_thumbnail.h"]["version"], [3, 0])
+            self.assertNotIn("steps/slic3r_step_gcode_thumbnail.h", catalog["headers"])
+            self.assertIn("RawGcodeThumbnailRenderer", catalog["python_symbols"])
+            self.assertNotIn("RawGcodeThumbnailEncoderInstance", catalog["python_symbols"])
             self.assertIn("slic3r_gcode_firmware.h", catalog["headers"])
             self.assertIn("steps/slic3r_step_gcode_firmware.h", catalog["headers"])
             for header, symbol, version in (("slic3r_fan_policy.h", "CFanPolicyContext", [2, 0]),

@@ -36,9 +36,10 @@ public:
                     Orchestrator::RunContext &run_context, std::atomic_bool *first_error = nullptr);
     // Bind a service to an explicit run and optional Print. A borrowed parent,
     // when supplied, must belong to the same run and outlive the child.
+    // A legacy parent is borrowed only to poll its cancellation callback.
     PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print *print, slicing_step_t step,
                     Orchestrator::RunContext &run_context, ServiceFailurePolicy failure_policy,
-                    const PluginExecution *parent = nullptr);
+                    const PluginExecution *parent = nullptr, const plugin_run_context *legacy_parent = nullptr);
 
     // Borrow a stable C handle for this execution, valid until it is destroyed.
     const plugin_call_context *handle() const noexcept;
@@ -92,6 +93,7 @@ private:
     const plugin_call_context m_handle{this};
     Orchestrator::RunContext &m_run_context;
     const PluginExecution *m_parent = nullptr;
+    const plugin_run_context *m_legacy_parent = nullptr;
     mutable std::atomic_bool m_failed {false};
     // Borrowed host state passed to the orchestrator callbacks; execution_error points at m_failed.
     // Set once a shared service failure must not be reported again by this binding.
@@ -117,8 +119,9 @@ public:
     // Bind an already selected provider and count one use, regardless of the number of operations.
     ServiceBinding(Orchestrator &host, Plugin &provider, Print *print,
                    Orchestrator::RunContext &run, ServiceFailurePolicy policy,
-                   const PluginExecution *parent = nullptr)
-        : m_table((provider.*Accessor)()), m_execution(host, provider, print, provider.get_step(), run, policy, parent)
+                   const PluginExecution *parent = nullptr, const plugin_run_context *legacy_parent = nullptr)
+        : m_table((provider.*Accessor)()),
+          m_execution(host, provider, print, provider.get_step(), run, policy, parent, legacy_parent)
     {
         assert(m_table != nullptr);
         provider.note_pipeline_run();

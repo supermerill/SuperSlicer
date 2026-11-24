@@ -151,12 +151,13 @@ GCodeTextEnvelope build_gcode_text_envelope(const OrchestratorView &orchestrator
                                              const Config &config,
                                              const raw_gcode_thumbnail_renderer *renderer,
                                              const std::vector<GCodeThumbnailRequest> &requests,
-                                             const raw_gcode_export_metadata *metadata)
+                                             const raw_gcode_export_metadata *metadata,
+                                             const plugin_run_context *parent)
 {
     const GCodeExportMetadataView metadata_view(metadata);
     std::array<std::string, 3> blocks;
     if (!requests.empty())
-        blocks = encode_gcode_thumbnails(orchestrator, print, config, renderer, requests);
+        blocks = encode_gcode_thumbnails(orchestrator, print, config, renderer, requests, parent);
 
     GCodeTextEnvelope envelope;
     envelope.header = blocks[RAW_GCODE_THUMBNAIL_FILE_PREFIX] + format_gcode_generated_by() +

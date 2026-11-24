@@ -196,7 +196,7 @@ void write_binary_gcode_file(const plugin_run_context &run_context,
     const std::vector<GCodeThumbnailRequest> requests = default_gcode_thumbnail_requests(config);
     const std::vector<GCodeThumbnailEncodedImage> images = requests.empty() ?
         std::vector<GCodeThumbnailEncodedImage>() :
-        encode_gcode_thumbnail_images(orchestrator, print, config, thumbnail_renderer.handle(), requests);
+        encode_gcode_thumbnail_images(orchestrator, print, config, thumbnail_renderer.handle(), requests, &run_context);
     populate_binary_metadata(binarizer, metadata);
     append_binary_thumbnails(binarizer, images);
 
@@ -371,7 +371,7 @@ void BinaryGCodeExporter::input_definitions(const Config &config,
     append_gcode_output_path_input_definition(format, config, definitions);
 }
 
-// Read settings from config and acquire the selected thumbnail session through the borrowed Print only when images are requested; return owned binary-file action information suitable for removable media on success, or an incompatibility diagnostic without rendering or writing, while acquisition failures propagate.
+// Check binary support and the selected encoder's advertised image capability without creating a session or rendering.
 GCodeExportQuery BinaryGCodeExporter::query_impl(const Print &print, const Config &config, std::string_view) const
 {
     GCodeExportQuery query;
@@ -381,8 +381,8 @@ GCodeExportQuery BinaryGCodeExporter::query_impl(const Print &print, const Confi
         return query;
     }
     if (!default_gcode_thumbnail_requests(config).empty()) {
-        const std::unique_ptr<GCodeThumbnailEncoder> encoder = acquire_gcode_thumbnail_image_encoder(
-            OrchestratorView(m_orchestrator), print, config, nullptr, std::string(), query.message);
+        const GCodeThumbnailEncoder encoder(OrchestratorView(m_orchestrator), print, config, nullptr);
+        query.message = gcode_thumbnail_image_incompatibility(encoder, config, {});
         if (!query.message.empty()) {
             query.status = RAW_GCODE_EXPORT_QUERY_INCOMPATIBLE;
             return query;

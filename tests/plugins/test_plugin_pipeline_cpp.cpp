@@ -8,6 +8,7 @@
 #include <tbb/global_control.h>
 
 #include "plugin_test_helpers.hpp"
+#include "scoped_plugin_rejection.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Steps/StepRunner.hpp"
 
@@ -249,9 +250,14 @@ TEST_CASE("C++ pipeline tables belong to individual instances", "[plugins][pipel
     CHECK(a.vt->setup_run == nullptr);
     CHECK(a.vt->run == nullptr);
     CHECK(a.vt->clear == nullptr);
-    // A service has no pipeline runner, so it still requires its legacy lifecycle.
-    Probe unwired(host.handle(), GCODE_THUMBNAIL);
-    CHECK_FALSE(host.register_plugin(unwired.c_instance()));
+    // A pipeline-only probe can register, but activation requires the encoder table.
+    static Probe unwired(host.handle(), GCODE_THUMBNAIL);
+    REQUIRE(host.register_plugin(unwired.c_instance()));
+    const Test::Plugins::ScopedPluginRejection rejection(host, "test.pipeline.cpp.unwired");
+    CHECK_FALSE(host.set_plugin_active("test.pipeline.cpp.unwired", true));
+    CHECK_FALSE(host.is_plugin_active("test.pipeline.cpp.unwired"));
+    CHECK_THAT(host.blocked_plugin_activations().at("test.pipeline.cpp.unwired"),
+               Catch::Contains("slic3r.gcode_thumbnail is required"));
 }
 
 // Dispatch the probe plugin once with a new Print context and once with an already registered one.
