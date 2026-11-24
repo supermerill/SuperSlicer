@@ -19,6 +19,7 @@
 #include "libslic3r/Api/host/GCodeReaderResultBuilder.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Plugins/GCode/Reader/BambuGCodeReaderItems.hpp"
@@ -47,7 +48,7 @@ Representative direct calls (branches are not a timeline):
 
     detect_gcode_reader()
         |-- orchestrator.get_active_plugins_for_step()
-        |-- orchestrator.execute_plugin()
+        |-- execute_reader() [bind a local call for each candidate]
         |-- invocation.confidence()
         |-- plugin->get_priority()
         `-- winner->get_priority()
@@ -58,11 +59,52 @@ Representative direct calls (branches are not a timeline):
     GCodeReaderService::read_for_viewer()
         |-- validated_reader_id()
         |-- initial_state()
-        |-- m_orchestrator.execute_plugin()
+        |-- execute_reader() [bind a local call for the selected Reader]
         `-- invocation.take_result()
 */
 
 namespace Slic3r {
+
+// Borrow the inputs for one operation; all provider storage expires before
+// returning. Preserve the caller's stop without promoting provider errors.
+static raw_plugin_execution_status execute_reader(Orchestrator &host, Plugin &plugin,
+    const plugin_call_context *parent_handle, const run_ctx_gcode_reader &input);
+
+static raw_plugin_execution_status execute_reader(Orchestrator &host, Plugin &plugin,
+    const plugin_call_context *parent_handle, const run_ctx_gcode_reader &input)
+{
+    Print *print = reinterpret_cast<Print *>(const_cast<print_handle *>(input.print));
+    const PluginExecution *parent = PluginExecution::from_handle(parent_handle);
+    if (parent_handle != nullptr && (parent == nullptr || !parent->belongs_to(host, print)))
+        return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
+    Orchestrator::RunContext *run = parent != nullptr ? &parent->run_context() :
+        (print != nullptr ? host.find_run_context(print) : nullptr);
+    std::optional<Orchestrator::RunContext> standalone;
+    if (run == nullptr)
+        run = &standalone.emplace();
+    ServiceBinding<raw_gcode_reader_interface, &Plugin::gcode_reader_interface>
+        binding(host, plugin, print, *run, ServiceFailurePolicy::Local, parent);
+    const PluginExecution &execution = binding.execution();
+    if (execution.stopped_externally())
+        return RAW_PLUGIN_EXECUTION_CANCELLED;
+    const raw_gcode_reader_interface &table = binding.table();
+    const auto operation = input.operation == RAW_GCODE_READER_OPERATION_PROBE ? table.probe : table.read;
+    try {
+        const int32_t success = operation(table.header.ctx, execution.handle(), &input);
+        if (execution.stopped_externally())
+            return RAW_PLUGIN_EXECUTION_CANCELLED;
+        return success == 1 && !execution.failed() ? RAW_PLUGIN_EXECUTION_SUCCESS : RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
+    } catch (const slic3r_api::PluginCancelled &) {
+        return RAW_PLUGIN_EXECUTION_CANCELLED;
+    } catch (const std::exception &error) {
+        if (!execution.stopped())
+            execution.report_error(error.what());
+    } catch (...) {
+        if (!execution.stopped())
+            execution.report_error("Unknown exception in G-code Reader callback.");
+    }
+    return execution.stopped_externally() ? RAW_PLUGIN_EXECUTION_CANCELLED : RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
+}
 
 slic3r_api::GCodeStateTracker read_gcode(
     Orchestrator &orchestrator,
@@ -406,7 +448,7 @@ std::string viewer_execution_error(raw_plugin_execution_status status,
 } // namespace
 
 std::string detect_gcode_reader(Orchestrator &orchestrator, Print *print,
-                                std::string_view prefix)
+                                std::string_view prefix, const plugin_call_context *parent)
 {
     const std::string_view bounded = prefix.substr(0, GCODE_READER_PROBE_PREFIX_SIZE);
     Plugin *winner = nullptr;
@@ -415,12 +457,12 @@ std::string detect_gcode_reader(Orchestrator &orchestrator, Print *print,
     for (Plugin *plugin : readers) {
         ProbeInvocation invocation(bounded, print);
         run_ctx_gcode_reader context = invocation.context();
-        raw_plugin_run_payload payload = {};
-        payload.data = &context;
         // Probes are independent candidates. Their diagnostics are retained,
         // but a provider failure must not cancel or suppress later probes.
-        if (orchestrator.execute_plugin(*plugin, print, &payload, 1, false) !=
-            RAW_PLUGIN_EXECUTION_SUCCESS)
+        const raw_plugin_execution_status status = execute_reader(orchestrator, *plugin, parent, context);
+        if (status == RAW_PLUGIN_EXECUTION_CANCELLED)
+            throw slic3r_api::PluginCancelled{};
+        if (status != RAW_PLUGIN_EXECUTION_SUCCESS)
             continue;
         uint32_t confidence = 0;
         try {
@@ -452,10 +494,10 @@ std::string detect_gcode_reader(Orchestrator &orchestrator, Print *print,
     return DEFAULT_GCODE_READER_PLUGIN_ID;
 }
 
-GCodeReaderService::GCodeReaderService(Orchestrator &orchestrator, Print *print)
-    : m_orchestrator(orchestrator), m_print(print),
+GCodeReaderService::GCodeReaderService(Orchestrator &orchestrator, Print *print, const plugin_call_context *parent)
+    : m_orchestrator(orchestrator), m_print(print), m_parent(parent),
       m_reader(reinterpret_cast<orchestrator_handle *>(&orchestrator),
-               reinterpret_cast<const print_handle *>(print))
+               reinterpret_cast<const print_handle *>(print), parent)
 {}
 
 slic3r_api::GCodeStateTracker GCodeReaderService::initial_state(
@@ -559,14 +601,15 @@ GCodeProcessorResult GCodeReaderService::read_for_viewer(
     ViewerReaderInvocation invocation(
         std::move(source), m_print, initial.state(), builder);
     run_ctx_gcode_reader context = invocation.context();
-    raw_plugin_run_payload payload = {&context};
     Plugin *plugin = m_orchestrator.get_plugin(id);
     if (plugin == nullptr || plugin->get_step() != GCODE_READER ||
         !m_orchestrator.is_plugin_active(plugin))
         throw std::runtime_error(
             "G-code reader plugin '" + id + "' is unavailable for viewer parsing.");
     const raw_plugin_execution_status status =
-        m_orchestrator.execute_plugin(*plugin, m_print, &payload, 1, false);
+        execute_reader(m_orchestrator, *plugin, m_parent, context);
+    if (status == RAW_PLUGIN_EXECUTION_CANCELLED)
+        throw std::runtime_error(viewer_execution_error(status, id));
     if (!invocation.error().empty())
         throw std::runtime_error(invocation.error());
     if (status != RAW_PLUGIN_EXECUTION_SUCCESS)
@@ -609,7 +652,7 @@ slic3r_api::GCodeStateTracker GCodeReaderService::read(
 
 std::string GCodeReaderService::detect(std::string_view prefix) const
 {
-    return detect_gcode_reader(m_orchestrator, m_print, prefix);
+    return detect_gcode_reader(m_orchestrator, m_print, prefix, m_parent);
 }
 
 std::string GCodeReaderService::validated_reader_id(std::string_view reader_plugin_id) const
@@ -618,3 +661,14 @@ std::string GCodeReaderService::validated_reader_id(std::string_view reader_plug
 }
 
 } // namespace Slic3r
+
+namespace slic3r_api {
+
+raw_plugin_execution_status GCodeReaderService::execute_read(orchestrator_handle *host,
+    const orchestrator_plugin_handle *provider, const plugin_call_context *parent, const run_ctx_gcode_reader &input)
+{
+    return Slic3r::execute_reader(*reinterpret_cast<Slic3r::Orchestrator *>(host),
+        *reinterpret_cast<Slic3r::Plugin *>(const_cast<orchestrator_plugin_handle *>(provider)), parent, input);
+}
+
+} // namespace slic3r_api

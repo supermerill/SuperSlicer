@@ -17,15 +17,10 @@ from .post_slicing import PostSlicingContext
 from .perimeter import PerimeterContext, PerimeterGenerationContextView, PerimeterNodeView
 from .perimeter_module import PerimeterModuleContext, PublishedPerimeterGenerationModule
 from .gcode_firmware import (
-    GCodeFirmwareContext,
-    GCodeFirmwareSession,
-    GCodeFirmwareView,
     GCodeScriptConfig,
     GCodeScriptContext,
     GCodeScriptProcessorView,
-    make_gcode_firmware_instance,
 )
-from slic3r_gcode_reader_service import GCodeReaderService
 from .gcode_thumbnail import (
     GCodeThumbnailEncodedImage,
     GCodeThumbnailImage,
@@ -70,14 +65,9 @@ __all__ = [
     "PerimeterNodeView",
     "PerimeterModuleContext",
     "PublishedPerimeterGenerationModule",
-    "GCodeFirmwareContext",
-    "GCodeFirmwareSession",
-    "GCodeFirmwareView",
     "GCodeScriptConfig",
     "GCodeScriptContext",
     "GCodeScriptProcessorView",
-    "GCodeReaderService",
-    "make_gcode_firmware_instance",
     "GCodeThumbnailEncodedImage",
     "GCodeThumbnailImage",
     "GCodeThumbnailRendererView",

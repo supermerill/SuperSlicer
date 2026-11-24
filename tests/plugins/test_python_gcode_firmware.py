@@ -86,8 +86,9 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         generated_path.write_text(generator.generate(), encoding="utf-8")
         sys.path.insert(0, cls.generated_directory.name)
         cls.generated = importlib.import_module("slic3r_api_generated")
-        cls.reader_service = importlib.import_module("slic3r_gcode_reader_service")
-        cls.firmware = importlib.import_module("steps.gcode_firmware")
+        cls.reader_service = importlib.import_module("gcode_reader_v3_fixture")
+        cls.firmware = importlib.import_module("gcode_firmware_v6_fixture")
+        cls.script_views = importlib.import_module("steps.gcode_firmware")
         cls.thumbnail = importlib.import_module("thumbnail_v2_fixture")
         cls.thumbnail_data = importlib.import_module("steps.gcode_thumbnail")
         cls.datatree = importlib.import_module("slic3r_datatree_views")
@@ -102,7 +103,8 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
 
     def test_reader_identity_and_custom_range_constants_are_generated(self):
         """Keep generated Python Reader identifiers aligned with the C API version."""
-        self.assertEqual(self.generated.SLIC3R_PLUGIN_API_GCODE_READER_MINOR, 3)
+        self.assertEqual(self.generated.SLIC3R_PLUGIN_API_GCODE_READER_MAJOR, 3)
+        self.assertEqual(self.generated.SLIC3R_PLUGIN_API_GCODE_READER_MINOR, 0)
         self.assertEqual(self.generated.RAW_GCODE_READER_MARKER_SEAM, 1)
         self.assertEqual(self.generated.RAW_GCODE_READER_MARKER_CUSTOM_GCODE, 4)
         self.assertNotIn("source", dict(self.generated.RawGcodeReaderEvent._fields_))
@@ -216,7 +218,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             ):
                 self_outer.assertEqual(payload_count, 1)
                 payload = ctypes.cast(
-                    payloads[0].data, ctypes.POINTER(generated.RunCtxGcodeReader)
+                    payloads[0].data, ctypes.POINTER(reader_payload)
                 ).contents
                 chunks = []
                 while True:
@@ -246,6 +248,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
                 return generated.RAW_PLUGIN_EXECUTION_SUCCESS
 
         self_outer = self
+        reader_payload = self.reader_service.RunCtxGcodeReader
         api = types.SimpleNamespace(orchestrator=ctypes.c_void_p(1), host=Host())
         service = self.firmware.GCodeReaderService(api)
         items = ((self.generated.RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 7.0),)
@@ -260,12 +263,12 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         self.assertFalse(hasattr(self.generated, "GCODE_READER_SERVICE_READ"))
         self.assertNotIn(
             "reader_service",
-            dict(self.generated.RunCtxGcodeFirmware._fields_),
+            dict(self.firmware.RunCtxGcodeFirmware._fields_),
         )
 
     def test_firmware_context_no_longer_carries_the_thumbnail_renderer(self):
         """Thumbnails are rendered by the exporter, so the firmware context has no renderer."""
-        self.assertNotIn("thumbnail_renderer", dict(self.generated.RunCtxGcodeFirmware._fields_))
+        self.assertNotIn("thumbnail_renderer", dict(self.firmware.RunCtxGcodeFirmware._fields_))
         self.assertFalse(hasattr(self.firmware.GCodeFirmwareContext, "thumbnail_renderer"))
 
     def test_reader_service_rejects_selection_and_completion_errors(self):
@@ -305,6 +308,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
 
     def test_reader_service_rejects_premature_and_duplicate_final_states(self):
         generated = self.generated
+        reader_payload = self.reader_service.RunCtxGcodeReader
         items = ((generated.RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 0.0),)
 
         class Host:
@@ -322,7 +326,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
                 self, _orchestrator, _plugin, _print, payloads, _payload_count
             ):
                 payload = ctypes.cast(
-                    payloads[0].data, ctypes.POINTER(generated.RunCtxGcodeReader)
+                    payloads[0].data, ctypes.POINTER(reader_payload)
                 ).contents
                 result = generated.RawGcodeReaderResult()
                 if self.mode == "premature":
@@ -846,7 +850,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             def __del__(self): destroyed.append(1)
 
         self_outer = self
-        payload = self.generated.RunCtxGcodeFirmware()
+        payload = self.firmware.RunCtxGcodeFirmware()
         payload.print = ctypes.c_void_p(21)
         common = self.generated.PluginRunContext()
         common.step = self.generated.GCODE_FIRMWARE
@@ -876,7 +880,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         payload = self.generated.RunCtxGenerateGcode()
         payload.print = ctypes.c_void_p(1)
         payload.plan = ctypes.c_void_p(2)
-        payload.firmware = ctypes.pointer(instance)
+        payload.firmware = ctypes.addressof(instance)
         payload.output_path = b"out.gcode"
 
         @self.generated.GCODE_PUBLISH_READER_SOURCE_PATH
@@ -891,7 +895,11 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             context = self.execution.GCodeContext.from_gcode_run_context(
                 self.api, ctypes.addressof(common)
             )
-            self.assertEqual(context.gcode_firmware().end_print(), "end print\n")
+            self.assertEqual(context.gcode_firmware_handle(), ctypes.addressof(instance))
+            self.assertFalse(hasattr(context, "gcode_firmware"))
+            self.assertEqual(self.firmware.GCodeFirmwareView(
+                self.api, ctypes.cast(context.gcode_firmware_handle(),
+                                      ctypes.POINTER(self.firmware.RawGcodeFirmwareInstance))).end_print(), "end print\n")
         finally:
             self.destroy_instance(instance)
 
@@ -915,7 +923,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             prepare_callback,
             process_callback,
         )
-        processor = self.firmware.GCodeScriptProcessorView(
+        processor = self.script_views.GCodeScriptProcessorView(
             self.api, ctypes.pointer(raw)
         )
         first = processor.prepare(self.generated.GCODE_SCRIPT_TYPE_START_GCODE)
@@ -944,10 +952,10 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             prepare_callback,
             process_callback,
         )
-        first_view = self.firmware.GCodeScriptProcessorView(
+        first_view = self.script_views.GCodeScriptProcessorView(
             self.api, ctypes.pointer(raw)
         )
-        second_view = self.firmware.GCodeScriptProcessorView(
+        second_view = self.script_views.GCodeScriptProcessorView(
             self.api, ctypes.pointer(raw)
         )
 
@@ -961,7 +969,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
     def test_invalid_instances_and_non_string_results_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             self.firmware.GCodeFirmwareView(
-                self.api, self.generated.RawGcodeFirmwareInstance()
+                self.api, self.firmware.RawGcodeFirmwareInstance()
             )
 
         session, _calls = self.complete_session()
@@ -980,7 +988,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
 
         fixture = ctypes.CDLL(str(fixture_path))
         fixture.python_gcode_firmware_native_probe_create.argtypes = [
-            ctypes.POINTER(self.generated.RawGcodeFirmwareInstance)
+            ctypes.POINTER(self.firmware.RawGcodeFirmwareInstance)
         ]
         fixture.python_gcode_firmware_native_probe_create.restype = ctypes.c_void_p
         fixture.python_gcode_firmware_native_probe_status.argtypes = [ctypes.c_void_p]

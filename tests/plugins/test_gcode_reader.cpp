@@ -16,15 +16,18 @@
 #include <vector>
 
 #include "plugin_test_helpers.hpp"
+#include "gcode_test_helpers.hpp"
 #include "perimeter_test_helpers.hpp"
 #include "test_data.hpp"
 
 #include "libslic3r/Api/host/GCodeReaderService.hpp"
 #include "libslic3r/Api/host/GCodeReaderResultBuilder.hpp"
+#include "libslic3r/Api/host/GCodeScriptProcessor.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_extrusions.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeReaderPlugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Plugins/Ordering/ObjectInstanceCatalog.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeStateTracker.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
@@ -103,7 +106,7 @@ private:
             return 0u;
         return prefix.find(";route-test") != std::string_view::npos ? 80u : 0u;
     }
-    void read_impl(const plugin_run_context &run_context,
+    void read_impl(slic3r_api::PluginCall run_context,
                    const run_ctx_gcode_reader &context,
                    slic3r_api::GCodeStateTracker &) const override
     {
@@ -138,9 +141,42 @@ private:
     // Never claim a G-code prefix.
     uint32_t probe_impl(std::string_view) const override { return 0u; }
     // Fail the read after it started.
-    void read_impl(const plugin_run_context &, const run_ctx_gcode_reader &, slic3r_api::GCodeStateTracker &) const override
+    void read_impl(slic3r_api::PluginCall, const run_ctx_gcode_reader &, slic3r_api::GCodeStateTracker &) const override
     {
         throw std::runtime_error("Deliberate Reader read failure.");
+    }
+};
+
+// Read the script's first chunk, then stop only its borrowed firmware parent.
+class ScriptStopTestReader final : public slic3r_api::GCodeReaderPluginBase
+{
+public:
+    static constexpr const char *id = "gcode.reader.test.script_stop";
+    // Borrow the process-wide host.
+    explicit ScriptStopTestReader(orchestrator_handle *host) : GCodeReaderPluginBase(host) {}
+    const PluginExecution *parent = nullptr;
+    mutable bool read_script = false;
+    mutable bool observed_stop = false;
+private:
+    // Name the provider selected explicitly by the script test.
+    const char *id_impl() const noexcept override { return id; }
+    // Display a descriptive name in the registry.
+    const char *name_impl() const noexcept override { return "Script stop Reader"; }
+    // This test Reader has no dependencies.
+    const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
+    // No dialect probe selects this provider.
+    int32_t priority_impl() const noexcept override { return 1000; }
+    // Consume the borrowed script chunk and check that the child sees the parent stop.
+    void read_impl(slic3r_api::PluginCall call, const run_ctx_gcode_reader &input,
+                   slic3r_api::GCodeStateTracker &) const override
+    {
+        std::string_view chunk;
+        read_script = next_chunk(call, input, chunk) && chunk == "G1 X12\n";
+        if (parent == nullptr)
+            throw std::logic_error("Missing script test parent.");
+        parent->report_error("test firmware stopped during script read");
+        observed_stop = call.cancelled();
+        call.throw_if_cancelled();
     }
 };
 
@@ -156,7 +192,7 @@ public:
     {}
 
 protected:
-    void process_G90_G91(const plugin_run_context &run_context,
+    void process_G90_G91(slic3r_api::PluginCall run_context,
                          const run_ctx_gcode_reader &context,
                          slic3r_api::GCodeStateTracker &state,
                          uint32_t number) const override
@@ -166,7 +202,7 @@ protected:
                       {{RAW_GCODE_READER_ITEM_SPEED_FACTOR, 0, double(number)}});
     }
 
-    void process_M220(const plugin_run_context &run_context,
+    void process_M220(slic3r_api::PluginCall run_context,
                       const run_ctx_gcode_reader &context,
                       slic3r_api::GCodeStateTracker &state,
                       const slic3r_api::GCodeGeneration::GCodeLineParser::GCodeLine &line) const override
@@ -200,7 +236,7 @@ public:
     {}
 
 protected:
-    void process_G10(const plugin_run_context &run_context,
+    void process_G10(slic3r_api::PluginCall run_context,
                      const run_ctx_gcode_reader &context,
                      slic3r_api::GCodeStateTracker &state,
                      RepRapGCodeReaderState &,
@@ -233,7 +269,7 @@ public:
 
 protected:
     bool consume_numeric_command(
-        const plugin_run_context &run_context,
+        slic3r_api::PluginCall run_context,
         const run_ctx_gcode_reader &context,
         slic3r_api::GCodeStateTracker &state,
         const slic3r_api::GCodeGeneration::GCodeLineParser::GCodeLine &line,
@@ -249,7 +285,7 @@ protected:
         return true;
     }
 
-    void process_M204(const plugin_run_context &run_context,
+    void process_M204(slic3r_api::PluginCall run_context,
                       const run_ctx_gcode_reader &context,
                       slic3r_api::GCodeStateTracker &state,
                       const slic3r_api::GCodeGeneration::GCodeLineParser::GCodeLine &) const override
@@ -259,7 +295,7 @@ protected:
                       {{RAW_GCODE_READER_ITEM_ACCELERATION, 0, 204.0}});
     }
 
-    void process_M700(const plugin_run_context &run_context,
+    void process_M700(slic3r_api::PluginCall run_context,
                       const run_ctx_gcode_reader &context,
                       slic3r_api::GCodeStateTracker &state) const
     {
@@ -290,7 +326,7 @@ public:
 
 protected:
     bool consume_text_command(
-        const plugin_run_context &run_context,
+        slic3r_api::PluginCall run_context,
         const run_ctx_gcode_reader &context,
         slic3r_api::GCodeStateTracker &state,
         const slic3r_api::GCodeGeneration::GCodeLineParser::GCodeLine &line) const override
@@ -304,7 +340,7 @@ protected:
         return true;
     }
 
-    void process_PAUSE(const plugin_run_context &run_context,
+    void process_PAUSE(slic3r_api::PluginCall run_context,
                        const run_ctx_gcode_reader &context,
                        slic3r_api::GCodeStateTracker &state) const override
     {
@@ -313,7 +349,7 @@ protected:
             RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT);
     }
 
-    void process_M204(const plugin_run_context &run_context,
+    void process_M204(slic3r_api::PluginCall run_context,
                       const run_ctx_gcode_reader &context,
                       slic3r_api::GCodeStateTracker &state,
                       const slic3r_api::GCodeGeneration::GCodeLineParser::GCodeLine &) const override
@@ -323,7 +359,7 @@ protected:
                       {{RAW_GCODE_READER_ITEM_EXTRUSION_FACTOR, 0, 204.0}});
     }
 
-    void process_TEST_EXTENSION(const plugin_run_context &run_context,
+    void process_TEST_EXTENSION(slic3r_api::PluginCall run_context,
                                 const run_ctx_gcode_reader &context,
                                 slic3r_api::GCodeStateTracker &state) const
     {
@@ -357,6 +393,8 @@ struct ReaderProbe
     size_t next_chunk = 0;
     size_t cancel_after_chunks = 0;
     size_t cancel_after_events = 0;
+    Orchestrator::RunContext *run = nullptr;
+    bool cancel_before_read = false;
     std::vector<ObservedEvent> observed;
     std::optional<slic3r_api::GCodeStateTracker> final_state;
 };
@@ -408,7 +446,7 @@ void supply_chunk(void *context,
         chunk->byte_count = static_cast<uint64_t>(bytes.size());
         if (probe->cancel_after_chunks != 0 &&
             probe->next_chunk == probe->cancel_after_chunks)
-            Orchestrator::instance().request_plugin_cancel();
+            probe->run->request_plugin_cancel();
     }
     result->status = RAW_GCODE_READER_STATUS_SUCCESS;
 }
@@ -436,7 +474,7 @@ void collect_event(void *context,
     probe->observed.push_back({event->kind, line_number, std::move(items), marker, diagnostic});
     if (probe->cancel_after_events != 0 &&
         probe->observed.size() == probe->cancel_after_events)
-        Orchestrator::instance().request_plugin_cancel();
+        probe->run->request_plugin_cancel();
     result->status = RAW_GCODE_READER_STATUS_SUCCESS;
 }
 
@@ -472,8 +510,18 @@ raw_plugin_execution_status execute_reader(
     context.get_next_chunk = supply_chunk;
     context.emit_event = collect_event;
     context.emit_final_state = collect_final_state;
-    raw_plugin_run_payload payload = {&context};
-    return orchestrator.execute_plugin(*plugin, print, &payload, 1);
+    Orchestrator::RunContext run;
+    if (probe.cancel_before_read)
+        run.request_plugin_cancel();
+    probe.run = &run;
+    ServiceBinding<raw_gcode_reader_interface, &Plugin::gcode_reader_interface>
+        binding(orchestrator, *plugin, print, run, ServiceFailurePolicy::Local);
+    const raw_gcode_reader_interface &table = binding.table();
+    const int32_t success = table.read(table.header.ctx, binding.execution().handle(), &context);
+    probe.run = nullptr;
+    if (binding.execution().stopped_externally())
+        return RAW_PLUGIN_EXECUTION_CANCELLED;
+    return success == 1 ? RAW_PLUGIN_EXECUTION_SUCCESS : RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
 }
 
 uint32_t bambu_reader_state_id()
@@ -2260,7 +2308,15 @@ TEST_CASE("G-code reader detection uses confidence priority and stable identifie
     GCodeReaderService service(orchestrator, nullptr);
     CHECK(service.detect(";route-test\nG1 X1\n") == "gcode.reader.test.a");
     // One broken probe must not prevent a healthy provider from winning.
+    orchestrator.consume_plugin_messages();
     CHECK(service.detect(";probe-failure\n;route-test\n") == "gcode.reader.test.a");
+    CHECK_FALSE(orchestrator.is_plugin_cancelled());
+    const std::vector<Orchestrator::PluginMessage> messages = orchestrator.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().plugin_id == "gcode.reader.test.failing_probe");
+    CHECK(messages.front().step == GCODE_READER);
+    CHECK(messages.front().message == "Deliberate Reader probe failure.");
+    CHECK(service.detect(";unknown dialect\n") == DEFAULT_GCODE_READER_PLUGIN_ID);
 }
 
 TEST_CASE("G-code reader detection never exposes more than 256 KiB to probes",
@@ -2271,6 +2327,118 @@ TEST_CASE("G-code reader detection never exposes more than 256 KiB to probes",
     text += ";klipper\n";
     CHECK(detect_gcode_reader(Orchestrator::instance(), nullptr, text) ==
           DEFAULT_GCODE_READER_PLUGIN_ID);
+}
+
+// A child Reader borrows the explicit parent, not an ambient or global stop.
+TEST_CASE("A standalone Reader observes cancellation from its explicit parent",
+          "[plugins][gcode][reader][cancellation][plugin-call-context]")
+{
+    ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *reader = host.get_plugin(DEFAULT_GCODE_READER_PLUGIN_ID);
+    REQUIRE(reader != nullptr);
+    Orchestrator::RunContext run;
+    PluginExecution parent(host, *reader, nullptr, GCODE_READER, run, ServiceFailurePolicy::Local);
+    const GCodeReaderService service(host, nullptr, parent.handle());
+    const slic3r_api::GCodeStateTracker initial = service.initial_state(DEFAULT_GCODE_READER_PLUGIN_ID);
+    const slic3r_api::GCodeReaderService consumer(host.handle(), nullptr, parent.handle());
+    bool supplied = false;
+    run.request_plugin_cancel();
+    host.consume_plugin_messages();
+    CHECK_THROWS_AS(consumer.read(DEFAULT_GCODE_READER_PLUGIN_ID, initial.state(), [&]() -> std::string_view {
+        supplied = true;
+        return {};
+    }), slic3r_api::PluginCancelled);
+    CHECK_FALSE(supplied);
+    CHECK_FALSE(parent.failed());
+    CHECK(host.consume_plugin_messages().empty());
+}
+
+// Stop only the explicit parent; a simultaneous source error must not hide that stop.
+TEST_CASE("Reader facades prioritize a parent stop over a source error",
+          "[plugins][gcode][reader][cancellation][plugin-call-context]")
+{
+    ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *reader = host.get_plugin(DEFAULT_GCODE_READER_PLUGIN_ID);
+    REQUIRE(reader != nullptr);
+    Orchestrator::RunContext run;
+    PluginExecution parent(host, *reader, nullptr, GCODE_READER, run, ServiceFailurePolicy::Local);
+    GCodeReaderService service(host, nullptr, parent.handle());
+    const auto initial = service.initial_state(DEFAULT_GCODE_READER_PLUGIN_ID);
+    const bool viewer = GENERATE(false, true);
+    const bool stop_in_source = GENERATE(false, true);
+    unsigned source_calls = 0;
+    host.consume_plugin_messages();
+    if (!stop_in_source)
+        parent.report_error("test Reader parent stop");
+    GCodeReaderChunkSource source = [&]() -> std::string_view {
+        ++source_calls;
+        parent.report_error("test Reader parent stop");
+        throw std::runtime_error("test Reader source error");
+    };
+    if (viewer)
+        CHECK_THROWS_WITH(service.read_for_viewer(DEFAULT_GCODE_READER_PLUGIN_ID, source),
+                          Catch::Contains("was cancelled"));
+    else
+        CHECK_THROWS_AS(service.read(DEFAULT_GCODE_READER_PLUGIN_ID, initial.state(), source),
+                        slic3r_api::PluginCancelled);
+    CHECK(source_calls == (stop_in_source ? 1 : 0));
+    CHECK(parent.failed());
+    CHECK_FALSE(run.plugin_cancel_requested());
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().message == "test Reader parent stop");
+}
+
+// Pass the firmware call to script rereading and never return the cancelled text.
+TEST_CASE("Firmware script replay observes its parent stop during the Reader call",
+          "[plugins][gcode][reader][firmware][cancellation]")
+{
+    ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static ScriptStopTestReader reader(host.handle());
+    if (host.get_plugin(ScriptStopTestReader::id) == nullptr)
+        REQUIRE(host.register_plugin(reader.c_instance()));
+    REQUIRE(host.set_plugin_active(ScriptStopTestReader::id, true));
+    Print print;
+    Test::GCode::configure_standard_firmware(print);
+    print.mutable_printing_plan().groups.emplace_back().layers.emplace_back().tool_groups.emplace_back().extruder_id = 0;
+    Plugin *provider = host.get_plugin("gcode.firmware.marlin2");
+    REQUIRE(provider != nullptr);
+    Orchestrator::RunContext run;
+    PluginExecution parent(host, *provider, &print, GCODE_FIRMWARE, run, ServiceFailurePolicy::Local);
+    GCodeScriptProcessor processor(print, host);
+    class Firmware final : public slic3r_api::GCodeGeneration::DefaultGCodeFirmwareSession {
+    public:
+        using DefaultGCodeFirmwareSession::DefaultGCodeFirmwareSession;
+        // Reread only through this test's provider.
+        std::string reader_plugin_id() const override { return ScriptStopTestReader::id; }
+    };
+    const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
+    Firmware firmware{slic3r_api::GCodeGeneration::GCodeScriptProcessorView(processor.c_processor()),
+                      parent.execution_storage()};
+    firmware.setup(print_view.config());
+    firmware.set_gcode_reader_context(host.handle(), print_view.handle(), parent.handle());
+    ExtrusionNop script;
+    slic3r_api::MutableExtrusionEntity script_view(reinterpret_cast<extrusion_entity_handle *>(&script));
+    script_view.script_gcode("G1 X12", GCODE_SCRIPT_TYPE_EXTRUSION_CUSTOM);
+    host.consume_plugin_messages();
+    reader.read_script = reader.observed_stop = false;
+    reader.parent = &parent;
+    std::string output;
+    CHECK_THROWS_AS(output = firmware.write_event(slic3r_api::ExtrusionEntity(
+                        reinterpret_cast<const extrusion_entity_handle *>(&script))),
+                    slic3r_api::PluginCancelled);
+    reader.parent = nullptr;
+    CHECK(host.set_plugin_active(ScriptStopTestReader::id, false));
+    CHECK(reader.read_script);
+    CHECK(reader.observed_stop);
+    CHECK(output.empty());
+    CHECK_FALSE(run.plugin_cancel_requested());
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().plugin_id == provider->get_id());
 }
 
 TEST_CASE("G-code reader detection rejects an unavailable default fallback",
@@ -4295,10 +4463,8 @@ TEST_CASE("G-code reader uses common plugin cancellation before reading",
     ReaderProbe probe;
     probe.chunks = {"G1 X1\n"};
 
-    Orchestrator &orchestrator = Orchestrator::instance();
-    orchestrator.request_plugin_cancel();
+    probe.cancel_before_read = true;
     const raw_plugin_execution_status status = execute_default_reader(probe, initial);
-    orchestrator.reset_plugin_cancel();
 
     CHECK(status == RAW_PLUGIN_EXECUTION_CANCELLED);
     CHECK(probe.next_chunk == 0);
@@ -4315,10 +4481,7 @@ TEST_CASE("G-code reader uses common plugin cancellation between chunks",
     probe.chunks = {"G91\n", "G1 X2\n"};
     probe.cancel_after_chunks = 1;
 
-    Orchestrator &orchestrator = Orchestrator::instance();
-    orchestrator.reset_plugin_cancel();
     const raw_plugin_execution_status status = execute_default_reader(probe, initial);
-    orchestrator.reset_plugin_cancel();
 
     CHECK(status == RAW_PLUGIN_EXECUTION_CANCELLED);
     CHECK(probe.next_chunk == 1);
@@ -4340,10 +4503,7 @@ TEST_CASE("G-code reader checks cancellation within one borrowed chunk",
     probe.chunks = {source};
     probe.cancel_after_events = 1;
 
-    Orchestrator &orchestrator = Orchestrator::instance();
-    orchestrator.reset_plugin_cancel();
     const raw_plugin_execution_status status = execute_default_reader(probe, initial);
-    orchestrator.reset_plugin_cancel();
 
     CHECK(status == RAW_PLUGIN_EXECUTION_CANCELLED);
     CHECK(probe.next_chunk == 1);

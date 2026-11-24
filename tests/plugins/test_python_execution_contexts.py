@@ -161,7 +161,8 @@ class PythonExecutionContextTests(unittest.TestCase):
         self.assertTrue(keepalive)
 
     def test_plan_and_gcode_contexts_copy_only_the_output_path(self):
-        firmware = self.generated.RawGcodeFirmwareInstance()
+        """Borrow the plan and opaque firmware address while copying the output path."""
+        firmware = ctypes.c_byte()
         published = []
 
         @self.generated.GCODE_PUBLISH_READER_SOURCE_PATH
@@ -170,7 +171,7 @@ class PythonExecutionContextTests(unittest.TestCase):
             return 1
 
         payload = self.generated.RunCtxGenerateGcode(
-            ctypes.c_void_p(21), ctypes.c_void_p(22), ctypes.pointer(firmware),
+            ctypes.c_void_p(21), ctypes.c_void_p(22), ctypes.addressof(firmware),
             b"out/test.gcode", ctypes.c_void_p(23), publish,
         )
         common, keepalive = self.make_common(self.generated.STEP_GCODE, payload)

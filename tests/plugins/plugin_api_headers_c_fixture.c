@@ -43,6 +43,9 @@
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_bridge_detector.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_firmware.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
@@ -103,6 +106,25 @@ _Static_assert(_Generic(((raw_gcode_thumbnail_interface *)0)->create,
     void (*)(const plugin_call_context *, void *, const raw_gcode_thumbnail_render_request *, raw_gcode_thumbnail_encoded_image_result *): 1, default: 0) &&
     _Generic(((raw_gcode_thumbnail_encoder_vtable *)0)->destroy,
     void (*)(const plugin_call_context *, void *): 1, default: 0), "All encoder operations carry the provider call");
+_Static_assert(SLIC3R_PLUGIN_API_GCODE_FIRMWARE_MAJOR == 7 &&
+               SLIC3R_PLUGIN_API_STEP_GCODE_FIRMWARE_MAJOR == 7 &&
+               SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR == 7 &&
+               SLIC3R_PLUGIN_API_GCODE_READER_MAJOR == 3 &&
+               SLIC3R_PLUGIN_API_STEP_GCODE_READER_MAJOR == 4 &&
+               offsetof(raw_gcode_firmware_interface, header) == 0 &&
+               offsetof(raw_gcode_reader_interface, header) == 0,
+               "Firmware, Reader and writer use the typed service ABI");
+_Static_assert(_Generic(((raw_gcode_firmware_interface *)0)->create,
+    void *(*)(void *, const plugin_call_context *, const print_handle *, const raw_gcode_script_processor *): 1, default: 0) &&
+    _Generic(((raw_gcode_firmware_vtable *)0)->destroy,
+    void (*)(const plugin_call_context *, void *): 1, default: 0) &&
+    _Generic(((raw_gcode_firmware_vtable *)0)->write_event,
+    void (*)(const plugin_call_context *, void *, const extrusion_entity_handle *, raw_gcode_firmware_result *): 1, default: 0) &&
+    _Generic(((raw_gcode_reader_interface *)0)->read,
+    int32_t (*)(void *, const plugin_call_context *, const run_ctx_gcode_reader *): 1, default: 0) &&
+    _Generic(((raw_gcode_reader_interface *)0)->probe,
+    int32_t (*)(void *, const plugin_call_context *, const run_ctx_gcode_reader *): 1, default: 0),
+    "Firmware and Reader operations receive the provider call");
 _Static_assert(_Generic(((raw_seam_placer_interface *)0)->create,
                int32_t (*)(void *, const plugin_call_context *, printing_plan_handle *,
                            const print_region_handle *const *, uint32_t, void **): 1, default: 0) &&

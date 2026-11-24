@@ -27,6 +27,8 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_firmware.h"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/DefaultGCodeFirmwareSession.hpp"
@@ -458,10 +460,17 @@ TEST_CASE("STEP_GCODE default writer rejects an invalid plan without publishing 
 TEST_CASE("Firmware C++ adapter validates tables and destroys its session once",
           "[plugins][gcode][firmware]")
 {
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *provider = host.get_plugin("gcode.firmware.marlin2");
+    REQUIRE(provider != nullptr);
+    Orchestrator::RunContext run;
+    PluginExecution execution(host, *provider, nullptr, GCODE_FIRMWARE, run, ServiceFailurePolicy::Local);
     FirmwareRecorder recorder;
     {
         FirmwareInstanceOwner owner(slic3r_api::make_gcode_firmware_instance(
-            std::unique_ptr<slic3r_api::GCodeFirmwareSession>(new RecordingFirmwareSession(recorder))));
+            std::make_unique<RecordingFirmwareSession>(recorder), execution.handle()));
+        CHECK(owner.instance().call == execution.handle());
         CHECK_NOTHROW(slic3r_api::GCodeFirmwareView(&owner.instance()));
 
         raw_gcode_firmware_instance truncated_instance = owner.instance();
@@ -489,7 +498,7 @@ TEST_CASE("PrintingPlan file writer serializes populated scope events inside the
 
     FirmwareRecorder recorder;
     FirmwareInstanceOwner firmware(slic3r_api::make_gcode_firmware_instance(
-        std::unique_ptr<slic3r_api::GCodeFirmwareSession>(new RecordingFirmwareSession(recorder))));
+        std::make_unique<RecordingFirmwareSession>(recorder), nullptr));
     Print print;
     PrintingPlan &plan = print.mutable_printing_plan();
     plan.groups.emplace_back();
@@ -554,7 +563,7 @@ TEST_CASE("PrintingPlan file writer serializes every firmware boundary in order"
 
     FirmwareRecorder recorder;
     FirmwareInstanceOwner firmware(slic3r_api::make_gcode_firmware_instance(
-        std::unique_ptr<slic3r_api::GCodeFirmwareSession>(new RecordingFirmwareSession(recorder))));
+        std::make_unique<RecordingFirmwareSession>(recorder), nullptr));
     Print print;
     PrintingPlan &plan = print.mutable_printing_plan();
     plan.groups.emplace_back();
@@ -915,7 +924,7 @@ TEST_CASE("PrintingPlan file writer reports each extrusion percentage once",
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     FirmwareRecorder recorder;
     FirmwareInstanceOwner firmware(slic3r_api::make_gcode_firmware_instance(
-        std::make_unique<RecordingFirmwareSession>(recorder)));
+        std::make_unique<RecordingFirmwareSession>(recorder), nullptr));
 
     std::vector<PrintBase::SlicingStatus> updates;
     Print print;
@@ -960,7 +969,7 @@ TEST_CASE("Firmware exceptions prevent final output publication", "[plugins][gco
     FirmwareRecorder recorder;
     recorder.throw_on_extrusion = true;
     FirmwareInstanceOwner firmware(slic3r_api::make_gcode_firmware_instance(
-        std::unique_ptr<slic3r_api::GCodeFirmwareSession>(new RecordingFirmwareSession(recorder))));
+        std::make_unique<RecordingFirmwareSession>(recorder), nullptr));
     Print print;
     PrintingPlan &plan = print.mutable_printing_plan();
     plan.groups.emplace_back();
@@ -1092,6 +1101,20 @@ StepGcodeModifierState g_step_gcode_modifier;
 
 // Text appended by the modifier: an absolute movement the Reader turns into a move.
 const char *const k_step_gcode_modifier_line = "G1 X10 Y10 F1000\n";
+
+// Wrap the built-in firmware table to report a failure after freeing its session.
+struct FirmwareDestroyProbe {
+    static constexpr const char *id = "test.firmware.destroy";
+    raw_gcode_firmware_interface table;
+    gcode_firmware_destroy_fn destroy_original;
+    unsigned calls = 0;
+    bool storage_live = false;
+    raw_plugin_descriptor descriptor{sizeof(raw_plugin_descriptor), GCODE_FIRMWARE, id, id,
+        "", "gcode_firmware_plugin", 0, RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY, {}, 0, 0, nullptr, nullptr};
+};
+
+// Register a process-lifetime wrapper whose operation table still uses the native implementation.
+FirmwareDestroyProbe &register_firmware_destroy_probe(Orchestrator &host);
 
 // Observe a successful pipeline session after the legacy modifier has run.
 class PipelineGcodeProbe final :
@@ -1275,7 +1298,71 @@ std::string export_gcode_error(Print &print, const boost::filesystem::path &path
     return std::string();
 }
 
+FirmwareDestroyProbe &register_firmware_destroy_probe(Orchestrator &host)
+{
+    const Plugin *native = host.get_plugin("gcode.firmware.marlin2");
+    REQUIRE(native != nullptr);
+    REQUIRE(native->gcode_firmware_interface() != nullptr);
+    static FirmwareDestroyProbe probe{*native->gcode_firmware_interface(),
+                                       native->gcode_firmware_interface()->operations.destroy};
+    static const plugin_vtable callbacks{
+        sizeof(plugin_vtable), {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        [](void *ctx) -> const raw_plugin_descriptor * { return &static_cast<FirmwareDestroyProbe *>(ctx)->descriptor; },
+        [](void *, storage_handle *) -> int32_t { return PLUGIN_ERROR_OK; },
+        [](void *ctx, const char *id) -> const raw_interface_header * {
+            return std::string_view(id) == SLIC3R_GCODE_FIRMWARE_INTERFACE_ID ?
+                &static_cast<FirmwareDestroyProbe *>(ctx)->table.header : nullptr;
+        },
+        nullptr, nullptr, nullptr, nullptr};
+    probe.table.operations.destroy = [](const plugin_call_context *call, void *session) {
+        ++probe.calls;
+        probe.storage_live = plugin_call_execution_storage(call) != nullptr;
+        probe.destroy_original(call, session);
+        plugin_call_report_error(call, "test firmware destruction failed");
+    };
+    if (host.get_plugin(FirmwareDestroyProbe::id) == nullptr)
+        REQUIRE(host.register_plugin({&probe, &callbacks}));
+    return probe;
+}
+
 } // namespace
+
+// A destroy failure prevents STEP_GCODE from succeeding, but must not replace an earlier diagnostic.
+TEST_CASE("Firmware destruction is checked before STEP_GCODE succeeds", "[plugins][gcode][firmware][default-writer]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    FirmwareDestroyProbe &probe = register_firmware_destroy_probe(host);
+    const ScopedPluginActivation firmware(host, FirmwareDestroyProbe::id);
+    register_step_gcode_modifier();
+    const bool writer_failure = GENERATE(false, true);
+    const ScopedPluginActivation modifier(host, g_step_gcode_modifier.id);
+    g_step_gcode_modifier.mode = writer_failure ? StepGcodeModifierMode::AppendThenError : StepGcodeModifierMode::Append;
+    Print print;
+    prepare_pending_step_gcode_print(print);
+    const_cast<DynamicPrintConfig &>(print.full_print_config()).set_key_value(
+        "gcode_firmware_plugin", new ConfigOptionString(FirmwareDestroyProbe::id));
+    std::vector<std::string> ids;
+    for (const Plugin *plugin : Steps::selected_or_active_plugins_for_step(host, STEP_GCODE, &print.full_print_config()))
+        ids.push_back(plugin->get_id());
+    print.set_running_step(STEP_GCODE);
+    print.pipeline_progress().initialize({{STEP_GCODE, ids}});
+    print.pipeline_progress().begin_step(STEP_GCODE, "G-code generation");
+    print.print_statistics().total_toolchanges = -1;
+    const boost::filesystem::path path = temporary_gcode_path();
+    remove_output_pair(path);
+    host.consume_plugin_messages();
+    const unsigned before = probe.calls;
+    CHECK_THROWS_WITH(Test::Plugins::run_print_step(Steps::StepGenerateGcode::run_step, host, print, path.string()),
+        Catch::Contains(writer_failure ? g_step_gcode_modifier.id : "G-code firmware failed while destroying its session"));
+    CHECK(probe.calls == before + 1);
+    CHECK(probe.storage_live);
+    CHECK(print.print_statistics().total_toolchanges == -1);
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages[0].message == (writer_failure ? "test modifier failure" : "test firmware destruction failed"));
+    remove_output_pair(path);
+}
 
 // Exercise writer -> legacy modifier -> pipeline probe with active progress.
 TEST_CASE("STEP_GCODE completes interleaved pipeline and legacy plugins",

@@ -157,7 +157,7 @@ uint32_t RepRapGCodeReader::probe_impl(std::string_view prefix) const
 }
 
 bool RepRapGCodeReader::consume_text_command(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -172,7 +172,7 @@ bool RepRapGCodeReader::consume_text_command(
 }
 
 bool RepRapGCodeReader::consume_numeric_command(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,
@@ -225,7 +225,7 @@ bool RepRapGCodeReader::consume_numeric_command(
 }
 
 void RepRapGCodeReader::process_G10(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     RepRapGCodeReaderState &private_state,
@@ -272,7 +272,7 @@ void RepRapGCodeReader::process_G10(
 }
 
 void RepRapGCodeReader::process_G11(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     RepRapGCodeReaderState &private_state) const
@@ -288,7 +288,7 @@ void RepRapGCodeReader::process_G11(
 }
 
 void RepRapGCodeReader::process_M116(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -315,7 +315,7 @@ void RepRapGCodeReader::process_M116(
 }
 
 void RepRapGCodeReader::process_M106_M107(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,
@@ -361,7 +361,7 @@ void RepRapGCodeReader::process_M106_M107(
 }
 
 void RepRapGCodeReader::process_M201(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     RepRapGCodeReaderState &private_state,
@@ -376,7 +376,7 @@ void RepRapGCodeReader::process_M201(
 }
 
 void RepRapGCodeReader::process_M203(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     RepRapGCodeReaderState &private_state,
@@ -396,7 +396,7 @@ void RepRapGCodeReader::process_M203(
 }
 
 void RepRapGCodeReader::process_M204(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     RepRapGCodeReaderState &private_state,
@@ -431,7 +431,7 @@ void RepRapGCodeReader::process_M204(
 }
 
 void RepRapGCodeReader::process_M205(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     RepRapGCodeReaderState &private_state,
@@ -446,7 +446,7 @@ void RepRapGCodeReader::process_M205(
 }
 
 void RepRapGCodeReader::process_M563(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     RepRapGCodeReaderState &private_state,
@@ -480,7 +480,7 @@ void RepRapGCodeReader::process_M563(
 }
 
 void RepRapGCodeReader::process_M566(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     RepRapGCodeReaderState &private_state,
@@ -495,7 +495,7 @@ void RepRapGCodeReader::process_M566(
 }
 
 void RepRapGCodeReader::process_M568(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     RepRapGCodeReaderState &private_state,
@@ -525,7 +525,7 @@ void RepRapGCodeReader::process_M568(
 }
 
 void RepRapGCodeReader::process_M572(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     RepRapGCodeReaderState &private_state,
@@ -543,7 +543,7 @@ void RepRapGCodeReader::process_M572(
 }
 
 void RepRapGCodeReader::process_T_minus_1(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state) const
 {

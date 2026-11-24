@@ -754,7 +754,7 @@ TEST_CASE("Direct activation rejects invalid service tables and valid runner tab
     static LegacyProbe unmigrated("test.pipeline.unmigrated");
     static LegacyProbe cleanup("test.pipeline.clear");
     static const bool registered = [&host] {
-        unmigrated.data.step = GCODE_READER;
+        unmigrated.data.step = WIPE_TOWER_WIPE;
         unmigrated.pipeline.finalize = nullptr;
         plugin_vtable table = legacy_table;
         table.get_interface = legacy_interface;
@@ -1022,7 +1022,7 @@ TEST_CASE("Unmigrated services cannot register a pipeline-only table", "[plugins
     table.setup = nullptr;
     table.setup_run = nullptr;
     table.run = nullptr;
-    for (const slicing_step_t step : {GCODE_FIRMWARE, GCODE_READER, WIPE_TOWER_WIPE}) {
+    for (const slicing_step_t step : {WIPE_TOWER_WIPE}) {
         CAPTURE(step);
         provider.data.step = step;
         CHECK_THROWS_WITH(Plugin({&provider, &table}, "", ""), Catch::Contains("no supported execution path"));

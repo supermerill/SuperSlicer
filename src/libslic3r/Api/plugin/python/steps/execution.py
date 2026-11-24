@@ -7,7 +7,7 @@
 
 Each class validates both the step id and the payload before exposing borrowed
 host objects. Data-tree and printing-plan handles are wrapped in their normal
-Python views. A firmware handle stays an integer because that service still has
+Python views. A firmware handle stays an integer because that service has
 no generic Python ownership model.
 
 All returned handles are borrowed and valid only during the current
@@ -507,7 +507,7 @@ class LayerExtrusionEditContext(_PrintingPlanContext):
 
 @abi_requires_headers("steps/slic3r_step_gcode.h")
 class GCodeContext(_PrintingPlanContext):
-    """Final output context with a borrowed validated firmware service."""
+    """Final output data with a borrowed opaque firmware handle."""
 
     @classmethod
     def from_gcode_run_context(cls, api, address: int):
@@ -530,17 +530,9 @@ class GCodeContext(_PrintingPlanContext):
         return PrintingPlan(self.api, self.payload.plan)
 
     def gcode_firmware_handle(self) -> int:
-        """Return a borrowed firmware instance; invoke it only through its service adapter."""
+        """Return the borrowed, non-callable firmware handle."""
         return _address(self.payload.firmware)
 
-    @abi_requires_headers("slic3r_gcode_firmware.h")
-    def gcode_firmware(self):
-        """Borrow the host-owned firmware instance for this G-code run only."""
-        if not self.payload.firmware:
-            raise ValueError("the G-code context has no firmware instance")
-        from .gcode_firmware import GCodeFirmwareView
-
-        return GCodeFirmwareView(self.api, self.payload.firmware)
 
     def gcode_output_path(self) -> str:
         """Copy the borrowed UTF-8 output path into an independently owned Python string."""

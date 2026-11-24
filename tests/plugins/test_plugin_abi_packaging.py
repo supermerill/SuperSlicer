@@ -349,8 +349,11 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertNotIn("steps/slic3r_step_gcode_thumbnail.h", catalog["headers"])
             self.assertIn("RawGcodeThumbnailRenderer", catalog["python_symbols"])
             self.assertNotIn("RawGcodeThumbnailEncoderInstance", catalog["python_symbols"])
-            self.assertIn("slic3r_gcode_firmware.h", catalog["headers"])
-            self.assertIn("steps/slic3r_step_gcode_firmware.h", catalog["headers"])
+            self.assertEqual(catalog["headers"]["slic3r_gcode_firmware.h"]["version"], [7, 0])
+            self.assertEqual(catalog["headers"]["slic3r_gcode_reader.h"]["version"], [3, 0])
+            self.assertEqual(catalog["headers"]["steps/slic3r_step_gcode.h"]["version"], [7, 0])
+            self.assertNotIn("steps/slic3r_step_gcode_firmware.h", catalog["headers"])
+            self.assertNotIn("RawGcodeReaderInterface", catalog["python_symbols"])
             for header, symbol, version in (("slic3r_fan_policy.h", "CFanPolicyContext", [2, 0]),
                                             ("slic3r_printing_layer_time.h", "CPrintingLayerTimeProperty", [1, 0])):
                 self.assertEqual(catalog["headers"][header]["version"], version)
@@ -418,22 +421,13 @@ class AbiPackagingTests(unittest.TestCase):
                 "slic3r_volume.h",
                 bindings.symbols["project_painting_to_polygons"],
             )
-            self.assertIn(
-                "slic3r_gcode_firmware.h",
-                bindings.symbols["GCodeFirmwareSession"],
-            )
-            self.assertIn(
-                "steps/slic3r_step_gcode_firmware.h",
-                bindings.symbols["GCodeFirmwareContext"],
-            )
+            self.assertNotIn("GCodeFirmwareSession", bindings.symbols)
+            self.assertNotIn("GCodeFirmwareContext", bindings.symbols)
             self.assertIn(
                 "slic3r_gcode_script.h",
                 bindings.symbols["GCodeScriptProcessorView"],
             )
-            self.assertIn(
-                "slic3r_gcode_firmware.h",
-                bindings.methods["gcode_firmware"],
-            )
+            self.assertNotIn("gcode_firmware", bindings.methods)
 
             for surface_type in (
                 "MutableSurface",
@@ -783,7 +777,7 @@ class AbiPackagingTests(unittest.TestCase):
                         {"slic3r_plugin_run_context.h"},
                     )
 
-    def test_python_firmware_imports_only_the_firmware_service_contracts(self):
+    def test_python_script_views_do_not_require_encoder_or_firmware_contracts(self):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -791,17 +785,18 @@ class AbiPackagingTests(unittest.TestCase):
             bindings = self.analyzer.build_binding_index(runtime, catalog)
             entry = root / "plugin.py"
             entry.write_text(
-                "from slic3r_api import GCodeFirmwareContext, GCodeFirmwareSession\n"
+                "from slic3r_api import GCodeScriptContext, GCodeScriptProcessorView\n"
                 "def create():\n"
-                " return GCodeFirmwareContext, GCodeFirmwareSession\n",
+                " return GCodeScriptContext, GCodeScriptProcessorView\n",
                 encoding="utf-8",
             )
             requirements = self.analyzer.analyze_plugin(
                 entry, root, catalog, bindings
             )
             self.assertIn("slic3r_plugin_types.h", requirements)
-            self.assertIn("slic3r_gcode_firmware.h", requirements)
-            self.assertIn("steps/slic3r_step_gcode_firmware.h", requirements)
+            self.assertIn("slic3r_gcode_script.h", requirements)
+            self.assertNotIn("slic3r_gcode_firmware.h", requirements)
+            self.assertNotIn("steps/slic3r_step_gcode_firmware.h", requirements)
             self.assertNotIn("steps/slic3r_step_seam_placer.h", requirements)
             self.assertNotIn("slic3r_bridge_detector.h", requirements)
 
@@ -913,10 +908,9 @@ class AbiPackagingTests(unittest.TestCase):
             )
 
             # An empty plan leaves value equal to the unknown fallback, which
-            # may be a firmware or script view. Retain those possible contracts.
+            # may be a script view. Retain that possible contract.
             self.assertIn("slic3r_printing_plan.h", requirements)
             missing = {
-                "slic3r_gcode_firmware.h",
                 "slic3r_gcode_script.h",
             }.difference(requirements)
             self.assertFalse(missing, f"fallback contracts omitted: {sorted(missing)}")
@@ -1068,7 +1062,6 @@ class AbiPackagingTests(unittest.TestCase):
 
             self.assertIn("slic3r_printing_plan.h", requirements)
             self.assertIn("slic3r_gcode_script.h", requirements)
-            self.assertIn("slic3r_gcode_firmware.h", requirements)
 
     def test_ambiguous_dunder_init_call_is_ignored(self):
         with tempfile.TemporaryDirectory() as directory:

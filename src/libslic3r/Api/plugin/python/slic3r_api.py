@@ -1065,11 +1065,6 @@ class Slic3rAPI:
     def perimeter_module_context(self, run_ctx_address: int) -> PerimeterModuleContext | None:
         return PerimeterModuleContext.from_perimeter_module_run_context(self, run_ctx_address)
 
-    @abi_requires_headers("steps/slic3r_step_gcode_firmware.h")
-    def gcode_firmware_context(self, run_ctx_address: int) -> GCodeFirmwareContext | None:
-        """Borrow the service payload used to publish a Python firmware session."""
-        return GCodeFirmwareContext.from_gcode_firmware_run_context(self, run_ctx_address)
-
     @abi_requires_headers("steps/slic3r_step_surface_generation.h")
     def surface_generation_context(self, run_ctx_address: int) -> SurfaceGenerationContext | None:
         return SurfaceGenerationContext.from_surface_generation_run_context(self, run_ctx_address)

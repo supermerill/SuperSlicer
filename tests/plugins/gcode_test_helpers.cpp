@@ -52,7 +52,7 @@ FirmwareInstanceOwner::~FirmwareInstanceOwner()
 {
     if (m_instance.session != nullptr && m_instance.vtable != nullptr &&
         m_instance.vtable->destroy != nullptr)
-        m_instance.vtable->destroy(m_instance.session);
+        m_instance.vtable->destroy(m_instance.call, m_instance.session);
 }
 
 ScriptStateFirmwareProbe::ScriptStateFirmwareProbe(

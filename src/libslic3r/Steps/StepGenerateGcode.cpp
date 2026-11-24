@@ -17,6 +17,7 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/host/GCodeScriptProcessor.hpp"
 #include "libslic3r/Api/host/GCodeReaderService.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_firmware.h"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeFirmwareViews.hpp"
@@ -74,11 +75,12 @@ Representative direct calls (branches are not a timeline):
 
     run_step()
         |-- validate_pre() [movement diagnostics, then canonical storage in Debug]
-        |-- create_firmware_session() [call the selected GCODE_FIRMWARE plugin's legacy callbacks]
+        |-- create_firmware_session() [bind the selected firmware and open its session]
         |-- GCodeReaderService::validated_reader_id() [check the firmware's Reader choice]
         |-- Detail::run_pipeline_plugin() [run and finalize one session, then complete its unit]
         |-- Detail::run_single_run_plugin() [call setup, setup_run and run, then complete the unit]
-        `-- publish_plan_facts() [populate Print statistics from the plan]
+        |-- FirmwareInstanceOwner::close() [destroy with the call live, then check its status]
+        `-- publish_plan_facts() [populate Print statistics from the plan after success]
 */
 
 namespace Slic3r::Steps::StepGenerateGcode {
@@ -374,14 +376,19 @@ provider destructor is called once on every path.
 class FirmwareInstanceOwner
 {
 public:
+    using Binding = ServiceBinding<raw_gcode_firmware_interface, &Plugin::gcode_firmware_interface>;
     FirmwareInstanceOwner() = default;
     ~FirmwareInstanceOwner();
 
     FirmwareInstanceOwner(const FirmwareInstanceOwner &) = delete;
     FirmwareInstanceOwner &operator=(const FirmwareInstanceOwner &) = delete;
 
+    // Destroy the owned session once, leaving its provider call live for status checks.
+    void close() noexcept;
     raw_gcode_firmware_instance *mutable_instance();
     const raw_gcode_firmware_instance *instance() const;
+    // Own the provider call until the destructor has freed its session.
+    std::optional<Binding> binding;
 
 private:
     raw_gcode_firmware_instance m_instance = {};
@@ -967,6 +974,11 @@ std::string speed_validation_message(const SpeedValidationReport &report)
 
 FirmwareInstanceOwner::~FirmwareInstanceOwner()
 {
+    close();
+}
+
+void FirmwareInstanceOwner::close() noexcept
+{
     // A provider may publish owning fields before producing an invalid table.
     // Destroy whenever the required pointers are available so validation
     // failures do not leak that partially published session.
@@ -974,7 +986,11 @@ FirmwareInstanceOwner::~FirmwareInstanceOwner()
         m_instance.vtable->struct_size >=
             offsetof(raw_gcode_firmware_vtable, destroy) + sizeof(gcode_firmware_destroy_fn) &&
         m_instance.vtable->destroy != nullptr)
-        m_instance.vtable->destroy(m_instance.session);
+        try {
+            m_instance.vtable->destroy(m_instance.call, std::exchange(m_instance.session, nullptr));
+        } catch (...) {
+            plugin_call_report_error(m_instance.call, "Firmware provider threw during destruction.");
+        }
 }
 
 raw_gcode_firmware_instance *FirmwareInstanceOwner::mutable_instance()
@@ -997,27 +1013,33 @@ void create_firmware_session(Orchestrator &orchestrator,
     if (firmware_plugin == nullptr)
         throw RuntimeError("No active G-code firmware plugin is available.");
 
-    std::atomic_bool execution_error { false };
-    plugin_host_context host_context =
-        Detail::prepare_guarded_plugin_host_context(
-            orchestrator, GCODE_FIRMWARE, *firmware_plugin, print, execution_error);
-    plugin_run_context run_context = orchestrator.prepare_plugin_run_context(
-        GCODE_FIRMWARE, firmware_plugin, &host_context);
-    run_ctx_gcode_firmware payload = {};
-    payload.print = reinterpret_cast<const print_handle *>(&print);
-    payload.script_processor = script_processor;
-    run_context.data = &payload;
-
-    firmware_plugin->setup(run_context, 1);
-    Detail::throw_if_plugin_stopped(orchestrator, print, GCODE_FIRMWARE, *firmware_plugin, execution_error, "setup");
-    firmware_plugin->setup_run(run_context);
-    Detail::throw_if_plugin_stopped(orchestrator, print, GCODE_FIRMWARE, *firmware_plugin, execution_error, "setup_run");
-    firmware_plugin->run(run_context);
-
-    // Transfer ownership before checking cancellation or table completeness;
-    // the provider may allocate a session before reporting its error.
-    *owner.mutable_instance() = payload.instance;
-    Detail::throw_if_plugin_stopped(orchestrator, print, GCODE_FIRMWARE, *firmware_plugin, execution_error, "run");
+    Orchestrator::RunContext *run = orchestrator.find_run_context(&print);
+    if (run == nullptr)
+        throw RuntimeError("G-code firmware requires an active Print run.");
+    owner.binding.emplace(orchestrator, *firmware_plugin, &print, *run, ServiceFailurePolicy::Shared);
+    const PluginExecution &execution = owner.binding->execution();
+    const raw_gcode_firmware_interface &table = owner.binding->table();
+    if (execution.stopped_externally())
+        throw CanceledException();
+    raw_gcode_firmware_instance &instance = *owner.mutable_instance();
+    instance = {sizeof(instance), nullptr, &table.operations, execution.handle()};
+    try {
+        instance.session = table.create(table.header.ctx, instance.call,
+            reinterpret_cast<const print_handle *>(&print), script_processor);
+    } catch (const slic3r_api::PluginCancelled &) {
+        throw CanceledException();
+    } catch (const std::exception &error) {
+        execution.report_error(error.what());
+    } catch (...) {
+        execution.report_error("Unknown exception opening a G-code firmware session.");
+    }
+    if (execution.stopped_externally())
+        throw CanceledException();
+    if (instance.session == nullptr || execution.failed()) {
+        if (!execution.failed())
+            execution.report_error("Firmware provider did not create a session.");
+        throw RuntimeError("Could not open G-code firmware '" + firmware_plugin->get_id() + "'.");
+    }
 
     // Constructing the borrowed view validates struct sizes and every required
     // callback without invoking firmware code.
@@ -1223,6 +1245,13 @@ std::string run_step(Orchestrator &orchestrator, Print &print, const std::string
         else
             Detail::run_single_run_plugin(orchestrator, print, STEP_GCODE, *plugin, &payload);
     }
+    firmware.close();
+    const PluginExecution &execution = firmware.binding->execution();
+    print.throw_if_canceled();
+    if (execution.stopped_externally())
+        throw CanceledException();
+    if (execution.failed())
+        throw RuntimeError("G-code firmware failed while destroying its session.");
     publish_plan_facts(print);
     return reader_plugin_id;
 }

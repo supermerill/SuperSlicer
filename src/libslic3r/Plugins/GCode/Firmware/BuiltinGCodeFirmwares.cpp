@@ -46,7 +46,7 @@ let the host disable those controls when another firmware is selected.
 
 Each run creates a fresh session, so machine state, tool histories, and script
 processor state cannot leak between exports. The session is owned by the host
-after `run_impl()` returns and is consumed by the selected STEP_GCODE output
+after `create()` returns and is consumed by the selected STEP_GCODE output
 writer. This adapter does not itself traverse the PrintingPlan or emit final
 G-code.
 
@@ -69,8 +69,8 @@ Representative direct calls (branches are not a timeline):
         |-- register_sprinter_gcode_firmware_plugin()
         `-- register_klipper_gcode_firmware_plugin()
 
-    BuiltinGCodeFirmwarePlugin::run_impl()
-        |-- plugin_ctx_as_gcode_firmware()
+    BuiltinGCodeFirmwarePlugin::create()
+        |-- check the provider call for cancellation
         |-- m_definition.factory()
         |-- default_session.set_reader_state_id()
         |-- default_session.set_gcode_reader_context()
@@ -408,7 +408,19 @@ private:
     int32_t defined_config_keys(const char **keys) const noexcept override;
     // Create dialect settings before optionally publishing the shared selector.
     void inilialize_impl(storage_handle *storage) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Publish the typed table with no legacy jobs.
+    bool legacy_lifecycle_enabled_impl() const noexcept override { return false; }
+    // No legacy work is exposed by the firmware service.
+    void run_impl(const plugin_run_context *) const override {}
+    // Return the interface lookup used by the host during admission.
+    plugin_get_interface_fn get_interface_impl() const noexcept override;
+    // Open one session borrowing Print, the script processor and the service call.
+    static void *create(void *, const plugin_call_context *, const print_handle *,
+                        const raw_gcode_script_processor *) noexcept;
+    const raw_gcode_firmware_interface m_table{
+        {sizeof(raw_gcode_firmware_interface), SLIC3R_PLUGIN_API_STEP_GCODE_FIRMWARE_MAJOR,
+         SLIC3R_PLUGIN_API_STEP_GCODE_FIRMWARE_MINOR, const_cast<BuiltinGCodeFirmwarePlugin *>(this)},
+        &create, detail::firmware_session_vtable()};
 
     const FirmwareDefinition &m_definition;
     uint32_t m_reader_state_id;
@@ -462,28 +474,37 @@ void BuiltinGCodeFirmwarePlugin::inilialize_impl(storage_handle *) const
         1);
 }
 
-void BuiltinGCodeFirmwarePlugin::run_impl(const plugin_run_context *run_ctx) const
+plugin_get_interface_fn BuiltinGCodeFirmwarePlugin::get_interface_impl() const noexcept
 {
-    // Firmware sessions are published for later STEP_GCODE calls and cannot
-    // retain this borrowed run context. Cancellation is therefore observed at
-    // the provider boundary and by the writer around every session call.
-    throw_if_cancelled(run_ctx);
-    run_ctx_gcode_firmware *context = plugin_ctx_as_gcode_firmware(run_ctx);
-    if (context == nullptr)
-        return;
+    return [](void *ctx, const char *id) -> const raw_interface_header * {
+        if (id == nullptr || std::string_view(id) != SLIC3R_GCODE_FIRMWARE_INTERFACE_ID)
+            return nullptr;
+        return &static_cast<BuiltinGCodeFirmwarePlugin *>(static_cast<PluginBase *>(ctx))->m_table.header;
+    };
+}
 
-    // Session ownership moves to the host and ends after the selected output
-    // writer completes. A fresh instance isolates every export's machine state.
-    throw_if_cancelled(run_ctx);
-    const GCodeScriptProcessorView scripts = context->script_processor != nullptr ?
-        GCodeScriptProcessorView(context->script_processor) : GCodeScriptProcessorView();
-    std::unique_ptr<GCodeFirmwareSession> session = m_definition.factory(scripts, run_ctx->plugin_storage);
-    throw_if_cancelled(run_ctx);
-    DefaultGCodeFirmwareSession &default_session =
-        static_cast<DefaultGCodeFirmwareSession &>(*session);
-    default_session.set_reader_state_id(m_reader_state_id);
-    default_session.set_gcode_reader_context(m_orchestrator, context->print);
-    context->instance = make_gcode_firmware_instance(std::move(session));
+void *BuiltinGCodeFirmwarePlugin::create(void *ctx, const plugin_call_context *call,
+    const print_handle *print, const raw_gcode_script_processor *script_processor) noexcept
+{
+    try {
+        const PluginCall execution(call);
+        execution.throw_if_cancelled();
+        const auto &provider = *static_cast<const BuiltinGCodeFirmwarePlugin *>(ctx);
+        const GCodeScriptProcessorView scripts = script_processor != nullptr ?
+            GCodeScriptProcessorView(script_processor) : GCodeScriptProcessorView();
+        std::unique_ptr<GCodeFirmwareSession> session = provider.m_definition.factory(scripts, execution.storage());
+        execution.throw_if_cancelled();
+        auto &native = static_cast<DefaultGCodeFirmwareSession &>(*session);
+        native.set_reader_state_id(provider.m_reader_state_id);
+        native.set_gcode_reader_context(provider.m_orchestrator, print, call);
+        return make_gcode_firmware_instance(std::move(session), call).session;
+    } catch (const PluginCancelled &) {
+    } catch (const std::exception &error) {
+        plugin_call_report_error(call, error.what());
+    } catch (...) {
+        plugin_call_report_error(call, "Unknown exception opening a G-code firmware session.");
+    }
+    return nullptr;
 }
 
 void register_firmware(orchestrator_handle *orchestrator,

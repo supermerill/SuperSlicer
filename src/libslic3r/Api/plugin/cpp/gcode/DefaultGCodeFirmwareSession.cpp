@@ -516,9 +516,9 @@ DefaultGCodeFirmwareSession::DefaultGCodeFirmwareSession() : m_preamble(new GCod
 DefaultGCodeFirmwareSession::~DefaultGCodeFirmwareSession() = default;
 
 void DefaultGCodeFirmwareSession::set_gcode_reader_context(
-    orchestrator_handle *orchestrator, const print_handle *print)
+    orchestrator_handle *orchestrator, const print_handle *print, const plugin_call_context *parent)
 {
-    m_gcode_reader_service.reset(new GCodeReaderService(orchestrator, print));
+    m_gcode_reader_service.reset(new GCodeReaderService(orchestrator, print, parent));
 }
 
 void DefaultGCodeFirmwareSession::set_reader_state_id(orchestrator_runtime_id reader_state_id)

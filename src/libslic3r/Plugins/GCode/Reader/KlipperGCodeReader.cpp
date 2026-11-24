@@ -154,7 +154,7 @@ KlipperGCodeReader::KlipperGCodeReader(orchestrator_handle *orchestrator) :
 {}
 
 void KlipperGCodeReader::read_impl(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state) const
 {
@@ -227,7 +227,7 @@ uint32_t KlipperGCodeReader::probe_impl(std::string_view prefix) const
 
 // Dispatch borrowed line/context/state data through common handlers first, then consume recognized Klipper text commands; handlers publish validated state or diagnostics and take no ownership of the inputs.
 bool KlipperGCodeReader::consume_text_command(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -272,7 +272,7 @@ bool KlipperGCodeReader::consume_text_command(
 }
 
 bool KlipperGCodeReader::consume_numeric_command(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,
@@ -289,7 +289,7 @@ bool KlipperGCodeReader::consume_numeric_command(
 }
 
 void KlipperGCodeReader::process_ACTIVATE_EXTRUDER(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -318,7 +318,7 @@ void KlipperGCodeReader::process_ACTIVATE_EXTRUDER(
 
 // Parse SET_PRESSURE_ADVANCE's finite ADVANCE value with the shared named-value parser, validate an optional tool name, and publish either the tool diagnostic or the unsupported portable-state notice without changing pressure state.
 void KlipperGCodeReader::process_SET_PRESSURE_ADVANCE(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -350,7 +350,7 @@ void KlipperGCodeReader::process_SET_PRESSURE_ADVANCE(
 
 // Resolve one Klipper bed or tool name and publish its temperature item, a proven wait item, or a state-only update; SET passes a target, WAIT passes a threshold, and unresolved names publish the matching tool diagnostic while invalidating stale state.
 void KlipperGCodeReader::publish_named_heater_event(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     std::string_view name,
@@ -391,7 +391,7 @@ void KlipperGCodeReader::publish_named_heater_event(
 
 // Parse SET_HEATER_TEMPERATURE's named heater and finite TARGET, then publish a non-waiting bed or tool temperature event; missing or malformed parameters publish INVALID_COMMAND_PARAMETERS and invalidate known state, while name resolution is delegated to the shared heater publisher.
 void KlipperGCodeReader::process_SET_HEATER_TEMPERATURE(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -411,7 +411,7 @@ void KlipperGCodeReader::process_SET_HEATER_TEMPERATURE(
 
 // Parse TEMPERATURE_WAIT's sensor and finite threshold, then publish a wait only when the threshold proves the known target in its direction; otherwise preserve the target with a state update, while malformed parameters invalidate state and unresolved names publish a tool diagnostic.
 void KlipperGCodeReader::process_TEMPERATURE_WAIT(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -435,7 +435,7 @@ void KlipperGCodeReader::process_TEMPERATURE_WAIT(
 }
 
 void KlipperGCodeReader::process_PAUSE(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state) const
 {
@@ -446,7 +446,7 @@ void KlipperGCodeReader::process_PAUSE(
 }
 
 void KlipperGCodeReader::process_EXCLUDE_OBJECT_DEFINE(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -462,7 +462,7 @@ void KlipperGCodeReader::process_EXCLUDE_OBJECT_DEFINE(
 }
 
 void KlipperGCodeReader::process_EXCLUDE_OBJECT_START(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -482,7 +482,7 @@ void KlipperGCodeReader::process_EXCLUDE_OBJECT_START(
 }
 
 void KlipperGCodeReader::process_EXCLUDE_OBJECT_END(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &) const
@@ -496,7 +496,7 @@ void KlipperGCodeReader::process_EXCLUDE_OBJECT_END(
 }
 
 void KlipperGCodeReader::process_M204(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const

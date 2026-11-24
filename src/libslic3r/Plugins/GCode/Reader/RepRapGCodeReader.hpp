@@ -43,13 +43,13 @@ public:
 
 protected:
     // Chain the parent textual dispatcher before adding RepRapFirmware T-1.
-    bool consume_text_command(const plugin_run_context &run_context,
+    bool consume_text_command(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               const GCodeLineParser::GCodeLine &line) const override;
     // Chain all portable commands first, then load private RRF state only for
     // an additional command which this class is about to process.
-    bool consume_numeric_command(const plugin_run_context &run_context,
+    bool consume_numeric_command(PluginCall run_context,
                                  const run_ctx_gcode_reader &context,
                                  GCodeStateTracker &state,
                                  const GCodeLineParser::GCodeLine &line,
@@ -60,81 +60,81 @@ protected:
     // handler owns the complete command and publishes its event before return.
     // Interpret bare G10 as firmware retract, or parameterized G10 as tool
     // temperature/standby/offset configuration.
-    virtual void process_G10(const plugin_run_context &run_context,
+    virtual void process_G10(PluginCall run_context,
                              const run_ctx_gcode_reader &context,
                              GCodeStateTracker &state,
                              RepRapGCodeReaderState &private_state,
                              const GCodeLineParser::GCodeLine &line) const;
     // Clear the private retracted state of the currently active tool.
-    virtual void process_G11(const plugin_run_context &run_context,
+    virtual void process_G11(PluginCall run_context,
                              const run_ctx_gcode_reader &context,
                              GCodeStateTracker &state,
                              RepRapGCodeReaderState &private_state) const;
     // Publish a wait event for one requested tool or all known tool targets.
-    virtual void process_M116(const plugin_run_context &run_context,
+    virtual void process_M116(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               const GCodeLineParser::GCodeLine &line) const;
     // Resolve omitted P through the active tool's private fan mapping and use
     // RepRapFirmware's normalized 0..1 fan speed.
-    void process_M106_M107(const plugin_run_context &run_context,
+    void process_M106_M107(PluginCall run_context,
                            const run_ctx_gcode_reader &context,
                            GCodeStateTracker &state,
                            const GCodeLineParser::GCodeLine &line,
                            uint32_t number) const override;
     // Store per-axis maximum accelerations in the private RRF snapshot.
-    virtual void process_M201(const plugin_run_context &run_context,
+    virtual void process_M201(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               RepRapGCodeReaderState &private_state,
                               const GCodeLineParser::GCodeLine &line) const;
     // Store maximum and minimum feedrates after converting mm/min to mm/s.
-    virtual void process_M203(const plugin_run_context &run_context,
+    virtual void process_M203(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               RepRapGCodeReaderState &private_state,
                               const GCodeLineParser::GCodeLine &line) const;
     // Update distinct print/travel acceleration registers and publish a
     // portable effective acceleration only when the command determines one.
-    virtual void process_M204(const plugin_run_context &run_context,
+    virtual void process_M204(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               RepRapGCodeReaderState &private_state,
                               const GCodeLineParser::GCodeLine &line) const;
     // Store the job-level jerk limits expressed by RepRapFirmware M205.
-    virtual void process_M205(const plugin_run_context &run_context,
+    virtual void process_M205(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               RepRapGCodeReaderState &private_state,
                               const GCodeLineParser::GCodeLine &line) const;
     // Replace one tool's drive, heater and fan mappings. Device lists must be
     // complete non-negative colon-separated identifiers.
-    virtual void process_M563(const plugin_run_context &run_context,
+    virtual void process_M563(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               RepRapGCodeReaderState &private_state,
                               const GCodeLineParser::GCodeLine &line) const;
     // Store machine jerk limits after converting mm/min to mm/s.
-    virtual void process_M566(const plugin_run_context &run_context,
+    virtual void process_M566(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               RepRapGCodeReaderState &private_state,
                               const GCodeLineParser::GCodeLine &line) const;
     // Update active and standby temperatures for one logical RRF tool.
-    virtual void process_M568(const plugin_run_context &run_context,
+    virtual void process_M568(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               RepRapGCodeReaderState &private_state,
                               const GCodeLineParser::GCodeLine &line) const;
     // Store pressure advance for the drive selected by D.
-    virtual void process_M572(const plugin_run_context &run_context,
+    virtual void process_M572(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               RepRapGCodeReaderState &private_state,
                               const GCodeLineParser::GCodeLine &line) const;
     // Represent T-1 by invalidating active-tool knowledge; zero would mean T0
     // and therefore cannot encode the deselected state.
-    virtual void process_T_minus_1(const plugin_run_context &run_context,
+    virtual void process_T_minus_1(PluginCall run_context,
                                   const run_ctx_gcode_reader &context,
                                   GCodeStateTracker &state) const;
 

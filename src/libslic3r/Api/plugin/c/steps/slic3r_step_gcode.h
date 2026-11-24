@@ -5,8 +5,8 @@
 #ifndef slic3r_step_gcode_h_
 #define slic3r_step_gcode_h_
 
-#define SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR 6u
-#define SLIC3R_PLUGIN_API_STEP_GCODE_MINOR 1u
+#define SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR 7u
+#define SLIC3R_PLUGIN_API_STEP_GCODE_MINOR 0u
 
 #include "slic3r_step_common.h"
 #include "../slic3r_gcode_firmware.h"
@@ -43,7 +43,7 @@ any other borrowed field after the plugin's execution ends.
 The final plan is read-only at this boundary. All ordering and plan editing
 finishes before the writer runs. The source Print remains the context for
 settings, statistics and status; plugins should not mutate unrelated Print state
-directly. The firmware instance is borrowed for this run. Its returned text must
+directly. The firmware instance and its provider call are borrowed for this run. Its returned text must
 be consumed before invoking another firmware callback.
 
 The output artifact and the text consumed by GCodeReader may differ. For

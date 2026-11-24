@@ -39,6 +39,28 @@ struct ThumbnailV2Instance {
     const ThumbnailV2Table *vtable;
 };
 
+// Borrow the v6 fields used by the private Python firmware callback probe.
+using firmware_v6_end_fn = void (*)(void *, raw_gcode_firmware_result *);
+struct FirmwareV6Table {
+    uint32_t struct_size;
+    void (*destroy)(void *);
+    void (*begin_print)(void *, const print_handle *, const printing_plan_handle *, raw_gcode_firmware_result *);
+    void (*begin_group)(void *, const printing_group_handle *, raw_gcode_firmware_result *);
+    void (*begin_layer)(void *, const printing_layer_group_handle *, raw_gcode_firmware_result *);
+    void (*begin_tool_group)(void *, const printing_tool_group_handle *, raw_gcode_firmware_result *);
+    void (*write_extrusion)(void *, const printing_extrusion_handle *, raw_gcode_firmware_result *);
+    void (*write_event)(void *, const extrusion_entity_handle *, raw_gcode_firmware_result *);
+    firmware_v6_end_fn end_tool_group;
+    firmware_v6_end_fn end_layer;
+    firmware_v6_end_fn end_group;
+    firmware_v6_end_fn end_print;
+};
+struct FirmwareV6Instance {
+    uint32_t struct_size;
+    void *session;
+    const FirmwareV6Table *vtable;
+};
+
 #if defined(_WIN32)
 #define SLIC3R_TEST_EXPORT __declspec(dllexport)
 #else
@@ -80,7 +102,7 @@ extern "C" {
 
 // Invoke end_print and return after its temporary Python thread state is gone.
 SLIC3R_TEST_EXPORT void *python_gcode_firmware_native_probe_create(
-    const raw_gcode_firmware_instance *instance);
+    const FirmwareV6Instance *instance);
 
 // Return the callback status captured by the probe.
 SLIC3R_TEST_EXPORT int32_t python_gcode_firmware_native_probe_status(void *probe);
@@ -109,7 +131,7 @@ SLIC3R_TEST_EXPORT uint32_t python_gcode_thumbnail_native_probe_copy_error(
 SLIC3R_TEST_EXPORT void python_gcode_thumbnail_native_probe_destroy(void *probe);
 
 SLIC3R_TEST_EXPORT void *python_gcode_firmware_native_probe_create(
-    const raw_gcode_firmware_instance *instance)
+    const FirmwareV6Instance *instance)
 {
     if (instance == nullptr || instance->session == nullptr || instance->vtable == nullptr ||
         instance->vtable->end_print == nullptr)
@@ -118,7 +140,7 @@ SLIC3R_TEST_EXPORT void *python_gcode_firmware_native_probe_create(
     std::unique_ptr<NativeFirmwareProbe> probe = std::make_unique<NativeFirmwareProbe>();
     NativeFirmwareProbe *raw_probe = probe.get();
     void *session = instance->session;
-    const gcode_firmware_end_scope_fn end_print = instance->vtable->end_print;
+    const firmware_v6_end_fn end_print = instance->vtable->end_print;
     raw_probe->worker = std::thread([raw_probe, session, end_print]() {
         raw_probe->result.struct_size = sizeof(raw_gcode_firmware_result);
         end_print(session, &raw_probe->result);

@@ -354,7 +354,7 @@ int32_t BuiltinGCodeReaderBase::priority_impl() const noexcept
 }
 
 bool BuiltinGCodeReaderBase::consume_text_command(
-    const plugin_run_context &, const run_ctx_gcode_reader &, GCodeStateTracker &,
+    PluginCall, const run_ctx_gcode_reader &, GCodeStateTracker &,
     const GCodeLineParser::GCodeLine &) const
 {
     return false;
@@ -379,14 +379,14 @@ BuiltinGCodeReaderBase::marker_type(char, uint32_t) const
 void BuiltinGCodeReaderBase::validate_private_state(const GCodeStateTracker &) const
 {}
 
-void BuiltinGCodeReaderBase::read_impl(const plugin_run_context &run_context,
+void BuiltinGCodeReaderBase::read_impl(PluginCall run_context,
                                        const run_ctx_gcode_reader &context,
                                        GCodeStateTracker &state) const
 {
     // A Reader may receive a very large host chunk. Check at the callback
     // boundary and again while that chunk is split into physical lines so a
     // stream without event-producing commands still stops promptly.
-    throw_if_cancelled(&run_context);
+    run_context.throw_if_cancelled();
     validate_private_state(state);
     // Chunks may split anywhere, including in CRLF and numeric parameters.
     // Retain only bytes after the last complete newline between pulls.
@@ -400,7 +400,7 @@ void BuiltinGCodeReaderBase::read_impl(const plugin_run_context &run_context,
         uint64_t processed_lines = 0;
         while ((line_end = pending.find('\n', consumed)) != std::string::npos) {
             if ((processed_lines++ & 63u) == 0u)
-                throw_if_cancelled(&run_context);
+                run_context.throw_if_cancelled();
             const size_t line_begin = consumed;
             const size_t text_size = line_end > 0 && pending[line_end - 1] == '\r' ? line_end - 1 : line_end;
             const size_t line_size = text_size - line_begin;
@@ -419,14 +419,14 @@ void BuiltinGCodeReaderBase::read_impl(const plugin_run_context &run_context,
         }
     }
     if (!pending.empty()) {
-        throw_if_cancelled(&run_context);
+        run_context.throw_if_cancelled();
         consume_line(run_context, context, state, pending, pending_action);
     }
     validate_private_state(state);
 }
 
 void BuiltinGCodeReaderBase::publish_items(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     raw_gcode_reader_event_kind kind,
@@ -452,7 +452,7 @@ void BuiltinGCodeReaderBase::publish_items(
 }
 
 void BuiltinGCodeReaderBase::publish_state_update(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state) const
 {
@@ -461,7 +461,7 @@ void BuiltinGCodeReaderBase::publish_state_update(
 }
 
 void BuiltinGCodeReaderBase::publish_diagnostic(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     raw_gcode_reader_diagnostic_type type) const
@@ -472,7 +472,7 @@ void BuiltinGCodeReaderBase::publish_diagnostic(
 }
 
 void BuiltinGCodeReaderBase::publish_invalid_object_marker(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state) const
 {
@@ -485,7 +485,7 @@ void BuiltinGCodeReaderBase::publish_invalid_object_marker(
                       {{RAW_GCODE_READER_ITEM_OBJECT, 0, *object}});
 }
 
-void BuiltinGCodeReaderBase::publish_unknown(const plugin_run_context &run_context,
+void BuiltinGCodeReaderBase::publish_unknown(PluginCall run_context,
                                              const run_ctx_gcode_reader &context,
                                              GCodeStateTracker &state,
                                              raw_gcode_reader_diagnostic_type diagnostic) const
@@ -500,7 +500,7 @@ void BuiltinGCodeReaderBase::publish_unknown(const plugin_run_context &run_conte
     std::vector<raw_gcode_reader_event_item> items;
     for (uint32_t index = 0; index < snapshot.item_count; ++index) {
         if ((index & 63u) == 0u)
-            throw_if_cancelled(&run_context);
+            run_context.throw_if_cancelled();
         const raw_gcode_reader_event_item &item = snapshot.items[index];
         if (item.type != RAW_GCODE_READER_ITEM_LINE_NUMBER &&
             item.type != RAW_GCODE_READER_ITEM_READER_ID)
@@ -510,7 +510,7 @@ void BuiltinGCodeReaderBase::publish_unknown(const plugin_run_context &run_conte
 }
 
 void BuiltinGCodeReaderBase::process_G28(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -544,7 +544,7 @@ void BuiltinGCodeReaderBase::process_G28(
 // Parse borrowed comment text and return true when a recognized comment publishes state, a marker,
 // or a diagnostic. Invalid parameters publish diagnostics; callback failures propagate and text is not retained.
 bool BuiltinGCodeReaderBase::consume_common_comment(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,
@@ -722,7 +722,7 @@ bool BuiltinGCodeReaderBase::consume_common_comment(
     return false;
 }
 
-void BuiltinGCodeReaderBase::consume_line(const plugin_run_context &run_context,
+void BuiltinGCodeReaderBase::consume_line(PluginCall run_context,
                                          const run_ctx_gcode_reader &context,
                                          GCodeStateTracker &state,
                                          std::string_view text,
@@ -730,7 +730,7 @@ void BuiltinGCodeReaderBase::consume_line(const plugin_run_context &run_context,
 {
     // Empty/comment-only lines do not publish an event, so the outer line
     // splitter cannot rely on publish() to observe cancellation for them.
-    throw_if_cancelled(&run_context);
+    run_context.throw_if_cancelled();
     // Convert one parsed command into the shared event vocabulary. Commands
     // outside the common subset and the derived dialect hooks invalidate
     // portable state so later output never relies on guessed machine values.
@@ -815,7 +815,7 @@ void BuiltinGCodeReaderBase::consume_line(const plugin_run_context &run_context,
 }
 
 bool BuiltinGCodeReaderBase::consume_numeric_command(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,
@@ -865,7 +865,7 @@ bool BuiltinGCodeReaderBase::consume_numeric_command(
 }
 
 void BuiltinGCodeReaderBase::process_M486(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -888,7 +888,7 @@ void BuiltinGCodeReaderBase::process_M486(
 }
 
 void BuiltinGCodeReaderBase::process_G0_G1(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -900,7 +900,7 @@ void BuiltinGCodeReaderBase::process_G0_G1(
 }
 
 void BuiltinGCodeReaderBase::process_G2_G3(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,
@@ -924,7 +924,7 @@ void BuiltinGCodeReaderBase::process_G2_G3(
 }
 
 void BuiltinGCodeReaderBase::process_G20_G21(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     uint32_t number) const
@@ -934,7 +934,7 @@ void BuiltinGCodeReaderBase::process_G20_G21(
 }
 
 void BuiltinGCodeReaderBase::process_G90_G91(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     uint32_t number) const
@@ -944,7 +944,7 @@ void BuiltinGCodeReaderBase::process_G90_G91(
 }
 
 void BuiltinGCodeReaderBase::process_G92(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -962,7 +962,7 @@ void BuiltinGCodeReaderBase::process_G92(
 }
 
 void BuiltinGCodeReaderBase::process_M82_M83(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     uint32_t number) const
@@ -972,7 +972,7 @@ void BuiltinGCodeReaderBase::process_M82_M83(
 }
 
 void BuiltinGCodeReaderBase::process_T(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     uint32_t tool) const
@@ -981,7 +981,7 @@ void BuiltinGCodeReaderBase::process_T(
 }
 
 void BuiltinGCodeReaderBase::process_M104_M109(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,
@@ -1004,7 +1004,7 @@ void BuiltinGCodeReaderBase::process_M104_M109(
 }
 
 void BuiltinGCodeReaderBase::process_M140_M190(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,
@@ -1024,7 +1024,7 @@ void BuiltinGCodeReaderBase::process_M140_M190(
 }
 
 void BuiltinGCodeReaderBase::process_M141_M191(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,
@@ -1044,7 +1044,7 @@ void BuiltinGCodeReaderBase::process_M141_M191(
 }
 
 void BuiltinGCodeReaderBase::process_M106_M107(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,
@@ -1065,7 +1065,7 @@ void BuiltinGCodeReaderBase::process_M106_M107(
 }
 
 void BuiltinGCodeReaderBase::process_M220(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -1077,7 +1077,7 @@ void BuiltinGCodeReaderBase::process_M220(
 }
 
 void BuiltinGCodeReaderBase::process_M221(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -1089,7 +1089,7 @@ void BuiltinGCodeReaderBase::process_M221(
 }
 
 void BuiltinGCodeReaderBase::process_M117(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state) const
 {

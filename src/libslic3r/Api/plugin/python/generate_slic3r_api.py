@@ -74,16 +74,21 @@ HEADER_ORDER = [
 # Python does not expose the pipeline callback table or the native export step.
 PYTHON_EXCLUDED_HEADERS = {
     "slic3r_pipeline_interface.h", "slic3r_step_gcode_export.h", "slic3r_step_bridge_detector.h",
-    "slic3r_step_gcode_thumbnail.h",
+    "slic3r_step_gcode_thumbnail.h", "slic3r_step_gcode_firmware.h",
 }
 
 # Bridge geometry records remain available without binding detector operations.
 PYTHON_EXCLUDED_FUNCTIONS = {"orchestrator_create_bridge_detector"}
-PYTHON_EXCLUDED_THUMBNAIL_CALLBACKS = {
+PYTHON_EXCLUDED_SERVICE_CALLBACKS = {
     "gcode_thumbnail_encoder_destroy_fn", "gcode_thumbnail_encode_fn", "gcode_thumbnail_encode_image_fn",
+    "gcode_firmware_destroy_fn", "gcode_firmware_begin_print_fn", "gcode_firmware_begin_group_fn",
+    "gcode_firmware_begin_layer_fn", "gcode_firmware_begin_tool_group_fn", "gcode_firmware_write_extrusion_fn",
+    "gcode_firmware_write_event_fn", "gcode_firmware_end_scope_fn", "gcode_firmware_reader_plugin_id_fn",
 }
-PYTHON_EXCLUDED_THUMBNAIL_STRUCTS = {
+PYTHON_EXCLUDED_SERVICE_STRUCTS = {
     "raw_gcode_thumbnail_encoder_vtable", "raw_gcode_thumbnail_encoder_instance",
+    "raw_gcode_firmware_vtable", "raw_gcode_firmware_instance",
+    "raw_gcode_reader_interface", "run_ctx_gcode_reader",
 }
 
 
@@ -661,9 +666,9 @@ def generate() -> str:
     text = join_continuations(strip_comments(raw_text))
     constants = parse_constants(text)
     callbacks = [callback for callback in parse_callbacks(text)
-                 if callback.c_name not in PYTHON_EXCLUDED_THUMBNAIL_CALLBACKS]
+                 if callback.c_name not in PYTHON_EXCLUDED_SERVICE_CALLBACKS]
     structs = [struct for struct in parse_structs(text)
-               if struct.c_name not in PYTHON_EXCLUDED_THUMBNAIL_STRUCTS]
+               if struct.c_name not in PYTHON_EXCLUDED_SERVICE_STRUCTS]
     functions = parse_functions(text)
 
     callback_names = {callback.c_name: callback_name(callback.c_name) for callback in callbacks}
@@ -834,10 +839,10 @@ def generate_abi_catalog() -> str:
         for constant, _value in parse_constants(text):
             add_symbol(symbols, constant, name)
         for struct in parse_structs(text):
-            if struct.c_name not in PYTHON_EXCLUDED_THUMBNAIL_STRUCTS:
+            if struct.c_name not in PYTHON_EXCLUDED_SERVICE_STRUCTS:
                 add_symbol(symbols, class_name(struct.c_name), name)
         for callback in parse_callbacks(text):
-            if callback.c_name not in PYTHON_EXCLUDED_THUMBNAIL_CALLBACKS:
+            if callback.c_name not in PYTHON_EXCLUDED_SERVICE_CALLBACKS:
                 add_symbol(symbols, callback_name(callback.c_name), name)
         for function in parse_functions(text):
             if function.c_name not in PYTHON_EXCLUDED_FUNCTIONS and not function.c_name.startswith("bridge_detector_"):

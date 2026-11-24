@@ -26,7 +26,7 @@ public:
     explicit Marlin2GCodeReader(orchestrator_handle *orchestrator);
 
 protected:
-    void process_M204(const plugin_run_context &run_context,
+    void process_M204(PluginCall run_context,
                       const run_ctx_gcode_reader &context,
                       GCodeStateTracker &state,
                       const GCodeLineParser::GCodeLine &line) const override;

@@ -18,13 +18,15 @@
 #include "libslic3r/Api/plugin/c/slic3r_gcode_firmware.h"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 /*
 G-code firmware C++ adapter
 ===========================
 
 Firmware providers derive GCodeFirmwareSession and return one instance with
-make_gcode_firmware_instance(). Their methods use normal C++ views and return
+make_gcode_firmware_instance(), passing the provider call supplied to create.
+Their methods use normal C++ views and return
 std::string values. The generated C thunks keep those strings in the session
 holder, expose them as borrowed ABI text, and contain every exception.
 
@@ -130,8 +132,9 @@ inline void initialize_firmware_result(raw_gcode_firmware_result *result) noexce
     result->error_message = nullptr;
 }
 
+// Store the callback result in the session; leave it unset when the call stops.
 template<class Callback>
-inline void invoke_firmware_callback(void *opaque,
+inline void invoke_firmware_callback(const plugin_call_context *call, void *opaque,
                                      raw_gcode_firmware_result *result,
                                      Callback callback) noexcept
 {
@@ -142,6 +145,8 @@ inline void invoke_firmware_callback(void *opaque,
         return;
 
     initialize_firmware_result(result);
+    if (plugin_call_is_cancelled(call))
+        return;
     if (opaque == nullptr) {
         result->status = RAW_GCODE_FIRMWARE_STATUS_INVALID_ARGUMENT;
         return;
@@ -154,6 +159,8 @@ inline void invoke_firmware_callback(void *opaque,
         result->status = RAW_GCODE_FIRMWARE_STATUS_SUCCESS;
         result->text = holder->output.data();
         result->text_size = static_cast<uint64_t>(holder->output.size());
+    } catch (const PluginCancelled &) {
+        return;
     } catch (const std::exception &exception) {
         holder->output.clear();
         holder->error = exception.what();
@@ -167,109 +174,109 @@ inline void invoke_firmware_callback(void *opaque,
     }
 }
 
-inline void destroy_firmware_session(void *opaque) noexcept
+inline void destroy_firmware_session(const plugin_call_context *, void *opaque) noexcept
 {
     delete static_cast<GCodeFirmwareSessionHolder *>(opaque);
 }
 
-inline void begin_print_thunk(void *opaque,
+inline void begin_print_thunk(const plugin_call_context *call, void *opaque,
                               const print_handle *print,
                               const printing_plan_handle *plan,
                               raw_gcode_firmware_result *result) noexcept
 {
-    invoke_firmware_callback(opaque, result, [print, plan](GCodeFirmwareSession &session) {
+    invoke_firmware_callback(call, opaque, result, [print, plan](GCodeFirmwareSession &session) {
         if (print == nullptr || plan == nullptr)
             throw std::invalid_argument("Firmware begin_print received a null Print or plan.");
         return session.begin_print(Print(print), ConstPrintingPlan(plan));
     });
 }
 
-inline void begin_group_thunk(void *opaque,
+inline void begin_group_thunk(const plugin_call_context *call, void *opaque,
                               const printing_group_handle *group,
                               raw_gcode_firmware_result *result) noexcept
 {
-    invoke_firmware_callback(opaque, result, [group](GCodeFirmwareSession &session) {
+    invoke_firmware_callback(call, opaque, result, [group](GCodeFirmwareSession &session) {
         if (group == nullptr)
             throw std::invalid_argument("Firmware begin_group received a null group.");
         return session.begin_group(ConstPrintingGroup(group));
     });
 }
 
-inline void begin_layer_thunk(void *opaque,
+inline void begin_layer_thunk(const plugin_call_context *call, void *opaque,
                               const printing_layer_group_handle *layer_group,
                               raw_gcode_firmware_result *result) noexcept
 {
-    invoke_firmware_callback(opaque, result, [layer_group](GCodeFirmwareSession &session) {
+    invoke_firmware_callback(call, opaque, result, [layer_group](GCodeFirmwareSession &session) {
         if (layer_group == nullptr)
             throw std::invalid_argument("Firmware begin_layer received a null layer group.");
         return session.begin_layer(ConstPrintingLayerGroup(layer_group));
     });
 }
 
-inline void begin_tool_group_thunk(void *opaque,
+inline void begin_tool_group_thunk(const plugin_call_context *call, void *opaque,
                                    const printing_tool_group_handle *tool_group,
                                    raw_gcode_firmware_result *result) noexcept
 {
-    invoke_firmware_callback(opaque, result, [tool_group](GCodeFirmwareSession &session) {
+    invoke_firmware_callback(call, opaque, result, [tool_group](GCodeFirmwareSession &session) {
         if (tool_group == nullptr)
             throw std::invalid_argument("Firmware begin_tool_group received a null tool group.");
         return session.begin_tool_group(ConstPrintingToolGroup(tool_group));
     });
 }
 
-inline void write_extrusion_thunk(void *opaque,
+inline void write_extrusion_thunk(const plugin_call_context *call, void *opaque,
                                   const printing_extrusion_handle *extrusion,
                                   raw_gcode_firmware_result *result) noexcept
 {
-    invoke_firmware_callback(opaque, result, [extrusion](GCodeFirmwareSession &session) {
+    invoke_firmware_callback(call, opaque, result, [extrusion](GCodeFirmwareSession &session) {
         if (extrusion == nullptr)
             throw std::invalid_argument("Firmware write_extrusion received a null extrusion.");
         return session.write_extrusion(ConstPrintingExtrusion(extrusion));
     });
 }
 
-inline void write_event_thunk(void *opaque,
+inline void write_event_thunk(const plugin_call_context *call, void *opaque,
                               const extrusion_entity_handle *event_root,
                               raw_gcode_firmware_result *result) noexcept
 {
-    invoke_firmware_callback(opaque, result, [event_root](GCodeFirmwareSession &session) {
+    invoke_firmware_callback(call, opaque, result, [event_root](GCodeFirmwareSession &session) {
         if (event_root == nullptr)
             throw std::invalid_argument("Firmware write_event received a null event root.");
         return session.write_event(ExtrusionEntity(event_root));
     });
 }
 
-inline void end_tool_group_thunk(void *opaque, raw_gcode_firmware_result *result) noexcept
+inline void end_tool_group_thunk(const plugin_call_context *call, void *opaque, raw_gcode_firmware_result *result) noexcept
 {
-    invoke_firmware_callback(opaque, result, [](GCodeFirmwareSession &session) {
+    invoke_firmware_callback(call, opaque, result, [](GCodeFirmwareSession &session) {
         return session.end_tool_group();
     });
 }
 
-inline void end_layer_thunk(void *opaque, raw_gcode_firmware_result *result) noexcept
+inline void end_layer_thunk(const plugin_call_context *call, void *opaque, raw_gcode_firmware_result *result) noexcept
 {
-    invoke_firmware_callback(opaque, result, [](GCodeFirmwareSession &session) {
+    invoke_firmware_callback(call, opaque, result, [](GCodeFirmwareSession &session) {
         return session.end_layer();
     });
 }
 
-inline void end_group_thunk(void *opaque, raw_gcode_firmware_result *result) noexcept
+inline void end_group_thunk(const plugin_call_context *call, void *opaque, raw_gcode_firmware_result *result) noexcept
 {
-    invoke_firmware_callback(opaque, result, [](GCodeFirmwareSession &session) {
+    invoke_firmware_callback(call, opaque, result, [](GCodeFirmwareSession &session) {
         return session.end_group();
     });
 }
 
-inline void end_print_thunk(void *opaque, raw_gcode_firmware_result *result) noexcept
+inline void end_print_thunk(const plugin_call_context *call, void *opaque, raw_gcode_firmware_result *result) noexcept
 {
-    invoke_firmware_callback(opaque, result, [](GCodeFirmwareSession &session) {
+    invoke_firmware_callback(call, opaque, result, [](GCodeFirmwareSession &session) {
         return session.end_print();
     });
 }
 
-inline void reader_plugin_id_thunk(void *opaque, raw_gcode_firmware_result *result) noexcept
+inline void reader_plugin_id_thunk(const plugin_call_context *call, void *opaque, raw_gcode_firmware_result *result) noexcept
 {
-    invoke_firmware_callback(opaque, result, [](GCodeFirmwareSession &session) {
+    invoke_firmware_callback(call, opaque, result, [](GCodeFirmwareSession &session) {
         return session.reader_plugin_id();
     });
 }
@@ -296,8 +303,9 @@ inline const raw_gcode_firmware_vtable &firmware_session_vtable()
 
 } // namespace detail
 
+// Transfer a non-null session into an ABI instance that borrows call through destruction.
 inline raw_gcode_firmware_instance make_gcode_firmware_instance(
-    std::unique_ptr<GCodeFirmwareSession> session)
+    std::unique_ptr<GCodeFirmwareSession> session, const plugin_call_context *call)
 {
     if (!session)
         throw std::invalid_argument("A firmware instance needs a session object.");
@@ -309,6 +317,7 @@ inline raw_gcode_firmware_instance make_gcode_firmware_instance(
     instance.struct_size = sizeof(instance);
     instance.session = holder;
     instance.vtable = &detail::firmware_session_vtable();
+    instance.call = call;
     return instance;
 }
 
@@ -325,42 +334,42 @@ public:
         const ConstPrintingPlan &plan) const
     {
         raw_gcode_firmware_result result = make_result();
-        m_instance->vtable->begin_print(m_instance->session, print.handle(), plan.handle(), &result);
+        m_instance->vtable->begin_print(m_instance->call, m_instance->session, print.handle(), plan.handle(), &result);
         return consume(result);
     }
 
     std::string_view begin_group(const ConstPrintingGroup &group) const
     {
         raw_gcode_firmware_result result = make_result();
-        m_instance->vtable->begin_group(m_instance->session, group.handle(), &result);
+        m_instance->vtable->begin_group(m_instance->call, m_instance->session, group.handle(), &result);
         return consume(result);
     }
 
     std::string_view begin_layer(const ConstPrintingLayerGroup &layer_group) const
     {
         raw_gcode_firmware_result result = make_result();
-        m_instance->vtable->begin_layer(m_instance->session, layer_group.handle(), &result);
+        m_instance->vtable->begin_layer(m_instance->call, m_instance->session, layer_group.handle(), &result);
         return consume(result);
     }
 
     std::string_view begin_tool_group(const ConstPrintingToolGroup &tool_group) const
     {
         raw_gcode_firmware_result result = make_result();
-        m_instance->vtable->begin_tool_group(m_instance->session, tool_group.handle(), &result);
+        m_instance->vtable->begin_tool_group(m_instance->call, m_instance->session, tool_group.handle(), &result);
         return consume(result);
     }
 
     std::string_view write_extrusion(const ConstPrintingExtrusion &extrusion) const
     {
         raw_gcode_firmware_result result = make_result();
-        m_instance->vtable->write_extrusion(m_instance->session, extrusion.handle(), &result);
+        m_instance->vtable->write_extrusion(m_instance->call, m_instance->session, extrusion.handle(), &result);
         return consume(result);
     }
 
     std::string_view write_event(const ExtrusionEntity &event_root) const
     {
         raw_gcode_firmware_result result = make_result();
-        m_instance->vtable->write_event(m_instance->session, event_root.handle(), &result);
+        m_instance->vtable->write_event(m_instance->call, m_instance->session, event_root.handle(), &result);
         return consume(result);
     }
 
@@ -371,13 +380,14 @@ public:
     std::string reader_plugin_id() const
     {
         raw_gcode_firmware_result result = make_result();
-        m_instance->vtable->reader_plugin_id(m_instance->session, &result);
+        m_instance->vtable->reader_plugin_id(m_instance->call, m_instance->session, &result);
         return std::string(consume(result));
     }
 
 private:
     raw_gcode_firmware_result make_result() const
     {
+        PluginCall(m_instance->call).throw_if_cancelled();
         raw_gcode_firmware_result result = {};
         result.struct_size = sizeof(result);
         result.status = RAW_GCODE_FIRMWARE_STATUS_UNSET;
@@ -387,19 +397,23 @@ private:
     std::string_view invoke_end(gcode_firmware_end_scope_fn callback) const
     {
         raw_gcode_firmware_result result = make_result();
-        callback(m_instance->session, &result);
+        callback(m_instance->call, m_instance->session, &result);
         return consume(result);
     }
 
     std::string_view consume(const raw_gcode_firmware_result &result) const
     {
+        PluginCall(m_instance->call).throw_if_cancelled();
         if (result.status != RAW_GCODE_FIRMWARE_STATUS_SUCCESS) {
             const char *message = result.error_message != nullptr ?
                 result.error_message : "The G-code firmware callback failed.";
+            plugin_call_report_error(m_instance->call, message);
             throw std::runtime_error(message);
         }
-        if (result.text == nullptr && result.text_size != 0)
+        if (result.text == nullptr && result.text_size != 0) {
+            plugin_call_report_error(m_instance->call, "The G-code firmware returned invalid text.");
             throw std::runtime_error("The G-code firmware returned invalid text.");
+        }
         return result.text != nullptr ?
             std::string_view(result.text, static_cast<size_t>(result.text_size)) : std::string_view();
     }

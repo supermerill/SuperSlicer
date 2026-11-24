@@ -89,6 +89,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Api/plugin/c/slic3r_gcode_firmware.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_export.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_firmware.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h"
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
@@ -1749,16 +1750,72 @@ TEST_CASE("G-code exporter header is part of the plugin ABI registry", "[plugins
     CHECK(manifest_is_compatible("slic3r_slicing_step.h=2.3\n"));
     CHECK(manifest_is_compatible("slic3r_slicing_step.h=2.4\n"));
     CHECK_FALSE(manifest_is_compatible("slic3r_slicing_step.h=2.5\n"));
-    // The firmware context lost its renderer: only a 6.x manifest is accepted.
-    CHECK(SLIC3R_PLUGIN_API_STEP_GCODE_FIRMWARE_MAJOR == 6);
-    CHECK(manifest_is_compatible("steps/slic3r_step_gcode_firmware.h=6.0\n"));
+    // Creation and operation signatures require the typed v7 firmware ABI.
+    CHECK(SLIC3R_PLUGIN_API_STEP_GCODE_FIRMWARE_MAJOR == 7);
+    CHECK(manifest_is_compatible("steps/slic3r_step_gcode_firmware.h=7.0\n"));
+    CHECK_FALSE(manifest_is_compatible("steps/slic3r_step_gcode_firmware.h=6.0\n"));
     CHECK_FALSE(manifest_is_compatible("steps/slic3r_step_gcode_firmware.h=5.0\n"));
-    // The firmware table kept its layout and gained comments only, so a writer built against 6.0 still loads.
-    CHECK(SLIC3R_PLUGIN_API_GCODE_FIRMWARE_MAJOR == 6);
-    CHECK(SLIC3R_PLUGIN_API_GCODE_FIRMWARE_MINOR == 1);
-    CHECK(manifest_is_compatible("slic3r_gcode_firmware.h=6.0\n"));
-    CHECK(manifest_is_compatible("slic3r_gcode_firmware.h=6.1\n"));
-    CHECK_FALSE(manifest_is_compatible("slic3r_gcode_firmware.h=7.0\n"));
+    CHECK(SLIC3R_PLUGIN_API_GCODE_FIRMWARE_MAJOR == 7);
+    CHECK(SLIC3R_PLUGIN_API_GCODE_FIRMWARE_MINOR == 0);
+    CHECK_FALSE(manifest_is_compatible("slic3r_gcode_firmware.h=6.0\n"));
+    CHECK_FALSE(manifest_is_compatible("slic3r_gcode_firmware.h=6.1\n"));
+    CHECK(manifest_is_compatible("slic3r_gcode_firmware.h=7.0\n"));
+    CHECK_FALSE(manifest_is_compatible("steps/slic3r_step_gcode.h=6.1\n"));
+    CHECK(manifest_is_compatible("steps/slic3r_step_gcode.h=7.0\n"));
+    CHECK_FALSE(manifest_is_compatible("slic3r_gcode_reader.h=2.3\n"));
+    CHECK(manifest_is_compatible("slic3r_gcode_reader.h=3.0\n"));
+    CHECK_FALSE(manifest_is_compatible("steps/slic3r_step_gcode_reader.h=3.0\n"));
+    CHECK(manifest_is_compatible("steps/slic3r_step_gcode_reader.h=4.0\n"));
+}
+
+// Exercise admission of both service kinds using copies of the active tables.
+TEST_CASE("Firmware and Reader admission reject incomplete service tables",
+          "[plugins][gcode][firmware][reader][abi]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    const slicing_step_t step = GENERATE(GCODE_FIRMWARE, GCODE_READER);
+    const std::vector<Plugin *> providers = host.get_active_plugins_for_step(step);
+    REQUIRE_FALSE(providers.empty());
+    const Plugin &active = *providers.front();
+    CHECK_FALSE(active.has_legacy_lifecycle());
+    struct Probe {
+        raw_plugin_descriptor descriptor;
+        const raw_interface_header *table;
+    } probe{{sizeof(raw_plugin_descriptor), step, "test.service.admission", "Service admission probe",
+             "", "", 0, RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY, {}, 0, 0, nullptr, nullptr},
+            nullptr};
+    raw_gcode_firmware_interface firmware{};
+    raw_gcode_reader_interface reader{};
+    const plugin_vtable callbacks{
+        sizeof(plugin_vtable), {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        [](void *ctx) -> const raw_plugin_descriptor * { return &static_cast<Probe *>(ctx)->descriptor; },
+        [](void *, storage_handle *) -> int32_t { return PLUGIN_ERROR_OK; },
+        [](void *ctx, const char *) -> const raw_interface_header * { return static_cast<Probe *>(ctx)->table; },
+        nullptr, nullptr, nullptr, nullptr};
+    raw_interface_header *header = nullptr;
+    if (step == GCODE_FIRMWARE) {
+        REQUIRE(active.gcode_firmware_interface() != nullptr);
+        firmware = *active.gcode_firmware_interface();
+        header = &firmware.header;
+    } else {
+        REQUIRE(active.gcode_reader_interface() != nullptr);
+        reader = *active.gcode_reader_interface();
+        header = &reader.header;
+    }
+    probe.table = header;
+    Plugin candidate({&probe, &callbacks}, {}, {});
+    REQUIRE(candidate.validate_execution_interface() == nullptr);
+    SECTION("Reject an absent table") { probe.table = nullptr; }
+    SECTION("Reject a short table") { header->struct_size = sizeof(*header); }
+    SECTION("Reject the previous major") { --header->major; }
+    SECTION("Reject an absent mandatory operation") {
+        firmware.operations.destroy = nullptr;
+        reader.probe = nullptr;
+    }
+    CHECK(candidate.validate_execution_interface() != nullptr);
+    CHECK(candidate.gcode_firmware_interface() == nullptr);
+    CHECK(candidate.gcode_reader_interface() == nullptr);
 }
 
 // Require the operation signatures and the typed provider table; reject both old majors and unknown minors.

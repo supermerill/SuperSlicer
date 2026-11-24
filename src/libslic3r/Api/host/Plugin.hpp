@@ -40,6 +40,8 @@ struct raw_infill_pattern_interface;
 struct raw_seam_placer_interface;
 struct raw_bridge_detector_interface;
 struct raw_gcode_thumbnail_interface;
+struct raw_gcode_reader_interface;
+struct raw_gcode_firmware_interface;
 struct run_ctx_infill_pattern;
 struct run_ctx_infill_surface_recipe_modifier;
 struct plugin_call_context;
@@ -89,6 +91,8 @@ protected:
     const raw_seam_placer_interface *m_seam_placer_interface = nullptr;
     const raw_bridge_detector_interface *m_bridge_detector_interface = nullptr;
     const raw_gcode_thumbnail_interface *m_gcode_thumbnail_interface = nullptr;
+    const raw_gcode_reader_interface *m_gcode_reader_interface = nullptr;
+    const raw_gcode_firmware_interface *m_gcode_firmware_interface = nullptr;
     const char *m_interface_error = nullptr;
     // The ABI that the source declared, retained beyond registration.
     std::vector<PluginApiRequirement> m_declared_abi;
@@ -107,6 +111,10 @@ protected:
     const char *validate_bridge_detector_interface() noexcept;
     // Cache a complete encoder table or return the reason it cannot be admitted.
     const char *validate_gcode_thumbnail_interface() noexcept;
+    // Cache a complete Reader table or return the reason admission failed.
+    const char *validate_gcode_reader_interface() noexcept;
+    // Cache the required firmware operations or report an admission failure.
+    const char *validate_gcode_firmware_interface() noexcept;
     plugin_instance m_c_api;
     std::string m_id;
     std::string m_translation_domain;
@@ -162,7 +170,8 @@ public:
     // Check whether the host can dispatch every legacy job callback for this provider.
     bool has_legacy_lifecycle() const noexcept
     {
-        return m_step != SEAM_PLACER && m_c_api.vt->setup != nullptr &&
+        return m_step != SEAM_PLACER && m_step != GCODE_READER && m_step != GCODE_FIRMWARE &&
+            m_c_api.vt->setup != nullptr &&
             m_c_api.vt->setup_run != nullptr && m_c_api.vt->run != nullptr;
     }
 
@@ -209,6 +218,10 @@ public:
     const raw_bridge_detector_interface *bridge_detector_interface() const noexcept { return m_bridge_detector_interface; }
     // Borrow the admitted thumbnail encoder table, or null if it was not admitted.
     const raw_gcode_thumbnail_interface *gcode_thumbnail_interface() const noexcept { return m_gcode_thumbnail_interface; }
+    // Borrow the admitted Reader table, or null if it was not admitted.
+    const raw_gcode_reader_interface *gcode_reader_interface() const noexcept { return m_gcode_reader_interface; }
+    // Borrow the admitted firmware table.
+    const raw_gcode_firmware_interface *gcode_firmware_interface() const noexcept { return m_gcode_firmware_interface; }
     // Count and invoke the admitted pattern with the borrowed surface and state.
     int32_t generate_infill_pattern(const plugin_call_context *call, const void *state,
                                     const run_ctx_infill_pattern &surface) const;

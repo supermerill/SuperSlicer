@@ -25,7 +25,7 @@ MarlinGCodeReaderBase::MarlinGCodeReaderBase(orchestrator_handle *orchestrator) 
 {}
 
 bool MarlinGCodeReaderBase::consume_numeric_command(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,
@@ -42,7 +42,7 @@ bool MarlinGCodeReaderBase::consume_numeric_command(
 }
 
 void MarlinGCodeReaderBase::process_M104_M109(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,

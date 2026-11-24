@@ -1437,7 +1437,7 @@ TEST_CASE("Default firmware interprets scope events with its extrusion visitor",
 
     FirmwareInstanceOwner firmware(slic3r_api::make_gcode_firmware_instance(
         std::unique_ptr<slic3r_api::GCodeFirmwareSession>(
-            new slic3r_api::GCodeGeneration::DefaultGCodeFirmwareSession())));
+            new slic3r_api::GCodeGeneration::DefaultGCodeFirmwareSession()), nullptr));
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
@@ -4245,7 +4245,7 @@ TEST_CASE("A derived firmware may replace only the fan encoder",
             40.f));
 
     FirmwareInstanceOwner firmware(slic3r_api::make_gcode_firmware_instance(
-        std::unique_ptr<slic3r_api::GCodeFirmwareSession>(new CustomFanFirmwareSession())));
+        std::make_unique<CustomFanFirmwareSession>(), nullptr));
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
@@ -4290,7 +4290,7 @@ TEST_CASE("A derived firmware may extend extrusion traversal without replacing i
 
     std::vector<std::string> calls;
     FirmwareInstanceOwner firmware(slic3r_api::make_gcode_firmware_instance(
-        std::unique_ptr<slic3r_api::GCodeFirmwareSession>(new TraversalHookFirmwareSession(calls))));
+        std::make_unique<TraversalHookFirmwareSession>(calls), nullptr));
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
@@ -4802,7 +4802,7 @@ TEST_CASE("Default firmware handles ordered special commands and custom G-code",
     append_path_extrusion(tool_group, std::move(root));
 
     FirmwareInstanceOwner firmware(slic3r_api::make_gcode_firmware_instance(
-        std::unique_ptr<slic3r_api::GCodeFirmwareSession>(new PreviewInspectingFirmwareSession())));
+        std::make_unique<PreviewInspectingFirmwareSession>(), nullptr));
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {
@@ -4922,7 +4922,7 @@ TEST_CASE("The generic firmware session keeps every tool environment independent
 
     FirmwareInstanceOwner firmware(slic3r_api::make_gcode_firmware_instance(
         std::unique_ptr<slic3r_api::GCodeFirmwareSession>(
-            new slic3r_api::GCodeGeneration::DefaultGCodeFirmwareSession())));
+            new slic3r_api::GCodeGeneration::DefaultGCodeFirmwareSession()), nullptr));
     const boost::filesystem::path output_path = temporary_gcode_path();
     remove_output_pair(output_path);
     try {

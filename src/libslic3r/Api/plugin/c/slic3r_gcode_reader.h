@@ -5,8 +5,8 @@
 #ifndef slic3r_gcode_reader_h_
 #define slic3r_gcode_reader_h_
 
-#define SLIC3R_PLUGIN_API_GCODE_READER_MAJOR 2u
-#define SLIC3R_PLUGIN_API_GCODE_READER_MINOR 3u
+#define SLIC3R_PLUGIN_API_GCODE_READER_MAJOR 3u
+#define SLIC3R_PLUGIN_API_GCODE_READER_MINOR 0u
 
 #include <stdint.h>
 

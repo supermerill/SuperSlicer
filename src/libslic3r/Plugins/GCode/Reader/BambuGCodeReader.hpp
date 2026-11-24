@@ -76,7 +76,7 @@ protected:
     // Chain the parent text dispatch, then consume the Bambu dotted sub-codes
     // (M620.1 without X/Y/Z, G29.2...) as neutral commands. True means the
     // command was published here.
-    bool consume_text_command(const plugin_run_context &run_context,
+    bool consume_text_command(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               const GCodeLineParser::GCodeLine &line) const override;
@@ -84,7 +84,7 @@ protected:
     bool is_neutral_command(char letter, uint32_t number) const override;
     // Publish P2 / P3 as the platter / exhaust fan items and P1 or no P as the
     // fan of the active tool; any other P is handled by the Marlin 2 parser.
-    void process_M106_M107(const plugin_run_context &run_context,
+    void process_M106_M107(PluginCall run_context,
                            const run_ctx_gcode_reader &context,
                            GCodeStateTracker &state,
                            const GCodeLineParser::GCodeLine &line,

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `GCODE_FIRMWARE` and `GCODE_READER` use typed provider tables. Firmware
+  and `STEP_GCODE` require 7.0; the Reader operation and step headers require
+  3.0 and 4.0 respectively. Each Reader operation has private storage and
+  local failure, including when a firmware session rereads a script.
+  Standalone reads still need no Print. Python retains data views but
+  cannot call or provide either service.
+
 - `GCODE_THUMBNAIL` now requires `slic3r.gcode_thumbnail`, the step header
   at 2.0 and the thumbnail header at 3.0. Native text and raw-image encodes
   each run with their own provider context and report failures without

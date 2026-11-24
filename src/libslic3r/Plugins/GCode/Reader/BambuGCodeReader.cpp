@@ -189,7 +189,7 @@ uint32_t BambuGCodeReader::probe_impl(std::string_view prefix) const
 // X, Y or Z is a toolhead path: it is left unconsumed, so it is reported as
 // unknown.
 bool BambuGCodeReader::consume_text_command(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line) const
@@ -220,7 +220,7 @@ bool BambuGCodeReader::consume_text_command(
 // Marlin 2 parser keeps every other case: P0, P4..., or a part fan command while
 // no tool is known. As in the Marlin 2 parser, a command without S sets nothing.
 void BambuGCodeReader::process_M106_M107(
-    const plugin_run_context &run_context,
+    PluginCall run_context,
     const run_ctx_gcode_reader &context,
     GCodeStateTracker &state,
     const GCodeLineParser::GCodeLine &line,

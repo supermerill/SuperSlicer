@@ -48,8 +48,23 @@ from slic3r_api_generated import (
     RAW_PLUGIN_EXECUTION_SUCCESS,
     RawGcodeReaderEventItem,
     RawGcodeReaderState,
-    RunCtxGcodeReader,
 )
+from slic3r_api_generated import (
+    GCODE_READER_EMIT_EVENT, GCODE_READER_EMIT_FINAL_STATE, GCODE_READER_EMIT_PROBE,
+    GCODE_READER_GET_NEXT_CHUNK,
+)
+
+
+class RunCtxGcodeReader(ctypes.Structure):
+    """Private v3 Reader input used by the Python service mock until brick 12."""
+
+    _fields_ = [
+        ("operation", ctypes.c_int32), ("print", ctypes.c_void_p),
+        ("initial_state", ctypes.POINTER(RawGcodeReaderState)),
+        ("callback_context", ctypes.c_void_p), ("get_next_chunk", GCODE_READER_GET_NEXT_CHUNK),
+        ("emit_event", GCODE_READER_EMIT_EVENT), ("emit_final_state", GCODE_READER_EMIT_FINAL_STATE),
+        ("emit_probe", GCODE_READER_EMIT_PROBE),
+    ]
 from slic3r_orchestrator_views import OrchestratorView
 
 

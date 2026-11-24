@@ -45,17 +45,17 @@ protected:
     // complete stream to the common parser, then remove the registry on both
     // success and exception. The tracker address is only a run-local lookup
     // key and is never dereferenced after this call returns.
-    void read_impl(const plugin_run_context &run_context,
+    void read_impl(PluginCall run_context,
                    const run_ctx_gcode_reader &context,
                    GCodeStateTracker &state) const override;
     // Chain textual dispatch through the parent before trying Klipper's named
     // commands. True is returned only after a process_*() handler runs.
-    bool consume_text_command(const plugin_run_context &run_context,
+    bool consume_text_command(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               const GCodeLineParser::GCodeLine &line) const override;
     // Chain portable numeric commands first, then add Klipper M204.
-    bool consume_numeric_command(const plugin_run_context &run_context,
+    bool consume_numeric_command(PluginCall run_context,
                                  const run_ctx_gcode_reader &context,
                                  GCodeStateTracker &state,
                                  const GCodeLineParser::GCodeLine &line,
@@ -64,53 +64,53 @@ protected:
     // Resolve EXTRUDER=name against the Print configuration or conventional
     // external-file names and publish the resulting active tool.
     virtual void process_ACTIVATE_EXTRUDER(
-        const plugin_run_context &run_context,
+        PluginCall run_context,
         const run_ctx_gcode_reader &context,
         GCodeStateTracker &state,
         const GCodeLineParser::GCodeLine &line) const;
     // Preserve a valid pressure-advance command as a known state update. Its
     // value has no portable Reader item yet.
     virtual void process_SET_PRESSURE_ADVANCE(
-        const plugin_run_context &run_context,
+        PluginCall run_context,
         const run_ctx_gcode_reader &context,
         GCodeStateTracker &state,
         const GCodeLineParser::GCodeLine &line) const;
     // Resolve a named Klipper heater target and publish a non-waiting temperature event.
     virtual void process_SET_HEATER_TEMPERATURE(
-        const plugin_run_context &run_context,
+        PluginCall run_context,
         const run_ctx_gcode_reader &context,
         GCodeStateTracker &state,
         const GCodeLineParser::GCodeLine &line) const;
     // Resolve a named heater threshold and publish a wait with the known target only when the threshold proves it; otherwise publish an unchanged state update.
     virtual void process_TEMPERATURE_WAIT(
-        const plugin_run_context &run_context,
+        PluginCall run_context,
         const run_ctx_gcode_reader &context,
         GCodeStateTracker &state,
         const GCodeLineParser::GCodeLine &line) const;
     // Publish Klipper PAUSE as a timeline marker.
-    virtual void process_PAUSE(const plugin_run_context &run_context,
+    virtual void process_PAUSE(PluginCall run_context,
                                const run_ctx_gcode_reader &context,
                                GCodeStateTracker &state) const;
     // Definitions establish the canonical order used by subsequent named
     // START commands. With no definitions, START allocates IDs on first use.
     virtual void process_EXCLUDE_OBJECT_DEFINE(
-        const plugin_run_context &run_context,
+        PluginCall run_context,
         const run_ctx_gcode_reader &context,
         GCodeStateTracker &state,
         const GCodeLineParser::GCodeLine &line) const;
     virtual void process_EXCLUDE_OBJECT_START(
-        const plugin_run_context &run_context,
+        PluginCall run_context,
         const run_ctx_gcode_reader &context,
         GCodeStateTracker &state,
         const GCodeLineParser::GCodeLine &line) const;
     virtual void process_EXCLUDE_OBJECT_END(
-        const plugin_run_context &run_context,
+        PluginCall run_context,
         const run_ctx_gcode_reader &context,
         GCodeStateTracker &state,
         const GCodeLineParser::GCodeLine &line) const;
     // Resolve Klipper's S/P/T forms to the single portable acceleration active
     // after the command.
-    virtual void process_M204(const plugin_run_context &run_context,
+    virtual void process_M204(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,
                               const GCodeLineParser::GCodeLine &line) const;
@@ -129,7 +129,7 @@ private:
 
     // Resolve a named bed or tool heater and publish its target, proven wait, or state-only event.
     void publish_named_heater_event(
-        const plugin_run_context &run_context,
+        PluginCall run_context,
         const run_ctx_gcode_reader &context,
         GCodeStateTracker &state,
         std::string_view name,

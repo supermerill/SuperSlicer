@@ -63,8 +63,9 @@ public:
     // Borrow the optional Print for the lifetime of this service. It lets a
     // Reader resolve slicer configuration such as Klipper tool names; callers
     // parsing an external file may pass null. The Print must outlive every
-    // synchronous read or probe made through this facade.
-    GCodeReaderService(Orchestrator &orchestrator, Print *print);
+    // synchronous read or probe made through this facade. The optional parent
+    // must belong to the same host, Print and run and outlive all those calls.
+    GCodeReaderService(Orchestrator &orchestrator, Print *print, const plugin_call_context *parent = nullptr);
     slic3r_api::GCodeStateTracker read(std::string_view reader_plugin_id,
                                        const raw_gcode_reader_state &initial_state,
                                        GCodeReaderChunkSource source) const;
@@ -88,6 +89,7 @@ public:
 private:
     Orchestrator &m_orchestrator;
     Print *m_print;
+    const plugin_call_context *m_parent;
     slic3r_api::GCodeReaderService m_reader;
     mutable std::mutex m_viewer_mutex;
 };
@@ -116,7 +118,7 @@ slic3r_api::GCodeStateTracker read_gcode(
 // Probe every active Reader against the same bounded prefix and return the
 // winning stable id. Probe failures do not hide successful candidates.
 std::string detect_gcode_reader(Orchestrator &orchestrator, Print *print,
-                                std::string_view prefix);
+                                std::string_view prefix, const plugin_call_context *parent = nullptr);
 
 } // namespace Slic3r
 

@@ -80,10 +80,9 @@ public:
     // Resolve SEMM from the plan's tool visits. For cancellation, cache group copy
     // sets and completion counts, and declare only real catalog instances.
     std::string begin_print(const Print &print, const ConstPrintingPlan &plan) override;
-    // Build the plugin-side Reader client used to interpret custom G-code.
-    // Both handles remain host-owned and must outlive this firmware session.
+    // Build the Reader client for script rereads; the host, Print and provider call outlive this session.
     void set_gcode_reader_context(orchestrator_handle *orchestrator,
-                                  const print_handle *print);
+                                  const print_handle *print, const plugin_call_context *parent = nullptr);
     // Set the runtime identity of the state schema exchanged with the selected
     // Reader. Provider wiring calls this before the session is published.
     void set_reader_state_id(orchestrator_runtime_id reader_state_id);

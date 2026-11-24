@@ -13,6 +13,7 @@
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeStateTracker.hpp"
 
 /*
@@ -27,7 +28,7 @@ derived parser reaches end-of-stream.
 
 Typical provider control flow:
 
-    GCodeReaderPluginBase::run_impl()
+    GCodeReaderPluginBase::invoke()
         |
         +-- copy and validate initial_state -> GCodeStateTracker
         |
@@ -40,8 +41,8 @@ Typical provider control flow:
 
 The derived class never publishes the final state itself. This guarantees one
 final callback even when different providers organize their parsing loops
-differently. Exceptions and PluginCancelled are handled by PluginBase at the
-outer plugin boundary.
+differently. The table adapter returns failure on exceptions or cancellation.
+The separate probe operation publishes confidence without creating a tracker.
 
 No parser session or owning pointer crosses the ABI. The registered plugin may
 be called concurrently, so all per-input parser state belongs in read_impl()
@@ -62,7 +63,7 @@ protected:
     // State-only bookkeeping such as the physical line cursor remains in the
     // tracker and appears in the final state. The implementation must not
     // retain any of these references after returning.
-    virtual void read_impl(const plugin_run_context &run_context,
+    virtual void read_impl(PluginCall run_context,
                            const run_ctx_gcode_reader &context,
                            GCodeStateTracker &state) const = 0;
 
@@ -82,11 +83,11 @@ protected:
     // borrowed byte pair into a string_view. Return false only for the valid
     // null/zero end marker. The view becomes invalid at the next call because
     // a streaming host may refill the same buffer.
-    static bool next_chunk(const plugin_run_context &run_context,
+    static bool next_chunk(PluginCall run_context,
                            const run_ctx_gcode_reader &context,
                            std::string_view &bytes)
     {
-        throw_if_cancelled(&run_context);
+        run_context.throw_if_cancelled();
         raw_gcode_reader_chunk chunk = {};
         raw_gcode_reader_result result = make_result();
         context.get_next_chunk(context.callback_context, &chunk, &result);
@@ -106,12 +107,12 @@ protected:
     // tracker, then lend the same event to the host. Applying first means a
     // host rejection aborts the run and no contradictory final state is sent.
     // The caller keeps ownership of event and its item array.
-    static void publish(const plugin_run_context &run_context,
+    static void publish(PluginCall run_context,
                         const run_ctx_gcode_reader &context,
                         GCodeStateTracker &state,
                         const raw_gcode_reader_event &event)
     {
-        throw_if_cancelled(&run_context);
+        run_context.throw_if_cancelled();
         state.apply(event);
         raw_gcode_reader_result result = make_result();
         context.emit_event(context.callback_context, &event, &result);
@@ -119,7 +120,7 @@ protected:
     }
 
 private:
-    // Bind every derived provider to the non-pipeline GCODE_READER service.
+    // Bind every derived provider to the typed GCODE_READER service.
     slicing_step_t step_impl() const noexcept final { return GCODE_READER; }
 
     // Readers are addressable services that may all remain active at once.
@@ -128,13 +129,56 @@ private:
     // a generated PrintConfig selector.
     const char *exclusive_group_impl() const noexcept final { return ""; }
 
-    // Validate the typed payload, create the per-run state, invoke the derived
+    // Keep the generic job entry points unpublished for Readers.
+    bool legacy_lifecycle_enabled_impl() const noexcept final { return false; }
+    // Readers expose no generic job.
+    void run_impl(const plugin_run_context *) const final {}
+
+    // Borrow the immutable interface for the requested identity.
+    plugin_get_interface_fn get_interface_impl() const noexcept final
+    {
+        return [](void *ctx, const char *id) -> const raw_interface_header * {
+            if (id == nullptr || std::string_view(id) != SLIC3R_GCODE_READER_INTERFACE_ID)
+                return nullptr;
+            return &static_cast<GCodeReaderPluginBase *>(static_cast<PluginBase *>(ctx))->m_table.header;
+        };
+    }
+
+    // Convert C++ cancellation and failure to a status; diagnostics are copied by the host.
+    static int32_t invoke(void *ctx, const plugin_call_context *call, const run_ctx_gcode_reader *input,
+                          raw_gcode_reader_operation operation) noexcept
+    {
+        try {
+            PluginCall(call).throw_if_cancelled();
+            if (input == nullptr || input->operation != operation)
+                throw std::invalid_argument("G-code reader received an invalid operation.");
+            static_cast<const GCodeReaderPluginBase *>(ctx)->execute(PluginCall(call), input);
+            return !plugin_call_is_cancelled(call);
+        } catch (const PluginCancelled &) {
+        } catch (const std::exception &error) {
+            plugin_call_report_error(call, error.what());
+        } catch (...) {
+            plugin_call_report_error(call, "Unknown exception in G-code reader.");
+        }
+        return 0;
+    }
+
+    const raw_gcode_reader_interface m_table{
+        {sizeof(raw_gcode_reader_interface), SLIC3R_PLUGIN_API_STEP_GCODE_READER_MAJOR,
+         SLIC3R_PLUGIN_API_STEP_GCODE_READER_MINOR, const_cast<GCodeReaderPluginBase *>(this)},
+        [](void *ctx, const plugin_call_context *call, const run_ctx_gcode_reader *input) -> int32_t {
+            return invoke(ctx, call, input, RAW_GCODE_READER_OPERATION_READ);
+        },
+        [](void *ctx, const plugin_call_context *call, const run_ctx_gcode_reader *input) -> int32_t {
+            return invoke(ctx, call, input, RAW_GCODE_READER_OPERATION_PROBE);
+        }};
+
+    // Validate the typed inputs, create the per-operation state, invoke the derived
     // parser and finally lend the complete state to the host. The final state
     // callback occurs only after read_impl() returned normally and cancellation
     // was checked once more, so failed or cancelled runs cannot look complete.
-    void run_impl(const plugin_run_context *run_context) const final
+    void execute(PluginCall call, const run_ctx_gcode_reader *context) const
     {
-        run_ctx_gcode_reader *context = plugin_ctx_as_gcode_reader(run_context);
         if (context == nullptr || context->get_next_chunk == nullptr)
             throw std::invalid_argument("G-code reader received an incomplete synchronous context.");
 
@@ -143,11 +187,12 @@ private:
                 throw std::invalid_argument("G-code reader probe has no result callback.");
             std::string prefix;
             std::string_view chunk;
-            while (next_chunk(*run_context, *context, chunk))
+            while (next_chunk(call, *context, chunk))
                 prefix.append(chunk.data(), chunk.size());
             const uint32_t confidence = probe_impl(prefix);
             if (confidence > 100)
                 throw std::invalid_argument("G-code reader probe confidence exceeds 100.");
+            call.throw_if_cancelled();
             raw_gcode_reader_result result = make_result();
             context->emit_probe(context->callback_context, confidence, &result);
             require_success(result, "The host rejected the G-code reader probe result.");
@@ -162,8 +207,8 @@ private:
         GCodeStateTracker state(*context->initial_state);
         if (state.reader_id() != reader_state_id_impl())
             throw std::invalid_argument("The initial G-code Reader state belongs to another Reader identity.");
-        read_impl(*run_context, *context, state);
-        throw_if_cancelled(run_context);
+        read_impl(call, *context, state);
+        call.throw_if_cancelled();
         if (state.reader_id() != reader_state_id_impl())
             throw std::invalid_argument("The G-code Reader changed its state identity while parsing.");
 

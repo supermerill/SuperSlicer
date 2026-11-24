@@ -17,6 +17,7 @@
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
 #include "libslic3r/Api/plugin/cpp/OrchestratorViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeStateTracker.hpp"
 
 /*
@@ -24,22 +25,21 @@ Plugin-side G-code Reader client
 ================================
 
 GCodeReaderService lets a C++ plugin synchronously execute another active
-plugin implementing GCODE_READER. It uses only the generic orchestrator API:
-there is no special Reader callback supplied by the host.
+plugin implementing GCODE_READER. The host binds the selected typed Reader for
+each request and retains its storage until the operation returns.
 
     firmware session
         `-- GCodeReaderService::read(reader id, initial state, source)
               |-- find the active Reader through OrchestratorView
-              |-- execute it with a temporary run_ctx_gcode_reader
+              |-- bind and invoke its read operation with borrowed inputs
               |-- lend chunks and validate every emitted event
               `-- copy and return the final state
 
-The orchestrator and optional Print are borrowed and must outlive this helper.
+The orchestrator, optional Print and enclosing call are borrowed and must
+outlive each request. Each request has local failure, even if it has a parent.
 Every callback context and raw state is local to read(); the returned tracker
-owns its data. Calls through one helper are serialized because the generic
-plugin execution contract does not permit concurrent execution of one provider
-instance. Detection by file contents remains a host responsibility: this
-helper always executes one exact identifier.
+owns its data. Calls through one helper are serialized. Detection by file
+contents remains a host responsibility: this helper uses one exact identifier.
 */
 
 namespace slic3r_api {
@@ -53,9 +53,12 @@ using GCodeReaderChunkSource = std::function<std::string_view()>;
 class GCodeReaderService
 {
 public:
+    // Borrow the host and optional Print. A parent must belong to the same host,
+    // Print and run, and must remain live until all reads return.
     GCodeReaderService(orchestrator_handle *orchestrator,
-                       const print_handle *print = nullptr)
-        : m_orchestrator(require_orchestrator(orchestrator)), m_print(print)
+                       const print_handle *print = nullptr,
+                       const plugin_call_context *parent = nullptr)
+        : m_orchestrator(require_orchestrator(orchestrator)), m_print(print), m_parent(parent)
     {}
 
     GCodeReaderService(const GCodeReaderService &) = delete;
@@ -93,7 +96,9 @@ public:
         Invocation invocation(std::move(source), m_print, initial_state);
         run_ctx_gcode_reader context = invocation.context();
         const raw_plugin_execution_status status =
-            m_orchestrator.execute(plugin, m_print, context);
+            execute_read(m_orchestrator.handle(), plugin.handle(), m_parent, context);
+        if (status == RAW_PLUGIN_EXECUTION_CANCELLED)
+            throw PluginCancelled{};
         // A provider must stop when a host callback rejects its data. Retain
         // that failure even if a malformed provider ignores the callback
         // result and reports overall success afterward.
@@ -121,6 +126,9 @@ public:
     }
 
 private:
+    // Run one read with local failure and release its storage before returning.
+    static SLIC3R_HOST_API raw_plugin_execution_status execute_read(orchestrator_handle *,
+        const orchestrator_plugin_handle *, const plugin_call_context *, const run_ctx_gcode_reader &);
     static orchestrator_handle *require_orchestrator(orchestrator_handle *orchestrator)
     {
         if (orchestrator == nullptr)
@@ -310,8 +318,6 @@ private:
                                        const std::string &id)
     {
         switch (status) {
-        case RAW_PLUGIN_EXECUTION_CANCELLED:
-            return "G-code reader plugin '" + id + "' was cancelled.";
         case RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT:
             return "G-code reader plugin '" + id + "' received an invalid execution request.";
         case RAW_PLUGIN_EXECUTION_INACTIVE:
@@ -325,6 +331,7 @@ private:
 
     OrchestratorView m_orchestrator;
     const print_handle *m_print;
+    const plugin_call_context *m_parent;
     mutable std::mutex m_mutex;
 };
 

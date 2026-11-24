@@ -284,6 +284,25 @@ and destination unchanged when it refuses the call for either reason.
 
 ## Layer extrusion editing
 
+### `GCODE_FIRMWARE` and `GCODE_READER`
+
+Firmware providers declare `slic3r_gcode_firmware.h = 7.0` and
+`steps/slic3r_step_gcode_firmware.h = 7.0`, and publish
+`slic3r.gcode_firmware`. A writer declares the firmware header and
+`steps/slic3r_step_gcode.h = 7.0`. Its borrowed firmware instance carries
+the provider call. The host retains that call and storage through session
+destruction. A writer consumes borrowed text before the next callback.
+
+Reader providers declare `slic3r_gcode_reader.h = 3.0` and
+`steps/slic3r_step_gcode_reader.h = 4.0`, and publish `slic3r.gcode_reader`.
+Each read or probe owns a local call and storage, valid only through that
+operation. Input chunks and callback data stay borrowed; clients retain
+only copied results. A failed probe does not stop the next candidate; if
+no probe recognizes a dialect, the active default Reader is used. A Reader
+can parse without a Print. Firmware passes its provider call as parent when
+rereading scripts; a parent stop is observed without propagating Reader errors
+back to the parent. Python retains data views without callable service tables.
+
 ### `GCODE_THUMBNAIL`
 
 Providers declare `slic3r_gcode_thumbnail.h = 3.0` and
