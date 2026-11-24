@@ -270,6 +270,21 @@ Off stops every automatic reference and request; a Ramp, even at factor 0, only
 scales the positive rampable roles, so bridges and support interfaces keep their
 value. A published program is validated before use.
 
+The `layer_extrusion_edit.fan_timing` group runs after every fan policy, at
+`LAYER_EXTRUSION_EDIT_PRIORITY_FAN_TEMPORAL` (40). Its built-in provider,
+`layer_extrusion_edit.fan_timing.default`, defines and applies the printer
+settings `fan_speedup_time`, `fan_speedup_overhangs` and `fan_kickstart`: a rise
+of the requests starts earlier by the delay of modeled print time, and may start
+with a kick at 100%. It changes when the requests take effect, not their speed or
+the geometry: a path is cut with `split_leaf_at_lengths()` where a request must
+change. Unlike the other stages, it also moves Override and other plugins'
+requests, as the legacy fan mover did.
+Nothing is anticipated across a tool group, a barrier (custom G-code, special
+command, heater, service fan event) or the start of a layer. Another provider of
+the group reads the same settings; without a selected provider, they are ignored.
+`LAYER_EXTRUSION_EDIT_PRIORITY_FAN_REGIONAL` (18) is reserved for plugins that set
+requests per region before the standard policy.
+
 Every later policy preserves Override (including zero) and other plugins' modes;
 Automatic zero is a real request but may be transformed. No intermediate fan
 compaction is performed. The standard materializes inherited collection requests

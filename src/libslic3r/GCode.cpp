@@ -3617,11 +3617,11 @@ void GCodeGenerator::process_layers(
         if (fan_mover.get() == nullptr)
             fan_mover.reset(new Slic3r::FanMover(
                 writer, config,
-                std::abs((float)config.fan_speedup_time.value),
-                config.fan_speedup_time.value > 0,
+                std::abs((float)config_value(config, "fan_speedup_time")),
+                config_value(config, "fan_speedup_time") > 0,
                 config.use_relative_e_distances.value,
-                config.fan_speedup_overhangs.value,
-                (float)config.fan_kickstart.value));
+                config_value(config, "fan_speedup_overhangs") != 0,
+                (float)config_value(config, "fan_kickstart")));
         //flush as it's a whole layer
         this->m_throw_if_canceled();
         return fan_mover->process_gcode(in, true);
@@ -3778,11 +3778,11 @@ void GCodeGenerator::process_layers(
         if (fan_mover.get() == nullptr)
             fan_mover.reset(new Slic3r::FanMover(
                 writer, config,
-                std::abs((float)config.fan_speedup_time.value),
-                config.fan_speedup_time.value > 0,
+                std::abs((float)config_value(config, "fan_speedup_time")),
+                config_value(config, "fan_speedup_time") > 0,
                 config.use_relative_e_distances.value,
-                config.fan_speedup_overhangs.value,
-                (float)config.fan_kickstart.value));
+                config_value(config, "fan_speedup_overhangs") != 0,
+                (float)config_value(config, "fan_kickstart")));
         this->m_throw_if_canceled();
         //flush as it's a whole layer
         return fan_mover->process_gcode(in, true);
@@ -3948,7 +3948,7 @@ std::string GCodeGenerator::placeholder_parser_process(
             }
         }
         // add tag for fan_mover, to avoid to touch this section.
-        if (!output.empty() && (m_config.gcode_comments || m_config.fan_speedup_time.value != 0 || m_config.fan_kickstart.value != 0 )) {
+        if (!output.empty() && (m_config.gcode_comments || config_value(m_config, "fan_speedup_time") != 0 || config_value(m_config, "fan_kickstart") != 0)) {
             output = "; custom gcode: " + name + "\n" + output;
             check_add_eol(output);
             output += "; custom gcode end: "+ name + "\n";

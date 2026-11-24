@@ -143,6 +143,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Plugins/LayerExtrusionEdit/DefaultTravelDeceleration.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/DynamicFan.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/FanCooling.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/FanSpeedup.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/FirstLayerFan.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/FirstLayerFlow.hpp"
 #include "libslic3r/Plugins/Ordering/DefaultOrdering.hpp"
@@ -957,6 +958,8 @@ void register_builtin_plugins(orchestrator_handle *orchestrator)
         slic3r_api::LayerExtrusionEdit::FirstLayerFanPlugin::register_first_layer_fan_plugin);
     register_builtin_plugin(orchestrator, "layer_extrusion_edit.fan.dynamic",
         slic3r_api::LayerExtrusionEdit::DynamicFanPlugin::register_dynamic_fan_plugin);
+    register_builtin_plugin(orchestrator, "layer_extrusion_edit.fan_timing.default",
+        slic3r_api::LayerExtrusionEdit::FanSpeedupPlugin::register_fan_speedup_plugin);
     register_builtin_plugin(orchestrator, "layer_extrusion_edit.fan.default",
         slic3r_api::LayerExtrusionEdit::DefaultFanPlugin::register_default_fan_plugin);
     register_builtin_plugin(orchestrator, "layer_extrusion_edit.temperature.default",

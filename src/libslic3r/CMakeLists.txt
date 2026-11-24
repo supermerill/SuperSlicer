@@ -464,6 +464,10 @@ set(SLIC3R_SOURCES
 	Plugins/LayerExtrusionEdit/ExtrusionScopeHelpers.hpp
 	Plugins/LayerExtrusionEdit/FanCooling.cpp
 	Plugins/LayerExtrusionEdit/FanCooling.hpp
+	Plugins/LayerExtrusionEdit/FanSpeedup.cpp
+	Plugins/LayerExtrusionEdit/FanSpeedup.hpp
+	Plugins/LayerExtrusionEdit/FanSpeedup/FanSpeedupTree.hpp
+	Plugins/LayerExtrusionEdit/FanSpeedup/FanTimeline.hpp
 	Plugins/LayerExtrusionEdit/FanTreeHelpers.cpp
 	Plugins/LayerExtrusionEdit/FanTreeHelpers.hpp
 	Plugins/LayerExtrusionEdit/FirstLayerFan.cpp

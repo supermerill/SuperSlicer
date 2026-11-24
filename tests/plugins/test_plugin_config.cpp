@@ -2077,30 +2077,6 @@ TEST_CASE("The skirt option audit keeps unproven and native-prefix consumers con
     }
 }
 
-// The fan timing options reshape the extrusion tree at the layer edit step. Without a fan timing
-// plugin they are ignored: a non-default value must not stop the slicing.
-TEST_CASE("Fan timing options invalidate the layer edit and are ignored without a fan timing plugin",
-          "[plugins][config][setting-support][fan-policy]")
-{
-    using namespace Slic3r;
-    const PrintConfigDef &definitions = PrintConfigDef::instance();
-    for (const char *key : {"fan_speedup_time", "fan_speedup_overhangs", "fan_kickstart"}) {
-        CAPTURE(key);
-        const ConfigOptionDef *definition = definitions.get(key);
-        REQUIRE(definition != nullptr);
-        CHECK(definition->invalidates_step == STEP_LAYER_EXTRUSION_EDIT);
-        CHECK(definition->required_plugin_group.empty());
-    }
-
-    const std::function<const Plugin *(const std::string &)> no_provider =
-        [](const std::string &) -> const Plugin * { return nullptr; };
-    DynamicConfig config;
-    config.set_key_value("fan_speedup_time", new ConfigOptionFloat(0.5));
-    config.set_key_value("fan_speedup_overhangs", new ConfigOptionBool(false));
-    config.set_key_value("fan_kickstart", new ConfigOptionFloat(2.));
-    CHECK_FALSE(Steps::unsupported_active_setting(Orchestrator::instance(), definitions, config, no_provider));
-}
-
 // Check a minimal definition/config against borrowed provider metadata without
 // changing registration. Resolver counts prove absent/default values skip selection.
 TEST_CASE("Active settings require support from the selected exclusive-group plugin",
