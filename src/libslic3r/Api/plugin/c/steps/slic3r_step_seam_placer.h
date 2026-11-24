@@ -5,171 +5,60 @@
 #ifndef slic3r_step_seam_placer_h_
 #define slic3r_step_seam_placer_h_
 
-#define SLIC3R_PLUGIN_API_STEP_SEAM_PLACER_MAJOR 3u
+#define SLIC3R_PLUGIN_API_STEP_SEAM_PLACER_MAJOR 4u
 #define SLIC3R_PLUGIN_API_STEP_SEAM_PLACER_MINOR 0u
-
-#include <stdint.h>
+#define SLIC3R_SEAM_PLACER_INTERFACE_ID "slic3r.seam_placer"
 
 #include "../slic3r_extrusion_entity.h"
+#include "../slic3r_plugin_call_context.h"
+#include "../slic3r_plugin_types.h"
 #include "../slic3r_printing_plan.h"
-#include "slic3r_step_common.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /*
-Seam placer service contract
-============================
+The selected SEAM_PLACER provider publishes this table through get_interface.
+The host calls create once per batch of PrintRegions, then get_priority to
+rank regions sharing a loop and place_seam to choose its start point. The host
+destroys the published session exactly once after all placement workers join.
 
-A SEAM_PLACER call follows one ownership-preserving sequence:
-
-1. The consumer puts a borrowed PrintingPlan and the PrintRegions assigned to
-   this provider in run_ctx_seam_placer.
-2. The orchestrator executes the selected provider to create a session for that
-   plan.
-3. The provider initializes that session once and publishes it in instance.
-4. The consumer calls place_seam for loops from that plan, then calls destroy
-   exactly once when the plan no longer needs the service.
-
-Publishing instance transfers ownership of session to the consumer. It does
-not transfer ownership of the plugin, plan, loops, or layer regions.
-
-After initialization, get_priority and place_seam may be called concurrently.
-Result storage remains owned by the caller; only error_message is borrowed
-until the next callback of either kind on the same thread or until the session
-is destroyed. Providers must not allow C++ exceptions to cross this interface.
+The call context identifies the provider on every operation. It remains host
+owned. Use plugin_call_report_error to copy a diagnostic into the host before
+returning failure; no exception or borrowed diagnostic crosses the boundary.
+Create, priority and placement return 1 on success and 0 on error or
+cancellation. Output is written only on success. Destruction still runs after
+a stop. The provider must not retain the batch array or free host geometry.
+Priority and placement may run concurrently against the same initialized
+session; the host supplies immutable input geometry for each invocation.
 */
 
-typedef enum raw_seam_placer_status {
-    /* The callback did not publish a result. */
-    RAW_SEAM_PLACER_STATUS_UNSET = 0,
-    /* point contains a valid proposed seam. */
-    RAW_SEAM_PLACER_STATUS_SUCCESS,
-    /* The instance, loop, layer region, or output structure was invalid. */
-    RAW_SEAM_PLACER_STATUS_INVALID_ARGUMENT,
-    /* The provider failed; error_message may describe the failure. */
-    RAW_SEAM_PLACER_STATUS_ERROR
-} raw_seam_placer_status;
+/* Prepare and transfer a session for the borrowed plan and region array. */
+typedef int32_t (*seam_placer_create_fn)(void *ctx, const plugin_call_context *call,
+    printing_plan_handle *plan, const print_region_handle *const *regions, uint32_t region_count, void **session);
 
-/*
-Output storage supplied by the caller for one place_seam invocation.
+/* Release the session transferred by create, without releasing host storage. */
+typedef void (*seam_placer_destroy_fn)(const plugin_call_context *call, void *session);
 
-The caller zero-initializes the structure and sets struct_size. A provider that
-can write the complete declared structure resets the remaining fields, then
-publishes one terminal status. point is meaningful only for SUCCESS and
-error_message is optional for ERROR.
-*/
-typedef struct raw_seam_placer_result {
-    /* Set to sizeof(raw_seam_placer_result) by the caller. */
-    uint32_t struct_size;
-    raw_seam_placer_status status;
-    c_point point;
-    /* Borrowed diagnostic; see the lifetime rule in the file introduction. */
-    const char *error_message;
-} raw_seam_placer_result;
+/* Rank a borrowed loop and region; higher finite priorities win. */
+typedef int32_t (*seam_placer_priority_fn)(const plugin_call_context *call, const void *session,
+    const extrusion_entity_handle *loop, const layer_region_handle *region, float *priority);
 
-/*
-Output storage supplied by the caller for one get_priority invocation.
+/* Choose a point on the loop; approach and output use scaled platter XY. */
+typedef int32_t (*seam_placer_place_fn)(const plugin_call_context *call, const void *session,
+    const extrusion_entity_handle *loop, const layer_region_handle *region, c_point approach, c_point *point);
 
-The caller zero-initializes the structure and sets struct_size. priority is
-meaningful only for SUCCESS and must be finite. Larger values win; exact ties
-are resolved by the consumer's stable LayerRegion order. error_message follows
-the same borrowed lifetime as raw_seam_placer_result::error_message.
-*/
-typedef struct raw_seam_placer_priority_result {
-    uint32_t struct_size;
-    raw_seam_placer_status status;
-    float priority;
-    const char *error_message;
-} raw_seam_placer_priority_result;
-
-/* Release one published session; the consumer calls this exactly once. */
-typedef void (*seam_placer_destroy_fn)(void *session);
-
-/*
-Ask one initialized session to choose a point on loop for layer_region.
-
-loop is geometry from the initialized plan. layer_region is the source region
-chosen for the surrounding PrintingExtrusion and supplies its effective
-per-region configuration. Both handles remain host-owned and are valid for the
-duration of the callback; the provider must neither free nor retain them past
-their owner lifetimes. start_position is the current tool position in scaled
-platter coordinates and may be ignored by a position-independent policy.
-*/
-typedef void (*seam_placer_place_fn)(
-    const void *session,
-    const extrusion_entity_handle *loop,
-    const layer_region_handle *layer_region,
-    c_point start_position,
-    raw_seam_placer_result *result);
-
-/*
-Rank one candidate LayerRegion for loop when several regions own its geometry.
-
-The loop and region are borrowed from the initialized plan. The callback must
-not mutate either object. It may inspect regional configuration and immutable
-session caches. Consumers do not call this callback when only one candidate
-region exists.
-*/
-typedef void (*seam_placer_priority_fn)(
-    const void *session,
-    const extrusion_entity_handle *loop,
-    const layer_region_handle *layer_region,
-    raw_seam_placer_priority_result *result);
-
-typedef struct raw_seam_placer_vtable {
-    /* Set to sizeof(raw_seam_placer_vtable) by the provider. */
-    uint32_t struct_size;
+typedef struct raw_seam_placer_interface {
+    raw_interface_header header;
+    seam_placer_create_fn create;
     seam_placer_destroy_fn destroy;
     seam_placer_priority_fn get_priority;
     seam_placer_place_fn place_seam;
-} raw_seam_placer_vtable;
-
-/* Move-only service value published by a provider and consumed by one owner. */
-typedef struct raw_seam_placer_instance {
-    /* Set to sizeof(raw_seam_placer_instance) by the provider. */
-    uint32_t struct_size;
-    /* Provider-owned state transferred to the consumer. */
-    void *session;
-    /* Static callback table that must outlive session. */
-    const raw_seam_placer_vtable *vtable;
-} raw_seam_placer_instance;
-
-/*
-Single payload used to create a seam placer session.
-
-plan and regions are borrowed and remain owned by the caller. regions contains
-the distinct PrintRegions whose regional selector chose this provider, in
-stable first-encounter order. The array is valid only for run(), while the
-pointed-to PrintRegions remain valid with the Print. A successful provider
-writes a complete instance into an initially zeroed instance during run().
-Ownership then transfers to the consumer, which must clear or otherwise
-invalidate the source value and eventually invoke destroy exactly once.
-*/
-typedef struct run_ctx_seam_placer {
-    printing_plan_handle *plan;
-    const print_region_handle *const *regions;
-    uint32_t region_count;
-    raw_seam_placer_instance instance;
-} run_ctx_seam_placer;
-
-/*
-Return the borrowed service payload only while a SEAM_PLACER plugin is running.
-
-The returned pointer aliases plugin_run_context::data. It must not be freed or
-retained after the run callback and is NULL for every other step.
-*/
-static inline run_ctx_seam_placer *
-plugin_ctx_as_seam_placer(const plugin_run_context *ctx)
-{
-    if (ctx == NULL || ctx->step != SEAM_PLACER)
-        return NULL;
-    return (run_ctx_seam_placer *)ctx->data;
-}
+} raw_seam_placer_interface;
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif // slic3r_step_seam_placer_h_
+#endif

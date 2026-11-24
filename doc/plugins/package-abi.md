@@ -283,6 +283,22 @@ and destination unchanged when it refuses the call for either reason.
 
 ## Layer extrusion editing
 
+### `SEAM_PLACER`
+
+A `SEAM_PLACER` provider declares `steps/slic3r_step_seam_placer.h = 4.0`
+and publishes `slic3r.seam_placer` through `get_interface`. The host validates
+the header and all four operations at activation. There is no fallback to
+the legacy cycle. Every callback receives the provider's call context. Join
+all placement workers before destroying the session. A package declaring
+the 3.0 seam header is incompatible and must be adapted and rebuilt; the
+global plugin ABI stays unchanged. Native C++ providers implementing
+`SeamPlacerPlugin` receive an initialization view with the borrowed
+`PluginCall`, optional Print and phase progress; region settings come from
+the supplied regions. Do not retain the initialization view after creating
+the session. The host binding retains storage through destruction.
+
+### `STEP_LAYER_EXTRUSION_EDIT`
+
 A `STEP_LAYER_EXTRUSION_EDIT` provider publishes `slic3r.pipeline` and
 declares `steps/slic3r_step_layer_extrusion_edit.h = 1.2` in `[abi]`.
 The 1.2 batch lends `{count, groups}` from setup through finalization.

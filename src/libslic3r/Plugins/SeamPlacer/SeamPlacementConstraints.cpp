@@ -429,7 +429,7 @@ double SeamPlacementConstraints::Curve::parameter(double angle) const
 
 void SeamPlacementConstraints::initialize(
     const PrintingPlan &plan, storage_handle *storage,
-    const plugin_run_context *run_context)
+    const SeamInitialization *run_context)
 {
     initialize_impl(plan, storage, nullptr, run_context);
 }
@@ -437,7 +437,7 @@ void SeamPlacementConstraints::initialize(
 void SeamPlacementConstraints::initialize_for_regions(
     const PrintingPlan &plan, storage_handle *storage,
     const std::vector<PrintRegion> &regions,
-    const plugin_run_context *run_context)
+    const SeamInitialization *run_context)
 {
     initialize_impl(plan, storage, &regions, run_context);
 }
@@ -445,7 +445,7 @@ void SeamPlacementConstraints::initialize_for_regions(
 void SeamPlacementConstraints::initialize_impl(
     const PrintingPlan &plan, storage_handle *storage,
     const std::vector<PrintRegion> *regions,
-    const plugin_run_context *run_context)
+    const SeamInitialization *run_context)
 {
     InitializationCancellation::check(run_context);
     // Build the replacement cache locally so a projection or slicing exception
@@ -534,7 +534,8 @@ void SeamPlacementConstraints::initialize_impl(
             // Raw loops of the regular slicing; the transform must be set (a zeroed one crushes the mesh).
             c_mesh_slicing_params slicing_params={};
             slicing_params.transform=matrix4d_mul(transform,volume_get_matrix(volume.handle()));
-            std::vector<StoredPolygonCollection> slices=volume.mesh().slice_to_polygons(storage,slicing_params,zs,run_context);
+            std::vector<StoredPolygonCollection> slices=volume.mesh().slice_to_polygons(storage,slicing_params,zs,
+                run_context == nullptr ? PluginCall(nullptr) : run_context->call);
             InitializationCancellation::check(run_context);
             for (uint32_t l=0;l<object.layer_count();++l) {
                 InitializationCancellation::check_periodic(run_context, l);

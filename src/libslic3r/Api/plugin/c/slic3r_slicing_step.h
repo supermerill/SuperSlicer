@@ -110,8 +110,7 @@ enum slicing_step_values
 
     /*
     Service plugin that creates one initialized seam-placement session for a
-    PrintingPlan. Consumers execute the selected provider explicitly and then
-    call the session published in run_ctx_seam_placer.
+    PrintingPlan. Consumers call the selected provider's typed seam table.
     */
     SEAM_PLACER                    = 10250,
 

@@ -1610,7 +1610,7 @@ private:
         PrintingPlan plan(payload.plan);
         call.throw_if_cancelled();
         const SeamPlacement::SeamPlacerRouter seam_router(
-            m_orchestrator, print, plan, call.storage());
+            m_orchestrator, print, plan, call.storage(), call.context());
         call.throw_if_cancelled();
         const KDTreeOrderingEngine ordering_engine;
         const c_point print_start = initial_print_position(print);

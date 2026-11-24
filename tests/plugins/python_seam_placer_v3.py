@@ -3,12 +3,12 @@
 #/|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 #/|/
 
-"""Provider and consumer views for the ``SEAM_PLACER`` service.
+"""Private v3 fixture for the Python seam provider and consumer tests.
 
 A provider derives :class:`SeamPlacerSession`, then publishes one initialized
 session from its plugin ``run()`` callback::
 
-    context = api.seam_placer_context(run_ctx_address)
+    context = SeamPlacerContext.from_seam_placer_run_context(api, run_ctx_address)
     if context is not None:
         context.publish_seam_placer(MySeamPlacerSession())
 
@@ -45,24 +45,53 @@ from slic3r_api_generated import (
     CPoint,
     PluginRunContext,
     RAW_EXTRUSION_ARC_ORIENTATION_CCW,
-    RAW_SEAM_PLACER_STATUS_ERROR,
-    RAW_SEAM_PLACER_STATUS_INVALID_ARGUMENT,
-    RAW_SEAM_PLACER_STATUS_SUCCESS,
-    RAW_SEAM_PLACER_STATUS_UNSET,
-    RawSeamPlacerInstance,
-    RawSeamPlacerPriorityResult,
-    RawSeamPlacerResult,
-    RunCtxSeamPlacer,
     SCALED_EPSILON,
     SEAM_PLACER,
-    SEAM_PLACER_DESTROY,
-    SEAM_PLACER_PLACE,
-    SEAM_PLACER_PRIORITY,
 )
 from slic3r_extrusion_views import ExtrusionEntity
 from slic3r_datatree_views import LayerRegion, PrintRegion
 from slic3r_geometry_views import as_point
 from slic3r_printing_plan_views import PrintingPlan
+
+
+# Keep the wire layout of the callbacks used by this test independent of the SDK.
+(RAW_SEAM_PLACER_STATUS_UNSET, RAW_SEAM_PLACER_STATUS_SUCCESS,
+ RAW_SEAM_PLACER_STATUS_INVALID_ARGUMENT, RAW_SEAM_PLACER_STATUS_ERROR) = range(4)
+
+
+class RawSeamPlacerResult(ctypes.Structure):
+    """Hold the caller's place result and the provider's borrowed diagnostic."""
+
+    _fields_ = [("struct_size", ctypes.c_uint32), ("status", ctypes.c_int32),
+                ("point", CPoint), ("error_message", ctypes.c_char_p)]
+
+
+class RawSeamPlacerPriorityResult(ctypes.Structure):
+    """Hold the caller's ranking result and the provider's borrowed diagnostic."""
+
+    _fields_ = [("struct_size", ctypes.c_uint32), ("status", ctypes.c_int32),
+                ("priority", ctypes.c_float), ("error_message", ctypes.c_char_p)]
+
+
+class RawSeamPlacerInstance(ctypes.Structure):
+    """Hold the session and the address of its borrowed callback table."""
+
+    _fields_ = [("struct_size", ctypes.c_uint32), ("session", ctypes.c_void_p),
+                ("vtable", ctypes.c_void_p)]
+
+
+class RunCtxSeamPlacer(ctypes.Structure):
+    """Borrow the plan and regions and carry the provider's session output."""
+
+    _fields_ = [("plan", ctypes.c_void_p), ("regions", ctypes.POINTER(ctypes.c_void_p)),
+                ("region_count", ctypes.c_uint32), ("instance", RawSeamPlacerInstance)]
+
+
+SEAM_PLACER_DESTROY = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+SEAM_PLACER_PRIORITY = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.POINTER(RawSeamPlacerPriorityResult))
+SEAM_PLACER_PLACE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, CPoint,
+                                    ctypes.POINTER(RawSeamPlacerResult))
 
 
 def _address(handle) -> int:
@@ -80,7 +109,7 @@ def _address(handle) -> int:
 
 @abi_requires_headers("steps/slic3r_step_seam_placer.h")
 class RawSeamPlacerVTable(ctypes.Structure):
-    """ctypes layout of ``raw_seam_placer_vtable`` from the public C header."""
+    """Match the callback table consumed by the native test probe."""
 
     _fields_ = [
         ("struct_size", ctypes.c_uint32),

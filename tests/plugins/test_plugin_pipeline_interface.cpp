@@ -1011,6 +1011,24 @@ TEST_CASE("The legacy service entry point refuses a pipeline-only provider", "[p
     CHECK_THROWS_WITH(Plugin({&active.probe, &no_path}, "", ""), Catch::Contains("no supported execution path"));
 }
 
+// A valid slicing pipeline is not an execution path for a service that still uses legacy dispatch.
+TEST_CASE("Unmigrated services cannot register a pipeline-only table", "[plugins][pipeline-v2][abi]")
+{
+    const Activation active(Mode::Success);
+    LegacyProbe provider("test.pipeline.unmigrated_service");
+    provider.pipeline = active.probe.table;
+    plugin_vtable table = legacy_table;
+    table.get_interface = legacy_interface;
+    table.setup = nullptr;
+    table.setup_run = nullptr;
+    table.run = nullptr;
+    for (const slicing_step_t step : {GCODE_FIRMWARE, GCODE_THUMBNAIL, BRIDGE_DETECTOR, GCODE_READER, WIPE_TOWER_WIPE}) {
+        CAPTURE(step);
+        provider.data.step = step;
+        CHECK_THROWS_WITH(Plugin({&provider, &table}, "", ""), Catch::Contains("no supported execution path"));
+    }
+}
+
 TEST_CASE("Perimeter preparation pipeline exports a small STL without an injected run scope",
           "[plugins][pipeline-v2][plugin-e2e]")
 {

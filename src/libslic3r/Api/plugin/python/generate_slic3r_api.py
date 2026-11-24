@@ -109,7 +109,6 @@ TYPE_ALIASES = {
     "infill_pattern_runtime_id": "uint32_t",
     "expolygon_status": "int32_t",
     "raw_extrusion_split_status": "int32_t",
-    "raw_seam_placer_status": "int32_t",
     "raw_gcode_firmware_status": "int32_t",
     "raw_gcode_reader_status": "int32_t",
     "raw_gcode_reader_operation": "int32_t",

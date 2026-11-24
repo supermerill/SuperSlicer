@@ -63,7 +63,7 @@ TreeSummary collect_tree(const ExtrusionEntity &entity,
                          raw_extrusion_role role, double width,
                          bool perimeter,
                          std::vector<CollectedLoop> &loops,
-                         const plugin_run_context *run_context,
+                         const SeamInitialization *run_context,
                          bool ancestors_allow_seams = true);
 
 /* Find the LayerIsland containing a source LayerRegionIsland. */
@@ -88,14 +88,14 @@ void add_boundary_candidates(
     storage_handle *storage, const SeamPlacementConstraints &constraints,
     const LayerRegionIsland &island, const ExtrusionEntity &loop,
     c_point shift, double width, std::vector<Candidate> &out,
-    const plugin_run_context *run_context);
+    const SeamInitialization *run_context);
 
 /* Add the endpoints of every painted-constraint portion. */
 void add_constraint_candidates(const SeamPlacementConstraints &constraints,
                                 const ExtrusionEntity &loop,
                                 const LayerRegion &region, c_point shift,
                                 double width, std::vector<Candidate> &out,
-                                const plugin_run_context *run_context);
+                                const SeamInitialization *run_context);
 
 /* Project a target onto every real segment in an extrusion tree. */
 std::pair<c_point, double> project_onto_loop_impl(const ExtrusionEntity &entity,
@@ -107,7 +107,7 @@ std::pair<c_point, double> project_onto_loop_impl(const ExtrusionEntity &entity,
    retain the external width when its subtree supplies candidate geometry. */
 std::vector<CollectedLoop> collect_perimeter_loops(
     const ExtrusionEntity &root, raw_extrusion_role inherited_role,
-    const plugin_run_context *run_context);
+    const SeamInitialization *run_context);
 
 /* Build the loop's original vertices, painted-constraint endpoints, and
    neighboring-region transitions in discovery order. Coordinates are stored in
@@ -116,19 +116,19 @@ std::vector<Candidate> prepare_loop_candidates(
     storage_handle *storage, const SeamPlacementConstraints &constraints,
     const LayerRegionIsland &island, const ExtrusionEntity &loop,
     const LayerRegion &region, c_point shift, double width, double nozzle,
-    const plugin_run_context *run_context);
+    const SeamInitialization *run_context);
 
 /* Enrich candidates with legacy overhang from the previous layer, embedding
    from the current layer, and neighboring-region boundary membership. */
 void calculate_layer_attributes(const LayerRegionIsland &island,
                                 std::vector<Candidate> &candidates,
-                                const plugin_run_context *run_context);
+                                const SeamInitialization *run_context);
 
 /* Apply the common ordered blocker, enforcer, boundary, support, and embedding
    policy while preserving discovery order. The all-blocked fallback is kept so
    a provider always retains a usable source candidate. */
 void filter_candidates(std::vector<Candidate> &candidates,
-                       const plugin_run_context *run_context);
+                       const SeamInitialization *run_context);
 
 /* Project a scaled platter-coordinate target onto line and arc geometry. */
 std::pair<c_point, double> project_onto_loop(const ExtrusionEntity &entity,
@@ -160,7 +160,7 @@ TreeSummary collect_tree(const ExtrusionEntity &entity,
                          raw_extrusion_role role, double width,
                          bool perimeter,
                          std::vector<CollectedLoop> &loops,
-                         const plugin_run_context *run_context,
+                         const SeamInitialization *run_context,
                          const bool ancestors_allow_seams)
 {
     InitializationCancellation::check(run_context);
@@ -214,7 +214,7 @@ TreeSummary collect_tree(const ExtrusionEntity &entity,
 
 std::vector<CollectedLoop> collect_perimeter_loops(
     const ExtrusionEntity &root, raw_extrusion_role inherited_role,
-    const plugin_run_context *run_context)
+    const SeamInitialization *run_context)
 {
     std::vector<CollectedLoop> loops;
     collect_tree(root, inherited_role, 0, false, loops, run_context);
@@ -306,7 +306,7 @@ void add_boundary_candidates(
     storage_handle *storage, const SeamPlacementConstraints &constraints,
     const LayerRegionIsland &island, const ExtrusionEntity &loop,
     c_point shift, double width, std::vector<Candidate> &out,
-    const plugin_run_context *run_context)
+    const SeamInitialization *run_context)
 {
     InitializationCancellation::check(run_context);
     const StoredExPolygonCollection zone =
@@ -395,7 +395,7 @@ void add_constraint_candidates(const SeamPlacementConstraints &constraints,
                                const ExtrusionEntity &loop,
                                const LayerRegion &region, c_point shift,
                                double width, std::vector<Candidate> &out,
-                               const plugin_run_context *run_context)
+                               const SeamInitialization *run_context)
 {
     InitializationCancellation::check(run_context);
     const SeamPlacementConstraints::Result portions =
@@ -424,7 +424,7 @@ std::vector<Candidate> prepare_loop_candidates(
     storage_handle *storage, const SeamPlacementConstraints &constraints,
     const LayerRegionIsland &island, const ExtrusionEntity &loop,
     const LayerRegion &region, c_point shift, double width, double nozzle,
-    const plugin_run_context *run_context)
+    const SeamInitialization *run_context)
 {
     InitializationCancellation::check(run_context);
     const std::vector<c_point> path = loop.collect_points();
@@ -468,7 +468,7 @@ std::vector<Candidate> prepare_loop_candidates(
 
 void calculate_layer_attributes(const LayerRegionIsland &island,
                                 std::vector<Candidate> &candidates,
-                                const plugin_run_context *run_context)
+                                const SeamInitialization *run_context)
 {
     InitializationCancellation::check(run_context);
     if (island.region_count() == 0) return;
@@ -521,7 +521,7 @@ void calculate_layer_attributes(const LayerRegionIsland &island,
 }
 
 void filter_candidates(std::vector<Candidate> &candidates,
-                       const plugin_run_context *run_context)
+                       const SeamInitialization *run_context)
 {
     InitializationCancellation::check(run_context);
     const std::vector<Candidate> original = candidates;

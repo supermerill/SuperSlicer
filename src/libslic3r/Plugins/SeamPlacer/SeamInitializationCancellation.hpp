@@ -16,16 +16,19 @@ consistent checkpoints for outer work units and long scalar loops.
 
 #include <cstddef>
 
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
+#include "libslic3r/Api/plugin/cpp/SeamPlacerViews.hpp"
 
 namespace slic3r_api { namespace SeamPlacement { namespace InitializationCancellation {
 
-inline void check(const plugin_run_context *run_context)
+// Unwind initialization if its borrowed context requests a stop.
+inline void check(const SeamInitialization *run_context)
 {
-    throw_if_cancelled(run_context);
+    if (run_context != nullptr && run_context->cancelled())
+        throw PluginCancelled{};
 }
 
-inline void check_periodic(const plugin_run_context *run_context,
+// Poll at the supplied stride to bound cancellation checks in scalar loops.
+inline void check_periodic(const SeamInitialization *run_context,
                            size_t index, size_t stride = 64)
 {
     if (index % stride == 0)

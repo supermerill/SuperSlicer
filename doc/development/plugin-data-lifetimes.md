@@ -870,13 +870,11 @@ Sources: `src/libslic3r/Plugins/BridgeDetector.cpp:76`, `src/libslic3r/Api/host/
 
 | ABI field | Ownership / write | Lifetime |
 |---|---|---|
-| `run_ctx_seam_placer::plan` | Working plan borrowed during initialization | Does not transfer ownership of the plan |
-| `run_ctx_seam_placer::{regions,region_count}` | Borrowed array of const PrintRegion | Array during run only; regions tied to the Print |
-| `run_ctx_seam_placer::instance` | Session published by the provider | Transferred to the consumer, destroyed exactly once |
-| `raw_seam_placer_instance::session` | Transferred opaque state | Session lifetime |
-| `raw_seam_placer_instance::vtable` | Borrowed static table | Must outlive the session |
-| `struct_size`, `status`, `point` or `priority` results | Requester memory, filled by callback | Self-contained values after return |
-| `error_message` results | Borrowed text | Until the next priority/place callback on the same thread or destruction |
+| `raw_seam_placer_interface::create` plan and regions | Working plan and region array borrowed for initialization | Array during creation only; regions tied to the Print |
+| Seam session | Opaque state transferred by `create` | Destroyed exactly once after placement workers join |
+| Seam table and call context | Table borrowed from the provider; context owned by the host binding | Both outlive the session and its destruction |
+| Point or priority outputs | Requester memory, filled on success | Self-contained values after return |
+| Diagnostics | Copied by the host when reported through the call context | Independent of callback and session lifetime |
 
 After initialization, priority/place may run concurrently. They modify neither the borrowed loop nor the borrowed region; shared state/cache must support this concurrent read. The session depends on the plan for which it was created and is not a snapshot of that plan.
 

@@ -112,13 +112,13 @@ size_t nearest_surviving_base(
 void build_contiguous_targets(TP::Data &data,
                               const SeamPlacementConstraints &constraints,
                               std::vector<TrackState> &states,
-                              const plugin_run_context *run_context);
+                              const SeamInitialization *run_context);
 
 class ContiguousSession final : public SeamPlacerSession
 {
 public:
     explicit ContiguousSession(storage_handle *storage,
-                               const plugin_run_context *run_context = nullptr);
+                               const SeamInitialization *run_context = nullptr);
     void initialize(const PrintingPlan &plan,
                     const std::vector<PrintRegion> &regions) override;
     float get_priority(const ExtrusionEntity &, const LayerRegion &) const override;
@@ -127,13 +127,13 @@ public:
 
 private:
     storage_handle *m_storage;
-    const plugin_run_context *m_run_context;
+    const SeamInitialization *m_run_context;
     bool m_initialization_started = false;
     TP::Data m_data;
     std::vector<TrackState> m_states;
 };
 
-class ContiguousSeamPlacer final : public PluginBase
+class ContiguousSeamPlacer final : public SeamPlacerPlugin
 {
 public:
     static ContiguousSeamPlacer &instance(orchestrator_handle *orchestrator);
@@ -150,7 +150,8 @@ private:
     int32_t priority_impl() const noexcept override;
     // Return the fixed rank among seam-placement alternatives.
     int32_t exclusive_group_priority_impl() const noexcept override;
-    void run_impl(const plugin_run_context *run_context) const override;
+    // Allocate a session borrowing storage and cancellation during initialization.
+    std::unique_ptr<SeamPlacerSession> make_session(const SeamInitialization &initialization) const override;
 };
 
 double local_cost(const CP::Candidate &candidate)
@@ -284,7 +285,7 @@ size_t nearest_surviving_base(
 void build_contiguous_targets(TP::Data &data,
                               const SeamPlacementConstraints &constraints,
                               std::vector<TrackState> &states,
-                              const plugin_run_context *run_context)
+                              const SeamInitialization *run_context)
 {
     states.resize(data.tracks.size());
     std::vector<size_t> order(data.tracks.size());
@@ -391,7 +392,7 @@ void build_contiguous_targets(TP::Data &data,
 }
 
 ContiguousSession::ContiguousSession(
-    storage_handle *storage, const plugin_run_context *run_context) :
+    storage_handle *storage, const SeamInitialization *run_context) :
     m_storage(storage), m_run_context(run_context)
 {}
 
@@ -502,7 +503,7 @@ ContiguousSeamPlacer &ContiguousSeamPlacer::instance(
 }
 
 ContiguousSeamPlacer::ContiguousSeamPlacer(
-    orchestrator_handle *orchestrator) : PluginBase(orchestrator)
+    orchestrator_handle *orchestrator) : SeamPlacerPlugin(orchestrator)
 {}
 
 const char *ContiguousSeamPlacer::id_impl() const noexcept
@@ -542,23 +543,10 @@ int32_t ContiguousSeamPlacer::priority_impl() const noexcept
 
 int32_t ContiguousSeamPlacer::exclusive_group_priority_impl() const noexcept { return 20; }
 
-void ContiguousSeamPlacer::run_impl(
-    const plugin_run_context *run_context) const
+std::unique_ptr<SeamPlacerSession> ContiguousSeamPlacer::make_session(
+    const SeamInitialization &initialization) const
 {
-    run_ctx_seam_placer *context = plugin_ctx_as_seam_placer(run_context);
-    if (context == nullptr || context->plan == nullptr ||
-        (context->region_count != 0 && context->regions == nullptr))
-        throw std::invalid_argument(
-            "Contiguous seam placement received an invalid run context.");
-    std::vector<PrintRegion> regions;
-    regions.reserve(context->region_count);
-    for (uint32_t index = 0; index < context->region_count; ++index)
-        regions.emplace_back(context->regions[index]);
-    InitializationCancellation::check(run_context);
-    context->instance = make_seam_placer_instance(
-        std::unique_ptr<SeamPlacerSession>(
-            new ContiguousSession(run_context->plugin_storage, run_context)),
-        PrintingPlan(context->plan), regions);
+    return std::make_unique<ContiguousSession>(initialization.call.storage(), &initialization);
 }
 
 } // namespace

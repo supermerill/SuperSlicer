@@ -32,7 +32,9 @@ may read the result concurrently while the source plan remains alive.
 
 struct storage_handle;
 
-namespace slic3r_api { namespace SeamPlacement {
+namespace slic3r_api {
+struct SeamInitialization;
+namespace SeamPlacement {
 
 class SeamPlacementConstraints;
 
@@ -92,7 +94,7 @@ Data prepare(const PrintingPlan &plan,
              storage_handle *storage,
              const SeamPlacementConstraints &constraints,
              const char *provider_name,
-             const plugin_run_context *run_context = nullptr);
+             const SeamInitialization *run_context = nullptr);
 
 /* Stable traversal identity is the only ordering key; borrowed pointer values
    and graph insertion order never decide a tie. */

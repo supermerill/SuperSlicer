@@ -1371,10 +1371,11 @@ void run_pipeline_perimeters(Orchestrator &host, Print &print, Plugin &plugin,
 int32_t run_pipeline_island(const run_ctx_generate_perimeter *record, const plugin_call_context *call,
                             void *user, perimeter_generate_island_fn generate) noexcept
 {
-    if (record == nullptr || record->host_context == nullptr || call == nullptr || generate == nullptr)
+    const PluginExecution *owner = PluginExecution::from_handle(call);
+    if (record == nullptr || record->host_context == nullptr || owner == nullptr || generate == nullptr)
         return 0;
     PerimeterRunContext &run = *static_cast<PerimeterRunContext *>(record->host_context);
-    const PluginExecution &execution = *reinterpret_cast<const PluginExecution *>(call);
+    const PluginExecution &execution = *owner;
     plugin_run_context context = execution.legacy_context(const_cast<run_ctx_generate_perimeter *>(record));
     run.generator_run_context = &context;
     const ActivePerimeterRunGuard active_run(run);

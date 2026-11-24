@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "SeamCandidatePreparation.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
 #include "libslic3r/Api/plugin/cpp/OrchestratorViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
@@ -52,8 +53,7 @@ The complete construction path is:
     |-- group_regions_by_provider()
     |   `-- OrchestratorView::select_plugin()
     |-- create_sessions()
-    |   `-- OrchestratorView::execute()
-    |       `-- one provider session initialization per batch
+    |   `-- bind the admitted table and initialize one provider session per batch
     `-- build_plan_routes()
         `-- for every PrintingExtrusion
             |-- collect_marked_loops()
@@ -78,8 +78,8 @@ router itself only reads its maps after construction.
 
 Borrowed Print, PrintingPlan, LayerRegion and extrusion handles must remain
 valid for the lifetime of the router. The router does not take ownership of
-any data-tree object. Its shared_ptr values own only the C++ SeamPlacer wrapper
-and, through it, the provider session published by the provider.
+any data-tree object. Its shared_ptr values share ownership of the session and
+its binding. The last owner destroys the session before releasing the context.
 */
 
 namespace slic3r_api { namespace SeamPlacement {
@@ -115,16 +115,17 @@ std::vector<ProviderBatch> group_regions_by_provider(
     const std::vector<PrintRegion> &regions);
 
 /*
-Execute one provider session per batch and map every assigned PrintRegion to
+Create one provider session per batch and map every assigned PrintRegion to
 the resulting shared SeamPlacer wrapper. The raw region-pointer array is valid
-for the provider execution call; the provider receives borrowed plan and
+for the factory call; the provider receives borrowed plan and
 region views and publishes ownership only for its session object.
 */
 std::map<const print_region_handle *, std::shared_ptr<SeamPlacer>> create_sessions(
     orchestrator_handle *orchestrator,
     const Print &print,
     PrintingPlan &plan,
-    std::vector<ProviderBatch> &batches);
+    std::vector<ProviderBatch> &batches,
+    Slic3r::Orchestrator::RunContext &run, const Slic3r::PluginExecution *parent);
 
 /*
 Return the atomic loops of one PrintingExtrusion that carry a perimeter marker.
@@ -286,9 +287,24 @@ std::map<const print_region_handle *, std::shared_ptr<SeamPlacer>> create_sessio
     orchestrator_handle *orchestrator,
     const Print &print,
     PrintingPlan &plan,
-    std::vector<ProviderBatch> &batches)
+    std::vector<ProviderBatch> &batches,
+    Slic3r::Orchestrator::RunContext &run, const Slic3r::PluginExecution *parent)
 {
-    OrchestratorView orchestrator_view(orchestrator);
+    Slic3r::Orchestrator &host = *reinterpret_cast<Slic3r::Orchestrator *>(orchestrator);
+    Slic3r::Print *native_print = const_cast<Slic3r::Print *>(reinterpret_cast<const Slic3r::Print *>(print.handle()));
+    struct BoundSession {
+        // Reverse destruction releases the session before its context.
+        Slic3r::SeamServiceBinding binding;
+        SeamPlacer session;
+        // Keep the binding stationary before passing its context to the factory.
+        BoundSession(Slic3r::Orchestrator &host,
+                     Slic3r::Plugin &provider, Slic3r::Print *print,
+                     Slic3r::Orchestrator::RunContext &run, const Slic3r::PluginExecution *parent,
+                     PrintingPlan &plan, const std::vector<const print_region_handle *> &regions)
+            : binding(host, provider, print, run, Slic3r::ServiceFailurePolicy::Shared, parent),
+              session(binding.table(), binding.execution().handle(), plan.mutable_handle(), regions.data(), uint32_t(regions.size()))
+        {}
+    };
     std::map<const print_region_handle *, std::shared_ptr<SeamPlacer>> result;
     for (ProviderBatch &batch : batches) {
         // The C ABI stores the number of regions in uint32_t. Reject an
@@ -300,36 +316,21 @@ std::map<const print_region_handle *, std::shared_ptr<SeamPlacer>> create_sessio
         for (const PrintRegion &region : batch.regions)
             batch.raw_regions.push_back(region.handle());
 
-        run_ctx_seam_placer context = {};
-        context.plan = plan.mutable_handle();
-        context.regions = batch.raw_regions.empty() ? nullptr : batch.raw_regions.data();
-        context.region_count = uint32_t(batch.raw_regions.size());
-
-        // execute() calls the provider once for this complete batch. The
-        // context and raw_regions remain alive until the call returns; the
-        // published instance must own whatever session state it needs after
-        // that point.
-        const raw_plugin_execution_status status = orchestrator_view.execute(
-            batch.provider, print.handle(), context);
-        if (status == RAW_PLUGIN_EXECUTION_CANCELLED)
-            throw PluginCancelled();
-        if (status != RAW_PLUGIN_EXECUTION_SUCCESS)
-            throw std::runtime_error(
-                "SEAM_PLACER provider '" + batch.provider.id() +
-                "' could not initialize its regional session.");
-
-        std::shared_ptr<SeamPlacer> session;
-        try {
-            // SeamPlacer takes ownership of the C instance's provider session.
-            // The shared wrapper is then assigned to every region in this
-            // batch, so all loops using one provider share one initialized
-            // session without copying it.
-            session = std::make_shared<SeamPlacer>(context.instance);
-        } catch (const std::exception &exception) {
-            throw std::runtime_error(
-                "SEAM_PLACER provider '" + batch.provider.id() +
-                "' published an invalid session: " + exception.what());
+        const std::string id = batch.provider.id();
+        Slic3r::Plugin *provider = host.get_plugin(id);
+        if (provider == nullptr || provider->seam_placer_interface() == nullptr) {
+            const std::string message = "No admitted seam table for provider '" + id + "'.";
+            if (provider != nullptr) {
+                const Slic3r::PluginExecution failed(host, *provider, native_print, SEAM_PLACER,
+                    run, Slic3r::ServiceFailurePolicy::Shared, parent);
+                failed.report_error(message.c_str());
+            }
+            throw std::runtime_error(message);
         }
+        // Build the binding in its final address before lending its context to the session.
+        const std::shared_ptr<BoundSession> owner = std::make_shared<BoundSession>(
+            host, *provider, native_print, run, parent, plan, batch.raw_regions);
+        const std::shared_ptr<SeamPlacer> session(owner, &owner->session);
         for (const PrintRegion &region : batch.regions)
             result.emplace(region.handle(), session);
     }
@@ -478,6 +479,7 @@ struct SeamPlacerRouter::Impl
     // These values are immutable after the constructor finishes. They are
     // kept behind Impl so the public header needs no definitions for the
     // routing details or the provider session maps.
+    std::unique_ptr<Slic3r::Orchestrator::RunContext> standalone_run;
     std::vector<ProviderBatch> batches;
     std::map<const print_region_handle *, std::shared_ptr<SeamPlacer>> sessions;
     std::map<const extrusion_entity_handle *, LoopRoute> routes;
@@ -486,7 +488,8 @@ struct SeamPlacerRouter::Impl
 SeamPlacerRouter::SeamPlacerRouter(orchestrator_handle *orchestrator,
                                    const Print &print,
                                    PrintingPlan plan,
-                                   storage_handle *scratch_storage) :
+                                   storage_handle *scratch_storage,
+                                   const plugin_call_context *ordering_call) :
     m_impl(new Impl())
 {
     // The router is created before parallel seam requests begin. Rejecting a
@@ -502,7 +505,16 @@ SeamPlacerRouter::SeamPlacerRouter(orchestrator_handle *orchestrator,
     // earlier phase.
     const std::vector<PrintRegion> regions = collect_print_regions(print, plan);
     m_impl->batches = group_regions_by_provider(orchestrator, regions);
-    m_impl->sessions = create_sessions(orchestrator, print, plan, m_impl->batches);
+    const Slic3r::PluginExecution *parent = Slic3r::PluginExecution::from_handle(ordering_call);
+    if (ordering_call != nullptr &&
+        (parent == nullptr || parent->step() != STEP_ORDERING ||
+         !parent->belongs_to(*reinterpret_cast<Slic3r::Orchestrator *>(orchestrator),
+             reinterpret_cast<const Slic3r::Print *>(print.handle()))))
+        throw std::invalid_argument("SeamPlacerRouter needs the ordering call for its Print.");
+    if (parent == nullptr)
+        m_impl->standalone_run = std::make_unique<Slic3r::Orchestrator::RunContext>();
+    m_impl->sessions = create_sessions(orchestrator, print, plan, m_impl->batches,
+        parent == nullptr ? *m_impl->standalone_run : parent->run_context(), parent);
     m_impl->routes = build_plan_routes(scratch_storage, plan, m_impl->sessions);
 }
 

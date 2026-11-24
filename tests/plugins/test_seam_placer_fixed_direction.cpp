@@ -34,6 +34,7 @@
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Plugins/Ordering/ExtrusionTreeOrderingGeometry.hpp"
 #include "libslic3r/Plugins/SeamPlacer/SeamPlacerRouter.hpp"
+#include "seam_placer_test_session.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/PrintObjectRegion.hpp"
@@ -117,11 +118,11 @@ public:
     }
 };
 
-class RoutingSeamPlugin final : public slic3r_api::PluginBase
+class RoutingSeamPlugin final : public slic3r_api::SeamPlacerPlugin
 {
 public:
     explicit RoutingSeamPlugin(orchestrator_handle *orchestrator) :
-        PluginBase(orchestrator) {}
+        SeamPlacerPlugin(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return k_routing_plugin; }
@@ -137,19 +138,10 @@ private:
     // Keep this routing probe behind native defaults without effects or failures.
     int32_t exclusive_group_priority_impl() const noexcept override { return 2000; }
 
-    void run_impl(const plugin_run_context *run_context) const override
+    // Return the routing probe for the typed factory to initialize.
+    std::unique_ptr<slic3r_api::SeamPlacerSession> make_session(const slic3r_api::SeamInitialization &) const override
     {
-        run_ctx_seam_placer *context = plugin_ctx_as_seam_placer(run_context);
-        if (context == nullptr || context->plan == nullptr ||
-            (context->region_count != 0 && context->regions == nullptr))
-            throw std::invalid_argument("The regional seam fixture received an invalid context.");
-        std::vector<slic3r_api::PrintRegion> regions;
-        regions.reserve(context->region_count);
-        for (uint32_t idx = 0; idx < context->region_count; ++idx)
-            regions.emplace_back(context->regions[idx]);
-        context->instance = slic3r_api::make_seam_placer_instance(
-            std::unique_ptr<slic3r_api::SeamPlacerSession>(new RoutingSeamSession()),
-            slic3r_api::PrintingPlan(context->plan), regions);
+        return std::make_unique<RoutingSeamSession>();
     }
 };
 
@@ -261,8 +253,8 @@ ExtrusionEntity arc_loop()
     return ExtrusionEntity(false, ArcPolyline(path));
 }
 
-/* Execute the built-in provider and take ownership of its published session. */
-slic3r_api::SeamPlacer create_fixed_session(Print &print, const char *provider_id = k_fixed_plugin)
+/* Bind the active provider and keep its context alive with the returned session. */
+Test::Plugins::BoundSeamView create_fixed_session(Print &print, const char *provider_id = k_fixed_plugin)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
     slic3r_api::OrchestratorView view(
@@ -281,16 +273,14 @@ slic3r_api::SeamPlacer create_fixed_session(Print &print, const char *provider_i
         for (uint32_t region_idx = 0; region_idx < object.print_region_count(); ++region_idx)
             regions.push_back(object.print_region(region_idx).handle());
     }
-    run_ctx_seam_placer context = {};
-    context.plan = reinterpret_cast<printing_plan_handle *>(&plan);
-    context.regions = regions.empty() ? nullptr : regions.data();
-    context.region_count = uint32_t(regions.size());
-    REQUIRE(view.execute(
-                provider,
-                reinterpret_cast<const print_handle *>(&print),
-                context) == RAW_PLUGIN_EXECUTION_SUCCESS);
-    REQUIRE(context.instance.session != nullptr);
-    return slic3r_api::SeamPlacer(context.instance);
+    Plugin *native = orchestrator.get_plugin(provider_id);
+    REQUIRE(native != nullptr);
+    REQUIRE(native->seam_placer_interface() != nullptr);
+    const auto owner = std::make_shared<Test::Plugins::BoundSeamSession>(
+        orchestrator, *native, print, reinterpret_cast<printing_plan_handle *>(&plan),
+        regions.data(), uint32_t(regions.size()));
+    REQUIRE(owner->session.valid());
+    return {owner};
 }
 
 bool same_point(const c_point lhs, const c_point rhs)
@@ -636,7 +626,7 @@ TEST_CASE("Regional seam routing initializes providers and ranks overlapping reg
         g_routing_provider.reset();
         RegionalRouterFixture fixture(true);
         // Test a strictly higher rank without assuming Fixed's numeric policy.
-        slic3r_api::SeamPlacer fixed=create_fixed_session(fixture.prepared.print);
+        const auto fixed=create_fixed_session(fixture.prepared.print);
         g_routing_provider.priority = fixed.get_priority(fixture.loop_view(),
             slic3r_api::LayerRegion(reinterpret_cast<const layer_region_handle *>(fixture.fixed_region))) + 5.f;
         slic3r_api::SeamPlacement::SeamPlacerRouter router(
@@ -775,7 +765,7 @@ TEST_CASE("Fixed-direction seam placement covers every compass direction",
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     Print session_print;
-    slic3r_api::SeamPlacer placer = create_fixed_session(session_print);
+    const auto placer = create_fixed_session(session_print);
     ExtrusionEntity loop = square_loop();
 
     const std::array<std::pair<const char *, c_point>, 8> cases = {{
@@ -805,7 +795,7 @@ TEST_CASE("Fixed-direction uses stored vertices in composed and arc loops",
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     Print session_print;
-    slic3r_api::SeamPlacer placer = create_fixed_session(session_print);
+    const auto placer = create_fixed_session(session_print);
     DirectionRegionFixture rear("rear");
 
     ExtrusionEntity composed = composed_loop();
@@ -826,7 +816,7 @@ TEST_CASE("One Fixed-direction session reads each LayerRegion independently",
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     Print session_print;
-    slic3r_api::SeamPlacer placer = create_fixed_session(session_print);
+    const auto placer = create_fixed_session(session_print);
     DirectionRegionFixture rear("rear");
     DirectionRegionFixture left("left");
     ExtrusionEntity loop = square_loop();
@@ -988,12 +978,11 @@ slic3r_api::SeamPlacer create_random_session_for(
     PluginStorage &storage)
 {
     PrintingPlan &native_plan = print.mutable_printing_plan();
-    raw_seam_placer_instance instance = slic3r_api::make_seam_placer_instance(
+    return Test::Plugins::initialize_seam_test_session(
         slic3r_api::SeamPlacement::RandomPlugin::make_random_seam_session(
             reinterpret_cast<storage_handle *>(&storage)),
         slic3r_api::PrintingPlan(reinterpret_cast<printing_plan_handle *>(&native_plan)),
         regions);
-    return slic3r_api::SeamPlacer(instance);
 }
 
 /* Append an invalid catalog reference on an island outside the assigned list. */
@@ -1055,7 +1044,7 @@ TEST_CASE("Fixed seam constraints enforce narrow interior segments and true arcs
     fixture.box(arc?5.9:4.9,arc?7.8:-0.1,0.2,0.4,ModelVolumeType::SEAM_POSITION_INSIDE);
     ExtrusionEntity loop=arc?constraint_arc_loop():square_loop();
     const slic3r_api::PrintingExtrusion extrusion=fixture.add(loop);
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print);
+    const auto session=create_fixed_session(fixture.prepared.print);
     const c_point point=fixture.local(session.place_seam(extrusion.root(),fixture.view(),{0,0}));
     CHECK(unscaled(point.x)>= (arc?5.899:4.899));
     CHECK(unscaled(point.x)<= (arc?6.101:5.101));
@@ -1076,7 +1065,7 @@ TEST_CASE("Fixed seam constraints prioritize paint blockers over paint and volum
     const bool block=GENERATE(false,true);
     if (block) fixture.box(3,-2,4,4,ModelVolumeType::MODEL_PART,EnforcerBlockerType::BLOCKER);
     const slic3r_api::PrintingExtrusion extrusion=fixture.add(square_loop());
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print);
+    const auto session=create_fixed_session(fixture.prepared.print);
     const c_point point=fixture.local(session.place_seam(extrusion.root(),fixture.view(),{0,0}));
     if (block) CHECK(same_point(point,mm_point(10,10)));
     else {
@@ -1096,7 +1085,7 @@ TEST_CASE("Fixed seam constraints ignore attractors and absent layers and fall b
     if (mode==3) fixture.box(4,-1,2,2,ModelVolumeType::SEAM_POSITION_INSIDE,EnforcerBlockerType::NONE,25,5);
     if (mode==4) fixture.box(-10,-10,40,40,ModelVolumeType::MODEL_PART,EnforcerBlockerType::BLOCKER);
     const slic3r_api::PrintingExtrusion extrusion=fixture.add(square_loop());
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print);
+    const auto session=create_fixed_session(fixture.prepared.print);
     CHECK(same_point(fixture.local(session.place_seam(extrusion.root(),fixture.view(),{0,0})),mm_point(10,10)));
     if (mode==4) {
         PluginStorage storage;
@@ -1116,7 +1105,7 @@ TEST_CASE("Fixed seam constraint cache is immutable across parallel requests", "
     ConstraintFixture fixture;
     fixture.box(4,-1,2,2,ModelVolumeType::SEAM_POSITION_INSIDE);
     slic3r_api::PrintingExtrusion extrusion=fixture.add(composed_loop());
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print);
+    const auto session=create_fixed_session(fixture.prepared.print);
     const c_point expected=session.place_seam(extrusion.root(),fixture.view(),{0,0});
     std::vector<std::future<c_point>> futures;
     for (int i=0;i<8;++i) futures.push_back(std::async(std::launch::async,[&session,&fixture,&extrusion,i] {
@@ -1138,7 +1127,7 @@ TEST_CASE("Seam constraints use the plan instance rather than the incoming posit
     fixture.add(square_loop(),0);
     fixture.add(square_loop(),1);
     slic3r_api::PrintingPlan plan(reinterpret_cast<printing_plan_handle *>(&fixture.prepared.print.mutable_printing_plan()));
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print);
+    const auto session=create_fixed_session(fixture.prepared.print);
     for (uint16_t i=0;i<2;++i) {
         const slic3r_api::PrintingExtrusion extrusion=plan.group(0).layer_group(0).tool_group(0).extrusion(i);
         const c_point point=fixture.local(session.place_seam(extrusion.root(),fixture.view(),{-100000,200000}),i);
@@ -1191,7 +1180,7 @@ TEST_CASE("Seam volume transformations are composed in object space", "[plugins]
     placement.rotate(Eigen::AngleAxisd(3.14159265358979323846/2,Vec3d::UnitZ()));
     volume->set_transformation(object.trafo_centered().inverse()*placement);
     const slic3r_api::PrintingExtrusion extrusion=fixture.add(square_loop());
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print);
+    const auto session=create_fixed_session(fixture.prepared.print);
     const c_point point=fixture.local(session.place_seam(extrusion.root(),fixture.view(),{0,0}));
     CHECK(point.y==0);
     CHECK(unscaled(point.x)==Approx(5.1).margin(0.001));
@@ -1264,7 +1253,7 @@ TEST_CASE("Seam constraints isolate source objects and layers in one plan", "[pl
         slic3r_api::LayerRegionIsland(reinterpret_cast<const layer_region_island_handle *>(&second.source)),
         RAW_EXTRUSION_ROLE_PERIMETER,extrusion_view(square),other_id);
     REQUIRE(other.mutable_root().translate(second.view().layer().object().instance_shift(0)));
-    slic3r_api::SeamPlacer session=create_fixed_session(first.prepared.print);
+    const auto session=create_fixed_session(first.prepared.print);
     CHECK(same_point(first.local(session.place_seam(low.root(),first.view(),{0,0})),mm_point(6,0)));
     CHECK(same_point(first.local(session.place_seam(high.root(),upper_view,{0,0})),mm_point(10,10)));
     const c_point other_point=second.local(session.place_seam(other.root(),second.view(),{0,0}));
@@ -1308,7 +1297,7 @@ TEST_CASE("Seam constraint boundaries and degenerate segments remain classified"
                 slic3r_api::SeamPlacement::SeamPlacementConstraints::Status::Enforced);
         }
     }
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print);
+    const auto session=create_fixed_session(fixture.prepared.print);
     const c_point result=fixture.local(session.place_seam(extrusion.root(),fixture.view(),{0,0}));
     CHECK(result.y==0);
     CHECK(unscaled(result.x)==Approx(6).margin(0.00001));
@@ -1345,7 +1334,7 @@ TEST_CASE("Seam AABB rejects distant painted edges and their infinite extensions
     CHECK_FALSE(result.relevant);
     // Only the two endpoints and one open interval per segment are necessary.
     CHECK(result.portions.size()==3*extrusion.root().segment_count());
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print);
+    const auto session=create_fixed_session(fixture.prepared.print);
     const c_point seam=fixture.local(session.place_seam(extrusion.root(),fixture.view(),{}));
     CHECK(same_point(seam,arc?mm_point(0,10):mm_point(10,10)));
     CHECK(storage.size()==0);
@@ -1390,7 +1379,7 @@ TEST_CASE("Indexed paint capsule endpoints bound admissible line portions", "[pl
     attributes->role=RAW_EXTRUSION_ROLE_PERIMETER;
     // The rightmost feasible point is on the endpoint cap, not the infinite
     // offset line: (x-6)^2 + 0.3^2 = 0.5^2, giving x=6.4.
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print);
+    const auto session=create_fixed_session(fixture.prepared.print);
     const c_point seam=fixture.local(session.place_seam(extrusion.root(),fixture.view(),{}));
     CHECK(unscaled(seam.x)==Approx(6.4).margin(0.0001));
     CHECK(seam.y==0);
@@ -1410,7 +1399,7 @@ TEST_CASE("Seam index bounds major arcs beyond both stored endpoints", "[plugins
     ArcPolyline polyline(path);
     ApiInternal::ArcPolylineAccess::refresh_after_bulk_replace(polyline);
     const slic3r_api::PrintingExtrusion extrusion=fixture.add(ExtrusionEntity(false,polyline));
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print);
+    const auto session=create_fixed_session(fixture.prepared.print);
     const c_point seam=fixture.local(session.place_seam(extrusion.root(),fixture.view(),{}));
     CHECK(unscaled(seam.x)==Approx(20).margin(0.0001));
     CHECK(unscaled(seam.y)==Approx(10).margin(0.0001));
@@ -1639,11 +1628,11 @@ TEST_CASE("Random seams deduplicate joins and remain stable across calls and ses
     random_options(fixture,true,false);
     std::vector<slic3r_api::ExtrusionEntity> loops;
     for (int i=0;i<256;++i) loops.push_back(fixture.add(composed_loop()).root());
-    slic3r_api::SeamPlacer first=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto first=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     // Its edge support lines cross the loop, but the actual zone is far away.
     // Auxiliary analytic cuts must not become extra vertex-mode candidates.
     fixture.box(4,40,2,1,ModelVolumeType::SEAM_POSITION_INSIDE);
-    slic3r_api::SeamPlacer second=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto second=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     std::map<std::pair<coord_t,coord_t>,int> histogram;
     for (const slic3r_api::ExtrusionEntity &loop:loops) {
         const c_point point=first.place_seam(loop,fixture.view(),{0,0});
@@ -1665,7 +1654,7 @@ TEST_CASE("Random seams deduplicate joins and remain stable across calls and ses
     }));
     for (std::future<c_point> &future:futures) CHECK(same_point(future.get(),first.place_seam(loops.front(),fixture.view(),{0,0})));
     random_options(fixture,true,false,43);
-    slic3r_api::SeamPlacer changed=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto changed=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     size_t differences=0;
     for (const slic3r_api::ExtrusionEntity &loop:loops)
         differences+=!same_point(first.place_seam(loop,fixture.view(),{0,0}),changed.place_seam(loop,fixture.view(),{0,0}));
@@ -1679,7 +1668,7 @@ TEST_CASE("Random continuous seams are weighted by true segment length", "[plugi
     random_options(fixture,false,false);
     std::vector<slic3r_api::ExtrusionEntity> loops;
     for (int i=0;i<256;++i) loops.push_back(fixture.add(random_rectangle(0,0,20,2)).root());
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     int horizontal=0, intermediate=0;
     for (const slic3r_api::ExtrusionEntity &loop:loops) {
         const c_point point=fixture.local(session.place_seam(loop,fixture.view(),{0,0}));
@@ -1699,7 +1688,7 @@ TEST_CASE("Random seams include narrow constraint boundaries on lines and arcs",
     random_options(fixture,vertices,false);
     fixture.box(arc?5.9:4.9,arc?7.8:-0.1,0.2,0.4,ModelVolumeType::SEAM_POSITION_INSIDE);
     const slic3r_api::ExtrusionEntity loop=fixture.add(arc?constraint_arc_loop():square_loop()).root();
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     const c_point point=fixture.local(session.place_seam(loop,fixture.view(),{0,0}));
     CHECK(unscaled(point.x)>=(arc?5.899:4.899));
     CHECK(unscaled(point.x)<=(arc?6.101:5.101));
@@ -1718,7 +1707,7 @@ TEST_CASE("Random seams respect painting priority and the fully blocked fallback
     fixture.box(fully_blocked?-10:3,fully_blocked?-10:-2,fully_blocked?40:4,fully_blocked?40:4,
                 ModelVolumeType::MODEL_PART,EnforcerBlockerType::BLOCKER);
     const slic3r_api::ExtrusionEntity loop=fixture.add(square_loop()).root();
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     const c_point point=session.place_seam(loop,fixture.view(),{0,0});
     PluginStorage storage;
     slic3r_api::SeamPlacement::SeamPlacementConstraints constraints;
@@ -1743,7 +1732,7 @@ TEST_CASE("Random inner seams align by projection or nearby vertex", "[plugins][
     // Force the external seam to the middle of its right edge, without
     // intersecting the internal loop. Projection must then be between vertices.
     fixture.box(19.9,9.9,0.2,0.2,ModelVolumeType::SEAM_POSITION_INSIDE);
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     const c_point external=fixture.local(session.place_seam(outer_loop,fixture.view(),{0,0}));
     const c_point internal=fixture.local(session.place_seam(inner.root(),fixture.view(),{0,0}));
     CHECK(unscaled(internal.x)==Approx(18).margin(0.00001));
@@ -1757,7 +1746,7 @@ TEST_CASE("Random seed zero stays stable during a session and unknown loops are 
     ConstraintFixture fixture;
     random_options(fixture,false,false,0);
     const slic3r_api::ExtrusionEntity loop=fixture.add(constraint_arc_loop()).root();
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     const c_point first=session.place_seam(loop,fixture.view(),{0,0});
     for (int i=0;i<16;++i) CHECK(same_point(first,session.place_seam(loop,fixture.view(),{i,2*i})));
     CHECK(std::hypot(unscaled(fixture.local(first).x),unscaled(fixture.local(first).y))==Approx(10).margin(0.00001));
@@ -1789,7 +1778,7 @@ TEST_CASE("Random alignment prefers contours unless holes improve by a third wid
     random_tags(farther_hole.mutable_root(),true,true);
     slic3r_api::PrintingExtrusion inner=fixture.add(random_rectangle(2,-20,16,60));
     random_tags(inner.mutable_root(),false,false,3.f);
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     const c_point h=fixture.local(session.place_seam(hole_loop,fixture.view(),{0,0}));
     const c_point result=fixture.local(session.place_seam(inner.root(),fixture.view(),{0,0}));
     CHECK(unscaled(h.x)==Approx(right).margin(0.00001));
@@ -1821,7 +1810,7 @@ TEST_CASE("Random alignment handles nested real arcs and excludes crossing conto
     const ExtrusionEntity smaller(false,std::move(path));
     slic3r_api::PrintingExtrusion internal=fixture.add(smaller);
     random_tags(internal.mutable_root(),false,false,0.1f);
-    slic3r_api::SeamPlacer session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto session=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     const c_point point=fixture.local(session.place_seam(internal.root(),fixture.view(),{0,0}));
     if (!crossing) {
         const c_point master=fixture.local(session.place_seam(outer,fixture.view(),{0,0}));
@@ -1829,7 +1818,7 @@ TEST_CASE("Random alignment handles nested real arcs and excludes crossing conto
         CHECK(unscaled(point.y)==Approx(unscaled(master.y)*0.8).margin(0.00001));
     } else {
         random_options(fixture,true,false);
-        slic3r_api::SeamPlacer independent=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+        const auto independent=create_fixed_session(fixture.prepared.print,"seam_placer.random");
         CHECK(same_point(point,fixture.local(independent.place_seam(internal.root(),fixture.view(),{0,0}))));
     }
 }
@@ -1847,13 +1836,12 @@ TEST_CASE("Random seed entropy is consumed only once per zero-seeded object", "[
     int calls=0;
     std::vector<c_point> previous;
     for (int run=0;run<2;++run) {
-        raw_seam_placer_instance instance=slic3r_api::make_seam_placer_instance(
+        slic3r_api::SeamPlacer session=Test::Plugins::initialize_seam_test_session(
             slic3r_api::SeamPlacement::RandomPlugin::make_random_seam_session(reinterpret_cast<storage_handle *>(&storage),[&] {
                 ++calls; return uint64_t(12345);
             }),
             slic3r_api::PrintingPlan(reinterpret_cast<printing_plan_handle *>(&fixture.prepared.print.mutable_printing_plan())),
             {fixture.view().print_region()});
-        slic3r_api::SeamPlacer session(instance);
         for (size_t i=0;i<loops.size();++i) {
             const c_point point=session.place_seam(loops[i],fixture.view(),{0,0});
             if (run==0) previous.push_back(point);
@@ -1885,10 +1873,9 @@ TEST_CASE("Random seams keep independent instance coordinates and object seeds",
     REQUIRE(other.mutable_root().translate(second.view().layer().object().instance_shift(0)));
     PluginStorage storage;
     const std::function<slic3r_api::SeamPlacer()> create=[&] {
-        raw_seam_placer_instance instance=slic3r_api::make_seam_placer_instance(
+        return Test::Plugins::initialize_seam_test_session(
             slic3r_api::SeamPlacement::RandomPlugin::make_random_seam_session(reinterpret_cast<storage_handle *>(&storage)),
             plan,{first.view().print_region(),second.view().print_region()});
-        return slic3r_api::SeamPlacer(instance);
     };
     slic3r_api::SeamPlacer session=create();
     const c_point original=session.place_seam(a,first.view(),{0,0});
@@ -1943,7 +1930,7 @@ TEST_CASE("Regional seam router selects the configured Random provider", "[plugi
     slic3r_api::PrintingExtrusion extrusion=fixture.add(square_loop());
     mark_perimeter_loop(extrusion.mutable_root());
     const slic3r_api::ExtrusionEntity loop=extrusion.root();
-    slic3r_api::SeamPlacer reference=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto reference=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     PluginStorage storage;
     slic3r_api::SeamPlacement::SeamPlacerRouter router(
         reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()),
@@ -1974,7 +1961,7 @@ TEST_CASE("Random ordering routes the marked child of a protected event wrapper"
     random_tags(extrusion.mutable_root().child_mutable(1),true);
     const slic3r_api::ExtrusionEntity loop=extrusion.root().child(1);
     const extrusion_entity_handle *event=extrusion.root().child(0).handle();
-    slic3r_api::SeamPlacer reference=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto reference=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     const c_point expected=reference.place_seam(loop,fixture.view(),{0,0});
     REQUIRE_FALSE(same_point(expected,loop.front()));
     run_ctx_extrusion_ordering context{};
@@ -2002,7 +1989,7 @@ TEST_CASE("A closed fixed MultiPath does not consume Random draws or become an a
     slic3r_api::PrintingExtrusion original=fixture.add(square_loop());
     random_tags(original.mutable_root(),false);
     const slic3r_api::ExtrusionEntity loop=original.root();
-    slic3r_api::SeamPlacer before=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto before=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     const c_point expected=before.place_seam(loop,fixture.view(),{0,0});
     ExtrusionPath path(ExtrusionAttributes{ExtrusionRole::ExternalPerimeter});
     path.set_polyline(square_loop().polyline_ref());
@@ -2015,7 +2002,7 @@ TEST_CASE("A closed fixed MultiPath does not consume Random draws or become an a
     REQUIRE_FALSE(added_root.is_seam_unit());
     slic3r_api::PrintingPlan plan(reinterpret_cast<printing_plan_handle *>(&fixture.prepared.print.mutable_printing_plan()));
     REQUIRE(plan.group(0).layer_group(0).tool_group(0).move_extrusion(1,0));
-    slic3r_api::SeamPlacer after=create_fixed_session(fixture.prepared.print,"seam_placer.random");
+    const auto after=create_fixed_session(fixture.prepared.print,"seam_placer.random");
     CHECK(same_point(after.place_seam(loop,fixture.view(),{100,200}),expected));
     CHECK(added_root.child(0).can_rotate());
     CHECK_FALSE(added_root.can_rotate());
@@ -2035,7 +2022,7 @@ TEST_CASE("Random seam preparation ignores skirt roles and markers without chang
         slic3r_api::PrintingExtrusion original = fixture.add(square_loop());
         random_tags(original.mutable_root(), false);
         const slic3r_api::ExtrusionEntity loop = original.root();
-        slic3r_api::SeamPlacer before = create_fixed_session(fixture.prepared.print, "seam_placer.random");
+        const auto before = create_fixed_session(fixture.prepared.print, "seam_placer.random");
         const c_point expected = before.place_seam(loop, fixture.view(), {0, 0});
 
         ExtrusionEntity skirt = square_loop();
@@ -2047,7 +2034,7 @@ TEST_CASE("Random seam preparation ignores skirt roles and markers without chang
         const uint32_t points = added_root.point_count();
         slic3r_api::PrintingPlan plan(reinterpret_cast<printing_plan_handle *>(&fixture.prepared.print.mutable_printing_plan()));
         REQUIRE(plan.group(0).layer_group(0).tool_group(0).move_extrusion(1, 0));
-        slic3r_api::SeamPlacer after = create_fixed_session(fixture.prepared.print, "seam_placer.random");
+        const auto after = create_fixed_session(fixture.prepared.print, "seam_placer.random");
         CHECK(same_point(after.place_seam(loop, fixture.view(), {100, 200}), expected));
         CHECK_THROWS(after.place_seam(added_root, fixture.view(), {0, 0}));
         CHECK(same_point(added_root.front(), start));
@@ -2080,7 +2067,7 @@ TEST_CASE("Random seam preparation excludes source adhesion layers behind unmark
             slic3r_api::LayerAdhesionProperty>(reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()),
                                               PLUGIN_PROPERTY_TYPE_LAYER_ADHESION);
         adhesion.kind = kind;
-        slic3r_api::SeamPlacer session = create_fixed_session(fixture.prepared.print, "seam_placer.random");
+        const auto session = create_fixed_session(fixture.prepared.print, "seam_placer.random");
         CHECK_THROWS(session.place_seam(root, fixture.view(), {0, 0}));
         CHECK(root.is_seam_unit());
         CHECK(root.child_count() == 1);

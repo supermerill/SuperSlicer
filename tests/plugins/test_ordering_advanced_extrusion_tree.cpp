@@ -2,6 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <tbb/global_control.h>
+#include <tbb/task_arena.h>
 #include <cmath>
 #include <fstream>
 #include <initializer_list>
@@ -102,6 +107,10 @@ struct SeamServiceState
     const extrusion_entity_handle *empty_trigger = nullptr;
     ExtrusionEntity *empty_victim = nullptr;
     std::atomic<uint32_t> trigger_count { 0 };
+    const extrusion_entity_handle *rendezvous_loops[2]{};
+    std::mutex rendezvous_mutex;
+    std::condition_variable rendezvous_ready;
+    unsigned rendezvous_mask = 0;
 
     void reset()
     {
@@ -115,6 +124,8 @@ struct SeamServiceState
         empty_trigger = nullptr;
         empty_victim = nullptr;
         trigger_count.store(0, std::memory_order_relaxed);
+        rendezvous_loops[0] = rendezvous_loops[1] = nullptr;
+        rendezvous_mask = 0;
     }
 };
 
@@ -228,6 +239,19 @@ public:
                        const c_point start_position) const override
     {
         m_state.place_count.fetch_add(1, std::memory_order_relaxed);
+        // Make the first two tool-group jobs overlap before either finishes probing.
+        if (m_state.rendezvous_loops[0] != nullptr) {
+            const unsigned bit = loop.handle() == m_state.rendezvous_loops[0] ? 1 :
+                                 loop.handle() == m_state.rendezvous_loops[1] ? 2 : 0;
+            if (bit != 0) {
+                std::unique_lock<std::mutex> lock(m_state.rendezvous_mutex);
+                m_state.rendezvous_mask |= bit;
+                m_state.rendezvous_ready.notify_all();
+                if (!m_state.rendezvous_ready.wait_for(lock, std::chrono::seconds(10),
+                        [&] { return m_state.rendezvous_mask == 3; }))
+                    throw std::runtime_error("Distinct ordering jobs did not overlap in the seam provider.");
+            }
+        }
         // Regression injection after the trigger's four estimates: invalidate a
         // different, already coarse-ordered unit before the final pass reaches it.
         if (loop.handle() == m_state.empty_trigger && m_state.empty_victim != nullptr &&
@@ -244,11 +268,11 @@ private:
     SeamServiceState &m_state;
 };
 
-class OrderingSeamPlugin final : public slic3r_api::PluginBase
+class OrderingSeamPlugin final : public slic3r_api::SeamPlacerPlugin
 {
 public:
     explicit OrderingSeamPlugin(orchestrator_handle *orchestrator) :
-        PluginBase(orchestrator) {}
+        SeamPlacerPlugin(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return k_seam_plugin; }
@@ -264,22 +288,12 @@ private:
     // Return -1 to prefer this test service over application alternatives. Nothing is changed or transferred, and the call cannot fail.
     int32_t exclusive_group_priority_impl() const noexcept override { return -1; }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Supply the test session, or omit it to simulate a failed factory.
+    std::unique_ptr<slic3r_api::SeamPlacerSession> make_session(const slic3r_api::SeamInitialization &) const override
     {
-        run_ctx_seam_placer *context = plugin_ctx_as_seam_placer(run_ctx);
-        if (context == nullptr || context->plan == nullptr)
-            throw std::invalid_argument(
-                "The ordering seam fixture requires a PrintingPlan.");
         if (g_seam_state.mode == SeamPublishMode::Empty)
-            return;
-        std::vector<slic3r_api::PrintRegion> regions;
-        regions.reserve(context->region_count);
-        for (uint32_t region_idx = 0; region_idx < context->region_count; ++region_idx)
-            regions.push_back(slic3r_api::PrintRegion(context->regions[region_idx]));
-        context->instance = slic3r_api::make_seam_placer_instance(
-            std::unique_ptr<slic3r_api::SeamPlacerSession>(
-                new OrderingSeamSession(g_seam_state)),
-            slic3r_api::PrintingPlan(context->plan), regions);
+            return nullptr;
+        return std::make_unique<OrderingSeamSession>(g_seam_state);
     }
 };
 
@@ -733,6 +747,9 @@ TEST_CASE("Advanced ordering shares one seam session across both parallel passes
 {
     ensure_ordering_seam_provider_registered();
     ScopedActivePlugins active{k_advanced_plugin, k_seam_plugin};
+    // Build identical independent plans and compare the ordered starts, not worker order.
+    const auto order = [](unsigned workers) {
+    g_seam_state.reset();
     g_seam_state.strategy = SeamStrategy::NearestVertex;
 
     Print print;
@@ -751,7 +768,15 @@ TEST_CASE("Advanced ordering shares one seam session across both parallel passes
     append_extrusion(third_tool, make_open_path(9.0, 0.0, 10.0, 0.0, true), 3);
     publish_entry_points(third_tool.extrusions[0], mm_point(9.0, 0.0), mm_point(10.0, 0.0));
 
-    REQUIRE_NOTHROW(run_advanced_ordering(print));
+    if (workers == 2) {
+        g_seam_state.rendezvous_loops[0] = reinterpret_cast<const extrusion_entity_handle *>(
+            plan.groups[0].layers[0].tool_groups[0].extrusions[0].root.get());
+        g_seam_state.rendezvous_loops[1] = reinterpret_cast<const extrusion_entity_handle *>(
+            plan.groups[0].layers[1].tool_groups[0].extrusions[0].root.get());
+    }
+    const tbb::global_control concurrency(tbb::global_control::max_allowed_parallelism, workers);
+    tbb::task_arena arena(int(workers), 1);
+    REQUIRE_NOTHROW(arena.execute([&] { run_advanced_ordering(print); }));
     CHECK(g_seam_state.initialize_count.load(std::memory_order_relaxed) == 1);
     CHECK(g_seam_state.destroy_count.load(std::memory_order_relaxed) == 1);
     CHECK(g_seam_state.place_count.load(std::memory_order_relaxed) == 12);
@@ -762,6 +787,14 @@ TEST_CASE("Advanced ordering shares one seam session across both parallel passes
         *plan.groups[0].layers[1].tool_groups[0].extrusions[0].root);
     check_ordering_disabled_recursively(
         *plan.groups[1].layers[0].tool_groups[0].extrusions[0].root);
+    CHECK(g_seam_state.rendezvous_mask == (workers == 2 ? 3u : 0u));
+    return std::vector<Point>{
+        plan.groups[0].layers[0].tool_groups[0].extrusions[0].root->first_point(),
+        plan.groups[0].layers[1].tool_groups[0].extrusions[0].root->first_point(),
+        plan.groups[1].layers[0].tool_groups[0].extrusions[0].root->first_point()};
+    };
+    const std::vector<Point> serial = order(1);
+    CHECK(order(2) == serial);
 }
 
 TEST_CASE("Advanced ordering uses its sequential barrier before final refinement",
@@ -1109,8 +1142,12 @@ TEST_CASE("Advanced ordering validates metadata and seam services",
         Print print;
         Orchestrator::instance().consume_plugin_messages();
         CHECK_THROWS_WITH(run_advanced_ordering(print), Catch::Matchers::Contains(
-            "plugin 'ordering.extrusion_tree.advanced' reported an error during run."));
-        check_advanced_diagnostic("published an invalid session");
+            std::string("plugin '") + k_seam_plugin + "' reported an error."));
+        const auto messages = Orchestrator::instance().consume_plugin_messages();
+        REQUIRE(messages.size() == 1);
+        CHECK(messages.front().plugin_id == k_seam_plugin);
+        CHECK(messages.front().step == SEAM_PLACER);
+        CHECK(messages.front().message == "The seam provider did not create a session.");
         CHECK(g_seam_state.destroy_count.load(std::memory_order_relaxed) == 0);
     }
 
@@ -1120,8 +1157,12 @@ TEST_CASE("Advanced ordering validates metadata and seam services",
         Print print;
         Orchestrator::instance().consume_plugin_messages();
         CHECK_THROWS_WITH(run_advanced_ordering(print), Catch::Matchers::Contains(
-            "plugin 'ordering.extrusion_tree.advanced' reported an error during run."));
-        check_advanced_diagnostic("could not initialize its regional session");
+            std::string("plugin '") + k_seam_plugin + "' reported an error."));
+        const auto messages = Orchestrator::instance().consume_plugin_messages();
+        REQUIRE(messages.size() == 1);
+        CHECK(messages.front().plugin_id == k_seam_plugin);
+        CHECK(messages.front().step == SEAM_PLACER);
+        CHECK(messages.front().message.find("initializ") != std::string::npos);
         CHECK(g_seam_state.initialize_count.load(std::memory_order_relaxed) == 1);
         CHECK(g_seam_state.destroy_count.load(std::memory_order_relaxed) == 1);
     }

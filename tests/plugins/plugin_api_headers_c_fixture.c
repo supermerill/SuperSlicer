@@ -47,6 +47,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
@@ -72,6 +73,20 @@ _Static_assert(SLIC3R_PLUGIN_API_INFILL_PATTERN_INTERFACE == 65, "Infill pattern
 _Static_assert(SLIC3R_PLUGIN_API_INFILL_PATTERN_INTERFACE_MAJOR == 1u &&
                SLIC3R_PLUGIN_API_INFILL_PATTERN_INTERFACE_MINOR == 0u, "Infill pattern ABI");
 _Static_assert(offsetof(raw_infill_pattern_interface, header) == 0, "Infill pattern begins with the interface header");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_SEAM_PLACER_MAJOR == 4u &&
+               SLIC3R_PLUGIN_API_STEP_SEAM_PLACER_MINOR == 0u &&
+               offsetof(raw_seam_placer_interface, header) == 0, "Seam placer uses the v4 typed table");
+_Static_assert(_Generic(((raw_seam_placer_interface *)0)->create,
+               int32_t (*)(void *, const plugin_call_context *, printing_plan_handle *,
+                           const print_region_handle *const *, uint32_t, void **): 1, default: 0) &&
+               _Generic(((raw_seam_placer_interface *)0)->get_priority,
+               int32_t (*)(const plugin_call_context *, const void *, const extrusion_entity_handle *,
+                           const layer_region_handle *, float *): 1, default: 0) &&
+               _Generic(((raw_seam_placer_interface *)0)->place_seam,
+               int32_t (*)(const plugin_call_context *, const void *, const extrusion_entity_handle *,
+                           const layer_region_handle *, c_point, c_point *): 1, default: 0) &&
+               _Generic(((raw_seam_placer_interface *)0)->destroy,
+               void (*)(const plugin_call_context *, void *): 1, default: 0), "All seam callbacks receive a context");
 _Static_assert(SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MAJOR == 1u &&
                SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MINOR == 0u, "Infill recipe modifier ABI");
 _Static_assert(offsetof(raw_infill_surface_recipe_modifier_interface, header) == 0,

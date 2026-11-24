@@ -76,10 +76,10 @@ expolygon_collection_handle *support_demand_get_island_mutable(const plugin_run_
 expolygon_collection_handle *support_demand_get_island_mutable_v2(const plugin_call_context *call,
                                                                   const layer_island_handle *island)
 {
-    if (call == nullptr || island == nullptr)
+    const Slic3r::PluginExecution *execution = Slic3r::PluginExecution::from_handle(call);
+    if (execution == nullptr || execution->print_or_null() == nullptr || island == nullptr)
         return nullptr;
-    const Slic3r::PluginExecution &execution = *reinterpret_cast<const Slic3r::PluginExecution *>(call);
-    expolygon_collection_handle *result = editable_demand(&execution.print(), island);
+    expolygon_collection_handle *result = editable_demand(execution->print_or_null(), island);
     if (result == nullptr)
         plugin_call_report_error(call, edit_error);
     return result;

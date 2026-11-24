@@ -9,6 +9,7 @@
 
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_plugin_call_context.h"
 
 struct orchestrator_handle;
 
@@ -34,11 +35,14 @@ public:
     Construct the complete routing table before ordering workers may request
     seams. Provider initialization, region selection, and loop-routing errors
     are therefore reported synchronously during construction.
+    A borrowed ordering call must outlive the router. With no ordering call,
+    the router owns an independent run.
     */
     SeamPlacerRouter(orchestrator_handle *orchestrator,
                      const Print &print,
                      PrintingPlan plan,
-                     storage_handle *scratch_storage);
+                     storage_handle *scratch_storage,
+                     const plugin_call_context *ordering_call = nullptr);
     /* Release the immutable route table and its shared provider sessions. */
     ~SeamPlacerRouter();
 

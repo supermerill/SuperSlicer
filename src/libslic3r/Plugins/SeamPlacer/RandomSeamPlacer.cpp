@@ -131,39 +131,39 @@ bool admissible_point(const SeamPlacementConstraints &constraints, const Loop &l
 c_point random_seam(const SeamPlacementConstraints &constraints, const Loop &loop, bool vertices_only, uint64_t &state);
 /* Closest admissible curve point, returning its inherited internal width as well. */
 Candidate nearest(const SeamPlacementConstraints &constraints, const Loop &loop,
-                  c_point target, const plugin_run_context *run_context);
+                  c_point target, const SeamInitialization *run_context);
 /* Ray crossing splits arcs at their Y extrema, so half-open endpoints are counted once. */
 bool point_inside(const std::vector<Curve> &boundary, c_point point,
-                  const plugin_run_context *run_context);
+                  const SeamInitialization *run_context);
 /* Exact line/circle intersections partition the child before containment tests. */
 bool includes(const std::vector<Curve> &outer, const std::vector<Curve> &inner,
-              const plugin_run_context *run_context);
+              const SeamInitialization *run_context);
 /* Signed Green integral on lines and arcs, used to select the smallest enclosure. */
 double area(const std::vector<Curve> &curves,
-            const plugin_run_context *run_context);
+            const SeamInitialization *run_context);
 /* Snapshot all path segments recursively without linearizing arcs. */
 void collect_curves(const ExtrusionEntity &entity, std::vector<Curve> &curves,
-                    const plugin_run_context *run_context);
+                    const SeamInitialization *run_context);
 /* Source slices are object-local; test a platter loop after removing instance shift. */
 bool touches_region(const std::vector<Curve> &curves, const LayerRegion &region,
-                    c_point shift, const plugin_run_context *run_context);
+                    c_point shift, const SeamInitialization *run_context);
 /* Reconstruct inherited tags before an atomic loop is recorded. */
 void collect_loops(const ConstPrintingExtrusion &source, const ExtrusionEntity &entity,
                    uint16_t object_instance_idx,
                    raw_extrusion_role role, uint16_t flags, const RegionFilter &filter,
                    std::vector<Loop> &loops,
-                    const plugin_run_context *run_context,
+                    const SeamInitialization *run_context,
                     bool ancestors_allow_seams = true);
 /* Align each internal loop against immutable external random seams. */
 void align_loops(const SeamPlacementConstraints &constraints,
                  std::vector<Loop> &loops,
-                 const plugin_run_context *run_context);
+                 const SeamInitialization *run_context);
 
 class RandomSession final : public SeamPlacerSession {
 public:
     explicit RandomSession(storage_handle *storage,
                            std::function<uint64_t()> entropy,
-                           const plugin_run_context *run_context = nullptr) :
+                           const SeamInitialization *run_context = nullptr) :
         m_storage(storage), m_entropy(std::move(entropy)),
         m_run_context(run_context) {}
     /* All allocations and entropy reads occur before publication. */
@@ -175,13 +175,14 @@ public:
 private:
     storage_handle *m_storage;
     std::function<uint64_t()> m_entropy;
-    const plugin_run_context *m_run_context;
+    const SeamInitialization *m_run_context;
     std::map<const extrusion_entity_handle *, std::pair<const layer_region_handle *, c_point>> m_results;
 };
 
-class RandomProvider final : public PluginBase {
+class RandomProvider final : public SeamPlacerPlugin {
 public:
-    explicit RandomProvider(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Construct the provider and its callable table.
+    explicit RandomProvider(orchestrator_handle *orchestrator) : SeamPlacerPlugin(orchestrator) {}
 private:
     const char *id_impl() const noexcept override { return "seam_placer.random"; }
     const char *name_impl() const noexcept override { return "Random"; }
@@ -198,8 +199,8 @@ private:
     /* Declare dependencies so object seed edits invalidate ordering. */
     int32_t used_config_keys(raw_used_config_key *out) const noexcept override;
     int32_t defined_config_keys(const char **out) const noexcept override;
-    /* Publish only fully initialized sessions; the C++ adapter owns failure cleanup. */
-    void run_impl(const plugin_run_context *context) const override;
+    // Allocate a session borrowing storage and cancellation during initialization.
+    std::unique_ptr<SeamPlacerSession> make_session(const SeamInitialization &initialization) const override;
 };
 
 uint64_t next_random(uint64_t &state)
@@ -322,7 +323,7 @@ c_point random_seam(const SeamPlacementConstraints &constraints, const Loop &loo
 }
 
 Candidate nearest(const SeamPlacementConstraints &constraints, const Loop &loop,
-                  c_point target, const plugin_run_context *run_context)
+                  c_point target, const SeamInitialization *run_context)
 {
     Candidate best;
     double best_distance=std::numeric_limits<double>::infinity();
@@ -350,7 +351,7 @@ Candidate nearest(const SeamPlacementConstraints &constraints, const Loop &loop,
 }
 
 bool point_inside(const std::vector<Curve> &boundary, c_point point,
-                  const plugin_run_context *run_context)
+                  const SeamInitialization *run_context)
 {
     bool inside=false;
     size_t curve_index=0;
@@ -383,7 +384,7 @@ bool point_inside(const std::vector<Curve> &boundary, c_point point,
 }
 
 bool includes(const std::vector<Curve> &outer, const std::vector<Curve> &inner,
-              const plugin_run_context *run_context)
+              const SeamInitialization *run_context)
 {
     if (outer.empty() || inner.empty()) return false;
     size_t curve_index=0;
@@ -406,7 +407,7 @@ bool includes(const std::vector<Curve> &outer, const std::vector<Curve> &inner,
 }
 
 double area(const std::vector<Curve> &curves,
-            const plugin_run_context *run_context)
+            const SeamInitialization *run_context)
 {
     long double sum=0;
     size_t curve_index=0;
@@ -420,7 +421,7 @@ double area(const std::vector<Curve> &curves,
 }
 
 void collect_curves(const ExtrusionEntity &entity, std::vector<Curve> &curves,
-                    const plugin_run_context *run_context)
+                    const SeamInitialization *run_context)
 {
     for (uint32_t i=0;i<entity.segment_count();++i) {
         InitializationCancellation::check_periodic(run_context,i);
@@ -438,7 +439,7 @@ void collect_curves(const ExtrusionEntity &entity, std::vector<Curve> &curves,
 }
 
 bool touches_region(const std::vector<Curve> &curves, const LayerRegion &region,
-                    c_point shift, const plugin_run_context *run_context)
+                    c_point shift, const SeamInitialization *run_context)
 {
     const ExPolygonCollection slices=region.slices();
     for (uint32_t i=0;i<slices.size();++i) {
@@ -509,7 +510,7 @@ void collect_loops(const ConstPrintingExtrusion &source, const ExtrusionEntity &
                    const uint16_t object_instance_idx,
                    raw_extrusion_role role, uint16_t flags, const RegionFilter &filter,
                    std::vector<Loop> &loops,
-                    const plugin_run_context *run_context,
+                    const SeamInitialization *run_context,
                     const bool ancestors_allow_seams)
 {
     InitializationCancellation::check(run_context);
@@ -561,7 +562,7 @@ void collect_loops(const ConstPrintingExtrusion &source, const ExtrusionEntity &
 
 void align_loops(const SeamPlacementConstraints &constraints,
                  std::vector<Loop> &loops,
-                 const plugin_run_context *run_context)
+                 const SeamInitialization *run_context)
 {
     // A plan may contain thousands of layers. Limit geometric comparisons to
     // external loops on the same layer and instance, rather than scanning it all.
@@ -738,18 +739,9 @@ int32_t RandomProvider::defined_config_keys(const char **out) const noexcept
     return 3;
 }
 
-void RandomProvider::run_impl(const plugin_run_context *context) const
+std::unique_ptr<SeamPlacerSession> RandomProvider::make_session(const SeamInitialization &initialization) const
 {
-    run_ctx_seam_placer *payload=plugin_ctx_as_seam_placer(context);
-    if (payload==nullptr || payload->plan==nullptr || (payload->region_count!=0 && payload->regions==nullptr))
-        throw std::invalid_argument("Random seam received an invalid run context.");
-    std::vector<PrintRegion> regions;
-    for (uint32_t i=0;i<payload->region_count;++i) regions.emplace_back(payload->regions[i]);
-    InitializationCancellation::check(context);
-    payload->instance=make_seam_placer_instance(
-        std::unique_ptr<SeamPlacerSession>(new RandomSession(
-            context->plugin_storage, std::function<uint64_t()>(), context)),
-                                                PrintingPlan(payload->plan),regions);
+    return std::make_unique<RandomSession>(initialization.call.storage(), std::function<uint64_t()>{}, &initialization);
 }
 } // namespace
 

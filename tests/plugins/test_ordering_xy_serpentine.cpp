@@ -161,11 +161,11 @@ public:
     }
 };
 
-class SerpentineSeamPlugin final : public slic3r_api::PluginBase
+class SerpentineSeamPlugin final : public slic3r_api::SeamPlacerPlugin
 {
 public:
     explicit SerpentineSeamPlugin(orchestrator_handle *orchestrator) :
-        PluginBase(orchestrator) {}
+        SeamPlacerPlugin(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override { return k_seam_plugin; }
@@ -181,21 +181,12 @@ private:
     // Return -1 to prefer this test service over application alternatives. Nothing is changed or transferred, and the call cannot fail.
     int32_t exclusive_group_priority_impl() const noexcept override { return -1; }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Supply the test session, or omit it to simulate a failed factory.
+    std::unique_ptr<slic3r_api::SeamPlacerSession> make_session(const slic3r_api::SeamInitialization &) const override
     {
-        run_ctx_seam_placer *context = plugin_ctx_as_seam_placer(run_ctx);
-        if (context == nullptr || context->plan == nullptr)
-            throw std::invalid_argument("The seam fixture needs a PrintingPlan.");
         if (g_seam.mode == SeamMode::Empty)
-            return;
-        std::vector<slic3r_api::PrintRegion> regions;
-        regions.reserve(context->region_count);
-        for (uint32_t region_idx = 0; region_idx < context->region_count; ++region_idx)
-            regions.push_back(slic3r_api::PrintRegion(context->regions[region_idx]));
-        context->instance = slic3r_api::make_seam_placer_instance(
-            std::unique_ptr<slic3r_api::SeamPlacerSession>(
-                new SerpentineSeamSession()),
-            slic3r_api::PrintingPlan(context->plan), regions);
+            return nullptr;
+        return std::make_unique<SerpentineSeamSession>();
     }
 };
 
@@ -705,7 +696,11 @@ TEST_CASE("XY-serpentine ordering reports an unavailable seam service",
         make_plan_with_tool(print);
         Orchestrator::instance().consume_plugin_messages();
         CHECK_THROWS_WITH(run_serpentine(print), Catch::Matchers::Contains(
-            "plugin 'ordering.extrusion_tree.xy_serpentine' reported an error during run."));
-        check_serpentine_diagnostic("published an invalid session");
+            std::string("plugin '") + k_seam_plugin + "' reported an error."));
+        const auto messages = Orchestrator::instance().consume_plugin_messages();
+        REQUIRE(messages.size() == 1);
+        CHECK(messages.front().plugin_id == k_seam_plugin);
+        CHECK(messages.front().step == SEAM_PLACER);
+        CHECK(messages.front().message == "The seam provider did not create a session.");
     }
 }

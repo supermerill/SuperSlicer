@@ -97,7 +97,10 @@ class PythonSeamPlacerTests(unittest.TestCase):
         generated_path.write_text(generator.generate(), encoding="utf-8")
         sys.path.insert(0, cls.generated_directory.name)
         cls.generated = importlib.import_module("slic3r_api_generated")
-        cls.seam = importlib.import_module("steps.seam_placer")
+        # Preserve the Python v3 contract in this test alone until brick 12.
+        cls.seam = load_python_module(
+            "python_seam_placer_v3", Path(__file__).with_name("python_seam_placer_v3.py")
+        )
         cls.datatree = importlib.import_module("slic3r_datatree_views")
         cls.extrusion = importlib.import_module("slic3r_extrusion_views")
         cls.printing_plan = importlib.import_module("slic3r_printing_plan_views")
@@ -190,7 +193,7 @@ class PythonSeamPlacerTests(unittest.TestCase):
             def __del__(self):
                 destroyed.append(1)
 
-        payload = self.generated.RunCtxSeamPlacer()
+        payload = self.seam.RunCtxSeamPlacer()
         payload.plan = ctypes.c_void_p(77)
         region_addresses = (ctypes.c_void_p * 2)(301, 302)
         payload.regions = ctypes.cast(
@@ -346,7 +349,7 @@ class PythonSeamPlacerTests(unittest.TestCase):
 
         fixture = ctypes.CDLL(str(fixture_path))
         fixture.python_seam_placer_native_probe_create.argtypes = [
-            ctypes.POINTER(self.generated.RawSeamPlacerInstance),
+            ctypes.POINTER(self.seam.RawSeamPlacerInstance),
             ctypes.c_void_p,
             ctypes.c_void_p,
             self.generated.CPoint,
@@ -374,7 +377,7 @@ class PythonSeamPlacerTests(unittest.TestCase):
             self.assertTrue(probe)
             self.assertEqual(
                 fixture.python_seam_placer_native_probe_status(probe),
-                self.generated.RAW_SEAM_PLACER_STATUS_ERROR,
+                self.seam.RAW_SEAM_PLACER_STATUS_ERROR,
             )
             message = ctypes.create_string_buffer(256)
             length = fixture.python_seam_placer_native_probe_copy_message(
@@ -404,29 +407,29 @@ class PythonSeamPlacerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fixed continuous closed loop"):
                 placer.place_seam(square, self.region(), (0, 0))
 
-        incomplete = self.generated.RawSeamPlacerInstance()
-        incomplete.struct_size = ctypes.sizeof(self.generated.RawSeamPlacerInstance)
+        incomplete = self.seam.RawSeamPlacerInstance()
+        incomplete.struct_size = ctypes.sizeof(self.seam.RawSeamPlacerInstance)
         with self.assertRaisesRegex(ValueError, "incomplete"):
             self.seam.SeamPlacer(self.api, incomplete)
         self.assertEqual(
             incomplete.struct_size,
-            ctypes.sizeof(self.generated.RawSeamPlacerInstance),
+            ctypes.sizeof(self.seam.RawSeamPlacerInstance),
         )
 
         destroy_calls = []
-        destroy_callback = self.generated.SEAM_PLACER_DESTROY(
+        destroy_callback = self.seam.SEAM_PLACER_DESTROY(
             lambda session: destroy_calls.append(address(session))
         )
-        missing_place = self.generated.SEAM_PLACER_PLACE()
-        missing_priority = self.generated.SEAM_PLACER_PRIORITY()
+        missing_place = self.seam.SEAM_PLACER_PLACE()
+        missing_priority = self.seam.SEAM_PLACER_PRIORITY()
         vtable = self.seam.RawSeamPlacerVTable(
             ctypes.sizeof(self.seam.RawSeamPlacerVTable),
             destroy_callback,
             missing_priority,
             missing_place,
         )
-        incomplete_vtable_instance = self.generated.RawSeamPlacerInstance(
-            ctypes.sizeof(self.generated.RawSeamPlacerInstance),
+        incomplete_vtable_instance = self.seam.RawSeamPlacerInstance(
+            ctypes.sizeof(self.seam.RawSeamPlacerInstance),
             ctypes.c_void_p(501),
             ctypes.cast(ctypes.pointer(vtable), ctypes.c_void_p),
         )
@@ -442,24 +445,24 @@ class PythonSeamPlacerTests(unittest.TestCase):
             calls.append(address(session))
 
         def place(_session, _loop, _layer_region, _start, result):
-            result.contents.status = self.generated.RAW_SEAM_PLACER_STATUS_SUCCESS
+            result.contents.status = self.seam.RAW_SEAM_PLACER_STATUS_SUCCESS
             result.contents.point = self.point(0, 0)
 
         def priority(_session, _loop, _layer_region, result):
-            result.contents.status = self.generated.RAW_SEAM_PLACER_STATUS_SUCCESS
+            result.contents.status = self.seam.RAW_SEAM_PLACER_STATUS_SUCCESS
             result.contents.priority = 0.0
 
-        destroy_callback = self.generated.SEAM_PLACER_DESTROY(destroy)
-        priority_callback = self.generated.SEAM_PLACER_PRIORITY(priority)
-        place_callback = self.generated.SEAM_PLACER_PLACE(place)
+        destroy_callback = self.seam.SEAM_PLACER_DESTROY(destroy)
+        priority_callback = self.seam.SEAM_PLACER_PRIORITY(priority)
+        place_callback = self.seam.SEAM_PLACER_PLACE(place)
         vtable = self.seam.RawSeamPlacerVTable(
             ctypes.sizeof(self.seam.RawSeamPlacerVTable),
             destroy_callback,
             priority_callback,
             place_callback,
         )
-        instance = self.generated.RawSeamPlacerInstance(
-            ctypes.sizeof(self.generated.RawSeamPlacerInstance),
+        instance = self.seam.RawSeamPlacerInstance(
+            ctypes.sizeof(self.seam.RawSeamPlacerInstance),
             ctypes.c_void_p(501),
             ctypes.cast(ctypes.pointer(vtable), ctypes.c_void_p),
         )

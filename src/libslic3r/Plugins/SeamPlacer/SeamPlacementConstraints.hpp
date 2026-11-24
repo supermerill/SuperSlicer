@@ -45,10 +45,11 @@ classify_point() before the provider returns a seam to its consumer.
 
 #include <memory>
 #include <vector>
-#include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
 #include "libslic3r/Api/plugin/cpp/SeamPlacerViews.hpp"
 
-namespace slic3r_api { namespace SeamPlacement {
+namespace slic3r_api {
+struct SeamInitialization;
+namespace SeamPlacement {
 
 class SeamPlacementConstraints
 {
@@ -98,7 +99,7 @@ public:
     SeamPlacementConstraints &operator=(const SeamPlacementConstraints &) = delete;
     /* Called once, before publication. storage is borrowed only for this call. */
     void initialize(const PrintingPlan &plan, storage_handle *storage,
-                    const plugin_run_context *run_context = nullptr);
+                    const SeamInitialization *run_context = nullptr);
     /*
     Called once, before publication, with a borrowed region list. Only an island
     with any LayerRegion whose PrintRegion is in regions is prepared; an empty
@@ -109,7 +110,7 @@ public:
     */
     void initialize_for_regions(const PrintingPlan &plan, storage_handle *storage,
                                 const std::vector<PrintRegion> &regions,
-                                const plugin_run_context *run_context = nullptr);
+                                const SeamInitialization *run_context = nullptr);
     /* Classify true segments in tree order, inheriting extrusion width/role.
        Blockers override enforcers; boundaries belong to the closed zone.
        include_unconstrained also returns full segments when no zone applies,
@@ -122,7 +123,7 @@ public:
 private:
     void initialize_impl(const PrintingPlan &plan, storage_handle *storage,
                          const std::vector<PrintRegion> *regions,
-                         const plugin_run_context *run_context);
+                         const SeamInitialization *run_context);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };

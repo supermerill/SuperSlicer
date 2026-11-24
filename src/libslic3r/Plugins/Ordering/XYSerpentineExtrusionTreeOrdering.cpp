@@ -699,7 +699,7 @@ private:
         PrintingPlan plan(payload.plan);
         call.throw_if_cancelled();
         const SeamPlacement::SeamPlacerRouter seam_router(
-            m_orchestrator, print, plan, call.storage());
+            m_orchestrator, print, plan, call.storage(), call.context());
         call.throw_if_cancelled();
         EntityBoundsCache bounds;
         build_bounds_for_plan(plan, bounds, call);

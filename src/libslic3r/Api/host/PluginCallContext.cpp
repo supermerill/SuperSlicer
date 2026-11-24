@@ -13,6 +13,7 @@
 #include <tbb/parallel_for.h>
 
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
+#include "libslic3r/Print.hpp"
 
 // Implements the C operations on an explicitly borrowed plugin execution.
 // The execution owns its allocation storage and serializes progress before
@@ -27,7 +28,7 @@
 // The caller keeps the context and user data alive.
 //
 //   PluginExecution::PluginExecution -> bind the borrowed host state
-//   plugin_call_is_cancelled -> stopped -> failed and poll Print/run
+//   plugin_call_is_cancelled -> stopped -> local failure or an external stop
 //   plugin_call_report_warning -> report_warning -> queue diagnostic
 //   plugin_call_report_error -> report_error -> unless the parent stopped, mark failed, queue diagnostic, stop run if shared
 //   plugin_call_report_progress -> report_progress -> clamp, drop non-increasing updates without text, publish
@@ -44,41 +45,44 @@
 
 int32_t plugin_call_is_cancelled(const plugin_call_context *ctx)
 {
-    return ctx != nullptr && reinterpret_cast<const Slic3r::PluginExecution *>(ctx)->stopped();
+    const Slic3r::PluginExecution *execution = Slic3r::PluginExecution::from_handle(ctx);
+    return execution != nullptr && execution->stopped();
 }
 
 void plugin_call_report_warning(const plugin_call_context *ctx, const char *message)
 {
-    if (ctx != nullptr)
-        reinterpret_cast<const Slic3r::PluginExecution *>(ctx)->report_warning(message);
+    if (const Slic3r::PluginExecution *execution = Slic3r::PluginExecution::from_handle(ctx))
+        execution->report_warning(message);
 }
 
 void plugin_call_report_error(const plugin_call_context *ctx, const char *message)
 {
-    if (ctx != nullptr)
-        reinterpret_cast<const Slic3r::PluginExecution *>(ctx)->report_error(message);
+    if (const Slic3r::PluginExecution *execution = Slic3r::PluginExecution::from_handle(ctx))
+        execution->report_error(message);
 }
 
 void plugin_call_report_progress(const plugin_call_context *ctx, double fraction, const char *message)
 {
-    if (ctx != nullptr)
-        reinterpret_cast<const Slic3r::PluginExecution *>(ctx)->report_progress(fraction, message);
+    if (const Slic3r::PluginExecution *execution = Slic3r::PluginExecution::from_handle(ctx))
+        execution->report_progress(fraction, message);
 }
 
 storage_handle *plugin_call_execution_storage(const plugin_call_context *ctx)
 {
-    return ctx != nullptr ? reinterpret_cast<const Slic3r::PluginExecution *>(ctx)->execution_storage() : nullptr;
+    const Slic3r::PluginExecution *execution = Slic3r::PluginExecution::from_handle(ctx);
+    return execution != nullptr ? execution->execution_storage() : nullptr;
 }
 
 int32_t plugin_call_parallel_for(const plugin_call_context *ctx, uint32_t begin, uint32_t end,
                                 plugin_call_task_fn fn, void *user_data)
 {
-    if (ctx == nullptr || fn == nullptr)
+    const Slic3r::PluginExecution *owner = Slic3r::PluginExecution::from_handle(ctx);
+    if (owner == nullptr || fn == nullptr)
         return -1;
     if (begin >= end)
         return 0;
 
-    const Slic3r::PluginExecution &execution = *reinterpret_cast<const Slic3r::PluginExecution *>(ctx);
+    const Slic3r::PluginExecution &execution = *owner;
     std::atomic_bool called {false};
     try {
         // Ambient TBB cancellation must not skip indices in this execution.
@@ -159,7 +163,14 @@ PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Pri
 
 const plugin_call_context *PluginExecution::handle() const noexcept
 {
-    return reinterpret_cast<const plugin_call_context *>(this);
+    return &m_handle;
+}
+
+const PluginExecution *PluginExecution::from_handle(const plugin_call_context *call) noexcept
+{
+    if (call == nullptr || call->execution == nullptr || call->execution->handle() != call)
+        return nullptr;
+    return call->execution;
 }
 
 Orchestrator::RunScope PluginExecution::bind_run() const
@@ -174,8 +185,17 @@ bool PluginExecution::failed() const noexcept
 
 bool PluginExecution::stopped() const noexcept
 {
-    return failed() || orchestrator_plugin_is_cancelled(&m_context) ||
-        (m_parent != nullptr && m_parent->stopped());
+    return failed() || stopped_externally();
+}
+
+bool PluginExecution::stopped_externally() const noexcept
+{
+    if (m_context.print != nullptr && m_context.print->canceled())
+        return true;
+    // A shared error also stops the run; only other causes cancel this caller.
+    if (m_run_context.plugin_cancel_requested())
+        return !m_context.cancel_on_error || !failed() || m_run_context.plugin_stop_cause().plugin != m_context.plugin;
+    return m_parent != nullptr && m_parent->stopped();
 }
 
 void PluginExecution::request_stop() noexcept
@@ -190,8 +210,13 @@ void PluginExecution::report_warning(const char *message) const
 
 void PluginExecution::report_error(const char *message) const
 {
-    if (m_parent == nullptr || !m_parent->stopped())
-        orchestrator_plugin_report_error(&m_context, message);
+    if (m_service_failed.load(std::memory_order_relaxed) || (m_parent != nullptr && m_parent->stopped()))
+        return;
+    orchestrator_plugin_report_error(&m_context, message);
+    // The enclosing callback may rethrow this error; keep its diagnostic on the provider.
+    if (m_service_call && m_context.cancel_on_error && failed())
+        for (const PluginExecution *parent = m_parent; parent != nullptr; parent = parent->m_parent)
+            parent->m_service_failed.store(true, std::memory_order_relaxed);
 }
 
 void PluginExecution::report_progress(double fraction, const char *message) const

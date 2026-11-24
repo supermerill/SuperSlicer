@@ -28,8 +28,8 @@
 /*
 Cost-based seam placement
 =========================
-The router runs this provider once per assigned PrintRegion batch. run_impl()
-uses make_seam_placer_instance() to initialize a session from the PrintingPlan
+The router calls this provider once per assigned PrintRegion batch. The typed
+factory calls make_session(), then initializes it from the PrintingPlan
 before publishing it to the extrusion orderer. Preparation follows plan order
 and stores candidates in scaled object-local XY by subtracting the instance
 shift from scaled platter XY. Effective external-perimeter loops supply
@@ -80,7 +80,7 @@ class CostSession final : public SeamPlacerSession
 {
 public:
     explicit CostSession(storage_handle *storage,
-                         const plugin_run_context *run_context = nullptr) :
+                         const SeamInitialization *run_context = nullptr) :
         m_storage(storage), m_run_context(run_context) {}
     void initialize(const PrintingPlan &plan, const std::vector<PrintRegion> &regions) override;
     // Cost has no regional preference; the router keeps the first region on equal priorities.
@@ -93,7 +93,7 @@ private:
     void report_visibility(const char *stage, size_t completed, size_t total,
                            double fraction) const;
     storage_handle *m_storage;
-    const plugin_run_context *m_run_context;
+    const SeamInitialization *m_run_context;
     bool m_initialization_started = false;
     std::set<const print_region_handle *> m_regions;
     std::map<const extrusion_entity_handle *, std::vector<SeamCandidate>> m_loop_candidates;
@@ -141,11 +141,12 @@ struct IslandWork {
     std::vector<ExternalLoopWork> external_loops;
 };
 
-class CostSeamPlacer final : public PluginBase
+class CostSeamPlacer final : public SeamPlacerPlugin
 {
 public:
     static CostSeamPlacer &instance(orchestrator_handle *orchestrator);
-    explicit CostSeamPlacer(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Construct the provider and its callable table.
+    explicit CostSeamPlacer(orchestrator_handle *orchestrator) : SeamPlacerPlugin(orchestrator) {}
 private:
     const char *id_impl() const noexcept override { return k_plugin_id; }
     const char *name_impl() const noexcept override { return "Cost-based"; }
@@ -160,7 +161,8 @@ private:
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *) const override;
-    void run_impl(const plugin_run_context *run_context) const override;
+    // Allocate a session borrowing storage and reporting during initialization.
+    std::unique_ptr<SeamPlacerSession> make_session(const SeamInitialization &initialization) const override;
 };
 
 /* Register a percentage setting owned by this provider. */
@@ -207,7 +209,7 @@ double point_distance(c_point a, c_point b)
 /*
 Prepare once, including failed attempts: the guard is set before input validation
 and a failure does not roll back this session's partially built state. The normal
-make_seam_placer_instance() path destroys it on failure and publishes only after
+factory destroys it on failure and publishes only after
 success. Constraint caches copy their polygons; they and the mutable island work
 are local temporaries, not part of the published session.
 */
@@ -325,9 +327,9 @@ void CostSession::initialize(const PrintingPlan &plan, const std::vector<PrintRe
     }
     const mesh_query_cancel cancel{
         // The C callback carries mutable void*, but only reads this run context.
-        const_cast<plugin_run_context *>(m_run_context),
+        const_cast<SeamInitialization *>(m_run_context),
         [](void *opaque) -> int32_t {
-            return is_cancelled(static_cast<const plugin_run_context *>(opaque)) ? 1 : 0;
+            return static_cast<const SeamInitialization *>(opaque)->cancelled() ? 1 : 0;
         }};
     // Object handles stay valid while the plan and geometry are frozen here.
     // The cache never survives initialize(), so no invalidation is needed.
@@ -463,11 +465,11 @@ void CostSession::initialize(const PrintingPlan &plan, const std::vector<PrintRe
 void CostSession::report_visibility(const char *stage, size_t completed, size_t total,
                                     double fraction) const
 {
-    if (m_run_context == nullptr || total == 0) return;
+    if (m_run_context == nullptr || !m_run_context->phase_progress || total == 0) return;
     const double percent = (double(completed) + fraction) / double(total);
     const std::string message = std::string(stage) +
         " " + std::to_string(completed + 1) + "/" + std::to_string(total);
-    slic3r_api::report_progress(m_run_context, percent, message.c_str());
+    m_run_context->phase_progress(percent, message.c_str());
 }
 
 c_point CostSession::place_seam(const ExtrusionEntity &loop, const LayerRegion &region,
@@ -588,26 +590,9 @@ void CostSeamPlacer::inilialize_impl(storage_handle *) const
         "1");
 }
 
-void CostSeamPlacer::run_impl(const plugin_run_context *run_context) const
+std::unique_ptr<SeamPlacerSession> CostSeamPlacer::make_session(const SeamInitialization &initialization) const
 {
-    /*
-    Validate the raw C context and copy non-owning region wrappers. The factory
-    creates a session; make_seam_placer_instance() initializes it, then transfers
-    its unique_ptr into the ABI holder. The router's SeamPlacer wrapper consumes
-    that instance and eventually invokes its destroy callback. The context only
-    carries the output; neither it nor the session owns the referenced host graph.
-    Placement callbacks translate exceptions into C error results; the consuming
-    C++ wrapper raises errors and checks the returned point against the loop path.
-    */
-    run_ctx_seam_placer *context = plugin_ctx_as_seam_placer(run_context);
-    if (context == nullptr || context->plan == nullptr || (context->region_count != 0 && context->regions == nullptr))
-        throw std::invalid_argument("Cost-based seam placement received an invalid run context.");
-    std::vector<PrintRegion> regions;
-    for (uint32_t index = 0; index < context->region_count; ++index) regions.emplace_back(context->regions[index]);
-    InitializationCancellation::check(run_context);
-    context->instance = make_seam_placer_instance(
-        make_cost_seam_session(run_context->plugin_storage, run_context),
-        PrintingPlan(context->plan), regions);
+    return make_cost_seam_session(initialization.call.storage(), &initialization);
 }
 
 } // namespace
@@ -618,7 +603,7 @@ std::unique_ptr<SeamPlacerSession> make_cost_seam_session(storage_handle *storag
 }
 
 std::unique_ptr<SeamPlacerSession> make_cost_seam_session(
-    storage_handle *storage, const plugin_run_context *run_context)
+    storage_handle *storage, const SeamInitialization *run_context)
 {
     return std::unique_ptr<SeamPlacerSession>(
         new CostSession(storage, run_context));

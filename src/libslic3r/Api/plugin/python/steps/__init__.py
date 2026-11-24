@@ -16,12 +16,6 @@ from .slicing import SlicingContext, SlicingLayerRange, SlicingVolumeRegion
 from .post_slicing import PostSlicingContext
 from .perimeter import PerimeterContext, PerimeterGenerationContextView, PerimeterNodeView
 from .perimeter_module import PerimeterModuleContext, PublishedPerimeterGenerationModule
-from .seam_placer import (
-    SeamPlacer,
-    SeamPlacerContext,
-    SeamPlacerSession,
-    make_seam_placer_instance,
-)
 from .gcode_firmware import (
     GCodeFirmwareContext,
     GCodeFirmwareSession,
@@ -81,10 +75,6 @@ __all__ = [
     "PerimeterNodeView",
     "PerimeterModuleContext",
     "PublishedPerimeterGenerationModule",
-    "SeamPlacer",
-    "SeamPlacerContext",
-    "SeamPlacerSession",
-    "make_seam_placer_instance",
     "GCodeFirmwareContext",
     "GCodeFirmwareSession",
     "GCodeFirmwareView",

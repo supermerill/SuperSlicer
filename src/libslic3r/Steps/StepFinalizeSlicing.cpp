@@ -328,10 +328,11 @@ extern "C" int32_t replace_infill_buckets_v2(const plugin_call_context *call, co
 {
     using namespace Slic3r;
     using Steps::StepFinalizeSlicing::collect_infill_swaps;
-    if (call == nullptr || object == nullptr || (count > 0 && entries == nullptr))
+    const PluginExecution *owner = PluginExecution::from_handle(call);
+    if (owner == nullptr || object == nullptr || (count > 0 && entries == nullptr))
         return 0;
-    const PluginExecution &execution = *reinterpret_cast<const PluginExecution *>(call);
-    if (execution.step() != STEP_FINALIZE_SLICING)
+    const PluginExecution &execution = *owner;
+    if (execution.step() != STEP_FINALIZE_SLICING || execution.print_or_null() == nullptr)
         return 0;
     const PrintObject *target = reinterpret_cast<const PrintObject *>(object);
     try {

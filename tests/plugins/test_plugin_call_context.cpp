@@ -368,16 +368,23 @@ TEST_CASE_METHOD(ExecutionFixture, "Service bindings use explicit run state and 
                  "[plugins][plugin-call-context]")
 {
     Orchestrator::RunContext service_run;
-    const raw_interface_header table{};
-    const uint64_t before = plugin.get_run_count();
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Plugin *provider = host.get_plugin("seam_placer.fixed");
+    REQUIRE(provider != nullptr);
+    REQUIRE(provider->seam_placer_interface() != nullptr);
+    const uint64_t before = provider->get_run_count();
     host.consume_plugin_messages();
 
     SECTION("A local failure without a Print does not stop a sibling") {
-        ServiceBinding<raw_interface_header> failing(table, host, plugin, nullptr, service_run, ServiceFailurePolicy::Local);
-        ServiceBinding<raw_interface_header> sibling(table, host, plugin, nullptr, service_run, ServiceFailurePolicy::Local);
-        CHECK(&failing.table() == &table);
+        SeamServiceBinding failing(host, *provider, nullptr, service_run, ServiceFailurePolicy::Local);
+        SeamServiceBinding sibling(host, *provider, nullptr, service_run, ServiceFailurePolicy::Local);
+        CHECK(&failing.table() == provider->seam_placer_interface());
         CHECK_FALSE(failing.execution().uses_ambient_run());
-        CHECK(plugin.get_run_count() == before + 2);
+        CHECK(failing.execution().print_or_null() == nullptr);
+        CHECK(PluginExecution::from_handle(failing.execution().handle()) == &failing.execution());
+        const plugin_call_context copied = *failing.execution().handle();
+        CHECK(PluginExecution::from_handle(&copied) == nullptr);
+        CHECK(provider->get_run_count() == before + 2);
         plugin_call_report_error(failing.execution().handle(), "service failure");
         plugin_call_report_error(failing.execution().handle(), "repeated failure");
         CHECK(failing.execution().failed());
@@ -386,24 +393,24 @@ TEST_CASE_METHOD(ExecutionFixture, "Service bindings use explicit run state and 
         CHECK_FALSE(service_run.plugin_cancel_requested());
         const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
         REQUIRE(messages.size() == 1);
-        CHECK(messages.front().plugin_id == plugin.get_id());
-        CHECK(messages.front().step == plugin.get_step());
+        CHECK(messages.front().plugin_id == provider->get_id());
+        CHECK(messages.front().step == provider->get_step());
         CHECK(messages.front().message == "service failure");
     }
     SECTION("A shared failure without a Print stops siblings but not the ambient run") {
-        ServiceBinding<raw_interface_header> failing(table, host, plugin, nullptr, service_run, ServiceFailurePolicy::Shared);
-        ServiceBinding<raw_interface_header> sibling(table, host, plugin, nullptr, service_run, ServiceFailurePolicy::Local);
+        SeamServiceBinding failing(host, *provider, nullptr, service_run, ServiceFailurePolicy::Shared);
+        SeamServiceBinding sibling(host, *provider, nullptr, service_run, ServiceFailurePolicy::Local);
         plugin_call_report_error(failing.execution().handle(), "shared service failure");
         CHECK(failing.execution().failed());
         CHECK(sibling.execution().stopped());
         CHECK_FALSE(sibling.execution().failed());
-        CHECK(service_run.plugin_stop_cause().plugin == &plugin);
+        CHECK(service_run.plugin_stop_cause().plugin == provider);
         CHECK_FALSE(run.plugin_cancel_requested());
         host.consume_plugin_messages();
     }
     SECTION("A child observes a local parent failure and does not report over it") {
         const PluginExecution parent(host, plugin, &print, STEP_SUPPORT, run, ServiceFailurePolicy::Local);
-        ServiceBinding<raw_interface_header> child(table, host, plugin, &print, run, ServiceFailurePolicy::Shared, &parent);
+        SeamServiceBinding child(host, *provider, &print, run, ServiceFailurePolicy::Shared, &parent);
         plugin_call_report_error(parent.handle(), "parent failure");
         CHECK(child.execution().stopped());
         CHECK_FALSE(child.execution().failed());
@@ -414,7 +421,7 @@ TEST_CASE_METHOD(ExecutionFixture, "Service bindings use explicit run state and 
         CHECK(messages.front().message == "parent failure");
     }
     SECTION("Print cancellation remains visible to a local service") {
-        ServiceBinding<raw_interface_header> binding(table, host, plugin, &print, run, ServiceFailurePolicy::Local);
+        SeamServiceBinding binding(host, *provider, &print, run, ServiceFailurePolicy::Local);
         print.cancel();
         CHECK(binding.execution().stopped());
         CHECK_FALSE(binding.execution().failed());

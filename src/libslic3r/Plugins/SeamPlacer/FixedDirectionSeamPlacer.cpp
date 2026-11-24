@@ -46,7 +46,7 @@ its policy is geometric rather than travel based.
 /*
 The provider has a preparation path and a request path:
 
-    FixedDirectionSeamPlacer::run_impl()
+    FixedDirectionSeamPlacer::make_session()
     `-- FixedDirectionSession::initialize()
         `-- SeamPlacementConstraints::initialize()
 
@@ -130,7 +130,7 @@ class FixedDirectionSession final : public SeamPlacerSession
 public:
     explicit FixedDirectionSession(
         storage_handle *storage,
-        const plugin_run_context *run_context = nullptr) :
+        const SeamInitialization *run_context = nullptr) :
         m_storage(storage), m_run_context(run_context) {}
     /* Prepare immutable constraint caches before publishing the session. */
     void initialize(const PrintingPlan &plan,
@@ -146,15 +146,16 @@ public:
                        c_point start_position) const override;
 private:
     storage_handle *m_storage;
-    const plugin_run_context *m_run_context;
+    const SeamInitialization *m_run_context;
     SeamPlacementConstraints m_constraints;
 };
 
-class FixedDirectionSeamPlacer final : public PluginBase
+class FixedDirectionSeamPlacer final : public SeamPlacerPlugin
 {
 public:
     static FixedDirectionSeamPlacer &instance(orchestrator_handle *orchestrator);
-    explicit FixedDirectionSeamPlacer(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    // Construct the provider and its callable table.
+    explicit FixedDirectionSeamPlacer(orchestrator_handle *orchestrator) : SeamPlacerPlugin(orchestrator) {}
 
 private:
     const char *id_impl() const noexcept override;
@@ -170,7 +171,8 @@ private:
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *storage) const override;
-    void run_impl(const plugin_run_context *run_context) const override;
+    // Allocate a session borrowing storage and cancellation during initialization.
+    std::unique_ptr<SeamPlacerSession> make_session(const SeamInitialization &initialization) const override;
 };
 
 DirectionVector direction_vector(const int32_t direction)
@@ -375,26 +377,9 @@ void FixedDirectionSeamPlacer::inilialize_impl(storage_handle *) const
         1);
 }
 
-void FixedDirectionSeamPlacer::run_impl(const plugin_run_context *run_context) const
+std::unique_ptr<SeamPlacerSession> FixedDirectionSeamPlacer::make_session(const SeamInitialization &initialization) const
 {
-    // A SEAM_PLACER run creates and publishes one initialized session; actual
-    // placement is performed later through its service callbacks.
-    // SEAM_PLACER run() is a factory invocation, not a placement request. It
-    // initializes one session and transfers its ownership into the payload;
-    // ordering consumers will take and eventually destroy that instance.
-    run_ctx_seam_placer *context = plugin_ctx_as_seam_placer(run_context);
-    if (context == nullptr || context->plan == nullptr ||
-        (context->region_count != 0 && context->regions == nullptr))
-        throw std::invalid_argument("Fixed-direction seam placement received an invalid run context.");
-    std::vector<PrintRegion> print_regions;
-    print_regions.reserve(context->region_count);
-    for (uint32_t region_idx = 0; region_idx < context->region_count; ++region_idx)
-        print_regions.emplace_back(context->regions[region_idx]);
-    InitializationCancellation::check(run_context);
-    context->instance = make_seam_placer_instance(
-        std::unique_ptr<SeamPlacerSession>(new FixedDirectionSession(
-            run_context->plugin_storage, run_context)),
-        PrintingPlan(context->plan), print_regions);
+    return std::make_unique<FixedDirectionSession>(initialization.call.storage(), &initialization);
 }
 
 } // namespace

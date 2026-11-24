@@ -44,6 +44,7 @@
 #include "libslic3r/Plugins/SeamPlacer/SeamCandidatePreparation.hpp"
 #include "libslic3r/Plugins/SeamPlacer/SeamCostModel.hpp"
 #include "libslic3r/Plugins/SeamPlacer/SeamPlacerRouter.hpp"
+#include "seam_placer_test_session.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/PrintObjectRegion.hpp"
@@ -207,7 +208,7 @@ bool find_loop(const slic3r_api::ExtrusionEntity &entity,
 }
 
 slic3r_api::SeamPlacer create_cost_session(
-    Print &print, const plugin_run_context *run_context = nullptr)
+    Print &print, const slic3r_api::SeamInitialization *run_context = nullptr)
 {
     PrintingPlan &native_plan = print.mutable_printing_plan();
     const slic3r_api::PrintingPlan plan(reinterpret_cast<printing_plan_handle *>(&native_plan));
@@ -224,9 +225,8 @@ slic3r_api::SeamPlacer create_cost_session(
             reinterpret_cast<storage_handle *>(&storage)) :
         slic3r_api::SeamPlacement::CostPlugin::make_cost_seam_session(
             reinterpret_cast<storage_handle *>(&storage), run_context);
-    raw_seam_placer_instance instance = slic3r_api::make_seam_placer_instance(
+    return Test::Plugins::initialize_seam_test_session(
         std::move(session), plan, regions);
-    return slic3r_api::SeamPlacer(instance);
 }
 
 slic3r_api::SeamPlacer create_cost_session_for(
@@ -234,15 +234,14 @@ slic3r_api::SeamPlacer create_cost_session_for(
 {
     PrintingPlan &native_plan = print.mutable_printing_plan();
     PluginStorage storage;
-    raw_seam_placer_instance instance = slic3r_api::make_seam_placer_instance(
+    return Test::Plugins::initialize_seam_test_session(
         slic3r_api::SeamPlacement::CostPlugin::make_cost_seam_session(
             reinterpret_cast<storage_handle *>(&storage)),
         slic3r_api::PrintingPlan(reinterpret_cast<printing_plan_handle *>(&native_plan)),
         regions);
-    return slic3r_api::SeamPlacer(instance);
 }
 
-/* Initialize Aligned through the same ABI holder used by the production router. */
+/* Initialize Aligned with this test's plan and regions. */
 slic3r_api::SeamPlacer create_aligned_session(Print &print)
 {
     PrintingPlan &native_plan = print.mutable_printing_plan();
@@ -259,13 +258,12 @@ slic3r_api::SeamPlacer create_aligned_session(Print &print)
             regions.push_back(object.print_region(region_index));
     }
     PluginStorage storage;
-    raw_seam_placer_instance instance = slic3r_api::make_seam_placer_instance(
+    return Test::Plugins::initialize_seam_test_session(
         slic3r_api::SeamPlacement::AlignedPlugin::make_aligned_seam_session(
             reinterpret_cast<storage_handle *>(&storage)), plan, regions);
-    return slic3r_api::SeamPlacer(instance);
 }
 
-/* Initialize Contiguous through the ABI holder used by the production router. */
+/* Initialize Contiguous with this test's plan and regions. */
 slic3r_api::SeamPlacer create_contiguous_session(Print &print)
 {
     PrintingPlan &native_plan = print.mutable_printing_plan();
@@ -282,12 +280,11 @@ slic3r_api::SeamPlacer create_contiguous_session(Print &print)
             regions.push_back(object.print_region(region_index));
     }
     PluginStorage storage;
-    raw_seam_placer_instance instance = slic3r_api::make_seam_placer_instance(
+    return Test::Plugins::initialize_seam_test_session(
         slic3r_api::SeamPlacement::ContiguousPlugin::
             make_contiguous_seam_session(
                 reinterpret_cast<storage_handle *>(&storage)),
         plan, regions);
-    return slic3r_api::SeamPlacer(instance);
 }
 
 ExtrusionEntity rectangle_loop(double left, double bottom, double right, double top,
@@ -1612,9 +1609,10 @@ TEST_CASE("Cost seam visibility reports separate cache and perimeter progress",
     CostFixture fixture({{"seam_visibility", "1"}, {"seam_angle_cost", "0"},
                          {"seam_travel_cost", "0"}});
     ProgressProbe progress;
-    plugin_run_context run_context = {};
-    run_context.host_context = reinterpret_cast<plugin_host_context *>(&progress);
-    run_context.report_progress = &capture_progress;
+    slic3r_api::SeamInitialization run_context;
+    run_context.phase_progress = [&](double value, const char *message) {
+        capture_progress(reinterpret_cast<plugin_host_context *>(&progress), value, message);
+    };
 
     const ExtrusionEntity loop = rectangle_loop(-10, -10, 10, 10, true);
     fixture.add(loop, RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER);
@@ -1631,9 +1629,10 @@ TEST_CASE("Cost seam visibility caches models and bounds each progress phase",
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     ProgressProbe progress;
-    plugin_run_context context = {};
-    context.host_context = reinterpret_cast<plugin_host_context *>(&progress);
-    context.report_progress = &capture_progress;
+    slic3r_api::SeamInitialization context;
+    context.phase_progress = [&](double value, const char *message) {
+        capture_progress(reinterpret_cast<plugin_host_context *>(&progress), value, message);
+    };
     CostFixture fixture({{"seam_visibility", "1"}});
     const ExtrusionEntity loop = rectangle_loop(-10, -10, 10, 10, true);
     size_t objects = 1;
@@ -1978,23 +1977,19 @@ TEST_CASE("Cost seam cancellation never publishes a partial session",
             fixture.region_view().print_region()};
         PluginStorage storage;
         CancellationProbe probe{0, 1};
-        plugin_run_context run_context = {};
-        run_context.plugin_storage =
-            reinterpret_cast<storage_handle *>(&storage);
-        run_context.host_context =
-            reinterpret_cast<plugin_host_context *>(&probe);
-        run_context.is_cancelled = &cancel_after_checks;
-        raw_seam_placer_instance instance = {};
+        slic3r_api::SeamInitialization run_context;
+        run_context.cancellation = [&] { return cancel_after_checks(reinterpret_cast<plugin_host_context *>(&probe)) != 0; };
+        slic3r_api::SeamPlacer instance;
 
         CHECK_THROWS_AS(
-            instance = slic3r_api::make_seam_placer_instance(
+            instance = Test::Plugins::initialize_seam_test_session(
                 slic3r_api::SeamPlacement::CostPlugin::
                     make_cost_seam_session(
                         reinterpret_cast<storage_handle *>(&storage),
                         &run_context),
                 plan, regions),
             slic3r_api::PluginCancelled);
-        CHECK(instance.session == nullptr);
+        CHECK_FALSE(instance.valid());
     }
 
     SECTION("visibility model")
@@ -2013,20 +2008,17 @@ TEST_CASE("Cost seam cancellation never publishes a partial session",
             baseline.region_view().print_region()};
         PluginStorage baseline_storage;
         CancellationProbe baseline_probe;
-        plugin_run_context baseline_context = {};
-        baseline_context.plugin_storage =
-            reinterpret_cast<storage_handle *>(&baseline_storage);
-        baseline_context.host_context =
-            reinterpret_cast<plugin_host_context *>(&baseline_probe);
-        baseline_context.is_cancelled = &cancel_after_checks;
-        raw_seam_placer_instance baseline_instance =
-            slic3r_api::make_seam_placer_instance(
+        slic3r_api::SeamInitialization baseline_context;
+        baseline_context.cancellation = [&] {
+            return cancel_after_checks(reinterpret_cast<plugin_host_context *>(&baseline_probe)) != 0;
+        };
+        const slic3r_api::SeamPlacer baseline_placer =
+            Test::Plugins::initialize_seam_test_session(
                 slic3r_api::SeamPlacement::CostPlugin::
                     make_cost_seam_session(
                         reinterpret_cast<storage_handle *>(&baseline_storage),
                         &baseline_context),
                 baseline_plan, baseline_regions);
-        const slic3r_api::SeamPlacer baseline_placer(baseline_instance);
         REQUIRE(baseline_placer.valid());
 
         CostFixture visible({{"seam_visibility", "1"},
@@ -2043,16 +2035,14 @@ TEST_CASE("Cost seam cancellation never publishes a partial session",
             visible.region_view().print_region()};
         PluginStorage visible_storage;
         CancellationProbe visible_probe{0, baseline_probe.checks + 1};
-        plugin_run_context visible_context = {};
-        visible_context.plugin_storage =
-            reinterpret_cast<storage_handle *>(&visible_storage);
-        visible_context.host_context =
-            reinterpret_cast<plugin_host_context *>(&visible_probe);
-        visible_context.is_cancelled = &cancel_after_checks;
-        raw_seam_placer_instance visible_instance = {};
+        slic3r_api::SeamInitialization visible_context;
+        visible_context.cancellation = [&] {
+            return cancel_after_checks(reinterpret_cast<plugin_host_context *>(&visible_probe)) != 0;
+        };
+        slic3r_api::SeamPlacer visible_instance;
 
         CHECK_THROWS_AS(
-            visible_instance = slic3r_api::make_seam_placer_instance(
+            visible_instance = Test::Plugins::initialize_seam_test_session(
                 slic3r_api::SeamPlacement::CostPlugin::
                     make_cost_seam_session(
                         reinterpret_cast<storage_handle *>(&visible_storage),
@@ -2060,8 +2050,74 @@ TEST_CASE("Cost seam cancellation never publishes a partial session",
                 visible_plan, visible_regions),
             slic3r_api::PluginCancelled);
         CHECK(visible_probe.checks == visible_probe.cancel_after);
-        CHECK(visible_instance.session == nullptr);
+        CHECK_FALSE(visible_instance.valid());
     }
+}
+
+// Exercise cancellation at the typed factory and after ownership transfers.
+TEST_CASE("Cost seam v4 cancels without reporting a provider error", "[plugins][seam-placer][cost][cancellation][seam-visibility]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    CostFixture fixture({{"seam_visibility", "1"}});
+    const auto extrusion = fixture.add(rectangle_loop(-5, -5, 5, 5), RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER);
+    Print &print = fixture.prepared.print;
+    Print other_print;
+    Orchestrator::RunContext run, other_run;
+    Plugin *provider = host.get_plugin("seam_placer.cost");
+    REQUIRE(provider != nullptr);
+    REQUIRE(provider->seam_placer_interface() != nullptr);
+    SeamServiceBinding binding(host, *provider, &print, run, ServiceFailurePolicy::Shared);
+    SeamServiceBinding sibling(host, *provider, &other_print, other_run, ServiceFailurePolicy::Shared);
+    const raw_seam_placer_interface &table = binding.table();
+    const plugin_call_context *call = binding.execution().handle();
+    const print_region_handle *regions[] = {fixture.region_view().print_region().handle()};
+    printing_plan_handle *plan = reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan());
+    host.consume_plugin_messages();
+    SECTION("A stop during cache preparation publishes no state") {
+        bool saw_cache = false;
+        print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+            if (status.main_text.find("Building seam visibility cache: object") == 0) {
+                saw_cache = true;
+                run.request_plugin_cancel();
+            }
+        });
+        void *state = nullptr;
+        CHECK(table.create(table.header.ctx, call, plan, regions, 1, &state) == 0);
+        print.set_status_silent();
+        CHECK(saw_cache);
+        CHECK(state == nullptr);
+    }
+    SECTION("Destroy still receives the live context after a stop") {
+        struct Destruction {
+            const plugin_call_context *call = nullptr;
+            seam_placer_destroy_fn destroy = nullptr;
+            unsigned count = 0;
+            bool stopped = false;
+        };
+        static Destruction record;
+        record = {nullptr, table.destroy, 0, false};
+        raw_seam_placer_interface observed = table;
+        observed.destroy = [](const plugin_call_context *ctx, void *state) {
+            record.call = ctx;
+            record.stopped = plugin_call_is_cancelled(ctx) != 0 && plugin_call_execution_storage(ctx) != nullptr;
+            ++record.count;
+            record.destroy(ctx, state);
+        };
+        {
+            slic3r_api::SeamPlacer session(observed, call, plan, regions, 1);
+            REQUIRE(session.valid());
+            print.cancel();
+            CHECK_THROWS_AS(session.place_seam(extrusion.root(), fixture.region_view(), {0, 0}),
+                            slic3r_api::PluginCancelled);
+        }
+        CHECK(record.count == 1);
+        CHECK(record.call == call);
+        CHECK(record.stopped);
+    }
+    CHECK_FALSE(binding.execution().failed());
+    CHECK_FALSE(sibling.execution().stopped());
+    CHECK(host.consume_plugin_messages().empty());
 }
 
 TEST_CASE("Cost seam diagnoses perimeter islands without external geometry",

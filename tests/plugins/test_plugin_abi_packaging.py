@@ -333,10 +333,12 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertIn("slic3r_geometry.h", catalog["python_symbols"]["CPoint"])
             self.assertIn("slic3r_plugin_types.h", catalog["python_symbols"]["PLUGIN_SETUP"])
             self.assertIn("slic3r_slicing_step.h", catalog["python_symbols"]["STEP_ORDERING"])
+            seam_header = "steps/slic3r_step_seam_placer.h"
+            self.assertEqual(catalog["headers"][seam_header]["version"], [4, 0])
             self.assertIn(
-                "steps/slic3r_step_seam_placer.h",
-                catalog["python_symbols"]["RawSeamPlacerInstance"],
+                seam_header, catalog["python_symbols"]["RawSeamPlacerInterface"],
             )
+            self.assertNotIn("RawSeamPlacerInstance", catalog["python_symbols"])
             self.assertIn("slic3r_gcode_firmware.h", catalog["headers"])
             self.assertIn("steps/slic3r_step_gcode_firmware.h", catalog["headers"])
             for header, symbol, version in (("slic3r_fan_policy.h", "CFanPolicyContext", [2, 0]),
@@ -656,7 +658,7 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertIn("slic3r_def.h", bindings.methods["check_z_step"])
             self.assertNotIn("slic3r_print_helpers.h", catalog.headers)
 
-            seam_header = "steps/slic3r_step_seam_placer.h"
+            # The private v3 fixture must not supply symbols to shipped Python packages.
             for seam_symbol in (
                 "SeamPlacer",
                 "SeamPlacerContext",
@@ -664,11 +666,11 @@ class AbiPackagingTests(unittest.TestCase):
                 "make_seam_placer_instance",
             ):
                 with self.subTest(seam_symbol=seam_symbol):
-                    self.assertIn(seam_header, bindings.symbols[seam_symbol])
-            self.assertIn(seam_header, bindings.methods["seam_placer_context"])
-            self.assertIn(seam_header, bindings.methods["seam_placer_plan"])
-            self.assertIn(seam_header, bindings.methods["publish_seam_placer"])
-            self.assertIn(seam_header, bindings.methods["place_seam"])
+                    self.assertNotIn(seam_symbol, bindings.symbols)
+            self.assertNotIn("seam_placer_context", bindings.methods)
+            self.assertNotIn("seam_placer_plan", bindings.methods)
+            self.assertNotIn("publish_seam_placer", bindings.methods)
+            self.assertNotIn("place_seam", bindings.methods)
 
     def test_auxiliary_fill_surface_mutator_abi(self):
         """Surface writes and object flow bindings declare the current data-tree API."""

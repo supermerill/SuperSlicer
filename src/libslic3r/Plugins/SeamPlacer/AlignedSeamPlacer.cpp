@@ -80,18 +80,18 @@ bool stable_candidate_less(const Track &left_track, const CP::Candidate &left,
                            const Track &right_track, const CP::Candidate &right);
 /* Select the local best candidate of every independently filtered perimeter. */
 void prepare_local_anchors(AlignedData &data, std::vector<TrackState> &states,
-                           const plugin_run_context *run_context);
+                           const SeamInitialization *run_context);
 /* Find one eligible continuation on a linked island at the adjacent level. */
 Continuation find_continuation(const AlignedData &data,
                                const std::vector<TrackState> &states,
                                size_t source_track, size_t source_candidate,
                                bool upward,
-                               const plugin_run_context *run_context);
+                               const SeamInitialization *run_context);
 /* Walk one graph direction, reserving only the selected branch. */
 std::vector<std::pair<size_t, size_t>> walk_chain(
     const AlignedData &data, std::vector<TrackState> &states,
     size_t seed_track, size_t seed_candidate, bool upward,
-    const plugin_run_context *run_context);
+    const SeamInitialization *run_context);
 /* Smooth a long chain and preserve local anchors if fitting is not finite. */
 void smooth_chain(const AlignedData &data,
                   const std::vector<std::pair<size_t, size_t>> &chain,
@@ -99,7 +99,7 @@ void smooth_chain(const AlignedData &data,
 /* Seed chains by local quality and stable traversal identity. */
 void build_aligned_targets(const AlignedData &data,
                            std::vector<TrackState> &states,
-                           const plugin_run_context *run_context);
+                           const SeamInitialization *run_context);
 /* Verify that the request is a real non-empty closed geometry loop. */
 void validate_loop(const ExtrusionEntity &loop);
 
@@ -107,7 +107,7 @@ class AlignedSession final : public SeamPlacerSession
 {
 public:
     explicit AlignedSession(storage_handle *storage,
-                            const plugin_run_context *run_context = nullptr);
+                            const SeamInitialization *run_context = nullptr);
     void initialize(const PrintingPlan &plan,
                     const std::vector<PrintRegion> &regions) override;
     float get_priority(const ExtrusionEntity &, const LayerRegion &) const override;
@@ -116,13 +116,13 @@ public:
 
 private:
     storage_handle *m_storage;
-    const plugin_run_context *m_run_context;
+    const SeamInitialization *m_run_context;
     bool m_initialization_started = false;
     AlignedData m_data;
     std::vector<TrackState> m_states;
 };
 
-class AlignedSeamPlacer final : public PluginBase
+class AlignedSeamPlacer final : public SeamPlacerPlugin
 {
 public:
     static AlignedSeamPlacer &instance(orchestrator_handle *orchestrator);
@@ -139,7 +139,8 @@ private:
     int32_t priority_impl() const noexcept override;
     // Return the fixed rank among seam-placement alternatives.
     int32_t exclusive_group_priority_impl() const noexcept override;
-    void run_impl(const plugin_run_context *run_context) const override;
+    // Allocate a session borrowing storage and cancellation during initialization.
+    std::unique_ptr<SeamPlacerSession> make_session(const SeamInitialization &initialization) const override;
 };
 
 double local_cost(const CP::Candidate &candidate)
@@ -160,7 +161,7 @@ bool stable_candidate_less(const Track &left_track, const CP::Candidate &left,
 }
 
 void prepare_local_anchors(AlignedData &data, std::vector<TrackState> &states,
-                           const plugin_run_context *run_context)
+                           const SeamInitialization *run_context)
 {
     states.resize(data.tracks.size());
     for (size_t track_index = 0; track_index < data.tracks.size(); ++track_index) {
@@ -187,7 +188,7 @@ Continuation find_continuation(const AlignedData &data,
                                const std::vector<TrackState> &states,
                                size_t source_track, size_t source_candidate,
                                bool upward,
-                               const plugin_run_context *run_context)
+                               const SeamInitialization *run_context)
 {
     Continuation best;
     const Track &source = data.tracks[source_track];
@@ -249,7 +250,7 @@ Continuation find_continuation(const AlignedData &data,
 std::vector<std::pair<size_t, size_t>> walk_chain(
     const AlignedData &data, std::vector<TrackState> &states,
     size_t seed_track, size_t seed_candidate, bool upward,
-    const plugin_run_context *run_context)
+    const SeamInitialization *run_context)
 {
     std::vector<std::pair<size_t, size_t>> result;
     size_t source_track = seed_track;
@@ -311,7 +312,7 @@ void smooth_chain(const AlignedData &data,
 
 void build_aligned_targets(const AlignedData &data,
                            std::vector<TrackState> &states,
-                           const plugin_run_context *run_context)
+                           const SeamInitialization *run_context)
 {
     std::vector<size_t> seeds(data.tracks.size());
     for (size_t index = 0; index < seeds.size(); ++index) seeds[index] = index;
@@ -353,7 +354,7 @@ void validate_loop(const ExtrusionEntity &loop)
 }
 
 AlignedSession::AlignedSession(storage_handle *storage,
-                               const plugin_run_context *run_context) :
+                               const SeamInitialization *run_context) :
     m_storage(storage), m_run_context(run_context)
 {}
 
@@ -458,7 +459,7 @@ AlignedSeamPlacer &AlignedSeamPlacer::instance(orchestrator_handle *orchestrator
 }
 
 AlignedSeamPlacer::AlignedSeamPlacer(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator)
+    SeamPlacerPlugin(orchestrator)
 {}
 
 const char *AlignedSeamPlacer::id_impl() const noexcept { return kPluginId; }
@@ -473,22 +474,9 @@ const char *const *AlignedSeamPlacer::dependencies_impl() const noexcept { retur
 int32_t AlignedSeamPlacer::priority_impl() const noexcept { return 600; }
 int32_t AlignedSeamPlacer::exclusive_group_priority_impl() const noexcept { return 10; }
 
-void AlignedSeamPlacer::run_impl(const plugin_run_context *run_context) const
+std::unique_ptr<SeamPlacerSession> AlignedSeamPlacer::make_session(const SeamInitialization &initialization) const
 {
-    run_ctx_seam_placer *context = plugin_ctx_as_seam_placer(run_context);
-    if (context == nullptr || context->plan == nullptr ||
-        (context->region_count != 0 && context->regions == nullptr))
-        throw std::invalid_argument(
-            "Aligned seam placement received an invalid run context.");
-    std::vector<PrintRegion> regions;
-    regions.reserve(context->region_count);
-    for (uint32_t index = 0; index < context->region_count; ++index)
-        regions.emplace_back(context->regions[index]);
-    InitializationCancellation::check(run_context);
-    context->instance = make_seam_placer_instance(
-        std::unique_ptr<SeamPlacerSession>(
-            new AlignedSession(run_context->plugin_storage, run_context)),
-        PrintingPlan(context->plan), regions);
+    return std::make_unique<AlignedSession>(initialization.call.storage(), &initialization);
 }
 
 } // namespace

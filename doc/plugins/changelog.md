@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `SEAM_PLACER` now requires the `slic3r.seam_placer` table and a 4.0
+  declaration for `steps/slic3r_step_seam_placer.h`. Rebuild native providers
+  for explicit call contexts on creation, ranking, placement and destruction.
+  The generic plugin ABI and ordering payload are unchanged. Python retains
+  the geometry and plan views, but cannot provide or call this service.
+
 - `STEP_LAYER_EXTRUSION_EDIT` now requires `slic3r.pipeline` and a 1.2
   payload declaration. The new batch wraps unchanged 1.1 records. Legacy
   callbacks are no longer dispatched; Python retains its plan views but

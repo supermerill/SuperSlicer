@@ -14,7 +14,8 @@ diagnostic before releasing it. It therefore verifies the lifetime promised by
 the seam placer ABI rather than the longer-lived state of a Python thread pool.
 */
 
-#include "src/libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
+#include "../../src/libslic3r/Api/plugin/c/slic3r_data_tree.h"
+#include "../../src/libslic3r/Api/plugin/c/slic3r_extrusion_entity.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -31,6 +32,36 @@ the seam placer ABI rather than the longer-lived state of a Python thread pool.
 #endif
 
 namespace {
+
+// Preserve the Python v3 callback layout only for this probe until brick 12.
+enum : int32_t { RAW_SEAM_PLACER_STATUS_INVALID_ARGUMENT = 2 };
+
+struct raw_seam_placer_result {
+    uint32_t struct_size;
+    int32_t status;
+    c_point point;
+    const char *error_message;
+};
+
+struct raw_seam_placer_priority_result;
+
+using seam_placer_place_fn = void (*)(const void *, const extrusion_entity_handle *,
+                                      const layer_region_handle *, c_point, raw_seam_placer_result *);
+using seam_placer_priority_fn = void (*)(const void *, const extrusion_entity_handle *,
+                                         const layer_region_handle *, raw_seam_placer_priority_result *);
+
+struct raw_seam_placer_vtable {
+    uint32_t struct_size;
+    void (*destroy)(void *);
+    seam_placer_priority_fn get_priority;
+    seam_placer_place_fn place_seam;
+};
+
+struct raw_seam_placer_instance {
+    uint32_t struct_size;
+    void *session;
+    const raw_seam_placer_vtable *vtable;
+};
 
 // Own the worker until the caller has inspected the callback's borrowed result.
 struct NativeSeamProbe {

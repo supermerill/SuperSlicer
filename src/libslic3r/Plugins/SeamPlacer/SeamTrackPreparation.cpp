@@ -82,7 +82,7 @@ Data prepare(const PrintingPlan &plan,
              storage_handle *storage,
              const SeamPlacementConstraints &constraints,
              const char *provider_name,
-             const plugin_run_context *run_context)
+             const SeamInitialization *run_context)
 {
     InitializationCancellation::check(run_context);
     if (!plan.valid() || storage == nullptr || provider_name == nullptr)

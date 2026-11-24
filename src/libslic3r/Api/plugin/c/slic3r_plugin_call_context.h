@@ -38,9 +38,12 @@ SLIC3R_HOST_API int32_t plugin_call_is_cancelled(const plugin_call_context *ctx)
 /* Queue a warning for this plugin without stopping it. Ignore a NULL context. */
 SLIC3R_HOST_API void plugin_call_report_warning(const plugin_call_context *ctx, const char *message);
 
-/* Mark this execution failed, request cancellation of the run this execution borrows and
-   queue a diagnostic for this plugin. Other executions of the same run see
-   the cancellation but are not marked failed. Ignore a NULL context. */
+/* Mark this execution failed and queue a diagnostic for its plugin. The
+   caller chooses the failure policy when binding a service: local failure
+   stops only this execution; shared failure also stops the borrowed run.
+   Other executions of that run are not marked failed. Ignore NULL. An error
+   from a binding whose parent already stopped, or after this execution already
+   failed, is ignored. */
 SLIC3R_HOST_API void plugin_call_report_error(const plugin_call_context *ctx, const char *message);
 
 /* Clamp the fraction to [0, 1]. A higher fraction is published with the message;
@@ -65,15 +68,16 @@ typedef void (*plugin_call_task_fn)(const plugin_call_context *ctx, uint32_t ind
 /* Run callbacks for indices in [begin, end), borrowing ctx and user_data until
    return. Each callback starts only after a cancellation check, so cancellation
    prevents later callbacks; the loop waits for the callbacks already started.
-   Host operations that use the current run see the run of ctx during each
-   callback, including on worker threads. The thread's previous run is restored
-   when the callback returns. Return 0 on completion, cancellation or an empty
-   range; call plugin_call_is_cancelled() to tell cancellation apart. Return -1
-   without any callback for a NULL ctx or fn. Return -2 on host failure. A
-   failure before any callback leaves the execution unmarked; after one, the
-   loop joins its callbacks and reports an execution error, and some indices may
-   not have run. If a callback lets an exception escape, the host logs it and
-   terminates the process. */
+   Pipeline calls temporarily expose the run of ctx to host operations that use
+   the current thread, and restore the thread's previous run on return or
+   exception. Service bindings never change the thread's current run; pass ctx
+   explicitly to the service's host operations. Return 0 on completion,
+   cancellation or an empty range; call plugin_call_is_cancelled() to tell
+   cancellation apart. Return -1 without any callback for a NULL ctx or fn.
+   Return -2 on host failure. A failure before any callback leaves the execution
+   unmarked; after one, the loop joins its callbacks and reports an execution
+   error, and some indices may not have run. If a callback lets an exception
+   escape, the host logs it and terminates the process. */
 SLIC3R_HOST_API int32_t plugin_call_parallel_for(const plugin_call_context *ctx, uint32_t begin, uint32_t end,
                                                 plugin_call_task_fn fn, void *user_data);
 
