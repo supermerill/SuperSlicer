@@ -4,7 +4,7 @@
 ///|/
 
 /*
-Tests for the public extrusion area splitter.
+Tests for the public extrusion area splitter and the SDK length splitter.
 
 The fixtures deliberately provide complete, non-overlapping partitions. The
 API contract leaves overlap and missing-coverage behavior undefined, so these
@@ -12,6 +12,8 @@ tests focus on stable handles, source order, preserved extrusion state and the
 exact ArcPolyline geometry reconstructed after temporary clipping.
 Direct distance-split regressions also cover short XY segments carrying a Z
 change, before this primitive is used by any regional or length-based splitter.
+The SDK split_leaf_at_lengths() builds ordered pieces from that primitive: the
+pieces keep exact intervals, and the leaf keeps its properties for all of them.
 */
 
 #include <catch2/catch.hpp>
@@ -19,7 +21,9 @@ change, before this primitive is used by any regional or length-based splitter.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -480,4 +484,105 @@ TEST_CASE("Invalid extrusion split inputs leave the leaf unchanged",
         std::invalid_argument);
     CHECK(leaf.has_polyline());
     CHECK(leaf.polyline_ref().to_polyline().points == original_points);
+}
+
+TEST_CASE("SDK length splits keep order, inherited properties and volume",
+          "[plugins][extrusion][split-at-lengths]")
+{
+    const coord_t unit = scale_i(1.);
+    ExtrusionPath leaf = straight_path({ Point(0, 0), Point(30 * unit, 0) });
+    leaf.add_property(ExtrusionPropertySpeed(42.f, 900.f));
+    leaf.add_property(ExtrusionPropertyHeater(C_EXTRUSION_HEATER_TOOL, EXTRUDER_ID_UNKNOWN, 200, false));
+    const double source_volume = leaf.length() * leaf.mm3_per_mm();
+
+    const std::vector<slic3r_api::MutableExtrusionEntity> pieces =
+        slic3r_api::MutableExtrusionEntity(entity_handle(leaf)).split_leaf_at_lengths(
+            { distf_t(10 * unit), distf_t(25 * unit) });
+
+    REQUIRE(pieces.size() == 3);
+    REQUIRE(leaf.child_count() == 3);
+    CHECK_FALSE(leaf.can_sort());
+    // The properties, including a one-shot heater event, stay once on the leaf for all its pieces.
+    REQUIRE(leaf.get_property<ExtrusionPropertySpeed>() != nullptr);
+    CHECK(leaf.get_property<ExtrusionPropertySpeed>()->speed_mm_per_s == 42.f);
+    CHECK(leaf.get_property<ExtrusionPropertyHeater>() != nullptr);
+    REQUIRE(leaf.get_property<ExtrusionAttributes>() != nullptr);
+    const double expected_lengths[] = { 10. * unit, 15. * unit, 5. * unit };
+    double length = 0.;
+    for (size_t child_idx = 0; child_idx < 3; ++child_idx) {
+        const ExtrusionEntity &child = leaf.child(child_idx);
+        CHECK(pieces[child_idx].handle() == entity_handle(const_cast<ExtrusionEntity &>(child)));
+        CHECK(child.length() == Approx(expected_lengths[child_idx]));
+        CHECK(child.get_property<ExtrusionPropertySpeed>() == nullptr);
+        CHECK(child.get_property<ExtrusionPropertyHeater>() == nullptr);
+        length += child.length();
+    }
+    CHECK(length * leaf.get_property<ExtrusionAttributes>()->mm3_per_mm == Approx(source_volume));
+    CHECK(leaf.child(0).first_point() == Point(0, 0));
+    CHECK(leaf.child(0).last_point() == Point(10 * unit, 0));
+    CHECK(leaf.child(1).last_point() == Point(25 * unit, 0));
+    CHECK(leaf.child(2).last_point() == Point(30 * unit, 0));
+}
+
+TEST_CASE("Arc and Z geometry survive an SDK split at a length",
+          "[plugins][extrusion][split-at-lengths]")
+{
+    const coord_t unit = scale_i(1.);
+    ArcPolyline source;
+    source.append(Point(unit, 0));
+    source.append(Geometry::ArcWelder::Segment(
+        Point(0, unit), float(unit), Geometry::ArcWelder::Orientation::CCW));
+    source.set_z_offset(0, 100);
+    source.set_z_offset(1, 900);
+    const ExtrusionAttributes attributes(ExtrusionRole::Perimeter, ExtrusionFlow(0.08, 0.4f, 0.2f));
+    ExtrusionPath leaf(std::move(source), attributes, nullptr, true);
+    const distf_t half = leaf.length() / 2.;
+
+    const auto [first_view, second_view] = slic3r_api::MutableExtrusionEntity(entity_handle(leaf)).split_leaf_at(half);
+
+    REQUIRE(leaf.child_count() == 2);
+    CHECK(first_view.handle() == entity_handle(const_cast<ExtrusionEntity &>(leaf.child(0))));
+    CHECK(second_view.handle() == entity_handle(const_cast<ExtrusionEntity &>(leaf.child(1))));
+    const ArcPolyline &first = leaf.child(0).polyline_ref();
+    const ArcPolyline &second = leaf.child(1).polyline_ref();
+    CHECK(first.has_arc());
+    CHECK(second.has_arc());
+    CHECK(first.length() == Approx(half));
+    CHECK(second.length() == Approx(half));
+    CHECK(first.back() == second.front());
+    // The cut lies on the arc, not on its chord.
+    CHECK((first.back() - Point(0, 0)).cast<double>().norm() == Approx(double(unit)).epsilon(1e-4));
+    CHECK(first.z_offset(first.size() - 1) == second.z_offset(0));
+    CHECK(first.z_offset(first.size() - 1) == Approx(500.).margin(2.));
+}
+
+TEST_CASE("Invalid SDK length splits leave the leaf unchanged",
+          "[plugins][extrusion][split-at-lengths]")
+{
+    const coord_t unit = scale_i(1.);
+    ExtrusionPath leaf = straight_path({ Point(0, 0), Point(10 * unit, 0) });
+    const Points original_points = leaf.polyline_ref().to_polyline().points;
+    slic3r_api::MutableExtrusionEntity view(entity_handle(leaf));
+    for (const std::vector<distf_t> &lengths : std::vector<std::vector<distf_t>>{
+             {},
+             { distf_t(6 * unit), distf_t(4 * unit) },
+             { distf_t(SCALED_EPSILON) },
+             { distf_t(10 * unit) },
+             { std::nan("") },
+             { std::numeric_limits<distf_t>::infinity() },
+             { distf_t(5 * unit), distf_t(5 * unit) },
+             { -distf_t(unit) },
+             { distf_t(10 * unit - SCALED_EPSILON) } }) {
+        CAPTURE(lengths.size());
+        CHECK_THROWS_AS(view.split_leaf_at_lengths(lengths), std::invalid_argument);
+        CHECK(leaf.child_count() == 0);
+        CHECK(leaf.has_polyline());
+        CHECK(leaf.polyline_ref().to_polyline().points == original_points);
+    }
+
+    ExtrusionEntity parent(true);
+    parent.append_child(std::make_unique<ExtrusionPath>(straight_path({ Point(0, 0), Point(10 * unit, 0) })));
+    CHECK_THROWS_AS(slic3r_api::MutableExtrusionEntity(entity_handle(parent)).split_leaf_at(distf_t(5 * unit)),
+                    std::invalid_argument);
+    CHECK(parent.child_count() == 1);
 }

@@ -645,22 +645,8 @@ MutableExtrusionEntity split_travel_for_deceleration(MutableExtrusionEntity trav
                                                       PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
-    MutableExtrusionEntity first_phase = travel.emplace_ordered_leaf(
-        OrderedLeafPosition::Before, ExistingPropertyPlacement::KeepOnParent);
-    if (!first_phase.valid() || travel.child_count() != 2)
-        throw std::runtime_error("Unable to create the ordered travel-deceleration phases.");
-    MutableExtrusionEntity final_phase = travel.child_mutable(1);
-
-    // The host split preserves ArcPolyline radii, directions, and point Z
-    // offsets. The source aliases the second output safely because the host
-    // computes both temporary polylines before replacing either destination.
-    throw_if_cancelled(run_ctx);
-    if (extrusion_polyline_split_at_distance(
-            final_phase.handle(), split_distance,
-            first_phase.mutable_handle(), final_phase.mutable_handle()) == 0)
-        throw std::runtime_error("Unable to split a travel at its deceleration boundary.");
-
-    return final_phase;
+    // The two phases inherit the travel's properties and keep its arcs and Z offsets.
+    return travel.split_leaf_at(split_distance).second;
 }
 
 void apply_split_travel_acceleration(const std::vector<OrderedLeaf> &leaves,

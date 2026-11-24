@@ -1180,16 +1180,8 @@ void add_outgoing_wipe(
         movable_retraction, unscaled(total_wipe_length) * retraction_per_mm);
     if (retracting_distance > distf_t(SCALED_EPSILON) &&
         retracting_distance < total_wipe_length - distf_t(SCALED_EPSILON)) {
-        MutableExtrusionEntity retracting_wipe = wipe.emplace_ordered_leaf(
-            OrderedLeafPosition::Before, ExistingPropertyPlacement::KeepOnParent);
-        if (!retracting_wipe.valid() || wipe.child_count() != 2)
-            throw std::runtime_error("Unable to create the retracting wipe phase.");
-        MutableExtrusionEntity motion_only_wipe = wipe.child_mutable(1);
-        if (extrusion_polyline_split_at_distance(
-                motion_only_wipe.handle(), retracting_distance,
-                retracting_wipe.mutable_handle(),
-                motion_only_wipe.mutable_handle()) == 0)
-            throw std::runtime_error("Unable to split wipe at the retraction target.");
+        // The motion-only rest of the wipe keeps the properties of the wipe itself.
+        MutableExtrusionEntity retracting_wipe = wipe.split_leaf_at(retracting_distance).first;
         set_wipe_attributes(
             retracting_wipe,
             RAW_EXTRUSION_ROLE_TRAVEL | RAW_EXTRUSION_ROLE_WIPE |

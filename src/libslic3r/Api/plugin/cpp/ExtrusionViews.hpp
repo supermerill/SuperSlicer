@@ -18,6 +18,7 @@ flags, matching the core's role precedence. Unsupported roles assert in Debug.
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -1015,6 +1016,22 @@ public:
         const std::vector<ExPolygonCollection> &areas,
         coord_t max_deviation = SCALED_EPSILON) const;
 
+    /*
+    Split this leaf at increasing distances from its start, in scaled units.
+
+    The leaf keeps its handle and its direct properties, and becomes a fixed
+    collection of ordered pieces in path order that inherit those properties.
+    Each piece keeps the exact interval of the path, with its arcs and Z offsets.
+    Every piece must be longer than SCALED_EPSILON: invalid lengths throw
+    std::invalid_argument without changing the leaf. A host failure throws
+    std::runtime_error and may leave the first cuts in place. The returned views
+    are borrowed like split_leaf_by_areas() fragments.
+    */
+    std::vector<MutableExtrusionEntity> split_leaf_at_lengths(const std::vector<distf_t> &lengths);
+
+    /* Split this leaf in two at a distance from its start; see split_leaf_at_lengths(). */
+    std::pair<MutableExtrusionEntity, MutableExtrusionEntity> split_leaf_at(distf_t distance);
+
 private:
     extrusion_entity_handle *m_handle = nullptr;
 };
@@ -1498,6 +1515,52 @@ inline std::vector<ExtrusionAreaFragment> MutableExtrusionEntity::split_leaf_by_
     default:
         throw std::runtime_error("extrusion_split_leaf_by_areas: internal error");
     }
+}
+
+inline std::vector<MutableExtrusionEntity> MutableExtrusionEntity::split_leaf_at_lengths(
+    const std::vector<distf_t> &lengths)
+{
+    if (lengths.empty() || !is_leaf() || point_count() < 2)
+        throw std::invalid_argument("split_leaf_at_lengths: a leaf path and at least one length are required");
+    const distf_t total = local_length();
+    distf_t start = 0.;
+    for (size_t idx = 0; idx <= lengths.size(); ++idx) {
+        const distf_t end = idx < lengths.size() ? lengths[idx] : total;
+        if (!std::isfinite(end) || end - start <= distf_t(SCALED_EPSILON))
+            throw std::invalid_argument("split_leaf_at_lengths: every piece must be longer than SCALED_EPSILON");
+        start = end;
+    }
+
+    // The first ordered leaf wraps the path into a fixed collection whose direct
+    // properties stay here; later leaves are then appended to that collection.
+    std::vector<MutableExtrusionEntity> pieces;
+    pieces.reserve(lengths.size() + 1);
+    distf_t cut = 0.;
+    for (size_t idx = 0; idx < lengths.size(); ++idx) {
+        const OrderedLeafPosition position = idx == 0 ? OrderedLeafPosition::Before : OrderedLeafPosition::After;
+        const MutableExtrusionEntity inserted = emplace_ordered_leaf(position, ExistingPropertyPlacement::KeepOnParent);
+        if (!inserted.valid() || child_count() != idx + 2)
+            throw std::runtime_error("split_leaf_at_lengths: unable to insert an ordered piece");
+        // Reacquire the remaining path: its view may not survive the insertion.
+        const MutableExtrusionEntity rest = child_mutable(uint32_t(idx == 0 ? 1 : idx));
+        const MutableExtrusionEntity first = idx == 0 ? inserted : rest;
+        const MutableExtrusionEntity second = idx == 0 ? rest : inserted;
+        // The host computes both pieces before replacing either output, so the source may be one of them.
+        if (extrusion_polyline_split_at_distance(rest.handle(), lengths[idx] - cut,
+                first.mutable_handle(), second.mutable_handle()) == 0)
+            throw std::runtime_error("split_leaf_at_lengths: unable to split the path");
+        cut = lengths[idx];
+    }
+    for (uint32_t idx = 0; idx < child_count(); ++idx)
+        pieces.push_back(child_mutable(idx));
+    return pieces;
+}
+
+inline std::pair<MutableExtrusionEntity, MutableExtrusionEntity> MutableExtrusionEntity::split_leaf_at(
+    distf_t distance)
+{
+    const std::vector<MutableExtrusionEntity> pieces = split_leaf_at_lengths({distance});
+    return {pieces[0], pieces[1]};
 }
 
 } // namespace slic3r_api

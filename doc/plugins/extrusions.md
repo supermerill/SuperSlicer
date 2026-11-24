@@ -301,6 +301,17 @@ leaf is empty, non-sortable, non-reversible, and non-rotatable; populate it only
 after checking that the returned view is valid. The parent becomes non-rotatable,
 while wrapped old content and existing child objects retain their rotation permissions.
 
+### Splitting A Leaf At Lengths
+
+`split_leaf_at(distance)` and `split_leaf_at_lengths(lengths)` cut a leaf at
+increasing distances from its start, in scaled units, and return its ordered
+pieces. They insert the pieces with `KeepOnParent` and split the path with
+`extrusion_polyline_split_at_distance()`, so the leaf keeps its direct
+properties, events included, and each piece keeps its exact interval with its
+arcs and Z offsets. Every piece must be longer than `SCALED_EPSILON`; invalid
+lengths throw `std::invalid_argument` without changing the leaf. Set the
+process values of a piece on the returned view.
+
 The operation is structurally atomic: invalid arguments or an allocation
 failure leave the tree unchanged. A successful insertion invalidates borrowed
 views of the modified node's direct structure and properties. Reacquire those

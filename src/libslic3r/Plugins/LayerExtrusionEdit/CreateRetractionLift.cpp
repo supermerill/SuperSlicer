@@ -690,16 +690,7 @@ size_t split_travel_at(std::vector<TP::TravelLeaf> &leaves,
         MutableExtrusionEntity leaf = leaves[leaf_idx].entity;
         const distf_t after = before + leaf.local_length();
         if (distance < after - distf_t(SCALED_EPSILON)) {
-            MutableExtrusionEntity first = leaf.emplace_ordered_leaf(
-                OrderedLeafPosition::Before, ExistingPropertyPlacement::KeepOnParent);
-            if (!first.valid() || leaf.child_count() != 2)
-                throw std::runtime_error("Unable to create ordered ramped-travel phases.");
-            MutableExtrusionEntity second = leaf.child_mutable(1);
-            throw_if_cancelled(run_ctx);
-            if (extrusion_polyline_split_at_distance(
-                    second.handle(), distance - before,
-                    first.mutable_handle(), second.mutable_handle()) == 0)
-                throw std::runtime_error("Unable to split a travel for ramped lift.");
+            const auto [first, second] = leaf.split_leaf_at(distance - before);
             TP::TravelLeaf tail = leaves[leaf_idx];
             tail.entity = second;
             leaves[leaf_idx].entity = first;
