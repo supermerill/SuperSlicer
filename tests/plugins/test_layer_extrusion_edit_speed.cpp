@@ -28,6 +28,7 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/host/ApiHostUtils.hpp"
 #include "libslic3r/Api/internal/LayerIslandAccess.hpp"
 #include "libslic3r/Api/internal/LayerAccess.hpp"
@@ -55,6 +56,7 @@
 #include "libslic3r/PrintRegion.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingLayerTimeProperty.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Steps/StepExtrusionOrdering.hpp"
 #include "libslic3r/Steps/StepLayerHeightGeneration.hpp"
 #include "libslic3r/Steps/StepLayerExtrusionEdition.hpp"
@@ -3111,17 +3113,29 @@ TEST_CASE("Fan setup is read only and every tool consumes total layer duration",
     const PluginPropertyKey<PrintingLayerTimeProperty> time_key = registered_layer_time_property_key();
     const PluginPropertyKey<slic3r_api::FanPolicy::Context> context_key = slic3r_api::FanPolicy::context_property_key(
         reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
-    Plugin *plugin = Orchestrator::instance().get_plugin(FAN_COOLING_PLUGIN);
+    Orchestrator &host = Orchestrator::instance();
+    ScopedActivePlugins active({FAN_COOLING_PLUGIN});
+    Plugin *plugin = host.get_plugin(FAN_COOLING_PLUGIN);
     REQUIRE(plugin != nullptr);
+    const raw_pipeline_interface *table = plugin->pipeline_interface();
+    REQUIRE(table != nullptr);
     run_ctx_layer_extrusion_edition payload = {};
     payload.print = reinterpret_cast<const print_handle *>(&prepared.print);
     payload.plan = reinterpret_cast<printing_plan_handle *>(&plan);
     payload.group = reinterpret_cast<printing_group_handle *>(&plan.groups.front());
     payload.layer_group = reinterpret_cast<printing_layer_group_handle *>(&layer);
-    plugin_run_context run = {};
-    run.step = STEP_LAYER_EXTRUSION_EDIT;
-    run.data = &payload;
-    plugin->setup(run, uint32_t(estimates.size()));
+    {
+        // Prepare and release the session without running edits so any writes
+        // during preparation remain visible to the checks below.
+        Orchestrator::RunContext run;
+        PluginExecution execution(host, *plugin, prepared.print, STEP_LAYER_EXTRUSION_EDIT, run);
+        const Orchestrator::RunScope scope = execution.bind_run();
+        slic3r_api::LayerExtrusionEdit::LayerEditPayload batch{1, &payload};
+        void *session = table->setup(table->header.ctx, execution.handle(), &batch);
+        REQUIRE(session != nullptr);
+        table->finalize(table->header.ctx, execution.handle(), &batch, session, RAW_PIPELINE_SUCCESS);
+        REQUIRE_FALSE(execution.failed());
+    }
     const slic3r_api::PrintingLayerGroup layer_view(payload.layer_group);
     CHECK(time_key.get(layer_view.properties()) == nullptr);
     for (PrintingToolGroup &tool : layer.tool_groups) {
@@ -3409,7 +3423,7 @@ TEST_CASE("Invalid public timing fails in setup without publishing cached fan da
     });
     ExtrusionSpec spec{ExtrusionRole::Perimeter, 0.2};
     spec.existing_speed = 20.f;
-    // Warm the shared plugin's setup cache using a different Print first.
+    // Complete a successful execution on a different Print first.
     PreparedSpeedPrint previous;
     prepare_ordered_plan(previous, config, {{spec}});
     run_fan_editors(previous);
@@ -3424,10 +3438,11 @@ TEST_CASE("Invalid public timing fails in setup without publishing cached fan da
     time.origin = RAW_PRINTING_LAYER_TIME_ORIGIN_RESOLVED;
     {
         ScopedActivePlugins active({DEFAULT_FAN_PLUGIN, FAN_COOLING_PLUGIN, FIRST_LAYER_FAN_PLUGIN, DYNAMIC_FAN_PLUGIN});
-        orchestrator.reset_plugin_cancel();
-        CHECK_THROWS(Steps::StepLayerExtrusionEdition::run_step(orchestrator, invalid.print));
-        CHECK(orchestrator.is_plugin_cancelled());
-        orchestrator.reset_plugin_cancel();
+        const Test::Plugins::ScopedPrintRun scope(orchestrator, invalid.print);
+        orchestrator.reset_plugin_cancel(&invalid.print);
+        CHECK_THROWS_AS(Steps::StepLayerExtrusionEdition::run_step(orchestrator, invalid.print), RuntimeError);
+        CHECK(orchestrator.is_plugin_cancelled(&invalid.print));
+        orchestrator.reset_plugin_cancel(&invalid.print);
     }
     const PluginPropertyKey<slic3r_api::FanPolicy::Context> context_key = slic3r_api::FanPolicy::context_property_key(
         reinterpret_cast<orchestrator_handle *>(&orchestrator));
@@ -3622,6 +3637,7 @@ TEST_CASE("Fan consumers reject missing malformed and out of order published con
     prepare_ordered_plan(prepared, config, {{{ExtrusionRole::Perimeter, 0.2, 20.f}}});
     publish_fan_test_duration(prepared, 7.5);
     Orchestrator &orch = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(orch, prepared.print);
     const PluginPropertyKey<slic3r_api::FanPolicy::Context> key = slic3r_api::FanPolicy::context_property_key(
         reinterpret_cast<orchestrator_handle *>(&orch));
     PrintingToolGroup &tool = prepared.print.mutable_printing_plan().groups.front().layers.front().tool_groups.front();
@@ -3629,23 +3645,23 @@ TEST_CASE("Fan consumers reject missing malformed and out of order published con
     for (const char *consumer : {FAN_COOLING_PLUGIN, FIRST_LAYER_FAN_PLUGIN, DYNAMIC_FAN_PLUGIN}) {
         INFO(consumer);
         ScopedActivePlugins active({consumer});
-        orch.reset_plugin_cancel();
-        CHECK_THROWS(Steps::StepLayerExtrusionEdition::run_step(orch, prepared.print));
-        CHECK(orch.is_plugin_cancelled());
-        orch.reset_plugin_cancel();
+        orch.reset_plugin_cancel(&prepared.print);
+        CHECK_THROWS_AS(Steps::StepLayerExtrusionEdition::run_step(orch, prepared.print), RuntimeError);
+        CHECK(orch.is_plugin_cancelled(&prepared.print));
+        orch.reset_plugin_cancel(&prepared.print);
     }
     run_editors(prepared, {DEFAULT_FAN_PLUGIN});
     key.get_or_add(view.properties()).struct_size = 0;
     {
         ScopedActivePlugins active({FAN_COOLING_PLUGIN});
-        CHECK_THROWS(Steps::StepLayerExtrusionEdition::run_step(orch, prepared.print));
-        orch.reset_plugin_cancel();
+        CHECK_THROWS_AS(Steps::StepLayerExtrusionEdition::run_step(orch, prepared.print), RuntimeError);
+        orch.reset_plugin_cancel(&prepared.print);
     }
     run_editors(prepared, {DEFAULT_FAN_PLUGIN, FIRST_LAYER_FAN_PLUGIN});
     {
         ScopedActivePlugins active({FAN_COOLING_PLUGIN});
-        CHECK_THROWS(Steps::StepLayerExtrusionEdition::run_step(orch, prepared.print));
-        orch.reset_plugin_cancel();
+        CHECK_THROWS_AS(Steps::StepLayerExtrusionEdition::run_step(orch, prepared.print), RuntimeError);
+        orch.reset_plugin_cancel(&prepared.print);
     }
     CHECK(first_fan_context(prepared).phase == RAW_FAN_POLICY_PHASE_CLOSED);
     orch.consume_plugin_messages();
@@ -4789,8 +4805,20 @@ TEST_CASE("Fan cooling keeps resolved layers and estimates the layers without a 
     REQUIRE(printed_layers(prepared).size() == 2);
     printed_layers(prepared).back()->tool_groups.front().extruder_id = 1;
 
+    std::vector<std::pair<const Plugin *, uint64_t>> runs;
+    for (const char *id : {SLOWDOWN_PLUGIN, DYNAMIC_FAN_PLUGIN, FIRST_LAYER_FAN_PLUGIN,
+                           FAN_COOLING_PLUGIN, DEFAULT_FAN_PLUGIN}) {
+        const Plugin *provider = Orchestrator::instance().get_plugin(id);
+        REQUIRE(provider != nullptr);
+        runs.emplace_back(provider, provider->get_run_count());
+    }
     run_editors(prepared, {SLOWDOWN_PLUGIN, DYNAMIC_FAN_PLUGIN, FIRST_LAYER_FAN_PLUGIN, FAN_COOLING_PLUGIN,
                            DEFAULT_FAN_PLUGIN});
+    for (const auto &[provider, previous] : runs) {
+        CAPTURE(provider->get_id());
+        CHECK(provider->pipeline_interface() != nullptr);
+        CHECK(provider->get_run_count() == previous + 1);
+    }
 
     const PrintingLayerTimeProperty *first = layer_time(prepared, 0);
     REQUIRE(first != nullptr);

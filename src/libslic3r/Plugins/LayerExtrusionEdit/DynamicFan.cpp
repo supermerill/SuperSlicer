@@ -6,15 +6,14 @@
 #include <optional>
 
 #include "FanTreeHelpers.hpp"
-#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 
 /*
 This layer editor raises modifiable overhang fan requests using the filament's
 geometry graph and CLOSED dynamic bounds. It never lowers an existing request,
 repeats time interpolation or changes Override/foreign policy modes.
 
-    run_impl(): validate CLOSED even when the optional graph is disabled
+    prepare(): count roots for progress
+    edit_group(): validate CLOSED even when the optional graph is disabled
     `-- for_each_leaf(): interpolate overhang endpoint distances, clamp and raise
 
 The context key belongs to this host. Configuration and tree views are borrowed
@@ -29,10 +28,10 @@ const raw_used_config_key k_used[] = {
     {"overhangs_dynamic_fan_speed", RAW_CO_VECTOR_GRAPH, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE}
 };
 
-class DynamicFan : public PluginBase {
+class DynamicFan : public LayerExtrusionEditPlugin<FanTreeHelpers::TreeProgress> {
 public:
     // Bind the public context key to this provider's host.
-    explicit DynamicFan(orchestrator_handle *orch) : PluginBase(orch), m_context(FanPolicy::context_property_key(orch)) {}
+    explicit DynamicFan(orchestrator_handle *orch) : LayerExtrusionEditPlugin(orch), m_context(FanPolicy::context_property_key(orch)) {}
 private:
     // Return the stable geometry-policy identity.
     const char *id_impl() const noexcept override { return "layer_extrusion_edit.fan.dynamic"; }
@@ -42,8 +41,6 @@ private:
     const char *exclusive_group_impl() const noexcept override { return ""; }
     // Describe the bounded increase without claiming ownership of all fan modes.
     const char *description_impl() const noexcept override { return "Increase overhang fan requests using geometry and closed layer limits."; }
-    // Edit the ordered plan's layer clones.
-    slicing_step_t step_impl() const noexcept override { return STEP_LAYER_EXTRUSION_EDIT; }
     // Require the CLOSED public phase, not a particular provider ID.
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     // Run after first-layer closure has published dynamic bounds.
@@ -53,29 +50,25 @@ private:
         if (keys) keys[0] = k_used[0];
         return 1;
     }
-    // Return the borrowed per-tree progress format.
-    const char *progress_message_format_impl() const noexcept override { return "Applying dynamic overhang fan: %u / %u trees"; }
-    // Count borrowed trees without editing them.
-    void setup_run_impl(const plugin_run_context *run) const override;
+    // Count roots for progress; graphs and bounds are read in the current task.
+    std::unique_ptr<FanTreeHelpers::TreeProgress> prepare(PluginCall call, const LayerEditBatch &batch) const override;
     // Increase eligible overhang requests without changing published references.
-    void run_impl(const plugin_run_context *run) const override;
+    void edit_group(PluginCall run, LayerEditGroup group, FanTreeHelpers::TreeProgress &progress,
+                    storage_handle *) const override;
     PluginPropertyKey<FanPolicy::Context> m_context;
 };
 
-void DynamicFan::setup_run_impl(const plugin_run_context *run) const
+std::unique_ptr<FanTreeHelpers::TreeProgress> DynamicFan::prepare(PluginCall call, const LayerEditBatch &batch) const
 {
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run);
-    if (ctx && ctx->layer_group)
-        progress().add_max(ProcessParameterHelpers::extrusion_tree_count(PrintingLayerGroup(ctx->layer_group)));
+    return std::make_unique<FanTreeHelpers::TreeProgress>(call, batch);
 }
 
-void DynamicFan::run_impl(const plugin_run_context *run) const
+void DynamicFan::edit_group(PluginCall run, LayerEditGroup group, FanTreeHelpers::TreeProgress &progress,
+                            storage_handle *) const
 {
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run);
-    if (!ctx || !ctx->print || !ctx->layer_group) return;
-    const Config config = Print(ctx->print).config();
+    const Config config = group.print.config();
     const ConfigOption option = config.get("overhangs_dynamic_fan_speed");
-    PrintingLayerGroup layer(ctx->layer_group);
+    PrintingLayerGroup &layer = group.layer;
     for (uint32_t idx = 0; idx < layer.tool_group_count(); ++idx) {
         throw_if_cancelled(run);
         PrintingToolGroup tool = layer.tool_group(idx);
@@ -84,7 +77,7 @@ void DynamicFan::run_impl(const plugin_run_context *run) const
         const std::optional<GraphData> graph = option.valid() && size_t(extruder) < option.size() && option.is_enabled(extruder) ?
             option.graph(extruder) : std::nullopt;
         if (!graph || !graph->validate()) {
-            progress().increment_by(int32_t(tool.extrusion_count()));
+            progress.advance(run, "Applying dynamic overhang fan", tool.extrusion_count());
             continue;
         }
         for (uint32_t extrusion = 0; extrusion < tool.extrusion_count(); ++extrusion) {
@@ -101,7 +94,7 @@ void DynamicFan::run_impl(const plugin_run_context *run) const
                     const float percent = std::max(state.fan.is_set() ? state.fan.percent : -1.f, dynamic);
                     leaf.get_or_add(EPropertyFan::key) = FanPolicy::transform_request(state.fan, percent, FAN_REQUEST_MODE_AUTOMATIC);
                 }, run);
-            progress().increment();
+            progress.advance(run, "Applying dynamic overhang fan");
         }
     }
 }

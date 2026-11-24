@@ -4,12 +4,11 @@
 #include <algorithm>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
 
 #include "FanTreeHelpers.hpp"
 #include "libslic3r/Plugins/Common/SourceLayerIndices.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
-#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 
 /*
 This layer editor applies the disabled-layer/full-speed-layer program to eligible
@@ -21,13 +20,14 @@ policy from modifying them; their speed and mode pair remains unchanged.
 First-layer limits use cached source ranks: each copy merges its object and local
 auxiliary heights, and a shared pass takes the minimum rank of its actual sources.
 
-    setup_impl(): cache source ranks before parallel runs
-    run_impl(): validate the preceding public context
+    prepare(): cache source ranks and count roots before editing begins
+    edit_group(): validate the preceding public context
     |-- close_first_layers(): compute CLOSED references and dynamic bounds
     `-- for_each_leaf(): apply the program once or fill a late absence
 
-The provider owns host-local property keys, not geometry. Each callback borrows
-only its layer's tool groups; no views survive the run. Registration errors,
+The provider owns host-local property keys, not geometry. The session owns
+the ranks until its tasks join. Each task borrows only its layer's tool groups.
+Registration errors,
 cancellation and invalid contexts propagate through the normal plugin bridge.
 */
 
@@ -43,10 +43,22 @@ const char *const k_defined[] = {"disable_fan_first_layers", "full_fan_speed_lay
 // Preserve the existing filament metadata while assigning one owner per key.
 void initialize_settings(orchestrator_handle *orch);
 
-class FirstLayerFan : public PluginBase {
+// One execution's source-layer ranks and progress.
+struct FirstLayerFanSession
+{
+    // Count batch roots and read source ranks without editing plan clones.
+    FirstLayerFanSession(PluginCall call, const LayerEditBatch &batch) :
+        progress(call, batch),
+        indices(source_layer_indices(batch.group(0).print, batch.group(0).plan)) {}
+
+    FanTreeHelpers::TreeProgress progress;
+    SourceLayerIndices indices;
+};
+
+class FirstLayerFan : public LayerExtrusionEditPlugin<FirstLayerFanSession> {
 public:
     // Bind the public context key to the host that owns this provider.
-    explicit FirstLayerFan(orchestrator_handle *orch) : PluginBase(orch), m_context(FanPolicy::context_property_key(orch)) {}
+    explicit FirstLayerFan(orchestrator_handle *orch) : LayerExtrusionEditPlugin(orch), m_context(FanPolicy::context_property_key(orch)) {}
 private:
     // Return the stable first-layer policy identity.
     const char *id_impl() const noexcept override { return "layer_extrusion_edit.fan.first_layers"; }
@@ -56,8 +68,6 @@ private:
     const char *exclusive_group_impl() const noexcept override { return ""; }
     // Describe the request transformation and context closure.
     const char *description_impl() const noexcept override { return "Apply first-layer fan limits and close role fallbacks."; }
-    // Edit only the ordered plan's mutable layer clones.
-    slicing_step_t step_impl() const noexcept override { return STEP_LAYER_EXTRUSION_EDIT; }
     // Depend on a public phase, not a producer's identity.
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     // Close references before dynamic geometry processing.
@@ -74,21 +84,11 @@ private:
     }
     // Register the owned option definitions before configuration freezes.
     void inilialize_impl(storage_handle *) const override { initialize_settings(m_orchestrator); }
-    // Return the borrowed per-tree progress format.
-    const char *progress_message_format_impl() const noexcept override { return "Applying first-layer fan program: %u / %u trees"; }
-    // Count trees in the borrowed layer without editing them.
-    void setup_run_impl(const plugin_run_context *run) const override;
-    // Cache owned source-layer ranks once before parallel fan runs.
-    void setup_impl(const plugin_run_context *run, uint32_t) const override {
-        m_indices.clear();
-        const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run);
-        if (ctx && ctx->print && ctx->plan)
-            m_indices = source_layer_indices(Print(ctx->print), ConstPrintingPlan(ctx->plan));
-    }
+    // Build this Print's rank cache before starting parallel fan edits.
+    std::unique_ptr<FirstLayerFanSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
     // Transform modifiable requests using cached source ranks and publish CLOSED context.
-    void run_impl(const plugin_run_context *run) const override;
+    void edit_group(PluginCall run, LayerEditGroup group, FirstLayerFanSession &session, storage_handle *) const override;
     PluginPropertyKey<FanPolicy::Context> m_context;
-    mutable SourceLayerIndices m_indices;
 };
 
 void initialize_settings(orchestrator_handle *orch)
@@ -135,20 +135,16 @@ void initialize_settings(orchestrator_handle *orch)
         throw std::runtime_error("Cannot register full_fan_speed_layer.");
 }
 
-void FirstLayerFan::setup_run_impl(const plugin_run_context *run) const
+std::unique_ptr<FirstLayerFanSession> FirstLayerFan::prepare(PluginCall call, const LayerEditBatch &batch) const
 {
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run);
-    if (ctx && ctx->layer_group)
-        progress().add_max(ProcessParameterHelpers::extrusion_tree_count(PrintingLayerGroup(ctx->layer_group)));
+    return std::make_unique<FirstLayerFanSession>(call, batch);
 }
 
-void FirstLayerFan::run_impl(const plugin_run_context *run) const
+void FirstLayerFan::edit_group(PluginCall run, LayerEditGroup group, FirstLayerFanSession &session, storage_handle *) const
 {
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run);
-    if (!ctx || !ctx->print || !ctx->layer_group) return;
-    const Config config = Print(ctx->print).config();
-    PrintingLayerGroup layer(ctx->layer_group);
-    const uint32_t source_index = m_indices.at(ctx->group_idx).at(ctx->layer_group_idx).index;
+    const Config config = group.print.config();
+    PrintingLayerGroup &layer = group.layer;
+    const uint32_t source_index = std::as_const(session.indices).at(group.group_idx).at(group.layer_group_idx).index;
     for (uint32_t idx = 0; idx < layer.tool_group_count(); ++idx) {
         throw_if_cancelled(run);
         PrintingToolGroup tool = layer.tool_group(idx);
@@ -171,7 +167,7 @@ void FirstLayerFan::run_impl(const plugin_run_context *run) const
                     if (percent >= 0.f)
                         leaf.get_or_add(EPropertyFan::key) = FanPolicy::transform_request(state.fan, percent, FAN_REQUEST_MODE_AUTOMATIC);
                 }, run);
-            progress().increment();
+            session.progress.advance(run, "Applying first-layer fan program");
         }
         m_context.get_or_add(tool.properties()) = closed;
     }

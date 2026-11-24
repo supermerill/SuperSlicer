@@ -29,12 +29,12 @@ Vocabulary
 
 How it works
 ------------
-1. setup() (serialized, reads the whole plan): if no extruder of the plan has a
+1. prepare() (serial, reads the whole plan): if no extruder of the plan has a
    positive threshold, the plugin stays inactive. Otherwise it measures every
    layer once with PrintingPlanTimeEstimator::estimate_detailed(). This must be
    done here because the position entering a layer depends on the previous
    layer. The measurement is cached per layer.
-2. run() (parallel, one layer at a time): walks the layer's trees in the same
+2. edit_group() (parallel, one layer per task): walks the layer's trees in the same
    order as the estimator to pair every leaf with its measured duration and to
    decide whether the leaf is slowable (role table below). The plain numbers go
    to SlowdownSolver::solve(); the new speeds are written back with
@@ -52,15 +52,15 @@ DefaultAcceleration 10, DefaultTravelDeceleration 15) and before
 the first fan policy (20). A plugin that changes speeds after this priority makes
 the RESOLVED duration wrong.
 
-    setup_impl(): cache ordered timing without editing the plan
+    prepare(): cache ordered timing from the read-only plan
         `-- estimate_detailed(): separate geometry from fixed deposits and gaps
-    run_impl(): edit only the current layer's speeds and duration
+    edit_group(): edit only the current layer's speeds and duration
         |-- collect_layer() -> collect_tree(): pair geometric leaves with timing
         |-- SlowdownSolver::solve(): equalize fastest speeds within tool bounds
         `-- write_speeds(): preserve all fields except speed_mm_per_s
 
-The host owns the provider and plan; cached details own numbers, not tree views.
-The cache is rebuilt in serialized setup and read by disjoint layer callbacks.
+The host owns the provider and plan. Each session owns its measured numbers,
+not tree views, and keeps them until all layer tasks have joined.
 Invalid geometry, changed leaf layout and cancellation propagate as errors.
 The numeric solver uses current durations between tool thresholds and caps each
 gain at its maximum duration; these differ from the legacy CoolingBuffer model.
@@ -76,18 +76,19 @@ listed "Custom", which only exists for custom G-code and never as a plan leaf.)
 #include "CoolingSlowdown.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "ExtrusionProcessParameterHelpers.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "SlowdownSolver.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
-#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingLayerTimeProperty.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanTimeEstimator.hpp"
 
@@ -155,10 +156,18 @@ struct TreeWalk
     size_t next_leaf = 0;
 };
 
-class CoolingSlowdown : public PluginBase {
+// Detailed pre-edit measurements and progress for one Print.
+struct SlowdownSession
+{
+    std::vector<std::vector<PrintingLayerTimeDetail>> details;
+    uint64_t total = 0;
+    std::atomic_uint64_t finished{0};
+};
+
+class CoolingSlowdown : public LayerExtrusionEditPlugin<SlowdownSession> {
 public:
     // Retain the timing key owned by this host; no plan view is stored here.
-    explicit CoolingSlowdown(orchestrator_handle *orch) : PluginBase(orch),
+    explicit CoolingSlowdown(orchestrator_handle *orch) : LayerExtrusionEditPlugin(orch),
         m_time(printing_layer_time_property_key(orch)) {}
 private:
     // Return this composable provider's stable identity.
@@ -171,8 +180,6 @@ private:
     const char *description_impl() const noexcept override {
         return "Lower print speeds on layers shorter than slowdown_below_layer_time and publish the resulting layer duration.";
     }
-    // Edit ordered plan clones, not the source toolpaths.
-    slicing_step_t step_impl() const noexcept override { return STEP_LAYER_EXTRUSION_EDIT; }
     // Compose through priority and public timing rather than provider IDs.
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     // Complete speed resolution before fan policy timing is consumed.
@@ -186,32 +193,25 @@ private:
     int32_t defined_config_keys(const char **) const noexcept override { return 0; }
     // Host-owned definitions require no additional initialization.
     void inilialize_impl(storage_handle *) const override {}
-    // Return the borrowed per-tree progress format.
-    const char *progress_message_format_impl() const noexcept override { return "Slowing down short layers: %u / %u trees"; }
-    // Clear stale data and cache a whole-plan estimate when any threshold is enabled.
-    // Borrow the plan read-only; propagate cancellation and timing-model errors.
-    void setup_impl(const plugin_run_context *run, uint32_t) const override;
-    // Count this layer's extrusion trees only when setup enabled the provider.
-    void setup_run_impl(const plugin_run_context *run) const override;
+    // Measure the read-only plan when any active tool has a positive threshold.
+    // Cancellation and timing-model errors propagate.
+    std::unique_ptr<SlowdownSession> prepare(PluginCall run, const LayerEditBatch &batch) const override;
     // Pair this layer's geometric leaves, solve, and publish RESOLVED even when
     // no speed changes. Disabled layers publish nothing. Borrowed handles do not
     // escape the call; layout mismatches, invalid inputs and cancellation throw.
-    void run_impl(const plugin_run_context *run) const override;
+    void edit_group(PluginCall run, LayerEditGroup group, SlowdownSession &session, storage_handle *) const override;
     PluginPropertyKey<PrintingLayerTimeProperty> m_time;
-    // Written by setup() only, read by the parallel runs.
-    mutable bool m_active = false;
-    mutable std::vector<std::vector<PrintingLayerTimeDetail>> m_details;
 };
 
 // Threshold of one extruder, 0 when disabled or missing.
 double threshold_seconds(const Config &config, extruder_index_t extruder_id);
 // True when at least one tool group of the plan has a positive threshold.
-bool plan_has_threshold(const Config &config, const PrintingPlan &plan, const plugin_run_context *run);
+bool plan_has_threshold(const Config &config, const ConstPrintingPlan &plan, PluginCall run);
 // Gather one layer in estimator order, merging repeated tool visits by sorted
 // extruder ID so equal thresholds resolve deterministically. Missing vector
 // entries use the option's default; invalid timing layout and cancellation throw.
 LayerLines collect_layer(const Config &config, PrintingLayerGroup &layer,
-                         const PrintingLayerTimeDetail &detail, const plugin_run_context *run);
+                         const PrintingLayerTimeDetail &detail, PluginCall run);
 // Pair geometric nodes in estimator order (children, then own segments), without
 // editing the plan. Only childless slowable nodes become borrowed write targets.
 // Count/rank mismatches throw; no structural edit may occur between measurement,
@@ -228,7 +228,7 @@ double threshold_seconds(const Config &config, extruder_index_t extruder_id)
     return config.vector_float_or_default("slowdown_below_layer_time", uint32_t(extruder_id), 0.0);
 }
 
-bool plan_has_threshold(const Config &config, const PrintingPlan &plan, const plugin_run_context *run)
+bool plan_has_threshold(const Config &config, const ConstPrintingPlan &plan, PluginCall run)
 {
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
         const ConstPrintingGroup group = plan.group(group_idx);
@@ -257,7 +257,7 @@ void collect_tree(MutableExtrusionEntity entity, const EffectiveTreeState &paren
         return;
 
     // The estimator numbered its leaves with the same rule; a mismatch means the
-    // plan changed between setup() and run(), which must never go unnoticed.
+    // tree layout changed between measurement and editing.
     if (walk.next_leaf >= walk.detail.leaves.size())
         throw std::runtime_error("Slowdown found a leaf that was not measured.");
     const PrintingLeafTime &measured = walk.detail.leaves[walk.next_leaf++];
@@ -278,7 +278,7 @@ void collect_tree(MutableExtrusionEntity entity, const EffectiveTreeState &paren
 }
 
 LayerLines collect_layer(const Config &config, PrintingLayerGroup &layer,
-                         const PrintingLayerTimeDetail &detail, const plugin_run_context *run)
+                         const PrintingLayerTimeDetail &detail, PluginCall run)
 {
     LayerLines lines;
     lines.solver_layer.unassigned_seconds = detail.unattributed_seconds;
@@ -330,49 +330,49 @@ void write_speeds(const LayerLines &lines, const SlowdownSolver::Result &result)
     }
 }
 
-void CoolingSlowdown::setup_impl(const plugin_run_context *run, uint32_t) const
+std::unique_ptr<SlowdownSession> CoolingSlowdown::prepare(PluginCall run, const LayerEditBatch &batch) const
 {
     throw_if_cancelled(run);
-    m_active = false;
-    m_details.clear();
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run);
-    if (!ctx || !ctx->print || !ctx->plan) return;
-    const Print print(ctx->print);
-    const PrintingPlan plan(ctx->plan);
-    const Config config = print.config();
+    std::unique_ptr<SlowdownSession> session = std::make_unique<SlowdownSession>();
+    const LayerEditGroup first = batch.group(0);
+    const ConstPrintingPlan &plan = first.plan;
+    const Config config = first.print.config();
     // Nothing to do (and no time spent estimating) when every threshold is 0.
-    if (!plan_has_threshold(config, plan, run)) return;
+    if (!plan_has_threshold(config, plan, run))
+        return session;
 
     // Measure the whole plan once: the entry position of a layer depends on the
     // previous layers, so this cannot be done inside the parallel runs.
     std::vector<PrintingLayerTimeDetail> details = PrintingPlanTimeEstimator(config).estimate_detailed(plan);
-    m_details.resize(plan.group_count());
-    for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx)
-        m_details[group_idx].resize(plan.group(group_idx).layer_group_count());
+    session->details.resize(plan.group_count());
+    for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
+        const ConstPrintingGroup group = plan.group(group_idx);
+        session->details[group_idx].resize(group.layer_group_count());
+        for (uint32_t index = 0; index < group.layer_group_count(); ++index) {
+            run.throw_if_cancelled();
+            session->total += ProcessParameterHelpers::extrusion_tree_count(group.layer_group(index));
+        }
+    }
     for (PrintingLayerTimeDetail &detail : details) {
         throw_if_cancelled(run);
-        m_details.at(detail.group_idx).at(detail.layer_group_idx) = std::move(detail);
+        session->details.at(detail.group_idx).at(detail.layer_group_idx) = std::move(detail);
     }
-    m_active = true;
+    return session;
 }
 
-void CoolingSlowdown::setup_run_impl(const plugin_run_context *run) const
+void CoolingSlowdown::edit_group(PluginCall run, LayerEditGroup group, SlowdownSession &session, storage_handle *) const
 {
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run);
-    if (m_active && ctx && ctx->layer_group)
-        progress().add_max(ProcessParameterHelpers::extrusion_tree_count(PrintingLayerGroup(ctx->layer_group)));
-}
-
-void CoolingSlowdown::run_impl(const plugin_run_context *run) const
-{
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run);
-    if (!m_active || !ctx || !ctx->print || !ctx->layer_group) return;
-    throw_if_cancelled(run);
-    const Config config = Print(ctx->print).config();
-    PrintingLayerGroup layer(ctx->layer_group);
-    LayerLines lines = collect_layer(config, layer, m_details.at(ctx->group_idx).at(ctx->layer_group_idx), run);
-    for (uint32_t idx = 0; idx < ProcessParameterHelpers::extrusion_tree_count(layer); ++idx)
-        progress().increment();
+    const std::vector<std::vector<PrintingLayerTimeDetail>> &details = session.details;
+    if (details.empty())
+        return;
+    const Config config = group.print.config();
+    PrintingLayerGroup &layer = group.layer;
+    LayerLines lines = collect_layer(config, layer, details.at(group.group_idx).at(group.layer_group_idx), run);
+    const uint32_t count = ProcessParameterHelpers::extrusion_tree_count(layer);
+    if (count != 0) {
+        const uint64_t done = session.finished.fetch_add(count, std::memory_order_relaxed) + count;
+        run.progress(double(done) / double(session.total), "Slowing down short layers");
+    }
     // Layers where every threshold is 0 are neither slowed nor given a duration.
     if (!lines.any_threshold) return;
 

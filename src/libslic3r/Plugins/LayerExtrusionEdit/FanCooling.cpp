@@ -4,28 +4,27 @@
 #include <algorithm>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "FanTreeHelpers.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
-#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingLayerTimeProperty.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanTimeEstimator.hpp"
 
 /*
 This composable layer editor raises eligible fan requests for short layers.
-Serialized setup copies valid RESOLVED timing or estimates all missing durations
+Serial preparation copies valid RESOLVED timing or estimates missing durations
 in one ordered pass. Layer callbacks use only their cached duration and borrowed
 tool trees; they preserve protected modes and publish TIME references.
 
-    setup_impl(): validate timing and cache one total per layer
-    setup_run_impl(): count extrusion trees for progress
-    run_impl(): validate BASE, transform eligible leaves, publish TIME
+    prepare(): validate timing and cache one total per layer before editing begins
+    edit_group(): validate BASE, transform eligible leaves, publish TIME
         `-- FanTreeHelpers::for_each_leaf(): preserve geometry and service events
 
-The plugin owns the timing cache and property keys. Layer runs edit disjoint
-trees; cancellation and invalid timing/context errors reach the plugin bridge.
+The provider owns the property keys; each execution owns its timing cache until
+the tasks join. Layer tasks edit disjoint trees; cancellation and invalid
+timing or context reach the plugin bridge.
 No motion speed changes here, and every tool visit shares the whole-layer time.
 */
 
@@ -44,10 +43,20 @@ const char *const k_defined[] = {"fan_below_layer_time", "max_fan_speed"};
 // Keep the existing filament option metadata under a single active owner.
 void initialize_settings(orchestrator_handle *orch);
 
-class FanCooling : public PluginBase {
+// Duration values and progress owned by one execution.
+struct FanCoolingSession
+{
+    // Count the batch's roots before tasks start.
+    FanCoolingSession(PluginCall call, const LayerEditBatch &batch) : progress(call, batch) {}
+
+    FanTreeHelpers::TreeProgress progress;
+    std::vector<std::vector<PrintingLayerTimeProperty>> times;
+};
+
+class FanCooling : public LayerExtrusionEditPlugin<FanCoolingSession> {
 public:
     // Retain host-local property keys; the host outlives this registered provider.
-    explicit FanCooling(orchestrator_handle *orch) : PluginBase(orch),
+    explicit FanCooling(orchestrator_handle *orch) : LayerExtrusionEditPlugin(orch),
         m_time(printing_layer_time_property_key(orch)), m_context(FanPolicy::context_property_key(orch)) {}
 private:
     // Return this independent policy's stable identity.
@@ -58,8 +67,6 @@ private:
     const char *exclusive_group_impl() const noexcept override { return ""; }
     // Describe the transformation without claiming to slow down motion.
     const char *description_impl() const noexcept override { return "Increase modifiable fan requests from total layer duration."; }
-    // Run after ordering on mutable plan clones.
-    slicing_step_t step_impl() const noexcept override { return STEP_LAYER_EXTRUSION_EDIT; }
     // Consume the public phase contract without requiring a particular producer ID.
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     // Complete TIME before first-layer policies start.
@@ -76,18 +83,12 @@ private:
     }
     // Publish option definitions before configuration freezes; errors propagate.
     void inilialize_impl(storage_handle *) const override { initialize_settings(m_orchestrator); }
-    // Return the borrowed per-tree progress format.
-    const char *progress_message_format_impl() const noexcept override { return "Applying short-layer fan cooling: %u / %u trees"; }
-    // Rebuild the owned timing cache in the host's serialized setup phase.
-    void setup_impl(const plugin_run_context *run, uint32_t) const override;
-    // Count this layer's work without touching its trees.
-    void setup_run_impl(const plugin_run_context *run) const override;
+    // Copy resolved totals, estimating missing ones from the read-only plan.
+    std::unique_ptr<FanCoolingSession> prepare(PluginCall run, const LayerEditBatch &batch) const override;
     // Transform eligible requests and publish TIME on each borrowed tool group.
-    void run_impl(const plugin_run_context *run) const override;
+    void edit_group(PluginCall run, LayerEditGroup group, FanCoolingSession &session, storage_handle *) const override;
     PluginPropertyKey<PrintingLayerTimeProperty> m_time;
     PluginPropertyKey<FanPolicy::Context> m_context;
-    mutable bool m_valid = false;
-    mutable std::vector<std::vector<PrintingLayerTimeProperty>> m_times;
 };
 
 void initialize_settings(orchestrator_handle *orch)
@@ -136,60 +137,47 @@ void initialize_settings(orchestrator_handle *orch)
         throw std::runtime_error("Cannot register max_fan_speed.");
 }
 
-void FanCooling::setup_impl(const plugin_run_context *run, uint32_t) const
+std::unique_ptr<FanCoolingSession> FanCooling::prepare(PluginCall run, const LayerEditBatch &batch) const
 {
     throw_if_cancelled(run);
-    m_valid = false;
-    m_times.clear();
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run);
-    if (!ctx || !ctx->print || !ctx->plan) return;
-    const Print print(ctx->print);
-    const PrintingPlan plan(ctx->plan);
-    m_times.resize(plan.group_count());
+    std::unique_ptr<FanCoolingSession> session = std::make_unique<FanCoolingSession>(run, batch);
+    const LayerEditGroup first = batch.group(0);
+    const ConstPrintingPlan &plan = first.plan;
+    session->times.resize(plan.group_count());
     bool needs_estimate = false;
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
         const ConstPrintingGroup group = plan.group(group_idx);
-        m_times[group_idx].resize(group.layer_group_count());
+        session->times[group_idx].resize(group.layer_group_count());
         for (uint32_t idx = 0; idx < group.layer_group_count(); ++idx) {
             throw_if_cancelled(run);
             const PrintingLayerTimeProperty *time = m_time.get(group.layer_group(idx).properties());
             if (time) time->validate();
-            if (time && time->is_resolved()) m_times[group_idx][idx] = *time;
+            if (time && time->is_resolved()) session->times[group_idx][idx] = *time;
             else needs_estimate = true;
         }
     }
     if (needs_estimate) {
-        const std::vector<PrintingLayerTimeEstimate> estimates = PrintingPlanTimeEstimator(print.config()).estimate(plan);
+        const std::vector<PrintingLayerTimeEstimate> estimates = PrintingPlanTimeEstimator(first.print.config()).estimate(plan);
         for (const PrintingLayerTimeEstimate &estimate : estimates) {
             throw_if_cancelled(run);
             const PrintingLayerTimeProperty *time = m_time.get(
                 plan.group(estimate.group_idx).layer_group(estimate.layer_group_idx).properties());
             if (!time || !time->is_resolved()) {
-                PrintingLayerTimeProperty &cached = m_times.at(estimate.group_idx).at(estimate.layer_group_idx);
+                PrintingLayerTimeProperty &cached = session->times.at(estimate.group_idx).at(estimate.layer_group_idx);
                 cached.duration_seconds = estimate.duration_seconds;
                 cached.origin = RAW_PRINTING_LAYER_TIME_ORIGIN_ESTIMATED;
                 cached.validate();
             }
         }
     }
-    m_valid = true;
+    return session;
 }
 
-void FanCooling::setup_run_impl(const plugin_run_context *run) const
+void FanCooling::edit_group(PluginCall run, LayerEditGroup group, FanCoolingSession &session, storage_handle *) const
 {
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run);
-    if (m_valid && ctx && ctx->layer_group)
-        progress().add_max(ProcessParameterHelpers::extrusion_tree_count(PrintingLayerGroup(ctx->layer_group)));
-}
-
-void FanCooling::run_impl(const plugin_run_context *run) const
-{
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run);
-    if (!m_valid || !ctx || !ctx->print || !ctx->layer_group) return;
-    throw_if_cancelled(run);
-    const Config config = Print(ctx->print).config();
-    PrintingLayerGroup layer(ctx->layer_group);
-    const PrintingLayerTimeProperty &time = m_times.at(ctx->group_idx).at(ctx->layer_group_idx);
+    const Config config = group.print.config();
+    PrintingLayerGroup &layer = group.layer;
+    const PrintingLayerTimeProperty &time = std::as_const(session.times).at(group.group_idx).at(group.layer_group_idx);
     m_time.get_or_add(layer.properties()) = time;
     for (uint32_t idx = 0; idx < layer.tool_group_count(); ++idx) {
         throw_if_cancelled(run);
@@ -211,7 +199,7 @@ void FanCooling::run_impl(const plugin_run_context *run) const
                     if (percent >= 0.f)
                         leaf.get_or_add(EPropertyFan::key) = FanPolicy::transform_request(state.fan, percent, FAN_REQUEST_MODE_AUTOMATIC);
                 }, run);
-            progress().increment();
+            session.progress.advance(run, "Applying short-layer fan cooling");
         }
         m_context.get_or_add(tool.properties()) = timed;
     }

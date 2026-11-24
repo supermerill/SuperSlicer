@@ -15,8 +15,8 @@ No G-code is produced here. The firmware sees the resulting inherited
 EPropertyFan and decides whether a physical fan command is necessary.
 
     inilialize_impl(): publish the standard role options before settings freeze
-    setup_run_impl(): count the current layer's trees
-    run_impl(): read filament references and publish BASE per tool
+    prepare(): count roots for progress
+    edit_group(): read filament references and publish BASE per tool
         |-- normalize_requests(): move inherited pairs to eligible leaves
         `-- for_each_leaf(): fill only absences with Automatic requests
 
@@ -36,9 +36,6 @@ not by trying to undo another policy's transformations.
 #include "FanTreeHelpers.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
-#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/FanPolicy.hpp"
 
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace DefaultFanPlugin {
@@ -389,7 +386,7 @@ void initialize_default_fan_settings(orchestrator_handle *orchestrator)
 }
 
 
-class DefaultFan : public PluginBase
+class DefaultFan : public LayerExtrusionEditPlugin<FanTreeHelpers::TreeProgress>
 {
 public:
     static DefaultFan &instance(orchestrator_handle *orch);
@@ -400,15 +397,16 @@ private:
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
-    slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *) const override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Count batch roots for progress; fan policy data remains local to the task.
+    std::unique_ptr<FanTreeHelpers::TreeProgress> prepare(PluginCall call, const LayerEditBatch &batch) const override;
+    // Publish base references and fill missing requests only in this layer.
+    void edit_group(PluginCall run_ctx, LayerEditGroup group, FanTreeHelpers::TreeProgress &progress,
+                    storage_handle *) const override;
 
     PluginPropertyKey<FanPolicy::Context> m_fan_context_property;
 };
@@ -420,7 +418,7 @@ DefaultFan &DefaultFan::instance(orchestrator_handle *orch)
 }
 
 DefaultFan::DefaultFan(orchestrator_handle *orch) :
-    PluginBase(orch),
+    LayerExtrusionEditPlugin(orch),
     m_fan_context_property(FanPolicy::context_property_key(orch))
 {
 }
@@ -432,7 +430,6 @@ const char *DefaultFan::description_impl() const noexcept
     return "Publish role references and fill absent fan requests on deposition paths.";
 }
 const char *DefaultFan::exclusive_group_impl() const noexcept { return "layer_extrusion_edit.fan"; }
-slicing_step_t DefaultFan::step_impl() const noexcept { return STEP_LAYER_EXTRUSION_EDIT; }
 const char *const *DefaultFan::dependencies_impl() const noexcept { return k_no_dependencies; }
 int32_t DefaultFan::priority_impl() const noexcept { return LAYER_EXTRUSION_EDIT_PRIORITY_FAN_STANDARD; }
 
@@ -456,32 +453,16 @@ void DefaultFan::inilialize_impl(storage_handle *) const
     initialize_default_fan_settings(m_orchestrator);
 }
 
-const char *DefaultFan::progress_message_format_impl() const noexcept
+std::unique_ptr<FanTreeHelpers::TreeProgress> DefaultFan::prepare(PluginCall call, const LayerEditBatch &batch) const
 {
-    return "Resolving extrusion fan speed: %u / %u trees";
+    return std::make_unique<FanTreeHelpers::TreeProgress>(call, batch);
 }
 
-void DefaultFan::setup_run_impl(const plugin_run_context *run_ctx) const
+void DefaultFan::edit_group(PluginCall run_ctx, LayerEditGroup group, FanTreeHelpers::TreeProgress &progress,
+                            storage_handle *) const
 {
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr)
-        return;
-
-    throw_if_cancelled(run_ctx);
-    PrintingLayerGroup layer(ctx->layer_group);
-    progress().add_max(extrusion_tree_count(layer));
-}
-
-void DefaultFan::run_impl(const plugin_run_context *run_ctx) const
-{
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->layer_group == nullptr)
-        return;
-    throw_if_cancelled(run_ctx);
-
-    const Print print(ctx->print);
-    const Config config = print.config();
-    PrintingLayerGroup layer(ctx->layer_group);
+    const Config config = group.print.config();
+    PrintingLayerGroup &layer = group.layer;
 
     for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
         throw_if_cancelled(run_ctx);
@@ -501,7 +482,7 @@ void DefaultFan::run_impl(const plugin_run_context *run_ctx) const
                 if (role != RAW_FAN_ROLE_COUNT && base.roles[role].percent >= 0)
                     leaf.get_or_add(EPropertyFan::key).set(float(base.roles[role].percent), FAN_REQUEST_MODE_AUTOMATIC);
             }, run_ctx);
-            progress().increment();
+            progress.advance(run_ctx, "Resolving extrusion fan speed");
         }
     }
 }

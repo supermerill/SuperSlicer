@@ -10,19 +10,23 @@
 //     for_each_leaf() -> visit_tree(): visit only eligible leaves with effective state
 //     read_context(): validate and copy the previous policy's public record
 //     closed_reference(): select the closed role fallback without editing it
+//     TreeProgress() -> extrusion_tree_count(): count roots before tasks start
+//     advance() -> PluginCall::progress(): report each task's visited roots
 //
 // Traversal borrows the current layer's trees only. Actions must not mutate their
 // structure; cancellation and action exceptions propagate to the owning policy.
+// Each policy session counts its roots before starting tasks. Workers update
+// only the shared atomic counter; the host publishes progress monotonically.
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace FanTreeHelpers {
 using namespace ProcessParameterHelpers;
 namespace {
 // Resolve inheritance before clearing a collection so descendants retain it.
-void normalize_tree(MutableExtrusionEntity entity, const EffectiveTreeState &parent, const plugin_run_context *run);
+void normalize_tree(MutableExtrusionEntity entity, const EffectiveTreeState &parent, PluginCall run);
 // The action may only edit the leaf's fan pair, not the tree structure.
 void visit_tree(MutableExtrusionEntity entity, const EffectiveTreeState &parent,
-                const LeafAction &action, const plugin_run_context *run);
+                const LeafAction &action, PluginCall run);
 
-void normalize_tree(MutableExtrusionEntity entity, const EffectiveTreeState &parent, const plugin_run_context *run)
+void normalize_tree(MutableExtrusionEntity entity, const EffectiveTreeState &parent, PluginCall run)
 {
     throw_if_cancelled(run);
     const EffectiveTreeState state = effective_state(entity, parent);
@@ -38,7 +42,7 @@ void normalize_tree(MutableExtrusionEntity entity, const EffectiveTreeState &par
 }
 
 void visit_tree(MutableExtrusionEntity entity, const EffectiveTreeState &parent,
-                const LeafAction &action, const plugin_run_context *run)
+                const LeafAction &action, PluginCall run)
 {
     throw_if_cancelled(run);
     const EffectiveTreeState state = effective_state(entity, parent);
@@ -51,12 +55,28 @@ void visit_tree(MutableExtrusionEntity entity, const EffectiveTreeState &parent,
 }
 } // namespace
 
-void normalize_requests(MutableExtrusionEntity root, const plugin_run_context *run)
+TreeProgress::TreeProgress(PluginCall call, const LayerEditBatch &batch)
+{
+    for (uint32_t index = 0; index < batch.size(); ++index) {
+        call.throw_if_cancelled();
+        m_total += extrusion_tree_count(batch.group(index).layer);
+    }
+}
+
+void TreeProgress::advance(PluginCall call, const char *message, uint32_t count)
+{
+    if (count == 0)
+        return;
+    const uint64_t done = m_finished.fetch_add(count, std::memory_order_relaxed) + count;
+    call.progress(double(done) / double(m_total), message);
+}
+
+void normalize_requests(MutableExtrusionEntity root, PluginCall run)
 {
     normalize_tree(root, EffectiveTreeState{}, run);
 }
 
-void for_each_leaf(MutableExtrusionEntity root, const LeafAction &action, const plugin_run_context *run)
+void for_each_leaf(MutableExtrusionEntity root, const LeafAction &action, PluginCall run)
 {
     visit_tree(root, EffectiveTreeState{}, action, run);
 }
