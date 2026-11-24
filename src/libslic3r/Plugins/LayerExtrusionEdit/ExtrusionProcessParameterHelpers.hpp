@@ -94,13 +94,13 @@ EffectiveTreeState effective_state(const MutableExtrusionEntity &entity,
                                    const EffectiveTreeState &parent_state);
 
 // Identify a region-less extrusion attached to a synthetic plan catalog entry.
-bool is_regionless_synthetic(const PrintingPlan &plan, const PrintingExtrusion &extrusion);
+bool is_regionless_synthetic(const ConstPrintingPlan &plan, const ConstPrintingExtrusion &extrusion);
 
 // Recover the print, object, region, layer, and extruder context linked from a
 // cloned PrintingExtrusion.
 ExtrusionSettingsContext settings_context(const Print &print,
-                                          const PrintingToolGroup &tool_group,
-                                          const PrintingExtrusion &extrusion);
+                                          const ConstPrintingToolGroup &tool_group,
+                                          const ConstPrintingExtrusion &extrusion);
 
 // Validate attributes throughout one tree. Speed callers request volumetric
 // flow validation; acceleration callers only require usable role attributes.

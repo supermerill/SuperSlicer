@@ -6,8 +6,9 @@
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 
 // Internal provider interface for editing the cloned extrusion trees of a Print.
-// The host lends an ordered batch through finalization. Resolve tools in serial
-// setup, then keep the plan hierarchy fixed. A worker may edit only its current
+// The host lends a non-empty ordered batch through finalization. The tool-change
+// provider alone may resolve tool IDs across the batch during serial preparation.
+// Keep the plan hierarchy fixed. A worker may edit only its current
 // layer group and read only stable plan fields and joined summaries. The views
 // document the write scope; the host does not enforce it.
 //

@@ -28,7 +28,7 @@ pre-existing payloads owned by another plugin intact.
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace ProcessParameterHelpers {
 
 // Identify region-less synthetic output without mutating or retaining borrowed plan/extrusion views.
-bool is_regionless_synthetic(const PrintingPlan &plan, const PrintingExtrusion &extrusion);
+bool is_regionless_synthetic(const ConstPrintingPlan &plan, const ConstPrintingExtrusion &extrusion);
 
 double effective_value(const Config &config, const char *key, double ratio)
 {
@@ -123,7 +123,7 @@ EffectiveTreeState effective_state(const MutableExtrusionEntity &entity,
 }
 
 // Inspect borrowed source/catalog views; return true only for an existing synthetic entry with no region island, leaving invalid or real-object sources for normal validation.
-bool is_regionless_synthetic(const PrintingPlan &plan, const PrintingExtrusion &extrusion)
+bool is_regionless_synthetic(const ConstPrintingPlan &plan, const ConstPrintingExtrusion &extrusion)
 {
     if (extrusion.region_island().valid())
         return false;
@@ -135,8 +135,8 @@ bool is_regionless_synthetic(const PrintingPlan &plan, const PrintingExtrusion &
 }
 
 ExtrusionSettingsContext settings_context(const Print &print,
-                                          const PrintingToolGroup &tool_group,
-                                          const PrintingExtrusion &extrusion)
+                                          const ConstPrintingToolGroup &tool_group,
+                                          const ConstPrintingExtrusion &extrusion)
 {
     // The ordered plan keeps a link to its source region-island. Follow that
     // link to recover the configuration scopes that govern the cloned tree.

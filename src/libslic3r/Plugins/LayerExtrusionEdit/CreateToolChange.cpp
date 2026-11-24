@@ -15,8 +15,10 @@ documented in the header.
 */
 
 #include "CreateToolChange.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <iterator>
@@ -27,11 +29,9 @@ documented in the header.
 
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
-#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/ExtrusionProperties.hpp"
 
@@ -39,19 +39,23 @@ documented in the header.
 Default tool-change event producer
 ==================================
 
-The layer-extrusion-edit step executes one run per PrintingLayerGroup, possibly
-in parallel. Tool selection, however, is a prefix state across the complete
-plan. setup_impl() therefore performs one cheap hierarchy-only scan and stores
-the tool active before each layer. Unconstrained visits
-(EXTRUDER_ID_UNKNOWN) receive that tool during this serialized scan.
+Tool selection depends on all preceding visits in the ordered plan. Serial
+preparation scans the hierarchy and stores the tool active before each layer
+in the session. Unconstrained visits (EXTRUDER_ID_UNKNOWN) receive that tool
+during this scan, before any layer edits begin.
 No vectors are resized or reordered; subsequent plugins see concrete IDs.
 Leading unconstrained visits use the first explicit tool, or tool 0 if none is
-requested anywhere in the plan. run_impl() can then replay only its local
+requested anywhere in the plan. Each worker can then replay only its local
 tool-groups and append events without consulting or modifying another layer.
 
 No extrusion tree is visited here. CreateTransitionScope later observes the
 same ordered tool-group sequence and marks its geometric boundaries, while
 CreateRetraction uses those flags only to choose tool-change E settings.
+
+    prepare() resolves unconstrained visits and records each layer's prefix
+    `-- initial_plan_extruder() finds the initial tool without editing the plan
+    edit_group() replays local visits under the saved prefix
+    `-- append_tool_change_event() builds an event in task storage and moves it to the plan
 */
 
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace CreateToolChangePlugin {
@@ -108,8 +112,18 @@ struct LayerToolState
     coord_t print_z = 0;
 };
 
+// One ordered scan's layer prefixes, script and event publication state.
+struct ToolChangeSession
+{
+    std::vector<LayerToolState> layers;
+    coord_t max_layer_z = 0;
+    std::string script;
+    std::mutex event_mutex;
+    std::atomic_uint32_t finished{0};
+};
+
 /* Find the initial tool for leading unconstrained visits; fall back to tool 0. */
-extruder_index_t initial_plan_extruder(const PrintingPlan &plan);
+extruder_index_t initial_plan_extruder(const ConstPrintingPlan &plan);
 
 /* Return true when a setting contains at least one non-whitespace character. */
 bool has_visible_text(const std::string &text);
@@ -120,7 +134,8 @@ void set_int_argument(MutableConfig &config, const char *key, int32_t value);
 /* Add one typed floating-point argument to a script's temporary Config. */
 void set_float_argument(MutableConfig &config, const char *key, double value);
 
-/* Append a configured script or semantic fallback to one target tool visit. */
+/* Build a script or semantic fallback in scratch and move it into the target visit.
+   The plan owns the result; allocation and insertion failures propagate. */
 void append_tool_change_event(storage_handle *storage,
                               PrintingToolGroup tool_group,
                               const std::string &script,
@@ -131,7 +146,7 @@ void append_tool_change_event(storage_handle *storage,
                               extruder_index_t next_extruder);
 
 /* Built-in producer registered in the layer-extrusion-edit plugin chain. */
-class CreateToolChange final : public PluginBase
+class CreateToolChange final : public LayerExtrusionEditPlugin<ToolChangeSession>
 {
 public:
     /* Return the process-wide built-in instance registered in one orchestrator. */
@@ -146,37 +161,19 @@ private:
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
-    slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *) const override;
-    const char *progress_message_format_impl() const noexcept override;
+    // Resolve unconstrained visits serially and save layer prefixes and script text.
+    std::unique_ptr<ToolChangeSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
 
-    /* Prefix-scan tool visits without traversing any extrusion tree. */
-    void setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const override;
-
-    /* Count one work unit for each valid future layer run. */
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-
-    /* Materialize only the tool changes owned by the current layer. */
-    void run_impl(const plugin_run_context *run_ctx) const override;
-
-    /* False until setup_impl() publishes a complete layer-indexed cache. */
-    mutable bool m_setup_valid = false;
-
-    /* One immutable prefix-state entry for every final group/layer pair. */
-    mutable std::vector<std::vector<LayerToolState>> m_layer_states;
-
-    /* Highest final layer Z made available to toolchange_gcode placeholders. */
-    mutable coord_t m_max_layer_z = 0;
-
-    /* Serialize event construction; PluginStorage synchronizes allocation/free bookkeeping, not edits or object lifetimes. */
-    mutable std::mutex m_storage_mutex;
+    // Materialize only the local tool changes; each event is moved out of scratch.
+    void edit_group(PluginCall call, LayerEditGroup group, ToolChangeSession &session, storage_handle *scratch) const override;
 };
 
-extruder_index_t initial_plan_extruder(const PrintingPlan &plan)
+extruder_index_t initial_plan_extruder(const ConstPrintingPlan &plan)
 {
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
         const ConstPrintingGroup group = plan.group(group_idx);
@@ -254,7 +251,7 @@ CreateToolChange &CreateToolChange::instance(orchestrator_handle *orchestrator)
 }
 
 CreateToolChange::CreateToolChange(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator)
+    LayerExtrusionEditPlugin(orchestrator)
 {
 }
 
@@ -276,11 +273,6 @@ const char *CreateToolChange::description_impl() const noexcept
 const char *CreateToolChange::exclusive_group_impl() const noexcept
 {
     return "layer_extrusion_edit.toolchange";
-}
-
-slicing_step_t CreateToolChange::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
 }
 
 const char *const *CreateToolChange::dependencies_impl() const noexcept
@@ -316,91 +308,39 @@ void CreateToolChange::inilialize_impl(storage_handle *) const
     initialize_create_tool_change_settings(m_orchestrator);
 }
 
-const char *CreateToolChange::progress_message_format_impl() const noexcept
+std::unique_ptr<ToolChangeSession> CreateToolChange::prepare(PluginCall call, const LayerEditBatch &batch) const
 {
-    return "Creating tool changes: %u / %u layers";
-}
-
-void CreateToolChange::setup_impl(const plugin_run_context *run_ctx,
-                                  const uint32_t run_count) const
-{
-    m_setup_valid = false;
-    m_layer_states.clear();
-    m_max_layer_z = 0;
-
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->plan == nullptr)
-        return;
-
-    PrintingPlan plan(ctx->plan);
-    m_layer_states.resize(plan.group_count());
-    extruder_index_t current_extruder = initial_plan_extruder(plan);
-    int32_t layer_number = 0;
-    uint32_t counted_layers = 0;
+    std::unique_ptr<ToolChangeSession> session = std::make_unique<ToolChangeSession>();
+    session->layers.reserve(batch.size());
+    session->script = batch.group(0).print.config().string_or_default("toolchange_gcode", std::string());
+    extruder_index_t current_extruder = initial_plan_extruder(batch.group(0).plan);
 
     // This prefix scan visits only the three PrintingPlan vectors. Empty tool
     // visits deliberately update current_extruder because the file writer will
     // still enter their tool-group and therefore change the selection history.
-    for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        PrintingGroup group = plan.group(group_idx);
-        std::vector<LayerToolState> &group_states = m_layer_states[group_idx];
-        group_states.reserve(group.layer_group_count());
-        for (uint32_t layer_idx = 0;
-             layer_idx < group.layer_group_count(); ++layer_idx) {
-            PrintingLayerGroup layer = group.layer_group(layer_idx);
-            group_states.push_back(
-                LayerToolState{layer_number++, current_extruder, layer.print_z()});
-            m_max_layer_z = std::max(m_max_layer_z, layer.print_z());
-            ++counted_layers;
+    for (uint32_t i = 0; i < batch.size(); ++i) {
+        call.throw_if_cancelled();
+        PrintingLayerGroup layer = batch.group(i).layer;
+        session->layers.push_back(LayerToolState{int32_t(i), current_extruder, layer.print_z()});
+        session->max_layer_z = std::max(session->max_layer_z, layer.print_z());
 
-            for (uint32_t tool_idx = 0;
-                 tool_idx < layer.tool_group_count(); ++tool_idx) {
-                PrintingToolGroup tool_group = layer.tool_group(tool_idx);
-                const extruder_index_t tool = tool_group.extruder_id();
-                if (tool == EXTRUDER_ID_UNKNOWN)
-                    tool_group.set_extruder_id(current_extruder);
-                else
-                    current_extruder = tool;
-            }
+        for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
+            PrintingToolGroup tool_group = layer.tool_group(tool_idx);
+            const extruder_index_t tool = tool_group.extruder_id();
+            if (tool == EXTRUDER_ID_UNKNOWN)
+                tool_group.set_extruder_id(current_extruder);
+            else
+                current_extruder = tool;
         }
     }
-    if (counted_layers != run_count)
-        throw std::runtime_error(
-            "The tool-change run count does not match the PrintingPlan.");
-    m_setup_valid = true;
+    return session;
 }
 
-void CreateToolChange::setup_run_impl(
-    const plugin_run_context *run_ctx) const
+void CreateToolChange::edit_group(PluginCall call, LayerEditGroup group, ToolChangeSession &session,
+                                  storage_handle *scratch) const
 {
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx != nullptr && ctx->layer_group != nullptr)
-        progress().add_max(1);
-}
-
-void CreateToolChange::run_impl(const plugin_run_context *run_ctx) const
-{
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->layer_group == nullptr ||
-        run_ctx->plugin_storage == nullptr)
-        return;
-    if (ctx->group_idx >= m_layer_states.size() ||
-        ctx->layer_group_idx >= m_layer_states[ctx->group_idx].size())
-        throw std::runtime_error(
-            "A tool-change run references an unknown PrintingLayerGroup.");
-
-    const LayerToolState &state =
-        m_layer_states[ctx->group_idx][ctx->layer_group_idx];
-    PrintingLayerGroup layer(ctx->layer_group);
-    const std::string script = Print(ctx->print).config().string_or_default(
-        "toolchange_gcode", std::string());
+    const LayerToolState &state = session.layers[group.index];
+    PrintingLayerGroup layer = group.layer;
     extruder_index_t current_extruder = state.incoming_extruder;
 
     // Each tool-group belongs to this worker's layer. The first global tool and
@@ -417,15 +357,15 @@ void CreateToolChange::run_impl(const plugin_run_context *run_ctx) const
             // Runs own separate tool-groups. This local lock serializes event
             // construction and publication; PluginStorage already synchronizes
             // allocation/free bookkeeping, not edits or use of a freed config.
-            const std::lock_guard<std::mutex> storage_lock(m_storage_mutex);
+            const std::lock_guard<std::mutex> storage_lock(session.event_mutex);
             append_tool_change_event(
-                run_ctx->plugin_storage, tool_group, script,
-                state.layer_number, state.print_z, m_max_layer_z,
+                scratch, tool_group, session.script,
+                state.layer_number, state.print_z, session.max_layer_z,
                 current_extruder, target_extruder);
         }
         current_extruder = target_extruder;
     }
-    progress().increment();
+    call.progress(++session.finished, uint32_t(session.layers.size()), "Creating tool changes");
 }
 
 } // namespace

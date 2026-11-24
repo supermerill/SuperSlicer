@@ -3,27 +3,44 @@
 #include "ToolChangeUnretract.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingEntityPropertyTraversal.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/ExtrusionProperties.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/ExtrusionScopeHelpers.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Plugins/PrintingPlan/PrintingExtrusionScopeProperty.h"
 
+/*
+Rewrite the start-of-tower unretraction on a return visit, where a return
+means that a different tool was selected after the incoming tool's last visit.
+The session records return flags in print order and borrows configuration
+from the Print through the joined editing pass. The flags are read-only during
+editing. Workers alter only the unretraction and wipe path of their own layer.
+
+    prepare() records the tool history and reads the print's retraction mode
+    edit_group() walks the marked extrusion scopes of one layer
+    `-- edit_scope() converts the incoming unretraction to an in-place portion and a wipe
+        |-- tower_speed_cap() reads the tower's speed settings
+        `-- round_trip_path() follows the start of the tower path and returns to its origin
+*/
 namespace slic3r_api { namespace WipeTower { namespace ToolChangeUnretractPlugin {
 namespace {
 
 using ScopeEntity = PrintingEntity<PrintingExtrusionScopeProperty>;
+using LayerExtrusionEdit::LayerEditBatch;
+using LayerExtrusionEdit::LayerEditGroup;
+using LayerExtrusionEdit::LayerExtrusionEditPlugin;
 
 const char *const k_dependencies[] = {
     "layer_extrusion_edit.transition_scope.default",
@@ -62,8 +79,18 @@ struct WipeLeaf
     coord_t base_z = 0;
 };
 
+// The flags and borrowed configuration are stable after serial preparation.
+struct UnretractSession
+{
+    std::vector<std::vector<bool>> returns;
+    Config print_config;
+    Config default_region_config;
+    bool enabled = false;
+    std::atomic_uint32_t finished{0};
+};
+
 /* Built-in provider which rewrites the tower tool-change unretraction. */
-class ToolChangeUnretract final : public PluginBase
+class ToolChangeUnretract final : public LayerExtrusionEditPlugin<UnretractSession>
 {
 public:
     static ToolChangeUnretract &instance(orchestrator_handle *orchestrator);
@@ -74,22 +101,16 @@ private:
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
-    slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Record return visits in plan order and borrow this Print's stable configuration.
+    std::unique_ptr<UnretractSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
+
+    // Rewrite only returning tools' tower unretractions in the current layer.
+    void edit_group(PluginCall call, LayerEditGroup group, UnretractSession &session, storage_handle *) const override;
 
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
-
-    // [group_idx][layer_group_idx][tool_group_idx]: the visit is a return of its tool.
-    mutable std::vector<std::vector<std::vector<bool>>> m_return_flags;
-
-    // Print default region config, and through its parents the default object and print values.
-    mutable Config m_default_region_config;
 };
 
 /* Add two scaled values without allowing signed coordinate overflow. */
@@ -139,16 +160,16 @@ void set_wipe_attributes(MutableExtrusionEntity entity, raw_extrusion_role role)
 double resolved_ratio_value(const Config &config, const char *key, double ratio);
 
 /* Return the XY speed ceiling of the tower configuration, or wipe_tower_speed. */
-double tower_speed_cap(const PrintingPlan &plan, const PrintingToolGroup &tool_group,
+double tower_speed_cap(const ConstPrintingPlan &plan, const PrintingToolGroup &tool_group,
                        const PrintingExtrusion &tower_extrusion,
                        const Config &default_region_config, const Config &print_config);
 
 /* Rewrite a borrowed tower scope's tool-change unretraction wipe in place; invalid geometry may return or throw, cancellation propagates, and no scope ownership is transferred. */
 void edit_scope(const ScopeEntity &scope, const PrintingLayerGroup &layer,
                 const std::vector<bool> &return_flags, const Config &print_config,
-                const Config &default_region_config, const PrintingPlan &plan,
+                const Config &default_region_config, const ConstPrintingPlan &plan,
                 const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-                const plugin_run_context *run);
+                PluginCall call);
 
 coord_t checked_add(const coord_t lhs, const coord_t rhs)
 {
@@ -374,7 +395,7 @@ double resolved_ratio_value(const Config &config, const char *key, const double 
     return value > 0.0 ? value : ratio;
 }
 
-double tower_speed_cap(const PrintingPlan &plan, const PrintingToolGroup &tool_group,
+double tower_speed_cap(const ConstPrintingPlan &plan, const PrintingToolGroup &tool_group,
                        const PrintingExtrusion &tower_extrusion,
                        const Config &default_region_config, const Config &print_config)
 {
@@ -404,11 +425,11 @@ double tower_speed_cap(const PrintingPlan &plan, const PrintingToolGroup &tool_g
 
 void edit_scope(const ScopeEntity &scope, const PrintingLayerGroup &layer,
                 const std::vector<bool> &return_flags, const Config &print_config,
-                const Config &default_region_config, const PrintingPlan &plan,
+                const Config &default_region_config, const ConstPrintingPlan &plan,
                 const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-                const plugin_run_context *run)
+                PluginCall call)
 {
-    throw_if_cancelled(run);
+    call.throw_if_cancelled();
     const LayerExtrusionEdit::ExtrusionScope::OrderedExtrusionScope ordered(scope.entity, key);
     if (!ordered.has_incoming_toolchange() || !ordered.before().valid())
         return;
@@ -520,7 +541,7 @@ ToolChangeUnretract &ToolChangeUnretract::instance(orchestrator_handle *orchestr
 }
 
 ToolChangeUnretract::ToolChangeUnretract(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator),
+    LayerExtrusionEditPlugin(orchestrator),
     m_scope_property(printing_extrusion_scope_property_key(orchestrator))
 {}
 
@@ -544,11 +565,6 @@ const char *ToolChangeUnretract::exclusive_group_impl() const noexcept
     return "";
 }
 
-slicing_step_t ToolChangeUnretract::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
-}
-
 const char *const *ToolChangeUnretract::dependencies_impl() const noexcept
 {
     return k_dependencies;
@@ -569,95 +585,60 @@ int32_t ToolChangeUnretract::used_config_keys(raw_used_config_key *keys) const n
     return count;
 }
 
-const char *ToolChangeUnretract::progress_message_format_impl() const noexcept
+std::unique_ptr<UnretractSession> ToolChangeUnretract::prepare(PluginCall call, const LayerEditBatch &batch) const
 {
-    return "Wiping tool-change unretractions: %u / %u layers";
-}
-
-void ToolChangeUnretract::setup_impl(const plugin_run_context *run_ctx, uint32_t) const
-{
-    // One sequential prefix scan builds the tool history before the parallel layer runs; the
-    // change detection mirrors the wipe tower service: an unresolved or unconfigured visit is
-    // skipped without resetting the previous concrete tool.
-    m_return_flags.clear();
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr)
-        return;
-    const Print print(ctx->print);
-    const Config print_config = print.config();
-    const uint32_t tool_count = print_config.size("nozzle_diameter", 0);
-    m_default_region_config = print.default_region_config();
-
-    const ConstPrintingPlan plan(ctx->plan);
+    std::unique_ptr<UnretractSession> session = std::make_unique<UnretractSession>();
+    const LayerEditGroup first = batch.group(0);
+    session->print_config = first.print.config();
+    session->default_region_config = first.print.default_region_config();
+    const uint32_t tool_count = session->print_config.size("nozzle_diameter", 0);
     std::vector<bool> already_left(tool_count, false);
     extruder_index_t previous = EXTRUDER_ID_UNKNOWN;
-    m_return_flags.resize(plan.group_count());
-    for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        const ConstPrintingGroup group = plan.group(group_idx);
-        m_return_flags[group_idx].resize(group.layer_group_count());
-        for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
-            throw_if_cancelled(run_ctx);
-            const ConstPrintingLayerGroup layer = group.layer_group(layer_idx);
-            std::vector<bool> flags(layer.tool_group_count(), false);
-            for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
-                const extruder_index_t tool = layer.tool_group(tool_idx).extruder_id();
-                if (tool < 0 || uint32_t(tool) >= tool_count)
-                    continue;
-                if (previous != EXTRUDER_ID_UNKNOWN && previous != tool) {
-                    already_left[uint32_t(previous)] = true;
-                    if (already_left[uint32_t(tool)])
-                        flags[tool_idx] = true;
-                }
-                previous = tool;
+    session->returns.reserve(batch.size());
+    for (uint32_t i = 0; i < batch.size(); ++i) {
+        call.throw_if_cancelled();
+        const PrintingLayerGroup layer = batch.group(i).layer;
+        std::vector<bool> &flags = session->returns.emplace_back(layer.tool_group_count(), false);
+        // Skip unresolved or unconfigured visits without losing the last concrete tool.
+        for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
+            const extruder_index_t tool = layer.tool_group(tool_idx).extruder_id();
+            if (tool < 0 || uint32_t(tool) >= tool_count)
+                continue;
+            if (previous != EXTRUDER_ID_UNKNOWN && previous != tool) {
+                already_left[uint32_t(previous)] = true;
+                if (already_left[uint32_t(tool)])
+                    flags[tool_idx] = true;
             }
-            m_return_flags[group_idx][layer_idx] = std::move(flags);
+            previous = tool;
         }
     }
+    // Firmware retraction does not support partial restoration, and SEMM has no
+    // tool-change unretraction at this boundary.
+    session->enabled = !first.plan.uses_single_extruder_multi_material(
+        session->print_config.bool_or_default("single_extruder_multi_material", false)) &&
+        !session->print_config.bool_or_default("use_firmware_retraction", false);
+    return session;
 }
 
-void ToolChangeUnretract::setup_run_impl(const plugin_run_context *run_ctx) const
+void ToolChangeUnretract::edit_group(PluginCall call, LayerEditGroup group, UnretractSession &session,
+                                      storage_handle *) const
 {
-    if (plugin_ctx_as_layer_extrusion_edition(run_ctx) != nullptr)
-        progress().add_max(1);
-}
-
-void ToolChangeUnretract::run_impl(const plugin_run_context *run_ctx) const
-{
-    // Runs may be concurrent. Only the cached flags of this layer are read, and only this
-    // layer's scope phases are edited.
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr ||
-        ctx->layer_group == nullptr)
-        return;
-    if (ctx->group_idx >= m_return_flags.size() ||
-        ctx->layer_group_idx >= m_return_flags[ctx->group_idx].size())
+    if (!session.enabled)
         return;
 
-    const Config print_config = Print(ctx->print).config();
-    // Firmware retraction cannot restore a partial amount, and the SEMM swap has no tool-change
-    // unretraction at this boundary.
-    if (ConstPrintingPlan(ctx->plan).uses_single_extruder_multi_material(
-            print_config.bool_or_default("single_extruder_multi_material", false)) ||
-        print_config.bool_or_default("use_firmware_retraction", false))
-        return;
-
-    const std::vector<bool> &return_flags = m_return_flags[ctx->group_idx][ctx->layer_group_idx];
-    PrintingLayerGroup layer(ctx->layer_group);
-    const PrintingPlan plan(ctx->plan);
+    const std::vector<bool> &return_flags = std::as_const(session.returns)[group.index];
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,
         wipe_state_definition(),
-        [this, &layer, &return_flags, &print_config, &plan, run_ctx](
+        [this, &group, &return_flags, &session, call](
             ScopeEntity *, ScopeEntity *next) {
             if (next != nullptr)
-                edit_scope(*next, layer, return_flags, print_config, m_default_region_config,
-                           plan, m_scope_property, run_ctx);
+                edit_scope(*next, group.layer, return_flags, session.print_config, session.default_region_config,
+                           group.plan, m_scope_property, call);
         },
         MatchingEntityDescendants::Skip);
-    traversal.process(layer);
-    progress().increment();
+    traversal.process(group.layer);
+    call.progress(++session.finished, uint32_t(session.returns.size()), "Wiping tool-change unretractions");
 }
 
 } // namespace

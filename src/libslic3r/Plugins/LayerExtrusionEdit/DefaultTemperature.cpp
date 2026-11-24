@@ -8,6 +8,7 @@
 #include "libslic3r/Plugins/Common/SourceLayerIndices.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <iterator>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "ExtrusionProcessParameterHelpers.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_extrusions.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
@@ -69,9 +71,10 @@ Later copies do not repeat that switch.
     StartupTemperature::pipeline_setup(): allocate an empty session
     StartupTemperature::pipeline_run(): append startup events to the borrowed plan
         `-- startup_heating() -> TemperatureTargets::filament_target(): select startup targets
-    LayerTemperature::setup_impl(): walk visits and retain sequential decisions
+    LayerTemperature::prepare(): walk visits and save sequential decisions in the session
         `-- visit_target() / TemperatureTargets::extrusion_target(): select source targets
-    LayerTemperature::run_impl(): materialize only the cached layer decisions
+    LayerTemperature::edit_group(): materialize only the cached layer decisions
+        `-- append_heater_event(): move an event from task storage into the current layer
 */
 
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace DefaultTemperaturePlugin {
@@ -162,6 +165,14 @@ struct LayerTemperatureDecision
 
 using LayerDecisions = std::vector<std::vector<LayerTemperatureDecision>>;
 
+// One Print's ordered heater decisions and progress in completed layers.
+struct TemperatureSession
+{
+    LayerDecisions decisions;
+    uint32_t total = 0;
+    std::atomic_uint32_t finished{0};
+};
+
 struct PreviousVisit
 {
     // True after at least one concrete tool visit has been processed.
@@ -179,16 +190,16 @@ struct PreviousVisit
 };
 
 // Compute startup requests and collect used tools from the ordered plan.
-StartupHeating startup_heating(const Config &config, PrintingPlan &plan);
+StartupHeating startup_heating(const Config &config, const ConstPrintingPlan &plan);
 
 // Resolve the first regional extrusion target in one visit, with filament fallback.
 std::optional<int16_t> visit_target(const Print &print,
-                                    PrintingPlan &plan,
-                                    PrintingToolGroup &tool_group,
+                                    const ConstPrintingPlan &plan,
+                                    const ConstPrintingToolGroup &tool_group,
                                     bool first_layer);
 
 // Identify a SEMM visit beginning with a regionless wipe-tower root.
-bool tower_visit(PrintingToolGroup &tool_group);
+bool tower_visit(const ConstPrintingToolGroup &tool_group);
 
 // Return true when startup heater requests are permitted by both policy switches.
 bool startup_enabled(const Config &config);
@@ -252,7 +263,7 @@ private:
     void pipeline_run(PluginCall call, run_ctx_extrusion_edition &payload, EmptySession &) const override;
 };
 
-class LayerTemperature final : public PluginBase
+class LayerTemperature final : public LayerExtrusionEditPlugin<TemperatureSession>
 {
 public:
     // Return the singleton layer provider registered in the current orchestrator.
@@ -270,8 +281,6 @@ private:
     const char *description_impl() const noexcept override;
     // Select the exclusive layer-temperature group.
     const char *exclusive_group_impl() const noexcept override;
-    // Run in the layer extrusion edit step.
-    slicing_step_t step_impl() const noexcept override;
     // Declare that layer temperature has no plugin dependency.
     const char *const *dependencies_impl() const noexcept override;
     // Run after the default fan provider and tool-change producer.
@@ -282,19 +291,11 @@ private:
     int32_t defined_config_keys(const char **keys) const noexcept override;
     // Initialize without creating dynamic options.
     void inilialize_impl(storage_handle *) const override;
-    // Describe layer-level temperature progress.
-    const char *progress_message_format_impl() const noexcept override;
-    // Record all sequential heater decisions before parallel layer runs begin.
-    void setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const override;
-    // Count the current layer as one materialization unit.
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    // Apply only the cached decisions for the current layer.
-    void run_impl(const plugin_run_context *run_ctx) const override;
-
-    // True when setup completed and cached decisions match the current plan.
-    mutable bool m_setup_valid = false;
-    // Per-group and per-layer decisions materialized by parallel layer runs.
-    mutable LayerDecisions m_decisions;
+    // Read the Print in order and return a complete decision cache without editing the plan.
+    std::unique_ptr<TemperatureSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
+    // Move owned heater events into this layer and attach cached targets to its roots.
+    // An insertion failure stops the pass.
+    void edit_group(PluginCall call, LayerEditGroup group, TemperatureSession &session, storage_handle *scratch) const override;
 };
 
 // Validate a non-negative configuration temperature and return the ABI-sized value; negative values disable a request and oversized values fail.
@@ -334,25 +335,25 @@ bool startup_enabled(const Config &config)
 }
 
 // Recognize a SEMM wipe-tower visit from its first root role and absent source region; borrowed plan views remain unchanged.
-bool tower_visit(PrintingToolGroup &tool_group)
+bool tower_visit(const ConstPrintingToolGroup &tool_group)
 {
     if (tool_group.extrusion_count() == 0)
         return false;
-    const PrintingExtrusion first = tool_group.extrusion(0);
+    const ConstPrintingExtrusion first = tool_group.extrusion(0);
     return RAW_EXTRUSION_ROLE_HAS(first.role(), RAW_EXTRUSION_ROLE_WIPE_TOWER) &&
            !first.region_island().valid();
 }
 
 // Scan ordered tool visits and compute bed, chamber, initial-tool, and standby startup targets; invalid tool IDs fail and the plan is only read.
-StartupHeating startup_heating(const Config &config, PrintingPlan &plan)
+StartupHeating startup_heating(const Config &config, const ConstPrintingPlan &plan)
 {
     StartupHeating heating;
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        PrintingGroup group = plan.group(group_idx);
+        const ConstPrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
-            PrintingLayerGroup layer = group.layer_group(layer_idx);
+            const ConstPrintingLayerGroup layer = group.layer_group(layer_idx);
             for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
-                PrintingToolGroup tool_group = layer.tool_group(tool_idx);
+                const ConstPrintingToolGroup tool_group = layer.tool_group(tool_idx);
                 const extruder_index_t tool = tool_group.extruder_id();
                 if (tool == EXTRUDER_ID_UNKNOWN)
                     throw std::runtime_error("Temperature planning needs concrete tool ids.");
@@ -365,16 +366,16 @@ StartupHeating startup_heating(const Config &config, PrintingPlan &plan)
     if (!startup_enabled(config) || heating.initial_tool == EXTRUDER_ID_UNKNOWN)
         return heating;
 
-    PrintingGroup first_group = plan.group(0);
-    PrintingLayerGroup first_layer = first_group.layer_group(0);
+    const ConstPrintingGroup first_group = plan.group(0);
+    const ConstPrintingLayerGroup first_layer = first_group.layer_group(0);
     int32_t bed_temperature = config.int_or_default("print_first_layer_bed_temperature", -1);
     if (bed_temperature < 0) {
         for (uint32_t tool_idx = 0; tool_idx < first_layer.tool_group_count(); ++tool_idx) {
-            PrintingToolGroup tool_group = first_layer.tool_group(tool_idx);
+            const ConstPrintingToolGroup tool_group = first_layer.tool_group(tool_idx);
             bool has_real_extrusion = false;
             for (uint32_t extrusion_idx = 0;
                  extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
-                const PrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
+                const ConstPrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
                 if (!ProcessParameterHelpers::is_regionless_synthetic(plan, extrusion)) {
                     has_real_extrusion = true;
                     break;
@@ -396,7 +397,7 @@ StartupHeating startup_heating(const Config &config, PrintingPlan &plan)
         heating.chamber = value;
 
     heating.initial_tool_temperature = filament_target(config, heating.initial_tool, true);
-    const bool semm = ConstPrintingPlan(plan).uses_single_extruder_multi_material(
+    const bool semm = plan.uses_single_extruder_multi_material(
         config.bool_or_default("single_extruder_multi_material", false));
     if (!semm) {
         for (const extruder_index_t tool : heating.used_tools) {
@@ -418,13 +419,13 @@ StartupHeating startup_heating(const Config &config, PrintingPlan &plan)
 
 // Read the first regional root's source-layer target without mutating the borrowed plan; visits without regional roots retain the group-layer filament fallback, and configuration errors propagate.
 std::optional<int16_t> visit_target(const Print &print,
-                                    PrintingPlan &plan,
-                                    PrintingToolGroup &tool_group,
+                                    const ConstPrintingPlan &plan,
+                                    const ConstPrintingToolGroup &tool_group,
                                     const bool first_layer)
 {
     const extruder_index_t tool = tool_group.extruder_id();
     for (uint32_t extrusion_idx = 0; extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
-        PrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
+        const ConstPrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
         if (!extrusion.region_island().valid() ||
             ProcessParameterHelpers::is_regionless_synthetic(plan, extrusion))
             continue;
@@ -607,7 +608,7 @@ LayerTemperature &LayerTemperature::instance(orchestrator_handle *orchestrator)
 
 // Construct the layer plugin facade without owning the orchestrator handle.
 LayerTemperature::LayerTemperature(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator)
+    LayerExtrusionEditPlugin(orchestrator)
 {
 }
 
@@ -633,12 +634,6 @@ const char *LayerTemperature::description_impl() const noexcept
 const char *LayerTemperature::exclusive_group_impl() const noexcept
 {
     return "layer_extrusion_edit.temperature";
-}
-
-// Select the layer-level extrusion edit step for sequential heater decisions.
-slicing_step_t LayerTemperature::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
 }
 
 // Return the empty dependency list because the temperature cache reads only plan and configuration data.
@@ -689,30 +684,15 @@ void LayerTemperature::inilialize_impl(storage_handle *) const
 {
 }
 
-// Return the progress format used while cached layer decisions are materialized.
-const char *LayerTemperature::progress_message_format_impl() const noexcept
+std::unique_ptr<TemperatureSession> LayerTemperature::prepare(PluginCall call, const LayerEditBatch &batch) const
 {
-    return "Resolving extrusion temperatures: %u / %u layers";
-}
-
-// Read the borrowed print and plan in print order, reset and fill the mutable
-// per-layer decision cache for later parallel runs, and leave plan data
-// unchanged; a null context is ignored, while a mismatched run count or
-// planning failure is reported to the host.
-void LayerTemperature::setup_impl(const plugin_run_context *run_ctx, const uint32_t run_count) const
-{
-    throw_if_cancelled(run_ctx);
-    m_setup_valid = false;
-    m_decisions.clear();
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr)
-        return;
-
-    const Print print(ctx->print);
-    PrintingPlan plan(ctx->plan);
+    call.throw_if_cancelled();
+    const LayerEditGroup first = batch.group(0);
+    const Print print = first.print;
+    const ConstPrintingPlan plan = first.plan;
     const Config config = print.config();
     const StartupHeating startup = startup_heating(config, plan);
-    const bool semm = ConstPrintingPlan(plan).uses_single_extruder_multi_material(
+    const bool semm = plan.uses_single_extruder_multi_material(
         config.bool_or_default("single_extruder_multi_material", false));
     const bool ooze_prevention = config.bool_or_default("ooze_prevention", false) && !semm;
     std::map<extruder_index_t, TrackedHeater> tools;
@@ -729,29 +709,28 @@ void LayerTemperature::setup_impl(const plugin_run_context *run_ctx, const uint3
     if (startup_plugin_selected && startup.initial_tool_temperature)
         tracked_tool(tools, startup.initial_tool, semm).known = *startup.initial_tool_temperature;
 
-    m_decisions.resize(plan.group_count());
-    uint32_t total_layers = 0;
+    std::unique_ptr<TemperatureSession> session = std::make_unique<TemperatureSession>();
+    session->total = batch.size();
+    LayerDecisions &decisions = session->decisions;
+    decisions.resize(plan.group_count());
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        PrintingGroup group = plan.group(group_idx);
-        m_decisions[group_idx].resize(group.layer_group_count());
-        total_layers += group.layer_group_count();
+        const ConstPrintingGroup group = plan.group(group_idx);
+        decisions[group_idx].resize(group.layer_group_count());
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx)
-            m_decisions[group_idx][layer_idx].visits.resize(
+            decisions[group_idx][layer_idx].visits.resize(
                 group.layer_group(layer_idx).tool_group_count());
     }
-    if (total_layers != run_count)
-        throw std::runtime_error("Temperature run count does not match the PrintingPlan.");
 
     PreviousVisit previous;
     const SourceLayerIndices source_indices = source_layer_indices(print, plan);
     bool normal_temperatures_requested = false;
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        throw_if_cancelled(run_ctx);
-        PrintingGroup group = plan.group(group_idx);
+        call.throw_if_cancelled();
+        const ConstPrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
-            throw_if_cancelled(run_ctx);
-            PrintingLayerGroup layer = group.layer_group(layer_idx);
-            LayerTemperatureDecision &layer_decision = m_decisions[group_idx][layer_idx];
+            call.throw_if_cancelled();
+            const ConstPrintingLayerGroup layer = group.layer_group(layer_idx);
+            LayerTemperatureDecision &layer_decision = decisions[group_idx][layer_idx];
             const bool first_layer = source_indices[group_idx][layer_idx].index == 0;
             const extruder_index_t layer_start_tool = previous.valid ? previous.tool : EXTRUDER_ID_UNKNOWN;
 
@@ -793,8 +772,8 @@ void LayerTemperature::setup_impl(const plugin_run_context *run_ctx, const uint3
 
             for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
                 // Process each visit in order so standby, tool changes, and root targets share one history.
-                throw_if_cancelled(run_ctx);
-                PrintingToolGroup tool_group = layer.tool_group(tool_idx);
+                call.throw_if_cancelled();
+                const ConstPrintingToolGroup tool_group = layer.tool_group(tool_idx);
                 const extruder_index_t tool = tool_group.extruder_id();
                 if (tool == EXTRUDER_ID_UNKNOWN)
                     throw std::runtime_error("Temperature planning found an unresolved tool visit.");
@@ -811,7 +790,7 @@ void LayerTemperature::setup_impl(const plugin_run_context *run_ctx, const uint3
                         if (standby) {
                             TrackedHeater &leaving_state = tracked_tool(tools, previous.tool, semm);
                             if (!leaving_state.target || *leaving_state.target != *standby) {
-                                m_decisions[previous.group_idx][previous.layer_idx]
+                                decisions[previous.group_idx][previous.layer_idx]
                                     .visits[previous.tool_idx].after.push_back(
                                         HeaterRequest{HeaterKind::Tool, previous.tool, *standby, false});
                                 apply_tracked_request(leaving_state, *standby, false);
@@ -844,7 +823,7 @@ void LayerTemperature::setup_impl(const plugin_run_context *run_ctx, const uint3
                 // Synthetic roots and non-regional roots stay untouched because settings_context needs a region.
                 for (uint32_t extrusion_idx = 0;
                      extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
-                    PrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
+                    const ConstPrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
                     if (!extrusion.region_island().valid() ||
                         ProcessParameterHelpers::is_regionless_synthetic(plan, extrusion))
                         continue;
@@ -866,49 +845,30 @@ void LayerTemperature::setup_impl(const plugin_run_context *run_ctx, const uint3
             }
         }
     }
-    m_setup_valid = true;
+    return session;
 }
 
-// Add one progress unit for a valid cached layer run without mutating another layer's decisions.
-void LayerTemperature::setup_run_impl(const plugin_run_context *run_ctx) const
+void LayerTemperature::edit_group(PluginCall call, LayerEditGroup group, TemperatureSession &session,
+                                   storage_handle *scratch) const
 {
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx != nullptr && ctx->layer_group != nullptr)
-        progress().add_max(1);
-}
-
-// Materialize only the cached requests for the current layer into owned event trees and roots; invalid indices or append failures propagate.
-void LayerTemperature::run_impl(const plugin_run_context *run_ctx) const
-{
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr || run_ctx->plugin_storage == nullptr)
-        return;
-    if (ctx->group_idx >= m_decisions.size() ||
-        ctx->layer_group_idx >= m_decisions[ctx->group_idx].size())
-        throw std::runtime_error("Temperature run references an unknown layer.");
-
-    PrintingLayerGroup layer(ctx->layer_group);
-    const LayerTemperatureDecision &decision = m_decisions[ctx->group_idx][ctx->layer_group_idx];
+    PrintingLayerGroup layer = group.layer;
+    const LayerTemperatureDecision &decision = std::as_const(session.decisions)[group.group_idx][group.layer_group_idx];
     for (const HeaterRequest &request : decision.before)
-        append_heater_event(run_ctx->plugin_storage, layer.events(), request, true);
+        append_heater_event(scratch, layer.events(), request, true);
     for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
         PrintingToolGroup tool_group = layer.tool_group(tool_idx);
         const VisitTemperatureDecision &visit = decision.visits.at(tool_idx);
         for (const HeaterRequest &request : visit.after)
-            append_heater_event(run_ctx->plugin_storage, tool_group.events(), request, false);
+            append_heater_event(scratch, tool_group.events(), request, false);
         for (const HeaterRequest &request : visit.before)
-            append_heater_event(run_ctx->plugin_storage, tool_group.events(), request, true);
+            append_heater_event(scratch, tool_group.events(), request, true);
         for (const std::pair<uint32_t, int16_t> &root : visit.roots) {
             // Attach a non-waiting active-tool request to the existing root; the plan keeps root ownership.
             tool_group.extrusion(root.first).mutable_root().get_or_add(EPropertyHeater::key).set_tool(
                 root.second, EXTRUDER_ID_UNKNOWN, false);
         }
     }
-    progress().increment();
+    call.progress(++session.finished, session.total, "Resolving extrusion temperatures");
 }
 
 } // namespace

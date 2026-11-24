@@ -9,7 +9,6 @@
 #include <catch2/catch.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <memory>
 #include <optional>
@@ -44,6 +43,7 @@
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/ExtrusionScopeHelpers.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Plugins/PrintingPlan/PrintingExtrusionScopeProperty.h"
 #include "libslic3r/Steps/StepLayerExtrusionEdition.hpp"
 
@@ -318,32 +318,27 @@ void run_pipeline(Print &print)
     run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, UNRETRACT_PLUGIN});
 }
 
-/* Invoke one layer-edit plugin directly, without the step progress accounting. */
+/* Run one pipeline session on the single-layer plan; a provider failure throws. */
 void run_single_plugin(Print &print, const char *plugin_id)
 {
     Orchestrator &host = Orchestrator::instance();
     Plugin *plugin = host.get_plugin(plugin_id);
     REQUIRE(plugin != nullptr);
-    host.reset_plugin_cancel();
-    plugin_host_context context =
-        host.prepare_plugin_host_context(STEP_LAYER_EXTRUSION_EDIT, plugin, &print);
-    std::atomic_bool error{false};
-    context.execution_error = &error;
-    plugin_run_context run =
-        host.prepare_plugin_run_context(STEP_LAYER_EXTRUSION_EDIT, plugin, &context);
+    PrintingPlan &plan = print.mutable_printing_plan();
+    REQUIRE(plan.groups.size() == 1);
+    REQUIRE(plan.groups.front().layers.size() == 1);
     run_ctx_layer_extrusion_edition payload = {};
     payload.print = reinterpret_cast<const print_handle *>(&print);
-    payload.plan = reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan());
-    payload.group = reinterpret_cast<printing_group_handle *>(
-        &print.mutable_printing_plan().groups.front());
-    payload.layer_group = reinterpret_cast<printing_layer_group_handle *>(
-        &print.mutable_printing_plan().groups.front().layers.front());
-    run.data = &payload;
-    plugin->setup(run, 1);
-    plugin->setup_run(run);
-    plugin->run(run);
-    REQUIRE_FALSE(error.load());
-    REQUIRE_FALSE(host.is_plugin_cancelled());
+    payload.plan = reinterpret_cast<printing_plan_handle *>(&plan);
+    payload.group = reinterpret_cast<printing_group_handle *>(&plan.groups.front());
+    payload.layer_group = reinterpret_cast<printing_layer_group_handle *>(&plan.groups.front().layers.front());
+    slic3r_api::LayerExtrusionEdit::LayerEditPayload batch{1, &payload};
+    const Test::Plugins::ScopedPrintRun scope(host, print);
+    host.reset_plugin_cancel(&print);
+    const uint64_t before = plugin->get_run_count();
+    Test::Plugins::run_pipeline_plugin(host, print, STEP_LAYER_EXTRUSION_EDIT, *plugin, &batch);
+    REQUIRE_FALSE(host.is_plugin_cancelled(&print));
+    CHECK(plugin->get_run_count() == before + 1);
 }
 
 /* Return the E word of one G1 movement line, or nullopt. */
@@ -384,6 +379,7 @@ TEST_CASE("Tool-change unretraction wipe registers after retraction",
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Plugin *plugin = Orchestrator::instance().get_plugin(UNRETRACT_PLUGIN);
     REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->pipeline_interface() != nullptr);
     CHECK(Orchestrator::instance().is_plugin_active(UNRETRACT_PLUGIN));
     CHECK(plugin->get_step() == STEP_LAYER_EXTRUSION_EDIT);
     CHECK(plugin->get_priority() == -70);

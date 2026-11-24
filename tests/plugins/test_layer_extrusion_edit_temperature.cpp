@@ -16,6 +16,7 @@
 #include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/host/ApiHostUtils.hpp"
 #include "libslic3r/Api/internal/LayerAccess.hpp"
 #include "libslic3r/Api/plugin/cpp/TemperatureTargets.hpp"
@@ -187,12 +188,17 @@ void run_temperature_plugins(Print &print)
     Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, orchestrator, print);
 }
 
-// Run only the temperature layer provider while preserving the orchestrator's active set; fake tower roots use this because the real wipe-tower producer did not create them.
+// Run one layer-temperature session for the plan's fake tower roots; restore the active set afterward.
 void run_temperature_layer_plugin_only(Print &print)
 {
     ScopedActivePlugins active({"layer_extrusion_edit.temperature.default"});
     Orchestrator &orchestrator = Orchestrator::instance();
+    const Plugin *provider = orchestrator.get_plugin("layer_extrusion_edit.temperature.default");
+    REQUIRE(provider != nullptr);
+    REQUIRE(provider->pipeline_interface() != nullptr);
+    const uint64_t before = provider->get_run_count();
     Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, orchestrator, print);
+    CHECK(provider->get_run_count() == before + 1);
 }
 
 // Run both temperature steps with only startup temperature disabled, restoring its original activation even when a step throws.

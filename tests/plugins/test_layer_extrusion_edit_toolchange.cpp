@@ -52,6 +52,7 @@ TEST_CASE("CreateToolChange registers before compact transition scopes",
     Orchestrator &orchestrator = Orchestrator::instance();
     Plugin *plugin = orchestrator.get_plugin(TOOLCHANGE_PLUGIN);
     REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->pipeline_interface() != nullptr);
     CHECK(plugin->get_priority() == -110);
     CHECK(plugin->get_exclusive_group() ==
           "layer_extrusion_edit.toolchange");
@@ -88,7 +89,11 @@ TEST_CASE("CreateToolChange follows the complete ordered tool chronology",
     plan.groups.back().layers.back().tool_groups.emplace_back();
     plan.groups.back().layers.back().tool_groups.back().extruder_id = 1;
 
+    const Plugin *provider = Orchestrator::instance().get_plugin(TOOLCHANGE_PLUGIN);
+    REQUIRE(provider != nullptr);
+    const uint64_t before = provider->get_run_count();
     run_layer_plugins(print, {TOOLCHANGE_PLUGIN});
+    CHECK(provider->get_run_count() == before + 1);
 
     const PrintingLayerGroup &first_layer = plan.groups[0].layers[0];
     const PrintingLayerGroup &second_layer = plan.groups[0].layers[1];
