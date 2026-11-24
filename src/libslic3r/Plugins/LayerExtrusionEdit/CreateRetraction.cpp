@@ -272,16 +272,6 @@ void write_incoming_retraction(const ScopeEntity &target,
                                const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
                                PluginCall run_ctx);
 
-/* Count marked roots for progress without retaining their handles. */
-uint64_t scope_count(const ConstPrintingLayerGroup &layer,
-                     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-                     PluginCall run_ctx);
-
-/* Count a marked root once without visiting its descendants. */
-uint64_t scope_count(const ExtrusionEntity &entity,
-                     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-                     PluginCall run_ctx);
-
 // Append an end-of-print Retract event to the plan's trailing events. Append
 // nothing for null storage or a non-positive target. Throw if insertion fails
 // or if the token signals a stop with PluginCancelled.
@@ -723,35 +713,6 @@ void write_incoming_retraction(
         decision.restart_extra, decision.toolchange_retraction);
 }
 
-uint64_t scope_count(
-    const ConstPrintingLayerGroup &layer,
-    const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    PluginCall run_ctx)
-{
-    throw_if_cancelled(run_ctx);
-    uint64_t count = 0;
-    for (uint32_t t = 0; t < layer.tool_group_count(); ++t) {
-        const ConstPrintingToolGroup tool = layer.tool_group(t);
-        for (uint32_t e = 0; e < tool.extrusion_count(); ++e)
-            count += scope_count(tool.extrusion(e).root(), key, run_ctx);
-    }
-    throw_if_cancelled(run_ctx);
-    return count;
-}
-
-uint64_t scope_count(const ExtrusionEntity &entity,
-                     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-                     PluginCall run_ctx)
-{
-    throw_if_cancelled(run_ctx);
-    if (entity.get(key) != nullptr)
-        return 1;
-    uint64_t count = 0;
-    for (uint32_t child = 0; child < entity.child_count(); ++child)
-        count += scope_count(entity.child(child), key, run_ctx);
-    return count;
-}
-
 void append_terminal_retraction(storage_handle *storage,
                                 PrintingPlan &plan,
                                 const double target,
@@ -890,12 +851,16 @@ void CreateRetraction::prepare_group(PluginCall run_ctx, LayerEditGroup group, R
     const Config print_config = group.print.config();
     LayerBoundarySummary summary;
     summary.prepared = true;
+    uint64_t scope_count = 0;
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,
         retraction_state_definition(),
-        [this, &summary, &print_config, &plan, run_ctx](
+        [this, &summary, &scope_count, &print_config, &plan, run_ctx](
             ScopeEntity *previous, ScopeEntity *next) {
             throw_if_cancelled(run_ctx);
+            // Each incoming visit is one unit; the outgoing-only visit adds none.
+            if (next != nullptr)
+                ++scope_count;
             if (previous == nullptr && next != nullptr) {
                 summary.first = boundary_state(
                     *next, print_config, plan, m_scope_property, true, false, CancellationToken(run_ctx));
@@ -916,7 +881,7 @@ void CreateRetraction::prepare_group(PluginCall run_ctx, LayerEditGroup group, R
     traversal.process(layer);
     throw_if_cancelled(run_ctx);
     session.layers[group.index] = summary;
-    session.total.fetch_add(scope_count(layer, m_scope_property, run_ctx), std::memory_order_relaxed);
+    session.total.fetch_add(scope_count, std::memory_order_relaxed);
 }
 
 void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, RetractionSession &session,

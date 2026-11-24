@@ -4,6 +4,7 @@
 #include <initializer_list>
 #include <memory>
 #include <vector>
+#include <tbb/task_arena.h>
 
 #include "plugin_test_helpers.hpp"
 #include "test_data.hpp"
@@ -49,6 +50,7 @@ constexpr const char *ENTRY_STATE_PLUGIN = "layer_extrusion_edit.entry_state.def
 constexpr const char *TRANSITION_SCOPE_PLUGIN =
     "layer_extrusion_edit.transition_scope.default";
 constexpr const char *TRAVEL_PLUGIN = "layer_extrusion_edit.travel.default";
+constexpr const char *RETRACTION_PLUGIN = "layer_extrusion_edit.retraction.default";
 constexpr const char *AVOID_CROSSING_TRAVEL_PLUGIN =
     "layer_extrusion_edit.travel.avoid_crossing_perimeters";
 
@@ -407,6 +409,41 @@ TEST_CASE("Avoid-crossing travel routes around a hole between enabled endpoints"
     CHECK(travel.polyline_ref().size() > 2);
     CHECK(travel.first_point() == source);
     CHECK(travel.last_point() == target);
+}
+
+// Both providers count destination scopes, not the outgoing-only visits.
+TEST_CASE("Travel and retraction complete progress on both layers",
+          "[plugins][layer-extrusion-edit][travel][retraction][progress]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    PrintingGroup &group = print.mutable_printing_plan().groups.emplace_back();
+    for (int i = 0; i < 2; ++i) {
+        PrintingLayerGroup &layer = group.layers.emplace_back();
+        layer.print_z = scale_i(0.2 * (i + 1));
+        PrintingToolGroup &tool = layer.tool_groups.emplace_back();
+        tool.extruder_id = 0;
+        append_extrusion(tool, make_path(Point(scale_i(2. * i), 0), Point(scale_i(2. * i + 1.), 0)));
+    }
+
+    std::vector<int> travel, retraction;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text == "Connecting ordered extrusion paths")
+            travel.push_back(status.percent);
+        if (status.main_text == "Creating retractions")
+            retraction.push_back(status.percent);
+    });
+    // Use one worker so 100% cannot overtake the 50% notification.
+    tbb::task_arena arena(1);
+    arena.execute([&] {
+        run_layer_edit_plugins(print, {TRANSITION_SCOPE_PLUGIN, ENTRY_STATE_PLUGIN, TRAVEL_PLUGIN, RETRACTION_PLUGIN});
+    });
+    print.set_status_callback(nullptr);
+
+    CHECK(travel_count(print) == 1);
+    const std::vector<int> expected{50, 100};
+    CHECK(travel == expected);
+    CHECK(retraction == expected);
 }
 
 TEST_CASE("Straight travels connect trees tools layers and printing groups",
