@@ -145,8 +145,18 @@ void check_wipe_gaps(Print &print, const LayerRegionIsland *region, uint32_t cat
             tool.extrusions.push_back(std::move(extrusion));
         }
     }
+    Orchestrator &host = Orchestrator::instance();
+    const Plugin *wipe = host.get_plugin(WIPE_PLUGIN);
+    const Plugin *crossing = host.get_plugin(CROSSING_WIPE_PLUGIN);
+    REQUIRE(wipe != nullptr);
+    REQUIRE(crossing != nullptr);
+    const uint64_t wipe_runs = wipe->get_run_count();
+    const uint64_t crossing_runs = crossing->get_run_count();
     run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, WIPE_PLUGIN,
         ENTRY_STATE_PLUGIN, TRAVEL_PLUGIN, CROSSING_WIPE_PLUGIN});
+    REQUIRE(crossing->pipeline_interface() != nullptr);
+    CHECK(wipe->get_run_count() == wipe_runs + 1);
+    CHECK(crossing->get_run_count() == crossing_runs + 1);
     for (size_t idx = 0; idx < gaps.size(); ++idx) {
         CAPTURE(idx, extruder, nozzle);
         CHECK(find_role(entity_view(*tool.extrusions[2 * idx].root), RAW_EXTRUSION_ROLE_WIPE).valid() == expected[idx]);
@@ -375,6 +385,9 @@ TEST_CASE("CreateRetractionWipe is registered after retraction",
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     Plugin *plugin = Orchestrator::instance().get_plugin(WIPE_PLUGIN);
     REQUIRE(plugin != nullptr);
+    // Validate the table without depending on activation by an earlier test.
+    REQUIRE(plugin->validate_execution_interface() == nullptr);
+    REQUIRE(plugin->pipeline_interface() != nullptr);
     CHECK(plugin->get_priority() == -80);
     CHECK(plugin->get_exclusive_group() == "layer_extrusion_edit.wipe");
     REQUIRE(plugin->get_dependencies().size() == 1);

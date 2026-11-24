@@ -13,8 +13,10 @@ firmware-neutral E-axis requests to the existing ordered phases. Local scope
 pairs use their owner views directly. Only layer-edge values are copied into a
 small scalar cache so parallel workers never inspect or mutate another layer.
 
-    CreateRetraction::setup_run_impl() / run_impl()
-        `-- boundary_state() [summarize the first or last side of a scope]
+    CreateRetraction::prepare() [allocate session summaries in batch order]
+    CreateRetraction::prepare_groups() [join the scans before editing]
+        `-- prepare_group() -> boundary_state() [copy the first and last scope facts]
+    CreateRetraction::edit_group() [use the joined neighbour summaries and edit local phases]
     CreateTerminalRetraction::pipeline_setup() [allocate an empty session]
     CreateTerminalRetraction::pipeline_run()
         |-- boundary_state() [read the final scope]
@@ -28,6 +30,7 @@ small scalar cache so parallel workers never inspect or mutate another layer.
 #include "CreateRetraction.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <iterator>
@@ -37,6 +40,7 @@ small scalar cache so parallel workers never inspect or mutate another layer.
 #include <vector>
 
 #include "ExtrusionScopeHelpers.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_extrusion_edit.h"
@@ -138,7 +142,7 @@ struct BoundaryState
     double normal_retract_target = 0.0;
 };
 
-/* Immutable values published by one setup_run worker. */
+/* Immutable values published by one preparation task. */
 struct LayerBoundarySummary
 {
     bool prepared = false;
@@ -146,6 +150,14 @@ struct LayerBoundarySummary
     BoundaryState last;
     bool first_incoming_toolchange = false;
     bool last_outgoing_toolchange = false;
+};
+
+// Joined boundary summaries and scope progress for one execution.
+struct RetractionSession
+{
+    std::vector<LayerBoundarySummary> layers;
+    std::atomic_uint64_t total{0};
+    std::atomic_uint64_t finished{0};
 };
 
 /* Complete process decision calculated identically from either layer side. */
@@ -172,17 +184,17 @@ ExtrusionPropertyStateDefinition retraction_state_definition();
 
 /* Find the first content leaf without borrowing later siblings' role. */
 bool find_first_geometric_role(
-    MutableExtrusionEntity entity,
+    const ExtrusionEntity &entity,
     std::optional<raw_extrusion_role> inherited_role,
     std::optional<raw_extrusion_role> &result,
     bool entity_already_resolved,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx);
 
 /* Resolve the first role from printable content, never from technical phases. */
 std::optional<raw_extrusion_role> first_content_role(
     const ScopeEntity &target,
     const ExtrusionScope::OrderedExtrusionScope &scope,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx);
 
 // Copy the first geometric endpoint and return whether one was found, optionally starting with the entity's state already resolved.
 // Deposits have no interior probe.
@@ -214,7 +226,7 @@ GeometricEndpoint scope_endpoint(const ScopeEntity &scope,
 // Throw for unresolved ordinary geometry or PluginCancelled
 // when the token signals a stop.
 double normal_retract_target(const Config &print_config,
-                             const PrintingPlan &plan,
+                             const ConstPrintingPlan &plan,
                              const ScopeEntity &source,
                              const GeometricEndpoint &endpoint,
                              CancellationToken cancel);
@@ -223,7 +235,7 @@ double normal_retract_target(const Config &print_config,
 // its retraction target. Propagate lookup failures and PluginCancelled from the token.
 BoundaryState boundary_state(const ScopeEntity &scope,
                              const Config &print_config,
-                             const PrintingPlan &plan,
+                             const ConstPrintingPlan &plan,
                              const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
                              bool first,
                              bool resolve_normal_target,
@@ -252,18 +264,23 @@ void set_event_attributes(MutableExtrusionEntity event,
 void write_outgoing_retraction(const ScopeEntity &source,
                                const RetractionDecision &decision,
                                const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-                               const plugin_run_context *run_ctx);
+                               PluginCall run_ctx);
 
 /* Append the target-owned Unretract request after tool-group selection events. */
 void write_incoming_retraction(const ScopeEntity &target,
                                const RetractionDecision &decision,
                                const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-                               const plugin_run_context *run_ctx);
+                               PluginCall run_ctx);
 
 /* Count marked roots for progress without retaining their handles. */
-uint32_t scope_count(PrintingLayerGroup &layer,
+uint64_t scope_count(const ConstPrintingLayerGroup &layer,
                      const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-                     const plugin_run_context *run_ctx);
+                     PluginCall run_ctx);
+
+/* Count a marked root once without visiting its descendants. */
+uint64_t scope_count(const ExtrusionEntity &entity,
+                     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
+                     PluginCall run_ctx);
 
 // Append an end-of-print Retract event to the plan's trailing events. Append
 // nothing for null storage or a non-positive target. Throw if insertion fails
@@ -274,7 +291,7 @@ void append_terminal_retraction(storage_handle *storage,
                                 CancellationToken cancel);
 
 /* Parallel provider that writes retraction operations around scope pairs. */
-class CreateRetraction final : public PluginBase
+class CreateRetraction final : public LayerExtrusionEditPlugin<RetractionSession>
 {
 public:
     static CreateRetraction &instance(orchestrator_handle *orchestrator);
@@ -285,33 +302,30 @@ private:
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
-    slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *) const override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_impl(const plugin_run_context *run_ctx,
-                    uint32_t run_count) const override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Allocate the session's summary slots in batch order.
+    std::unique_ptr<RetractionSession> prepare(PluginCall, const LayerEditBatch &batch) const override;
+    // Join the boundary scans and scope counts before editing.
+    void prepare_groups(PluginCall call, const LayerEditBatch &batch, RetractionSession &session) const override;
+    // Copy the current layer's boundary values into its exclusive slot.
+    void prepare_group(PluginCall run_ctx, LayerEditGroup group, RetractionSession &session) const;
 
-    /* Convert final group/layer indexes into the scalar summary array. */
-    size_t flat_layer_index(uint32_t group_idx, uint32_t layer_idx) const;
+    // Insert retractions and unretractions in the current layer only, using joined neighbour summaries.
+    void edit_group(PluginCall run_ctx, LayerEditGroup group, RetractionSession &session, storage_handle *) const override;
 
     /* Find the nearest preceding non-empty prepared layer. */
     const LayerBoundarySummary *previous_nonempty_layer(
-        size_t flat_idx, const plugin_run_context *run_ctx) const;
+        const RetractionSession &session, size_t flat_idx, PluginCall run_ctx) const;
 
     /* Find the nearest following non-empty prepared layer. */
     const LayerBoundarySummary *next_nonempty_layer(
-        size_t flat_idx, const plugin_run_context *run_ctx) const;
+        const RetractionSession &session, size_t flat_idx, PluginCall run_ctx) const;
 
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
-    mutable bool m_setup_valid = false;
-    mutable std::vector<std::vector<size_t>> m_flat_indices;
-    mutable std::vector<LayerBoundarySummary> m_layers;
 };
 
 /* Sequential provider that owns the explicit end-of-print boundary. */
@@ -380,11 +394,11 @@ ExtrusionPropertyStateDefinition retraction_state_definition()
 
 // Resolve the first segmented or deposit leaf's role through borrowed children; cancellation throws, and an absent role remains absent without tree mutation.
 bool find_first_geometric_role(
-    MutableExtrusionEntity entity,
+    const ExtrusionEntity &entity,
     const std::optional<raw_extrusion_role> inherited_role,
     std::optional<raw_extrusion_role> &result,
     const bool entity_already_resolved,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     std::optional<raw_extrusion_role> role = inherited_role;
@@ -405,7 +419,7 @@ bool find_first_geometric_role(
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
         throw_if_cancelled(run_ctx);
         if (find_first_geometric_role(
-                entity.child_mutable(child_idx), role, result, false, run_ctx))
+                entity.child(child_idx), role, result, false, run_ctx))
             return true;
     }
     return false;
@@ -414,7 +428,7 @@ bool find_first_geometric_role(
 std::optional<raw_extrusion_role> first_content_role(
     const ScopeEntity &target,
     const ExtrusionScope::OrderedExtrusionScope &scope,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const EPropertyAttributes *inherited_attributes =
@@ -422,7 +436,7 @@ std::optional<raw_extrusion_role> first_content_role(
     const std::optional<raw_extrusion_role> inherited_role = inherited_attributes ?
         std::optional<raw_extrusion_role>(raw_extrusion_role(
             inherited_attributes->extrusion_role())) : std::nullopt;
-    MutableExtrusionEntity content = scope.content();
+    const ExtrusionEntity content = scope.content().readonly();
     std::optional<raw_extrusion_role> result;
     if (!find_first_geometric_role(
             content, inherited_role, result,
@@ -523,7 +537,7 @@ GeometricEndpoint scope_endpoint(
 }
 
 double normal_retract_target(const Config &print_config,
-                             const PrintingPlan &plan,
+                             const ConstPrintingPlan &plan,
                              const ScopeEntity &source,
                              const GeometricEndpoint &endpoint,
                              CancellationToken cancel)
@@ -567,7 +581,7 @@ double normal_retract_target(const Config &print_config,
 BoundaryState boundary_state(
     const ScopeEntity &scope,
     const Config &print_config,
-    const PrintingPlan &plan,
+    const ConstPrintingPlan &plan,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
     const bool first,
     const bool resolve_normal_target,
@@ -671,7 +685,7 @@ void write_outgoing_retraction(
     const ScopeEntity &source,
     const RetractionDecision &decision,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (!decision.requested || decision.target <= 0.0)
@@ -690,7 +704,7 @@ void write_incoming_retraction(
     const ScopeEntity &target,
     const RetractionDecision &decision,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (!decision.requested || decision.target <= 0.0)
@@ -709,24 +723,32 @@ void write_incoming_retraction(
         decision.restart_extra, decision.toolchange_retraction);
 }
 
-uint32_t scope_count(
-    PrintingLayerGroup &layer,
+uint64_t scope_count(
+    const ConstPrintingLayerGroup &layer,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
-    uint32_t count = 0;
-    PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
-        key,
-        [&count, run_ctx](ScopeEntity *, ScopeEntity *next) {
-            throw_if_cancelled(run_ctx);
-            if (next != nullptr)
-                ++count;
-        },
-        MatchingEntityDescendants::Skip);
+    uint64_t count = 0;
+    for (uint32_t t = 0; t < layer.tool_group_count(); ++t) {
+        const ConstPrintingToolGroup tool = layer.tool_group(t);
+        for (uint32_t e = 0; e < tool.extrusion_count(); ++e)
+            count += scope_count(tool.extrusion(e).root(), key, run_ctx);
+    }
     throw_if_cancelled(run_ctx);
-    traversal.process(layer);
+    return count;
+}
+
+uint64_t scope_count(const ExtrusionEntity &entity,
+                     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
+                     PluginCall run_ctx)
+{
     throw_if_cancelled(run_ctx);
+    if (entity.get(key) != nullptr)
+        return 1;
+    uint64_t count = 0;
+    for (uint32_t child = 0; child < entity.child_count(); ++child)
+        count += scope_count(entity.child(child), key, run_ctx);
     return count;
 }
 
@@ -756,7 +778,7 @@ CreateRetraction &CreateRetraction::instance(orchestrator_handle *orchestrator)
 }
 
 CreateRetraction::CreateRetraction(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator),
+    LayerExtrusionEditPlugin(orchestrator),
     m_scope_property(printing_extrusion_scope_property_key(orchestrator))
 {}
 
@@ -778,11 +800,6 @@ const char *CreateRetraction::description_impl() const noexcept
 const char *CreateRetraction::exclusive_group_impl() const noexcept
 {
     return "layer_extrusion_edit.retraction";
-}
-
-slicing_step_t CreateRetraction::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
 }
 
 const char *const *CreateRetraction::dependencies_impl() const noexcept
@@ -824,56 +841,26 @@ void CreateRetraction::inilialize_impl(storage_handle *) const
     initialize_create_retraction_settings(m_orchestrator);
 }
 
-const char *CreateRetraction::progress_message_format_impl() const noexcept
+std::unique_ptr<RetractionSession> CreateRetraction::prepare(PluginCall, const LayerEditBatch &batch) const
 {
-    return "Creating retractions: %u / %u scopes";
+    std::unique_ptr<RetractionSession> session = std::make_unique<RetractionSession>();
+    session->layers.resize(batch.size());
+    return session;
 }
 
-void CreateRetraction::setup_impl(const plugin_run_context *run_ctx,
-                                  const uint32_t run_count) const
+void CreateRetraction::prepare_groups(PluginCall call, const LayerEditBatch &batch, RetractionSession &session) const
 {
-    throw_if_cancelled(run_ctx);
-    m_setup_valid = false;
-    m_flat_indices.clear();
-    m_layers.clear();
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->plan == nullptr)
-        return;
-
-    PrintingPlan plan(ctx->plan);
-    size_t flat_idx = 0;
-    m_flat_indices.resize(plan.group_count());
-    for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        throw_if_cancelled(run_ctx);
-        const PrintingGroup group = plan.group(group_idx);
-        m_flat_indices[group_idx].resize(group.layer_group_count());
-        for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
-            throw_if_cancelled(run_ctx);
-            m_flat_indices[group_idx][layer_idx] = flat_idx++;
-        }
-    }
-    if (flat_idx != run_count)
-        throw std::runtime_error("Retraction run count does not match PrintingPlan layers.");
-    m_layers.resize(flat_idx);
-    m_setup_valid = true;
-}
-
-size_t CreateRetraction::flat_layer_index(
-    const uint32_t group_idx, const uint32_t layer_idx) const
-{
-    if (!m_setup_valid || group_idx >= m_flat_indices.size() ||
-        layer_idx >= m_flat_indices[group_idx].size())
-        throw std::out_of_range("CreateRetraction received an invalid layer index.");
-    return m_flat_indices[group_idx][layer_idx];
+    for_each_group(call, batch, [&](PluginCall worker, LayerEditGroup group, storage_handle *) {
+        prepare_group(worker, group, session);
+    });
 }
 
 const LayerBoundarySummary *CreateRetraction::previous_nonempty_layer(
-    const size_t flat_idx, const plugin_run_context *run_ctx) const
+    const RetractionSession &session, const size_t flat_idx, PluginCall run_ctx) const
 {
     for (size_t idx = flat_idx; idx > 0; --idx) {
         throw_if_cancelled(run_ctx);
-        const LayerBoundarySummary &summary = m_layers[idx - 1];
+        const LayerBoundarySummary &summary = session.layers[idx - 1];
         if (!summary.prepared)
             throw std::runtime_error("A retraction summary was read before the host barrier.");
         if (summary.first.valid)
@@ -883,11 +870,11 @@ const LayerBoundarySummary *CreateRetraction::previous_nonempty_layer(
 }
 
 const LayerBoundarySummary *CreateRetraction::next_nonempty_layer(
-    const size_t flat_idx, const plugin_run_context *run_ctx) const
+    const RetractionSession &session, const size_t flat_idx, PluginCall run_ctx) const
 {
-    for (size_t idx = flat_idx + 1; idx < m_layers.size(); ++idx) {
+    for (size_t idx = flat_idx + 1; idx < session.layers.size(); ++idx) {
         throw_if_cancelled(run_ctx);
-        const LayerBoundarySummary &summary = m_layers[idx];
+        const LayerBoundarySummary &summary = session.layers[idx];
         if (!summary.prepared)
             throw std::runtime_error("A retraction summary was read before the host barrier.");
         if (summary.first.valid)
@@ -896,20 +883,11 @@ const LayerBoundarySummary *CreateRetraction::next_nonempty_layer(
     return nullptr;
 }
 
-void CreateRetraction::setup_run_impl(const plugin_run_context *run_ctx) const
+void CreateRetraction::prepare_group(PluginCall run_ctx, LayerEditGroup group, RetractionSession &session) const
 {
-    throw_if_cancelled(run_ctx);
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr || ctx->print == nullptr ||
-        ctx->plan == nullptr)
-        return;
-
-    PrintingPlan plan(ctx->plan);
-    PrintingLayerGroup layer(ctx->layer_group);
-    const Config print_config = Print(ctx->print).config();
+    const ConstPrintingPlan &plan = group.plan;
+    PrintingLayerGroup &layer = group.layer;
+    const Config print_config = group.print.config();
     LayerBoundarySummary summary;
     summary.prepared = true;
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
@@ -937,34 +915,28 @@ void CreateRetraction::setup_run_impl(const plugin_run_context *run_ctx) const
     throw_if_cancelled(run_ctx);
     traversal.process(layer);
     throw_if_cancelled(run_ctx);
-    m_layers[flat_layer_index(ctx->group_idx, ctx->layer_group_idx)] = summary;
-    progress().add_max(scope_count(layer, m_scope_property, run_ctx));
+    session.layers[group.index] = summary;
+    session.total.fetch_add(scope_count(layer, m_scope_property, run_ctx), std::memory_order_relaxed);
 }
 
-void CreateRetraction::run_impl(const plugin_run_context *run_ctx) const
+void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, RetractionSession &session,
+                                  storage_handle *) const
 {
-    throw_if_cancelled(run_ctx);
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr || ctx->print == nullptr ||
-        ctx->plan == nullptr)
-        return;
-
-    const size_t flat_idx = flat_layer_index(ctx->group_idx, ctx->layer_group_idx);
-    if (!m_layers[flat_idx].prepared)
+    if (!session.layers[group.index].prepared)
         throw std::runtime_error("A retraction layer has no prepared summary.");
-    const LayerBoundarySummary *preceding = previous_nonempty_layer(flat_idx, run_ctx);
-    const LayerBoundarySummary *following = next_nonempty_layer(flat_idx, run_ctx);
-    PrintingLayerGroup layer(ctx->layer_group);
-    PrintingPlan plan(ctx->plan);
-    const Config print_config = Print(ctx->print).config();
+    const LayerBoundarySummary *preceding = previous_nonempty_layer(session, group.index, run_ctx);
+    const LayerBoundarySummary *following = next_nonempty_layer(session, group.index, run_ctx);
+    const ConstPrintingPlan &plan = group.plan;
+    const Config print_config = group.print.config();
+    const auto complete_scope = [&session, run_ctx]() {
+        const uint64_t done = session.finished.fetch_add(1, std::memory_order_relaxed) + 1;
+        run_ctx.progress(double(done) / double(session.total.load(std::memory_order_relaxed)), "Creating retractions");
+    };
 
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,
         retraction_state_definition(),
-        [this, &print_config, &plan, &progress = progress(), preceding, following, run_ctx]
+        [this, &print_config, &plan, &complete_scope, preceding, following, run_ctx]
         (ScopeEntity *previous, ScopeEntity *next) {
             throw_if_cancelled(run_ctx);
             if (previous == nullptr && next != nullptr) {
@@ -982,7 +954,7 @@ void CreateRetraction::run_impl(const plugin_run_context *run_ctx) const
                         incoming_toolchange);
                     write_incoming_retraction(*next, decision, m_scope_property, run_ctx);
                 }
-                progress.increment();
+                complete_scope();
                 return;
             }
 
@@ -1007,7 +979,7 @@ void CreateRetraction::run_impl(const plugin_run_context *run_ctx) const
                     write_outgoing_retraction(*previous, decision, m_scope_property, run_ctx);
                     write_incoming_retraction(*next, decision, m_scope_property, run_ctx);
                 }
-                progress.increment();
+                complete_scope();
                 return;
             }
 
@@ -1028,7 +1000,7 @@ void CreateRetraction::run_impl(const plugin_run_context *run_ctx) const
         },
         MatchingEntityDescendants::Skip);
     throw_if_cancelled(run_ctx);
-    traversal.process(layer);
+    traversal.process(group.layer);
 }
 
 CreateTerminalRetraction &CreateTerminalRetraction::instance(

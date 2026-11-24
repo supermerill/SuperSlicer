@@ -98,6 +98,7 @@ TEST_CASE("CreateRetraction registers both transition providers",
     Plugin *retraction = orchestrator.get_plugin(RETRACTION_PLUGIN);
     Plugin *terminal = orchestrator.get_plugin(TERMINAL_RETRACTION_PLUGIN);
     REQUIRE(retraction != nullptr);
+    REQUIRE(retraction->pipeline_interface() != nullptr);
     REQUIRE(terminal != nullptr);
     CHECK(retraction->get_priority() == -90);
     CHECK(retraction->get_exclusive_group() ==

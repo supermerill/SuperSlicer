@@ -158,6 +158,7 @@ TEST_CASE("CreateRetractionLift registers after travel routing",
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     Plugin *plugin = Orchestrator::instance().get_plugin(LIFT_PLUGIN);
     REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->pipeline_interface() != nullptr);
     CHECK(plugin->get_step() == STEP_LAYER_EXTRUSION_EDIT);
     CHECK(plugin->get_priority() == -40);
     CHECK(plugin->get_exclusive_group() == "layer_extrusion_edit.lift");

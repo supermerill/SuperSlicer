@@ -18,6 +18,7 @@ pass contract and the prerequisites on transition scopes.
 #include "libslic3r/Plugins/Common/SourceLayerIndices.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <iterator>
@@ -31,6 +32,7 @@ pass contract and the prerequisites on transition scopes.
 #include <vector>
 
 #include "ExtrusionScopeHelpers.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "TravelPhaseHelpers.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
@@ -47,9 +49,9 @@ pass contract and the prerequisites on transition scopes.
 Compact-scope retraction-lift implementation
 ============================================
 
-The plugin has two parallel passes. setup_run() applies one progressive lift to
+The plugin has two joined parallel passes. The first applies one progressive lift to
 all outgoing wipe leaves and publishes one scalar description of the layer's final
-scope. After the host barrier, run() streams local scope pairs and shapes each
+scope. After the preparation tasks join, edit_group() streams local scope pairs and shapes each
 target travel. Only the first scope of a layer may consume the preceding
 layer's scalar summary.
 When lift_min is enabled, setup caches region-to-parent-island identities once
@@ -64,11 +66,12 @@ Setup also records the maximum plan-layer Z preceding every layer, including
 auxiliary and tower layers. The first travel from a different group uses that
 maximum plus tool lift as a floor, bypassing ordinary lift filters and ramping.
 
-    setup_run_impl: raise each scope's outgoing wipe and publish its final Z
+    prepare: index source layers, island parents and preceding maximum Z
+    prepare_groups -> prepare_group: raise local outgoing wipes and publish final Z
         prepare_scope_wipe_lift: measure all wipe leaves before computing the ramp
             prepare_wipe_lifts: collect Wipe leaves in execution order
             lift_wipe: insert the ramp start and keep a running maximum of path Z plus ramp across leaves
-    run_impl: shape incoming travel using the preceding scope's final Z
+    edit_group: shape incoming travel using the preceding scope's final Z
 
 Owner views supplied by PrintingEntityPropertyTraversal provide the tool,
 region and object instance. Printable endpoint state is recovered directly
@@ -174,8 +177,18 @@ struct LayerLiftSummary
     SourceLiftState last;
 };
 
+// One execution's source indexes, joined summaries and completed layer count.
+struct LiftSession
+{
+    std::vector<LayerLiftSummary> layers;
+    SourceLayerIndices source_indices;
+    IslandParents island_parents;
+    std::vector<double> previous_max_z;
+    std::atomic_uint32_t finished{0};
+};
+
 /* Built-in provider which materializes progressive wipe and travel Z lift. */
-class CreateRetractionLift final : public PluginBase
+class CreateRetractionLift final : public LayerExtrusionEditPlugin<LiftSession>
 {
 public:
     static CreateRetractionLift &instance(orchestrator_handle *orchestrator);
@@ -186,13 +199,11 @@ private:
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
-    slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *) const override;
-    const char *progress_message_format_impl() const noexcept override;
 
     /*
     Prepare the shared indexing used by the two per-layer passes.
@@ -202,43 +213,28 @@ private:
     Record the preceding maximum plan-layer Z for group-entry clearance.
     Source layers are borrowed and no extrusion tree is inspected or modified.
     */
-    void setup_impl(const plugin_run_context *run_ctx,
-                    uint32_t run_count) const override;
+    std::unique_ptr<LiftSession> prepare(PluginCall run_ctx, const LayerEditBatch &batch) const override;
 
-    /*
-    Perform the first, parallel pass for one PrintingLayerGroup.
-
-    The pass applies progressive wipe lift only to Wipe geometry owned by the
-    current layer, then publishes a scalar description of that layer's final
-    scope. It never reads another layer's summary or extrusion tree. The host
-    completes every setup_run() before invoking any run().
-    */
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
+    // Join all outgoing wipe edits and summaries before shaping incoming travels.
+    void prepare_groups(PluginCall call, const LayerEditBatch &batch, LiftSession &session) const override;
+    // Raise this layer's outgoing wipes, then summarize its final scope for later layers.
+    void prepare_group(PluginCall run_ctx, LayerEditGroup group, LiftSession &session, storage_handle *scratch) const;
 
     /*
     Perform the second, parallel pass for one PrintingLayerGroup.
 
-    After the setup-run barrier, this pass may read immutable summaries from
+    After preparation joins, this pass may read immutable summaries from
     earlier layers. It applies lift to travel slots owned by the current layer,
     using direct scope pairs locally and the preceding summary only for the
     first local scope.
     */
-    void run_impl(const plugin_run_context *run_ctx) const override;
-
-    /* Convert stable group/layer indexes into the summary array. */
-    size_t flat_layer_index(uint32_t group_idx, uint32_t layer_idx) const;
+    void edit_group(PluginCall run_ctx, LayerEditGroup group, LiftSession &session, storage_handle *) const override;
 
     /* Return the final scope summary of the nearest preceding non-empty layer. */
     const SourceLiftState *previous_layer_source(
-        size_t flat_idx, const plugin_run_context *run_ctx) const;
+        const LiftSession &session, size_t flat_idx, PluginCall run_ctx) const;
 
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
-    mutable bool m_setup_valid = false;
-    mutable std::vector<std::vector<size_t>> m_flat_indices;
-    mutable std::vector<LayerLiftSummary> m_layers;
-    mutable SourceLayerIndices m_source_indices;
-    mutable IslandParents m_island_parents;
-    mutable std::vector<double> m_previous_max_z;
 };
 
 /* Add scaled Z values and reject overflow before editing geometry. */
@@ -260,26 +256,26 @@ bool find_last_printable_geometry(MutableExtrusionEntity entity,
                                   const EffectiveState &parent,
                                   SourceEndpoint &endpoint,
                                   bool entity_already_resolved,
-                                  const plugin_run_context *run_ctx);
+                                  PluginCall run_ctx);
 
 /* Find whether a phase contains a semantic Retract request. */
 bool contains_semantic_retract(
     const ExtrusionEntity &entity,
     std::optional<EPropertyAttributes> inherited_attributes,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx);
 
 /* Resolve the final absolute Z reached by any geometry in one phase. */
 std::optional<coord_t> last_geometric_z(MutableExtrusionEntity entity,
                                         coord_t print_z,
                                         const EffectiveState &parent,
-                                        const plugin_run_context *run_ctx);
+                                        PluginCall run_ctx);
 
 /* Resolve the source-region lift override or the extruder fallback. */
 double source_lift(const ScopeEntity &source,
-                   const PrintingPlan &plan,
+                   const ConstPrintingPlan &plan,
                    const SourceEndpoint &endpoint,
                    const Config &print_config,
-                   const plugin_run_context *run_ctx);
+                   PluginCall run_ctx);
 
 // Return the borrowed parent island identity, or null without a source island.
 // Read only the setup cache for parent membership; a missing region maps to no island.
@@ -287,17 +283,17 @@ double source_lift(const ScopeEntity &source,
 // Their printable leaf role identifies them even when the source bucket uses a perimeter role.
 const layer_island_handle *source_island(const ScopeEntity &scope,
     const IslandParents &parents,
-    const PluginPropertyKey<PrintingExtrusionScopeProperty> &key, const plugin_run_context *run_ctx);
+    const PluginPropertyKey<PrintingExtrusionScopeProperty> &key, PluginCall run_ctx);
 
 /* Describe one outgoing scope, retaining only scalar facts and a borrowed island
    identity; sliced layers outlive both passes and the identity is never dereferenced. */
 SourceLiftState describe_source(
     const ScopeEntity &source,
-    const PrintingPlan &plan,
+    const ConstPrintingPlan &plan,
     const Config &print_config,
     const IslandParents &parents,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx);
 
 /* Lift added along a whole travel. It rises linearly from start to top until rise_end,
    stays at top, then falls linearly to zero from fall_start to length. Distances are
@@ -322,11 +318,11 @@ distf_t planar_length_before(const std::vector<TP::TravelLeaf> &leaves, size_t e
    a junction within SCALED_EPSILON is reused. Returns the index of the first leaf after the
    boundary; failed edits throw. */
 size_t split_travel_at(std::vector<TP::TravelLeaf> &leaves, distf_t distance,
-                       const plugin_run_context *run_ctx);
+                       PluginCall run_ctx);
 
 /* Add the profile's lift to every point of the ordered travel leaves; overflow or a failed edit throws. */
 void apply_lift_profile(const std::vector<TP::TravelLeaf> &leaves, const LiftProfile &profile,
-                        const plugin_run_context *run_ctx);
+                        PluginCall run_ctx);
 
 /* Materialize a vertical or ramped lift and update the borrowed leaf list after splits.
    Geometry edits or checked height arithmetic may throw; printable content is unchanged. */
@@ -335,7 +331,7 @@ void lift_travel(std::vector<TP::TravelLeaf> &leaves,
                  coord_t inherited_start_lift,
                  bool ramping,
                  double slope_degrees,
-                 const plugin_run_context *run_ctx);
+                 PluginCall run_ctx);
 
 /* Insert the ramp start without changing leaf properties, then clamp path Z plus ramp to the preceding wipe Z.
    traversed is the shared planar distance in/out and is advanced here; previous carries the last Z across leaves. Failed edits or overflow throw. */
@@ -345,20 +341,20 @@ void lift_wipe(MutableExtrusionEntity entity,
                distf_t total,
                distf_t &traversed,
                std::optional<coord_t> &previous,
-               const plugin_run_context *run_ctx);
+               PluginCall run_ctx, storage_handle *scratch);
 
 /* Append borrowed Wipe leaves in execution order, resolving inherited roles without changing geometry. */
 void prepare_wipe_lifts(MutableExtrusionEntity entity,
                         std::vector<MutableExtrusionEntity> &wipes,
                         std::optional<EPropertyAttributes> inherited_attributes,
-                        const plugin_run_context *run_ctx);
+                        PluginCall run_ctx);
 
 /* Measure the outgoing wipe and apply a capped shared ramp with a running maximum that keeps Z non-decreasing across leaves; invalid settings or failed edits throw. */
 void prepare_scope_wipe_lift(
     const ScopeEntity &scope,
     const Config &print_config,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx, storage_handle *scratch);
 
 /* Collect the continuous Travel leaves of a reserved travel and return its absolute start Z.
    A travel without geometry, discontinuous leaves or a non-Travel role throws. */
@@ -366,7 +362,7 @@ coord_t travel_start_z(
     const ScopeEntity &target,
     const ExtrusionScope::OrderedExtrusionScope &scope,
     std::vector<TP::TravelLeaf> &leaves,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx);
 
 /*
 Apply one source scope's lift policy to the following scope's travel.
@@ -397,7 +393,7 @@ void apply_transition_lift(
     const Config &print_config,
     const IslandParents &parents,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    const plugin_run_context *run_ctx,
+    PluginCall run_ctx,
     std::optional<double> previous_max_z = std::nullopt);
 
 coord_t checked_add_z(const coord_t value, const coord_t offset)
@@ -450,7 +446,7 @@ bool find_last_printable_geometry(
     const EffectiveState &parent,
     SourceEndpoint &endpoint,
     const bool entity_already_resolved,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const EffectiveState state = entity_already_resolved ?
@@ -493,7 +489,7 @@ bool find_last_printable_geometry(
 bool contains_semantic_retract(
     const ExtrusionEntity &entity,
     std::optional<EPropertyAttributes> inherited_attributes,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (const EPropertyAttributes *direct = entity.get(EPropertyAttributes::key))
@@ -517,7 +513,7 @@ std::optional<coord_t> last_geometric_z(
     MutableExtrusionEntity entity,
     const coord_t print_z,
     const EffectiveState &parent,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const EffectiveState state = resolved_state(entity.readonly(), parent);
@@ -539,10 +535,10 @@ std::optional<coord_t> last_geometric_z(
 
 // Resolve borrowed source-region lift settings, falling back to the first region for unmatched deposits; disabled settings use printer lift, and cancellation or unresolved ordinary geometry throws.
 double source_lift(const ScopeEntity &source,
-                   const PrintingPlan &plan,
+                   const ConstPrintingPlan &plan,
                    const SourceEndpoint &endpoint,
                    const Config &print_config,
-                   const plugin_run_context *run_ctx)
+                   PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const extruder_index_t extruder_id = source.tool_group.extruder_id();
@@ -583,7 +579,7 @@ double source_lift(const ScopeEntity &source,
 
 const layer_island_handle *source_island(const ScopeEntity &scope,
     const IslandParents &parents,
-    const PluginPropertyKey<PrintingExtrusionScopeProperty> &key, const plugin_run_context *run_ctx)
+    const PluginPropertyKey<PrintingExtrusionScopeProperty> &key, PluginCall run_ctx)
 {
     const EffectiveState state = traversal_state(scope.effective_properties);
     const ExtrusionScope::OrderedExtrusionScope ordered(scope.entity, key);
@@ -603,11 +599,11 @@ const layer_island_handle *source_island(const ScopeEntity &scope,
 
 SourceLiftState describe_source(
     const ScopeEntity &source,
-    const PrintingPlan &plan,
+    const ConstPrintingPlan &plan,
     const Config &print_config,
     const IslandParents &parents,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const ExtrusionScope::OrderedExtrusionScope scope(source.entity, key);
@@ -685,7 +681,7 @@ distf_t planar_length_before(const std::vector<TP::TravelLeaf> &leaves, const si
 
 size_t split_travel_at(std::vector<TP::TravelLeaf> &leaves,
                        const distf_t distance,
-                       const plugin_run_context *run_ctx)
+                       PluginCall run_ctx)
 {
     distf_t before = 0.0;
     for (size_t leaf_idx = 0; leaf_idx < leaves.size(); ++leaf_idx) {
@@ -718,7 +714,7 @@ size_t split_travel_at(std::vector<TP::TravelLeaf> &leaves,
 
 void apply_lift_profile(const std::vector<TP::TravelLeaf> &leaves,
                         const LiftProfile &profile,
-                        const plugin_run_context *run_ctx)
+                        PluginCall run_ctx)
 {
     distf_t traversed = 0.0;
     for (const TP::TravelLeaf &leaf : leaves) {
@@ -746,7 +742,7 @@ void lift_travel(
     const coord_t inherited_start_lift,
     const bool ramping,
     const double slope_degrees,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if ((lift <= 0 && inherited_start_lift <= 0) || leaves.empty())
@@ -834,7 +830,7 @@ void lift_wipe(MutableExtrusionEntity entity,
                const distf_t total,
                distf_t &traversed,
                std::optional<coord_t> &previous,
-               const plugin_run_context *run_ctx)
+               PluginCall run_ctx, storage_handle *scratch)
 {
     throw_if_cancelled(run_ctx);
     if (lift <= 0 || lift_length <= 0.0 || entity.point_count() < 2)
@@ -843,8 +839,8 @@ void lift_wipe(MutableExtrusionEntity entity,
     if (start - traversed > distf_t(SCALED_EPSILON) &&
         traversed + entity.local_length() - start > distf_t(SCALED_EPSILON)) {
         // Rejoin the split polylines on the same leaf so its retraction target still covers the entire motion.
-        StoredExtrusionEntity before(run_ctx->plugin_storage);
-        StoredExtrusionEntity after(run_ctx->plugin_storage);
+        StoredExtrusionEntity before(scratch);
+        StoredExtrusionEntity after(scratch);
         if (extrusion_polyline_split_at_distance(entity.handle(), start - traversed,
                 before.mutable_handle(), after.mutable_handle()) == 0)
             throw std::runtime_error("Unable to insert the wipe lift ramp start.");
@@ -877,7 +873,7 @@ void prepare_wipe_lifts(
     MutableExtrusionEntity entity,
     std::vector<MutableExtrusionEntity> &wipes,
     std::optional<EPropertyAttributes> inherited_attributes,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (!entity.valid())
@@ -900,7 +896,7 @@ void prepare_scope_wipe_lift(
     const ScopeEntity &scope_entity,
     const Config &print_config,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx, storage_handle *scratch)
 {
     throw_if_cancelled(run_ctx);
     const ExtrusionScope::OrderedExtrusionScope scope(scope_entity.entity, key);
@@ -930,14 +926,14 @@ void prepare_scope_wipe_lift(
     distf_t traversed = 0.0;
     std::optional<coord_t> previous;
     for (MutableExtrusionEntity &wipe : wipes)
-        lift_wipe(wipe, scale_i(lift_mm), lift_length, total, traversed, previous, run_ctx);
+        lift_wipe(wipe, scale_i(lift_mm), lift_length, total, traversed, previous, run_ctx, scratch);
 }
 
 coord_t travel_start_z(
     const ScopeEntity &target,
     const ExtrusionScope::OrderedExtrusionScope &scope,
     std::vector<TP::TravelLeaf> &leaves,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (!TP::collect_travel_leaves(scope.travel(),
@@ -962,7 +958,7 @@ void apply_transition_lift(
     const Config &print_config,
     const IslandParents &parents,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
-    const plugin_run_context *run_ctx,
+    PluginCall run_ctx,
     const std::optional<double> previous_max_z)
 {
     throw_if_cancelled(run_ctx);
@@ -1094,7 +1090,7 @@ CreateRetractionLift &CreateRetractionLift::instance(
 }
 
 CreateRetractionLift::CreateRetractionLift(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator),
+    LayerExtrusionEditPlugin(orchestrator),
     m_scope_property(printing_extrusion_scope_property_key(orchestrator))
 {}
 
@@ -1116,11 +1112,6 @@ const char *CreateRetractionLift::description_impl() const noexcept
 const char *CreateRetractionLift::exclusive_group_impl() const noexcept
 {
     return "layer_extrusion_edit.lift";
-}
-
-slicing_step_t CreateRetractionLift::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
 }
 
 const char *const *CreateRetractionLift::dependencies_impl() const noexcept
@@ -1170,120 +1161,76 @@ void CreateRetractionLift::inilialize_impl(storage_handle *) const
     initialize_create_retraction_lift_settings(m_orchestrator);
 }
 
-const char *CreateRetractionLift::progress_message_format_impl() const noexcept
-{
-    return "Creating retraction lifts: %u / %u layers";
-}
-
-void CreateRetractionLift::setup_impl(
-    const plugin_run_context *run_ctx,
-    const uint32_t run_count) const
+std::unique_ptr<LiftSession> CreateRetractionLift::prepare(PluginCall run_ctx, const LayerEditBatch &batch) const
 {
     throw_if_cancelled(run_ctx);
-    // Build shared read-only indexes before either parallel pass consumes them.
-    m_setup_valid = false;
-    m_flat_indices.clear();
-    m_layers.clear();
-    m_source_indices.clear();
-    m_island_parents.clear();
-    m_previous_max_z.clear();
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->plan == nullptr)
-        return;
-
-    PrintingPlan plan(ctx->plan);
-    if (ctx->print != nullptr)
-        m_source_indices = source_layer_indices(Print(ctx->print), plan);
-    size_t flat_idx = 0;
+    std::unique_ptr<LiftSession> session = std::make_unique<LiftSession>();
+    const LayerEditGroup first = batch.group(0);
+    session->source_indices = source_layer_indices(first.print, first.plan);
+    session->layers.resize(batch.size());
+    session->previous_max_z.reserve(batch.size());
     double running_max_z = 0.0;
-    const bool index_islands = ctx->print != nullptr && Print(ctx->print).config().float_or_default("lift_min", 0.0) > 0.0;
+    const bool index_islands = first.print.config().float_or_default("lift_min", 0.0) > 0.0;
     std::set<const layer_handle *> indexed_layers;
-    m_flat_indices.resize(plan.group_count());
-    for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
+    for (uint32_t index = 0; index < batch.size(); ++index) {
         throw_if_cancelled(run_ctx);
-        const PrintingGroup group = plan.group(group_idx);
-        m_flat_indices[group_idx].resize(group.layer_group_count());
-        for (uint32_t layer_idx = 0;
-             layer_idx < group.layer_group_count(); ++layer_idx) {
-            throw_if_cancelled(run_ctx);
-            m_flat_indices[group_idx][layer_idx] = flat_idx++;
-            m_previous_max_z.push_back(running_max_z);
-            running_max_z = std::max(running_max_z, unscaled(group.layer_group(layer_idx).print_z()));
-            if (index_islands) {
-                const ConstPrintingLayerGroup layer = group.layer_group(layer_idx);
-                for (uint32_t t = 0; t < layer.tool_group_count(); ++t) {
-                    const ConstPrintingToolGroup tool = layer.tool_group(t);
-                    for (uint32_t e = 0; e < tool.extrusion_count(); ++e) {
-                        const LayerRegionIsland region = tool.extrusion(e).region_island();
-                        if (!region.valid() || region.region_count() == 0) continue;
-                        const Layer source = region.region(0).layer();
-                        if (!indexed_layers.insert(source.handle()).second) continue;
-                        for (uint32_t i = 0; i < source.island_count(); ++i) {
-                            const LayerIsland island = source.island(i);
-                            for (uint32_t r = 0; r < island.region_island_count(); ++r)
-                                m_island_parents.emplace(island.region_island(r).handle(), island.handle());
-                        }
+        const ConstPrintingLayerGroup layer = batch.group(index).layer;
+        session->previous_max_z.push_back(running_max_z);
+        running_max_z = std::max(running_max_z, unscaled(layer.print_z()));
+        if (index_islands) {
+            for (uint32_t t = 0; t < layer.tool_group_count(); ++t) {
+                const ConstPrintingToolGroup tool = layer.tool_group(t);
+                for (uint32_t e = 0; e < tool.extrusion_count(); ++e) {
+                    const LayerRegionIsland region = tool.extrusion(e).region_island();
+                    if (!region.valid() || region.region_count() == 0) continue;
+                    const Layer source = region.region(0).layer();
+                    if (!indexed_layers.insert(source.handle()).second) continue;
+                    for (uint32_t i = 0; i < source.island_count(); ++i) {
+                        const LayerIsland island = source.island(i);
+                        for (uint32_t r = 0; r < island.region_island_count(); ++r)
+                            session->island_parents.emplace(island.region_island(r).handle(), island.handle());
                     }
                 }
             }
         }
     }
-    if (flat_idx != run_count)
-        throw std::runtime_error(
-            "Lift run count does not match PrintingPlan layers.");
-    m_layers.resize(flat_idx);
-    m_setup_valid = true;
+    return session;
 }
 
-size_t CreateRetractionLift::flat_layer_index(
-    const uint32_t group_idx,
-    const uint32_t layer_idx) const
+void CreateRetractionLift::prepare_groups(PluginCall call, const LayerEditBatch &batch, LiftSession &session) const
 {
-    if (!m_setup_valid || group_idx >= m_flat_indices.size() ||
-        layer_idx >= m_flat_indices[group_idx].size())
-        throw std::out_of_range(
-            "CreateRetractionLift received an invalid layer index.");
-    return m_flat_indices[group_idx][layer_idx];
+    for_each_group(call, batch, [&](PluginCall worker, LayerEditGroup group, storage_handle *scratch) {
+        prepare_group(worker, group, session, scratch);
+    });
 }
 
 const SourceLiftState *CreateRetractionLift::previous_layer_source(
-    const size_t flat_idx, const plugin_run_context *run_ctx) const
+    const LiftSession &session, const size_t flat_idx, PluginCall run_ctx) const
 {
     for (size_t idx = flat_idx; idx > 0; --idx) {
         throw_if_cancelled(run_ctx);
-        const LayerLiftSummary &summary = m_layers[idx - 1];
+        const LayerLiftSummary &summary = session.layers[idx - 1];
         if (!summary.prepared)
             throw std::runtime_error(
-                "A lift summary was read before the setup-run barrier.");
+                "A lift summary was read before the preparation tasks joined.");
         if (summary.last.valid)
             return &summary.last;
     }
     return nullptr;
 }
 
-void CreateRetractionLift::setup_run_impl(
-    const plugin_run_context *run_ctx) const
+void CreateRetractionLift::prepare_group(PluginCall run_ctx, LayerEditGroup group, LiftSession &session,
+                                         storage_handle *scratch) const
 {
-    throw_if_cancelled(run_ctx);
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr || ctx->print == nullptr ||
-        ctx->plan == nullptr)
-        return;
-
-    PrintingPlan plan(ctx->plan);
-    PrintingLayerGroup layer(ctx->layer_group);
-    const Config print_config = Print(ctx->print).config();
+    const Config print_config = group.print.config();
+    const IslandParents &parents = session.island_parents;
     LayerLiftSummary summary;
     summary.prepared = true;
 
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,
         lift_state_definition(),
-        [this, &summary, &print_config, &plan, run_ctx]
+        [this, &summary, &print_config, &group, &parents, run_ctx, scratch]
         (ScopeEntity *previous, ScopeEntity *next) {
             throw_if_cancelled(run_ctx);
             // Every matching scope appears exactly once as `next`. Prepare its
@@ -1291,7 +1238,7 @@ void CreateRetractionLift::setup_run_impl(
             // final Z left by that wipe.
             if (next != nullptr)
                 prepare_scope_wipe_lift(
-                    *next, print_config, m_scope_property, run_ctx);
+                    *next, print_config, m_scope_property, run_ctx, scratch);
 
             // Only the terminal callback has `previous` without `next`. Store
             // that final scope as the layer summary because it is the sole
@@ -1299,36 +1246,24 @@ void CreateRetractionLift::setup_run_impl(
             // summary contains scalar state only; no scope handle escapes.
             if (previous != nullptr && next == nullptr)
                 summary.last = describe_source(
-                    *previous, plan, print_config, m_island_parents, m_scope_property, run_ctx);
+                    *previous, group.plan, print_config, parents, m_scope_property, run_ctx);
         },
         MatchingEntityDescendants::Skip);
     throw_if_cancelled(run_ctx);
-    traversal.process(layer);
+    traversal.process(group.layer);
     throw_if_cancelled(run_ctx);
-    summary.last.group_idx = ctx->group_idx;
-    m_layers[flat_layer_index(ctx->group_idx, ctx->layer_group_idx)] = summary;
-    progress().add_max(1);
+    summary.last.group_idx = group.group_idx;
+    session.layers[group.index] = summary;
 }
 
-void CreateRetractionLift::run_impl(const plugin_run_context *run_ctx) const
+void CreateRetractionLift::edit_group(PluginCall run_ctx, LayerEditGroup group, LiftSession &session,
+                                      storage_handle *) const
 {
-    throw_if_cancelled(run_ctx);
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr || ctx->print == nullptr ||
-        ctx->plan == nullptr)
-        return;
-
-    const size_t flat_idx = flat_layer_index(
-        ctx->group_idx, ctx->layer_group_idx);
-    if (!m_layers[flat_idx].prepared)
+    if (!session.layers[group.index].prepared)
         throw std::runtime_error("A lift layer has no prepared summary.");
-    const SourceLiftState *preceding = previous_layer_source(flat_idx, run_ctx);
-    PrintingLayerGroup layer(ctx->layer_group);
-    PrintingPlan plan(ctx->plan);
-    const Config print_config = Print(ctx->print).config();
+    const SourceLiftState *preceding = previous_layer_source(session, group.index, run_ctx);
+    const Config print_config = group.print.config();
+    const IslandParents &parents = session.island_parents;
 
     // For scopes A, B and C in this layer, traversal calls (nullptr, A),
     // (A, B), (B, C), then (C, nullptr). The callback applies lift to the
@@ -1336,9 +1271,9 @@ void CreateRetractionLift::run_impl(const plugin_run_context *run_ctx) const
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,
         lift_state_definition(),
-        [this, preceding, &print_config, &plan,
-         source_index = m_source_indices.at(ctx->group_idx).at(ctx->layer_group_idx).index,
-         group_idx = ctx->group_idx, previous_max_z = m_previous_max_z.at(flat_idx), run_ctx]
+        [this, preceding, &print_config, &group, &parents,
+         source_index = session.source_indices.at(group.group_idx).at(group.layer_group_idx).index,
+         previous_max_z = session.previous_max_z[group.index], run_ctx]
         (ScopeEntity *previous, ScopeEntity *next) {
             throw_if_cancelled(run_ctx);
             // The terminal callback has a source but no target travel to edit.
@@ -1350,9 +1285,9 @@ void CreateRetractionLift::run_impl(const plugin_run_context *run_ctx) const
             // reserved travel phase which enters `next`.
             if (previous != nullptr) {
                 const SourceLiftState source = describe_source(
-                    *previous, plan, print_config, m_island_parents, m_scope_property, run_ctx);
+                    *previous, group.plan, print_config, parents, m_scope_property, run_ctx);
                 apply_transition_lift(
-                    source, *next, source_index, print_config, m_island_parents,
+                    source, *next, source_index, print_config, parents,
                     m_scope_property, run_ctx);
                 return;
             }
@@ -1362,16 +1297,16 @@ void CreateRetractionLift::run_impl(const plugin_run_context *run_ctx) const
             // its final scope as the source for this inter-layer transition.
             if (preceding != nullptr) {
                 apply_transition_lift(
-                    *preceding, *next, source_index, print_config, m_island_parents,
-                    m_scope_property, run_ctx, preceding->group_idx != group_idx ?
+                    *preceding, *next, source_index, print_config, parents,
+                    m_scope_property, run_ctx, preceding->group_idx != group.group_idx ?
                         std::optional<double>(previous_max_z) : std::nullopt);
             }
         },
         MatchingEntityDescendants::Skip);
     throw_if_cancelled(run_ctx);
-    traversal.process(layer);
+    traversal.process(group.layer);
     throw_if_cancelled(run_ctx);
-    progress().increment();
+    run_ctx.progress(++session.finished, uint32_t(session.layers.size()), "Creating retraction lifts");
 }
 
 } // namespace

@@ -6,6 +6,7 @@
 #include "CreateRetractionWipe.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <iterator>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "ExtrusionScopeHelpers.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "TravelPhaseHelpers.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
@@ -88,27 +90,27 @@ the gap lies inside material.
 
 Each run owns copied layer inputs and a crossing cache per target layer and
 tool. LayerInputCache resolves public handles and copies geometry using the
-context's persistent plugin storage for temporary API allocations. That storage
-is shared by parallel calls; the returned geometry copies own their buffers
-independently of it. The plan and run context are borrowed for the
-run; inputs outlive the crossing caches that refer to them. No cache is shared
+task's scratch storage for temporary API allocations. The returned geometry
+copies own their buffers independently of that storage. The plan and call are
+borrowed for the task; inputs outlive the crossing caches that refer to them. No cache is shared
 between workers or refreshed after print edits. Cancellation propagates.
-The second pass publishes plain first-travel summaries during setup_run. After
+The second provider publishes plain first-travel summaries during preparation. After
 the host barrier, each source worker uses the next non-empty layer's summary
 without borrowing that layer's geometry. Return wipes end at their source start,
 accepted only within SCALED_EPSILON of the travel start in XY distance and absolute
 Z. Short loops round up to whole turns, while other paths go out and back.
 Existing departure geometry or a terminal deposit prevents a second-pass wipe.
 
-    CreateRetractionWipe::run_impl: visit adjacent printable scopes in output order
+    CreateRetractionWipe::edit_group: visit adjacent printable scopes in output order
     |-- add_inside_start: move an eligible unretract into an approach to the seam
     `-- add_outgoing_wipe: distribute the source retract over its printed tail
         |-- material_island: distinguish object slice islands from global, regionless and auxiliary geometry
         |-- source_wipe_path: collect the reversed connected tail, or a forward final loop
         |   `-- append_forward_loop: join ordered fragments and sum one complete turn
         `-- fit_wipe_length: repeat loops before clipping and assigning wipe motion
-    CreateCrossingWipe::setup_run_impl: publish the first travel's crossing and exact start
-    CreateCrossingWipe::run_impl: inspect local travels and the next layer summary
+    CreateCrossingWipe::prepare_groups: join first-travel scans before editing
+    `-- prepare_group: publish the first travel's crossing and exact start
+    CreateCrossingWipe::edit_group: inspect local travels and the next layer summary
         |-- WipeCrossingChecker::crosses: test generated travel vertices
         |   |-- LayerInputCache::get: resolve and copy the target layer
         |   |-- PerimeterCrossing::prepare: prepare target areas for the tool
@@ -168,10 +170,8 @@ struct WipePath
 class WipeCrossingChecker
 {
 public:
-    // Copy the settings view and borrow the plan and run context for this worker; own all copied crossing inputs.
-    WipeCrossingChecker(const Config &print_config,
-                        const PrintingPlan &plan,
-                        const plugin_run_context *run_ctx);
+    // Borrow the Print, plan, call context and scratch; own the copied inputs for this task.
+    WipeCrossingChecker(Print print, ConstPrintingPlan plan, PluginCall call, storage_handle *scratch);
 
     // Test every travel vertex in target coordinates against offset boundaries; missing target regions or a null layer handle return false.
     // Copy inputs on first use; an absent layer throws, and exceptions from cancellation or geometry preparation propagate.
@@ -192,28 +192,36 @@ private:
         }
     };
 
+    Print m_print;
     Config m_print_config;
-    const PrintingPlan &m_plan;
-    const plugin_run_context *m_run_ctx = nullptr;
+    ConstPrintingPlan m_plan;
+    PluginCall m_call;
+    storage_handle *m_scratch;
     AC::LayerInputCache m_inputs;
     std::map<Key, AC::PerimeterCrossing> m_crossings;
 };
 
-/* Shared step identity and scope marker, without worker state. */
-class WipePluginBase : public PluginBase
+// Progress shared by the ordinary wipe tasks of one Print.
+struct WipeSession
+{
+    uint32_t total = 0;
+    std::atomic_uint32_t finished{0};
+};
+
+/* Shared scope marker, without worker state. */
+template<class Session>
+class WipePluginBase : public LayerExtrusionEditPlugin<Session>
 {
 protected:
     // Borrow the orchestrator and resolve its scope marker.
     explicit WipePluginBase(orchestrator_handle *orchestrator) :
-        PluginBase(orchestrator),
+        LayerExtrusionEditPlugin<Session>(orchestrator),
         m_scope_property(printing_extrusion_scope_property_key(orchestrator)) {}
-    // Run both wipe providers in the layer edit step.
-    slicing_step_t step_impl() const noexcept override { return STEP_LAYER_EXTRUSION_EDIT; }
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
 };
 
 /* Built-in provider which converts semantic retraction into wipe motion. */
-class CreateRetractionWipe final : public WipePluginBase
+class CreateRetractionWipe final : public WipePluginBase<WipeSession>
 {
 public:
     // Return the permanent provider registered with the orchestrator.
@@ -236,12 +244,10 @@ private:
     int32_t priority_impl() const noexcept override;
     // Copy the settings read by this pass, or return their count.
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    // Label the layer progress reported by this pass.
-    const char *progress_message_format_impl() const noexcept override;
-    // Count a layer job without retaining its geometry.
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
+    // Allocate the session and record how many layer edits will run.
+    std::unique_ptr<WipeSession> prepare(PluginCall, const LayerEditBatch &batch) const override;
     // Apply incoming approaches, ordinary outgoing wipes and wipes for certain local crossings to this layer.
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    void edit_group(PluginCall call, LayerEditGroup group, WipeSession &session, storage_handle *) const override;
 
 };
 
@@ -256,8 +262,16 @@ struct FirstTravelSummary
     coord_t start_z = 0;
 };
 
+// Own the first-travel summaries and progress for one crossing-wipe pass.
+struct CrossingWipeSession
+{
+    std::vector<FirstTravelSummary> layers;
+    bool enabled = false;
+    std::atomic_uint32_t finished{0};
+};
+
 /* Add returning wipes after the travel provider has fixed each gap's geometry. */
-class CreateCrossingWipe final : public WipePluginBase
+class CreateCrossingWipe final : public WipePluginBase<CrossingWipeSession>
 {
 public:
     // Return the permanent plugin registered with this orchestrator.
@@ -279,16 +293,14 @@ private:
     int32_t priority_impl() const noexcept override;
     // Copy the settings read by this pass, or return their count.
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    // Label layer progress for the second pass.
-    const char *progress_message_format_impl() const noexcept override;
-    // Allocate one summary per plan layer; mismatched run counts throw.
-    void setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const override;
+    // Allocate one summary per batch layer and check whether any tool enables crossing wipes.
+    std::unique_ptr<CrossingWipeSession> prepare(PluginCall, const LayerEditBatch &batch) const override;
+    // Join all first-travel summaries before editing departures.
+    void prepare_groups(PluginCall call, const LayerEditBatch &batch, CrossingWipeSession &session) const override;
     // Publish only this worker's first travel and its crossing result.
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
+    void prepare_group(PluginCall call, LayerEditGroup group, CrossingWipeSession &session, storage_handle *scratch) const;
     // Edit local departures, using immutable summaries across layer boundaries.
-    void run_impl(const plugin_run_context *run_ctx) const override;
-    mutable std::vector<std::vector<size_t>> m_flat_indices;
-    mutable std::vector<FirstTravelSummary> m_layers;
+    void edit_group(PluginCall call, LayerEditGroup group, CrossingWipeSession &session, storage_handle *scratch) const override;
 };
 
 /* Add two scaled values without allowing signed coordinate overflow. */
@@ -946,12 +958,12 @@ double wipe_speed(const Config &print_config, const extruder_index_t extruder_id
 }
 
 WipeCrossingChecker::WipeCrossingChecker(
-    const Config &print_config,
-    const PrintingPlan &plan,
-    const plugin_run_context *run_ctx) :
-    m_print_config(print_config),
+    Print print, ConstPrintingPlan plan, PluginCall call, storage_handle *scratch) :
+    m_print(print),
+    m_print_config(print.config()),
     m_plan(plan),
-    m_run_ctx(run_ctx)
+    m_call(call),
+    m_scratch(scratch)
 {}
 
 bool WipeCrossingChecker::crosses(
@@ -971,16 +983,15 @@ bool WipeCrossingChecker::crosses(
     const extruder_index_t extruder_id = target_scope.tool_group.extruder_id();
     const Key cache_key{layer_view.handle(), extruder_id};
     // Keep copied geometry stable while the per-tool crossing cache borrows it.
-    const AC::Input &input = m_inputs.get(
-        Print(plugin_ctx_as_layer_extrusion_edition(m_run_ctx)->print), layer_view, m_run_ctx);
+    const AC::Input &input = m_inputs.get(m_print, layer_view, m_scratch, CancellationToken(m_call));
     AC::PerimeterCrossing &crossing = m_crossings[cache_key];
 
     const double nozzle_diameter = m_print_config.vector_float_or_default(
         "nozzle_diameter", extruder_id, 0.4);
     const coord_t nozzle_radius = std::max<coord_t>(
         1, scale_i(nozzle_diameter * 0.5));
-    crossing.prepare(m_run_ctx->plugin_storage, *input.target, extruder_id,
-        nozzle_radius, [this]() { throw_if_cancelled(m_run_ctx); });
+    crossing.prepare(m_scratch, *input.target, extruder_id,
+        nozzle_radius, [this]() { m_call.throw_if_cancelled(); });
 
     // Crossing areas use target-local XY; global auxiliary paths have a zero shift.
     const c_point shift = m_plan.object_instance_shift(target_scope.printing_extrusion);
@@ -1246,34 +1257,22 @@ int32_t CreateRetractionWipe::used_config_keys(
     return int32_t(sizeof(used_keys) / sizeof(used_keys[0]));
 }
 
-const char *CreateRetractionWipe::progress_message_format_impl() const noexcept
+std::unique_ptr<WipeSession> CreateRetractionWipe::prepare(PluginCall, const LayerEditBatch &batch) const
 {
-    return "Creating retraction wipes: %u / %u layers";
+    std::unique_ptr<WipeSession> session = std::make_unique<WipeSession>();
+    session->total = batch.size();
+    return session;
 }
 
-void CreateRetractionWipe::setup_run_impl(
-    const plugin_run_context *run_ctx) const
+void CreateRetractionWipe::edit_group(PluginCall call, LayerEditGroup group, WipeSession &session, storage_handle *) const
 {
-    if (plugin_ctx_as_layer_extrusion_edition(run_ctx) != nullptr)
-        progress().add_max(1);
-}
-
-void CreateRetractionWipe::run_impl(const plugin_run_context *run_ctx) const
-{
-    const run_ctx_layer_extrusion_edition *ctx =
-        plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr || ctx->print == nullptr)
-        return;
-
-    PrintingLayerGroup layer(ctx->layer_group);
-    const Config print_config = Print(ctx->print).config();
-    if (ctx->plan == nullptr)
-        return;
+    const Config print_config = group.print.config();
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,
         wipe_state_definition(),
-        [this, &print_config]
+        [this, &print_config, call]
         (ScopeEntity *previous, ScopeEntity *next) {
+            call.throw_if_cancelled();
             if (next != nullptr)
                 add_inside_start(*next, print_config, m_scope_property);
             if (previous != nullptr)
@@ -1281,8 +1280,8 @@ void CreateRetractionWipe::run_impl(const plugin_run_context *run_ctx) const
                     *previous, print_config, m_scope_property, nullptr, next);
         },
         MatchingEntityDescendants::Skip);
-    traversal.process(layer);
-    progress().increment();
+    traversal.process(group.layer);
+    call.progress(++session.finished, session.total, "Creating retraction wipes");
 }
 
 LayerIsland material_island(const ScopeEntity &scope)
@@ -1423,49 +1422,31 @@ int32_t CreateCrossingWipe::used_config_keys(raw_used_config_key *keys) const no
     return int32_t(std::size(used_keys));
 }
 
-const char *CreateCrossingWipe::progress_message_format_impl() const noexcept
+std::unique_ptr<CrossingWipeSession> CreateCrossingWipe::prepare(PluginCall, const LayerEditBatch &batch) const
 {
-    return "Creating crossing wipes: %u / %u layers";
-}
-
-void CreateCrossingWipe::setup_impl(const plugin_run_context *run_ctx, const uint32_t run_count) const
-{
-    m_flat_indices.clear();
-    m_layers.clear();
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->plan == nullptr)
-        return;
-    PrintingPlan plan(ctx->plan);
-    size_t flat_idx = 0;
-    m_flat_indices.resize(plan.group_count());
-    for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        throw_if_cancelled(run_ctx);
-        const PrintingGroup group = plan.group(group_idx);
-        m_flat_indices[group_idx].resize(group.layer_group_count());
-        for (size_t &index : m_flat_indices[group_idx])
-            index = flat_idx++;
-    }
-    if (flat_idx != run_count)
-        throw std::runtime_error("Crossing wipe run count does not match PrintingPlan layers.");
-    m_layers.resize(flat_idx);
-}
-
-void CreateCrossingWipe::setup_run_impl(const plugin_run_context *run_ctx) const
-{
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->plan == nullptr || ctx->print == nullptr || ctx->layer_group == nullptr)
-        return;
-    PrintingPlan plan(ctx->plan);
-    const Config config = Print(ctx->print).config();
-    bool enabled = false;
+    std::unique_ptr<CrossingWipeSession> session = std::make_unique<CrossingWipeSession>();
+    session->layers.resize(batch.size());
+    const Config config = batch.group(0).print.config();
     for (uint32_t tool = 0; tool < config.size("wipe", 0); ++tool)
-        enabled = enabled || crossing_wipe_enabled(config, tool);
+        session->enabled = session->enabled || crossing_wipe_enabled(config, tool);
+    return session;
+}
+
+void CreateCrossingWipe::prepare_groups(PluginCall call, const LayerEditBatch &batch, CrossingWipeSession &session) const
+{
+    for_each_group(call, batch, [&](PluginCall worker, LayerEditGroup group, storage_handle *scratch) {
+        prepare_group(worker, group, session, scratch);
+    });
+}
+
+void CreateCrossingWipe::prepare_group(PluginCall call, LayerEditGroup group, CrossingWipeSession &session,
+                                       storage_handle *scratch) const
+{
     FirstTravelSummary summary;
-    std::unique_ptr<WipeCrossingChecker> checker;
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property, wipe_state_definition(),
-        [this, &summary, &checker, &config, &plan, enabled, run_ctx](ScopeEntity *previous, ScopeEntity *next) {
-            throw_if_cancelled(run_ctx);
+        [this, &summary, &group, enabled = session.enabled, call, scratch](ScopeEntity *previous, ScopeEntity *next) {
+            call.throw_if_cancelled();
             if (previous != nullptr || next == nullptr)
                 return;
             summary.has_scope = true;
@@ -1474,30 +1455,25 @@ void CreateCrossingWipe::setup_run_impl(const plugin_run_context *run_ctx) const
                 return;
             summary = travel_summary(*next, travel);
             if (enabled) {
-                checker = std::make_unique<WipeCrossingChecker>(config, plan, run_ctx);
-                summary.crosses = checker->crosses(*next, travel);
+                WipeCrossingChecker checker(group.print, group.plan, call, scratch);
+                summary.crosses = checker.crosses(*next, travel);
             }
         }, MatchingEntityDescendants::Skip);
-    PrintingLayerGroup layer(ctx->layer_group);
-    traversal.process(layer);
+    traversal.process(group.layer);
     summary.prepared = true;
-    m_layers.at(m_flat_indices.at(ctx->group_idx).at(ctx->layer_group_idx)) = summary;
-    progress().add_max(1);
+    session.layers[group.index] = summary;
 }
 
-void CreateCrossingWipe::run_impl(const plugin_run_context *run_ctx) const
+void CreateCrossingWipe::edit_group(PluginCall call, LayerEditGroup group, CrossingWipeSession &session,
+                                    storage_handle *scratch) const
 {
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->plan == nullptr || ctx->print == nullptr || ctx->layer_group == nullptr)
-        return;
-    PrintingPlan plan(ctx->plan);
-    const Config config = Print(ctx->print).config();
-    const size_t flat_idx = m_flat_indices.at(ctx->group_idx).at(ctx->layer_group_idx);
+    const Config config = group.print.config();
+    const std::vector<FirstTravelSummary> &layers = session.layers;
     std::unique_ptr<WipeCrossingChecker> checker;
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property, wipe_state_definition(),
-        [this, &checker, &config, &plan, flat_idx, run_ctx](ScopeEntity *previous, ScopeEntity *next) {
-            throw_if_cancelled(run_ctx);
+        [this, &checker, &config, &group, &layers, call, scratch](ScopeEntity *previous, ScopeEntity *next) {
+            call.throw_if_cancelled();
             if (previous == nullptr || !crossing_wipe_enabled(config, previous->tool_group.extruder_id()))
                 return;
             if (next != nullptr) {
@@ -1505,15 +1481,15 @@ void CreateCrossingWipe::run_impl(const plugin_run_context *run_ctx) const
                 if (travel.empty())
                     return;
                 if (!checker)
-                    checker = std::make_unique<WipeCrossingChecker>(config, plan, run_ctx);
+                    checker = std::make_unique<WipeCrossingChecker>(group.print, group.plan, call, scratch);
                 if (checker->crosses(*next, travel)) {
                     const FirstTravelSummary start = travel_summary(*next, travel);
                     add_outgoing_wipe(*previous, config, m_scope_property, &start);
                 }
             } else {
-                for (size_t idx = flat_idx + 1; idx < m_layers.size(); ++idx) {
-                    throw_if_cancelled(run_ctx);
-                    const FirstTravelSummary &following = m_layers[idx];
+                for (size_t idx = size_t(group.index) + 1; idx < layers.size(); ++idx) {
+                    call.throw_if_cancelled();
+                    const FirstTravelSummary &following = layers[idx];
                     if (!following.prepared)
                         throw std::runtime_error("A crossing wipe summary was read before the host barrier.");
                     if (!following.has_scope)
@@ -1524,9 +1500,8 @@ void CreateCrossingWipe::run_impl(const plugin_run_context *run_ctx) const
                 }
             }
         }, MatchingEntityDescendants::Skip);
-    PrintingLayerGroup layer(ctx->layer_group);
-    traversal.process(layer);
-    progress().increment();
+    traversal.process(group.layer);
+    call.progress(++session.finished, uint32_t(layers.size()), "Creating crossing wipes");
 }
 
 } // namespace
