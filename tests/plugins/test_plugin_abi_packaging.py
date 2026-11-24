@@ -267,6 +267,22 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertEqual(json.loads(self.generator.generate_abi_catalog())["headers"][header]["version"], [2, 1])
         self.assertIn(header + " = 2.1\n", self.generator.generate_abi_manifest())
 
+    # Verify the generated batch wraps the unchanged per-group record.
+    def test_layer_extrusion_edit_batch(self):
+        import ctypes
+        namespace = {}
+        exec(self.generator.generate(), namespace)
+        record = namespace["RunCtxLayerExtrusionEdition"]
+        self.assertEqual(namespace["RunCtxLayerExtrusionEditionBatch"]._fields_, [
+            ("count", ctypes.c_uint32),
+            ("groups", ctypes.POINTER(record)),
+        ])
+        self.assertEqual([name for name, _ in record._fields_],
+                         ["print", "plan", "group", "layer_group", "group_idx", "layer_group_idx"])
+        header = "steps/slic3r_step_layer_extrusion_edit.h"
+        self.assertEqual(json.loads(self.generator.generate_abi_catalog())["headers"][header]["version"], [1, 2])
+        self.assertIn(header + " = 1.2\n", self.generator.generate_abi_manifest())
+
     def test_union_and_failed_generation_never_publish_partial_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

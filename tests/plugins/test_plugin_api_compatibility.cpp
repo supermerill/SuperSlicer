@@ -522,6 +522,20 @@ TEST_CASE("Infill 2.1 accepts 2.0 and 2.1 ABI requirements", "[plugins][abi][inf
     }
 }
 
+// The additive batch does not invalidate declarations for readers of the old record.
+TEST_CASE("Layer extrusion edit 1.2 retains ABI compatibility with 1.1", "[plugins][abi][layer-extrusion-edit]")
+{
+    const std::string prefix = "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
+        plugin_types_abi + "steps/slic3r_step_layer_extrusion_edit.h=";
+    for (const char *version : {"1.0", "1.1", "1.2", "1.3", "2.0"}) {
+        CAPTURE(version);
+        PluginPackageMetadata metadata;
+        std::string error;
+        REQUIRE(parse_plugin_package_metadata(prefix + version + "\n", metadata, error));
+        CHECK(metadata.compatibility.compatible() == (version[0] == '1' && version[2] <= '2'));
+    }
+}
+
 TEST_CASE("Volume, run context, call context and clipper headers compile as C", "[plugins][abi][c-headers]")
 {
     REQUIRE(test_plugin_api_headers_c() == 1);

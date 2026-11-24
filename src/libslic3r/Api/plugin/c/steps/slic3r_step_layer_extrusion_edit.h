@@ -6,7 +6,7 @@
 #define slic3r_step_layer_extrusion_edit_h_
 
 #define SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MINOR 1u
+#define SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MINOR 2u
 
 #include "slic3r_step_common.h"
 #include "../slic3r_printing_plan.h"
@@ -25,14 +25,11 @@ enum layer_extrusion_edit_fan_priority {
 };
 
 /*
-Payload for STEP_LAYER_EXTRUSION_EDIT.
-
-The host creates one payload per PrintingLayerGroup after STEP_ORDERING. The
-plan and group are read-only structural context: plugins must not append,
-remove, or reorder their vectors while layer runs may execute in parallel.
-During serialized setup(), plugins may resolve tool-group extruder IDs without
-changing the hierarchy. Parallel runs may edit the cloned extrusion roots and
-scope events owned by their layer_group; other layers must not be modified.
+One layer group after STEP_ORDERING. This record retains the 1.1 layout.
+The plan hierarchy stays fixed. Only the tool-change provider may resolve
+tool IDs across groups during serial preparation. A task edits only the
+cloned roots, properties and events of its layer_group. It may read stable
+plan fields and summaries from tasks that have already joined.
 */
 typedef struct run_ctx_layer_extrusion_edition {
     const print_handle *print;
@@ -43,6 +40,16 @@ typedef struct run_ctx_layer_extrusion_edition {
     uint32_t layer_group_idx;
 } run_ctx_layer_extrusion_edition;
 
+/* Pipeline payload since 1.2. The host lends a nonempty array in plan order
+   from setup through finalize. Records identify locations by group_idx and
+   layer_group_idx, not by Z. Finish all tasks before returning from run; do
+   not retain views beyond finalize. Empty plans do not invoke the provider. */
+typedef struct run_ctx_layer_extrusion_edition_batch {
+    uint32_t count;
+    const run_ctx_layer_extrusion_edition *groups;
+} run_ctx_layer_extrusion_edition_batch;
+
+/* View a historical 1.1 callback record; the pipeline takes the batch above. */
 static inline const run_ctx_layer_extrusion_edition *
 plugin_ctx_as_layer_extrusion_edition(const plugin_run_context *ctx)
 {

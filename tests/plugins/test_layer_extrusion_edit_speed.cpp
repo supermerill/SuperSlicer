@@ -11,10 +11,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -25,6 +28,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <tbb/task_arena.h>
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
@@ -56,11 +60,12 @@
 #include "libslic3r/PrintRegion.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingLayerTimeProperty.hpp"
-#include "libslic3r/Plugins/LayerExtrusionEdit/LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Steps/StepExtrusionOrdering.hpp"
 #include "libslic3r/Steps/StepLayerHeightGeneration.hpp"
 #include "libslic3r/Steps/StepLayerExtrusionEdition.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
+#include "libslic3r/Steps/StepRunner.hpp"
 #include "libslic3r/Steps/StepPostSlicing.hpp"
 #include "libslic3r/Steps/StepSlicing.hpp"
 
@@ -102,11 +107,6 @@ using namespace Slic3r::Printing;
 using slic3r_api::PluginPropertyKey;
 using slic3r_api::PrintingLayerTimeProperty;
 using slic3r_api::printing_layer_time_property_key;
-
-// Borrow the complete function table with its byte count; optional cleanup/preference functions are null, and no changes or failures occur.
-const plugin_vtable *recording_vtable();
-// Ignore borrowed initialization arguments and return success without state changes or failure.
-int32_t recording_initialize(void *, storage_handle *);
 
 constexpr const char *DEFAULT_SPEED_PLUGIN = "layer_extrusion_edit.speed.default";
 constexpr const char *DEFAULT_ACCELERATION_PLUGIN = "layer_extrusion_edit.acceleration.default";
@@ -290,10 +290,11 @@ void append_source_layer(PreparedSpeedPrint &prepared,
 // then let ordering build the clone-only PrintingPlan.
 void prepare_ordered_plan(PreparedSpeedPrint &prepared,
                           const DynamicPrintConfig &config,
-                          const std::vector<std::vector<ExtrusionSpec>> &layers)
+                          const std::vector<std::vector<ExtrusionSpec>> &layers,
+                          unsigned copies = 1)
 {
     const TriangleMesh cube = Slic3r::make_cube(20., 20., 20.);
-    Slic3r::Test::init_print({cube}, prepared.print, prepared.model, config);
+    Slic3r::Test::init_print({cube}, prepared.print, prepared.model, config, false, copies);
     for (size_t layer_idx = 0; layer_idx < layers.size(); ++layer_idx)
         append_source_layer(prepared, layers[layer_idx], 0.2 + 0.2 * double(layer_idx));
 
@@ -613,112 +614,123 @@ float resolved_brim_acceleration(std::initializer_list<ConfigBase::SetDeserializ
     return leaves.front().acceleration;
 }
 
-struct RecordingEditorState
+// Count ordered batches and use a fan request to check the provider barrier.
+class RecordingEditor : public slic3r_api::LayerExtrusionEdit::LayerExtrusionEditPlugin<slic3r_api::EmptySession>
 {
-    const char *id = nullptr;
-    int32_t priority = 0;
-    bool writes_marker = false;
-    raw_plugin_descriptor descriptor = {};
-    std::atomic_uint32_t setup_count{0};
-    std::atomic_uint32_t setup_run_count{0};
-    std::atomic_uint32_t run_count{0};
-    std::atomic_uint32_t saw_previous_marker{0};
-    std::atomic_bool payload_valid{true};
+    using LayerEditBatch = slic3r_api::LayerExtrusionEdit::LayerEditBatch;
+    using LayerEditGroup = slic3r_api::LayerExtrusionEdit::LayerEditGroup;
+    using EmptySession = slic3r_api::EmptySession;
+    using PluginCall = slic3r_api::PluginCall;
+public:
+    // Borrow the host and the static ID for this probe's lifetime.
+    RecordingEditor(Orchestrator &host, const char *id, int32_t priority, bool writes_marker)
+        : LayerExtrusionEditPlugin(reinterpret_cast<orchestrator_handle *>(&host)),
+          id(id), priority(priority), writes_marker(writes_marker) {}
+
+    const char *const id;
+    mutable std::atomic_uint32_t setup_count{0};
+    mutable std::atomic_uint32_t group_count{0};
+    mutable std::atomic_uint32_t saw_previous_marker{0};
+    mutable std::atomic_bool payload_valid{true};
+    enum class Stop { None, HostFirst, PluginFirst, CancelPrint, BeforeSession };
+    Stop stop = Stop::None;
+    Print *stopped_print = nullptr;
+    mutable std::vector<raw_pipeline_status> finalized;
+
+private:
+    // Return the probe's static identity.
+    const char *id_impl() const noexcept override { return id; }
+    // Use the identity as the display name.
+    const char *name_impl() const noexcept override { return id; }
+    // Describe the probe's purpose.
+    const char *description_impl() const noexcept override { return "Records layer editor scheduling."; }
+    // Compose both probes in one chain.
+    const char *exclusive_group_impl() const noexcept override { return ""; }
+    // The runner probe has no plugin dependencies.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Place the reader after the writer regardless of activation order.
+    int32_t priority_impl() const noexcept override { return priority; }
+    // Count setup and verify that two records were lent in plan order.
+    std::unique_ptr<EmptySession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
+    // Write or read the marker on roots of the current group only.
+    void edit_group(PluginCall call, LayerEditGroup group, EmptySession &, storage_handle *) const override;
+    // Record the final result only for the Print selected by the stop probe.
+    void pipeline_finalize(PluginCall, slic3r_api::LayerExtrusionEdit::LayerEditPayload &batch,
+                           EmptySession &, raw_pipeline_status status) const override;
+
+    const int32_t priority;
+    const bool writes_marker;
 };
 
-RecordingEditorState g_first_editor{"test.layer_edit.first", -20, true};
-RecordingEditorState g_second_editor{"test.layer_edit.second", 20, false};
-
-// Borrow the metadata prepared for this editor without changing it.
-const raw_plugin_descriptor *recording_data(void *ctx);
-const raw_plugin_descriptor *recording_data(void *ctx) { return &static_cast<RecordingEditorState *>(ctx)->descriptor; }
-int32_t recording_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
-
-// Validate the setup payload and count the single setup call for one plugin.
-void recording_setup(void *ctx, const plugin_run_context *run_ctx, uint32_t run_count)
+std::unique_ptr<slic3r_api::EmptySession> RecordingEditor::prepare(PluginCall call, const LayerEditBatch &batch) const
 {
-    RecordingEditorState &state = *static_cast<RecordingEditorState *>(ctx);
-    const run_ctx_layer_extrusion_edition *payload = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    state.payload_valid = payload != nullptr && payload->print != nullptr && payload->plan != nullptr &&
-                          payload->group != nullptr && payload->layer_group != nullptr && run_count == 2;
-    ++state.setup_count;
+    ++setup_count;
+    if (stop == Stop::BeforeSession &&
+        batch.group(0).print.handle() == reinterpret_cast<const print_handle *>(stopped_print)) {
+        call.error("layer edit setup probe");
+        return nullptr;
+    }
+    payload_valid = batch.size() == 2;
+    for (uint32_t index = 0; index < batch.size(); ++index) {
+        const LayerEditGroup group = batch.group(index);
+        if (!group.print.valid() || !group.plan.valid() || !group.group.valid() || !group.layer.valid() ||
+            group.group_idx != 0 || group.layer_group_idx != index || group.layer.tool_group_count() == 0)
+            payload_valid = false;
+    }
+    return std::make_unique<EmptySession>();
 }
 
-// Every layer group receives setup_run before its plugin's parallel run phase.
-void recording_setup_run(void *ctx, const plugin_run_context *run_ctx)
+void RecordingEditor::edit_group(PluginCall call, LayerEditGroup group, EmptySession &, storage_handle *) const
 {
-    RecordingEditorState &state = *static_cast<RecordingEditorState *>(ctx);
-    const run_ctx_layer_extrusion_edition *payload = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (payload == nullptr || payload->layer_group == nullptr || payload->group_idx != 0 ||
-        payload->layer_group_idx >= 2)
-        state.payload_valid = false;
-    ++state.setup_run_count;
-}
-
-// The first plugin writes a harmless marker on every clone root. The second
-// verifies it, proving the host completes one plugin before starting the next.
-void recording_run(void *ctx, const plugin_run_context *run_ctx)
-{
-    RecordingEditorState &state = *static_cast<RecordingEditorState *>(ctx);
-    const run_ctx_layer_extrusion_edition *payload = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (payload == nullptr || payload->layer_group == nullptr) {
-        state.payload_valid = false;
+    if (group.index == 0 && stop != Stop::None &&
+        group.print.handle() == reinterpret_cast<const print_handle *>(stopped_print)) {
+        const auto host_failure = [this] {
+            try {
+                throw std::runtime_error("layer edit host probe");
+            } catch (...) {
+                Steps::Detail::contain_callback_failure(
+                    Orchestrator::instance(), STEP_LAYER_EXTRUSION_EDIT, stopped_print);
+            }
+        };
+        if (stop == Stop::HostFirst)
+            host_failure();
+        call.error("layer edit plugin probe");
+        if (stop == Stop::PluginFirst)
+            host_failure();
+        if (stop == Stop::CancelPrint)
+            stopped_print->cancel();
         return;
     }
-
-    PrintingLayerGroup &layer = *reinterpret_cast<PrintingLayerGroup *>(payload->layer_group);
-    for (PrintingToolGroup &tool : layer.tool_groups)
-        for (PrintingExtrusion &extrusion : tool.extrusions) {
-            if (extrusion.root == nullptr)
-                continue;
-            ExtrusionPropertyFan &process = extrusion.root->get_or_add_property<ExtrusionPropertyFan>();
-            if (state.writes_marker)
-                process.set(23.f, FAN_REQUEST_MODE_OVERRIDE);
-            else if (process.is_set() && process.percent == 23.f)
-                ++state.saw_previous_marker;
+    for (uint32_t t = 0; t < group.layer.tool_group_count(); ++t) {
+        slic3r_api::PrintingToolGroup tool = group.layer.tool_group(t);
+        for (uint32_t e = 0; e < tool.extrusion_count(); ++e) {
+            slic3r_api::MutableExtrusionEntity root = tool.extrusion(e).mutable_root();
+            if (writes_marker)
+                root.get_or_add(slic3r_api::EPropertyFan::key).set(23.f, FAN_REQUEST_MODE_OVERRIDE);
+            else if (const slic3r_api::EPropertyFan *fan = root.get(slic3r_api::EPropertyFan::key);
+                     fan != nullptr && fan->percent == 23.f)
+                ++saw_previous_marker;
         }
-    ++state.run_count;
-}
-
-const plugin_vtable *recording_vtable()
-{
-    static const plugin_vtable table = {
-        sizeof(plugin_vtable),
-        {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
-        &recording_data,
-        &recording_initialize,
-        nullptr,
-        &recording_setup,
-        &recording_setup_run,
-        &recording_run, nullptr
-    };
-    return &table;
-}
-
-// Register the two process-local scheduling probes once.
-void register_recording_editors()
-{
-    Orchestrator &orchestrator = Orchestrator::instance();
-    RecordingEditorState *states[] = {&g_first_editor, &g_second_editor};
-    for (RecordingEditorState *state : states) {
-        if (orchestrator.get_plugin(state->id) != nullptr)
-            continue;
-        state->descriptor = {sizeof(raw_plugin_descriptor), STEP_LAYER_EXTRUSION_EDIT, state->id, state->id,
-            "Records layer editor scheduling.", "", state->priority,
-            RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY, {}, 0, 0, nullptr, nullptr};
-        plugin_instance instance = {state, recording_vtable()};
-        REQUIRE(orchestrator.register_plugin(instance));
     }
+    ++group_count;
 }
 
-// Reset atomics between tests because plugin instances live process-wide.
-void reset_recording_editor(RecordingEditorState &state)
+void RecordingEditor::pipeline_finalize(PluginCall, slic3r_api::LayerExtrusionEdit::LayerEditPayload &batch,
+                                        EmptySession &, raw_pipeline_status status) const
 {
-    state.setup_count = 0;
-    state.setup_run_count = 0;
-    state.run_count = 0;
-    state.saw_previous_marker = 0;
-    state.payload_valid = true;
+    if (batch.groups[0].print == reinterpret_cast<const print_handle *>(stopped_print))
+        finalized.push_back(status);
+}
+
+// Register the probe for test lifetimes; the host borrows the static instance.
+RecordingEditor &stop_recording_editor(Orchestrator &host);
+
+RecordingEditor &stop_recording_editor(Orchestrator &host)
+{
+    static RecordingEditor editor(host, "test.layer_edit.stop", -20, true);
+    if (host.get_plugin(editor.id) == nullptr)
+        REQUIRE(host.register_plugin(editor.c_instance()));
+    return editor;
 }
 
 /*
@@ -2493,13 +2505,20 @@ TEST_CASE("Layer extrusion editor reports invalid printable flow before mutation
     orchestrator.reset_plugin_cancel();
 }
 
-TEST_CASE("Layer extrusion edit runner orders plugins and runs once per layer group",
+TEST_CASE("Layer extrusion edit runner orders complete provider batches and skips an empty plan",
           "[plugins][layer-extrusion-edit][speed][runner]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
-    register_recording_editors();
-    reset_recording_editor(g_first_editor);
-    reset_recording_editor(g_second_editor);
+    Orchestrator &host = Orchestrator::instance();
+    static RecordingEditor first(host, "test.layer_edit.first", -20, true);
+    static RecordingEditor second(host, "test.layer_edit.second", 20, false);
+    for (RecordingEditor *editor : {&first, &second}) {
+        if (host.get_plugin(editor->id) == nullptr)
+            REQUIRE(host.register_plugin(editor->c_instance()));
+        editor->setup_count = 0;
+        editor->group_count = 0;
+        editor->saw_previous_marker = 0;
+    }
 
     PreparedSpeedPrint prepared;
     const DynamicPrintConfig config = speed_config({
@@ -2511,18 +2530,236 @@ TEST_CASE("Layer extrusion edit runner orders plugins and runs once per layer gr
         {{ExtrusionRole::Perimeter, 0.2}}
     });
 
-    ScopedActivePlugins active({g_second_editor.id, g_first_editor.id});
-    Steps::StepLayerExtrusionEdition::run_step(Orchestrator::instance(), prepared.print);
+    ScopedActivePlugins active({second.id, first.id});
+    SECTION("ordered batches") {
+        Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, host, prepared.print);
+        CHECK(first.payload_valid.load());
+        CHECK(second.payload_valid.load());
+        CHECK(first.setup_count.load() == 1);
+        CHECK(second.setup_count.load() == 1);
+        CHECK(first.group_count.load() == 2);
+        CHECK(second.group_count.load() == 2);
+        CHECK(second.saw_previous_marker.load() == 2);
+    }
+    SECTION("no groups to lend") {
+        prepared.print.mutable_printing_plan().groups.clear();
+        Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, host, prepared.print);
+        CHECK(first.setup_count.load() == 0);
+        CHECK(second.setup_count.load() == 0);
+        CHECK(first.group_count.load() == 0);
+        CHECK(second.group_count.load() == 0);
+    }
+}
 
-    CHECK(g_first_editor.payload_valid.load());
-    CHECK(g_second_editor.payload_valid.load());
-    CHECK(g_first_editor.setup_count.load() == 1);
-    CHECK(g_second_editor.setup_count.load() == 1);
-    CHECK(g_first_editor.setup_run_count.load() == 2);
-    CHECK(g_second_editor.setup_run_count.load() == 2);
-    CHECK(g_first_editor.run_count.load() == 2);
-    CHECK(g_second_editor.run_count.load() == 2);
-    CHECK(g_second_editor.saw_previous_marker.load() == 2);
+TEST_CASE("Layer edit table admission requires the batch ABI",
+          "[plugins][abi][layer-extrusion-edit][runner]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    RecordingEditor editor(host, "test.layer_edit.admission", 0, false);
+    const std::string header = "steps/slic3r_step_layer_extrusion_edit.h";
+    const unsigned minor = GENERATE(0u, 1u, 2u);
+    std::vector<PluginApiRequirement> requirements;
+    if (minor != 0)
+        requirements.push_back({header, {1, uint16_t(minor)}});
+    Plugin package(editor.c_instance(), "", "test-package", requirements);
+    const char *error = package.validate_pipeline_interface();
+    if (minor < 2) {
+        REQUIRE(error != nullptr);
+        CHECK(std::string(error).find(header + " 1.2") != std::string::npos);
+        CHECK(package.pipeline_interface() == nullptr);
+    } else {
+        CHECK(error == nullptr);
+        CHECK(package.pipeline_interface() != nullptr);
+    }
+    for (Plugin *provider : host.get_all_plugins_for_step(STEP_LAYER_EXTRUSION_EDIT)) {
+        CAPTURE(provider->get_id());
+        CHECK(provider->validate_pipeline_interface() == nullptr);
+        CHECK(provider->pipeline_interface() != nullptr);
+    }
+}
+
+TEST_CASE("Layer edit resolves the first stop and finalizes only a returned session",
+          "[plugins][layer-extrusion-edit][runner]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    RecordingEditor &editor = stop_recording_editor(host);
+    using Stop = RecordingEditor::Stop;
+    const Stop stop = GENERATE(Catch::Generators::values<Stop>(
+        {Stop::HostFirst, Stop::PluginFirst, Stop::CancelPrint, Stop::BeforeSession}));
+    const DynamicPrintConfig config = speed_config({});
+    PreparedSpeedPrint failing, healthy;
+    prepare_ordered_plan(failing, config, {{{ExtrusionRole::Perimeter, 0.2}}});
+    prepare_ordered_plan(healthy, config, {{{ExtrusionRole::Perimeter, 0.2}}});
+    ScopedActivePlugins active({editor.id});
+    const Test::Plugins::ScopedPrintRun healthy_scope(host, healthy.print);
+    const Test::Plugins::ScopedPrintRun failing_scope(host, failing.print);
+    host.consume_plugin_messages();
+    editor.finalized.clear();
+    editor.stopped_print = &failing.print;
+    editor.stop = stop;
+    if (stop == Stop::CancelPrint)
+        CHECK_THROWS_AS(Steps::StepLayerExtrusionEdition::run_step(host, failing.print), CanceledException);
+    else
+        CHECK_THROWS_AS(Steps::StepLayerExtrusionEdition::run_step(host, failing.print), RuntimeError);
+    editor.stop = Stop::None;
+    editor.stopped_print = nullptr;
+
+    CHECK(host.is_plugin_cancelled(&failing.print));
+    CHECK_FALSE(host.is_plugin_cancelled(&healthy.print));
+    const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().step == STEP_LAYER_EXTRUSION_EDIT);
+    CHECK(messages.front().message == (stop == Stop::HostFirst ? "layer edit host probe" :
+                                      stop == Stop::BeforeSession ? "layer edit setup probe" : "layer edit plugin probe"));
+    if (stop == Stop::BeforeSession) {
+        CHECK(editor.finalized.empty());
+    } else {
+        REQUIRE(editor.finalized.size() == 1);
+        CHECK(editor.finalized.front() == (stop == Stop::CancelPrint || stop == Stop::HostFirst ?
+                                           RAW_PIPELINE_CANCELLED : RAW_PIPELINE_RUN_FAILED));
+    }
+    REQUIRE_NOTHROW(Steps::StepLayerExtrusionEdition::run_step(host, healthy.print));
+    REQUIRE(observed_plan_leaves(healthy.print).size() == 1);
+    CHECK(observed_plan_leaves(healthy.print).front().fan_speed == 23.f);
+}
+
+TEST_CASE("Isolated layer edit leaves both neighboring groups untouched",
+          "[plugins][layer-extrusion-edit][runner]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    PreparedSpeedPrint prepared;
+    const DynamicPrintConfig config = speed_config({{"default_fan_speed", "20"}, {"perimeter_fan_speed", "20"}});
+    prepare_ordered_plan(prepared, config, {{{ExtrusionRole::Perimeter, 0.2}},
+                                            {{ExtrusionRole::Perimeter, 0.2}},
+                                            {{ExtrusionRole::Perimeter, 0.2}}});
+    PrintingPlan &plan = prepared.print.mutable_printing_plan();
+    REQUIRE(plan.groups.size() == 1);
+    PrintingGroup &group = plan.groups.front();
+    REQUIRE(group.layers.size() == 3);
+    for (size_t i : {0u, 2u})
+        group.layers[i].tool_groups.front().extrusions.front().root->get_or_add_property<ExtrusionPropertyFan>()
+            .set(float(10 * i), FAN_REQUEST_MODE_OVERRIDE);
+    const std::vector<ObservedLeaf> before = observed_plan_leaves(prepared.print);
+    REQUIRE(before.size() == 3);
+    run_ctx_layer_extrusion_edition record{reinterpret_cast<const print_handle *>(&prepared.print),
+        reinterpret_cast<printing_plan_handle *>(&plan), reinterpret_cast<printing_group_handle *>(&group),
+        reinterpret_cast<printing_layer_group_handle *>(&group.layers[1]), 0, 1};
+    run_ctx_layer_extrusion_edition_batch batch{1, &record};
+    Orchestrator &host = Orchestrator::instance();
+    ScopedActivePlugins active({DEFAULT_FAN_PLUGIN});
+    Plugin *editor = host.get_plugin(DEFAULT_FAN_PLUGIN);
+    REQUIRE(editor != nullptr);
+    Test::Plugins::run_pipeline_plugin(host, prepared.print, STEP_LAYER_EXTRUSION_EDIT, *editor, &batch);
+    const std::vector<ObservedLeaf> after = observed_plan_leaves(prepared.print);
+    REQUIRE(after.size() == 3);
+    CHECK(before[1].fan_speed == -1.f);
+    CHECK(after[1].fan_speed == 20.f);
+    const auto key = slic3r_api::FanPolicy::context_property_key(host.handle());
+    for (size_t i : {0u, 2u}) {
+        CHECK(after[i].role == before[i].role);
+        CHECK(after[i].speed == before[i].speed);
+        CHECK(after[i].acceleration == before[i].acceleration);
+        CHECK(after[i].fan_speed == before[i].fan_speed);
+        CHECK(after[i].direct_property_count == before[i].direct_property_count);
+        const slic3r_api::ConstPrintingToolGroup tool(
+            reinterpret_cast<const printing_tool_group_handle *>(&group.layers[i].tool_groups.front()));
+        CHECK(key.get(tool.properties()) == nullptr);
+    }
+}
+
+TEST_CASE("Same-Z object copies retain separate edits across an empty plan group",
+          "[plugins][layer-extrusion-edit][runner]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const int threads = GENERATE(1, 4);
+    CAPTURE(threads);
+    PreparedSpeedPrint prepared;
+    const DynamicPrintConfig config = speed_config({
+        {"print_plan_builder", "ordering.plan_builder.by_object"}, {"complete_objects_step", "0"},
+        {"perimeter_speed", "37"}, {"first_layer_speed", "100%"},
+        {"default_acceleration", "900"}, {"perimeter_acceleration", "100%"}, {"first_layer_acceleration", "100%"},
+        {"default_fan_speed", "40"}, {"perimeter_fan_speed", "40"}
+    });
+    {
+        ScopedActivePlugins active({"ordering.plan_builder.by_object"}, true);
+        prepare_ordered_plan(prepared, config, {{{ExtrusionRole::Perimeter, 0.2}}}, 2);
+    }
+    PrintingPlan &plan = prepared.print.mutable_printing_plan();
+    REQUIRE(plan.groups.size() == 2);
+    REQUIRE(plan.groups[0].layers.size() == 1);
+    REQUIRE(plan.groups[1].layers.size() == 1);
+    REQUIRE(plan.groups[0].layers[0].layers.size() == 1);
+    REQUIRE(plan.groups[1].layers[0].layers == plan.groups[0].layers[0].layers);
+    REQUIRE(plan.groups[0].layers[0].print_z == plan.groups[1].layers[0].print_z);
+    auto &first = plan.groups[0].layers[0].tool_groups.front().extrusions.front();
+    auto &second = plan.groups[1].layers[0].tool_groups.front().extrusions.front();
+    REQUIRE(first.root.get() != second.root.get());
+    REQUIRE(first.printing_catalog_id != second.printing_catalog_id);
+    second.root->get_or_add_property<ExtrusionPropertyFan>().set(0.f, FAN_REQUEST_MODE_OVERRIDE);
+    plan.groups.emplace(plan.groups.begin() + 1);
+    tbb::task_arena arena(threads);
+    arena.execute([&] { run_editors(prepared, {DEFAULT_SPEED_PLUGIN, DEFAULT_ACCELERATION_PLUGIN, DEFAULT_FAN_PLUGIN}); });
+    CHECK(plan.groups[1].layers.empty());
+    const std::vector<ObservedLeaf> leaves = observed_plan_leaves(prepared.print);
+    REQUIRE(leaves.size() == 2);
+    for (const ObservedLeaf &leaf : leaves) {
+        CHECK(leaf.speed == 37.f);
+        CHECK(leaf.acceleration == 900.f);
+    }
+    CHECK(leaves[0].fan_speed == 40.f);
+    CHECK(leaves[1].fan_speed == 0.f);
+    REQUIRE(prepared.source_roots.size() == 1);
+    std::vector<ObservedLeaf> source;
+    collect_observed_leaves(*prepared.source_roots.front(), {}, source);
+    REQUIRE(source.size() == 1);
+    CHECK(source.front().speed == -1.f);
+    CHECK(source.front().acceleration == -1.f);
+    CHECK(source.front().fan_speed == -1.f);
+}
+
+TEST_CASE("Two Prints overlap inside the same layer speed provider",
+          "[plugins][layer-extrusion-edit][runner]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    PreparedSpeedPrint first, second;
+    prepare_ordered_plan(first, speed_config({{"perimeter_speed", "35"}, {"first_layer_speed", "100%"}}),
+                         {{{ExtrusionRole::Perimeter, 0.2}}});
+    prepare_ordered_plan(second, speed_config({{"perimeter_speed", "63"}, {"first_layer_speed", "100%"}}),
+                         {{{ExtrusionRole::Perimeter, 0.2}}});
+    std::mutex mutex;
+    std::condition_variable rendezvous;
+    unsigned arrived = 0;
+    bool timed_out = false;
+    const auto progress = [&](const PrintBase::SlicingStatus &status) {
+        if (status.main_text != "Resolving extrusion speed")
+            return;
+        std::unique_lock<std::mutex> lock(mutex);
+        ++arrived;
+        rendezvous.notify_all();
+        if (!rendezvous.wait_for(lock, std::chrono::seconds(10), [&] { return arrived == 2; }))
+            timed_out = true;
+    };
+    first.print.set_status_callback(progress);
+    second.print.set_status_callback(progress);
+    ScopedActivePlugins active({DEFAULT_SPEED_PLUGIN});
+    Orchestrator &host = Orchestrator::instance();
+    const auto run = [&](Print &print) {
+        Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, host, print);
+    };
+    std::future<void> a = std::async(std::launch::async, run, std::ref(first.print));
+    std::future<void> b = std::async(std::launch::async, run, std::ref(second.print));
+    REQUIRE_NOTHROW(a.get());
+    REQUIRE_NOTHROW(b.get());
+    CHECK(arrived == 2);
+    CHECK_FALSE(timed_out);
+    const std::vector<ObservedLeaf> first_leaves = observed_plan_leaves(first.print);
+    const std::vector<ObservedLeaf> second_leaves = observed_plan_leaves(second.print);
+    REQUIRE(first_leaves.size() == 1);
+    REQUIRE(second_leaves.size() == 1);
+    CHECK(first_leaves.front().speed == 35.f);
+    CHECK(second_leaves.front().speed == 63.f);
 }
 
 TEST_CASE("Layer fan plugin exposes its independent contract",

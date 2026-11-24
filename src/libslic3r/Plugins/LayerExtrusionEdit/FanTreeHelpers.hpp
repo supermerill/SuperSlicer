@@ -16,7 +16,7 @@
 
 #include "ExtrusionProcessParameterHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/FanPolicy.hpp"
-#include "LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace FanTreeHelpers {
 using LeafAction = std::function<void(MutableExtrusionEntity, const ProcessParameterHelpers::EffectiveTreeState &)>;

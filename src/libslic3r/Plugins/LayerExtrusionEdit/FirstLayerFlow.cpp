@@ -47,7 +47,7 @@ regional masks live in task scratch and are released before the task ends.
 #include <vector>
 
 #include "ExtrusionProcessParameterHelpers.hpp"
-#include "LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "RegionalProcessParameterHelpers.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"

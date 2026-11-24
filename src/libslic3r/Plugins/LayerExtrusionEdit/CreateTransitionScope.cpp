@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "ExtrusionScopeHelpers.hpp"
-#include "LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/ExtrusionProperties.hpp"

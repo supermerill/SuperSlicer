@@ -77,7 +77,7 @@ worker callback, so their mutable caches are not shared between workers.
 #include "AvoidCrossing/PerimeterCrossing.hpp"
 #include "AvoidCrossing/LayerInputCache.hpp"
 #include "AvoidCrossing/TravelRouter.hpp"
-#include "LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "TravelConnectionHelpers.hpp"
 
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace AvoidCrossingPerimetersTravelPlugin {

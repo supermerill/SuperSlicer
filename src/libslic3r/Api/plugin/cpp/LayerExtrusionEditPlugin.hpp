@@ -5,25 +5,21 @@
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 
-// Internal provider interface for editing the cloned extrusion trees of a Print.
+// Provider interface for editing the cloned extrusion trees of a Print.
 // The host lends a non-empty ordered batch through finalization. The tool-change
 // provider alone may resolve tool IDs across the batch during serial preparation.
 // Keep the plan hierarchy fixed. A worker may edit only its current
 // layer group and read only stable plan fields and joined summaries. The views
 // document the write scope; the host does not enforce it.
 //
-// Derive from LayerExtrusionEditPlugin<State>. Create State in prepare(); use
+// Derive from LayerExtrusionEditPlugin<Session>. Create the session in prepare(); use
 // prepare_groups() and for_each_group() if all groups must be scanned before
 // edit_group(). Store any retained allocation in call.storage(), not the scratch
-// passed to the group callback. All tasks join before State is destroyed.
+// passed to the group callback. All tasks join before the session is destroyed.
 namespace slic3r_api::LayerExtrusionEdit {
 
-// Internal wire batch around the existing per-group records.
-struct LayerEditPayload
-{
-    uint32_t count;
-    const run_ctx_layer_extrusion_edition *groups;
-};
+// The public C batch passed through the pipeline table.
+using LayerEditPayload = run_ctx_layer_extrusion_edition_batch;
 
 // Borrowed views of a layer group and its location in the ordered plan.
 struct LayerEditGroup
@@ -87,7 +83,7 @@ private:
     // Bind every provider derived from this base to the layer editing step.
     slicing_step_t step_impl() const noexcept final { return STEP_LAYER_EXTRUSION_EDIT; }
 
-    // Adapt the borrowed wire batch to the serial preparation hook.
+    // Adapt the borrowed C batch to the serial preparation hook.
     std::unique_ptr<Session> pipeline_setup(PluginCall call, LayerEditPayload &payload) const final
     {
         return prepare(call, LayerEditBatch(payload));

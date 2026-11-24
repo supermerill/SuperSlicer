@@ -220,10 +220,9 @@ Plugin::Plugin(plugin_instance c_api,
     // An explicit empty group opts out of the generated selector for a service.
     this->m_exclusive_group = data->exclusive_group != nullptr ? data->exclusive_group : this->m_id;
     this->m_step = data->step;
-    const bool internal_layer_pipeline = m_step == STEP_LAYER_EXTRUSION_EDIT && m_package_root.empty();
     if (!has_legacy_lifecycle() &&
         ((!Steps::step_uses_pipeline_runner(m_step) && m_step != PERIMETER_GENERATION_MODULE &&
-          m_step != INFILL_SURFACE_RECIPE_MODIFIER && m_step != INFILL_PATTERN && !internal_layer_pipeline) ||
+          m_step != INFILL_SURFACE_RECIPE_MODIFIER && m_step != INFILL_PATTERN) ||
          m_validated_vtable.get_interface == nullptr))
         throw std::runtime_error("Plugin '" + m_id + "' has no supported execution path.");
     // Service kinds have no checkpoint-owned execution lifetime to pair with a clear callback.
@@ -263,6 +262,8 @@ const char *Plugin::validate_pipeline_interface() noexcept
 {
     m_pipeline_interface = nullptr;
     m_interface_error = nullptr;
+    if (m_step == STEP_LAYER_EXTRUSION_EDIT && m_validated_vtable.get_interface == nullptr)
+        return m_interface_error = "slic3r.pipeline is required for STEP_LAYER_EXTRUSION_EDIT";
     if (m_validated_vtable.get_interface == nullptr)
         return m_step == STEP_INFILL ? (m_interface_error = "slic3r.pipeline is required for STEP_INFILL") : nullptr;
     const raw_interface_header *header;
@@ -272,7 +273,7 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_interface_error = "get_interface threw an exception";
     }
     if (header == nullptr)
-        return m_step != STEP_INFILL && has_legacy_lifecycle() ? nullptr :
+        return m_step != STEP_INFILL && m_step != STEP_LAYER_EXTRUSION_EDIT && has_legacy_lifecycle() ? nullptr :
             (m_interface_error = "slic3r.pipeline is missing");
     if (header->struct_size < sizeof(raw_interface_header))
         return m_interface_error = "slic3r.pipeline has an incomplete header";
@@ -287,14 +288,13 @@ const char *Plugin::validate_pipeline_interface() noexcept
     if (table->setup == nullptr || table->run == nullptr || table->finalize == nullptr)
         return m_interface_error = "slic3r.pipeline has missing callbacks";
 
-    // Only built-in layer editors may publish the internal batch before a public
-    // payload exists.
-    if (Steps::step_uses_pipeline_runner(m_step) ||
-        (m_step == STEP_LAYER_EXTRUSION_EDIT && m_package_root.empty())) {
+    if (Steps::step_uses_pipeline_runner(m_step)) {
         if (has_clear())
             return m_interface_error = "slic3r.pipeline cannot use a legacy clear callback";
         if (m_step == STEP_PERIMETER && !declares_payload("steps/slic3r_step_perimeter.h", 1, 1))
             return m_interface_error = "STEP_PERIMETER pipeline requires steps/slic3r_step_perimeter.h 1.1 or later within major 1";
+        if (m_step == STEP_LAYER_EXTRUSION_EDIT && !declares_payload("steps/slic3r_step_layer_extrusion_edit.h", 1, 2))
+            return m_interface_error = "STEP_LAYER_EXTRUSION_EDIT pipeline requires steps/slic3r_step_layer_extrusion_edit.h 1.2 or later within major 1";
         m_pipeline_interface = table;
     }
     return nullptr;

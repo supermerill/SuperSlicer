@@ -162,9 +162,9 @@ public:
     using RuntimeError::RuntimeError;
 };
 
-// Claim the first infill failure for this Print or for the execution bound to this thread.
+// Claim the first host failure for this Print or for the execution bound to this thread.
 // Without a registered execution, retain the host's usual stop behavior.
-inline bool claim_infill_host_failure(Orchestrator &orchestrator, const Print *print)
+inline bool claim_first_host_failure(Orchestrator &orchestrator, const Print *print)
 {
     if (print != nullptr && print->canceled())
         return false;
@@ -179,7 +179,7 @@ inline bool claim_infill_host_failure(Orchestrator &orchestrator, const Print *p
 // PluginStopped keeps the stop requested without adding a message.
 // CanceledException is left for the runner to rethrow at the next phase boundary.
 // Other exceptions request a host-failure stop, then try to log and queue an error message.
-// Infill shares the first-stop arbitration with its plugins; only the winner reports.
+// Infill and layer extrusion editing share first-stop arbitration with their plugins.
 // Failure to build or record that message must not undo the stop request.
 inline void contain_callback_failure(Orchestrator &orchestrator, slicing_step_t step, const Print *print = nullptr) noexcept
 {
@@ -187,8 +187,8 @@ inline void contain_callback_failure(Orchestrator &orchestrator, slicing_step_t 
     // allocate, so their failure is swallowed: it must neither escape nor undo the cancellation request.
     const auto record = [&orchestrator, step, print](const char *message) noexcept {
         try {
-            if (step == STEP_INFILL) {
-                if (!claim_infill_host_failure(orchestrator, print))
+            if (step == STEP_INFILL || step == STEP_LAYER_EXTRUSION_EDIT) {
+                if (!claim_first_host_failure(orchestrator, print))
                     return;
             } else
                 orchestrator.request_plugin_cancel_after_host_failure(print);

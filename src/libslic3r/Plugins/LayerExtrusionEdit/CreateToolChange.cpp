@@ -15,7 +15,7 @@ documented in the header.
 */
 
 #include "CreateToolChange.hpp"
-#include "LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 
 #include <algorithm>
 #include <atomic>

@@ -281,6 +281,20 @@ same payload prefix and execute one island at a time. On both paths,
 outside its current island or from another thread. It leaves the source
 and destination unchanged when it refuses the call for either reason.
 
+## Layer extrusion editing
+
+A `STEP_LAYER_EXTRUSION_EDIT` provider publishes `slic3r.pipeline` and
+declares `steps/slic3r_step_layer_extrusion_edit.h = 1.2` in `[abi]`.
+The 1.2 batch lends `{count, groups}` from setup through finalization.
+The 1.1 record layout is unchanged, but a 1.1 declaration does not admit
+a provider. The host no longer dispatches legacy callbacks for this step.
+
+C++ providers can derive from `LayerExtrusionEditPlugin<Session>`. Keep the
+plan hierarchy fixed, read stable fields or joined results, and edit only
+the current layer group. The built-in tool-change provider alone resolves
+tool IDs across groups in serial preparation. Empty plans do not invoke
+providers. Python views remain available; Python cannot provide this step.
+
 ## Infill
 
 `steps/slic3r_step_infill.h` 2.1 adds a pipeline batch of borrowed object

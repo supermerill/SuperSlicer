@@ -20,7 +20,7 @@
 #include "libslic3r/ExtrusionProperty.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
-#include "libslic3r/Plugins/LayerExtrusionEdit/LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Plugins/PrintingPlan/PrintingLayerEntryStateProperties.h"
 #include "libslic3r/Steps/StepLayerExtrusionEdition.hpp"
 
@@ -34,12 +34,12 @@ order, while every parallel run may write only the properties of its assigned
 layer-group.
 Fixture trees acquire canonical storage when they enter the plan, before the
 stage validates them. Identity assertions borrow the published root thereafter.
-The mixed-dispatch test uses the pipeline producer and a legacy consumer before
-a typed probe. It checks that the consumer sees every published position and
-that the probe receives all layers in one session.
+The provider-order test uses the entry-state producer and two consumers.
+It checks that the first consumer sees every published position and that
+the second receives all layers in one session.
 
-    Mixed-dispatch test
-    `-- run_step() dispatches the producer, legacy consumer and typed probe in order
+    Provider-order test
+    `-- run_step() dispatches the producer and both consumers in order
         |-- prepare() checks the batch and builds a session
         `-- edit_group() marks each position with its batch index
 */
@@ -47,7 +47,6 @@ that the probe receives all layers in one session.
 namespace {
 using namespace Slic3r;
 using namespace Slic3r::Printing;
-using slic3r_api::PluginBase;
 using slic3r_api::ConstPluginProperties;
 using slic3r_api::PluginProperties;
 using slic3r_api::PluginPropertyKey;
@@ -99,7 +98,7 @@ private:
     const char *id_impl() const noexcept override { return TYPED_PROBE; }
     // The test selects both providers explicitly.
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
-    // Place the probe after both the entry-state producer and the legacy consumer.
+    // Place the probe after both the entry-state producer and the first consumer.
     int32_t priority_impl() const noexcept override { return -59; }
     // Check that the whole plan, not just the first layer, is available before editing.
     std::unique_ptr<uint32_t> prepare(slic3r_api::PluginCall, const slic3r_api::LayerExtrusionEdit::LayerEditBatch &batch)
@@ -128,7 +127,8 @@ Probe scheduled after the producer. It deliberately reads only its current
 layer-group, proving that the host's plugin barrier makes every snapshot visible
 without following a predecessor pointer.
 */
-class EntryStateConsumerProbe : public PluginBase
+class EntryStateConsumerProbe :
+    public slic3r_api::LayerExtrusionEdit::LayerExtrusionEditPlugin<slic3r_api::EmptySession>
 {
 public:
     static EntryStateConsumerProbe &instance(orchestrator_handle *orchestrator)
@@ -138,7 +138,7 @@ public:
     }
 
     explicit EntryStateConsumerProbe(orchestrator_handle *orchestrator) :
-        PluginBase(orchestrator),
+        LayerExtrusionEditPlugin(orchestrator),
         m_position_key(printing_layer_entry_position_property_key(orchestrator)),
         m_tool_key(printing_layer_entry_tool_property_key(orchestrator))
     {}
@@ -160,21 +160,21 @@ private:
         return "Checks layer entry-state publication barriers.";
     }
     const char *exclusive_group_impl() const noexcept override { return ""; }
-    slicing_step_t step_impl() const noexcept override { return STEP_LAYER_EXTRUSION_EDIT; }
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return -60; }
 
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Open a session without retaining any plan data.
+    std::unique_ptr<slic3r_api::EmptySession> prepare(
+        slic3r_api::PluginCall, const slic3r_api::LayerExtrusionEdit::LayerEditBatch &) const override
     {
-        const run_ctx_layer_extrusion_edition *ctx =
-            plugin_ctx_as_layer_extrusion_edition(run_ctx);
-        if (ctx == nullptr || ctx->layer_group == nullptr) {
-            ++m_missing_count;
-            return;
-        }
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
 
-        const slic3r_api::PrintingLayerGroup layer(ctx->layer_group);
-        const ConstPluginProperties properties = layer.properties();
+    // Count the current layer and check both entry properties from the producer.
+    void edit_group(slic3r_api::PluginCall, slic3r_api::LayerExtrusionEdit::LayerEditGroup group,
+                    slic3r_api::EmptySession &, storage_handle *) const override
+    {
+        const ConstPluginProperties properties = std::as_const(group.layer).properties();
         if (m_position_key.get(properties) == nullptr || m_tool_key.get(properties) == nullptr)
             ++m_missing_count;
         ++m_run_count;
@@ -495,7 +495,7 @@ TEST_CASE("Layer entry state is replaced on rerun and visible to later plugins",
     CHECK_FALSE(replaced_tool->has_active_tool());
 }
 
-// Run the pipeline producer, legacy consumer and typed probe and inspect their effects.
+// Run the producer and both consumers, then inspect the published entry state.
 TEST_CASE("Layer edit dispatch completes each provider before starting the next",
           "[plugins][layer-extrusion-edit][pipeline-v2]")
 {

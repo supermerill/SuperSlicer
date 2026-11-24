@@ -648,14 +648,16 @@ class PythonPrintingPlanViewTests(unittest.TestCase):
             ctypes.c_void_p(10),
             ctypes.c_void_p(20),
             ctypes.c_void_p(30),
-            0,
-            0,
+            2,
+            3,
         )
         common.step = self.generated.STEP_LAYER_EXTRUSION_EDIT
         common.data = ctypes.addressof(layer_payload)
         layer = self.execution.LayerExtrusionEditContext.from_layer_extrusion_edit_run_context(
             api, ctypes.addressof(common)
         )
+        self.assertEqual(layer.layer_extrusion_edit_group_index(), 2)
+        self.assertEqual(layer.layer_extrusion_edit_layer_group_index(), 3)
         self.assertIsInstance(layer.layer_extrusion_edit_plan(), self.views.PrintingPlan)
         self.assertNotIsInstance(
             layer.layer_extrusion_edit_plan(), self.views.MutablePrintingPlan

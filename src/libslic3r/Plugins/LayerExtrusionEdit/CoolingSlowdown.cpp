@@ -86,7 +86,7 @@ listed "Custom", which only exists for custom G-code and never as a plan leaf.)
 #include <vector>
 
 #include "ExtrusionProcessParameterHelpers.hpp"
-#include "LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "SlowdownSolver.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/cpp/PrintingLayerTimeProperty.hpp"

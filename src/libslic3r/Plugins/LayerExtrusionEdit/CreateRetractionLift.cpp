@@ -32,7 +32,7 @@ pass contract and the prerequisites on transition scopes.
 #include <vector>
 
 #include "ExtrusionScopeHelpers.hpp"
-#include "LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "TravelPhaseHelpers.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"

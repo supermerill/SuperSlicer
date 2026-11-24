@@ -41,6 +41,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
 #include "libslic3r/Api/plugin/c/slic3r_clipper.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
@@ -82,6 +83,13 @@ _Static_assert(SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR == 2u && SLIC3R_PLUGIN_API_ST
                _Generic(((pipeline_infill_payload *)0)->count, uint32_t: 1, default: 0) &&
                _Generic(((pipeline_infill_payload *)0)->objects, const run_ctx_generate_infill *: 1, default: 0),
                "Infill pipeline 2.1 object batch");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MAJOR == 1u &&
+               SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MINOR == 2u &&
+               offsetof(run_ctx_layer_extrusion_edition_batch, count) == 0 &&
+               _Generic(((run_ctx_layer_extrusion_edition_batch *)0)->count, uint32_t: 1, default: 0) &&
+               _Generic(((run_ctx_layer_extrusion_edition_batch *)0)->groups,
+                        const run_ctx_layer_extrusion_edition *: 1, default: 0),
+               "Layer edit pipeline 1.2 layer group batch");
 _Static_assert(_Generic(((run_ctx_generate_infill *)0)->run_island,
                         int32_t (*)(const run_ctx_generate_infill *, const plugin_call_context *,
                                     const layer_island_handle *, void *, infill_generate_island_fn): 1, default: 0) &&

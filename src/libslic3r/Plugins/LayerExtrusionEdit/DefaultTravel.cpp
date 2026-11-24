@@ -19,7 +19,7 @@ and final materialization flags.
 */
 
 #include "DefaultTravel.hpp"
-#include "LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "TravelConnectionHelpers.hpp"
 
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace DefaultTravelPlugin {

@@ -172,8 +172,8 @@ static bool check_freeze(const Print *print, slicing_step_t last_editor_step, co
         Orchestrator &orchestrator = Orchestrator::instance();
         try {
             const slicing_step_t step = print->running_step();
-            if (step == STEP_INFILL) {
-                if (!Steps::Detail::claim_infill_host_failure(orchestrator, print))
+            if (step == STEP_INFILL || step == STEP_LAYER_EXTRUSION_EDIT) {
+                if (!Steps::Detail::claim_first_host_failure(orchestrator, print))
                     return false;
             } else {
                 orchestrator.request_plugin_cancel_after_host_failure(print);

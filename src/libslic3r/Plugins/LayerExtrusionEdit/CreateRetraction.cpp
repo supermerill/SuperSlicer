@@ -40,7 +40,7 @@ small scalar cache so parallel workers never inspect or mutate another layer.
 #include <vector>
 
 #include "ExtrusionScopeHelpers.hpp"
-#include "LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_extrusion_edit.h"

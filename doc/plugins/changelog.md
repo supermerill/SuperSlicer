@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `STEP_LAYER_EXTRUSION_EDIT` now requires `slic3r.pipeline` and a 1.2
+  payload declaration. The new batch wraps unchanged 1.1 records. Legacy
+  callbacks are no longer dispatched; Python retains its plan views but
+  cannot provide this step.
 - `STEP_INFILL` now requires `slic3r.pipeline` and a 2.1 payload declaration.
   The 2.0 header remains ABI-compatible for other uses. Payload 2.1
   supplies object records with `run_island`; Default discovers recipes in setup

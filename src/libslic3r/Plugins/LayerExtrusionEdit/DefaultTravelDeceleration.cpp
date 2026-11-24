@@ -45,7 +45,7 @@ Real-object output must retain its source regions.
 #include <vector>
 
 #include "ExtrusionProcessParameterHelpers.hpp"
-#include "LayerExtrusionEditPlugin.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_extrusion_polyline.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"

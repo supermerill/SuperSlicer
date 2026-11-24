@@ -14,26 +14,22 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Printing/PrintingPlanValidation.hpp"
-#include "libslic3r/Plugins/LayerExtrusionEdit/LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Steps/StepRunner.hpp"
-#include "libslic3r/Thread.hpp"
 
 /* Run layer-editing plugins on the Print's owned, ordered PrintingPlan. Each
    plugin finishes all its layer groups before the next plugin starts. Numeric
    locations survive across plugin calls. Pipeline providers borrow one batch
-   with freshly constructed records until their session is finalized. Other
-   providers prepare and run each layer group using the legacy callbacks.
-   Debug boundary checks diagnose legacy or null owned nodes without repairing
-   them. Plugin errors and cancellation propagate through the normal host runner.
+   with freshly constructed records until their session is finalized. Debug
+   boundary checks diagnose invalid owned nodes without repairing them. Plugin
+   and host callback errors share the Print's first stop; Print cancellation
+   takes precedence.
 
        run_step()
            |-- validate_pre() [canonical plan storage in Debug]
            |-- collect_layer_run_locations()
-           |-- run_provider() [select the dispatch for one complete pass]
-           |   |-- Detail::run_pipeline_plugin() [lend records through finalization]
-           |   `-- run_plugin() [legacy callbacks with the original barriers]
-           |       |-- make_layer_run_context()
-           |       `-- plugin setup/setup_run/run with StepRunner error guards
+           |-- run_provider() [one pipeline execution, skipped for an empty plan]
+           |   |-- make_layer_run_context() [borrow groups in plan order]
+           |   `-- Detail::run_pipeline_plugin() [lend records through finalization]
            `-- validate_post() [canonical output in Debug]
 */
 
@@ -56,17 +52,8 @@ run_ctx_layer_extrusion_edition make_layer_run_context(Print &print,
                                                        Printing::PrintingPlan &plan,
                                                        const LayerRunLocation &location);
 
-// Run one plugin over every layer group. setup() sees the first payload so it
-// may prepare immutable plan-wide data before per-layer work starts.
-void run_plugin(Orchestrator &orchestrator,
-                Print &print,
-                Printing::PrintingPlan &plan,
-                Plugin &plugin,
-                const std::vector<LayerRunLocation> &locations);
-
-// Run one provider to completion. A pipeline provider borrows plan records until
-// finalization and shares the first plugin error with the Print's run context.
-// A legacy provider gets its original callbacks and progress completion.
+// Lend the provider all layer records through finalization. An empty batch
+// completes progress without a call. Share the first stop with the Print.
 // Allocation, cancellation and provider failures propagate to the caller.
 void run_provider(Orchestrator &orchestrator, Print &print, Printing::PrintingPlan &plan,
                   Plugin &plugin, const std::vector<LayerRunLocation> &locations);
@@ -100,84 +87,23 @@ run_ctx_layer_extrusion_edition make_layer_run_context(Print &print,
     return payload;
 }
 
-void run_plugin(Orchestrator &orchestrator,
-                Print &print,
-                Printing::PrintingPlan &plan,
-                Plugin &plugin,
-                const std::vector<LayerRunLocation> &locations)
-{
-    if (locations.empty())
-        return;
-
-    assert(locations.size() <= UINT32_MAX);
-    std::atomic_bool execution_error { false };
-    plugin_host_context host_context =
-        Detail::prepare_guarded_plugin_host_context(
-            orchestrator, STEP_LAYER_EXTRUSION_EDIT, plugin, print, execution_error);
-    host_context.object_count = locations.size();
-    plugin_run_context run_context =
-        orchestrator.prepare_plugin_run_context(STEP_LAYER_EXTRUSION_EDIT, &plugin, &host_context);
-
-    // setup() is serialized and receives a real plan payload. The plugin may
-    // scan the complete plan here, but structural edits are forbidden because
-    // the numeric work list below must remain valid for all parallel runs.
-    run_ctx_layer_extrusion_edition setup_payload = make_layer_run_context(print, plan, locations.front());
-    run_context.data = &setup_payload;
-    plugin.setup(run_context, uint32_t(locations.size()));
-    Detail::throw_if_plugin_stopped(orchestrator, print, STEP_LAYER_EXTRUSION_EDIT, plugin, execution_error, "setup");
-
-    parallel_for(size_t(0), locations.size(), [&](const size_t idx) {
-        plugin_host_context local_host_context = host_context;
-        local_host_context.object_idx = idx;
-        plugin_run_context local_run_context = run_context;
-        local_run_context.host_context = &local_host_context;
-        if (local_run_context.is_cancelled != nullptr &&
-            local_run_context.is_cancelled(local_run_context.host_context))
-            return;
-
-        run_ctx_layer_extrusion_edition payload = make_layer_run_context(print, plan, locations[idx]);
-        local_run_context.data = &payload;
-        plugin.setup_run(local_run_context);
-    });
-    Detail::throw_if_plugin_stopped(orchestrator, print, STEP_LAYER_EXTRUSION_EDIT, plugin, execution_error, "setup_run");
-
-    parallel_for(size_t(0), locations.size(), [&](const size_t idx) {
-        plugin_host_context local_host_context = host_context;
-        local_host_context.object_idx = idx;
-        plugin_run_context local_run_context = run_context;
-        local_run_context.host_context = &local_host_context;
-        if (local_run_context.is_cancelled != nullptr &&
-            local_run_context.is_cancelled(local_run_context.host_context))
-            return;
-
-        run_ctx_layer_extrusion_edition payload = make_layer_run_context(print, plan, locations[idx]);
-        local_run_context.data = &payload;
-        plugin.run(local_run_context);
-    });
-    Detail::throw_if_plugin_stopped(orchestrator, print, STEP_LAYER_EXTRUSION_EDIT, plugin, execution_error, "run");
-}
-
 void run_provider(Orchestrator &orchestrator, Print &print, Printing::PrintingPlan &plan,
                   Plugin &plugin, const std::vector<LayerRunLocation> &locations)
 {
-    const raw_pipeline_interface *table = plugin.pipeline_interface();
-    if (table == nullptr) {
-        run_plugin(orchestrator, print, plan, plugin, locations);
+    if (locations.empty()) {
         print.pipeline_progress().complete_plugin(STEP_LAYER_EXTRUSION_EDIT, plugin.get_id());
-    } else if (locations.empty()) {
-        print.pipeline_progress().complete_plugin(STEP_LAYER_EXTRUSION_EDIT, plugin.get_id());
-    } else {
-        if (locations.size() > (std::numeric_limits<uint32_t>::max)())
-            throw std::overflow_error("Layer edit group count exceeds the pipeline batch limit.");
-        std::vector<run_ctx_layer_extrusion_edition> records;
-        records.reserve(locations.size());
-        for (const LayerRunLocation &location : locations)
-            records.push_back(make_layer_run_context(print, plan, location));
-        slic3r_api::LayerExtrusionEdit::LayerEditPayload payload{uint32_t(records.size()), records.data()};
-        std::atomic_bool first_error{false};
-        Detail::run_pipeline_plugin(orchestrator, print, STEP_LAYER_EXTRUSION_EDIT, plugin, *table, &payload,
-                                    {}, &first_error);
+        return;
     }
+    if (locations.size() > (std::numeric_limits<uint32_t>::max)())
+        throw std::overflow_error("Layer edit group count exceeds the pipeline batch limit.");
+    std::vector<run_ctx_layer_extrusion_edition> records;
+    records.reserve(locations.size());
+    for (const LayerRunLocation &location : locations)
+        records.push_back(make_layer_run_context(print, plan, location));
+    run_ctx_layer_extrusion_edition_batch payload{uint32_t(records.size()), records.data()};
+    std::atomic_bool first_error{false};
+    Detail::run_pipeline_plugin(orchestrator, print, STEP_LAYER_EXTRUSION_EDIT, plugin,
+                                *plugin.pipeline_interface(), &payload, {}, &first_error);
 }
 
 } // namespace
