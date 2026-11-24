@@ -43,7 +43,6 @@ from slic3r_api_generated import (
     RAW_PRESET_TYPE_FFF_PRINT,
     STEP_NONE,
 )
-from slic3r_bridge_detector_views import BridgeDetector, create_bridge_detector
 from slic3r_config_def_views import (
     ConfigOptionDefinition,
     ConfigOptionKey,
@@ -322,11 +321,6 @@ class OrchestratorView:
     def execute_empty(self, plugin: PluginView, print=None) -> int:
         """Run only plugin setup with no per-run payload callbacks."""
         return self.execute(plugin, (), print)
-
-    @abi_requires_headers("slic3r_bridge_detector.h", "slic3r_orchestrator.h")
-    def create_bridge_detector(self, **kwargs) -> BridgeDetector:
-        """Create an owning bridge-detector instance through this orchestrator."""
-        return create_bridge_detector(self.api, self.c_handle(), **kwargs)
 
 
 __all__ = ["OrchestratorView", "PluginView"]

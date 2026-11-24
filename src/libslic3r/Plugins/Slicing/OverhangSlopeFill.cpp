@@ -353,7 +353,7 @@ ClipperOperand bridgeable_overhangs(storage_handle *storage,
         input.spacing = bridge_flow.spacing;
         input.precision = precision;
         input.layer_id = upper_layer_idx;
-        BridgeDetector detector(orchestrator_create_bridge_detector(nullptr, &input));
+        BridgeDetector detector(orchestrator_create_bridge_detector(nullptr, run_ctx.context(), &input));
         detector.set_max_bridge_length(bridge_threshold.is_enabled() ?
                                            scale_d(std::max(0., bridge_threshold.get_float())) :
                                            -1.);

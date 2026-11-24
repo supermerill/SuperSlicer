@@ -154,10 +154,8 @@ struct Orchestrator::RunContext::State
 };
 
 namespace {
-// RunScope borrows and restores both parts of this thread's innermost binding.
-// A worker can carry both even if its Print is not registered in the host map.
+// RunScope borrows and restores this thread's innermost run binding.
 thread_local Orchestrator::RunContext *g_active_run_context = nullptr;
-thread_local Print *g_active_run_print = nullptr;
 }
 
 // Return whether every field of the two selector declarations is equal.
@@ -1603,7 +1601,7 @@ void Orchestrator::RunContext::reset_plugin_cancel()
 
 Orchestrator::RunScope::RunScope(Orchestrator &orchestrator, RunContext *context, Print *print, bool register_print)
     : orchestrator_(&orchestrator), context_(context), previous_context_(g_active_run_context),
-      previous_print_(g_active_run_print), print_(print)
+      print_(print)
 {
     if (register_print && print_ != nullptr) {
         std::lock_guard<std::mutex> lock(orchestrator_->m_run_contexts_mutex);
@@ -1614,7 +1612,6 @@ Orchestrator::RunScope::RunScope(Orchestrator &orchestrator, RunContext *context
         owns_registration_ = inserted.second;
     }
     g_active_run_context = context_;
-    g_active_run_print = context_ == nullptr ? nullptr : print_;
 }
 
 Orchestrator::RunScope::~RunScope()
@@ -1624,7 +1621,6 @@ Orchestrator::RunScope::~RunScope()
         orchestrator_->m_run_contexts.erase(print_);
     }
     g_active_run_context = previous_context_;
-    g_active_run_print = previous_print_;
 }
 
 Orchestrator::RunScope Orchestrator::enter_run(RunContext &context, Print *print)
@@ -1645,11 +1641,6 @@ Orchestrator::RunContext *Orchestrator::find_run_context(const Print *print) con
     std::lock_guard<std::mutex> lock(m_run_contexts_mutex);
     const std::map<const Print *, RunContext *>::const_iterator found = m_run_contexts.find(print);
     return found != m_run_contexts.end() ? found->second : nullptr;
-}
-
-Print *Orchestrator::active_run_print() const noexcept
-{
-    return g_active_run_print;
 }
 
 bool Orchestrator::register_plugin(plugin_instance plugin) {

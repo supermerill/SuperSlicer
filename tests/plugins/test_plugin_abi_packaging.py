@@ -143,7 +143,7 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME"], 61)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_PLUGIN_CALL_CONTEXT"], 62)
         self.assertEqual(catalog["headers"]["slic3r_config_def.h"]["version"], [1, 7])
-        self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [4, 0])
+        self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [5, 0])
         self.assertEqual(catalog["headers"]["slic3r_def.h"]["version"], [1, 8])
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_PIPELINE_INTERFACE"], 63)
         self.assertNotIn("slic3r_pipeline_interface.h", catalog["headers"])
@@ -339,6 +339,12 @@ class AbiPackagingTests(unittest.TestCase):
                 seam_header, catalog["python_symbols"]["RawSeamPlacerInterface"],
             )
             self.assertNotIn("RawSeamPlacerInstance", catalog["python_symbols"])
+            self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [5, 0])
+            self.assertEqual(catalog["headers"]["slic3r_bridge_detector.h"]["version"], [2, 0])
+            self.assertNotIn("steps/slic3r_step_bridge_detector.h", catalog["headers"])
+            self.assertEqual(catalog["python_symbols"]["BridgeDetectorCreateInput"], ["slic3r_bridge_detector.h"])
+            self.assertNotIn("orchestrator_create_bridge_detector", catalog["c_functions"])
+            self.assertFalse(any(name.startswith("bridge_detector_") for name in catalog["c_functions"]))
             self.assertIn("slic3r_gcode_firmware.h", catalog["headers"])
             self.assertIn("steps/slic3r_step_gcode_firmware.h", catalog["headers"])
             for header, symbol, version in (("slic3r_fan_policy.h", "CFanPolicyContext", [2, 0]),
@@ -582,18 +588,8 @@ class AbiPackagingTests(unittest.TestCase):
                         "slic3r_orchestrator.h",
                         bindings.symbols[orchestrator_symbol],
                     )
-            self.assertIn(
-                "slic3r_bridge_detector.h",
-                bindings.symbols["BridgeDetector"],
-            )
-            self.assertIn(
-                "slic3r_orchestrator.h",
-                bindings.methods["create_bridge_detector"],
-            )
-            self.assertIn(
-                "slic3r_bridge_detector.h",
-                bindings.methods["create_bridge_detector"],
-            )
+            self.assertNotIn("BridgeDetector", bindings.symbols)
+            self.assertNotIn("create_bridge_detector", bindings.methods)
 
             execution_methods = {
                 "pre_perimeter_context": "steps/slic3r_step_pre_perimeter.h",

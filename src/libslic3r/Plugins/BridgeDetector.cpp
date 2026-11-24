@@ -5,13 +5,12 @@
 
 #include "BridgeDetector.hpp"
 
-#include <algorithm>
+#include <cstring>
 #include <memory>
 #include <vector>
 
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_bridge_detector.h"
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/BridgeDetector.hpp"
 #include "libslic3r/MultiPoint.hpp"
 #include "libslic3r/Polygon.hpp"
@@ -29,27 +28,25 @@ parameters; the plugin returns an opaque detector instance through the C API.
 The normal execution flow is:
 
     BridgeDetector::c_instance()
-    `-- default_plugin_vtable exposes the detector's service descriptor and entry points
-
-    BridgeDetector::run()
-    |-- validate the bridge-detector context
+    `-- get_interface exposes the typed detector table to the host
+    create()
+    |-- check the provider call for cancellation
     |-- copy the input polygons and lower-layer slices
     |-- construct the native Slic3r::BridgeDetector
-    `-- publish the detector context and its bridge_detector_vtable
+    `-- transfer the detector to the host
 
-    bridge_detector_vtable callbacks
+    raw_bridge_detector_interface callbacks
     |-- detect_angle() computes the preferred bridge direction
     |-- coverage() returns polygons covered by bridge extrusion at an angle
     |-- unsupported_edges() returns unsupported boundary segments
     `-- getters and setters expose the detector state used by callers
 
 The native state owns copies of all input geometry, because the ABI handles
-passed to `run()` are borrowed. The returned vectors are copied into the
+passed to `create()` are borrowed. The returned vectors are copied into the
 caller-provided storage and remain valid independently of temporary native
 results. Invalid input or a failed native construction leaves no detector
-instance to use. The ordinary plugin lifecycle methods are intentionally
-no-ops because this class is a service provider rather than a data-processing
-plugin.
+instance to use. The host destroys each instance with its provider call
+still live.
 */
 
 namespace slic3r_api { namespace BridgeDetectorPlugin {
@@ -62,7 +59,6 @@ constexpr raw_plugin_descriptor default_plugin_data = {
     RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY, {}, 0, 0, nullptr, nullptr
 };
 
-static Slic3r::ExPolygon *to_expolygon(expolygon_handle *me) { return reinterpret_cast<Slic3r::ExPolygon *>(me); }
 static const Slic3r::ExPolygon *to_expolygon(const expolygon_handle *me) {
     return reinterpret_cast<const Slic3r::ExPolygon *>(me);
 }
@@ -107,90 +103,127 @@ struct NativeBridgeDetector
     }
 };
 
-static void destroy(void *detector_ctx)
+// Release the native detector and the geometry copies it owns.
+static void destroy(const plugin_call_context *, void *detector_ctx);
+// Read the borrowed geometry, transfer a detector on success and report allocation failures.
+static void *create(void *, const plugin_call_context *call, const bridge_detector_create_input *input);
+// Compute a direction, returning false for no direction or failure.
+static int32_t detect_angle(const plugin_call_context *call, void *detector_ctx, double bridge_direction_override);
+// Replace the caller's polygon list with the covered areas and return its size.
+static uint32_t coverage(const plugin_call_context *call, void *detector_ctx, double angle, polygon_collection_handle *out_polygons);
+// Replace the caller's line list with the unsupported edges and return its size.
+static uint32_t unsupported_edges(const plugin_call_context *call, void *detector_ctx, double angle, polyline_collection_handle *out_polylines);
+// Read the selected direction, in radians.
+static double get_angle(const plugin_call_context *, void *detector_ctx);
+// Restrict the supported length in scaled units.
+static void set_max_bridge_length(const plugin_call_context *, void *detector_ctx, double max_bridge_length);
+// Read the current length restriction in scaled units.
+static double get_max_bridge_length(const plugin_call_context *, void *detector_ctx);
+// Set the layer identifier used during detection.
+static void set_layer_id(const plugin_call_context *, void *detector_ctx, int32_t layer_id);
+// Read the layer identifier.
+static int32_t get_layer_id(const plugin_call_context *, void *detector_ctx);
+// Return the immutable detector table for the requested identity.
+static const raw_interface_header *get_interface(void *, const char *id);
+
+// Give the host a diagnostic and failure result if a native operation throws.
+template<class Result, class Operation>
+Result invoke(const plugin_call_context *call, Result fallback, Operation operation) noexcept
 {
-    // Called through bridge_detector_vtable by the C++ view/ABI consumer.
+    if (plugin_call_is_cancelled(call))
+        return fallback;
+    try {
+        return operation();
+    } catch (const std::exception &error) {
+        plugin_call_report_error(call, error.what());
+    } catch (...) {
+        plugin_call_report_error(call, "Unknown exception in the bridge detector.");
+    }
+    return fallback;
+}
+
+static void destroy(const plugin_call_context *, void *detector_ctx)
+{
     delete static_cast<NativeBridgeDetector *>(detector_ctx);
 }
 
-static int32_t detect_angle(void *detector_ctx, double bridge_direction_override)
+static void *create(void *, const plugin_call_context *call, const bridge_detector_create_input *input)
 {
-    NativeBridgeDetector *native = static_cast<NativeBridgeDetector *>(detector_ctx);
-    return native != nullptr && native->detector != nullptr ?
-        native->detector->detect_angle(bridge_direction_override) :
-        0;
+    if (input == nullptr || (input->expolygon == nullptr && input->expolygons == nullptr))
+        return nullptr;
+    return invoke(call, static_cast<void *>(nullptr), [&]() -> void * {
+        return std::make_unique<NativeBridgeDetector>(*input).release();
+    });
 }
 
-static uint32_t coverage(void *detector_ctx, double angle, polygon_collection_handle *out_polygons)
+static int32_t detect_angle(const plugin_call_context *call, void *detector_ctx, double bridge_direction_override)
 {
-    // The caller owns the ABI collection, but this operation replaces its
-    // contents instead of appending. Clearing the vector invalidates every
-    // element pointer or view previously borrowed from the collection.
     NativeBridgeDetector *native = static_cast<NativeBridgeDetector *>(detector_ctx);
-    if (native == nullptr || native->detector == nullptr || out_polygons == nullptr)
+    return invoke(call, int32_t{0}, [&]() -> int32_t {
+        return native->detector->detect_angle(bridge_direction_override);
+    });
+}
+
+static uint32_t coverage(const plugin_call_context *call, void *detector_ctx, double angle, polygon_collection_handle *out_polygons)
+{
+    NativeBridgeDetector *native = static_cast<NativeBridgeDetector *>(detector_ctx);
+    if (out_polygons == nullptr)
         return 0;
-
-    const Slic3r::Polygons polygons = native->detector->coverage(angle);
-    Slic3r::Polygons &out = *to_polygons(out_polygons);
-    out.clear();
-    out.reserve(polygons.size());
-    for (const Slic3r::Polygon &polygon : polygons)
-        out.emplace_back(polygon);
-    return static_cast<uint32_t>(out.size());
+    return invoke(call, uint32_t{0}, [&] {
+        Slic3r::Polygons &out = *to_polygons(out_polygons);
+        out = native->detector->coverage(angle);
+        return static_cast<uint32_t>(out.size());
+    });
 }
 
-static uint32_t unsupported_edges(void *detector_ctx, double angle, polyline_collection_handle *out_polylines)
+static uint32_t unsupported_edges(const plugin_call_context *call, void *detector_ctx, double angle, polyline_collection_handle *out_polylines)
 {
-    // As with coverage(), this replaces the caller-owned collection and
-    // invalidates every element pointer or view previously borrowed from it.
     NativeBridgeDetector *native = static_cast<NativeBridgeDetector *>(detector_ctx);
-    if (native == nullptr || native->detector == nullptr || out_polylines == nullptr)
+    if (out_polylines == nullptr)
         return 0;
-
-    const Slic3r::Polylines polylines = native->detector->unsupported_edges(angle);
-    Slic3r::Polylines &out = *to_polylines(out_polylines);
-    out.clear();
-    out.reserve(polylines.size());
-    for (const Slic3r::Polyline &polyline : polylines)
-        out.emplace_back(polyline);
-    return static_cast<uint32_t>(out.size());
+    return invoke(call, uint32_t{0}, [&] {
+        Slic3r::Polylines &out = *to_polylines(out_polylines);
+        out = native->detector->unsupported_edges(angle);
+        return static_cast<uint32_t>(out.size());
+    });
 }
 
-static double get_angle(void *detector_ctx)
+static double get_angle(const plugin_call_context *, void *detector_ctx)
 {
     NativeBridgeDetector *native = static_cast<NativeBridgeDetector *>(detector_ctx);
     return native != nullptr && native->detector != nullptr ? native->detector->angle : -1.;
 }
 
-static void set_max_bridge_length(void *detector_ctx, double max_bridge_length)
+static void set_max_bridge_length(const plugin_call_context *, void *detector_ctx, double max_bridge_length)
 {
     NativeBridgeDetector *native = static_cast<NativeBridgeDetector *>(detector_ctx);
     if (native != nullptr && native->detector != nullptr)
         native->detector->max_bridge_length = max_bridge_length;
 }
 
-static double get_max_bridge_length(void *detector_ctx)
+static double get_max_bridge_length(const plugin_call_context *, void *detector_ctx)
 {
     NativeBridgeDetector *native = static_cast<NativeBridgeDetector *>(detector_ctx);
     return native != nullptr && native->detector != nullptr ? native->detector->max_bridge_length : -1.;
 }
 
-static void set_layer_id(void *detector_ctx, int32_t layer_id)
+static void set_layer_id(const plugin_call_context *, void *detector_ctx, int32_t layer_id)
 {
     NativeBridgeDetector *native = static_cast<NativeBridgeDetector *>(detector_ctx);
     if (native != nullptr && native->detector != nullptr)
         native->detector->layer_id = layer_id;
 }
 
-static int32_t get_layer_id(void *detector_ctx)
+static int32_t get_layer_id(const plugin_call_context *, void *detector_ctx)
 {
     NativeBridgeDetector *native = static_cast<NativeBridgeDetector *>(detector_ctx);
     return native != nullptr && native->detector != nullptr ? native->detector->layer_id : -1;
 }
 
-const bridge_detector_vtable native_bridge_detector_vtable = {
-    // Function table consumed by bridge_detector_instance. Keep this order in
-    // sync with slic3r_plugin_types.h.
+const raw_bridge_detector_interface native_bridge_detector_table = {
+    {sizeof(raw_bridge_detector_interface), SLIC3R_PLUGIN_API_STEP_BRIDGE_DETECTOR_MAJOR,
+     SLIC3R_PLUGIN_API_STEP_BRIDGE_DETECTOR_MINOR, nullptr},
+    &create,
     &destroy,
     &detect_angle,
     &coverage,
@@ -204,65 +237,20 @@ const bridge_detector_vtable native_bridge_detector_vtable = {
 
 const plugin_vtable default_plugin_vtable = {
     sizeof(plugin_vtable),
-    // Plugin registration vtable. This plugin is a service provider: run()
-    // creates a detector instance instead of editing print data directly.
     {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
     &BridgeDetector::get_plugin_data_bridge,
-    &BridgeDetector::initialize_bridge,
-    nullptr,
-    &BridgeDetector::setup_bridge,
-    &BridgeDetector::setup_run_bridge,
-    &BridgeDetector::run_bridge,
-    nullptr
+    [](void *, storage_handle *) -> int32_t { return PLUGIN_ERROR_OK; },
+    &get_interface,
+    nullptr, nullptr, nullptr, nullptr
 };
 
-template <typename Callback>
-void invoke_plugin_callback_safely(const plugin_run_context *run_ctx,
-                                   const char *unknown_error,
-                                   Callback callback) noexcept
+static const raw_interface_header *get_interface(void *, const char *id)
 {
-    try {
-        callback();
-    } catch (const PluginCancelled &) {
-        return;
-    } catch (const std::exception &error) {
-        report_error(run_ctx, error.what());
-    } catch (...) {
-        report_error(run_ctx, unknown_error);
-    }
+    return id != nullptr && std::strcmp(id, SLIC3R_BRIDGE_DETECTOR_INTERFACE_ID) == 0 ?
+        &native_bridge_detector_table.header : nullptr;
 }
 
 } // namespace
-
-void BridgeDetector::initialize(storage_handle * storage) const {}
-
-void BridgeDetector::setup(const plugin_run_context *run_ctx, uint32_t) const
-{
-    throw_if_cancelled(run_ctx);
-}
-
-void BridgeDetector::setup_run(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-}
-
-void BridgeDetector::run(const plugin_run_context *run_ctx) const
-{
-    throw_if_cancelled(run_ctx);
-    // BRIDGE_DETECTOR contexts contain a creation input and an empty output
-    // instance. On success, ownership of NativeBridgeDetector is transferred to
-    // ctx->detector and later released through native_bridge_detector_vtable.
-    run_ctx_bridge_detector *ctx = plugin_ctx_as_bridge_detector(run_ctx);
-    if (ctx == nullptr)
-        return;
-
-    std::unique_ptr<NativeBridgeDetector> detector = std::make_unique<NativeBridgeDetector>(ctx->input);
-    if (detector->detector == nullptr)
-        return;
-
-    ctx->detector.ctx = detector.release();
-    ctx->detector.vt = &native_bridge_detector_vtable;
-}
 
 BridgeDetector &BridgeDetector::instance(orchestrator_handle *orch)
 {
@@ -281,35 +269,6 @@ plugin_instance BridgeDetector::c_instance() const
 const raw_plugin_descriptor *BridgeDetector::get_plugin_data_bridge(void *) noexcept
 {
     return &default_plugin_data;
-}
-
-int32_t BridgeDetector::initialize_bridge(void *plugin_ctx, storage_handle *storage)
-{
-    try {
-        static_cast<BridgeDetector *>(plugin_ctx)->initialize(storage);
-        return PLUGIN_ERROR_OK;
-    } catch (...) { return PLUGIN_ERROR_GENERAL; }
-}
-
-void BridgeDetector::setup_bridge(void *plugin_ctx, const plugin_run_context *run_ctx, uint32_t run_count)
-{
-    invoke_plugin_callback_safely(run_ctx, "Unknown C++ exception in bridge detector setup", [=]() {
-        static_cast<BridgeDetector *>(plugin_ctx)->setup(run_ctx, run_count);
-    });
-}
-
-void BridgeDetector::setup_run_bridge(void *plugin_ctx, const plugin_run_context *run_ctx)
-{
-    invoke_plugin_callback_safely(run_ctx, "Unknown C++ exception in bridge detector setup_run", [=]() {
-        static_cast<BridgeDetector *>(plugin_ctx)->setup_run(run_ctx);
-    });
-}
-
-void BridgeDetector::run_bridge(void *plugin_ctx, const plugin_run_context *run_ctx)
-{
-    invoke_plugin_callback_safely(run_ctx, "Unknown C++ exception in bridge detector run", [=]() {
-        static_cast<BridgeDetector *>(plugin_ctx)->run(run_ctx);
-    });
 }
 
 void register_bridge_detector_plugin(orchestrator_handle *orch)

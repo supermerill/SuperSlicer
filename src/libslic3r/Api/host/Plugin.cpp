@@ -4,6 +4,7 @@
 ///|/
 #include "Plugin.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_bridge_detector.h"
 
 #include "Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
@@ -66,6 +67,7 @@ Representative direct calls (branches are not a timeline):
         |-- validate_perimeter_module_interface() [check size and version; hooks are optional]
         |-- validate_infill_recipe_modifier_interface() [require a complete table and its modify hook]
         |-- validate_seam_placer_interface() [check package version and session operations]
+        |-- validate_bridge_detector_interface() [check package versions and detector operations]
         `-- validate_infill_pattern_interface() [check generation and paired preparation and release]
 
     Plugin::modify_infill_recipe()
@@ -225,6 +227,7 @@ Plugin::Plugin(plugin_instance c_api,
     if (!has_legacy_lifecycle() &&
         ((!Steps::step_uses_pipeline_runner(m_step) && m_step != PERIMETER_GENERATION_MODULE &&
           m_step != SEAM_PLACER &&
+          m_step != BRIDGE_DETECTOR &&
           m_step != INFILL_SURFACE_RECIPE_MODIFIER && m_step != INFILL_PATTERN) ||
          m_validated_vtable.get_interface == nullptr))
         throw std::runtime_error("Plugin '" + m_id + "' has no supported execution path.");
@@ -252,6 +255,7 @@ const char *Plugin::validate_execution_interface() noexcept
     m_infill_recipe_modifier_interface = nullptr;
     m_infill_pattern_interface = nullptr;
     m_seam_placer_interface = nullptr;
+    m_bridge_detector_interface = nullptr;
     m_interface_error = nullptr;
     if (m_step == PERIMETER_GENERATION_MODULE)
         return m_interface_error = validate_perimeter_module_interface();
@@ -261,6 +265,8 @@ const char *Plugin::validate_execution_interface() noexcept
         return m_interface_error = validate_infill_pattern_interface();
     if (m_step == SEAM_PLACER)
         return m_interface_error = validate_seam_placer_interface();
+    if (m_step == BRIDGE_DETECTOR)
+        return m_interface_error = validate_bridge_detector_interface();
     return validate_pipeline_interface();
 }
 
@@ -287,6 +293,34 @@ const char *Plugin::validate_seam_placer_interface() noexcept
         table->get_priority == nullptr || table->place_seam == nullptr)
         return "slic3r.seam_placer has missing callbacks";
     m_seam_placer_interface = table;
+    return nullptr;
+}
+
+const char *Plugin::validate_bridge_detector_interface() noexcept
+{
+    const raw_interface_header *header = nullptr;
+    try {
+        if (m_validated_vtable.get_interface != nullptr)
+            header = m_validated_vtable.get_interface(m_c_api.ctx, SLIC3R_BRIDGE_DETECTOR_INTERFACE_ID);
+    } catch (...) {
+        return "slic3r.bridge_detector: get_interface threw an exception";
+    }
+    if (header == nullptr)
+        return "slic3r.bridge_detector is required";
+    if (header->struct_size < sizeof(raw_bridge_detector_interface))
+        return "slic3r.bridge_detector has an incomplete table";
+    if (header->major != SLIC3R_PLUGIN_API_STEP_BRIDGE_DETECTOR_MAJOR ||
+        header->minor > SLIC3R_PLUGIN_API_STEP_BRIDGE_DETECTOR_MINOR)
+        return "slic3r.bridge_detector has an incompatible version";
+    if (!declares_payload("steps/slic3r_step_bridge_detector.h", SLIC3R_PLUGIN_API_STEP_BRIDGE_DETECTOR_MAJOR, header->minor) ||
+        !declares_payload("slic3r_bridge_detector.h", SLIC3R_PLUGIN_API_BRIDGE_DETECTOR_MAJOR, SLIC3R_PLUGIN_API_BRIDGE_DETECTOR_MINOR))
+        return "slic3r.bridge_detector requires matching bridge detector header declarations";
+    const raw_bridge_detector_interface *table = reinterpret_cast<const raw_bridge_detector_interface *>(header);
+    if (!table->create || !table->destroy || !table->detect_angle || !table->coverage ||
+        !table->unsupported_edges || !table->get_angle || !table->set_max_bridge_length ||
+        !table->get_max_bridge_length || !table->set_layer_id || !table->get_layer_id)
+        return "slic3r.bridge_detector has missing callbacks";
+    m_bridge_detector_interface = table;
     return nullptr;
 }
 

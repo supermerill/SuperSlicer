@@ -1022,7 +1022,7 @@ TEST_CASE("Unmigrated services cannot register a pipeline-only table", "[plugins
     table.setup = nullptr;
     table.setup_run = nullptr;
     table.run = nullptr;
-    for (const slicing_step_t step : {GCODE_FIRMWARE, GCODE_THUMBNAIL, BRIDGE_DETECTOR, GCODE_READER, WIPE_TOWER_WIPE}) {
+    for (const slicing_step_t step : {GCODE_FIRMWARE, GCODE_THUMBNAIL, GCODE_READER, WIPE_TOWER_WIPE}) {
         CAPTURE(step);
         provider.data.step = step;
         CHECK_THROWS_WITH(Plugin({&provider, &table}, "", ""), Catch::Contains("no supported execution path"));

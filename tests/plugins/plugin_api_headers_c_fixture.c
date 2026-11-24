@@ -40,6 +40,8 @@
 #include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
 #include "libslic3r/Api/plugin/c/slic3r_clipper.h"
+#include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_bridge_detector.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
@@ -76,6 +78,18 @@ _Static_assert(offsetof(raw_infill_pattern_interface, header) == 0, "Infill patt
 _Static_assert(SLIC3R_PLUGIN_API_STEP_SEAM_PLACER_MAJOR == 4u &&
                SLIC3R_PLUGIN_API_STEP_SEAM_PLACER_MINOR == 0u &&
                offsetof(raw_seam_placer_interface, header) == 0, "Seam placer uses the v4 typed table");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_BRIDGE_DETECTOR_MAJOR == 2 &&
+               SLIC3R_PLUGIN_API_BRIDGE_DETECTOR_MAJOR == 2 &&
+               SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 5 &&
+               offsetof(raw_bridge_detector_interface, header) == 0,
+               "Bridge detector uses typed v2 and orchestrator v5");
+_Static_assert(_Generic(((raw_bridge_detector_interface *)0)->create,
+    void *(*)(void *, const plugin_call_context *, const bridge_detector_create_input *): 1, default: 0) &&
+    _Generic(((raw_bridge_detector_interface *)0)->destroy,
+    void (*)(const plugin_call_context *, void *): 1, default: 0) &&
+    _Generic(&orchestrator_create_bridge_detector,
+    bridge_detector_instance (*)(orchestrator_handle *, const plugin_call_context *,
+        const bridge_detector_create_input *): 1, default: 0), "Bridge creation and destruction carry explicit calls");
 _Static_assert(_Generic(((raw_seam_placer_interface *)0)->create,
                int32_t (*)(void *, const plugin_call_context *, printing_plan_handle *,
                            const print_region_handle *const *, uint32_t, void **): 1, default: 0) &&

@@ -349,7 +349,7 @@ void MaxOverhangThreshold::trim_object(PluginCall run_ctx, const run_ctx_post_sl
                         // returns an instance through the ABI, and the C++ view
                         // owns only that service handle, not the source geometry.
                         throw_if_cancelled(run_ctx);
-                        slic3r_api::BridgeDetector detector(orchestrator_create_bridge_detector(nullptr, &input));
+                        slic3r_api::BridgeDetector detector(orchestrator_create_bridge_detector(nullptr, run_ctx.context(), &input));
                         throw_if_cancelled(run_ctx);
                         if (region_config.get("overhangs_bridge_threshold").is_enabled()) {
                             detector.set_max_bridge_length(
@@ -462,7 +462,7 @@ void MaxOverhangThreshold::trim_object(PluginCall run_ctx, const run_ctx_post_sl
                                         input.layer_id = other_layer_bridge_idx;
                                         throw_if_cancelled(run_ctx);
                                         slic3r_api::BridgeDetector detector(
-                                            orchestrator_create_bridge_detector(nullptr, &input));
+                                            orchestrator_create_bridge_detector(nullptr, run_ctx.context(), &input));
                                         throw_if_cancelled(run_ctx);
                                         if (other_region_config.get("overhangs_bridge_threshold").is_enabled()) {
                                             detector.set_max_bridge_length(

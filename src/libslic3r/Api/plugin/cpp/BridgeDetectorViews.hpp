@@ -20,8 +20,8 @@ exposed through the C plugin ABI. It owns the returned
 the service. The built-in provider copies the geometry it needs when the
 instance is created.
 
-The factory uses the Print and cancellation context bound to the calling thread.
-Without a binding the service is not attributed to a Print or execution.
+The factory takes the parent call explicitly. Pass null for a standalone
+detector without a Print. Destroy a nested detector before its parent ends.
 
 The usual consumer-side sequence is:
 
@@ -55,7 +55,7 @@ Typical bridge coverage query:
     input.layer_id = layer_idx;
 
     BridgeDetector detector(
-        orchestrator_create_bridge_detector(orchestrator, &input));
+        orchestrator_create_bridge_detector(orchestrator, call.context(), &input));
 
     if (!detector.valid())
         return;
@@ -129,8 +129,8 @@ public:
     // Releases the owned ABI instance, if any.
     ~BridgeDetector() { reset(); }
 
-    // Returns whether the ABI handle and its callback table are both usable.
-    bool valid() const { return m_instance.ctx != nullptr && m_instance.vt != nullptr; }
+    // Return whether the wrapper owns a detector.
+    bool valid() const { return m_instance.ctx != nullptr; }
     explicit operator bool() const { return valid(); }
 
     // Detects the bridge direction, or uses the supplied direction when it is

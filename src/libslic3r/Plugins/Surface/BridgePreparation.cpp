@@ -562,7 +562,7 @@ double direction(orchestrator_handle *orch, const Config &print_config, const La
         input.spacing=scale_i(flow.spacing);
         input.precision=scale_i(print_config.get("bridge_precision").get_effective_value(flow.spacing));
         input.layer_id=layer_idx;
-        BridgeDetector detector(orchestrator_create_bridge_detector(orch,&input));
+        BridgeDetector detector(orchestrator_create_bridge_detector(orch,run_ctx.context(),&input));
         throw_if_cancelled(run_ctx);
         const bool detected=detector.valid() && detector.detect_angle();
         throw_if_cancelled(run_ctx);

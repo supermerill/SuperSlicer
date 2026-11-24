@@ -638,8 +638,8 @@ TEST_CASE("Plugin table checks size and version before asking for metadata",
                   "The host exposes the plugin_types 6.0 contract.");
     static_assert(SLIC3R_PLUGIN_API_CONFIG_DEF_MAJOR == 1u && SLIC3R_PLUGIN_API_CONFIG_DEF_MINOR == 7u,
                   "Group declarations, file paths and selector visibility use config_def 1.7.");
-    static_assert(SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 4u && SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR == 0u,
-                  "Versioned property registration uses orchestrator 4.0.");
+    static_assert(SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 5u && SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR == 0u,
+                  "Versioned property registration is available in orchestrator 5.0.");
     static_assert(std::is_same<plugin_initialize_fn, int32_t (*)(void *, storage_handle *)>::value,
                   "Initialization returns a diagnostic id.");
     static_assert(offsetof(plugin_vtable, struct_size) == 0, "Provider table size is its first field.");

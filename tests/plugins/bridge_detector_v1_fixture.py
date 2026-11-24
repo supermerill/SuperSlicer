@@ -3,7 +3,10 @@
 #/|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 #/|/
 
-"""Owning Python wrapper for the bridge-detector plugin service.
+"""Private Python wrapper fixture for bridge detector v1.
+
+The fixture talks only to test mocks. It retains the bridge wrapper behavior
+tests until Python uses the typed bridge detector service in brick 12.
 
 ``BridgeDetector`` owns the native service instance returned by the
 orchestrator. Use it as a context manager or call ``reset()`` when its lifetime
@@ -23,7 +26,7 @@ from __future__ import annotations
 import ctypes
 
 from slic3r_abi import abi_requires_headers
-from slic3r_api_generated import BridgeDetectorCreateInput, BridgeDetectorInstance
+from slic3r_api_generated import BridgeDetectorCreateInput
 from slic3r_geometry_views import (
     ExPolygon,
     ExPolygonCollection,
@@ -47,6 +50,12 @@ def _address(handle) -> int:
 def _require_same_api(api, value, name: str) -> None:
     if value is not None and getattr(value, "api", None) is not api:
         raise ValueError(f"{name} must use this API instance")
+
+
+class BridgeDetectorInstance(ctypes.Structure):
+    """Match the shape returned by the private v1 mock."""
+
+    _fields_ = [("ctx", ctypes.c_void_p), ("vt", ctypes.c_void_p)]
 
 
 @abi_requires_headers("slic3r_bridge_detector.h", "slic3r_orchestrator.h")

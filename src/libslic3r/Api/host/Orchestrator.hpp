@@ -294,12 +294,11 @@ public:
 
     private:
         friend class Orchestrator;
-        // Borrow the execution and Print on this thread. Register the association only for enter_run.
+        // Borrow the execution on this thread. Register its Print association only for enter_run.
         RunScope(Orchestrator &orchestrator, RunContext *context, Print *print, bool register_print);
         Orchestrator *orchestrator_;
         RunContext *context_;
         RunContext *previous_context_;
-        Print *previous_print_;
         Print *print_;
         bool owns_registration_ = false;
     };
@@ -694,7 +693,8 @@ public:
     std::string current_gui_rule_owner() const;
 
     // Create a bridge-detector service handle from an ABI input.
-    bridge_detector_instance create_bridge_detector(const bridge_detector_create_input &input);
+    // Open an owned detector using the parent's run, or a standalone run if no parent is given.
+    bridge_detector_instance create_bridge_detector(const plugin_call_context *parent, const bridge_detector_create_input &input);
     // Run the slicing pipeline synchronously for one print.
     void slice(Print &print_to_slice);
 
@@ -865,8 +865,6 @@ public:
     const std::vector<GenericFacetsAnnotationDefinition> &generic_facets_annotations() const { return m_generic_facets_annotations; }
 
 private:
-    // Borrow the Print bound to this thread for the current run, if any.
-    Print *active_run_print() const noexcept;
     mutable std::mutex m_run_contexts_mutex;
     std::map<const Print *, RunContext *> m_run_contexts;
     // Protect access to the map of plugin storages during execution. Startup is serialized separately.

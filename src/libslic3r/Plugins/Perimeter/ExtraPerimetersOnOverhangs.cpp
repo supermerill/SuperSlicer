@@ -914,7 +914,7 @@ bool bridgeable_overhang_area(storage_handle *storage,
     detector_input.layer_id = input.layer_id;
 
     throw_if_cancelled(run_ctx);
-    BridgeDetector detector(orchestrator_create_bridge_detector(nullptr, &detector_input));
+    BridgeDetector detector(orchestrator_create_bridge_detector(nullptr, run_ctx.context(), &detector_input));
     throw_if_cancelled(run_ctx);
     if (!detector)
         return false;

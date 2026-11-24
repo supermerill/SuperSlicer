@@ -9,7 +9,7 @@ slicer_version = 2.7.63.0-alpha+UNKNOWN
 
 [abi]
 slic3r_plugin_types.h = 6.0
-slic3r_orchestrator.h = 4.0
+slic3r_orchestrator.h = 5.0
 slic3r_slicing_step.h = 2.4
 slic3r_config_def.h = 1.7
 slic3r_extrusion_entity.h = 1.0
@@ -118,10 +118,11 @@ The batch includes only objects that selected the receiving provider.
 
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The
-orchestrator 4.0 interface supplies versioned property registration and
+orchestrator interface supplies versioned property registration and
 `orchestrator_property_version()`, activation-independent registration lookup
 and application-side logging. Its registration signature requires a positive
-contract version; packages requiring orchestrator 3.x must be rebuilt.
+contract version. Orchestrator 5.0 changes bridge detector creation;
+packages requiring an earlier orchestrator major must be rebuilt.
 Plugin-entry 1.1 (`slic3r_plugin.h`) declares the optional
 `slic3r_plugin_contract_versions()` export and its borrowed-name entries.
 Def 1.6 (`slic3r_def.h`) supplies `SLIC3R_CONTRACT_NAME(suffix)` and
@@ -282,6 +283,20 @@ outside its current island or from another thread. It leaves the source
 and destination unchanged when it refuses the call for either reason.
 
 ## Layer extrusion editing
+
+### `BRIDGE_DETECTOR`
+
+Providers declare `slic3r_bridge_detector.h = 2.0` and
+`steps/slic3r_step_bridge_detector.h = 2.0` and publish the complete
+`slic3r.bridge_detector` table. The host does not call the legacy lifecycle.
+Consumers using `orchestrator_create_bridge_detector` declare
+`slic3r_orchestrator.h = 5.0` and `slic3r_bridge_detector.h = 2.0`.
+Pass the enclosing call from a slicing step; its run stops if the detector
+reports an error. A standalone detector uses a private run, without a Print.
+Create, query and destroy borrow one provider call. Its storage remains valid
+until destroy returns, and caller-owned coverage and edge collections can
+outlive it. Use each detector sequentially and destroy it before its parent
+call ends. Python exposes the geometry data, not the service operations.
 
 ### `SEAM_PLACER`
 

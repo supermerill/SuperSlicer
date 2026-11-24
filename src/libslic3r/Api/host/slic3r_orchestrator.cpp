@@ -624,25 +624,6 @@ int32_t orchestrator_register_translation_catalog(orchestrator_handle *orch,
     }
 }
 
-bridge_detector_instance orchestrator_create_bridge_detector(orchestrator_handle *orch,
-                                                             const bridge_detector_create_input *input) {
-    bridge_detector_instance out = {};
-    if (input == nullptr)
-        return out;
-    Slic3r::Orchestrator *orchestrator = reinterpret_cast<Slic3r::Orchestrator *>(orch);
-    try {
-        if (orchestrator == nullptr)
-            orchestrator = &Slic3r::Orchestrator::instance();
-        return orchestrator->create_bridge_detector(*input);
-    } catch (const slic3r_api::PluginCancelled &) {
-        // The bound execution already owns the stop.
-    } catch (...) {
-        if (orchestrator != nullptr && orchestrator->find_run_context(nullptr) != nullptr)
-            Slic3r::Steps::Detail::contain_callback_failure(*orchestrator, BRIDGE_DETECTOR);
-    }
-    return out;
-}
-
 slic3r_property_type orchestrator_register_property(orchestrator_handle *orch,
                                                     const char *namespaced_name,
                                                     uint32_t contract_version,

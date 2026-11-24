@@ -4,4 +4,4 @@ slicer_version = 2.7.63.0
 [abi]
 slic3r_plugin_types.h = @TEST_PLUGIN_TYPES_VERSION@
 slic3r_plugin_run_context.h = 2.0
-slic3r_orchestrator.h = 4.0
+slic3r_orchestrator.h = 5.0

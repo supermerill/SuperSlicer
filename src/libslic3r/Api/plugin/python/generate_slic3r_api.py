@@ -72,7 +72,12 @@ HEADER_ORDER = [
 
 # The exporter service is exposed through the C++ plugin SDK, not the Python provider API.
 # Python does not expose the pipeline callback table or the native export step.
-PYTHON_EXCLUDED_HEADERS = {"slic3r_pipeline_interface.h", "slic3r_step_gcode_export.h"}
+PYTHON_EXCLUDED_HEADERS = {
+    "slic3r_pipeline_interface.h", "slic3r_step_gcode_export.h", "slic3r_step_bridge_detector.h",
+}
+
+# Bridge geometry records remain available without binding detector operations.
+PYTHON_EXCLUDED_FUNCTIONS = {"orchestrator_create_bridge_detector"}
 
 
 TYPE_ALIASES = {
@@ -712,6 +717,8 @@ def generate() -> str:
     )
 
     for function in functions:
+        if function.c_name in PYTHON_EXCLUDED_FUNCTIONS or function.c_name.startswith("bridge_detector_"):
+            continue
         return_expr = ctype_expr(function.return_type, class_names, callback_names, for_return=True)
         arg_exprs = [ctype_expr(arg, class_names, callback_names) for arg in function.args]
         lines.append(f'    ("{function.c_name}", {return_expr}, [{", ".join(arg_exprs)}]),')
@@ -822,7 +829,8 @@ def generate_abi_catalog() -> str:
         for callback in parse_callbacks(text):
             add_symbol(symbols, callback_name(callback.c_name), name)
         for function in parse_functions(text):
-            add_symbol(functions, function.c_name, name)
+            if function.c_name not in PYTHON_EXCLUDED_FUNCTIONS and not function.c_name.startswith("bridge_detector_"):
+                add_symbol(functions, function.c_name, name)
 
     catalog = {
         "format_version": 1,

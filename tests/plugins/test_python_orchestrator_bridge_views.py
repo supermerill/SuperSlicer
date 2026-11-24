@@ -130,7 +130,7 @@ class OrchestratorBridgeHost:
             int(value.precision),
             int(value.layer_id),
         )
-        return self.generated.BridgeDetectorInstance(
+        return self.bridge_instance_type(
             ctypes.c_void_p(701), ctypes.c_void_p(702)
         )
 
@@ -196,7 +196,7 @@ class PythonOrchestratorBridgeViewTests(unittest.TestCase):
         cls.orchestrator_views = importlib.import_module(
             "slic3r_orchestrator_views"
         )
-        cls.bridge_views = importlib.import_module("slic3r_bridge_detector_views")
+        cls.bridge_views = importlib.import_module("bridge_detector_v1_fixture")
         cls.geometry = importlib.import_module("slic3r_geometry_views")
         cls.datatree = importlib.import_module("slic3r_datatree_views")
 
@@ -207,6 +207,7 @@ class PythonOrchestratorBridgeViewTests(unittest.TestCase):
 
     def make_api(self, orchestrator=10):
         host = OrchestratorBridgeHost(self.generated)
+        host.bridge_instance_type = self.bridge_views.BridgeDetectorInstance
         api = types.SimpleNamespace(
             host=host, orchestrator=ctypes.c_void_p(orchestrator)
         )
@@ -382,11 +383,10 @@ class PythonOrchestratorBridgeViewTests(unittest.TestCase):
 
     def test_bridge_detector_owns_instance_and_writes_to_owned_outputs(self):
         api, host = self.make_api()
-        orchestrator = self.orchestrator_views.OrchestratorView(api)
         subject = self.geometry.ExPolygon(api, 201)
         lower = self.geometry.ExPolygonCollection(api, 202)
 
-        with orchestrator.create_bridge_detector(
+        with self.bridge_views.create_bridge_detector(api, api.orchestrator,
             expolygon=subject,
             lower_slices=lower,
             spacing=400,
@@ -433,21 +433,28 @@ class PythonOrchestratorBridgeViewTests(unittest.TestCase):
 
     def test_bridge_creation_rejects_missing_or_foreign_geometry(self):
         api, _host = self.make_api()
-        orchestrator = self.orchestrator_views.OrchestratorView(api)
         with self.assertRaises(ValueError):
-            orchestrator.create_bridge_detector(
+            self.bridge_views.create_bridge_detector(api, api.orchestrator,
                 spacing=1, precision=1, layer_id=0
             )
 
         foreign_api, _foreign_host = self.make_api(11)
         foreign_subject = self.geometry.ExPolygon(foreign_api, 201)
         with self.assertRaises(ValueError):
-            orchestrator.create_bridge_detector(
+            self.bridge_views.create_bridge_detector(api, api.orchestrator,
                 expolygon=foreign_subject,
                 spacing=1,
                 precision=1,
                 layer_id=0,
             )
+
+    def test_native_bridge_operations_are_not_bound(self):
+        """Keep input geometry records without exposing the native service."""
+        self.assertFalse(hasattr(self.orchestrator_views.OrchestratorView, "create_bridge_detector"))
+        self.assertTrue(hasattr(self.generated, "BridgeDetectorCreateInput"))
+        signatures = {name for name, _result, _args in self.generated.C_FUNCTION_SIGNATURES}
+        self.assertNotIn("orchestrator_create_bridge_detector", signatures)
+        self.assertFalse(any(name.startswith("bridge_detector_") for name in signatures))
 
 
 if __name__ == "__main__":

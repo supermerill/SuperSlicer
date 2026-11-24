@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `BRIDGE_DETECTOR` now requires `slic3r.bridge_detector` and both detector
+  headers at 2.0. Orchestrator 5.0 takes an explicit parent call at creation;
+  the detector keeps its provider context through destruction. Rebuild
+  native callers and providers. Python retains geometry data views but
+  cannot call or provide the detector service.
+
 - `SEAM_PLACER` now requires the `slic3r.seam_placer` table and a 4.0
   declaration for `steps/slic3r_step_seam_placer.h`. Rebuild native providers
   for explicit call contexts on creation, ranking, placement and destruction.

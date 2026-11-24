@@ -27,7 +27,7 @@
 #ifndef slic3r_orchestrator_h_
 #define slic3r_orchestrator_h_
 
-#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR 4u
+#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR 5u
 #define SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR 0u
 
 /*
@@ -39,6 +39,7 @@ Property registration guide:
 #include <stdbool.h>
 
 #include "slic3r_bridge_detector.h"
+#include "slic3r_plugin_call_context.h"
 #include "slic3r_plugin_types.h"
 
 #ifdef __cplusplus
@@ -381,18 +382,13 @@ SLIC3R_HOST_API int32_t orchestrator_register_translation_catalog(
     const char *locale_directory
 );
 
-/* Borrow the calling thread's bound Print and cancellation context only during
-   creation. Without a binding the detector has no Print or execution
-   attribution. A provider's report_error may still request a global stop in
-   that case, as in legacy execution.
-
-   If the factory throws, this function catches the exception and returns an
-   empty instance. A host failure stops the bound execution if there
-   is one, but does not request a global stop without a binding.
-   The caller owns a valid returned instance and releases it with
-   bridge_detector_destroy(). */
+/* Create a detector using the explicit parent call, or independently when
+   parent is NULL. A provider failure stops the parent's run when supplied
+   and stays local otherwise. The caller must destroy the returned detector
+   before the parent ends. Failure or cancellation returns an empty handle. */
 SLIC3R_HOST_API bridge_detector_instance orchestrator_create_bridge_detector(
     orchestrator_handle *orch,
+    const plugin_call_context *parent,
     const bridge_detector_create_input *input
 );
 

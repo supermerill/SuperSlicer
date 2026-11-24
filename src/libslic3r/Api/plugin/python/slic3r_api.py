@@ -145,7 +145,6 @@ from slic3r_config_def_views import *
 from slic3r_region_settings_views import *
 from slic3r_printing_plan_views import *
 from slic3r_print_helpers import *
-from slic3r_bridge_detector_views import *
 from slic3r_orchestrator_views import *
 from slic3r_gui_rule_helpers import *
 from slic3r_run_context import *
@@ -507,11 +506,6 @@ class Slic3rAPI:
     def option_definition(self, key: str) -> ConfigOptionDefinition | None:
         """Copy a complete normalized global option definition."""
         return option_definition(self, key)
-
-    @abi_requires_headers("slic3r_bridge_detector.h", "slic3r_orchestrator.h")
-    def create_bridge_detector(self, **kwargs) -> BridgeDetector:
-        """Create an owning detector using borrowed input geometry views."""
-        return self.orchestrator_view().create_bridge_detector(**kwargs)
 
     @abi_requires_headers("slic3r_config.h", "slic3r_config_option.h", "slic3r_data_tree.h")
     def object_extruders(self, print_view: Print, obj: Object) -> tuple[int, ...]:
