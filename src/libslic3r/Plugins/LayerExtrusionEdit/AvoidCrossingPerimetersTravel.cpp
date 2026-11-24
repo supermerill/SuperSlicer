@@ -13,10 +13,9 @@ finds those gaps and inserts travels into the reserved phases. It also handles
 epsilon snapping, Z interpolation and final travel flags; this file chooses
 only the XY route.
 
-setup_impl resets the connector and allocates its per-layer summaries.
-setup_run_impl prepares one layer group's summary before run_impl connects its
-scopes. The host finishes all setup_run_impl callbacks before starting run_impl
-callbacks, so a run can read the next non-empty layer's summary to set its
+The session's connector allocates one summary per layer. The preparation
+tasks join before any travels are inserted, so an editing task can read the
+next non-empty layer's summary to set its
 outgoing flag. Each run owns a planner for that layer group. Both endpoints must enable
 avoid_crossing_perimeters; a failed regional lookup retries at the interior
 probe supplied by the connector. If avoid_crossing_not_first_layer is enabled,
@@ -45,13 +44,13 @@ an explicit selector can still choose straight travel.
 
 Each run owns its copied inputs and one router and crossing cache per target
 layer/tool pair. Inputs outlive the routers borrowing them. Temporary geometry
-operations use the run context's plugin storage. Planners do not escape the
+operations use the task's scratch storage. Planners do not escape the
 worker callback, so their mutable caches are not shared between workers.
 
-    setup_impl: reset and allocate connector summaries
-    setup_run_impl: prepare the current layer group's summary
-    run_impl: own the planner for this worker callback
-    `-- ScopeTravelConnector::run: find gaps and insert the returned XY paths
+    prepare: allocate the session's connector and summary slots
+    prepare_groups: join one ScopeTravelConnector::prepare per layer
+    edit_group: own the planner for this task
+    `-- ScopeTravelConnector::connect: find gaps and insert the returned XY paths
         `-- LayerTravelPlanner::path: select straight travel or a detour
             |-- endpoint_enables_avoidance: check each endpoint's regional setting
             |-- input_for: obtain the target layer input
@@ -73,13 +72,12 @@ worker callback, so their mutable caches are not shared between workers.
 #include <utility>
 #include <vector>
 
-#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/RegionSettingsViews.hpp"
 #include "AvoidCrossing/PerimeterCrossing.hpp"
 #include "AvoidCrossing/LayerInputCache.hpp"
 #include "AvoidCrossing/TravelRouter.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "TravelConnectionHelpers.hpp"
 
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace AvoidCrossingPerimetersTravelPlugin {
@@ -127,16 +125,16 @@ struct RoutingState
 /*
 Own the expensive routing state used by one parallel layer-group run.
 
-The planner never escapes run_impl(), so its map and the mutable caches inside
+The planner never escapes edit_group(), so its map and the mutable caches inside
 TravelRouter and PerimeterCrossing require no synchronization.
 */
 class LayerTravelPlanner
 {
 public:
-    // Retain borrowed views of the print and its settings, plus the plan and run context, during this worker callback.
+    // Borrow the print, plan, call and scratch for this editing task.
     LayerTravelPlanner(const Print &print,
-                       const PrintingPlan &plan,
-                       const plugin_run_context *run_ctx);
+                       const ConstPrintingPlan &plan,
+                       PluginCall call, storage_handle *scratch);
 
     // Return print-space routing for an eligible gap, otherwise its direct segment; cancellation propagates.
     std::vector<c_point> path(const TravelEndpoint &source,
@@ -153,7 +151,7 @@ private:
     // Copy target data once after finding its normal or auxiliary index through public views; missing identities throw.
     const AC::Input &input_for(const Layer &layer);
 
-    // Initialize routing state for one target/tool, borrowing the cached input and run storage; failures propagate.
+    // Initialize routing state for one target/tool, borrowing the cached input and scratch; failures propagate.
     RoutingState &router_for(const Layer &layer, const AC::Input &input, extruder_index_t extruder_id);
 
     /* Return a straight path whenever the advanced provider cannot be used. */
@@ -163,18 +161,19 @@ private:
 
     Print m_print;
     Config m_print_config;
-    const PrintingPlan &m_plan;
-    const plugin_run_context *m_run_ctx = nullptr;
+    ConstPrintingPlan m_plan;
+    PluginCall m_call;
+    storage_handle *m_scratch;
     AC::LayerInputCache m_inputs;
     std::map<RouterKey, std::unique_ptr<RoutingState>> m_routers;
 };
 
-class AvoidCrossingPerimetersTravel : public PluginBase
+class AvoidCrossingPerimetersTravel : public LayerExtrusionEditPlugin<ScopeTravelConnector>
 {
 public:
     // Return the permanent provider instance borrowing the first orchestrator supplied.
     static AvoidCrossingPerimetersTravel &instance(orchestrator_handle *orchestrator);
-    // Bind the provider and its connector to the borrowed orchestrator.
+    // Bind the provider and its property keys to the borrowed orchestrator.
     explicit AvoidCrossingPerimetersTravel(orchestrator_handle *orchestrator);
 
 private:
@@ -186,8 +185,6 @@ private:
     const char *description_impl() const noexcept override;
     // Return the shared travel-generation group ID.
     const char *exclusive_group_impl() const noexcept override;
-    // Select the layer-extrusion-edit step that owns travel insertion.
-    slicing_step_t step_impl() const noexcept override;
     // Return the static null-terminated list of required scope and entry-state providers.
     const char *const *dependencies_impl() const noexcept override;
     // Run after the entry-state, retraction and wipe providers and before lift insertion.
@@ -197,26 +194,25 @@ private:
     // Report key types for host validation and GUI activation. Call with null to get the count,
     // then supply a caller-owned array of that size; copied entries borrow static key strings.
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    // Return the static progress format for connected layer trees.
-    const char *progress_message_format_impl() const noexcept override;
-    // Reset connector state and allocate summaries when the run has a print and plan.
-    void setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const override;
-    // Publish this layer group summary when setup and the layer context are valid.
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    // Connect this layer group through a worker-local planner; invalid contexts do nothing and cancellation or errors propagate.
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Allocate the session's connector and one summary slot per layer.
+    std::unique_ptr<ScopeTravelConnector> prepare(PluginCall, const LayerEditBatch &batch) const override;
+    // Join all layer scans before any worker inserts travels.
+    void prepare_groups(PluginCall call, const LayerEditBatch &batch, ScopeTravelConnector &connector) const override;
+    // Connect the current layer through a task-local planner; cancellation and failures propagate.
+    void edit_group(PluginCall call, LayerEditGroup group, ScopeTravelConnector &connector, storage_handle *scratch) const override;
 
-    mutable ScopeTravelConnector m_connector;
-    mutable bool m_setup_valid = false;
+    PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
+    PluginPropertyKey<PrintingLayerEntryPositionProperty> m_entry_position_property;
 };
 
 LayerTravelPlanner::LayerTravelPlanner(const Print &print,
-                                       const PrintingPlan &plan,
-                                       const plugin_run_context *run_ctx) :
+                                       const ConstPrintingPlan &plan,
+                                       PluginCall call, storage_handle *scratch) :
     m_print(print),
     m_print_config(print.config()),
     m_plan(plan),
-    m_run_ctx(run_ctx)
+    m_call(call),
+    m_scratch(scratch)
 {}
 
 c_point LayerTravelPlanner::local_point(const c_point point, const TravelEndpoint &endpoint) const
@@ -268,7 +264,7 @@ bool LayerTravelPlanner::endpoint_enables_avoidance(const TravelEndpoint &endpoi
 
 const AC::Input &LayerTravelPlanner::input_for(const Layer &layer)
 {
-    return m_inputs.get(m_print, layer, m_run_ctx);
+    return m_inputs.get(m_print, layer, m_scratch, CancellationToken(m_call));
 }
 
 RoutingState &LayerTravelPlanner::router_for(
@@ -281,11 +277,11 @@ RoutingState &LayerTravelPlanner::router_for(
     std::unique_ptr<RoutingState> state = std::make_unique<RoutingState>();
     const AC::LayerIdentity identity = input.target->identity;
     // Defer the all-object copy until the router needs an external boundary.
-    state->router.init_layer(m_run_ctx->plugin_storage, input,
+    state->router.init_layer(m_scratch, input,
         [this, identity]() {
-            throw_if_cancelled(m_run_ctx);
+            m_call.throw_if_cancelled();
             return AC::build_external_input(m_print, identity);
-        }, [this]() { throw_if_cancelled(m_run_ctx); });
+        }, [this]() { m_call.throw_if_cancelled(); });
     return *m_routers.emplace(key, std::move(state)).first->second;
 }
 
@@ -300,7 +296,7 @@ std::vector<c_point> LayerTravelPlanner::path(const TravelEndpoint &source,
                                               const TravelEndpoint &target,
                                               const extruder_index_t extruder_id)
 {
-    throw_if_cancelled(m_run_ctx);
+    m_call.throw_if_cancelled();
     // Missing regional provenance is normal for support and print-level
     // auxiliary paths. Those gaps deliberately retain the direct travel.
     if (!source.region_island.valid() || source.region_island.region_count() == 0 ||
@@ -333,21 +329,21 @@ std::vector<c_point> LayerTravelPlanner::path(const TravelEndpoint &source,
     const double nozzle_diameter =
         m_print_config.vector_float_or_default("nozzle_diameter", extruder_id, 0.4);
     const coord_t nozzle_radius = std::max<coord_t>(1, scale_i(nozzle_diameter * 0.5));
-    throw_if_cancelled(m_run_ctx);
-    state.crossing.prepare(m_run_ctx->plugin_storage, *input.target, extruder_id, nozzle_radius,
-                           [this]() { throw_if_cancelled(m_run_ctx); });
-    throw_if_cancelled(m_run_ctx);
+    m_call.throw_if_cancelled();
+    state.crossing.prepare(m_scratch, *input.target, extruder_id, nozzle_radius,
+                           [this]() { m_call.throw_if_cancelled(); });
+    m_call.throw_if_cancelled();
 
     Work::Polyline direct;
     direct.points = {local_source, local_target};
-    throw_if_cancelled(m_run_ctx);
+    m_call.throw_if_cancelled();
     if (!state.crossing.can_cross_perimeter(direct, true))
         return straight(source, target, extruder_id);
 
     const bool same_object_and_instance =
         source_object.handle() == target_object.handle() &&
         source.printing_catalog_id == target.printing_catalog_id;
-    throw_if_cancelled(m_run_ctx);
+    m_call.throw_if_cancelled();
     router.use_external_mp(!same_object_and_instance);
 
     const c_float_or_percent max_detour = m_print_config.float_or_percent_or_default(
@@ -359,16 +355,16 @@ std::vector<c_point> LayerTravelPlanner::path(const TravelEndpoint &source,
         max_detour.value,
         max_detour.percent != 0
     };
-    throw_if_cancelled(m_run_ctx);
+    m_call.throw_if_cancelled();
     const Work::Polyline routed = router.travel_to(travel_context, local_target);
-    throw_if_cancelled(m_run_ctx);
+    m_call.throw_if_cancelled();
     if (routed.size() < 2)
         return straight(source, target, extruder_id);
 
     std::vector<c_point> path;
     path.reserve(routed.size());
     for (const Work::Point &point : routed.points) {
-        throw_if_cancelled(m_run_ctx);
+        m_call.throw_if_cancelled();
         path.push_back(c_point{point.x() + target_shift.x, point.y() + target_shift.y});
     }
     path.front() = c_point{source.position.x, source.position.y};
@@ -383,8 +379,9 @@ AvoidCrossingPerimetersTravel &AvoidCrossingPerimetersTravel::instance(orchestra
 }
 
 AvoidCrossingPerimetersTravel::AvoidCrossingPerimetersTravel(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator),
-    m_connector(orchestrator)
+    LayerExtrusionEditPlugin(orchestrator),
+    m_scope_property(printing_extrusion_scope_property_key(orchestrator)),
+    m_entry_position_property(printing_layer_entry_position_property_key(orchestrator))
 {}
 
 const char *AvoidCrossingPerimetersTravel::id_impl() const noexcept
@@ -405,11 +402,6 @@ const char *AvoidCrossingPerimetersTravel::description_impl() const noexcept
 const char *AvoidCrossingPerimetersTravel::exclusive_group_impl() const noexcept
 {
     return "layer_extrusion_edit.travel";
-}
-
-slicing_step_t AvoidCrossingPerimetersTravel::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
 }
 
 const char *const *AvoidCrossingPerimetersTravel::dependencies_impl() const noexcept
@@ -448,54 +440,29 @@ int32_t AvoidCrossingPerimetersTravel::used_config_keys(raw_used_config_key *key
     return int32_t(sizeof(used_keys) / sizeof(used_keys[0]));
 }
 
-const char *AvoidCrossingPerimetersTravel::progress_message_format_impl() const noexcept
+std::unique_ptr<ScopeTravelConnector> AvoidCrossingPerimetersTravel::prepare(PluginCall, const LayerEditBatch &batch) const
 {
-    return "Connecting perimeter-avoiding travel paths: %u / %u trees";
+    return std::make_unique<ScopeTravelConnector>(m_scope_property, m_entry_position_property, batch.size());
 }
 
-void AvoidCrossingPerimetersTravel::setup_impl(
-    const plugin_run_context *run_ctx, const uint32_t run_count) const
+void AvoidCrossingPerimetersTravel::prepare_groups(PluginCall call, const LayerEditBatch &batch,
+                                                   ScopeTravelConnector &connector) const
 {
-    m_connector.reset();
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    m_setup_valid = ctx != nullptr && ctx->print != nullptr && ctx->plan != nullptr;
-    if (m_setup_valid)
-        m_connector.setup(PrintingPlan(ctx->plan), run_count);
+    for_each_group(call, batch, [&](PluginCall, LayerEditGroup group, storage_handle *) {
+        connector.prepare(group.layer, group.index);
+    });
 }
 
-void AvoidCrossingPerimetersTravel::setup_run_impl(const plugin_run_context *run_ctx) const
+void AvoidCrossingPerimetersTravel::edit_group(PluginCall call, LayerEditGroup group,
+                                               ScopeTravelConnector &connector, storage_handle *scratch) const
 {
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr)
-        return;
-    PrintingLayerGroup layer_group(ctx->layer_group);
-    m_connector.setup_run(layer_group,
-                          ctx->group_idx, ctx->layer_group_idx, progress());
-}
-
-void AvoidCrossingPerimetersTravel::run_impl(const plugin_run_context *run_ctx) const
-{
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->layer_group == nullptr)
-        return;
-
-    if (ctx->plan == nullptr)
-        return;
-    PrintingPlan plan(ctx->plan);
-    LayerTravelPlanner planner(Print(ctx->print), plan, run_ctx);
+    LayerTravelPlanner planner(group.print, group.plan, call, scratch);
     const TravelPathPlanner route = [&planner](const TravelEndpoint &source,
                                                const TravelEndpoint &target,
                                                const extruder_index_t extruder_id) {
         return planner.path(source, target, extruder_id);
     };
-    PrintingLayerGroup layer_group(ctx->layer_group);
-    m_connector.run(layer_group,
-                    ctx->group_idx, ctx->layer_group_idx,
-                    route, progress());
+    connector.connect(call, group.layer, group.index, route, "Connecting perimeter-avoiding travel paths");
 }
 
 } // namespace

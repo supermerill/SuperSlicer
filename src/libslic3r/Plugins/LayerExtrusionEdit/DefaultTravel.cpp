@@ -11,16 +11,15 @@ CreateTransitionScope identifies discontinuities and reserves the target
 scope's travel phase. This provider selects the direct two-point path while
 ScopeTravelConnector handles endpoint resolution, epsilon snapping, Z offsets
 and final materialization flags.
+
+    prepare() allocates the session's connector and summary slots
+    prepare_groups() joins one ScopeTravelConnector::prepare() per layer
+    edit_group() calls ScopeTravelConnector::connect() on the current layer
+    `-- straight_path() returns the exact source and target points
 */
 
 #include "DefaultTravel.hpp"
-
-#include <cstdint>
-#include <stdexcept>
-
-#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
-#include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "TravelConnectionHelpers.hpp"
 
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace DefaultTravelPlugin {
@@ -38,7 +37,7 @@ const char *const k_dependencies[] = {
     nullptr
 };
 
-class DefaultTravel : public PluginBase
+class DefaultTravel : public LayerExtrusionEditPlugin<ScopeTravelConnector>
 {
 public:
     static DefaultTravel &instance(orchestrator_handle *orchestrator);
@@ -49,18 +48,21 @@ private:
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
-    slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     // Return the preference for straight travel. Nothing is changed or transferred, and the call cannot fail.
     int32_t exclusive_group_priority_impl() const noexcept override { return 0; }
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    // Allocate one summary slot per layer in a connector owned by this execution.
+    std::unique_ptr<ScopeTravelConnector> prepare(PluginCall, const LayerEditBatch &batch) const override;
 
-    mutable ScopeTravelConnector m_connector;
-    mutable bool m_setup_valid = false;
+    // Join all layer scans before any travel is inserted.
+    void prepare_groups(PluginCall call, const LayerEditBatch &batch, ScopeTravelConnector &connector) const override;
+
+    // Fill only the current layer's travel phases with direct paths.
+    void edit_group(PluginCall call, LayerEditGroup group, ScopeTravelConnector &connector, storage_handle *) const override;
+
+    PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
+    PluginPropertyKey<PrintingLayerEntryPositionProperty> m_entry_position_property;
 };
 
 DefaultTravel &DefaultTravel::instance(orchestrator_handle *orchestrator)
@@ -70,8 +72,9 @@ DefaultTravel &DefaultTravel::instance(orchestrator_handle *orchestrator)
 }
 
 DefaultTravel::DefaultTravel(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator),
-    m_connector(orchestrator)
+    LayerExtrusionEditPlugin(orchestrator),
+    m_scope_property(printing_extrusion_scope_property_key(orchestrator)),
+    m_entry_position_property(printing_layer_entry_position_property_key(orchestrator))
 {}
 
 const char *DefaultTravel::id_impl() const noexcept
@@ -94,11 +97,6 @@ const char *DefaultTravel::exclusive_group_impl() const noexcept
     return "layer_extrusion_edit.travel";
 }
 
-slicing_step_t DefaultTravel::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
-}
-
 const char *const *DefaultTravel::dependencies_impl() const noexcept
 {
     return k_dependencies;
@@ -109,45 +107,21 @@ int32_t DefaultTravel::priority_impl() const noexcept
     return -50;
 }
 
-const char *DefaultTravel::progress_message_format_impl() const noexcept
+std::unique_ptr<ScopeTravelConnector> DefaultTravel::prepare(PluginCall, const LayerEditBatch &batch) const
 {
-    return "Connecting ordered extrusion paths: %u / %u trees";
+    return std::make_unique<ScopeTravelConnector>(m_scope_property, m_entry_position_property, batch.size());
 }
 
-void DefaultTravel::setup_impl(const plugin_run_context *run_ctx, const uint32_t run_count) const
+void DefaultTravel::prepare_groups(PluginCall call, const LayerEditBatch &batch, ScopeTravelConnector &connector) const
 {
-    m_connector.reset();
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    m_setup_valid = ctx != nullptr && ctx->plan != nullptr;
-    if (m_setup_valid)
-        m_connector.setup(PrintingPlan(ctx->plan), run_count);
+    for_each_group(call, batch, [&](PluginCall, LayerEditGroup group, storage_handle *) {
+        connector.prepare(group.layer, group.index);
+    });
 }
 
-void DefaultTravel::setup_run_impl(const plugin_run_context *run_ctx) const
+void DefaultTravel::edit_group(PluginCall call, LayerEditGroup group, ScopeTravelConnector &connector, storage_handle *) const
 {
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr)
-        return;
-
-    PrintingLayerGroup layer_group(ctx->layer_group);
-    m_connector.setup_run(layer_group,
-                          ctx->group_idx, ctx->layer_group_idx, progress());
-}
-
-void DefaultTravel::run_impl(const plugin_run_context *run_ctx) const
-{
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr)
-        return;
-
-    PrintingLayerGroup layer_group(ctx->layer_group);
-    m_connector.run(layer_group,
-                    ctx->group_idx, ctx->layer_group_idx,
-                    straight_path, progress());
+    connector.connect(call, group.layer, group.index, straight_path, "Connecting ordered extrusion paths");
 }
 
 } // namespace

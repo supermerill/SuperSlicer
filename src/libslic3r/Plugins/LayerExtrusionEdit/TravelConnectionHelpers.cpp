@@ -11,9 +11,16 @@ CreateTransitionScope has already marked maximal printable scopes and reserved
 a travel phase before each real incoming transition. This module streams those
 roots, resolves their endpoints and fills only the reserved phase.
 
-Layer workers remain independent. setup_run() publishes a scalar prediction
-for the first scope. After the host barrier, the preceding layer uses that fact
+Layer workers remain independent. prepare() publishes a scalar prediction
+for the first scope. After the preparation tasks join, the preceding layer uses that fact
 to update its own final outgoing flag without mutating the next layer.
+
+    ScopeTravelConnector::prepare() predicts the first connection and counts scopes
+    |-- scope_z_contexts() records the parent Z contributions for this layer
+    `-- predict_first_materialized() checks where the first scope starts
+    ScopeTravelConnector::connect() edits the current layer and reports completed scopes
+    |-- next_nonempty_layer() reads the next prepared summary with a scope
+    `-- connect_to_scope() validates or fills a reserved travel phase
 */
 
 #include "TravelConnectionHelpers.hpp"
@@ -25,7 +32,6 @@ to update its own final outgoing flag without mutating the next layer.
 #include <stdexcept>
 
 #include "ExtrusionScopeHelpers.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingEntityPropertyTraversal.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/ExtrusionProperties.hpp"
 
@@ -94,19 +100,23 @@ PlannedPosition layer_entry_position(
     const PrintingLayerGroup &layer,
     const PluginPropertyKey<PrintingLayerEntryPositionProperty> &key);
 
-/* Count marked roots for progress without retaining a flattened list. */
-uint32_t scope_count(PrintingLayerGroup &layer,
+/* Count outermost marked roots for progress without retaining a flattened list. */
+uint32_t scope_count(const ConstPrintingLayerGroup &layer,
+                     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key);
+
+/* Count a marked root once, skipping all of its descendants. */
+uint32_t scope_count(const ExtrusionEntity &entity,
                      const PluginPropertyKey<PrintingExtrusionScopeProperty> &key);
 
 /* Record each marked root's parent Z contribution. */
 void collect_scope_z_contexts(
-    MutableExtrusionEntity entity, coord_t inherited_z_offset,
+    const ExtrusionEntity &entity, coord_t inherited_z_offset,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
     std::map<const extrusion_entity_handle *, coord_t> &contexts);
 
 /* Build the layer-local inherited-Z lookup. */
 std::map<const extrusion_entity_handle *, coord_t> scope_z_contexts(
-    PrintingLayerGroup &layer,
+    const ConstPrintingLayerGroup &layer,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key);
 
 /* Read one marked root's inherited-Z entry. */
@@ -129,7 +139,8 @@ bool connect_to_scope(ScopeEntity *source, ScopeEntity &target,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
     const TravelPathPlanner &planner);
 
-/* Predict the first scope's final materialized bit before the run barrier. */
+/* Predict the first scope's final materialized bit during preparation, before
+   editing tasks start. */
 bool predict_first_materialized(ScopeEntity &first,
     const PlannedPosition &layer_entry,
     const std::map<const extrusion_entity_handle *, coord_t> &z_contexts,
@@ -360,21 +371,31 @@ PlannedPosition layer_entry_position(
     return position;
 }
 
-uint32_t scope_count(PrintingLayerGroup &layer,
+uint32_t scope_count(const ConstPrintingLayerGroup &layer,
                      const PluginPropertyKey<PrintingExtrusionScopeProperty> &key)
 {
     uint32_t count = 0;
-    PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
-        key, [&count](ScopeEntity *, ScopeEntity *next) {
-            if (next != nullptr)
-                ++count;
-        }, MatchingEntityDescendants::Skip);
-    traversal.process(layer);
+    for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
+        const ConstPrintingToolGroup tool = layer.tool_group(tool_idx);
+        for (uint32_t idx = 0; idx < tool.extrusion_count(); ++idx)
+            count += scope_count(tool.extrusion(idx).root(), key);
+    }
+    return count;
+}
+
+uint32_t scope_count(const ExtrusionEntity &entity,
+                     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key)
+{
+    if (entity.get(key) != nullptr)
+        return 1;
+    uint32_t count = 0;
+    for (uint32_t idx = 0; idx < entity.child_count(); ++idx)
+        count += scope_count(entity.child(idx), key);
     return count;
 }
 
 void collect_scope_z_contexts(
-    MutableExtrusionEntity entity, const coord_t inherited_z_offset,
+    const ExtrusionEntity &entity, const coord_t inherited_z_offset,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
     std::map<const extrusion_entity_handle *, coord_t> &contexts)
 {
@@ -385,18 +406,18 @@ void collect_scope_z_contexts(
     if (const EPropertyZOffset *direct = entity.get(EPropertyZOffset::key))
         child_z_offset = direct->get();
     for (uint32_t idx = 0; idx < entity.child_count(); ++idx)
-        collect_scope_z_contexts(entity.child_mutable(idx), child_z_offset, key, contexts);
+        collect_scope_z_contexts(entity.child(idx), child_z_offset, key, contexts);
 }
 
 std::map<const extrusion_entity_handle *, coord_t> scope_z_contexts(
-    PrintingLayerGroup &layer,
+    const ConstPrintingLayerGroup &layer,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key)
 {
     std::map<const extrusion_entity_handle *, coord_t> contexts;
     for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
-        PrintingToolGroup tool = layer.tool_group(tool_idx);
+        const ConstPrintingToolGroup tool = layer.tool_group(tool_idx);
         for (uint32_t idx = 0; idx < tool.extrusion_count(); ++idx)
-            collect_scope_z_contexts(tool.extrusion(idx).mutable_root(), 0, key, contexts);
+            collect_scope_z_contexts(tool.extrusion(idx).root(), 0, key, contexts);
     }
     return contexts;
 }
@@ -516,49 +537,13 @@ bool predict_first_materialized(ScopeEntity &first,
 
 } // namespace
 
-/* Register the private properties shared with scope and entry-state plugins. */
-ScopeTravelConnector::ScopeTravelConnector(orchestrator_handle *orchestrator) :
-    m_scope_property(printing_extrusion_scope_property_key(orchestrator)),
-    m_entry_position_property(printing_layer_entry_position_property_key(orchestrator))
+ScopeTravelConnector::ScopeTravelConnector(
+    PluginPropertyKey<PrintingExtrusionScopeProperty> scope_property,
+    PluginPropertyKey<PrintingLayerEntryPositionProperty> entry_position_property, const uint32_t count) :
+    m_scope_property(scope_property),
+    m_entry_position_property(entry_position_property),
+    m_layers(count)
 {}
-
-/* Clear mappings and summaries from a previous plan. */
-void ScopeTravelConnector::reset()
-{
-    m_setup_valid = false;
-    m_flat_indices.clear();
-    m_layers.clear();
-}
-
-/* Build a stable layer index without scanning extrusion geometry. */
-void ScopeTravelConnector::setup(const ConstPrintingPlan &plan, const uint32_t run_count)
-{
-    reset();
-    if (!plan.valid())
-        throw std::invalid_argument("ScopeTravelConnector needs a valid PrintingPlan.");
-    size_t flat_idx = 0;
-    m_flat_indices.resize(plan.group_count());
-    for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-        const ConstPrintingGroup group = plan.group(group_idx);
-        m_flat_indices[group_idx].resize(group.layer_group_count());
-        for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx)
-            m_flat_indices[group_idx][layer_idx] = flat_idx++;
-    }
-    if (flat_idx != run_count)
-        throw std::runtime_error("Travel run count does not match PrintingPlan layers.");
-    m_layers.resize(flat_idx);
-    m_setup_valid = true;
-}
-
-/* Convert final group/layer indexes into one summary slot. */
-size_t ScopeTravelConnector::flat_layer_index(
-    const uint32_t group_idx, const uint32_t layer_idx) const
-{
-    if (!m_setup_valid || group_idx >= m_flat_indices.size() ||
-        layer_idx >= m_flat_indices[group_idx].size())
-        throw std::out_of_range("Travel provider received an invalid layer index.");
-    return m_flat_indices[group_idx][layer_idx];
-}
 
 /* Find the next prepared layer containing a scope. */
 const ScopeTravelConnector::LayerBoundarySummary *
@@ -573,11 +558,8 @@ ScopeTravelConnector::next_nonempty_layer(const size_t flat_idx) const
     return nullptr;
 }
 
-/* Publish the first local scope's final incoming-travel prediction. */
-void ScopeTravelConnector::setup_run(PrintingLayerGroup &layer,
-    const uint32_t group_idx, const uint32_t layer_idx, PluginProgress &progress)
+void ScopeTravelConnector::prepare(PrintingLayerGroup &layer, const uint32_t index)
 {
-    const size_t flat_idx = flat_layer_index(group_idx, layer_idx);
     LayerBoundarySummary summary;
     summary.prepared = true;
     const PlannedPosition entry = layer_entry_position(layer, m_entry_position_property);
@@ -595,19 +577,16 @@ void ScopeTravelConnector::setup_run(PrintingLayerGroup &layer,
             }
         }, MatchingEntityDescendants::Skip);
     traversal.process(layer);
-    m_layers[flat_idx] = summary;
-    progress.add_max(scope_count(layer, m_scope_property));
+    m_layers[index] = summary;
+    m_total.fetch_add(scope_count(layer, m_scope_property), std::memory_order_relaxed);
 }
 
-/* Connect local pairs and synchronize only flags owned by this layer. */
-void ScopeTravelConnector::run(PrintingLayerGroup &layer,
-    const uint32_t group_idx, const uint32_t layer_idx,
-    const TravelPathPlanner &planner, PluginProgress &progress) const
+void ScopeTravelConnector::connect(PluginCall call, PrintingLayerGroup &layer, const uint32_t index,
+    const TravelPathPlanner &planner, const char *progress_message)
 {
     if (!planner)
         throw std::invalid_argument("ScopeTravelConnector needs a path planner.");
-    const size_t flat_idx = flat_layer_index(group_idx, layer_idx);
-    const LayerBoundarySummary &summary = m_layers[flat_idx];
+    const LayerBoundarySummary &summary = m_layers[index];
     if (!summary.prepared)
         throw std::runtime_error("Travel run has no prepared layer summary.");
     if (!summary.has_scope)
@@ -616,11 +595,13 @@ void ScopeTravelConnector::run(PrintingLayerGroup &layer,
     const PlannedPosition entry = layer_entry_position(layer, m_entry_position_property);
     const std::map<const extrusion_entity_handle *, coord_t> contexts =
         scope_z_contexts(layer, m_scope_property);
-    const LayerBoundarySummary *following = next_nonempty_layer(flat_idx);
+    const LayerBoundarySummary *following = next_nonempty_layer(index);
+    const double total = double(m_total.load(std::memory_order_relaxed));
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,
-        [this, &entry, &contexts, &planner, &progress, following]
+        [this, &entry, &contexts, &planner, call, progress_message, following, total]
         (ScopeEntity *previous, ScopeEntity *next) {
+            call.throw_if_cancelled();
             if (next != nullptr) {
                 const bool materialized = connect_to_scope(
                     previous, *next, entry, contexts, m_scope_property, planner);
@@ -637,7 +618,8 @@ void ScopeTravelConnector::run(PrintingLayerGroup &layer,
                     printing_extrusion_scope_set_flag(*source,
                         PRINTING_EXTRUSION_SCOPE_OUTGOING_TRAVEL_MATERIALIZED, materialized);
                 }
-                progress.increment();
+                const uint64_t finished = m_finished.fetch_add(1, std::memory_order_relaxed) + 1;
+                call.progress(double(finished) / total, progress_message);
                 return;
             }
             if (previous != nullptr) {

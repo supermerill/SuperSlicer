@@ -16,27 +16,32 @@ reserved-phase validation, Travel attributes, final materialization flags and
 Z interpolation. A provider only chooses the two-dimensional path used for a
 real gap.
 
-ScopeTravelConnector mirrors the three callbacks of a layer-extrusion-edit
-plugin. setup() allocates a small summary slot per PrintingLayerGroup,
-setup_run() publishes each layer's first-boundary decision independently, and
-run() connects local scopes through PrintingEntityPropertyTraversal. The host
-barrier makes summaries immutable before any run reads another layer.
+Keep one ScopeTravelConnector in each execution's session, with one summary
+slot per layer in batch order. Call prepare() for each layer, join all those
+tasks, then call connect() for each layer with the selected path planner.
+Each preparation task publishes its own first-boundary decision and counts
+the marked roots. The editing tasks read only the joined summaries of neighbours.
+
+    // In the provider's preparation callback:
+    connector.prepare(group.layer, group.index);
+    // After all preparation tasks join, in the editing callback:
+    connector.connect(worker, group.layer, group.index, straight_path, "Connecting travels");
 
 All tree mutations remain local to the current layer. In particular, a worker
 never writes the previous layer's final scope: that scope's own worker updates
 its outgoing flag from the next non-empty layer summary.
 */
 
+#include <atomic>
 #include <functional>
 #include <vector>
 
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Plugins/PrintingPlan/PrintingExtrusionScopeProperty.h"
 #include "libslic3r/Plugins/PrintingPlan/PrintingLayerEntryStateProperties.h"
 
 namespace slic3r_api {
-
-class PluginProgress;
 
 namespace LayerExtrusionEdit { namespace TravelConnection {
 
@@ -73,36 +78,25 @@ using TravelPathPlanner = std::function<std::vector<c_point>(
     extruder_index_t extruder_id)>;
 
 /*
-Shared lifecycle and tree editor used by one travel provider instance.
+Tree editor and summaries for one travel provider execution.
 
-The object stores only runtime property keys, the stable flat layer mapping and
-one scalar summary per layer. It never stores borrowed extrusion or property
-pointers between callbacks.
+The connector retains keys, progress and one scalar summary per layer. It
+never retains borrowed extrusion or property pointers between callbacks.
 */
 class ScopeTravelConnector
 {
 public:
-    /* Register the private scope and layer-entry properties. */
-    explicit ScopeTravelConnector(orchestrator_handle *orchestrator);
+    // Allocate one summary slot for each group in the ordered batch.
+    ScopeTravelConnector(PluginPropertyKey<PrintingExtrusionScopeProperty> scope_property,
+                         PluginPropertyKey<PrintingLayerEntryPositionProperty> entry_position_property,
+                         uint32_t count);
 
-    /* Discard all summaries from a previous PrintingPlan execution. */
-    void reset();
+    // Predict the first connection and count scopes without changing the layer.
+    void prepare(PrintingLayerGroup &layer, uint32_t index);
 
-    /* Allocate one summary slot per final PrintingLayerGroup. */
-    void setup(const ConstPrintingPlan &plan, uint32_t run_count);
-
-    /* Analyze one layer in its worker-owned slot before the host barrier. */
-    void setup_run(PrintingLayerGroup &layer,
-                   uint32_t group_idx,
-                   uint32_t layer_idx,
-                   PluginProgress &progress);
-
-    /* Connect consecutive scopes and update only properties owned by layer. */
-    void run(PrintingLayerGroup &layer,
-             uint32_t group_idx,
-             uint32_t layer_idx,
-             const TravelPathPlanner &planner,
-             PluginProgress &progress) const;
+    // Connect consecutive scopes and update only properties owned by this layer.
+    void connect(PluginCall call, PrintingLayerGroup &layer, uint32_t index,
+                 const TravelPathPlanner &planner, const char *progress_message);
 
 private:
     /* Information required by the previous layer's final scope. */
@@ -114,17 +108,14 @@ private:
         bool first_travel_materialized_after_run = false;
     };
 
-    /* Convert final group/layer indexes into m_layers. */
-    size_t flat_layer_index(uint32_t group_idx, uint32_t layer_idx) const;
-
     /* Find the next layer summary containing at least one scope. */
     const LayerBoundarySummary *next_nonempty_layer(size_t flat_idx) const;
 
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
     PluginPropertyKey<PrintingLayerEntryPositionProperty> m_entry_position_property;
-    bool m_setup_valid = false;
-    std::vector<std::vector<size_t>> m_flat_indices;
     std::vector<LayerBoundarySummary> m_layers;
+    std::atomic_uint64_t m_total{0};
+    std::atomic_uint64_t m_finished{0};
 };
 
 /* Build the direct two-point path used by the simple provider and fallbacks. */

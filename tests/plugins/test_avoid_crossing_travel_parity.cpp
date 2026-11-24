@@ -518,9 +518,12 @@ TEST_CASE("Default travel with avoidance disabled equals explicit straight trave
             REQUIRE(selected != nullptr);
             REQUIRE(selected->get_id() == (pass == 0 ?
                 "layer_extrusion_edit.travel.avoid_crossing_perimeters" : "layer_extrusion_edit.travel.default"));
+            REQUIRE(selected->pipeline_interface() != nullptr);
+            const uint64_t before = selected->get_run_count();
             const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
             Steps::StepLayerExtrusionEdition::run_step(orchestrator, print);
             REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
+            CHECK(selected->get_run_count() == before + 1);
         }
         REQUIRE(print.printing_plan() != nullptr);
         std::vector<Leaf> leaves;
