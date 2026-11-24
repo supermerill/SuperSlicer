@@ -42,6 +42,7 @@ struct raw_bridge_detector_interface;
 struct raw_gcode_thumbnail_interface;
 struct raw_gcode_reader_interface;
 struct raw_gcode_firmware_interface;
+struct raw_wipe_tower_wipe_interface;
 struct run_ctx_infill_pattern;
 struct run_ctx_infill_surface_recipe_modifier;
 struct plugin_call_context;
@@ -93,6 +94,7 @@ protected:
     const raw_gcode_thumbnail_interface *m_gcode_thumbnail_interface = nullptr;
     const raw_gcode_reader_interface *m_gcode_reader_interface = nullptr;
     const raw_gcode_firmware_interface *m_gcode_firmware_interface = nullptr;
+    const raw_wipe_tower_wipe_interface *m_wipe_tower_wipe_interface = nullptr;
     const char *m_interface_error = nullptr;
     // The ABI that the source declared, retained beyond registration.
     std::vector<PluginApiRequirement> m_declared_abi;
@@ -115,6 +117,8 @@ protected:
     const char *validate_gcode_reader_interface() noexcept;
     // Cache the required firmware operations or report an admission failure.
     const char *validate_gcode_firmware_interface() noexcept;
+    // Check the wipe service's three operations and cache the admitted table.
+    const char *validate_wipe_tower_wipe_interface() noexcept;
     plugin_instance m_c_api;
     std::string m_id;
     std::string m_translation_domain;
@@ -171,6 +175,7 @@ public:
     bool has_legacy_lifecycle() const noexcept
     {
         return m_step != SEAM_PLACER && m_step != GCODE_READER && m_step != GCODE_FIRMWARE &&
+            m_step != WIPE_TOWER_WIPE &&
             m_c_api.vt->setup != nullptr &&
             m_c_api.vt->setup_run != nullptr && m_c_api.vt->run != nullptr;
     }
@@ -222,6 +227,8 @@ public:
     const raw_gcode_reader_interface *gcode_reader_interface() const noexcept { return m_gcode_reader_interface; }
     // Borrow the admitted firmware table.
     const raw_gcode_firmware_interface *gcode_firmware_interface() const noexcept { return m_gcode_firmware_interface; }
+    // Borrow the admitted wipe service table, or return null if it was not admitted.
+    const raw_wipe_tower_wipe_interface *wipe_tower_wipe_interface() const noexcept { return m_wipe_tower_wipe_interface; }
     // Count and invoke the admitted pattern with the borrowed surface and state.
     int32_t generate_infill_pattern(const plugin_call_context *call, const void *state,
                                     const run_ctx_infill_pattern &surface) const;

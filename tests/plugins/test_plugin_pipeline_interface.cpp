@@ -745,27 +745,27 @@ TEST_CASE("Activation rejects malformed pipeline tables before checking dependan
     REQUIRE(host.set_plugin_active(consumer.data.id, false));
 }
 
-TEST_CASE("Direct activation rejects invalid service tables and valid runner tables with legacy clear",
+// Exercise direct activation and recovery for two pipeline admission failures.
+TEST_CASE("Direct activation rejects invalid runner tables and valid tables with legacy clear",
           "[plugins][pipeline-v2]")
 {
     const bool with_clear = GENERATE(false, true);
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
-    static LegacyProbe unmigrated("test.pipeline.unmigrated");
+    static LegacyProbe incomplete("test.pipeline.incomplete");
     static LegacyProbe cleanup("test.pipeline.clear");
     static const bool registered = [&host] {
-        unmigrated.data.step = WIPE_TOWER_WIPE;
-        unmigrated.pipeline.finalize = nullptr;
+        incomplete.pipeline.finalize = nullptr;
         plugin_vtable table = legacy_table;
         table.get_interface = legacy_interface;
-        const bool first = host.register_plugin({&unmigrated, &table});
+        const bool first = host.register_plugin({&incomplete, &table});
         table.clear = legacy_clear;
         return first && host.register_plugin({&cleanup, &table});
     }();
     REQUIRE(registered);
-    LegacyProbe &provider = with_clear ? cleanup : unmigrated;
+    LegacyProbe &provider = with_clear ? cleanup : incomplete;
     provider.publishes_pipeline = true;
-    unmigrated.pipeline.finalize = nullptr;
+    incomplete.pipeline.finalize = nullptr;
     REQUIRE_FALSE(host.set_plugin_active(provider.data.id, true));
     REQUIRE(host.blocked_plugin_activations().count(provider.data.id) == 1);
     CHECK(host.blocked_plugin_activations().at(provider.data.id).find(
@@ -1011,21 +1011,34 @@ TEST_CASE("The legacy service entry point refuses a pipeline-only provider", "[p
     CHECK_THROWS_WITH(Plugin({&active.probe, &no_path}, "", ""), Catch::Contains("no supported execution path"));
 }
 
-// A valid slicing pipeline is not an execution path for a service that still uses legacy dispatch.
-TEST_CASE("Unmigrated services cannot register a pipeline-only table", "[plugins][pipeline-v2][abi]")
+// A pipeline table cannot substitute for any of the five typed service tables.
+TEST_CASE("A pipeline-only table cannot execute an unwired step or a typed service", "[plugins][pipeline-v2][abi]")
 {
     const Activation active(Mode::Success);
-    LegacyProbe provider("test.pipeline.unmigrated_service");
+    LegacyProbe provider("test.pipeline.unsupported_path");
     provider.pipeline = active.probe.table;
     plugin_vtable table = legacy_table;
     table.get_interface = legacy_interface;
     table.setup = nullptr;
     table.setup_run = nullptr;
     table.run = nullptr;
-    for (const slicing_step_t step : {WIPE_TOWER_WIPE}) {
-        CAPTURE(step);
+    provider.data.step = STEP_LAYER_STICHING;
+    CHECK_THROWS_WITH(Plugin({&provider, &table}, "", ""), Catch::Contains("no supported execution path"));
+    const std::pair<slicing_step_t, const char *> services[] = {
+        {BRIDGE_DETECTOR, "slic3r.bridge_detector"},
+        {GCODE_THUMBNAIL, "slic3r.gcode_thumbnail"},
+        {GCODE_FIRMWARE, "slic3r.gcode_firmware"},
+        {GCODE_READER, "slic3r.gcode_reader"},
+        {WIPE_TOWER_WIPE, "slic3r.wipe_tower_wipe"},
+    };
+    for (const auto &[step, id] : services) {
+        CAPTURE(step, id);
         provider.data.step = step;
-        CHECK_THROWS_WITH(Plugin({&provider, &table}, "", ""), Catch::Contains("no supported execution path"));
+        Plugin service({&provider, &table}, "", "");
+        const char *error = service.validate_execution_interface();
+        REQUIRE(error != nullptr);
+        CHECK(std::string(error) == std::string(id) + " is required");
+        CHECK(service.pipeline_interface() == nullptr);
     }
 }
 

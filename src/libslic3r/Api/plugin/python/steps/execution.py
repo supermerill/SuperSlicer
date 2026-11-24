@@ -289,7 +289,7 @@ class SupportSpotContext(_PrintObjectContext):
 
 @abi_requires_headers("steps/slic3r_step_wipetower.h")
 class WipeTowerContext(_PayloadContext):
-    """Whole-plan wipe generation with a borrowed Print and mutable plan."""
+    """Borrow the Print and mutable whole plan without callable wipe services."""
 
     @classmethod
     def from_wipe_tower_run_context(cls, api, address: int):

@@ -87,12 +87,14 @@ PYTHON_EXCLUDED_SERVICE_CALLBACKS = {
     "gcode_firmware_destroy_fn", "gcode_firmware_begin_print_fn", "gcode_firmware_begin_group_fn",
     "gcode_firmware_begin_layer_fn", "gcode_firmware_begin_tool_group_fn", "gcode_firmware_write_extrusion_fn",
     "gcode_firmware_write_event_fn", "gcode_firmware_end_scope_fn", "gcode_firmware_reader_plugin_id_fn",
+    "wipe_tower_edit_fn", "wipe_tower_collect_fn", "wipe_tower_generate_fn", "wipe_tower_report_request_fn",
     "orchestrator_emit_gcode_thumbnail_fn",
 }
 PYTHON_EXCLUDED_SERVICE_STRUCTS = {
     "raw_gcode_thumbnail_encoder_vtable", "raw_gcode_thumbnail_encoder_instance",
     "raw_gcode_firmware_vtable", "raw_gcode_firmware_instance",
     "raw_gcode_reader_interface", "run_ctx_gcode_reader",
+    "raw_wipe_tower_wipe_interface",
 }
 
 
@@ -749,11 +751,13 @@ def generate() -> str:
 
 
 def emit_struct_fields(lines: list[str], struct: StructDef, class_names: set[str], callback_names: dict[str, str]) -> None:
+    """Emit the C layout, keeping hidden service callback slots as opaque pointers."""
     if not struct.fields:
         return
     lines.append(f"{class_name(struct.c_name)}._fields_ = [")
     for field in struct.fields:
-        field_type = ctype_expr(field.c_type, class_names, callback_names)
+        field_type = ("ctypes.c_void_p" if field.c_type in PYTHON_EXCLUDED_SERVICE_CALLBACKS
+                      else ctype_expr(field.c_type, class_names, callback_names))
         if field.array_size is not None:
             field_type = f"{field_type} * {field.array_size}"
         lines.append(f'    ("{field.name}", {field_type}),')

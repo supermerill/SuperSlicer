@@ -1,7 +1,8 @@
 ///|/ Copyright (c) SuperSlicer 2026 Durand Remi @supermerill
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
-/* ToolChangeWipe.hpp defines visit, volume and speed rules. Callbacks borrow the
-   print and plan only for one phase. EDIT adds the empty tool visits needed by the
+/* ToolChangeWipe.hpp defines visit, volume and speed rules. The manager calls
+   three typed operations, each borrowing the print, plan and provider context
+   only for one phase. EDIT adds the empty tool visits needed by the
    single-extruder multi-material (SEMM) sequences, COLLECT reports value anchors,
    GENERATE moves local paths into manager-owned roots, leaving selection,
    placement and Z offsets to the manager and downstream plugins.
@@ -72,7 +73,13 @@
    earlier in the same layer. Nothing is moved or reassigned to another tool by
    the wipe tower, and nothing is measured when either filament is soluble. The
    measured volume is removed from the tower purge, down to the minimal purge of
-   the incoming tool. */
+   the incoming tool.
+
+       get_interface_impl() [publish the provider table]
+           EDIT -> invoke_wipe() -> edit_plan() [add the required tool visits]
+           COLLECT -> invoke_wipe() -> collect_requests() [copy anchors through the reporter]
+           GENERATE -> invoke_wipe() -> generate() [move paths from call storage into band roots]
+*/
 #include "ToolChangeWipe.hpp"
 #include "WipeTowerLayout.hpp"
 
@@ -83,11 +90,13 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_wipe_tower_wipe.h"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPropertyKey.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -186,12 +195,19 @@ private:
     int32_t priority_impl() const noexcept override;
     // Copy the typed option dependencies to an optional caller array.
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    // Add SEMM tool visits, collect tool-change requests or fill the supplied band.
-    void run_impl(const plugin_run_context *run) const override;
+    // Publish the typed wipe operations without a generic lifecycle.
+    plugin_get_interface_fn get_interface_impl() const noexcept override;
+    // This provider only executes through its typed operations.
+    bool legacy_lifecycle_enabled_impl() const noexcept override { return false; }
+    // No legacy callback is published.
+    void run_impl(const plugin_run_context *) const override {}
 };
 
+// Contain errors at the C boundary and report them on the borrowed provider call.
+template<class Operation>
+void invoke_wipe(const plugin_call_context *context, Operation operation) noexcept;
 // Add the SEMM priming visits and the empty outgoing visits needed at layer starts.
-void edit_plan(const Slic3r::PrintConfig &config, PrintingPlan plan, const plugin_run_context *run);
+void edit_plan(const Slic3r::PrintConfig &config, PrintingPlan plan, PluginCall call);
 // Return true when the change away from tool needs an outgoing part (ramming and/or unload).
 bool needs_outgoing(const Slic3r::PrintConfig &config, extruder_index_t tool, bool semm);
 // Return the volume of the consecutive eligible leaves at the start of one incoming visit.
@@ -201,7 +217,7 @@ bool measure_eligible_leaves(const Slic3r::ExtrusionEntity &entity, const Slic3r
                              bool eligible_all, bool eligible_sparse, double &volume);
 // Report one request per real tool change, plus the final SEMM unload.
 void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
-                      const run_ctx_wipe_tower_wipe &ctx, const plugin_run_context *run);
+                      void *report_context, wipe_tower_report_request_fn report_request, PluginCall call);
 // Resolve a pair's matrix/component/minimum purge volume.
 double purge_volume(const Slic3r::PrintConfig &config, extruder_index_t from, extruder_index_t to);
 // Return the factor applied to the purge speed of the incoming filament on the tower.
@@ -220,7 +236,7 @@ void request_incoming_temperature(StoredExtrusionEntity &entity, const Slic3r::P
                                   extruder_index_t tool, bool first_layer);
 // Fill the band of one request: ramming and unload in the outgoing root, load and purge in the incoming root.
 void generate(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
-              const run_ctx_wipe_tower_wipe &ctx, const plugin_run_context *run);
+              const c_wipe_tower_request &request, const c_wipe_tower_band &band, c_vec2d &exit, PluginCall call);
 // Build the zigzag purge path of a band from its entry point.
 PurgePath purge_path(const c_wipe_tower_band &band, size_t lines);
 // Advance along the purge path by length (or to the next X line end), returning the covered points.
@@ -271,33 +287,54 @@ int32_t ToolChangeWipe::used_config_keys(raw_used_config_key *keys) const noexce
     return count;
 }
 
-// Borrow a valid phase payload and dispatch it: EDIT changes only tool visits, COLLECT only reports, GENERATE only
-// fills the lent roots. A missing COLLECT reporter throws invalid_argument; a reporter refusal (0) ends collection
-// normally so the manager can rethrow the retained cause. Cancellation, invalid geometry/config and allocation
-// failures throw. No callback pointers are retained.
-void ToolChangeWipe::run_impl(const plugin_run_context *run) const
+plugin_get_interface_fn ToolChangeWipe::get_interface_impl() const noexcept
 {
-    const run_ctx_wipe_tower_wipe *ctx = plugin_ctx_as_wipe_tower_wipe(run);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr)
-        throw std::invalid_argument("Tool-change wipe requires a Print and PrintingPlan.");
-    const Slic3r::Print &print = *reinterpret_cast<const Slic3r::Print *>(ctx->print);
-    const Slic3r::PrintConfig &config = print.config();
-    if (ctx->phase == C_WIPE_TOWER_EDIT) {
-        if (ctx->mutable_plan == nullptr)
-            throw std::invalid_argument("Tool-change wipe EDIT requires a mutable plan.");
-        edit_plan(config, PrintingPlan(ctx->mutable_plan), run);
-        return;
+    return [](void *, const char *id) -> const raw_interface_header * {
+        static const raw_wipe_tower_wipe_interface table{
+            {sizeof(table), SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MAJOR,
+             SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MINOR, nullptr},
+            // Borrow the mutable plan only while inserting tool visits.
+            [](void *, const plugin_call_context *call, const print_handle *print, printing_plan_handle *plan) {
+                invoke_wipe(call, [&](PluginCall execution) {
+                    edit_plan(reinterpret_cast<const Slic3r::Print *>(print)->config(), PrintingPlan(plan), execution);
+                });
+            },
+            // Report copied requests without changing the borrowed plan.
+            [](void *, const plugin_call_context *call, const print_handle *print, const printing_plan_handle *plan,
+               void *report_context, wipe_tower_report_request_fn reporter) {
+                invoke_wipe(call, [&](PluginCall execution) {
+                    collect_requests(reinterpret_cast<const Slic3r::Print *>(print)->config(), ConstPrintingPlan(plan),
+                                     report_context, reporter, execution);
+                });
+            },
+            // Fill only the borrowed band's roots and exit.
+            [](void *, const plugin_call_context *call, const print_handle *print, const printing_plan_handle *plan,
+               const c_wipe_tower_request *request, const c_wipe_tower_band *band, c_vec2d *exit) {
+                invoke_wipe(call, [&](PluginCall execution) {
+                    generate(reinterpret_cast<const Slic3r::Print *>(print)->config(), ConstPrintingPlan(plan),
+                             *request, *band, *exit, execution);
+                });
+            }
+        };
+        return id != nullptr && std::string_view(id) == SLIC3R_WIPE_TOWER_WIPE_INTERFACE_ID ? &table.header : nullptr;
+    };
+}
+
+template<class Operation>
+void invoke_wipe(const plugin_call_context *context, Operation operation) noexcept
+{
+    const PluginCall call(context);
+    try {
+        call.throw_if_cancelled();
+        operation(call);
+    } catch (const PluginCancelled &) {
+    } catch (const std::exception &error) {
+        if (!call.cancelled())
+            call.error(error.what());
+    } catch (...) {
+        if (!call.cancelled())
+            call.error("Unknown tool-change wipe error.");
     }
-    const ConstPrintingPlan plan(ctx->plan);
-    if (ctx->phase == C_WIPE_TOWER_COLLECT) {
-        if (ctx->report_request == nullptr)
-            throw std::invalid_argument("Tool-change wipe COLLECT requires a reporter.");
-        collect_requests(config, plan, *ctx, run);
-        return;
-    }
-    if (ctx->phase != C_WIPE_TOWER_GENERATE || ctx->request == nullptr || ctx->band == nullptr || ctx->exit == nullptr)
-        throw std::invalid_argument("Tool-change wipe GENERATE requires a request, band and exit.");
-    generate(config, plan, *ctx, run);
 }
 
 // Walk the borrowed mutable plan twice. With SEMM priming, insert at the start of the first printed layer one empty
@@ -306,7 +343,7 @@ void ToolChangeWipe::run_impl(const plugin_run_context *run) const
 // empty visit of the old tool at the start of that layer group: the ramming/unload of the old filament is printed at
 // the Z of the layer where the change happens. Insertions are collected first and applied afterwards, each at index
 // 0 of a distinct layer group, so collected positions stay valid. Unresolved visits are ignored.
-void edit_plan(const Slic3r::PrintConfig &config, PrintingPlan plan, const plugin_run_context *run)
+void edit_plan(const Slic3r::PrintConfig &config, PrintingPlan plan, PluginCall call)
 {
     const size_t tool_count = config.nozzle_diameter.size();
     const bool semm = ConstPrintingPlan(plan).uses_single_extruder_multi_material(
@@ -347,7 +384,7 @@ void edit_plan(const Slic3r::PrintConfig &config, PrintingPlan plan, const plugi
     extruder_index_t previous = EXTRUDER_ID_UNKNOWN;
     for (uint32_t g = 0; g < plan.group_count(); ++g)
         for (uint32_t l = 0; l < plan.group(g).layer_group_count(); ++l) {
-            throw_if_cancelled(run);
+            call.throw_if_cancelled();
             const PrintingLayerGroup layer = plan.group(g).layer_group(l);
             bool first_visit = true;
             for (uint32_t t = 0; t < layer.tool_group_count(); ++t) {
@@ -466,7 +503,7 @@ bool measure_eligible_leaves(const Slic3r::ExtrusionEntity &entity, const Slic3r
 // a zero reporter result ends the whole collection, including final unload, without another request or error:
 // these calls supply valid arguments, so the manager holds the allocation exception and rethrows it after COLLECT.
 void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
-                      const run_ctx_wipe_tower_wipe &ctx, const plugin_run_context *run)
+                      void *report_context, wipe_tower_report_request_fn report_request, PluginCall call)
 {
     const bool semm = plan.uses_single_extruder_multi_material(config.single_extruder_multi_material.value);
     const size_t tool_count = config.nozzle_diameter.size();
@@ -476,7 +513,7 @@ void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan
     uint64_t id = 0;
     for (uint32_t g = 0; g < plan.group_count(); ++g)
         for (uint32_t l = 0; l < plan.group(g).layer_group_count(); ++l) {
-            throw_if_cancelled(run);
+            call.throw_if_cancelled();
             const ConstPrintingLayerGroup layer = plan.group(g).layer_group(l);
             previous_adjacent = false;
             for (uint32_t t = 0; t < layer.tool_group_count(); ++t) {
@@ -501,7 +538,7 @@ void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan
                         request.has_outgoing = 1;
                         request.purge_volume += ramming_volume(ramming_steps(config, previous, semm));
                     }
-                    if (!ctx.report_request(ctx.report_context, &request))
+                    if (!report_request(report_context, &request))
                         return;
                 }
                 previous = tool;
@@ -515,7 +552,7 @@ void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan
         // The final unload is floating: it may be printed above a tower that stopped lower.
         const c_wipe_tower_request request{++id, {}, previous_end, 0, 1,
             ramming_volume(ramming_steps(config, previous, semm)), 1};
-        if (!ctx.report_request(ctx.report_context, &request))
+        if (!report_request(report_context, &request))
             return;
     }
 }
@@ -631,16 +668,14 @@ bool is_first_plan_layer(const ConstPrintingPlan &plan, const double print_z)
 // line is not printed yet, so the cooling and loading filament spreads over it instead of forming a blob, and the purge
 // later resumes at the path cursor; the firmware inserts the travel between these non-contiguous leaves. Their XY speed
 // is the travelled distance over the duration imposed by E, shortened to the machine ceiling when one applies.
-// *ctx.exit receives the last point laid (the entry when nothing is laid). Missing roots or a band too shallow for the
+// exit receives the last point laid (the entry when nothing is laid). Missing roots or a band too shallow for the
 // computed lines throw.
 void generate(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
-              const run_ctx_wipe_tower_wipe &ctx, const plugin_run_context *run)
+              const c_wipe_tower_request &request, const c_wipe_tower_band &band, c_vec2d &exit, PluginCall call)
 {
-    const c_wipe_tower_request &request = *ctx.request;
-    const c_wipe_tower_band &band = *ctx.band;
     if ((request.has_incoming && band.incoming_root == nullptr) || (request.has_outgoing && band.outgoing_root == nullptr))
         throw std::invalid_argument("Tool-change wipe requires the roots of its enabled parts.");
-    *ctx.exit = band.entry;
+    exit = band.entry;
     const extruder_index_t incoming = request.has_incoming ?
         plan.group(request.incoming.group_idx).layer_group(request.incoming.layer_group_idx)
             .tool_group(request.incoming.tool_group_idx).extruder_id() : EXTRUDER_ID_UNKNOWN;
@@ -662,7 +697,7 @@ void generate(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
     PurgePath path = purge_path(band, lines);
     const bool semm = plan.uses_single_extruder_multi_material(config.single_extruder_multi_material.value);
     const double cap = semm ? xy_speed_cap(config) : 0.;
-    storage_handle *storage = run->plugin_storage;
+    storage_handle *storage = call.storage();
     c_vec2d last = band.entry;
     // The work line starts at the band entry and moves one band line above the end of the ramming
     // when there is one, staying inside the reserved band.
@@ -675,7 +710,7 @@ void generate(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
             MutableExtrusionEntity(band.outgoing_root).get_or_add(EPropertySpeed::key).pressure_advance(0.f);
         bool rammed = false;
         for (const RammingStep &step : ramming_steps(config, outgoing, semm)) {
-            throw_if_cancelled(run);
+            call.throw_if_cancelled();
             const std::vector<c_vec2d> points = take_path(path, step.volume / flow.mm3_per_mm(), false);
             if (points.size() < 2)
                 continue;
@@ -706,7 +741,7 @@ void generate(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
         const double start_speed = configured_start > 0. ? std::min(configured_start, main_speed) : main_speed;
         const double purge_factor = purge_speed_factor(config, incoming, band.print_z);
         for (size_t i = 0;; ++i) {
-            throw_if_cancelled(run);
+            call.throw_if_cancelled();
             const std::vector<c_vec2d> points = take_path(path, 0., true);
             if (points.size() < 2)
                 break;
@@ -716,7 +751,7 @@ void generate(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
             last = points.back();
         }
     }
-    *ctx.exit = last;
+    exit = last;
 }
 
 // Lines alternate from the side of the entry (left when the entry is in the left half). The path starts at the entry

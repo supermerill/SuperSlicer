@@ -16,11 +16,10 @@ is not a change. No forced visit is added for an owner with no such layer.
 Above that boundary, an absent configured contour tool is not added; maintenance
 uses the first tower visit's tool, as when forced contour changes are disabled.
 Only towers with at least one printed layer receive a synthetic catalog entry.
-After reserving all bands, it calls the reporting service once per request for
+After reserving all bands, it calls the selected service once per request for
 GENERATE, in plan-anchor order; equal anchors retain service collection order.
-Calls, including setup/setup_run/run, are sequential; a service need not support
-concurrent calls within this manager run. setup receives data == NULL once;
-setup_run and run receive this phase payload. No service is called when the
+Publish the typed table via get_interface. Calls for one manager run are
+sequential. No service is called when the
 configured towers are ineligible, or there are no active services.
 
 Tower choice uses the first PrintingExtrusion of an incoming part's tool visit,
@@ -32,14 +31,11 @@ preceding extrusion in that same layer. No search crosses a layer-group boundary
 An instance tower takes precedence over the global tower; when neither exists,
 the request is silently dropped. A source-less extrusion has no instance tower.
 
-Phase payload availability (print and const plan are valid in every phase):
-  EDIT:     mutable_plan is valid; report_context, report_request, request,
-            band, and exit are NULL. Only this phase may adjust the plan.
-  COLLECT:  mutable_plan is NULL; report_context and report_request are valid;
-            request, band, and exit are NULL. Report value-only requests without
-            changing the plan. Anchors refer to the plan after ALL EDIT calls.
-  GENERATE: mutable_plan, report_context, and report_request are NULL; request,
-            band, and exit are valid. Modify only band output roots and *exit;
+Phase arguments (Print is read-only in every phase):
+  EDIT:     Only this phase receives a mutable plan.
+  COLLECT:  Report value-only requests without changing the plan.
+            Anchors refer to the plan after ALL EDIT calls.
+  GENERATE: Modify only band output roots and *exit;
             neither the plan nor the request/band descriptors may be changed.
 
 Frames and units:
@@ -81,7 +77,7 @@ Output handling:
   Only after all insertion does it remove its otherwise empty forced visits.
 
 Lifetime and failures:
-  All payload pointers and views are borrowed only for the current callback.
+  All arguments and execution storage are borrowed only for the current callback.
   report_context/report_request may only be used synchronously during COLLECT.
   The reporter copies *request before returning, so the submitted value may be
   stack-local or reused immediately. GENERATE's request is a manager-owned copy;
@@ -101,10 +97,12 @@ Lifetime and failures:
 #ifndef slic3r_step_wipe_tower_wipe_h_
 #define slic3r_step_wipe_tower_wipe_h_
 
-#define SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MAJOR 2u
+#define SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MAJOR 3u
 #define SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MINOR 0u
+#define SLIC3R_WIPE_TOWER_WIPE_INTERFACE_ID "slic3r.wipe_tower_wipe"
 
 #include "../slic3r_printing_plan.h"
+#include "../slic3r_plugin_call_context.h"
 #include "slic3r_step_common.h"
 
 #ifdef __cplusplus
@@ -169,27 +167,19 @@ typedef struct c_wipe_tower_band {
    On 0, the service must end collection normally without further requests or calling report_error; the manager retains and rethrows allocation failures after COLLECT. */
 typedef int32_t (*wipe_tower_report_request_fn)(void *context, const c_wipe_tower_request *request);
 
-/* Borrowed service payload; field availability, ownership, and units are defined above. */
-typedef struct run_ctx_wipe_tower_wipe {
-    const print_handle *print;
-    const printing_plan_handle *plan;
-    printing_plan_handle *mutable_plan;
-    c_wipe_tower_phase phase;
-    void *report_context;
-    wipe_tower_report_request_fn report_request;
-    const c_wipe_tower_request *request;
-    const c_wipe_tower_band *band;
-    c_vec2d *exit;
-} run_ctx_wipe_tower_wipe;
-
-/* Return the borrowed wipe payload only for the wipe service step. */
-static inline const run_ctx_wipe_tower_wipe *
-plugin_ctx_as_wipe_tower_wipe(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != WIPE_TOWER_WIPE)
-        return NULL;
-    return (const run_ctx_wipe_tower_wipe *)ctx->data;
-}
+/* Mandatory synchronous operations. Return normally after a stop or after reporting
+   an error on call. Do not throw across the ABI or retain any argument. */
+typedef struct raw_wipe_tower_wipe_interface {
+    raw_interface_header header;
+    void (*edit)(void *provider, const plugin_call_context *call,
+                 const print_handle *print, printing_plan_handle *plan);
+    void (*collect)(void *provider, const plugin_call_context *call,
+                    const print_handle *print, const printing_plan_handle *plan,
+                    void *report_context, wipe_tower_report_request_fn report_request);
+    void (*generate)(void *provider, const plugin_call_context *call,
+                     const print_handle *print, const printing_plan_handle *plan,
+                     const c_wipe_tower_request *request, const c_wipe_tower_band *band, c_vec2d *exit);
+} raw_wipe_tower_wipe_interface;
 
 #ifdef __cplusplus
 }

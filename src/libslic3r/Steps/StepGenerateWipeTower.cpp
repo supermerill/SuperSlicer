@@ -1,24 +1,22 @@
 /*
 This step lets the selected manager add wipe roots to the whole printing plan.
 The host lends a priority-ordered service snapshot through the manager's
-pipeline session or legacy callbacks. Each service keeps its own legacy error
-and diagnostic context, bound to this Print. The host retains service failures
+pipeline session or legacy callbacks. Each phase gets a fresh provider context
+and storage, bound to this Print. The host retains service failures
 until control returns from the manager, without throwing across the callback.
 Wipe roots are plan-owned synthetic geometry with fixed execution order.
 
     run_step()
         |-- Detail::run_pipeline_plugin() [finalize the session before propagating a stop]
         |-- Plugin::setup(), setup_run(), run() [legacy manager, with null setup data]
-        |   Both paths lend call_wipe_plugin():
-        |       |-- Plugin::setup() [initialize each called service once]
-        |       `-- Plugin::setup_run(), run() [dispatch a borrowed phase payload]
+        |   Both paths lend edit_wipe(), collect_wipe() and generate_wipe():
+        |       `-- dispatch_wipe() [bind the indexed service and run one phase]
         `-- validate_post() [check origin and ordering after manager completion]
 */
 #include "StepGenerateWipeTower.hpp"
 
 #include <atomic>
 #include <exception>
-#include <memory>
 #include <vector>
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
@@ -67,28 +65,29 @@ void run_step(Orchestrator &orchestrator, Print &print);
 
 namespace {
 
-struct WipeServiceState {
-    Plugin *plugin = nullptr;
-    plugin_host_context host = {};
-    std::atomic_bool error { false };
-    bool initialized = false;
-};
-
 struct WipeStepHostContext {
     Orchestrator &orchestrator;
     Print &print;
+    Orchestrator::RunContext &run;
     bool pipeline_manager;
-    std::vector<std::unique_ptr<WipeServiceState>> services;
+    std::vector<Plugin *> services;
     std::exception_ptr failure;
 };
 
 // Inspect the borrowed tree recursively so wipe roles on descendants also require synthetic provenance.
 bool has_wipe_role(const ExtrusionEntity &entity);
-// Initialize the indexed service with null data and lend it the phase payload.
-// Only EDIT gets a mutable plan. Retain exceptions and return zero on failure.
-// Stop a pipeline manager without another diagnostic.
-int32_t call_wipe_plugin(const run_ctx_generate_wipe_tower *ctx, uint32_t index,
-                         run_ctx_wipe_tower_wipe *payload);
+// Invoke a phase using a fresh binding; retain the cause and return zero on stop.
+template<class Operation>
+int32_t dispatch_wipe(const run_ctx_generate_wipe_tower *ctx, const plugin_call_context *parent,
+                     uint32_t index, const char *phase, Operation operation) noexcept;
+// Lend the indexed service a mutable plan for EDIT only.
+int32_t edit_wipe(const run_ctx_generate_wipe_tower *, const plugin_call_context *, uint32_t) noexcept;
+// Lend a read-only plan and a synchronous request reporter for COLLECT.
+int32_t collect_wipe(const run_ctx_generate_wipe_tower *, const plugin_call_context *, uint32_t,
+                    void *, wipe_tower_report_request_fn) noexcept;
+// Lend a read-only plan, reserved band and writable exit for GENERATE.
+int32_t generate_wipe(const run_ctx_generate_wipe_tower *, const plugin_call_context *, uint32_t,
+                     const c_wipe_tower_request *, const c_wipe_tower_band *, c_vec2d *) noexcept;
 
 // Recursively inspect role modifiers without mutating or retaining any entity.
 bool has_wipe_role(const ExtrusionEntity &entity)
@@ -102,45 +101,68 @@ bool has_wipe_role(const ExtrusionEntity &entity)
     return false;
 }
 
-int32_t call_wipe_plugin(const run_ctx_generate_wipe_tower *ctx, const uint32_t index,
-                         run_ctx_wipe_tower_wipe *payload)
+template<class Operation>
+int32_t dispatch_wipe(const run_ctx_generate_wipe_tower *ctx, const plugin_call_context *parent_handle,
+                     uint32_t index, const char *phase, Operation operation) noexcept
 {
-    if (ctx == nullptr || ctx->host_context == nullptr || payload == nullptr)
+    if (ctx == nullptr || ctx->host_context == nullptr)
         return 0;
     WipeStepHostContext &host = *static_cast<WipeStepHostContext *>(ctx->host_context);
     if (index >= host.services.size() || host.failure != nullptr)
         return 0;
-    WipeServiceState &service = *host.services[index];
+    const PluginExecution *parent = PluginExecution::from_handle(parent_handle);
+    if ((!host.pipeline_manager && parent_handle != nullptr) || (host.pipeline_manager &&
+        (parent == nullptr || !parent->belongs_to(host.orchestrator, &host.print) ||
+         &parent->run_context() != &host.run || parent->step() != STEP_WIPETOWER)))
+        return 0;
+    Plugin &service = *host.services[index];
     try {
-        payload->print = ctx->print;
-        payload->plan = ctx->plan;
-        payload->mutable_plan = payload->phase == C_WIPE_TOWER_EDIT ? ctx->plan : nullptr;
-        plugin_run_context run = host.orchestrator.prepare_plugin_run_context(
-            WIPE_TOWER_WIPE, service.plugin, &service.host);
-        if (!service.initialized) {
-            run.data = nullptr;
-            service.plugin->setup(run, 1);
+        using Binding = ServiceBinding<raw_wipe_tower_wipe_interface, &Plugin::wipe_tower_wipe_interface>;
+        Binding binding(host.orchestrator, service, &host.print, host.run, ServiceFailurePolicy::Shared, parent);
+        const PluginExecution &call = binding.execution();
+        if (!call.stopped())
+            operation(binding.table(), call.handle());
+        if (call.stopped()) {
+            const Orchestrator::PluginStopCause cause = host.run.plugin_stop_cause();
             Detail::throw_if_plugin_stopped(host.orchestrator, host.print, WIPE_TOWER_WIPE,
-                                            *service.plugin, service.error, "setup");
-            service.initialized = true;
+                                            service, std::atomic_bool{call.failed()}, phase, &cause);
         }
-        run.data = payload;
-        service.plugin->setup_run(run);
-        Detail::throw_if_plugin_stopped(host.orchestrator, host.print, WIPE_TOWER_WIPE,
-                                        *service.plugin, service.error, "setup_run");
-        service.plugin->run(run);
-        Detail::throw_if_plugin_stopped(host.orchestrator, host.print, WIPE_TOWER_WIPE,
-                                        *service.plugin, service.error, "run");
         return 1;
     } catch (...) {
         host.failure = std::current_exception();
         // A host exception can occur before any service reports an error.
-        // Stop the runner so the manager cannot finalize successfully or complete progress.
-        Orchestrator::RunContext *run = static_cast<Orchestrator::RunContext *>(service.host.run_context);
-        if (host.pipeline_manager && run != nullptr && !host.print.canceled() && !run->plugin_cancel_requested())
-            run->request_plugin_cancel_after_host_failure();
+        // Stop the runner before it can finalize successfully or complete progress.
+        if (host.pipeline_manager && !host.print.canceled() && !host.run.plugin_cancel_requested())
+            host.run.request_plugin_cancel_after_host_failure();
         return 0;
     }
+}
+
+int32_t edit_wipe(const run_ctx_generate_wipe_tower *ctx, const plugin_call_context *parent, uint32_t index) noexcept
+{
+    return dispatch_wipe(ctx, parent, index, "EDIT", [&](const raw_wipe_tower_wipe_interface &table, const plugin_call_context *call) {
+        table.edit(table.header.ctx, call, ctx->print, ctx->plan);
+    });
+}
+
+int32_t collect_wipe(const run_ctx_generate_wipe_tower *ctx, const plugin_call_context *parent, uint32_t index,
+                    void *report_context, wipe_tower_report_request_fn report_request) noexcept
+{
+    if (report_request == nullptr)
+        return 0;
+    return dispatch_wipe(ctx, parent, index, "COLLECT", [&](const raw_wipe_tower_wipe_interface &table, const plugin_call_context *call) {
+        table.collect(table.header.ctx, call, ctx->print, ctx->plan, report_context, report_request);
+    });
+}
+
+int32_t generate_wipe(const run_ctx_generate_wipe_tower *ctx, const plugin_call_context *parent, uint32_t index,
+                     const c_wipe_tower_request *request, const c_wipe_tower_band *band, c_vec2d *exit) noexcept
+{
+    if (request == nullptr || band == nullptr || exit == nullptr)
+        return 0;
+    return dispatch_wipe(ctx, parent, index, "GENERATE", [&](const raw_wipe_tower_wipe_interface &table, const plugin_call_context *call) {
+        table.generate(table.header.ctx, call, ctx->print, ctx->plan, request, band, exit);
+    });
 }
 
 } // namespace
@@ -198,6 +220,9 @@ bool validate_post(const Print &print, std::string *error)
 void run_step(Orchestrator &orchestrator, Print &print)
 {
     Printing::PrintingPlan &plan = print.mutable_printing_plan();
+    Orchestrator::RunContext *run_context = orchestrator.find_run_context(&print);
+    if (run_context == nullptr)
+        throw std::logic_error("Wipe tower execution requires a Print run context.");
     std::string last_plugin_id = "<plugin pipeline>";
     const std::vector<Plugin *> managers = selected_or_active_plugins_for_step(
         orchestrator, STEP_WIPETOWER, &print.full_print_config());
@@ -206,20 +231,16 @@ void run_step(Orchestrator &orchestrator, Print &print)
             continue;
         last_plugin_id = manager->get_id();
         const raw_pipeline_interface *table = manager->pipeline_interface();
-        WipeStepHostContext host { orchestrator, print, table != nullptr, {}, nullptr };
-        for (Plugin *plugin : orchestrator.get_active_plugins_for_step(WIPE_TOWER_WIPE)) {
-            std::unique_ptr<WipeServiceState> service = std::make_unique<WipeServiceState>();
-            service->plugin = plugin;
-            service->host = Detail::prepare_guarded_plugin_host_context(
-                orchestrator, WIPE_TOWER_WIPE, *plugin, print, service->error);
-            host.services.push_back(std::move(service));
-        }
+        WipeStepHostContext host { orchestrator, print, *run_context, table != nullptr,
+                                   orchestrator.get_active_plugins_for_step(WIPE_TOWER_WIPE), nullptr };
         run_ctx_generate_wipe_tower payload = {};
         payload.print = reinterpret_cast<const print_handle *>(&print);
         payload.plan = reinterpret_cast<printing_plan_handle *>(&plan);
         payload.host_context = &host;
         payload.wipe_plugin_count = static_cast<uint32_t>(host.services.size());
-        payload.call_wipe_plugin = &call_wipe_plugin;
+        payload.edit_wipe = &edit_wipe;
+        payload.collect_wipe = &collect_wipe;
+        payload.generate_wipe = &generate_wipe;
 
         if (table != nullptr) {
             try {

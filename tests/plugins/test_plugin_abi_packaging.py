@@ -357,6 +357,12 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertEqual(catalog["headers"]["steps/slic3r_step_gcode.h"]["version"], [7, 0])
             self.assertNotIn("steps/slic3r_step_gcode_firmware.h", catalog["headers"])
             self.assertNotIn("RawGcodeReaderInterface", catalog["python_symbols"])
+            for header in ("steps/slic3r_step_wipetower.h", "steps/slic3r_step_wipe_tower_wipe.h"):
+                self.assertEqual(catalog["headers"][header]["version"], [3, 0])
+            self.assertIn("steps/slic3r_step_wipe_tower_wipe.h",
+                          catalog["headers"]["steps/slic3r_step_wipetower.h"]["dependencies"])
+            self.assertIn("CWipeTowerRequest", catalog["python_symbols"])
+            self.assertNotIn("RawWipeTowerWipeInterface", catalog["python_symbols"])
             for header, symbol, version in (("slic3r_fan_policy.h", "CFanPolicyContext", [2, 0]),
                                             ("slic3r_printing_layer_time.h", "CPrintingLayerTimeProperty", [1, 0])):
                 self.assertEqual(catalog["headers"][header]["version"], version)

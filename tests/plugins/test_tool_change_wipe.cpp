@@ -36,6 +36,7 @@ Representative direct calls (branches are not a timeline):
 #include "test_data.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_wipe_tower_wipe.h"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Flow.hpp"
@@ -65,7 +66,10 @@ void append_layer(Print &print, slic3r_api::PrintingGroup group, double z,
 // Copy one reported value into the caller's request array.
 int32_t report_request(void *context, const c_wipe_tower_request *request);
 // Invoke the registered production service and require no hidden callback error.
-void run_service(Print &print, run_ctx_wipe_tower_wipe &payload);
+template<class Operation>
+void run_service(Print &print, Operation operation);
+// Fill the borrowed band using the typed provider and require a successful call.
+void generate_band(Print &print, const c_wipe_tower_request &request, const c_wipe_tower_band &band, c_vec2d &exit);
 // Collect owned request copies from the production service.
 std::vector<c_wipe_tower_request> collect(Print &print);
 // Sum the volume of the leaves of a tree whose stored attribute role equals raw_role.
@@ -201,36 +205,39 @@ int32_t report_request(void *context, const c_wipe_tower_request *request)
     return 1;
 }
 
-// Lend caller-owned print/plan/payload to the registered plugin with invocation-local error tracking; callbacks retain no test pointers and any bridge error or cancellation fails the test.
-void run_service(Print &print, run_ctx_wipe_tower_wipe &payload)
+template<class Operation>
+void run_service(Print &print, Operation operation)
 {
     Orchestrator &host = Orchestrator::instance();
     Plugin *plugin = host.get_plugin(plugin_id);
     REQUIRE(plugin != nullptr);
-    host.reset_plugin_cancel();
-    plugin_host_context context = host.prepare_plugin_host_context(WIPE_TOWER_WIPE, plugin, &print);
-    std::atomic_bool error{false};
-    context.execution_error = &error;
-    plugin_run_context run = host.prepare_plugin_run_context(WIPE_TOWER_WIPE, plugin, &context);
-    plugin->setup(run, 1);
-    payload.print = reinterpret_cast<const print_handle *>(&print);
-    payload.plan = reinterpret_cast<const printing_plan_handle *>(print.printing_plan());
-    run.data = &payload;
-    plugin->setup_run(run);
-    plugin->run(run);
-    REQUIRE_FALSE(error.load());
-    REQUIRE_FALSE(host.is_plugin_cancelled());
+    REQUIRE(plugin->wipe_tower_wipe_interface() != nullptr);
+    Orchestrator::RunContext run;
+    ServiceBinding<raw_wipe_tower_wipe_interface, &Plugin::wipe_tower_wipe_interface>
+        binding(host, *plugin, &print, run, ServiceFailurePolicy::Shared);
+    operation(binding.table(), binding.execution().handle(), reinterpret_cast<const print_handle *>(&print));
+    REQUIRE_FALSE(binding.execution().failed());
+    REQUIRE_FALSE(binding.execution().stopped());
+}
+
+void generate_band(Print &print, const c_wipe_tower_request &request, const c_wipe_tower_band &band, c_vec2d &exit)
+{
+    run_service(print, [&](const raw_wipe_tower_wipe_interface &table, const plugin_call_context *call,
+                           const print_handle *raw_print) {
+        table.generate(table.header.ctx, call, raw_print,
+                       reinterpret_cast<const printing_plan_handle *>(print.printing_plan()), &request, &band, &exit);
+    });
 }
 
 // Collect value-only anchors from the borrowed plan into a returned owned vector; reporting or callback errors fail without mutating source visits.
 std::vector<c_wipe_tower_request> collect(Print &print)
 {
     std::vector<c_wipe_tower_request> requests;
-    run_ctx_wipe_tower_wipe payload = {};
-    payload.phase = C_WIPE_TOWER_COLLECT;
-    payload.report_context = &requests;
-    payload.report_request = &report_request;
-    run_service(print, payload);
+    run_service(print, [&](const raw_wipe_tower_wipe_interface &table, const plugin_call_context *call,
+                           const print_handle *raw_print) {
+        table.collect(table.header.ctx, call, raw_print,
+                      reinterpret_cast<const printing_plan_handle *>(print.printing_plan()), &requests, &report_request);
+    });
     return requests;
 }
 
@@ -485,10 +492,11 @@ TEST_CASE("SEMM edit adds outgoing and priming visits", "[plugins][wipe-tower][t
     slic3r_api::PrintingGroup group = plan.append_group();
     append_layer(print, group, 0.2, {0, 1});
     append_layer(print, group, 0.4, {2});
-    run_ctx_wipe_tower_wipe payload = {};
-    payload.phase = C_WIPE_TOWER_EDIT;
-    payload.mutable_plan = reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan());
-    run_service(print, payload);
+    run_service(print, [&](const raw_wipe_tower_wipe_interface &table, const plugin_call_context *call,
+                           const print_handle *raw_print) {
+        table.edit(table.header.ctx, call, raw_print,
+                   reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan()));
+    });
     const Printing::PrintingGroup &edited = print.printing_plan()->groups[0];
     std::vector<extruder_index_t> first_layer;
     for (const Printing::PrintingToolGroup &tool : edited.layers[0].tool_groups)
@@ -598,12 +606,7 @@ TEST_CASE("Tool-change wipe fills rounded-flow bands with scaled four-line speed
     band.incoming_root = root.mutable_handle();
     band.line_spacing = reserved.line_spacing;
     c_vec2d exit = {};
-    run_ctx_wipe_tower_wipe payload = {};
-    payload.phase = C_WIPE_TOWER_GENERATE;
-    payload.request = &request;
-    payload.band = &band;
-    payload.exit = &exit;
-    run_service(print, payload);
+    generate_band(print, request, band, exit);
     const Flow flow = Flow::new_from_width(0.6f, 0.4f, 0.2f, 1.f);
     const double pitch = flow.spacing() * 1.5;
     const ExtrusionEntity &native = *reinterpret_cast<const ExtrusionEntity *>(root.handle());
@@ -701,12 +704,7 @@ TEST_CASE("Tool-change purge speed follows the filament percentage and its fallb
         band.incoming_root = incoming_root.mutable_handle();
         band.line_spacing = reserved.line_spacing;
         c_vec2d exit = {};
-        run_ctx_wipe_tower_wipe payload = {};
-        payload.phase = C_WIPE_TOWER_GENERATE;
-        payload.request = &request;
-        payload.band = &band;
-        payload.exit = &exit;
-        run_service(print, payload);
+        generate_band(print, request, band, exit);
         TowerSpeeds speeds;
         collect_tower_speeds(*reinterpret_cast<const ExtrusionEntity *>(outgoing_root.handle()), speeds);
         collect_tower_speeds(*reinterpret_cast<const ExtrusionEntity *>(incoming_root.handle()), speeds);
@@ -1176,12 +1174,7 @@ TEST_CASE("Two-part tool change rams, unloads and loads in its band", "[plugins]
     band.incoming_root = incoming_root.mutable_handle();
     band.line_spacing = reserved.line_spacing;
     c_vec2d exit = {};
-    run_ctx_wipe_tower_wipe payload = {};
-    payload.phase = C_WIPE_TOWER_GENERATE;
-    payload.request = &request;
-    payload.band = &band;
-    payload.exit = &exit;
-    run_service(print, payload);
+    generate_band(print, request, band, exit);
 
     struct Summary { double rammed = 0.; double purged = 0.; double filament = 0.; std::vector<ExtrusionPropertySpecialCommand::Code> commands; };
     // Sum the geometric volumes per role and the E-only filament moves of a borrowed tree, in order.
@@ -1269,12 +1262,7 @@ TEST_CASE("Tool change roots request pressure advance", "[plugins][wipe-tower][t
     band.incoming_root = incoming_root.mutable_handle();
     band.line_spacing = reserved.line_spacing;
     c_vec2d exit = {};
-    run_ctx_wipe_tower_wipe payload = {};
-    payload.phase = C_WIPE_TOWER_GENERATE;
-    payload.request = &request;
-    payload.band = &band;
-    payload.exit = &exit;
-    run_service(print, payload);
+    generate_band(print, request, band, exit);
 
     const slic3r_api::ExtrusionEntity out(outgoing_root.handle());
     const slic3r_api::ExtrusionEntity in(incoming_root.handle());
@@ -1383,12 +1371,7 @@ TEST_CASE("SEMM unload and load travel along the band work line", "[plugins][wip
     band.incoming_root = incoming_root.mutable_handle();
     band.line_spacing = reserved.line_spacing;
     c_vec2d exit = {};
-    run_ctx_wipe_tower_wipe payload = {};
-    payload.phase = C_WIPE_TOWER_GENERATE;
-    payload.request = &request;
-    payload.band = &band;
-    payload.exit = &exit;
-    run_service(print, payload);
+    generate_band(print, request, band, exit);
 
     const ExtrusionEntity &outgoing = *reinterpret_cast<const ExtrusionEntity *>(outgoing_root.handle());
     const ExtrusionEntity &incoming = *reinterpret_cast<const ExtrusionEntity *>(incoming_root.handle());

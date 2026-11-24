@@ -4,7 +4,7 @@
 ///|/
 
 /*
-Wipe manager tests lend a test-only service to the host. The service reports
+Wipe manager tests lend a typed test service to the host. The service reports
 real changes between consecutive concrete tool visits and writes one local
 straight line per band. Constructed plans isolate insertion and ownership;
 an exclusive selector test drives the service through a legacy probe and the
@@ -35,6 +35,7 @@ Representative direct calls (branches are not a timeline):
 #include <cmath>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <tbb/global_control.h>
@@ -112,11 +113,43 @@ private:
     const char *exclusive_group_impl() const noexcept override;
     // Return the supplied service priority.
     int32_t priority_impl() const noexcept override;
-    // Check that service initialization has no phase payload.
-    void setup_impl(const plugin_run_context *run, uint32_t count) const override;
-    // Record phases, request tool-change bands, and fill lent roots with one local line.
-    void run_impl(const plugin_run_context *run) const override;
+    // Publish callbacks that record phase order and fill one local line per enabled part.
+    plugin_get_interface_fn get_interface_impl() const noexcept override;
+    // Exercise only the typed provider path.
+    bool legacy_lifecycle_enabled_impl() const noexcept override { return false; }
+    // The legacy callback is not published.
+    void run_impl(const plugin_run_context *) const override {}
+    // Record a phase, checking that it borrows live execution storage; return false on selected failure.
+    bool enter_phase(const plugin_call_context *, c_wipe_tower_phase) const;
+    // Record tool visits from the plan lent exclusively to EDIT.
+    void edit(printing_plan_handle *) const;
+    // Report supplied or discovered anchors without editing the borrowed plan.
+    void collect(const printing_plan_handle *, void *, wipe_tower_report_request_fn) const;
+    // Move local lines into the borrowed band roots and set the exit.
+    void generate(const plugin_call_context *, const c_wipe_tower_request &, const c_wipe_tower_band &, c_vec2d &) const;
     int32_t m_priority;
+    const raw_wipe_tower_wipe_interface table{
+        {sizeof(raw_wipe_tower_wipe_interface), SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MAJOR, 0, this},
+        // Record EDIT before looking at the tool visits.
+        [](void *ctx, const plugin_call_context *call, const print_handle *, printing_plan_handle *plan) {
+            const TestWipe &provider = *static_cast<const TestWipe *>(ctx);
+            if (provider.enter_phase(call, C_WIPE_TOWER_EDIT))
+                provider.edit(plan);
+        },
+        // Record COLLECT before reporting value-only requests.
+        [](void *ctx, const plugin_call_context *call, const print_handle *, const printing_plan_handle *plan,
+           void *report_context, wipe_tower_report_request_fn reporter) {
+            const TestWipe &provider = *static_cast<const TestWipe *>(ctx);
+            if (provider.enter_phase(call, C_WIPE_TOWER_COLLECT))
+                provider.collect(plan, report_context, reporter);
+        },
+        // Record GENERATE before moving geometry from this call's storage.
+        [](void *ctx, const plugin_call_context *call, const print_handle *, const printing_plan_handle *,
+           const c_wipe_tower_request *request, const c_wipe_tower_band *band, c_vec2d *exit) {
+            const TestWipe &provider = *static_cast<const TestWipe *>(ctx);
+            if (provider.enter_phase(call, C_WIPE_TOWER_GENERATE))
+                provider.generate(call, *request, *band, *exit);
+        }};
 };
 
 class WipeActivation {
@@ -187,11 +220,9 @@ private:
         return std::make_unique<slic3r_api::EmptySession>();
     }
     // Dispatch EDIT once, record the result and return without reporting a failure.
-    void pipeline_run(slic3r_api::PluginCall, run_ctx_generate_wipe_tower &payload, slic3r_api::EmptySession &) const override
+    void pipeline_run(slic3r_api::PluginCall call, run_ctx_generate_wipe_tower &payload, slic3r_api::EmptySession &) const override
     {
-        run_ctx_wipe_tower_wipe service = {};
-        service.phase = C_WIPE_TOWER_EDIT;
-        dispatch_result = payload.call_wipe_plugin(&payload, 0, &service);
+        dispatch_result = payload.edit_wipe(&payload, call.context(), 0);
     }
     // Record every finalization status without retaining the session.
     void pipeline_finalize(slic3r_api::PluginCall, run_ctx_generate_wipe_tower &, slic3r_api::EmptySession &,
@@ -208,15 +239,14 @@ extern "C" {
 const raw_plugin_descriptor *raw_wipe_descriptor(void *);
 // Accept initialization without retaining storage or reporting an error.
 int32_t raw_wipe_initialize(void *, storage_handle *);
-// Accept setup without keeping state.
-void raw_wipe_setup(void *, const plugin_run_context *, uint32_t);
-// Accept per-phase setup without keeping state.
-void raw_wipe_setup_run(void *, const plugin_run_context *);
+// Publish the typed table used to test exception containment.
+const raw_interface_header *raw_wipe_interface(void *, const char *);
+}
+
 // Throw the sentinel directly to the host dispatcher. This callback and the
 // dispatcher share one C++ executable; the probe does not test unwinding
 // through an external C module.
-void raw_wipe_run(void *, const plugin_run_context *);
-}
+void raw_wipe_edit(void *, const plugin_call_context *, const print_handle *, printing_plan_handle *);
 
 // Return the shared legacy probe; the registered instance must outlive both tests.
 LegacyWipeManager &legacy_wipe_probe(Orchestrator &host);
@@ -257,11 +287,8 @@ void LegacyWipeManager::setup_run_impl(const plugin_run_context *run) const
     if (payload == nullptr)
         throw std::runtime_error("Legacy manager setup_run requires the plan payload.");
     phases.push_back(Phase::SetupRun);
-    if (dispatch_in_setup_run) {
-        run_ctx_wipe_tower_wipe service = {};
-        service.phase = C_WIPE_TOWER_EDIT;
-        dispatch_result = payload->call_wipe_plugin(payload, 0, &service);
-    }
+    if (dispatch_in_setup_run)
+        dispatch_result = payload->edit_wipe(payload, nullptr, 0);
 }
 
 void LegacyWipeManager::run_impl(const plugin_run_context *run) const
@@ -270,10 +297,8 @@ void LegacyWipeManager::run_impl(const plugin_run_context *run) const
     phases.push_back(Phase::Run);
     if (dispatch_in_setup_run)
         return;
-    run_ctx_wipe_tower_wipe service = {};
-    service.phase = C_WIPE_TOWER_EDIT;
     if (payload == nullptr || payload->wipe_plugin_count != 1 ||
-        !payload->call_wipe_plugin(payload, 0, &service))
+        !payload->edit_wipe(payload, nullptr, 0))
         throw std::runtime_error("Legacy manager could not call its wipe service.");
 }
 
@@ -296,10 +321,20 @@ const raw_plugin_descriptor *raw_wipe_descriptor(void *)
 }
 
 int32_t raw_wipe_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
-void raw_wipe_setup(void *, const plugin_run_context *, uint32_t) {}
-void raw_wipe_setup_run(void *, const plugin_run_context *) {}
-void raw_wipe_run(void *, const plugin_run_context *) { throw WipeDispatchSentinel{}; }
+
+const raw_interface_header *raw_wipe_interface(void *, const char *id)
+{
+    static const raw_wipe_tower_wipe_interface table{
+        {sizeof(table), SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MAJOR, 0, nullptr},
+        &raw_wipe_edit,
+        [](void *, const plugin_call_context *, const print_handle *, const printing_plan_handle *, void *, wipe_tower_report_request_fn) {},
+        [](void *, const plugin_call_context *, const print_handle *, const printing_plan_handle *,
+           const c_wipe_tower_request *, const c_wipe_tower_band *, c_vec2d *) {}};
+    return std::string_view(id) == SLIC3R_WIPE_TOWER_WIPE_INTERFACE_ID ? &table.header : nullptr;
 }
+}
+
+void raw_wipe_edit(void *, const plugin_call_context *, const print_handle *, printing_plan_handle *) { throw WipeDispatchSentinel{}; }
 
 void register_throwing_wipe(Orchestrator &host)
 {
@@ -308,10 +343,8 @@ void register_throwing_wipe(Orchestrator &host)
         {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         &raw_wipe_descriptor,
         &raw_wipe_initialize,
-        nullptr,
-        &raw_wipe_setup,
-        &raw_wipe_setup_run,
-        &raw_wipe_run,
+        &raw_wipe_interface,
+        nullptr, nullptr, nullptr,
         nullptr};
     static int context = 0;
     if (host.get_plugin(raw_wipe_id) == nullptr)
@@ -334,97 +367,97 @@ const char *TestWipe::exclusive_group_impl() const noexcept { return ""; }
 // Return the supplied priority used by the active service snapshot.
 int32_t TestWipe::priority_impl() const noexcept { return m_priority; }
 
-// Inspect the borrowed initialization context without retaining it; non-null data or an unexpected run count throws.
-void TestWipe::setup_impl(const plugin_run_context *run, const uint32_t count) const
+plugin_get_interface_fn TestWipe::get_interface_impl() const noexcept
 {
-    if (run->data != nullptr || count != 1)
-        throw std::runtime_error("Wipe service setup requires null data and one manager run.");
+    return [](void *opaque, const char *id) -> const raw_interface_header * {
+        if (std::string_view(id) != SLIC3R_WIPE_TOWER_WIPE_INTERFACE_ID)
+            return nullptr;
+        TestWipe &provider = *static_cast<TestWipe *>(static_cast<PluginBase *>(opaque));
+        return &provider.table.header;
+    };
 }
 
-// Read borrowed phase data, record edited tools, report owned supplied/change anchors and move scaled local lines with explicit speeds into lent roots; the selected failure phase throws the service's own cause, and invalid phase access or reporter failures throw without retaining borrowed data.
-void TestWipe::run_impl(const plugin_run_context *run) const
+bool TestWipe::enter_phase(const plugin_call_context *call, c_wipe_tower_phase phase) const
 {
-    const run_ctx_wipe_tower_wipe *ctx = plugin_ctx_as_wipe_tower_wipe(run);
-    if (ctx == nullptr)
-        throw std::runtime_error("Missing wipe service payload.");
-    phases.push_back(ctx->phase);
-    if (fail && ctx->phase == failure_phase)
-        throw std::runtime_error("Intentional wipe service failure.");
-    if (ctx->phase == C_WIPE_TOWER_EDIT) {
-        if (ctx->mutable_plan == nullptr || ctx->report_request != nullptr || ctx->report_context != nullptr ||
-            ctx->request != nullptr || ctx->band != nullptr || ctx->exit != nullptr)
-            throw std::runtime_error("EDIT requires only the plan fields.");
-        const slic3r_api::ConstPrintingPlan plan(ctx->plan);
-        for (uint32_t g = 0; g < plan.group_count(); ++g)
-            for (uint32_t l = 0; l < plan.group(g).layer_group_count(); ++l) {
-                std::vector<extruder_index_t> tools;
-                const slic3r_api::ConstPrintingLayerGroup layer = plan.group(g).layer_group(l);
-                for (uint32_t t = 0; t < layer.tool_group_count(); ++t)
-                    tools.push_back(layer.tool_group(t).extruder_id());
-                edit_tools.push_back(std::move(tools));
-            }
-        return;
+    phases.push_back(phase);
+    if (plugin_call_execution_storage(call) == nullptr || (fail && phase == failure_phase)) {
+        plugin_call_report_error(call, plugin_call_execution_storage(call) == nullptr ?
+                                 "Missing wipe execution storage." : "Intentional wipe service failure.");
+        return false;
     }
-    if (ctx->phase == C_WIPE_TOWER_COLLECT) {
-        if (ctx->mutable_plan != nullptr || ctx->report_request == nullptr || ctx->report_context == nullptr ||
-            ctx->request != nullptr || ctx->band != nullptr || ctx->exit != nullptr)
-            throw std::runtime_error("COLLECT must be read-only and provide a reporter.");
-        const slic3r_api::ConstPrintingPlan plan(ctx->plan);
-        if (supplied_requests) {
-            for (const c_wipe_tower_request &request : supplied) {
-                requests.push_back(request);
-                if (!ctx->report_request(ctx->report_context, &request))
-                    throw std::runtime_error("Cannot report supplied wipe request.");
-            }
-            return;
+    return true;
+}
+
+void TestWipe::edit(printing_plan_handle *raw_plan) const
+{
+    const slic3r_api::ConstPrintingPlan plan(raw_plan);
+    for (uint32_t g = 0; g < plan.group_count(); ++g)
+        for (uint32_t l = 0; l < plan.group(g).layer_group_count(); ++l) {
+            std::vector<extruder_index_t> tools;
+            const slic3r_api::ConstPrintingLayerGroup layer = plan.group(g).layer_group(l);
+            for (uint32_t t = 0; t < layer.tool_group_count(); ++t)
+                tools.push_back(layer.tool_group(t).extruder_id());
+            edit_tools.push_back(std::move(tools));
         }
-        extruder_index_t previous = EXTRUDER_ID_UNKNOWN;
-        c_wipe_tower_anchor previous_end = {};
-        for (uint32_t g = 0; g < plan.group_count(); ++g)
-            for (uint32_t l = 0; l < plan.group(g).layer_group_count(); ++l) {
-                const slic3r_api::ConstPrintingLayerGroup layer = plan.group(g).layer_group(l);
-                for (uint32_t t = 0; t < layer.tool_group_count(); ++t) {
-                    const slic3r_api::ConstPrintingToolGroup tool = layer.tool_group(t);
-                    if (previous != EXTRUDER_ID_UNKNOWN && previous != tool.extruder_id() &&
-                        (!last_layer_only || l + 1 == plan.group(g).layer_group_count())) {
-                        c_wipe_tower_request request = {};
-                        request.private_id = requests.size() + 1;
-                        request.incoming = {g, l, t, 0};
-                        request.has_incoming = 1;
-                        request.purge_volume = 8.0;
-                        if (outgoing && previous_end.group_idx == g && previous_end.layer_group_idx == l) {
-                            request.has_outgoing = 1;
-                            request.outgoing = previous_end;
-                        }
-                        requests.push_back(request);
-                        if (!ctx->report_request(ctx->report_context, &request))
-                            throw std::runtime_error("Cannot report wipe request.");
-                        if (duplicate) {
-                            request.private_id = requests.size() + 1;
-                            requests.push_back(request);
-                            if (!ctx->report_request(ctx->report_context, &request))
-                                throw std::runtime_error("Cannot report duplicate wipe request.");
-                        }
-                    }
-                    previous = tool.extruder_id();
-                    previous_end = {g, l, t, tool.extrusion_count()};
-                }
-            }
+}
+
+void TestWipe::collect(const printing_plan_handle *raw_plan, void *report_context, wipe_tower_report_request_fn report_request) const
+{
+    const slic3r_api::ConstPrintingPlan plan(raw_plan);
+    if (supplied_requests) {
+        for (const c_wipe_tower_request &request : supplied) {
+            requests.push_back(request);
+            if (!report_request(report_context, &request))
+                throw std::runtime_error("Cannot report supplied wipe request.");
+        }
         return;
     }
-    if (ctx->phase != C_WIPE_TOWER_GENERATE || ctx->mutable_plan != nullptr ||
-        ctx->request == nullptr || ctx->band == nullptr || ctx->exit == nullptr || ctx->report_request != nullptr)
-        throw std::runtime_error("GENERATE must only edit supplied roots and return an exit.");
-    const c_wipe_tower_band &band = *ctx->band;
-    bands.push_back({ctx->request->private_id, band.print_z, band.layer_height,
+    extruder_index_t previous = EXTRUDER_ID_UNKNOWN;
+    c_wipe_tower_anchor previous_end = {};
+    for (uint32_t g = 0; g < plan.group_count(); ++g)
+        for (uint32_t l = 0; l < plan.group(g).layer_group_count(); ++l) {
+            const slic3r_api::ConstPrintingLayerGroup layer = plan.group(g).layer_group(l);
+            for (uint32_t t = 0; t < layer.tool_group_count(); ++t) {
+                const slic3r_api::ConstPrintingToolGroup tool = layer.tool_group(t);
+                if (previous != EXTRUDER_ID_UNKNOWN && previous != tool.extruder_id() &&
+                    (!last_layer_only || l + 1 == plan.group(g).layer_group_count())) {
+                    c_wipe_tower_request request = {};
+                    request.private_id = requests.size() + 1;
+                    request.incoming = {g, l, t, 0};
+                    request.has_incoming = 1;
+                    request.purge_volume = 8.0;
+                    if (outgoing && previous_end.group_idx == g && previous_end.layer_group_idx == l) {
+                        request.has_outgoing = 1;
+                        request.outgoing = previous_end;
+                    }
+                    requests.push_back(request);
+                    if (!report_request(report_context, &request))
+                        throw std::runtime_error("Cannot report wipe request.");
+                    if (duplicate) {
+                        request.private_id = requests.size() + 1;
+                        requests.push_back(request);
+                        if (!report_request(report_context, &request))
+                            throw std::runtime_error("Cannot report duplicate wipe request.");
+                    }
+                }
+                previous = tool.extruder_id();
+                previous_end = {g, l, t, tool.extrusion_count()};
+            }
+        }
+}
+
+void TestWipe::generate(const plugin_call_context *call, const c_wipe_tower_request &request,
+                        const c_wipe_tower_band &band, c_vec2d &exit) const
+{
+    bands.push_back({request.private_id, band.print_z, band.layer_height,
                       band.min.y, band.max.y, band.extrusion_width, band.tower_catalog_id, band.entry});
-    *ctx->exit = {band.max.x, band.min.y};
+    exit = {band.max.x, band.min.y};
     if (empty)
         return;
     for (extrusion_entity_handle *handle : {band.outgoing_root, band.incoming_root}) {
         if (handle == nullptr)
             continue;
-        slic3r_api::StoredExtrusionEntity line(run->plugin_storage);
+        slic3r_api::StoredExtrusionEntity line(plugin_call_execution_storage(call));
         line.set_points({{scale_i(band.min.x), scale_i(band.min.y)},
                          {scale_i(band.max.x), scale_i(band.min.y)}});
         line.get_or_add(slic3r_api::EPropertyAttributes::key)
@@ -695,16 +728,22 @@ void attach_source_layer(Print &print, slic3r_api::PrintingLayerGroup group, con
 
 } // namespace
 
-TEST_CASE("Wipe manager ABI versions advertise the new payload and service", "[plugins][wipe-tower][abi]")
+// Check that both host versions admit v3 manifests while rejecting older manager and service signatures.
+TEST_CASE("Wipe manager ABI versions advertise the typed dispatchers and service", "[plugins][wipe-tower][abi]")
 {
     const std::vector<PluginApiRequirement> &versions = host_plugin_api_contracts();
     REQUIRE(versions.size() > SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE);
-    CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPETOWER].version.major == 2);
-    CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE].version.major == 2);
+    CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPETOWER].version.major == 3);
+    CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPETOWER].version.minor == 0);
+    CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE].version.major == 3);
     CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE].version.minor == 0);
     CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE].header == "steps/slic3r_step_wipe_tower_wipe.h");
     CHECK_FALSE(validate_plugin_api_requirements({versions.front(),
         {"steps/slic3r_step_wipetower.h", {1, 0}}}).compatible());
+    CHECK_FALSE(validate_plugin_api_requirements({versions.front(),
+        {"steps/slic3r_step_wipetower.h", {2, 0}}}).compatible());
+    CHECK_FALSE(validate_plugin_api_requirements({versions.front(),
+        {"steps/slic3r_step_wipe_tower_wipe.h", {2, 0}}}).compatible());
     CHECK(validate_plugin_api_requirements({versions.front(), versions[SLIC3R_PLUGIN_API_STEP_WIPETOWER],
         versions[SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE]}).compatible());
 }
@@ -845,17 +884,50 @@ TEST_CASE("Shipped wipe tower manager publishes a pipeline table", "[plugins][wi
     CHECK_FALSE(manager->has_legacy_lifecycle());
 }
 
+// Exercise table admission separately from dispatch and check that rejected tables are never cached.
+TEST_CASE("Wipe service admission rejects incomplete or incompatible tables", "[plugins][wipe-tower][abi]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    struct Probe {
+        const raw_interface_header *table;
+    };
+    static const plugin_vtable callbacks{
+        sizeof(plugin_vtable), {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        &raw_wipe_descriptor, &raw_wipe_initialize,
+        [](void *ctx, const char *) -> const raw_interface_header * { return static_cast<Probe *>(ctx)->table; },
+        nullptr, nullptr, nullptr, nullptr};
+    const raw_interface_header *source = raw_wipe_interface(nullptr, SLIC3R_WIPE_TOWER_WIPE_INTERFACE_ID);
+    raw_wipe_tower_wipe_interface table = *reinterpret_cast<const raw_wipe_tower_wipe_interface *>(source);
+    Probe probe{&table.header};
+    Plugin candidate({&probe, &callbacks}, {}, {});
+    REQUIRE(candidate.validate_execution_interface() == nullptr);
+    REQUIRE(candidate.wipe_tower_wipe_interface() == &table);
+    CHECK_FALSE(candidate.has_legacy_lifecycle());
+    SECTION("Missing table") { probe.table = nullptr; }
+    SECTION("Truncated table") { table.header.struct_size = sizeof(raw_interface_header); }
+    SECTION("Previous major") { table.header.major = 2; }
+    SECTION("Missing operation") { table.collect = nullptr; }
+    CHECK(candidate.validate_execution_interface() != nullptr);
+    CHECK(candidate.wipe_tower_wipe_interface() == nullptr);
+}
+
 // Inspect borrowed service bands and plan-owned maintenance before source extrusions, asserting layer heights, rounded reservations, provenance and rigid XY transformation; failures remain visible.
 TEST_CASE("Wipe manager inserts transformed bands at collected incoming anchors", "[plugins][wipe-tower]")
 {
     WipeActivation active;
     Print print;
     build_plan(print);
-    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
+    Orchestrator &host = Orchestrator::instance();
+    const Plugin *provider = host.get_plugin(active.first->plugin_id);
+    REQUIRE(provider != nullptr);
+    const uint64_t before = provider->get_run_count();
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, host, print);
     REQUIRE(active.first->requests.size() == 3);
     REQUIRE(active.first->bands.size() == 3);
     CHECK(active.first->phases[0] == C_WIPE_TOWER_EDIT);
     CHECK(active.first->phases[1] == C_WIPE_TOWER_COLLECT);
+    CHECK(active.first->phases.size() == 5);
+    CHECK(provider->get_run_count() - before == 5);
     CHECK(check_wipes(print) == 3);
     CHECK(active.first->bands[0].height == Approx(0.2));
     CHECK(active.first->bands[1].height == Approx(0.3));
@@ -966,13 +1038,16 @@ TEST_CASE("Empty service output is not inserted and service errors retain their 
         CHECK(active.first->bands.size() == 3);
     }
     SECTION("service error") {
-        const c_wipe_tower_phase phase = GENERATE(C_WIPE_TOWER_COLLECT, C_WIPE_TOWER_GENERATE);
+        const c_wipe_tower_phase phase = GENERATE(C_WIPE_TOWER_EDIT, C_WIPE_TOWER_COLLECT, C_WIPE_TOWER_GENERATE);
         active.first->fail = true;
         active.first->failure_phase = phase;
         Orchestrator &host = Orchestrator::instance();
         (void) host.consume_plugin_messages();
         CHECK_THROWS_WITH(Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print),
-                         "WIPE_TOWER_WIPE stopped after plugin 'test.wipe.low' reported an error during run.");
+                         std::string("WIPE_TOWER_WIPE stopped after plugin 'test.wipe.low' reported an error during ") +
+                             (phase == C_WIPE_TOWER_EDIT ? "EDIT." : phase == C_WIPE_TOWER_COLLECT ? "COLLECT." : "GENERATE."));
+        const std::vector<c_wipe_tower_phase> phases{C_WIPE_TOWER_EDIT, C_WIPE_TOWER_COLLECT, C_WIPE_TOWER_GENERATE};
+        CHECK(active.first->phases == std::vector<c_wipe_tower_phase>(phases.begin(), phases.begin() + phase + 1));
         const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
         size_t errors = 0;
         for (const Orchestrator::PluginMessage &message : messages) {

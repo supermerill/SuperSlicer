@@ -72,9 +72,9 @@ the runner for that step rejects activation if the published table is
 invalid. Document the host
 requirement in the package changelog.
 
-`STEP_WIPETOWER` uses the pipeline runner with the existing
-`run_ctx_generate_wipe_tower` payload. This does not change the step version
-or the legacy dispatch of the `WIPE_TOWER_WIPE` services.
+`STEP_WIPETOWER` can use the pipeline runner with the 3.0
+`run_ctx_generate_wipe_tower` payload; legacy managers can also use the
+3.0 dispatchers. See `WIPE_TOWER_WIPE` below for the provider requirements.
 
 `STEP_POST_INFILL` 1.1 adds `pipeline_post_infill_payload`, a count and a
 borrowed array of the unchanged per-object records. DenseInfill 1.0.3
@@ -283,6 +283,17 @@ outside its current island or from another thread. It leaves the source
 and destination unchanged when it refuses the call for either reason.
 
 ## Layer extrusion editing
+
+### `WIPE_TOWER_WIPE`
+
+Wipe services declare `steps/slic3r_step_wipe_tower_wipe.h = 3.0` and
+publish `slic3r.wipe_tower_wipe` with EDIT, COLLECT and GENERATE. Tower
+managers declare `steps/slic3r_step_wipetower.h = 3.0` and the wipe service
+header. Each dispatcher lends a fresh provider call and storage for that
+operation. Only EDIT receives a mutable plan; COLLECT reports requests by
+value and GENERATE fills manager-owned band roots. A stopped call prevents
+later phases. The Python SDK exposes data views but does not bind the
+dispatcher or the provider table.
 
 ### `GCODE_FIRMWARE` and `GCODE_READER`
 

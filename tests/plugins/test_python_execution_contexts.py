@@ -214,6 +214,10 @@ class PythonExecutionContextTests(unittest.TestCase):
     def test_wipe_tower_context_borrows_print_and_mutable_whole_plan(self):
         """Match the whole-plan C payload and reject a missing plan or wrong step."""
         payload = self.generated.RunCtxGenerateWipeTower()
+        fields = dict(payload._fields_)
+        for name in ("edit_wipe", "collect_wipe", "generate_wipe"):
+            self.assertIs(fields[name], ctypes.c_void_p)
+        self.assertFalse(hasattr(self.generated, "RawWipeTowerWipeInterface"))
         payload.print = ctypes.c_void_p(71)
         payload.plan = ctypes.c_void_p(72)
         common, keepalive = self.make_common(self.generated.STEP_WIPETOWER, payload)

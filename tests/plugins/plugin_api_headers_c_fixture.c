@@ -485,15 +485,43 @@ static int32_t c_toolpath_generate(const run_ctx_support_toolpath *ctx, infill_p
     return 1;
 }
 
-/* Borrow the tower payloads without dispatching a service or mutating either; return success. */
-static int32_t c_wipe_call(const run_ctx_generate_wipe_tower *ctx, uint32_t index,
-    run_ctx_wipe_tower_wipe *payload)
+/* Borrow the manager and its call without changing the plan; return success. */
+static int32_t c_wipe_edit(const run_ctx_generate_wipe_tower *ctx, const plugin_call_context *parent, uint32_t index)
 {
-    (void)ctx; (void)index; (void)payload;
+    (void)ctx; (void)parent; (void)index;
     return 1;
 }
 
-/* Type-check all nine callback assignments and calls on real payload pointers.
+/* Borrow the manager and reporter without collecting any requests; return success. */
+static int32_t c_wipe_collect(const run_ctx_generate_wipe_tower *ctx, const plugin_call_context *parent, uint32_t index,
+    void *report_context, wipe_tower_report_request_fn report)
+{
+    (void)ctx; (void)parent; (void)index; (void)report_context; (void)report;
+    return 1;
+}
+
+/* Borrow the manager, request and band without touching any output; return success. */
+static int32_t c_wipe_generate(const run_ctx_generate_wipe_tower *ctx, const plugin_call_context *parent, uint32_t index,
+    const c_wipe_tower_request *request, const c_wipe_tower_band *band, c_vec2d *exit)
+{
+    (void)ctx; (void)parent; (void)index; (void)request; (void)band; (void)exit;
+    return 1;
+}
+
+_Static_assert(SLIC3R_PLUGIN_API_STEP_WIPETOWER_MAJOR == 3 &&
+               SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MAJOR == 3 &&
+               offsetof(raw_wipe_tower_wipe_interface, header) == 0 &&
+    _Generic(((raw_wipe_tower_wipe_interface *)0)->edit,
+        void (*)(void *, const plugin_call_context *, const print_handle *, printing_plan_handle *): 1, default: 0) &&
+    _Generic(((raw_wipe_tower_wipe_interface *)0)->collect,
+        void (*)(void *, const plugin_call_context *, const print_handle *, const printing_plan_handle *,
+                 void *, wipe_tower_report_request_fn): 1, default: 0) &&
+    _Generic(((raw_wipe_tower_wipe_interface *)0)->generate,
+        void (*)(void *, const plugin_call_context *, const print_handle *, const printing_plan_handle *,
+                 const c_wipe_tower_request *, const c_wipe_tower_band *, c_vec2d *): 1, default: 0),
+    "Wipe operations borrow an explicit context and edit the plan only in EDIT");
+
+/* Type-check callback assignments and calls on real payload pointers.
    This externally visible function is never called by the test: no host service runs. */
 void test_step_callback_types_c(run_ctx_generate_infill *infill, run_ctx_generate_perimeter *perimeter,
     run_ctx_support_toolpath *toolpath, run_ctx_generate_wipe_tower *tower)
@@ -506,7 +534,6 @@ void test_step_callback_types_c(run_ctx_generate_infill *infill, run_ctx_generat
     perimeter_run_region_group_fn group = c_perimeter_group;
     support_toolpath_resolve_pattern_id_fn support_resolve = c_toolpath_resolve;
     support_toolpath_generate_pattern_fn support_generate = c_toolpath_generate;
-    wipe_tower_call_plugin_fn wipe = c_wipe_call;
     infill->resolve_pattern_id = resolve;
     infill->pattern_plugin_id = id;
     infill->generate_pattern = generate;
@@ -515,7 +542,9 @@ void test_step_callback_types_c(run_ctx_generate_infill *infill, run_ctx_generat
     perimeter->run_region_group = group;
     toolpath->resolve_pattern_id = support_resolve;
     toolpath->generate_pattern = support_generate;
-    tower->call_wipe_plugin = wipe;
+    tower->edit_wipe = c_wipe_edit;
+    tower->collect_wipe = c_wipe_collect;
+    tower->generate_wipe = c_wipe_generate;
     (void)infill->resolve_pattern_id(infill, "rectilinear");
     (void)infill->pattern_plugin_id(infill, 1);
     (void)infill->generate_pattern(infill, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
@@ -524,7 +553,9 @@ void test_step_callback_types_c(run_ctx_generate_infill *infill, run_ctx_generat
     (void)perimeter->run_region_group(perimeter, NULL, 0, NULL, NULL, NULL);
     (void)toolpath->resolve_pattern_id(toolpath, "rectilinear");
     (void)toolpath->generate_pattern(toolpath, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-    (void)tower->call_wipe_plugin(tower, 0, NULL);
+    (void)tower->edit_wipe(tower, NULL, 0);
+    (void)tower->collect_wipe(tower, NULL, 0, NULL, NULL);
+    (void)tower->generate_wipe(tower, NULL, 0, NULL, NULL, NULL);
 }
 
 /* In C slicing_step_t is a plain 16-bit unsigned integer, like the C++ enum base type. */

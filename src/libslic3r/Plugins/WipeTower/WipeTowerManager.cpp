@@ -20,9 +20,9 @@
        pipeline_setup() [allocate an empty session]
        pipeline_run()
            |-- add_contour_visits() [mark visits before service edits]
-           |-- call_wipe_plugin() [EDIT the plan, then COLLECT anchors]
+           |-- edit_wipe(), collect_wipe() [EDIT the plan, then COLLECT anchors]
            |-- tower_layers(), layout_tower() [reserve layers and bands]
-           |-- call_wipe_plugin() [GENERATE the reserved bands]
+           |-- generate_wipe() [GENERATE the reserved bands]
            |-- maintenance_root() [fill tower layers between visits]
            |-- transform_root() [place generated roots before transferring them]
            `-- clean_contour_visits() [remove unused visits]
@@ -236,7 +236,7 @@ void WipeTowerManager::pipeline_run(PluginCall call, run_ctx_generate_wipe_tower
     const std::vector<Slic3r::WipeTowerFootprint> footprints = Slic3r::wipe_tower_footprints(print);
     if (footprints.empty() || ctx->wipe_plugin_count == 0)
         return;
-    if (ctx->call_wipe_plugin == nullptr)
+    if (ctx->edit_wipe == nullptr || ctx->collect_wipe == nullptr || ctx->generate_wipe == nullptr)
         throw std::invalid_argument("Wipe tower manager requires service dispatch.");
     PrintingPlan plan(ctx->plan);
     const ConstPrintingPlan source(plan);
@@ -259,9 +259,7 @@ void WipeTowerManager::pipeline_run(PluginCall call, run_ctx_generate_wipe_tower
     RequestCollector collector;
     for (uint32_t idx = 0; idx < ctx->wipe_plugin_count; ++idx) {
         call.throw_if_cancelled();
-        run_ctx_wipe_tower_wipe service = {};
-        service.phase = C_WIPE_TOWER_EDIT;
-        if (!ctx->call_wipe_plugin(ctx, idx, &service)) {
+        if (!ctx->edit_wipe(ctx, call.context(), idx)) {
             // A stopped service has its cause retained by the step; only an ordinary refusal needs a manager error.
             call.throw_if_cancelled();
             throw std::runtime_error("Wipe service EDIT failed.");
@@ -270,11 +268,7 @@ void WipeTowerManager::pipeline_run(PluginCall call, run_ctx_generate_wipe_tower
     for (uint32_t idx = 0; idx < ctx->wipe_plugin_count; ++idx) {
         call.throw_if_cancelled();
         collector.plugin_index = idx;
-        run_ctx_wipe_tower_wipe service = {};
-        service.phase = C_WIPE_TOWER_COLLECT;
-        service.report_context = &collector;
-        service.report_request = &collect_request;
-        if (!ctx->call_wipe_plugin(ctx, idx, &service)) {
+        if (!ctx->collect_wipe(ctx, call.context(), idx, &collector, &collect_request)) {
             // A stopped service has its cause retained by the step; only an ordinary refusal needs a manager error.
             call.throw_if_cancelled();
             throw std::runtime_error("Wipe service COLLECT failed.");
@@ -372,12 +366,7 @@ void WipeTowerManager::pipeline_run(PluginCall call, run_ctx_generate_wipe_tower
         if (prior != exits.end())
             band.entry = prior->second;
         c_vec2d exit = band.entry;
-        run_ctx_wipe_tower_wipe service = {};
-        service.phase = C_WIPE_TOWER_GENERATE;
-        service.request = &request;
-        service.band = &band;
-        service.exit = &exit;
-        if (!ctx->call_wipe_plugin(ctx, collected.plugin_index, &service)) {
+        if (!ctx->generate_wipe(ctx, call.context(), collected.plugin_index, &request, &band, &exit)) {
             // A stopped service has its cause retained by the step; only an ordinary refusal needs a manager error.
             call.throw_if_cancelled();
             throw std::runtime_error("Wipe service GENERATE failed.");

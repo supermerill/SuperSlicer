@@ -8,6 +8,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_firmware.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_wipetower.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode.h"
 
 #include "Orchestrator.hpp"
@@ -74,6 +75,7 @@ Representative direct calls (branches are not a timeline):
         |-- validate_bridge_detector_interface() [check package versions and detector operations]
         |-- validate_gcode_thumbnail_interface() [check package versions and encoder operations]
         |-- validate_gcode_reader_interface() [check package versions and both Reader operations]
+        |-- validate_wipe_tower_wipe_interface() [check the package version and all three wipe operations]
         `-- validate_infill_pattern_interface() [check generation and paired preparation and release]
 
     Plugin::modify_infill_recipe()
@@ -237,6 +239,7 @@ Plugin::Plugin(plugin_instance c_api,
           m_step != GCODE_THUMBNAIL &&
           m_step != GCODE_READER &&
           m_step != GCODE_FIRMWARE &&
+          m_step != WIPE_TOWER_WIPE &&
           m_step != INFILL_SURFACE_RECIPE_MODIFIER && m_step != INFILL_PATTERN) ||
          m_validated_vtable.get_interface == nullptr))
         throw std::runtime_error("Plugin '" + m_id + "' has no supported execution path.");
@@ -268,6 +271,7 @@ const char *Plugin::validate_execution_interface() noexcept
     m_gcode_thumbnail_interface = nullptr;
     m_gcode_reader_interface = nullptr;
     m_gcode_firmware_interface = nullptr;
+    m_wipe_tower_wipe_interface = nullptr;
     m_interface_error = nullptr;
     if (m_step == PERIMETER_GENERATION_MODULE)
         return m_interface_error = validate_perimeter_module_interface();
@@ -285,6 +289,12 @@ const char *Plugin::validate_execution_interface() noexcept
         return m_interface_error = validate_gcode_reader_interface();
     if (m_step == GCODE_FIRMWARE)
         return m_interface_error = validate_gcode_firmware_interface();
+    if (m_step == WIPE_TOWER_WIPE)
+        return m_interface_error = validate_wipe_tower_wipe_interface();
+    if (m_step == STEP_WIPETOWER &&
+        (!declares_payload("steps/slic3r_step_wipetower.h", SLIC3R_PLUGIN_API_STEP_WIPETOWER_MAJOR, 0) ||
+         !declares_payload("steps/slic3r_step_wipe_tower_wipe.h", SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MAJOR, 0)))
+        return m_interface_error = "STEP_WIPETOWER requires the v3 manager and wipe service declarations";
     if (m_step == STEP_GCODE &&
         (!declares_payload("steps/slic3r_step_gcode.h", SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR, 0) ||
          !declares_payload("slic3r_gcode_firmware.h", SLIC3R_PLUGIN_API_GCODE_FIRMWARE_MAJOR, 0)))
@@ -396,6 +406,31 @@ const char *Plugin::validate_gcode_reader_interface() noexcept
     if (table->read == nullptr || table->probe == nullptr)
         return "slic3r.gcode_reader has missing callbacks";
     m_gcode_reader_interface = table;
+    return nullptr;
+}
+
+const char *Plugin::validate_wipe_tower_wipe_interface() noexcept
+{
+    const raw_interface_header *header = nullptr;
+    try {
+        if (m_validated_vtable.get_interface != nullptr)
+            header = m_validated_vtable.get_interface(m_c_api.ctx, SLIC3R_WIPE_TOWER_WIPE_INTERFACE_ID);
+    } catch (...) {
+        return "slic3r.wipe_tower_wipe: get_interface threw an exception";
+    }
+    if (header == nullptr)
+        return "slic3r.wipe_tower_wipe is required";
+    if (header->struct_size < sizeof(raw_wipe_tower_wipe_interface))
+        return "slic3r.wipe_tower_wipe has an incomplete table";
+    if (header->major != SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MAJOR ||
+        header->minor > SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MINOR)
+        return "slic3r.wipe_tower_wipe has an incompatible version";
+    if (!declares_payload("steps/slic3r_step_wipe_tower_wipe.h", header->major, header->minor))
+        return "slic3r.wipe_tower_wipe requires a matching service declaration";
+    const raw_wipe_tower_wipe_interface *table = reinterpret_cast<const raw_wipe_tower_wipe_interface *>(header);
+    if (table->edit == nullptr || table->collect == nullptr || table->generate == nullptr)
+        return "slic3r.wipe_tower_wipe has missing callbacks";
+    m_wipe_tower_wipe_interface = table;
     return nullptr;
 }
 
