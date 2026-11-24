@@ -14,27 +14,38 @@ the deceleration boundary, while every later leaf uses the following printed
 extrusion's acceleration. This matches the legacy G-code planner without
 making tree boundaries visible to the motion calculation.
 
-Each parallel run mutates only its own PrintingLayerGroup. setup() scans the
-already resolved speeds once so the first travel of every layer can still see
-the movement speed that preceded that independently processed layer.
+Each task mutates only its own PrintingLayerGroup. Serial preparation scans
+the already resolved speeds and saves each layer's entry speed in the session.
+The task copies that value and follows its local movement order as it edits
+accelerations, without reading an adjacent layer or recomputing its speed.
 
 Synthetic catalog entries have no source object and an unset instance index.
 Their region-less output stays in movement order but has no regional
 target-deceleration setting; it therefore cannot supply a deceleration target.
 Real-object output must retain its source regions.
+
+    prepare() -> prepare_layer_entry_speeds() [save entry speeds and count roots]
+        `-- scan_last_speed() [read the speed left by the last movement]
+    edit_group() -> process_layer() [seed the local previous speed]
+        `-- process_tool_group() [collect compatible travels and adjust acceleration]
+            |-- ordered_tool_leaves() [snapshot previously published process fields]
+            `-- deceleration_decision() [select a whole or split travel]
 */
 
 #include "DefaultTravelDeceleration.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "ExtrusionProcessParameterHelpers.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_extrusion_polyline.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
@@ -176,15 +187,23 @@ double planar_segment_length(const c_extrusion_segment &segment);
 bool is_travel_leaf(const OrderedLeaf &leaf);
 
 /* Update the last segmented or deposit speed while scanning one immutable tree. */
-void scan_last_speed(const MutableExtrusionEntity &entity,
+void scan_last_speed(const ExtrusionEntity &entity,
                      const EffectiveTreeState &parent_state,
                      LayerEntrySpeed &last_speed,
-                     const plugin_run_context *run_ctx);
+                     PluginCall run_ctx);
+
+// One execution's entry speeds and progress in extrusion roots.
+struct DecelerationSession
+{
+    std::vector<std::vector<LayerEntrySpeed>> entry_speeds;
+    uint64_t total = 0;
+    std::atomic_uint64_t finished{0};
+};
 
 /* Cache the movement speed visible immediately before every layer-group. */
-void prepare_layer_entry_speeds(PrintingPlan &plan,
-                                std::vector<std::vector<LayerEntrySpeed>> &entry_speeds,
-                                const plugin_run_context *run_ctx);
+void prepare_layer_entry_speeds(const ConstPrintingPlan &plan,
+                                DecelerationSession &session,
+                                PluginCall run_ctx);
 
 /* Flatten one tree into geometric leaves with all inherited process values resolved. */
 void collect_ordered_leaves(
@@ -193,28 +212,28 @@ void collect_ordered_leaves(
     const LayerRegionIsland &region_island,
     const c_point instance_shift,
     std::vector<OrderedLeaf> &leaves,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx);
 
 /* Flatten one tool-group across tree and PrintingExtrusion boundaries. */
 // Retain synthetic movement without regional source lookup; reject missing real-object sources.
 std::vector<OrderedLeaf> ordered_tool_leaves(
-    PrintingPlan &plan,
+    const ConstPrintingPlan &plan,
     PrintingToolGroup tool,
-    PluginProgress &progress,
-    const plugin_run_context *run_ctx);
+    DecelerationSession &session,
+    PluginCall run_ctx);
 
 /* Build the maximal homogeneous Travel run beginning at one flattened leaf. */
 TravelRun collect_travel_run(
     const std::vector<OrderedLeaf> &leaves,
     size_t begin,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx);
 
 /* Resolve the regional enable switch at the final point of one Travel run. */
 // Return false for a region-less synthetic target rather than using object settings.
 bool target_deceleration_is_enabled(const std::vector<OrderedLeaf> &leaves,
                                     const TravelRun &travel,
                                     const OrderedLeaf &target,
-                                    const plugin_run_context *run_ctx);
+                                    PluginCall run_ctx);
 
 /* Reproduce the legacy kinematic checks and select a split position when useful. */
 DecelerationDecision deceleration_decision(const TravelRun &travel,
@@ -229,37 +248,37 @@ void apply_travel_range_acceleration(const std::vector<OrderedLeaf> &leaves,
                                      size_t end,
                                      float target_acceleration,
                                      EPropertySpeedFieldEditor &editor,
-                                     const plugin_run_context *run_ctx);
+                                     PluginCall run_ctx);
 
 /* Split one leaf at a local distance and return its final phase. */
 MutableExtrusionEntity split_travel_for_deceleration(MutableExtrusionEntity travel,
                                                       distf_t split_distance,
-                                                      const plugin_run_context *run_ctx);
+                                                      PluginCall run_ctx);
 
 /* Project a run-wide split distance onto its leaves and annotate the suffix. */
 void apply_split_travel_acceleration(const std::vector<OrderedLeaf> &leaves,
                                      const TravelRun &run,
                                      distf_t split_distance,
                                      float target_acceleration,
-                                     const plugin_run_context *run_ctx);
+                                     PluginCall run_ctx);
 
 /* Process homogeneous Travel runs within one tool-group. */
 void process_tool_group(const Print &print,
-                        PrintingPlan &plan,
+                        const ConstPrintingPlan &plan,
                         PrintingToolGroup tool,
                         LayerEntrySpeed &previous,
-                        PluginProgress &progress,
-                        const plugin_run_context *run_ctx);
+                        DecelerationSession &session,
+                        PluginCall run_ctx);
 
 /* Apply target deceleration to eligible travels of one independently processed layer. */
 void process_layer(const Print &print,
-                   PrintingPlan &plan,
+                   const ConstPrintingPlan &plan,
                    PrintingLayerGroup &layer,
                    const LayerEntrySpeed &entry_speed,
-                   PluginProgress &progress,
-                   const plugin_run_context *run_ctx);
+                   DecelerationSession &session,
+                   PluginCall run_ctx);
 
-class DefaultTravelDeceleration : public PluginBase
+class DefaultTravelDeceleration : public LayerExtrusionEditPlugin<DecelerationSession>
 {
 public:
     static DefaultTravelDeceleration &instance(orchestrator_handle *orchestrator);
@@ -270,19 +289,15 @@ private:
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
-    slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *) const override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
-
-    mutable bool m_setup_valid = false;
-    mutable std::vector<std::vector<LayerEntrySpeed>> m_entry_speeds;
+    // Capture each layer's entry speed from the already resolved plan before starting workers.
+    std::unique_ptr<DecelerationSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
+    // Apply target deceleration only to travel in the current layer.
+    void edit_group(PluginCall call, LayerEditGroup group, DecelerationSession &session, storage_handle *) const override;
 };
 
 double planar_segment_length(const c_extrusion_segment &segment)
@@ -313,17 +328,17 @@ bool is_travel_leaf(const OrderedLeaf &leaf)
 }
 
 // Scan borrowed segmented and deposit leaves for the final positive speed; update only the scalar snapshot, retain it for missing speed, and throw on cancellation.
-void scan_last_speed(const MutableExtrusionEntity &entity,
+void scan_last_speed(const ExtrusionEntity &entity,
                      const EffectiveTreeState &parent_state,
                      LayerEntrySpeed &last_speed,
-                     const plugin_run_context *run_ctx)
+                     PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const EffectiveTreeState state = effective_state(entity, parent_state);
     if (entity.child_count() > 0) {
         for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
             throw_if_cancelled(run_ctx);
-            scan_last_speed(entity.child_mutable(child_idx), state, last_speed, run_ctx);
+            scan_last_speed(entity.child(child_idx), state, last_speed, run_ctx);
         }
         return;
     }
@@ -339,12 +354,12 @@ void scan_last_speed(const MutableExtrusionEntity &entity,
     }
 }
 
-void prepare_layer_entry_speeds(PrintingPlan &plan,
-                                std::vector<std::vector<LayerEntrySpeed>> &entry_speeds,
-                                const plugin_run_context *run_ctx)
+void prepare_layer_entry_speeds(const ConstPrintingPlan &plan,
+                                DecelerationSession &session,
+                                PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
-    entry_speeds.clear();
+    std::vector<std::vector<LayerEntrySpeed>> &entry_speeds = session.entry_speeds;
     entry_speeds.resize(plan.group_count());
     LayerEntrySpeed last_speed = {};
 
@@ -352,18 +367,19 @@ void prepare_layer_entry_speeds(PrintingPlan &plan,
     // writer. The resulting scalar snapshots are safe for parallel readers.
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
         throw_if_cancelled(run_ctx);
-        PrintingGroup group = plan.group(group_idx);
+        const ConstPrintingGroup group = plan.group(group_idx);
         entry_speeds[group_idx].resize(group.layer_group_count());
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
             throw_if_cancelled(run_ctx);
             entry_speeds[group_idx][layer_idx] = last_speed;
-            PrintingLayerGroup layer = group.layer_group(layer_idx);
+            const ConstPrintingLayerGroup layer = group.layer_group(layer_idx);
             for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
                 throw_if_cancelled(run_ctx);
-                PrintingToolGroup tool = layer.tool_group(tool_idx);
+                const ConstPrintingToolGroup tool = layer.tool_group(tool_idx);
+                session.total += tool.extrusion_count();
                 for (uint32_t extrusion_idx = 0; extrusion_idx < tool.extrusion_count(); ++extrusion_idx) {
                     throw_if_cancelled(run_ctx);
-                    scan_last_speed(tool.extrusion(extrusion_idx).mutable_root(),
+                    scan_last_speed(tool.extrusion(extrusion_idx).root(),
                                     EffectiveTreeState{}, last_speed, run_ctx);
                 }
             }
@@ -378,7 +394,7 @@ void collect_ordered_leaves(
     const LayerRegionIsland &region_island,
     const c_point instance_shift,
     std::vector<OrderedLeaf> &leaves,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const EffectiveTreeState state = effective_state(entity, parent_state);
@@ -405,10 +421,10 @@ void collect_ordered_leaves(
 
 // Borrow plan-owned trees and return borrowed ordered leaf views, including synthetic movement with no source shift; invalid real sources or cancellation throw without geometry mutation.
 std::vector<OrderedLeaf> ordered_tool_leaves(
-    PrintingPlan &plan,
+    const ConstPrintingPlan &plan,
     PrintingToolGroup tool,
-    PluginProgress &progress,
-    const plugin_run_context *run_ctx)
+    DecelerationSession &session,
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     std::vector<OrderedLeaf> leaves;
@@ -427,7 +443,8 @@ std::vector<OrderedLeaf> ordered_tool_leaves(
             extrusion.mutable_root(), EffectiveTreeState{}, region_island,
             instance_shift, leaves, run_ctx);
         throw_if_cancelled(run_ctx);
-        progress.increment();
+        const uint64_t done = session.finished.fetch_add(1, std::memory_order_relaxed) + 1;
+        run_ctx.progress(double(done) / double(session.total), "Applying target travel deceleration");
     }
     return leaves;
 }
@@ -435,7 +452,7 @@ std::vector<OrderedLeaf> ordered_tool_leaves(
 TravelRun collect_travel_run(
     const std::vector<OrderedLeaf> &leaves,
     const size_t begin,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     assert(begin < leaves.size() && is_travel_leaf(leaves[begin]));
@@ -466,7 +483,7 @@ TravelRun collect_travel_run(
 bool target_deceleration_is_enabled(const std::vector<OrderedLeaf> &leaves,
                                     const TravelRun &travel,
                                     const OrderedLeaf &target,
-                                    const plugin_run_context *run_ctx)
+                                    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     assert(travel.begin < travel.end && travel.end <= leaves.size());
@@ -616,7 +633,7 @@ void apply_travel_range_acceleration(const std::vector<OrderedLeaf> &leaves,
                                      const size_t end,
                                      const float target_acceleration,
                                      EPropertySpeedFieldEditor &editor,
-                                     const plugin_run_context *run_ctx)
+                                     PluginCall run_ctx)
 {
     assert(begin <= end && end <= leaves.size());
     for (size_t leaf_idx = begin; leaf_idx < end; ++leaf_idx) {
@@ -627,7 +644,7 @@ void apply_travel_range_acceleration(const std::vector<OrderedLeaf> &leaves,
 
 MutableExtrusionEntity split_travel_for_deceleration(MutableExtrusionEntity travel,
                                                       const distf_t split_distance,
-                                                      const plugin_run_context *run_ctx)
+                                                      PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     MutableExtrusionEntity first_phase = travel.emplace_ordered_leaf(
@@ -652,7 +669,7 @@ void apply_split_travel_acceleration(const std::vector<OrderedLeaf> &leaves,
                                      const TravelRun &run,
                                      const distf_t split_distance,
                                      const float target_acceleration,
-                                     const plugin_run_context *run_ctx)
+                                     PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     EPropertySpeedFieldEditor editor(EPropertySpeedField::Acceleration);
@@ -688,15 +705,15 @@ void apply_split_travel_acceleration(const std::vector<OrderedLeaf> &leaves,
 }
 
 void process_tool_group(const Print &print,
-                        PrintingPlan &plan,
+                        const ConstPrintingPlan &plan,
                         PrintingToolGroup tool,
                         LayerEntrySpeed &previous,
-                        PluginProgress &progress,
-                        const plugin_run_context *run_ctx)
+                        DecelerationSession &session,
+                        PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const std::vector<OrderedLeaf> leaves = ordered_tool_leaves(
-        plan, tool, progress, run_ctx);
+        plan, tool, session, run_ctx);
     size_t leaf_idx = 0;
     while (leaf_idx < leaves.size()) {
         throw_if_cancelled(run_ctx);
@@ -744,18 +761,18 @@ void process_tool_group(const Print &print,
 }
 
 void process_layer(const Print &print,
-                   PrintingPlan &plan,
+                   const ConstPrintingPlan &plan,
                    PrintingLayerGroup &layer,
                    const LayerEntrySpeed &entry_speed,
-                   PluginProgress &progress,
-                   const plugin_run_context *run_ctx)
+                   DecelerationSession &session,
+                   PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     LayerEntrySpeed previous = entry_speed;
     for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
         throw_if_cancelled(run_ctx);
         process_tool_group(
-            print, plan, layer.tool_group(tool_idx), previous, progress, run_ctx);
+            print, plan, layer.tool_group(tool_idx), previous, session, run_ctx);
     }
 }
 
@@ -766,7 +783,7 @@ DefaultTravelDeceleration &DefaultTravelDeceleration::instance(orchestrator_hand
 }
 
 DefaultTravelDeceleration::DefaultTravelDeceleration(orchestrator_handle *orchestrator) :
-    PluginBase(orchestrator)
+    LayerExtrusionEditPlugin(orchestrator)
 {}
 
 const char *DefaultTravelDeceleration::id_impl() const noexcept
@@ -787,11 +804,6 @@ const char *DefaultTravelDeceleration::description_impl() const noexcept
 const char *DefaultTravelDeceleration::exclusive_group_impl() const noexcept
 {
     return "layer_extrusion_edit.travel_deceleration";
-}
-
-slicing_step_t DefaultTravelDeceleration::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
 }
 
 const char *const *DefaultTravelDeceleration::dependencies_impl() const noexcept
@@ -824,58 +836,20 @@ void DefaultTravelDeceleration::inilialize_impl(storage_handle *) const
     initialize_default_travel_deceleration_settings(m_orchestrator);
 }
 
-const char *DefaultTravelDeceleration::progress_message_format_impl() const noexcept
+std::unique_ptr<DecelerationSession> DefaultTravelDeceleration::prepare(PluginCall call, const LayerEditBatch &batch) const
 {
-    return "Applying target travel deceleration: %u / %u trees";
+    std::unique_ptr<DecelerationSession> session = std::make_unique<DecelerationSession>();
+    prepare_layer_entry_speeds(batch.group(0).plan, *session, call);
+    call.throw_if_cancelled();
+    return session;
 }
 
-void DefaultTravelDeceleration::setup_impl(const plugin_run_context *run_ctx, uint32_t) const
+void DefaultTravelDeceleration::edit_group(PluginCall call, LayerEditGroup group, DecelerationSession &session,
+                                           storage_handle *) const
 {
-    throw_if_cancelled(run_ctx);
-    m_setup_valid = false;
-    m_entry_speeds.clear();
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    assert(ctx != nullptr && ctx->print != nullptr && ctx->plan != nullptr);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr)
-        return;
-
-    PrintingPlan plan(ctx->plan);
-    prepare_layer_entry_speeds(plan, m_entry_speeds, run_ctx);
-    throw_if_cancelled(run_ctx);
-    m_setup_valid = true;
-}
-
-void DefaultTravelDeceleration::setup_run_impl(const plugin_run_context *run_ctx) const
-{
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr)
-        return;
-    throw_if_cancelled(run_ctx);
-    progress().add_max(extrusion_tree_count(PrintingLayerGroup(ctx->layer_group)));
-}
-
-void DefaultTravelDeceleration::run_impl(const plugin_run_context *run_ctx) const
-{
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    assert(ctx != nullptr && ctx->print != nullptr && ctx->plan != nullptr &&
-           ctx->layer_group != nullptr);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr ||
-        ctx->layer_group == nullptr)
-        return;
-    throw_if_cancelled(run_ctx);
-    if (ctx->group_idx >= m_entry_speeds.size() ||
-        ctx->layer_group_idx >= m_entry_speeds[ctx->group_idx].size())
-        throw std::runtime_error("Travel-deceleration layer location is outside its setup cache.");
-
-    PrintingPlan plan(ctx->plan);
-    PrintingLayerGroup layer_group(ctx->layer_group);
     process_layer(
-        Print(ctx->print), plan, layer_group,
-        m_entry_speeds[ctx->group_idx][ctx->layer_group_idx], progress(), run_ctx);
+        group.print, group.plan, group.layer,
+        std::as_const(session.entry_speeds)[group.group_idx][group.layer_group_idx], session, call);
 }
 
 } // namespace

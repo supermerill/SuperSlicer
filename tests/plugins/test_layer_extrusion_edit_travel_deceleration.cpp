@@ -1051,7 +1051,7 @@ TEST_CASE("Travel deceleration uses the target on unsplittable travels",
     CHECK(process->accel_mm_per_s2 == Approx(500.f));
 }
 
-TEST_CASE("Travel deceleration uses the layer entry speed prepared by setup",
+TEST_CASE("Travel deceleration uses the entry speed prepared for each layer",
           "[plugins][layer-extrusion-edit][travel-deceleration]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -1060,8 +1060,8 @@ TEST_CASE("Travel deceleration uses the layer entry speed prepared by setup",
     prepare_three_movement_plan(prepared);
 
     // Keep the preceding extrusion in layer zero and move the travel plus its
-    // target to layer one. The second parallel run can only split correctly if
-    // setup() published the speed visible at this layer boundary.
+    // target to layer one. Its worker can only split correctly if preparation
+    // saved the speed visible at this layer boundary.
     PrintingGroup &group = prepared.print.mutable_printing_plan().groups.front();
     group.layers.emplace_back();
     PrintingLayerGroup &second_layer = group.layers.back();
@@ -1074,7 +1074,12 @@ TEST_CASE("Travel deceleration uses the layer entry speed prepared by setup",
     second_layer.tool_groups.back().extrusions.push_back(std::move(first_extrusions[2]));
     first_extrusions.erase(first_extrusions.begin() + 1, first_extrusions.end());
 
+    const Plugin *provider = Orchestrator::instance().get_plugin(TRAVEL_DECELERATION_PLUGIN);
+    REQUIRE(provider != nullptr);
+    const uint64_t before = provider->get_run_count();
     run_travel_deceleration(prepared.print);
+    REQUIRE(provider->pipeline_interface() != nullptr);
+    CHECK(provider->get_run_count() == before + 1);
 
     const ExtrusionEntity &travel =
         *second_layer.tool_groups.front().extrusions.front().root;

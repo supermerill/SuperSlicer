@@ -8,7 +8,7 @@ Default layer extrusion acceleration
 ====================================
 
 This plugin resolves acceleration on extrusion trees cloned into PrintingPlan.
-Unlike speed, acceleration needs no group-wide flow analysis. setup_impl()
+Unlike speed, acceleration needs no group-wide flow analysis. Preparation
 still validates regional source attributes and configuration links before parallel
 layer runs begin so an invalid later layer cannot leave earlier layers edited.
 
@@ -18,11 +18,20 @@ temperature fields remain owned by their original producers.
 Synthetic catalog entries have no source object and an unset instance index.
 Their region-less trees retain service-owned properties without regional defaults;
 real-object trees still require a source region island.
+
+The session retains the nonuniform partitions in execution storage. Its members
+release them when the session is destroyed at finalize, before that storage.
+
+    prepare() -> prepare_plan() [validate roots and build regional partitions]
+        `-- collect_unresolved_roles() [read inherited fields without editing]
+    edit_group() -> edit_extrusion() [apply partitions to the current layer]
+        `-- assign_acceleration_tree() [fill only missing accelerations]
 */
 
 #include "DefaultAcceleration.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -36,6 +45,7 @@ real-object trees still require a source region island.
 #include <vector>
 
 #include "ExtrusionProcessParameterHelpers.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "RegionalProcessParameterHelpers.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
@@ -590,6 +600,14 @@ struct AccelerationPartitionKey
 using AccelerationPartitions = std::map<AccelerationPartitionKey, RegionalProcessPartition>;
 using RegionalSettingsPartitions = std::map<RegionalSourceKey, RegionalSettingsPartition>;
 
+// One execution's prepared partitions and progress in extrusion roots.
+struct AccelerationSession
+{
+    AccelerationPartitions partitions;
+    uint64_t total = 0;
+    std::atomic_uint64_t finished{0};
+};
+
 // Resolve role acceleration, then apply first-layer and machine limits.
 double role_acceleration(const ExtrusionSettingsContext &context,
                          raw_extrusion_role role);
@@ -598,18 +616,18 @@ double role_acceleration(const ExtrusionSettingsContext &context,
 float resolved_travel_acceleration(const ExtrusionSettingsContext &context);
 
 // Collect roles that still need acceleration from one validated tree.
-void collect_unresolved_roles(MutableExtrusionEntity entity,
+void collect_unresolved_roles(const ExtrusionEntity &entity,
                               const EffectiveTreeState &parent_state,
                               std::set<raw_extrusion_role> &roles,
-                              const plugin_run_context *run_ctx);
+                              PluginCall run_ctx);
 
 // Validate all trees and prepare immutable partitions before parallel mutation.
 // Leave region-less synthetic roots untouched while validating real-object sources.
 void prepare_plan(storage_handle *storage,
                   const Print &print,
-                  PrintingPlan &plan,
-                  AccelerationPartitions &partitions,
-                  const plugin_run_context *run_ctx);
+                  const ConstPrintingPlan &plan,
+                  AccelerationSession &session,
+                  PluginCall run_ctx);
 
 // Assign missing acceleration recursively while preserving speed and overrides.
 void assign_acceleration_tree(MutableExtrusionEntity entity,
@@ -619,18 +637,18 @@ void assign_acceleration_tree(MutableExtrusionEntity entity,
                               size_t printing_catalog_idx,
                               const AccelerationPartitions &partitions,
                               EPropertySpeedFieldEditor &editor,
-                              const plugin_run_context *run_ctx);
+                              PluginCall run_ctx);
 
 // Resolve and compact acceleration on one cloned extrusion root.
 // Leave region-less synthetic roots untouched while validating real-object sources.
 void edit_extrusion(const Print &print,
-                    const PrintingPlan &plan,
+                    const ConstPrintingPlan &plan,
                     PrintingToolGroup tool_group,
                     PrintingExtrusion extrusion,
                     const AccelerationPartitions &partitions,
-                    const plugin_run_context *run_ctx);
+                    PluginCall run_ctx);
 
-class DefaultAcceleration : public PluginBase
+class DefaultAcceleration : public LayerExtrusionEditPlugin<AccelerationSession>
 {
 public:
     static DefaultAcceleration &instance(orchestrator_handle *orch);
@@ -641,19 +659,15 @@ private:
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
-    slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *) const override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
-
-    mutable bool m_setup_valid = false;
-    mutable AccelerationPartitions m_partitions;
+    // Validate the plan and cache regional partitions in execution storage before any edit.
+    std::unique_ptr<AccelerationSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
+    // Apply missing acceleration to the assigned layer only, preserving other process fields.
+    void edit_group(PluginCall call, LayerEditGroup group, AccelerationSession &session, storage_handle *) const override;
 };
 
 double role_acceleration(const ExtrusionSettingsContext &context,
@@ -759,17 +773,17 @@ float resolved_travel_acceleration(const ExtrusionSettingsContext &context)
     return stored_acceleration;
 }
 
-void collect_unresolved_roles(MutableExtrusionEntity entity,
+void collect_unresolved_roles(const ExtrusionEntity &entity,
                               const EffectiveTreeState &parent_state,
                               std::set<raw_extrusion_role> &roles,
-                              const plugin_run_context *run_ctx)
+                              PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const EffectiveTreeState state = effective_state(entity, parent_state);
     if (entity.child_count() > 0) {
         for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
             throw_if_cancelled(run_ctx);
-            collect_unresolved_roles(entity.child_mutable(child_idx), state, roles, run_ctx);
+            collect_unresolved_roles(entity.child(child_idx), state, roles, run_ctx);
         }
         return;
     }
@@ -782,12 +796,11 @@ void collect_unresolved_roles(MutableExtrusionEntity entity,
 // Borrow regional roots to validate and cache owned acceleration partitions; skip region-less synthetic output and throw on invalid sources or cancellation.
 void prepare_plan(storage_handle *storage,
                   const Print &print,
-                  PrintingPlan &plan,
-                  AccelerationPartitions &partitions,
-                  const plugin_run_context *run_ctx)
+                  const ConstPrintingPlan &plan,
+                  AccelerationSession &session,
+                  PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
-    partitions.clear();
     std::set<AccelerationPartitionKey> prepared_keys;
     RegionalSettingsPartitions regional_settings;
 
@@ -795,16 +808,17 @@ void prepare_plan(storage_handle *storage,
     // collect every role that may need a regional partition in later runs.
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
         throw_if_cancelled(run_ctx);
-        PrintingGroup group = plan.group(group_idx);
+        const ConstPrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
             throw_if_cancelled(run_ctx);
-            PrintingLayerGroup layer_group = group.layer_group(layer_idx);
+            const ConstPrintingLayerGroup layer_group = group.layer_group(layer_idx);
             for (uint32_t tool_idx = 0; tool_idx < layer_group.tool_group_count(); ++tool_idx) {
                 throw_if_cancelled(run_ctx);
-                PrintingToolGroup tool_group = layer_group.tool_group(tool_idx);
+                const ConstPrintingToolGroup tool_group = layer_group.tool_group(tool_idx);
+                session.total += tool_group.extrusion_count();
                 for (uint32_t extrusion_idx = 0; extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
                     throw_if_cancelled(run_ctx);
-                    PrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
+                    const ConstPrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
                     if (is_regionless_synthetic(plan, extrusion))
                         continue;
                     const ExtrusionSettingsContext context = validated_settings_context(
@@ -814,7 +828,7 @@ void prepare_plan(storage_handle *storage,
 
                     std::set<raw_extrusion_role> roles;
                     collect_unresolved_roles(
-                        extrusion.mutable_root(), EffectiveTreeState{}, roles, run_ctx);
+                        extrusion.root(), EffectiveTreeState{}, roles, run_ctx);
                     for (const raw_extrusion_role role : roles) {
                         throw_if_cancelled(run_ctx);
                         const RegionalSourceKey source{
@@ -847,7 +861,7 @@ void prepare_plan(storage_handle *storage,
                             });
                         throw_if_cancelled(run_ctx);
                         if (partition.requires_split())
-                            partitions.emplace(key, std::move(partition));
+                            session.partitions.emplace(key, std::move(partition));
                     }
                 }
             }
@@ -862,7 +876,7 @@ void assign_acceleration_tree(MutableExtrusionEntity entity,
                               size_t printing_catalog_idx,
                               const AccelerationPartitions &partitions,
                               EPropertySpeedFieldEditor &editor,
-                              const plugin_run_context *run_ctx)
+                              PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     // Collections propagate inherited state; only editable leaves receive a
@@ -913,11 +927,11 @@ void assign_acceleration_tree(MutableExtrusionEntity entity,
 
 // Borrow a plan-owned root, skip region-less synthetic output, and assign/hoist unresolved regional acceleration; source or cancellation failures throw without ownership transfer.
 void edit_extrusion(const Print &print,
-                    const PrintingPlan &plan,
+                    const ConstPrintingPlan &plan,
                     PrintingToolGroup tool_group,
                     PrintingExtrusion extrusion,
                     const AccelerationPartitions &partitions,
-                    const plugin_run_context *run_ctx)
+                    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (is_regionless_synthetic(plan, extrusion))
@@ -940,7 +954,7 @@ DefaultAcceleration &DefaultAcceleration::instance(orchestrator_handle *orch)
     return singleton;
 }
 
-DefaultAcceleration::DefaultAcceleration(orchestrator_handle *orch) : PluginBase(orch) {}
+DefaultAcceleration::DefaultAcceleration(orchestrator_handle *orch) : LayerExtrusionEditPlugin(orch) {}
 
 const char *DefaultAcceleration::id_impl() const noexcept
 {
@@ -960,11 +974,6 @@ const char *DefaultAcceleration::description_impl() const noexcept
 const char *DefaultAcceleration::exclusive_group_impl() const noexcept
 {
     return "layer_extrusion_edit.acceleration";
-}
-
-slicing_step_t DefaultAcceleration::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
 }
 
 const char *const *DefaultAcceleration::dependencies_impl() const noexcept
@@ -998,63 +1007,28 @@ void DefaultAcceleration::inilialize_impl(storage_handle *) const
     add_default_acceleration_gui_rules(m_orchestrator);
 }
 
-const char *DefaultAcceleration::progress_message_format_impl() const noexcept
+std::unique_ptr<AccelerationSession> DefaultAcceleration::prepare(PluginCall call, const LayerEditBatch &batch) const
 {
-    return "Resolving extrusion acceleration: %u / %u trees";
+    std::unique_ptr<AccelerationSession> session = std::make_unique<AccelerationSession>();
+    const LayerEditGroup first = batch.group(0);
+    prepare_plan(call.storage(), first.print, first.plan, *session, call);
+    call.throw_if_cancelled();
+    return session;
 }
 
-void DefaultAcceleration::setup_impl(const plugin_run_context *run_ctx, uint32_t) const
+void DefaultAcceleration::edit_group(PluginCall call, LayerEditGroup group, AccelerationSession &session, storage_handle *) const
 {
-    throw_if_cancelled(run_ctx);
-    m_setup_valid = false;
-    m_partitions.clear();
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    assert(ctx != nullptr && ctx->print != nullptr && ctx->plan != nullptr &&
-           run_ctx != nullptr && run_ctx->plugin_storage != nullptr);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr ||
-        run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
-        return;
-
-    PrintingPlan plan(ctx->plan);
-    prepare_plan(run_ctx->plugin_storage, Print(ctx->print), plan,
-                 m_partitions, run_ctx);
-    throw_if_cancelled(run_ctx);
-    m_setup_valid = true;
-}
-
-void DefaultAcceleration::setup_run_impl(const plugin_run_context *run_ctx) const
-{
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr)
-        return;
-    throw_if_cancelled(run_ctx);
-    progress().add_max(extrusion_tree_count(PrintingLayerGroup(ctx->layer_group)));
-}
-
-void DefaultAcceleration::run_impl(const plugin_run_context *run_ctx) const
-{
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    assert(ctx != nullptr && ctx->print != nullptr && ctx->plan != nullptr &&
-           ctx->layer_group != nullptr);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr ||
-        ctx->layer_group == nullptr)
-        return;
-    throw_if_cancelled(run_ctx);
-
-    const Print print(ctx->print);
-    PrintingPlan plan(ctx->plan);
-    PrintingLayerGroup layer_group(ctx->layer_group);
+    PrintingLayerGroup &layer_group = group.layer;
     for (uint32_t tool_idx = 0; tool_idx < layer_group.tool_group_count(); ++tool_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingToolGroup tool_group = layer_group.tool_group(tool_idx);
         for (uint32_t extrusion_idx = 0; extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             edit_extrusion(
-                print, plan, tool_group, tool_group.extrusion(extrusion_idx),
-                m_partitions, run_ctx);
-            progress().increment();
+                group.print, group.plan, tool_group, tool_group.extrusion(extrusion_idx),
+                session.partitions, call);
+            const uint64_t done = session.finished.fetch_add(1, std::memory_order_relaxed) + 1;
+            call.progress(double(done) / double(session.total), "Resolving extrusion acceleration");
         }
     }
 }

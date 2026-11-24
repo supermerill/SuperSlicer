@@ -1409,7 +1409,9 @@ TEST_CASE("Layer acceleration follows final values across region boundaries",
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
 
-    SECTION("different final values split a crossing leaf in traversal order") {
+    SECTION("different final values split a crossing leaf before completion or cancellation") {
+        const bool stop_after_split = GENERATE(false, true);
+        CAPTURE(stop_after_split);
         PreparedSpeedPrint prepared;
         const DynamicPrintConfig config = speed_config({
             {"default_acceleration", "1000"},
@@ -1424,7 +1426,26 @@ TEST_CASE("Layer acceleration follows final values across region boundaries",
         prepare_regional_acceleration_plan(
             prepared, config, {{"default_acceleration", "400"}}, spec);
 
-        run_editors(prepared, {DEFAULT_ACCELERATION_PLUGIN});
+        Orchestrator &host = Orchestrator::instance();
+        const Plugin *provider = host.get_plugin(DEFAULT_ACCELERATION_PLUGIN);
+        REQUIRE(provider != nullptr);
+        REQUIRE(provider->pipeline_interface() != nullptr);
+        const uint64_t before = provider->get_run_count();
+        if (stop_after_split) {
+            // Stop after the partition has been applied, while the session still owns it.
+            prepared.print.set_status_callback([&prepared](const PrintBase::SlicingStatus &status) {
+                if (status.main_text == "Resolving extrusion acceleration")
+                    prepared.print.cancel();
+            });
+            ScopedActivePlugins active({DEFAULT_ACCELERATION_PLUGIN});
+            CHECK_THROWS_AS(Test::Plugins::run_print_step(
+                Steps::StepLayerExtrusionEdition::run_step, host, prepared.print), CanceledException);
+            prepared.print.set_status_callback(nullptr);
+            CHECK(prepared.print.canceled());
+        } else {
+            run_editors(prepared, {DEFAULT_ACCELERATION_PLUGIN});
+        }
+        CHECK(provider->get_run_count() == before + 1);
 
         const std::vector<ObservedLeaf> leaves = observed_plan_leaves(prepared.print);
         REQUIRE(leaves.size() == 3);
