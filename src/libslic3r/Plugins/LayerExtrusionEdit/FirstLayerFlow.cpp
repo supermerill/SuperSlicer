@@ -23,11 +23,11 @@ defaults with the object's own region overrides. For the print-level skirt and
 brim, that object is the print's auxiliary object, so they use the print's defaults.
 
 The plugin runs before the default speed plugin, so autospeed and volumetric
-limits use the final flow. Each run only edits its own layer group; every
-storage-backed object it creates is local to the run. The shared
-plugin_storage locks its own allocations and must never be cleared here.
+limits use the final flow. Each task edits only its own layer group. Its
+regional masks live in task scratch and are released before the task ends.
 
-    run_impl()
+    prepare() [create an empty session]
+    edit_group()
     |-- build_regional_settings_partition(): borrow configurations and copy masks
     |-- project_regional_process_values(): combine regions with equal ratios
     `-- apply_tree(): inherit attributes and edit only deposited flow
@@ -47,6 +47,7 @@ plugin_storage locks its own allocations and must never be cleared here.
 #include <vector>
 
 #include "ExtrusionProcessParameterHelpers.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "RegionalProcessParameterHelpers.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
@@ -89,7 +90,7 @@ void set_leaf_flow(MutableExtrusionEntity leaf, const EPropertyAttributes &effec
 // deposits select one regional value, while ordinary paths may split. Geometry,
 // ratio and cancellation errors propagate without retaining any borrowed view.
 void apply_tree(MutableExtrusionEntity entity, std::optional<EPropertyAttributes> attributes,
-                const TreeRatios &ratios, const plugin_run_context *run_ctx);
+                const TreeRatios &ratios, PluginCall run_ctx);
 
 double checked_ratio(const char *key, double ratio)
 {
@@ -158,7 +159,7 @@ void set_leaf_flow(MutableExtrusionEntity leaf, const EPropertyAttributes &effec
 void apply_tree(MutableExtrusionEntity entity,
                 std::optional<EPropertyAttributes> attributes,
                 const TreeRatios &ratios,
-                const plugin_run_context *run_ctx)
+                PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (const EPropertyAttributes *direct = entity.get(EPropertyAttributes::key))
@@ -216,7 +217,7 @@ void apply_tree(MutableExtrusionEntity entity,
     }
 }
 
-class FirstLayerFlow final : public PluginBase
+class FirstLayerFlow final : public LayerExtrusionEditPlugin<EmptySession>
 {
 public:
     // Borrow the provider instance bound to the application's orchestrator.
@@ -228,7 +229,7 @@ public:
 
 private:
     // Borrow the orchestrator; geometry and partitions belong to each run.
-    explicit FirstLayerFlow(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit FirstLayerFlow(orchestrator_handle *orch) : LayerExtrusionEditPlugin(orch) {}
 
     // Return the stable provider identifier.
     const char *id_impl() const noexcept override { return k_plugin_id; }
@@ -239,8 +240,6 @@ private:
     {
         return "Scales deposited flow on the first layer by the region and filament first-layer flow ratios.";
     }
-    // Edit ordered layer groups before final process limits are resolved.
-    slicing_step_t step_impl() const noexcept override { return STEP_LAYER_EXTRUSION_EDIT; }
     // Return the empty dependency list; priority establishes editor order.
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     // Before the default speed plugin (priority 0), which reads the final flow.
@@ -288,20 +287,20 @@ private:
                                      " (option definition error " + std::to_string(int(result)) + ").");
     }
 
-    // Resolve first-layer sources into run-local partitions and mutate their
+    // Start one pass without retaining plan data between tasks.
+    std::unique_ptr<EmptySession> prepare(PluginCall, const LayerEditBatch &) const override
+    {
+        return std::make_unique<EmptySession>();
+    }
+
+    // Resolve first-layer sources into task-local partitions and mutate their
     // plan flow. Both regional and exterior factors must be neutral to skip a tree.
-    void run_impl(const plugin_run_context *run_ctx) const override
+    void edit_group(PluginCall run_ctx, LayerEditGroup group, EmptySession &, storage_handle *storage) const override
     {
         throw_if_cancelled(run_ctx);
-        const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-        if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr ||
-            ctx->layer_group == nullptr || run_ctx->plugin_storage == nullptr)
-            throw std::runtime_error("First-layer flow received an invalid layer-group callback context.");
-
-        storage_handle *storage = run_ctx->plugin_storage;
-        const Print print(ctx->print);
-        PrintingPlan plan(ctx->plan);
-        PrintingLayerGroup layer_group(ctx->layer_group);
+        const Print &print = group.print;
+        const ConstPrintingPlan &plan = group.plan;
+        PrintingLayerGroup &layer_group = group.layer;
         // One entry per source region island and object instance, reused by
         // every extrusion of that source in this layer group.
         std::map<RegionalSourceKey, SourceRatios> sources;

@@ -20,11 +20,22 @@ real-object trees still require a source region island.
 
 Acceleration is intentionally not handled here. A separate plugin may choose
 and hoist acceleration without depending on this strategy.
+
+The session owns the final partitions. Their polygon allocations use
+execution storage, which stays alive until after the session is destroyed.
+Workers read those partitions and edit only their own cloned roots.
+
+    prepare() -> prepare_plan() [validate and count roots, then build the cache]
+        |-- collect_autospeed_minimum() [inspect unresolved flow in each region]
+        `-- collect_speed_partitions() [project final speeds per region]
+    edit_group() -> edit_extrusion() [apply the cached speeds to local roots]
+        `-- assign_speed_tree() [retain prior fields and fill missing speed]
 */
 
 #include "DefaultSpeed.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -38,6 +49,7 @@ and hoist acceleration without depending on this strategy.
 #include <vector>
 
 #include "ExtrusionProcessParameterHelpers.hpp"
+#include "LayerExtrusionEditPlugin.hpp"
 #include "RegionalProcessParameterHelpers.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
@@ -663,6 +675,15 @@ struct SpeedPartitionKey
 using AutospeedPartitions = std::map<AutospeedPartitionKey, RegionalProcessPartition>;
 using SpeedPartitions = std::map<SpeedPartitionKey, RegionalProcessPartition>;
 
+// Retain the speed decisions and progress for one Print, not for the provider.
+struct SpeedSession
+{
+    AutospeedTargets targets;
+    SpeedPartitions partitions;
+    uint64_t total = 0;
+    std::atomic_uint64_t finished{0};
+};
+
 // Resolve mm/s from borrowed regional/object settings. Percentages use their
 // parent role, or the per-flow autospeed base when that parent is zero. Return
 // zero for the caller's autospeed/max-print fallback; configuration errors propagate.
@@ -698,7 +719,7 @@ float resolved_speed(const ExtrusionSettingsContext &context,
 float resolved_travel_speed(const ExtrusionSettingsContext &context);
 
 // Scan unresolved eligible leaves for the group's smallest flow cross-section.
-void collect_autospeed_minimum(const MutableExtrusionEntity &entity,
+void collect_autospeed_minimum(const ExtrusionEntity &entity,
                               const EffectiveTreeState &parent_state,
                               const ExtrusionSettingsContext &context,
                               storage_handle *storage,
@@ -707,19 +728,18 @@ void collect_autospeed_minimum(const MutableExtrusionEntity &entity,
                               AutospeedPartitions &regional_partitions,
                               bool exclude_thin_flows,
                               double &minimum,
-                              const plugin_run_context *run_ctx);
+                              PluginCall run_ctx);
 
 // Prepare raw/final regional partitions and group/extruder autospeed targets.
 // Borrow the plan, leave region-less synthetic roots untouched, and own cached speed outputs; invalid regional sources or cancellation throw.
 void prepare_plan(storage_handle *storage,
                   const Print &print,
-                  PrintingPlan &plan,
-                  AutospeedTargets &targets,
-                  SpeedPartitions &speed_partitions,
-                  const plugin_run_context *run_ctx);
+                  const ConstPrintingPlan &plan,
+                  SpeedSession &session,
+                  PluginCall run_ctx);
 
 // Build final speed partitions required by unresolved leaves in one tree.
-void collect_speed_partitions(MutableExtrusionEntity entity,
+void collect_speed_partitions(const ExtrusionEntity &entity,
                               const EffectiveTreeState &parent_state,
                               const ExtrusionSettingsContext &context,
                               const RegionalSourceKey &source,
@@ -729,7 +749,7 @@ void collect_speed_partitions(MutableExtrusionEntity entity,
                               double autospeed_target,
                               std::set<SpeedPartitionKey> &prepared_keys,
                               SpeedPartitions &speed_partitions,
-                              const plugin_run_context *run_ctx);
+                              PluginCall run_ctx);
 
 // Assign missing speed recursively while preserving inherited overrides.
 void assign_speed_tree(MutableExtrusionEntity entity,
@@ -740,7 +760,7 @@ void assign_speed_tree(MutableExtrusionEntity entity,
                        double autospeed_target,
                        const SpeedPartitions &speed_partitions,
                        EPropertySpeedFieldEditor &editor,
-                       const plugin_run_context *run_ctx);
+                       PluginCall run_ctx);
 
 // Return a target for one group/extruder, or zero when autospeed is unavailable.
 double autospeed_target(const AutospeedTargets &targets,
@@ -750,19 +770,19 @@ double autospeed_target(const AutospeedTargets &targets,
 // Resolve missing Travel connector speeds without editing synthetic extrusion speeds.
 void assign_synthetic_travel_speed(MutableExtrusionEntity entity, const EffectiveTreeState &parent_state,
                                    const ExtrusionSettingsContext &context, EPropertySpeedFieldEditor &editor,
-                                   const plugin_run_context *run_ctx);
+                                   PluginCall run_ctx);
 
 // Resolve regional speeds or synthetic Travel connector speeds on one cloned root.
 void edit_extrusion(const Print &print,
-                    const PrintingPlan &plan,
+                    const ConstPrintingPlan &plan,
                     PrintingToolGroup tool_group,
                     PrintingExtrusion extrusion,
                     uint32_t group_idx,
                     double target,
                     const SpeedPartitions &speed_partitions,
-                    const plugin_run_context *run_ctx);
+                    PluginCall run_ctx);
 
-class DefaultSpeed : public PluginBase
+class DefaultSpeed : public LayerExtrusionEditPlugin<SpeedSession>
 {
 public:
     static DefaultSpeed &instance(orchestrator_handle *orch);
@@ -773,20 +793,15 @@ private:
     const char *name_impl() const noexcept override;
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
-    slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
     void inilialize_impl(storage_handle *) const override;
-    const char *progress_message_format_impl() const noexcept override;
-    void setup_impl(const plugin_run_context *run_ctx, uint32_t run_count) const override;
-    void setup_run_impl(const plugin_run_context *run_ctx) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
-
-    mutable AutospeedTargets m_autospeed_targets;
-    mutable SpeedPartitions m_speed_partitions;
-    mutable bool m_setup_valid = false;
+    // Validate the complete plan and build the session's read-only speed partitions in execution storage.
+    std::unique_ptr<SpeedSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
+    // Apply the prepared targets to local roots, leaving previous speed fields intact.
+    void edit_group(PluginCall call, LayerEditGroup group, SpeedSession &session, storage_handle *) const override;
 };
 
 bool AutospeedPartitionKey::operator<(const AutospeedPartitionKey &rhs) const
@@ -998,7 +1013,7 @@ float resolved_travel_speed(const ExtrusionSettingsContext &context)
     return stored_speed;
 }
 
-void collect_autospeed_minimum(const MutableExtrusionEntity &entity,
+void collect_autospeed_minimum(const ExtrusionEntity &entity,
                               const EffectiveTreeState &parent_state,
                               const ExtrusionSettingsContext &context,
                               storage_handle *storage,
@@ -1007,7 +1022,7 @@ void collect_autospeed_minimum(const MutableExtrusionEntity &entity,
                               AutospeedPartitions &regional_partitions,
                               bool exclude_thin_flows,
                               double &minimum,
-                              const plugin_run_context *run_ctx)
+                              PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     // Walk to leaves with inherited properties resolved because intermediate
@@ -1016,7 +1031,7 @@ void collect_autospeed_minimum(const MutableExtrusionEntity &entity,
     if (entity.child_count() > 0) {
         for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
             throw_if_cancelled(run_ctx);
-            collect_autospeed_minimum(entity.child_mutable(child_idx), state, context,
+            collect_autospeed_minimum(entity.child(child_idx), state, context,
                                       storage, source, regional_settings, regional_partitions,
                                       exclude_thin_flows, minimum, run_ctx);
         }
@@ -1069,17 +1084,16 @@ void collect_autospeed_minimum(const MutableExtrusionEntity &entity,
 // Borrow the plan, validate regional sources, and populate owned partitions/targets; synthetic region-less output stays unchanged and invalid sources or cancellation throw.
 void prepare_plan(storage_handle *storage,
                   const Print &print,
-                  PrintingPlan &plan,
-                  AutospeedTargets &targets,
-                  SpeedPartitions &speed_partitions,
-                  const plugin_run_context *run_ctx)
+                  const ConstPrintingPlan &plan,
+                  SpeedSession &session,
+                  PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     // Targets are isolated by printing group and extruder so complete-object
     // groups and different filaments cannot influence each other.
-    targets.clear();
+    AutospeedTargets &targets = session.targets;
+    SpeedPartitions &speed_partitions = session.partitions;
     targets.resize(plan.group_count());
-    speed_partitions.clear();
     RegionalSettingsPartitions regional_settings;
     AutospeedPartitions autospeed_partitions;
     const Config print_config = print.config();
@@ -1089,20 +1103,21 @@ void prepare_plan(storage_handle *storage,
 
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
         throw_if_cancelled(run_ctx);
-        PrintingGroup group = plan.group(group_idx);
+        const ConstPrintingGroup group = plan.group(group_idx);
         std::map<extruder_index_t, double> minimum_by_extruder;
 
         // Validate the entire plan before any parallel mutation. During the
         // same pass, collect the minimum flow when autospeed is enabled.
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
             throw_if_cancelled(run_ctx);
-            PrintingLayerGroup layer_group = group.layer_group(layer_idx);
+            const ConstPrintingLayerGroup layer_group = group.layer_group(layer_idx);
             for (uint32_t tool_idx = 0; tool_idx < layer_group.tool_group_count(); ++tool_idx) {
                 throw_if_cancelled(run_ctx);
-                PrintingToolGroup tool_group = layer_group.tool_group(tool_idx);
+                const ConstPrintingToolGroup tool_group = layer_group.tool_group(tool_idx);
+                session.total += tool_group.extrusion_count();
                 for (uint32_t extrusion_idx = 0; extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
                     throw_if_cancelled(run_ctx);
-                    PrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
+                    const ConstPrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
                     if (is_regionless_synthetic(plan, extrusion))
                         continue;
                     const ExtrusionSettingsContext context = validated_settings_context(
@@ -1129,7 +1144,7 @@ void prepare_plan(storage_handle *storage,
                     double &minimum = minimum_by_extruder[tool_group.extruder_id()];
                     if (minimum == 0.0)
                         minimum = (std::numeric_limits<double>::max)();
-                    collect_autospeed_minimum(extrusion.mutable_root(), EffectiveTreeState{}, context,
+                    collect_autospeed_minimum(extrusion.root(), EffectiveTreeState{}, context,
                                               storage, source, settings_it->second,
                                               autospeed_partitions, thin_floor_enabled, minimum,
                                               run_ctx);
@@ -1176,17 +1191,17 @@ void prepare_plan(storage_handle *storage,
     std::set<SpeedPartitionKey> prepared_keys;
     for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
         throw_if_cancelled(run_ctx);
-        PrintingGroup group = plan.group(group_idx);
+        const ConstPrintingGroup group = plan.group(group_idx);
         for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
             throw_if_cancelled(run_ctx);
-            PrintingLayerGroup layer_group = group.layer_group(layer_idx);
+            const ConstPrintingLayerGroup layer_group = group.layer_group(layer_idx);
             for (uint32_t tool_idx = 0; tool_idx < layer_group.tool_group_count(); ++tool_idx) {
                 throw_if_cancelled(run_ctx);
-                PrintingToolGroup tool_group = layer_group.tool_group(tool_idx);
+                const ConstPrintingToolGroup tool_group = layer_group.tool_group(tool_idx);
                 const double target = autospeed_target(targets, group_idx, tool_group.extruder_id());
                 for (uint32_t extrusion_idx = 0; extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
                     throw_if_cancelled(run_ctx);
-                    PrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
+                    const ConstPrintingExtrusion extrusion = tool_group.extrusion(extrusion_idx);
                     if (is_regionless_synthetic(plan, extrusion))
                         continue;
                     const ExtrusionSettingsContext context = settings_context(print, tool_group, extrusion);
@@ -1200,7 +1215,7 @@ void prepare_plan(storage_handle *storage,
                         throw std::runtime_error("Validated speed source has no regional settings partition.");
 
                     collect_speed_partitions(
-                        extrusion.mutable_root(), EffectiveTreeState{}, context, source,
+                        extrusion.root(), EffectiveTreeState{}, context, source,
                         settings_it->second, storage, group_idx, target, prepared_keys,
                         speed_partitions, run_ctx);
                 }
@@ -1209,7 +1224,7 @@ void prepare_plan(storage_handle *storage,
     }
 }
 
-void collect_speed_partitions(MutableExtrusionEntity entity,
+void collect_speed_partitions(const ExtrusionEntity &entity,
                               const EffectiveTreeState &parent_state,
                               const ExtrusionSettingsContext &context,
                               const RegionalSourceKey &source,
@@ -1219,7 +1234,7 @@ void collect_speed_partitions(MutableExtrusionEntity entity,
                               double autospeed_target_value,
                               std::set<SpeedPartitionKey> &prepared_keys,
                               SpeedPartitions &speed_partitions,
-                              const plugin_run_context *run_ctx)
+                              PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const EffectiveTreeState state = effective_state(entity, parent_state);
@@ -1227,7 +1242,7 @@ void collect_speed_partitions(MutableExtrusionEntity entity,
         for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
             throw_if_cancelled(run_ctx);
             collect_speed_partitions(
-                entity.child_mutable(child_idx), state, context, source, regional_settings,
+                entity.child(child_idx), state, context, source, regional_settings,
                 storage, group_idx, autospeed_target_value, prepared_keys, speed_partitions,
                 run_ctx);
         }
@@ -1277,7 +1292,7 @@ void assign_speed_tree(MutableExtrusionEntity entity,
                        double autospeed_target_value,
                        const SpeedPartitions &speed_partitions,
                        EPropertySpeedFieldEditor &editor,
-                       const plugin_run_context *run_ctx)
+                       PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     // Collections only propagate inherited state. Values are assigned to
@@ -1349,7 +1364,7 @@ double autospeed_target(const AutospeedTargets &targets,
 // or retaining views; invalid travel settings and cancellation propagate.
 void assign_synthetic_travel_speed(MutableExtrusionEntity entity, const EffectiveTreeState &parent_state,
                                    const ExtrusionSettingsContext &context, EPropertySpeedFieldEditor &editor,
-                                   const plugin_run_context *run_ctx)
+                                   PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     const EffectiveTreeState state = effective_state(entity, parent_state);
@@ -1365,13 +1380,13 @@ void assign_synthetic_travel_speed(MutableExtrusionEntity entity, const Effectiv
 // their regional context and hoist uniform resolved speed. Invalid sources,
 // travel settings or cancellation throw without transferring root ownership.
 void edit_extrusion(const Print &print,
-                    const PrintingPlan &plan,
+                    const ConstPrintingPlan &plan,
                     PrintingToolGroup tool_group,
                     PrintingExtrusion extrusion,
                     uint32_t group_idx,
                     double target,
                     const SpeedPartitions &speed_partitions,
-                    const plugin_run_context *run_ctx)
+                    PluginCall run_ctx)
 {
     throw_if_cancelled(run_ctx);
     // Assign missing leaf speed, then remove redundant direct fields by moving
@@ -1402,7 +1417,7 @@ DefaultSpeed &DefaultSpeed::instance(orchestrator_handle *orch)
     return singleton;
 }
 
-DefaultSpeed::DefaultSpeed(orchestrator_handle *orch) : PluginBase(orch) {}
+DefaultSpeed::DefaultSpeed(orchestrator_handle *orch) : LayerExtrusionEditPlugin(orch) {}
 
 const char *DefaultSpeed::id_impl() const noexcept
 {
@@ -1422,11 +1437,6 @@ const char *DefaultSpeed::description_impl() const noexcept
 const char *DefaultSpeed::exclusive_group_impl() const noexcept
 {
     return "layer_extrusion_edit.speed";
-}
-
-slicing_step_t DefaultSpeed::step_impl() const noexcept
-{
-    return STEP_LAYER_EXTRUSION_EDIT;
 }
 
 const char *const *DefaultSpeed::dependencies_impl() const noexcept
@@ -1460,69 +1470,28 @@ void DefaultSpeed::inilialize_impl(storage_handle *) const
     add_default_speed_gui_rules(m_orchestrator);
 }
 
-const char *DefaultSpeed::progress_message_format_impl() const noexcept
+std::unique_ptr<SpeedSession> DefaultSpeed::prepare(PluginCall call, const LayerEditBatch &batch) const
 {
-    return "Resolving extrusion speed: %u / %u trees";
+    std::unique_ptr<SpeedSession> session = std::make_unique<SpeedSession>();
+    const LayerEditGroup first = batch.group(0);
+    prepare_plan(call.storage(), first.print, first.plan, *session, call);
+    call.throw_if_cancelled();
+    return session;
 }
 
-void DefaultSpeed::setup_impl(const plugin_run_context *run_ctx, uint32_t) const
+void DefaultSpeed::edit_group(PluginCall call, LayerEditGroup group, SpeedSession &session, storage_handle *) const
 {
-    throw_if_cancelled(run_ctx);
-    // Invalidate previous state first so a bad context cannot reuse targets
-    // computed for an earlier printing plan.
-    m_setup_valid = false;
-    m_autospeed_targets.clear();
-    m_speed_partitions.clear();
-
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    assert(ctx != nullptr && ctx->print != nullptr && ctx->plan != nullptr &&
-           run_ctx != nullptr && run_ctx->plugin_storage != nullptr);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr ||
-        run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
-        return;
-
-    PrintingPlan plan(ctx->plan);
-    prepare_plan(run_ctx->plugin_storage, Print(ctx->print), plan,
-                 m_autospeed_targets, m_speed_partitions, run_ctx);
-    throw_if_cancelled(run_ctx);
-    m_setup_valid = true;
-}
-
-void DefaultSpeed::setup_run_impl(const plugin_run_context *run_ctx) const
-{
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    if (ctx == nullptr || ctx->layer_group == nullptr)
-        return;
-    throw_if_cancelled(run_ctx);
-    progress().add_max(extrusion_tree_count(PrintingLayerGroup(ctx->layer_group)));
-}
-
-void DefaultSpeed::run_impl(const plugin_run_context *run_ctx) const
-{
-    if (!m_setup_valid)
-        return;
-    const run_ctx_layer_extrusion_edition *ctx = plugin_ctx_as_layer_extrusion_edition(run_ctx);
-    assert(ctx != nullptr && ctx->print != nullptr && ctx->plan != nullptr &&
-           ctx->layer_group != nullptr);
-    if (ctx == nullptr || ctx->print == nullptr || ctx->plan == nullptr ||
-        ctx->layer_group == nullptr)
-        return;
-    throw_if_cancelled(run_ctx);
-
-    // Each run owns one layer group and reads immutable targets prepared before
-    // the host launched parallel work.
-    const Print print(ctx->print);
-    PrintingPlan plan(ctx->plan);
-    PrintingLayerGroup layer_group(ctx->layer_group);
+    PrintingLayerGroup &layer_group = group.layer;
     for (uint32_t tool_idx = 0; tool_idx < layer_group.tool_group_count(); ++tool_idx) {
-        throw_if_cancelled(run_ctx);
+        call.throw_if_cancelled();
         PrintingToolGroup tool_group = layer_group.tool_group(tool_idx);
-        const double target = autospeed_target(m_autospeed_targets, ctx->group_idx, tool_group.extruder_id());
+        const double target = autospeed_target(session.targets, group.group_idx, tool_group.extruder_id());
         for (uint32_t extrusion_idx = 0; extrusion_idx < tool_group.extrusion_count(); ++extrusion_idx) {
-            throw_if_cancelled(run_ctx);
-            edit_extrusion(print, plan, tool_group, tool_group.extrusion(extrusion_idx),
-                           ctx->group_idx, target, m_speed_partitions, run_ctx);
-            progress().increment();
+            call.throw_if_cancelled();
+            edit_extrusion(group.print, group.plan, tool_group, tool_group.extrusion(extrusion_idx),
+                           group.group_idx, target, session.partitions, call);
+            const uint64_t done = session.finished.fetch_add(1, std::memory_order_relaxed) + 1;
+            call.progress(double(done) / double(session.total), "Resolving extrusion speed");
         }
     }
 }

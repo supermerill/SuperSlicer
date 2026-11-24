@@ -38,13 +38,13 @@ double effective_value(const Config &config, const char *key, double ratio)
     return value > 0.0 ? value : ratio;
 }
 
-LeafDisposition leaf_disposition(const MutableExtrusionEntity &entity,
+LeafDisposition leaf_disposition(const ExtrusionEntity &entity,
                                  const EffectiveTreeState &state)
 {
     return leaf_disposition(entity, state, LeafPolicy::SpeedAndAcceleration);
 }
 
-LeafDisposition leaf_disposition(const MutableExtrusionEntity &entity,
+LeafDisposition leaf_disposition(const ExtrusionEntity &entity,
                                  const EffectiveTreeState &state,
                                  LeafPolicy policy)
 {
@@ -96,7 +96,7 @@ LeafDisposition leaf_disposition(const MutableExtrusionEntity &entity,
     return known_role ? LeafDisposition::Editable : LeafDisposition::Excluded;
 }
 
-EffectiveTreeState effective_state(const MutableExtrusionEntity &entity,
+EffectiveTreeState effective_state(const ExtrusionEntity &entity,
                                    const EffectiveTreeState &parent_state)
 {
     // Start from inherited values, then overlay only fields explicitly set on
@@ -161,7 +161,7 @@ ExtrusionSettingsContext settings_context(const Print &print,
     return context;
 }
 
-void validate_tree(const MutableExtrusionEntity &entity,
+void validate_tree(const ExtrusionEntity &entity,
                    const EffectiveTreeState &parent_state,
                    bool require_volumetric_flow)
 {
@@ -170,7 +170,7 @@ void validate_tree(const MutableExtrusionEntity &entity,
     const EffectiveTreeState state = effective_state(entity, parent_state);
     if (entity.child_count() > 0) {
         for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx)
-            validate_tree(entity.child_mutable(child_idx), state, require_volumetric_flow);
+            validate_tree(entity.child(child_idx), state, require_volumetric_flow);
         return;
     }
 
@@ -187,17 +187,17 @@ void validate_tree(const MutableExtrusionEntity &entity,
 }
 
 ExtrusionSettingsContext validated_settings_context(const Print &print,
-                                                     const PrintingToolGroup &tool_group,
-                                                     PrintingExtrusion extrusion,
+                                                     const ConstPrintingToolGroup &tool_group,
+                                                     const ConstPrintingExtrusion &extrusion,
                                                      bool require_volumetric_flow)
 {
     // Validate both tree properties and source links before returning a context
     // that a plugin may safely use for mutation.
-    validate_tree(extrusion.mutable_root(), EffectiveTreeState{}, require_volumetric_flow);
+    validate_tree(extrusion.root(), EffectiveTreeState{}, require_volumetric_flow);
     return settings_context(print, tool_group, extrusion);
 }
 
-uint32_t extrusion_tree_count(const PrintingLayerGroup &layer_group)
+uint32_t extrusion_tree_count(const ConstPrintingLayerGroup &layer_group)
 {
     uint32_t tree_count = 0;
     for (uint32_t tool_idx = 0; tool_idx < layer_group.tool_group_count(); ++tool_idx)

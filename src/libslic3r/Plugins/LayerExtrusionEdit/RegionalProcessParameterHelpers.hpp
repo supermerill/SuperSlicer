@@ -106,7 +106,7 @@ RegionalProcessPartition project_regional_process_values(
 // Test touched regional values by splitting a clone, or selecting a deposit's point without splitting.
 bool regional_partition_leaf_matches(
     storage_handle *storage,
-    const MutableExtrusionEntity &leaf,
+    const ExtrusionEntity &leaf,
     const RegionalProcessPartition &partition,
     const RegionalValuePredicate &matches_value);
 

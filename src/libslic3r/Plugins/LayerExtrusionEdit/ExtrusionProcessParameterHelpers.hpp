@@ -80,17 +80,17 @@ double effective_value(const Config &config, const char *key, double ratio);
 // Classify a printable leaf for the speed field. Excluded leaves are
 // deliberately left untouched and block property hoisting through their parent
 // subtree.
-LeafDisposition leaf_disposition(const MutableExtrusionEntity &entity,
+LeafDisposition leaf_disposition(const ExtrusionEntity &entity,
                                  const EffectiveTreeState &state);
 
 // Classify leaves for one process field. All fields edit object paths,
 // support and skirt/brim; only the fan field excludes milling.
-LeafDisposition leaf_disposition(const MutableExtrusionEntity &entity,
+LeafDisposition leaf_disposition(const ExtrusionEntity &entity,
                                  const EffectiveTreeState &state,
                                  LeafPolicy policy);
 
 // Overlay a node's direct attributes and process fields on inherited state.
-EffectiveTreeState effective_state(const MutableExtrusionEntity &entity,
+EffectiveTreeState effective_state(const ExtrusionEntity &entity,
                                    const EffectiveTreeState &parent_state);
 
 // Identify a region-less extrusion attached to a synthetic plan catalog entry.
@@ -104,18 +104,18 @@ ExtrusionSettingsContext settings_context(const Print &print,
 
 // Validate attributes throughout one tree. Speed callers request volumetric
 // flow validation; acceleration callers only require usable role attributes.
-void validate_tree(const MutableExtrusionEntity &entity,
+void validate_tree(const ExtrusionEntity &entity,
                    const EffectiveTreeState &parent_state,
                    bool require_volumetric_flow);
 
 // Validate one tree and its source configuration before a plugin mutates it.
 ExtrusionSettingsContext validated_settings_context(const Print &print,
-                                                     const PrintingToolGroup &tool_group,
-                                                     PrintingExtrusion extrusion,
+                                                     const ConstPrintingToolGroup &tool_group,
+                                                     const ConstPrintingExtrusion &extrusion,
                                                      bool require_volumetric_flow);
 
 // Count the independently edited extrusion roots in one layer group.
-uint32_t extrusion_tree_count(const PrintingLayerGroup &layer_group);
+uint32_t extrusion_tree_count(const ConstPrintingLayerGroup &layer_group);
 
 /*
 Edit one field of EPropertySpeed without making the caller manage the shared

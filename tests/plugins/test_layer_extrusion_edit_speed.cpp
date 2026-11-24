@@ -964,7 +964,9 @@ TEST_CASE("Layer speed follows final values across region boundaries",
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
 
-    SECTION("different final values split a crossing leaf in traversal order") {
+    SECTION("different final values split a crossing leaf before completion or cancellation") {
+        const bool stop_after_split = GENERATE(false, true);
+        CAPTURE(stop_after_split);
         PreparedSpeedPrint prepared;
         const DynamicPrintConfig config = speed_config({
             {"perimeter_speed", "70"}, {"first_layer_speed", "100%"},
@@ -978,7 +980,27 @@ TEST_CASE("Layer speed follows final values across region boundaries",
         prepare_regional_process_plan(
             prepared, config, {{"perimeter_speed", "30"}}, "perimeter_speed", {spec});
 
-        run_editors(prepared, {DEFAULT_SPEED_PLUGIN});
+        Orchestrator &host = Orchestrator::instance();
+        const Plugin *provider = host.get_plugin(DEFAULT_SPEED_PLUGIN);
+        REQUIRE(provider != nullptr);
+        REQUIRE(provider->pipeline_interface() != nullptr);
+        const uint64_t before = provider->get_run_count();
+        if (stop_after_split) {
+            // The speed update follows the root edit, so the session has already
+            // read the nonuniform partition and still owns it on cancellation.
+            prepared.print.set_status_callback([&prepared](const PrintBase::SlicingStatus &status) {
+                if (status.main_text == "Resolving extrusion speed")
+                    prepared.print.cancel();
+            });
+            ScopedActivePlugins active({DEFAULT_SPEED_PLUGIN});
+            CHECK_THROWS_AS(Test::Plugins::run_print_step(
+                Steps::StepLayerExtrusionEdition::run_step, host, prepared.print), CanceledException);
+            prepared.print.set_status_callback(nullptr);
+            CHECK(prepared.print.canceled());
+        } else {
+            run_editors(prepared, {DEFAULT_SPEED_PLUGIN});
+        }
+        CHECK(provider->get_run_count() == before + 1);
 
         const std::vector<ObservedLeaf> leaves = observed_plan_leaves(prepared.print);
         REQUIRE(leaves.size() == 3);
@@ -2434,11 +2456,12 @@ TEST_CASE("Layer extrusion editor reports invalid printable flow before mutation
 
     ScopedActivePlugins active({DEFAULT_SPEED_PLUGIN});
     Orchestrator &orchestrator = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, prepared.print);
     orchestrator.reset_plugin_cancel();
     (void)orchestrator.consume_plugin_messages();
     CHECK_THROWS_AS(Steps::StepLayerExtrusionEdition::run_step(orchestrator, prepared.print), RuntimeError);
 
-    CHECK(orchestrator.is_plugin_cancelled());
+    CHECK(orchestrator.is_plugin_cancelled(&prepared.print));
     CHECK(single_plan_root(prepared.print).get_property<ExtrusionPropertySpeed>() == nullptr);
     bool found_flow_error = false;
     for (const Orchestrator::PluginMessage &message : orchestrator.consume_plugin_messages())
@@ -4242,6 +4265,7 @@ TEST_CASE("First-layer flow rejects a zero ratio",
 
     ScopedActivePlugins active({FIRST_LAYER_FLOW_PLUGIN});
     Orchestrator &orchestrator = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(orchestrator, prepared.print);
     orchestrator.reset_plugin_cancel();
     (void)orchestrator.consume_plugin_messages();
     CHECK_THROWS_AS(Steps::StepLayerExtrusionEdition::run_step(orchestrator, prepared.print), RuntimeError);

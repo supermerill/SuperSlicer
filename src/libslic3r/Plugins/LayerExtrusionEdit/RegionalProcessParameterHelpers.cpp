@@ -233,7 +233,7 @@ RegionalProcessPartition project_regional_process_values(
 // Inspect borrowed geometry via a storage-owned split clone or one deposit point, returning whether a resolved value matches; invalid inputs and split failures throw without changing the plan.
 bool regional_partition_leaf_matches(
     storage_handle *storage,
-    const MutableExtrusionEntity &leaf,
+    const ExtrusionEntity &leaf,
     const RegionalProcessPartition &partition,
     const RegionalValuePredicate &matches_value)
 {
@@ -242,11 +242,11 @@ bool regional_partition_leaf_matches(
     if (!partition.requires_split())
         return matches_value(partition.uniform_value);
     if (leaf.is_deposit())
-        return matches_value(deposit_value(leaf.readonly(), partition));
+        return matches_value(deposit_value(leaf, partition));
 
     // Split a deep clone so setup can ask which regional values the exact arc
     // geometry touches without changing the plan before parallel execution.
-    StoredExtrusionEntity clone(storage, leaf.readonly());
+    StoredExtrusionEntity clone(storage, leaf);
     std::vector<ExPolygonCollection> area_views;
     area_views.reserve(partition.areas.size());
     for (const StoredExPolygonCollection &area : partition.areas)
