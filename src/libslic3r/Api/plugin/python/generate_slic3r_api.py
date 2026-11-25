@@ -77,9 +77,9 @@ PYTHON_EXCLUDED_HEADERS = {
     "slic3r_step_gcode_thumbnail.h", "slic3r_step_gcode_firmware.h",
 }
 
-# Bridge geometry records remain available without binding detector operations.
+# Services with no dedicated Python client remain hidden.
 PYTHON_EXCLUDED_FUNCTIONS = {
-    "orchestrator_create_bridge_detector", "orchestrator_read_gcode",
+    "orchestrator_read_gcode",
     "orchestrator_encode_gcode_thumbnail", "orchestrator_gcode_thumbnail_supports_images",
 }
 PYTHON_EXCLUDED_SERVICE_CALLBACKS = {
@@ -737,7 +737,7 @@ def generate() -> str:
     )
 
     for function in functions:
-        if function.c_name in PYTHON_EXCLUDED_FUNCTIONS or function.c_name.startswith("bridge_detector_"):
+        if function.c_name in PYTHON_EXCLUDED_FUNCTIONS:
             continue
         return_expr = ctype_expr(function.return_type, class_names, callback_names, for_return=True)
         arg_exprs = [ctype_expr(arg, class_names, callback_names) for arg in function.args]
@@ -858,7 +858,7 @@ def generate_abi_catalog() -> str:
             if callback.c_name not in PYTHON_EXCLUDED_SERVICE_CALLBACKS:
                 add_symbol(symbols, callback_name(callback.c_name), name)
         for function in parse_functions(text):
-            if function.c_name not in PYTHON_EXCLUDED_FUNCTIONS and not function.c_name.startswith("bridge_detector_"):
+            if function.c_name not in PYTHON_EXCLUDED_FUNCTIONS:
                 add_symbol(functions, function.c_name, name)
 
     catalog = {

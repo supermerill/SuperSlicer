@@ -2,6 +2,8 @@
 package_version = 1.0.0.0
 slicer_version = 2.7.63.0
 [abi]
+slic3r_bridge_detector.h = 2.0
+steps/slic3r_step_bridge_detector.h = 2.0
 steps/slic3r_step_seam_placer.h = 4.0
 slic3r_plugin_types.h = @TEST_PLUGIN_TYPES_VERSION@
 slic3r_plugin_run_context.h = 2.0

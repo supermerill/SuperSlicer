@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import ctypes
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 from slic3r_abi import abi_requires_headers
 from slic3r_api_generated import (
@@ -49,6 +50,11 @@ from slic3r_config_def_views import (
     option_definition,
     option_keys,
 )
+
+if TYPE_CHECKING:
+    from slic3r_geometry_views import ExPolygon, ExPolygonCollection
+    from slic3r_run_context import PluginCall
+    from steps.bridge_detector import BridgeDetector
 
 
 def _address(handle) -> int:
@@ -131,6 +137,39 @@ class OrchestratorView:
 
     def c_handle(self) -> ctypes.c_void_p:
         return ctypes.c_void_p(self.address)
+
+    @abi_requires_headers("slic3r_orchestrator.h", "slic3r_bridge_detector.h")
+    def create_bridge_detector(
+        self, *, expolygon: ExPolygon | None = None, expolygons: ExPolygonCollection | None = None,
+        lower_slices: ExPolygonCollection | None = None, spacing: int, precision: int,
+        layer_id: int, parent: PluginCall | None = None,
+    ) -> BridgeDetector:
+        """Open a detector using this host's geometry and optional parent call."""
+        from slic3r_api_generated import BridgeDetectorCreateInput
+        from slic3r_geometry_views import ExPolygon, ExPolygonCollection
+        from slic3r_run_context import PluginCall
+        from steps.bridge_detector import BridgeDetector
+
+        for value, kind in ((expolygon, ExPolygon), (expolygons, ExPolygonCollection),
+                            (lower_slices, ExPolygonCollection)):
+            if value is not None and (not isinstance(value, kind) or value.api is not self.api or not value):
+                raise ValueError("bridge inputs must be live geometry from the same API")
+        if expolygon is None and expolygons is None:
+            raise ValueError("bridge detection needs a subject polygon or collection")
+        if parent is not None:
+            if not isinstance(parent, PluginCall) or parent._api is not self.api:
+                raise ValueError("bridge parent must be a PluginCall from the same API")
+            parent.throw_if_cancelled()
+        raw = BridgeDetectorCreateInput(_address(expolygon), _address(expolygons), _address(lower_slices),
+                                        spacing, precision, layer_id)
+        handle = self.api.host.orchestrator_create_bridge_detector(
+            self.c_handle(), None if parent is None else parent._handle, ctypes.byref(raw))
+        result = BridgeDetector(self.api, handle, parent)
+        if not result:
+            if parent is not None:
+                parent.throw_if_cancelled()
+            raise RuntimeError("the host did not create a bridge detector")
+        return result
 
     def register_activation_group(self, group_id: str, members: Iterable[str]) -> None:
         """Accumulate one solidarity declaration; strings are copied by the host."""

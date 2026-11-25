@@ -367,11 +367,13 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertEqual(catalog["headers"]["slic3r_bridge_detector.h"]["version"], [2, 0])
             self.assertEqual(catalog["headers"]["steps/slic3r_step_bridge_detector.h"]["version"], [2, 0])
             self.assertEqual(catalog["python_symbols"]["BridgeDetectorCreateInput"], ["slic3r_bridge_detector.h"])
-            self.assertNotIn("orchestrator_create_bridge_detector", catalog["c_functions"])
+            self.assertIn("slic3r_orchestrator.h", catalog["c_functions"]["orchestrator_create_bridge_detector"])
             for name in ("orchestrator_read_gcode", "orchestrator_encode_gcode_thumbnail",
                          "orchestrator_gcode_thumbnail_supports_images"):
                 self.assertNotIn(name, catalog["c_functions"])
-            self.assertFalse(any(name.startswith("bridge_detector_") for name in catalog["c_functions"]))
+            for name in ("destroy", "detect_angle", "coverage", "unsupported_edges", "get_angle",
+                         "set_max_bridge_length", "get_max_bridge_length", "set_layer_id", "get_layer_id"):
+                self.assertEqual(catalog["c_functions"]["bridge_detector_" + name], ["slic3r_bridge_detector.h"])
             self.assertEqual(catalog["headers"]["slic3r_gcode_thumbnail.h"]["version"], [3, 0])
             self.assertEqual(catalog["headers"]["steps/slic3r_step_gcode_thumbnail.h"]["version"], [2, 0])
             self.assertIn("RawGcodeThumbnailRenderer", catalog["python_symbols"])
@@ -619,8 +621,8 @@ class AbiPackagingTests(unittest.TestCase):
                         "slic3r_orchestrator.h",
                         bindings.symbols[orchestrator_symbol],
                     )
-            self.assertNotIn("BridgeDetector", bindings.symbols)
-            self.assertNotIn("create_bridge_detector", bindings.methods)
+            self.assertIn("slic3r_bridge_detector.h", bindings.symbols["BridgeDetector"])
+            self.assertIn("slic3r_bridge_detector.h", bindings.methods["create_bridge_detector"])
 
             execution_methods = {
                 "pre_perimeter_context": "steps/slic3r_step_pre_perimeter.h",
@@ -1254,6 +1256,36 @@ class AbiPackagingTests(unittest.TestCase):
             requirements = manifest.read_ini_abi(output)
             self.assertEqual(requirements["steps/slic3r_step_seam_placer.h"], (4, 0))
             self.assertEqual(requirements["slic3r_plugin_call_context.h"], (1, 0))
+
+    def test_bridge_provider_and_client_generate_distinct_requirements(self):
+        """Require the provider table only in packages that publish it."""
+        runtime = ROOT / "src/libslic3r/Api/plugin/python"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _catalog, catalog = self._write_catalog(root)
+            entry = root / "plugin.py"
+            output = root / "abi.ini"
+            cases = (
+                ("from steps.bridge_detector import BridgeDetectorPlugin\n"
+                 "class Provider(BridgeDetectorPlugin): pass\n", True),
+                ("from slic3r_orchestrator_views import OrchestratorView\n"
+                 "def open_detector(api, subject):\n"
+                 "    return OrchestratorView(api).create_bridge_detector("
+                 "expolygon=subject, spacing=400, precision=25, layer_id=6)\n", False),
+            )
+            for source, provider in cases:
+                with self.subTest(provider=provider):
+                    entry.write_text(source, encoding="utf-8")
+                    subprocess.run([sys.executable, str(runtime / "generate_python_plugin_abi.py"),
+                                    "--entry", str(entry), "--source-root", str(root), "--runtime-root", str(runtime),
+                                    "--catalog", str(catalog), "--output", str(output)], check=True, capture_output=True)
+                    requirements = manifest.read_ini_abi(output)
+                    self.assertEqual(requirements["slic3r_bridge_detector.h"], (2, 0))
+                    if provider:
+                        self.assertEqual(requirements["steps/slic3r_step_bridge_detector.h"], (2, 0))
+                    else:
+                        self.assertNotIn("steps/slic3r_step_bridge_detector.h", requirements)
+                        self.assertGreaterEqual(requirements["slic3r_orchestrator.h"], (5, 0))
 
     def test_repository_python_plugins_generate_targeted_manifests(self):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"

@@ -119,10 +119,11 @@ class OrchestratorBridgeHost:
     def orchestrator_register_activation_group(self, _orchestrator, _name, _members):
         return 1
 
-    def orchestrator_create_bridge_detector(self, orchestrator, create_input):
+    def orchestrator_create_bridge_detector(self, orchestrator, parent, create_input):
         value = create_input._obj
         self.bridge_input = (
             address(orchestrator),
+            address(parent),
             address(value.expolygon),
             address(value.expolygons),
             address(value.lower_slices),
@@ -130,19 +131,21 @@ class OrchestratorBridgeHost:
             int(value.precision),
             int(value.layer_id),
         )
-        return self.bridge_instance_type(
-            ctypes.c_void_p(701), ctypes.c_void_p(702)
-        )
+        return self.generated.BridgeDetectorInstance(ctypes.c_void_p(701))
 
     def bridge_detector_destroy(self, detector):
         value = detector._obj
-        if value.ctx and value.vt:
+        if value.ctx:
             self.bridge_destroy_count += 1
         value.ctx = None
-        value.vt = None
 
     def bridge_detector_detect_angle(self, detector, angle):
         return int(bool(detector._obj.ctx) and float(angle) >= -1.0)
+
+    def plugin_call_is_cancelled(self, parent):
+        """Accept the borrowed test parent without stopping it."""
+        assert address(parent) == 901
+        return False
 
     def bridge_detector_coverage(self, _detector, _angle, output):
         self.coverage_output = address(output)
@@ -196,9 +199,9 @@ class PythonOrchestratorBridgeViewTests(unittest.TestCase):
         cls.orchestrator_views = importlib.import_module(
             "slic3r_orchestrator_views"
         )
-        cls.bridge_views = importlib.import_module("bridge_detector_v1_fixture")
         cls.geometry = importlib.import_module("slic3r_geometry_views")
         cls.datatree = importlib.import_module("slic3r_datatree_views")
+        cls.context = importlib.import_module("slic3r_run_context")
 
     @classmethod
     def tearDownClass(cls):
@@ -207,7 +210,6 @@ class PythonOrchestratorBridgeViewTests(unittest.TestCase):
 
     def make_api(self, orchestrator=10):
         host = OrchestratorBridgeHost(self.generated)
-        host.bridge_instance_type = self.bridge_views.BridgeDetectorInstance
         api = types.SimpleNamespace(
             host=host, orchestrator=ctypes.c_void_p(orchestrator)
         )
@@ -385,16 +387,18 @@ class PythonOrchestratorBridgeViewTests(unittest.TestCase):
         api, host = self.make_api()
         subject = self.geometry.ExPolygon(api, 201)
         lower = self.geometry.ExPolygonCollection(api, 202)
+        parent = self.context.PluginCall(api, 901)
 
-        with self.bridge_views.create_bridge_detector(api, api.orchestrator,
+        with self.orchestrator_views.OrchestratorView(api).create_bridge_detector(
             expolygon=subject,
             lower_slices=lower,
             spacing=400,
             precision=25,
             layer_id=6,
+            parent=parent,
         ) as detector:
             self.assertTrue(detector)
-            self.assertEqual(host.bridge_input, (10, 201, 0, 202, 400, 25, 6))
+            self.assertEqual(host.bridge_input, (10, 901, 201, 0, 202, 400, 25, 6))
             self.assertTrue(detector.detect_angle())
             self.assertEqual(detector.angle(), 0.75)
             detector.set_max_bridge_length(3200)
@@ -428,33 +432,39 @@ class PythonOrchestratorBridgeViewTests(unittest.TestCase):
 
         self.assertFalse(detector)
         self.assertEqual(host.bridge_destroy_count, 1)
-        detector.reset()
+        detector.close()
         self.assertEqual(host.bridge_destroy_count, 1)
 
     def test_bridge_creation_rejects_missing_or_foreign_geometry(self):
         api, _host = self.make_api()
         with self.assertRaises(ValueError):
-            self.bridge_views.create_bridge_detector(api, api.orchestrator,
+            self.orchestrator_views.OrchestratorView(api).create_bridge_detector(
                 spacing=1, precision=1, layer_id=0
             )
 
         foreign_api, _foreign_host = self.make_api(11)
         foreign_subject = self.geometry.ExPolygon(foreign_api, 201)
         with self.assertRaises(ValueError):
-            self.bridge_views.create_bridge_detector(api, api.orchestrator,
+            self.orchestrator_views.OrchestratorView(api).create_bridge_detector(
                 expolygon=foreign_subject,
                 spacing=1,
                 precision=1,
                 layer_id=0,
             )
 
-    def test_native_bridge_operations_are_not_bound(self):
-        """Keep input geometry records without exposing the native service."""
-        self.assertFalse(hasattr(self.orchestrator_views.OrchestratorView, "create_bridge_detector"))
+    def test_native_bridge_operations_are_bound_without_a_provider_table(self):
+        """Expose the native detector client but leave publication to the loader."""
+        self.assertTrue(hasattr(self.orchestrator_views.OrchestratorView, "create_bridge_detector"))
         self.assertTrue(hasattr(self.generated, "BridgeDetectorCreateInput"))
         signatures = {name for name, _result, _args in self.generated.C_FUNCTION_SIGNATURES}
-        self.assertNotIn("orchestrator_create_bridge_detector", signatures)
-        self.assertFalse(any(name.startswith("bridge_detector_") for name in signatures))
+        self.assertIn("orchestrator_create_bridge_detector", signatures)
+        self.assertEqual({name for name in signatures if name.startswith("bridge_detector_")}, {
+            "bridge_detector_destroy", "bridge_detector_detect_angle", "bridge_detector_coverage",
+            "bridge_detector_unsupported_edges", "bridge_detector_get_angle",
+            "bridge_detector_set_max_bridge_length", "bridge_detector_get_max_bridge_length",
+            "bridge_detector_set_layer_id", "bridge_detector_get_layer_id",
+        })
+        self.assertFalse(hasattr(self.generated, "RawBridgeDetectorInterface"))
 
 
 if __name__ == "__main__":

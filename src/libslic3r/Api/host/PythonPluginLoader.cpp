@@ -33,6 +33,8 @@
    optional per-Print state until the host finishes joined generation;
    recipe modifiers borrow one writable set of parameters. Seam placement owns
    a session reference from create until destroy after all workers join.
+   A bridge detector similarly owns one session, with serial queries on that
+   session and no serialization between different detectors.
    Each callback attaches
    its thread to Python without holding a provider or registry mutex.
    send_python_log() uses orchestrator_send_log() after resolving application
@@ -57,10 +59,12 @@
      pattern_prepare_bridge / pattern_generate_bridge / pattern_finish_bridge / recipe_modify_bridge
        PyObject_CallMethod (lend each record and keep state under the interpreter lock)
        infill_callback_status (copy the Boolean result or report an adapter failure)
-     seam create and destroy callbacks
+     seam / bridge create and destroy callbacks
        create_service_session / destroy_service_session (transfer or drop one owned reference under the GIL)
      seam_priority_bridge / seam_place_bridge
-       PyObject_CallMethod (lend loop inputs and copy priority or position) */
+       PyObject_CallMethod (lend loop inputs and copy priority or position)
+     bridge query and destruction callbacks
+       bridge_query (lend outputs and copy the scalar query result) */
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -99,6 +103,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -112,6 +117,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_bridge_detector.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 
@@ -882,6 +888,7 @@ private:
     {
         switch (step) {
         case SEAM_PLACER: return has_python_base(plugin, "steps.seam_placer", "SeamPlacerPlugin");
+        case BRIDGE_DETECTOR: return has_python_base(plugin, "steps.bridge_detector", "BridgeDetectorPlugin");
         default: return false;
         }
     }
@@ -907,12 +914,13 @@ private:
             return nullptr;
         if (plugin.m_step == SEAM_PLACER && name == SLIC3R_SEAM_PLACER_INTERFACE_ID)
             return &plugin.m_seam.header;
+        if (plugin.m_step == BRIDGE_DETECTOR && name == SLIC3R_BRIDGE_DETECTOR_INTERFACE_ID)
+            return &plugin.m_bridge.header;
         return nullptr;
     }
 
     // Diagnose a bridge failure through the borrowed call, and clear any pending Python exception.
-    // Each open seam session owns one Python reference. The registered provider
-    // outlives the session, and the host joins all placements before destruction.
+    // Each open service session owns one Python reference. The registered provider outlives the session.
     struct ServiceSession {
         const PythonPlugin &provider;
         PyObject *state = nullptr;
@@ -1016,6 +1024,86 @@ private:
     // Run Python cleanup with the borrowed call, then release the session reference even after failure.
     static void seam_destroy_bridge(const plugin_call_context *call, void *state) noexcept
     { destroy_service_session(call, state, "_slic3r_seam_destroy", "OKO"); }
+
+    // Lend the input geometry during creation. Transfer one state reference only on success.
+    static void *bridge_create(void *ctx, const plugin_call_context *call, const bridge_detector_create_input *inputs) noexcept
+    {
+        return create_service_session(ctx, call, "Could not allocate a Python bridge detector session.",
+            "_slic3r_bridge_create", "OKK",
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(inputs)));
+    }
+
+    // Lend a detector operation and its arguments. Copy its scalar result or return the ABI fallback on failure.
+    template<class Result, class... Args>
+    static Result bridge_query(const plugin_call_context *call, void *state, Result fallback,
+                               const char *operation, const char *format, Args... args) noexcept
+    {
+        const ServiceSession &owner = *static_cast<const ServiceSession *>(state);
+        const PythonPlugin &plugin = owner.provider;
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_bridge_query", format, plugin.m_service_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)), owner.state, operation, args...);
+        Result value = fallback;
+        if (result != nullptr && result != Py_None) {
+            if constexpr (std::is_same_v<Result, double>) {
+                value = PyFloat_AsDouble(result);
+            } else {
+                const long long integer = PyLong_AsLongLong(result);
+                if (!PyErr_Occurred() && (integer < static_cast<long long>(std::numeric_limits<Result>::min()) ||
+                    integer > static_cast<long long>(std::numeric_limits<Result>::max())))
+                    PyErr_SetString(PyExc_OverflowError, "Bridge query result is outside its C range");
+                if (!PyErr_Occurred())
+                    value = static_cast<Result>(integer);
+            }
+        }
+        if (result == nullptr || PyErr_Occurred()) {
+            plugin.report_pipeline_error(call);
+            value = fallback;
+        }
+        Py_XDECREF(result);
+        return value;
+    }
+
+    // Run cleanup even on a stopped call, then drop the instance's state reference under the GIL.
+    static void bridge_destroy(const plugin_call_context *call, void *state) noexcept
+    {
+        const std::unique_ptr<ServiceSession> owner(static_cast<ServiceSession *>(state));
+        bridge_query(call, state, 0, "destroy", "OKOs");
+        PipelineGil gil;
+        Py_DECREF(owner->state);
+    }
+
+    // Query a direction; return zero if detection found none or this call failed.
+    static int32_t bridge_detect(const plugin_call_context *call, void *state, double angle) noexcept
+    { return bridge_query(call, state, int32_t{0}, "detect_angle", "OKOsd", angle); }
+
+    // Lend the output polygons and return their new count.
+    static uint32_t bridge_coverage(const plugin_call_context *call, void *state, double angle, polygon_collection_handle *out) noexcept
+    { return bridge_query(call, state, uint32_t{0}, "coverage", "OKOsdK", angle, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(out))); }
+
+    // Lend the output polylines and return their new count.
+    static uint32_t bridge_edges(const plugin_call_context *call, void *state, double angle, polyline_collection_handle *out) noexcept
+    { return bridge_query(call, state, uint32_t{0}, "unsupported_edges", "OKOsdK", angle, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(out))); }
+
+    // Copy the current direction, or minus one when unavailable.
+    static double bridge_angle(const plugin_call_context *call, void *state) noexcept
+    { return bridge_query(call, state, -1., "get_angle", "OKOs"); }
+
+    // Apply the supplied length to this session's subsequent queries.
+    static void bridge_set_length(const plugin_call_context *call, void *state, double length) noexcept
+    { bridge_query(call, state, 0, "set_max_bridge_length", "OKOsd", length); }
+
+    // Copy the current maximum length, or minus one when unavailable.
+    static double bridge_length(const plugin_call_context *call, void *state) noexcept
+    { return bridge_query(call, state, -1., "get_max_bridge_length", "OKOs"); }
+
+    // Apply the supplied layer identifier to this session.
+    static void bridge_set_layer(const plugin_call_context *call, void *state, int32_t layer_id) noexcept
+    { bridge_query(call, state, 0, "set_layer_id", "OKOsi", static_cast<int>(layer_id)); }
+
+    // Copy the current layer identifier, or minus one when unavailable.
+    static int32_t bridge_layer(const plugin_call_context *call, void *state) noexcept
+    { return bridge_query(call, state, int32_t{-1}, "get_layer_id", "OKOs"); }
 
     void report_pipeline_error(const plugin_call_context *call) const noexcept
     {
@@ -1445,6 +1533,14 @@ private:
          SLIC3R_PLUGIN_API_STEP_SEAM_PLACER_MINOR, this},
         &PythonPlugin::seam_create_bridge, &PythonPlugin::seam_destroy_bridge,
         &PythonPlugin::seam_priority_bridge, &PythonPlugin::seam_place_bridge
+    };
+    const raw_bridge_detector_interface m_bridge = {
+        {sizeof(raw_bridge_detector_interface), SLIC3R_PLUGIN_API_STEP_BRIDGE_DETECTOR_MAJOR,
+         SLIC3R_PLUGIN_API_STEP_BRIDGE_DETECTOR_MINOR, this},
+        &PythonPlugin::bridge_create, &PythonPlugin::bridge_destroy, &PythonPlugin::bridge_detect,
+        &PythonPlugin::bridge_coverage, &PythonPlugin::bridge_edges, &PythonPlugin::bridge_angle,
+        &PythonPlugin::bridge_set_length, &PythonPlugin::bridge_length,
+        &PythonPlugin::bridge_set_layer, &PythonPlugin::bridge_layer
     };
 };
 
