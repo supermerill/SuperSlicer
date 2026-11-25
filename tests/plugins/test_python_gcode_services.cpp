@@ -1,0 +1,439 @@
+#include <catch2/catch.hpp>
+
+#include <cstring>
+#include <string>
+#include <thread>
+
+#include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/host/GCodeReaderService.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_firmware.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
+#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/Printing/PrintingPlan.hpp"
+#include "gcode_test_helpers.hpp"
+#include "plugin_test_helpers.hpp"
+#include "test_data.hpp"
+
+/*
+Drive the installed Python firmware and Reader through their native tables.
+The firmware opens two reads through the host. A separate worker returns a
+borrowed firmware result, which the test reads only after joining the thread.
+
+  Firmware and Reader test
+    bind explicitly activated providers and create an export session
+    begin_print -> Python read_gcode -> host -> Python Reader -> client result
+    write_event/end_print -> join worker -> inspect retained text or error
+    destroy -> drop the Python session and its last result
+  Export test
+    export_gcode -> select firmware -> native writer -> publish Reader path
+    GCodeReaderService::read -> installed Reader consumes that file
+*/
+
+namespace {
+
+class MalformedCompletionReader final : public slic3r_api::PluginBase
+{
+public:
+    // Bind this deliberately incomplete Reader to the host used by the consumer.
+    explicit MalformedCompletionReader(orchestrator_handle *host) : PluginBase(host) {}
+
+private:
+    // Return the identity used by the installed Python consumer.
+    const char *id_impl() const noexcept override { return "test.reader.malformed_completion"; }
+
+    // Register as a Reader so the dedicated native call can dispatch it.
+    slicing_step_t step_impl() const noexcept override { return GCODE_READER; }
+
+    // This Reader uses only its typed table and needs no other plugin.
+    const char *const *dependencies_impl() const noexcept override
+    {
+        static const char *const dependencies[]{nullptr};
+        return dependencies;
+    }
+
+    // Use neutral priority because the consumer selects this Reader by name.
+    int32_t priority_impl() const noexcept override { return 0; }
+
+    // No legacy work is needed; the host calls the typed table directly.
+    void run_impl(const plugin_run_context *) const override {}
+
+    // Lend the typed table with one intentionally broken completion callback.
+    plugin_get_interface_fn get_interface_impl() const noexcept override
+    {
+        return [](void *, const char *id) -> const raw_interface_header * {
+            static const raw_gcode_reader_interface table{
+                {sizeof(table), SLIC3R_PLUGIN_API_STEP_GCODE_READER_MAJOR,
+                 SLIC3R_PLUGIN_API_STEP_GCODE_READER_MINOR, nullptr},
+                &MalformedCompletionReader::read, &MalformedCompletionReader::probe,
+            };
+            return std::strcmp(id, SLIC3R_GCODE_READER_INTERFACE_ID) == 0 ? &table.header : nullptr;
+        };
+    }
+
+    // Read to EOF, then emit either no final state or two final states. Borrow all data until return.
+    static int32_t read(void *, const plugin_call_context *, const run_ctx_gcode_reader *input)
+    {
+        raw_gcode_reader_result result{};
+        raw_gcode_reader_chunk chunk{};
+        do {
+            input->get_next_chunk(input->callback_context, &chunk, &result);
+            if (result.status != RAW_GCODE_READER_STATUS_SUCCESS)
+                return 0;
+        } while (chunk.byte_count != 0);
+        if (input->initial_state->items[0].value == 41) {
+            input->emit_final_state(input->callback_context, input->initial_state, &result);
+            input->emit_final_state(input->callback_context, input->initial_state, &result);
+        }
+        return 1;
+    }
+
+    // Publish a neutral score when discovery visits this witness.
+    static int32_t probe(void *, const plugin_call_context *, const run_ctx_gcode_reader *input)
+    {
+        raw_gcode_reader_result result{};
+        input->emit_probe(input->callback_context, 0, &result);
+        return result.status == RAW_GCODE_READER_STATUS_SUCCESS;
+    }
+};
+
+} // namespace
+
+TEST_CASE("Packaged Python firmware lends results and reads with its own call",
+          "[plugins][python][gcode][firmware][reader]")
+{
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    const std::string firmware_id = "python.test.gcode_firmware";
+    const std::string reader_id = "python.test.gcode_reader";
+    Plugin *provider = host.get_plugin(firmware_id);
+    Plugin *reader = host.get_plugin(reader_id);
+    REQUIRE(provider != nullptr);
+    REQUIRE(reader != nullptr);
+    static MalformedCompletionReader malformed(reinterpret_cast<orchestrator_handle *>(&host));
+    if (host.get_plugin("test.reader.malformed_completion") == nullptr)
+        REQUIRE(host.register_plugin(malformed.c_instance()));
+    Plugin *malformed_provider = host.get_plugin("test.reader.malformed_completion");
+    REQUIRE(malformed_provider != nullptr);
+    struct Deactivate {
+        Orchestrator &host;
+        Plugin *firmware, *reader, *malformed;
+        // Deactivate both witnesses after destroying the session.
+        ~Deactivate()
+        {
+            host.set_plugin_active(firmware, false);
+            host.set_plugin_active(reader, false);
+            host.set_plugin_active(malformed, false);
+        }
+    } deactivate{host, provider, reader, malformed_provider};
+    REQUIRE(host.set_plugin_active(provider, true));
+    REQUIRE(host.set_plugin_active(reader, true));
+    REQUIRE(host.set_plugin_active(malformed_provider, true));
+    REQUIRE(provider->gcode_firmware_interface() != nullptr);
+    REQUIRE(reader->gcode_reader_interface() != nullptr);
+    CHECK_FALSE(provider->has_legacy_lifecycle());
+    CHECK_FALSE(reader->has_legacy_lifecycle());
+    Print print;
+    Model model;
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"skirts", "0"}, {"gcode_firmware_plugin", "gcode.firmware.marlin2"}});
+    Test::init_print({make_cube(8., 8., 1.)}, print, model, config);
+    print.process();
+    const auto path = Test::GCode::temporary_gcode_path();
+    REQUIRE_NOTHROW(host.export_gcode(print, path.string(), nullptr));
+    Test::GCode::remove_output_pair(path);
+    const Printing::PrintingPlan *plan = print.printing_plan();
+    REQUIRE(plan != nullptr);
+    REQUIRE_FALSE(plan->groups.empty());
+    const auto &group = plan->groups.front();
+    REQUIRE_FALSE(group.layers.empty());
+    const auto &layer = group.layers.front();
+    REQUIRE_FALSE(layer.tool_groups.empty());
+    const auto &tools = layer.tool_groups.front();
+    REQUIRE_FALSE(tools.extrusions.empty());
+    const auto &item = tools.extrusions.front();
+    REQUIRE(item.root != nullptr);
+    const auto *event = reinterpret_cast<const extrusion_entity_handle *>(item.root.get());
+    host.consume_plugin_messages();
+    Orchestrator::RunContext run;
+    ServiceBinding<raw_gcode_reader_interface, &Plugin::gcode_reader_interface>
+        probe_binding(host, *reader, nullptr, run, ServiceFailurePolicy::Local);
+    struct Prefix {
+        unsigned pulls = 0, emissions = 0;
+        uint32_t confidence = 101;
+    } prefix;
+    run_ctx_gcode_reader probe{};
+    probe.operation = RAW_GCODE_READER_OPERATION_PROBE;
+    probe.callback_context = &prefix;
+    probe.get_next_chunk = [](void *opaque, raw_gcode_reader_chunk *chunk, raw_gcode_reader_result *result) {
+        auto &input = *static_cast<Prefix *>(opaque);
+        const unsigned index = input.pulls++;
+        *chunk = index == 0 ? raw_gcode_reader_chunk{"G1 ", 3} :
+            index == 1 ? raw_gcode_reader_chunk{"\0X4\n", 4} : raw_gcode_reader_chunk{};
+        result->status = RAW_GCODE_READER_STATUS_SUCCESS;
+    };
+    probe.emit_probe = [](void *opaque, uint32_t score, raw_gcode_reader_result *result) {
+        auto &input = *static_cast<Prefix *>(opaque);
+        ++input.emissions;
+        input.confidence = score;
+        result->status = RAW_GCODE_READER_STATUS_SUCCESS;
+    };
+    const auto &reader_table = probe_binding.table();
+    REQUIRE(reader_table.probe(reader_table.header.ctx, probe_binding.execution().handle(), &probe) == 1);
+    CHECK(prefix.pulls == 3);
+    CHECK(prefix.emissions == 1);
+    CHECK(prefix.confidence == 0);
+    const auto prefix_messages = host.consume_plugin_messages();
+    REQUIRE(prefix_messages.size() == 1);
+    CHECK(prefix_messages[0].message == "Reader probe copied the exact prefix chunks");
+    GCodeReaderService discovery(host, nullptr);
+    for (const char *input : {";probe-bool\n", ";probe-negative\n", ";probe-overflow\n"}) {
+        CAPTURE(input);
+        host.consume_plugin_messages();
+        CHECK(discovery.detect(input) == DEFAULT_GCODE_READER_PLUGIN_ID);
+        const auto messages = host.consume_plugin_messages();
+        REQUIRE(messages.size() == 1);
+        CHECK(messages[0].plugin_id == reader_id);
+        CHECK(messages[0].message.find("probe confidence must be an integer") != std::string::npos);
+    }
+    ServiceBinding<raw_gcode_firmware_interface, &Plugin::gcode_firmware_interface>
+        binding(host, *provider, &print, run, ServiceFailurePolicy::Local);
+    const auto &table = binding.table();
+    const auto *call = binding.execution().handle();
+    const auto *print_handle_ = reinterpret_cast<const print_handle *>(&print);
+    void *state = table.create(table.header.ctx, call, print_handle_, nullptr);
+    REQUIRE(state != nullptr);
+    struct Release {
+        const raw_gcode_firmware_vtable &ops;
+        const plugin_call_context *call;
+        void *state;
+        // Release an owned firmware session if the witness stops early.
+        ~Release() { if (state != nullptr) ops.destroy(call, state); }
+    } release{table.operations, call, state};
+    const auto &ops = table.operations;
+    raw_gcode_firmware_result result{sizeof(result)};
+    const auto check_text = [&](const std::string &expected) {
+        REQUIRE(result.status == RAW_GCODE_FIRMWARE_STATUS_SUCCESS);
+        CHECK(result.error_message == nullptr);
+        REQUIRE(result.text_size == expected.size());
+        if (!expected.empty()) {
+            REQUIRE(result.text != nullptr);
+            CHECK(std::string(result.text, result.text_size) == expected);
+        }
+    };
+    host.consume_plugin_messages();
+    ops.reader_plugin_id(call, state, &result);
+    check_text(reader_id);
+    ops.begin_print(call, state, print_handle_,
+        reinterpret_cast<const printing_plan_handle *>(plan), &result);
+    check_text("print\n");
+    const auto start_messages = host.consume_plugin_messages();
+    REQUIRE(start_messages.size() == 1);
+    CHECK(start_messages[0].message == "Python client checked both malformed native finals");
+    ops.begin_group(call, state, reinterpret_cast<const printing_group_handle *>(&group), &result);
+    check_text("group\n");
+    ops.begin_layer(call, state, reinterpret_cast<const printing_layer_group_handle *>(&layer), &result);
+    check_text("layer\n");
+    ops.begin_tool_group(call, state, reinterpret_cast<const printing_tool_group_handle *>(&tools), &result);
+    check_text("tool\n");
+    ops.write_extrusion(call, state, reinterpret_cast<const printing_extrusion_handle *>(&item), &result);
+    check_text(std::string("A\0B", 3));
+    ops.write_event(call, state, event, &result);
+    check_text("event\n");
+    ops.end_tool_group(call, state, &result);
+    check_text("end tool\n");
+    ops.end_layer(call, state, &result);
+    check_text("end layer\n");
+    ops.end_group(call, state, &result);
+    check_text("end group\n");
+    ops.end_print(call, state, &result);
+    check_text("end print\n");
+    std::thread error([&] {
+        ops.write_event(call, state, event, &result);
+    });
+    error.join();
+    CHECK(result.status == RAW_GCODE_FIRMWARE_STATUS_ERROR);
+    CHECK(result.text == nullptr);
+    CHECK(result.text_size == 0);
+    REQUIRE(result.error_message != nullptr);
+    CHECK(std::string(result.error_message) == "event failed");
+    ops.end_print(call, state, &result);
+    check_text("end print\n");
+    ops.write_event(call, state, event, &result);
+    REQUIRE(result.status == RAW_GCODE_FIRMWARE_STATUS_ERROR);
+    REQUIRE(result.error_message != nullptr);
+    CHECK(std::string(result.error_message).find("must return str") != std::string::npos);
+    std::thread failed_text([&] {
+        ops.write_event(call, state, event, &result);
+    });
+    failed_text.join();
+    REQUIRE(result.status == RAW_GCODE_FIRMWARE_STATUS_ERROR);
+    REQUIRE(result.error_message != nullptr);
+    CHECK(std::string(result.error_message) == "native firmware failure");
+    CHECK(std::strlen(result.error_message) == sizeof("native firmware failure") - 1);
+    ops.write_event(call, state, event, &result);
+    check_text("event\n");
+    ops.end_tool_group(call, state, &result);
+    check_text("");
+    ops.end_layer(call, state, &result);
+    check_text("end layer\n");
+    ops.end_group(call, state, &result);
+    check_text("end group\n");
+    std::thread text([&] { ops.end_print(call, state, &result); });
+    text.join();
+    check_text(std::string("native\0text", 11));
+    ops.destroy(call, state);
+    release.state = nullptr;
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 2);
+    CHECK(messages.front().plugin_id == firmware_id);
+    CHECK(messages.front().message == "Python firmware destroyed");
+    CHECK(messages.back().plugin_id == firmware_id);
+    CHECK(messages.back().message == "Python firmware state released");
+}
+
+TEST_CASE("Installed Reader rejects bad results and makes its first callback failure terminal",
+          "[plugins][python][gcode][reader]")
+{
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *provider = host.get_plugin("python.test.gcode_reader");
+    REQUIRE(provider != nullptr);
+    struct Deactivate {
+        Orchestrator &host;
+        Plugin *provider;
+        // Leave the Reader inactive after the witness.
+        ~Deactivate() { host.set_plugin_active(provider, false); }
+    } deactivate{host, provider};
+    REQUIRE(host.set_plugin_active(provider, true));
+    const auto *handle = reinterpret_cast<const orchestrator_plugin_handle *>(provider);
+    auto *orchestrator = reinterpret_cast<orchestrator_handle *>(&host);
+    for (unsigned mode : {30u, 31u, 32u, 33u, 34u, 35u, 36u, 37u, 38u}) {
+        CAPTURE(mode);
+        Print print;
+        Orchestrator::RunContext run;
+        PluginExecution parent(host, *provider, print, GCODE_READER, run);
+        struct Callbacks {
+            unsigned reads = 0, events = 0, finals = 0;
+            bool source_error, cancel;
+            Orchestrator::RunContext &run;
+        } callbacks{0, 0, 0, mode == 33 || mode == 36, mode == 36, run};
+        const raw_gcode_reader_event_item item{RAW_GCODE_READER_ITEM_LINE_NUMBER, 0,
+            double(mode == 36 ? 33 : mode)};
+        const raw_gcode_reader_state initial{&item, 1};
+        run_ctx_gcode_reader input{};
+        input.operation = RAW_GCODE_READER_OPERATION_READ;
+        input.print = reinterpret_cast<const print_handle *>(&print);
+        input.initial_state = &initial;
+        input.callback_context = &callbacks;
+        input.get_next_chunk = [](void *opaque, raw_gcode_reader_chunk *chunk, raw_gcode_reader_result *out) {
+            auto &observations = *static_cast<Callbacks *>(opaque);
+            ++observations.reads;
+            *chunk = {};
+            if (observations.cancel)
+                observations.run.request_plugin_cancel();
+            if (observations.source_error) {
+                out->status = RAW_GCODE_READER_STATUS_ERROR;
+                out->error_message = "reader source failed first";
+            } else {
+                out->status = RAW_GCODE_READER_STATUS_SUCCESS;
+            }
+        };
+        input.emit_event = [](void *opaque, const raw_gcode_reader_event *, raw_gcode_reader_result *out) {
+            ++static_cast<Callbacks *>(opaque)->events;
+            out->status = RAW_GCODE_READER_STATUS_SUCCESS;
+        };
+        input.emit_final_state = [](void *opaque, const raw_gcode_reader_state *, raw_gcode_reader_result *out) {
+            ++static_cast<Callbacks *>(opaque)->finals;
+            out->status = RAW_GCODE_READER_STATUS_SUCCESS;
+        };
+        const auto status = orchestrator_read_gcode(orchestrator, handle, parent.handle(), &input);
+        CHECK(status == (mode == 36 ? RAW_PLUGIN_EXECUTION_CANCELLED : RAW_PLUGIN_EXECUTION_PLUGIN_ERROR));
+        CHECK(callbacks.reads == ((mode == 32 || mode == 33 || mode == 35 || mode == 36) ? 1 : 0));
+        CHECK(callbacks.events == 0);
+        CHECK(callbacks.finals == 0);
+        const auto messages = host.consume_plugin_messages();
+        if (mode == 36) {
+            CHECK(messages.empty());
+        } else {
+            REQUIRE(messages.size() == 1);
+            CHECK(messages.front().plugin_id == provider->get_id());
+            const char *expected = mode == 30 ? "before end-of-stream" : mode == 31 ? "nonzero target" :
+                mode == 32 ? "must return a GCodeReaderState" : mode == 33 ? "reader source failed first" :
+                mode == 34 ? "diagnostic" : mode == 35 ? "boolean" : "integer item";
+            CHECK(messages.front().message.find(expected) != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("Native writer exports with Python firmware and selects its Python Reader",
+          "[plugins][python][gcode][firmware][reader]")
+{
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    const std::string firmware_id = "python.test.gcode_firmware";
+    const std::string reader_id = "python.test.gcode_reader";
+    const std::string observer = "python.test.legacy_firmware_loan";
+    struct Restore {
+        const std::string &observer;
+        Orchestrator &host;
+        const std::string &firmware;
+        const std::string &reader;
+        std::vector<Plugin *> previous;
+        // Restore the native selection after the export observer finishes.
+        ~Restore()
+        {
+            host.set_plugin_active(observer, false);
+            host.set_plugin_active(firmware, false);
+            host.set_plugin_active(reader, false);
+            for (Plugin *plugin : previous)
+                host.set_plugin_active(plugin, true);
+        }
+    } restore{observer, host, firmware_id, reader_id, host.get_active_plugins_for_step(GCODE_FIRMWARE)};
+    for (Plugin *plugin : restore.previous)
+        REQUIRE(host.set_plugin_active(plugin, false));
+    REQUIRE(host.set_plugin_active(firmware_id, true));
+    REQUIRE(host.set_plugin_active(reader_id, true));
+    REQUIRE(host.get_active_plugins_for_step(GCODE_FIRMWARE) == std::vector<Plugin *>{host.get_plugin(firmware_id)});
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"skirts", "0"}, {"gcode_exporter_plugin", "gcode.exporter.simple"}});
+    Print print;
+    Model model;
+    Test::init_print({make_cube(8., 8., 1.)}, print, model, config);
+    REQUIRE(host.set_plugin_active(observer, true));
+    REQUIRE(host.get_plugin(observer)->has_legacy_lifecycle());
+    print.process();
+    host.consume_plugin_messages();
+    const auto output = Test::GCode::temporary_gcode_path();
+    REQUIRE_NOTHROW(host.export_gcode(print, output.string(), nullptr));
+    CHECK(print.gcode_reader_plugin_id() == reader_id);
+    REQUIRE_FALSE(print.gcode_reader_source_path().empty());
+    const auto gcode = Test::GCode::read_text_file(print.gcode_reader_source_path());
+    REQUIRE(gcode.find("; Python firmware export") != std::string::npos);
+    CHECK(gcode.find("G1 X7 Y9 F600") != std::string::npos);
+    CHECK(gcode.find("G1 X8 Y8 F600") != std::string::npos);
+    GCodeReaderService service(host, &print);
+    const auto initial = service.initial_state(reader_id);
+    REQUIRE_NOTHROW(service.read(reader_id, initial.state(), gcode));
+    Test::GCode::remove_output_pair(output);
+    unsigned readbacks = 0, destructions = 0, loans = 0;
+    for (const auto &message : host.consume_plugin_messages()) {
+        if (message.plugin_id == observer &&
+            message.message == "legacy writer borrowed the installed firmware")
+            ++loans;
+        if (message.plugin_id == reader_id && message.message == "Python Reader consumed the native writer output")
+            ++readbacks;
+        if (message.plugin_id == firmware_id && message.message == "Python firmware destroyed")
+            ++destructions;
+    }
+    CHECK(loans == 1);
+    CHECK(readbacks == 1);
+    CHECK(destructions == 1);
+}

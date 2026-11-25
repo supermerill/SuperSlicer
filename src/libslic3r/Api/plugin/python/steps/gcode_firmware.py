@@ -3,216 +3,227 @@
 #/|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 #/|/
 
-"""Borrow script data views without opening or calling a firmware provider.
+"""Supply firmware text for one host-owned export session.
 
-Prepare a script with the host processor, edit the prepared configuration
-without changing option types or sizes, then process text. Another prepare
-invalidates all previously prepared views of that processor. Results are copied
-before the host can reuse their buffer.
+Return a GCodeFirmwarePlugin from register_plugin. Create a Session from the
+borrowed Print and optional script processor, then produce text in plan
+order. Each callback borrows its views and is called sequentially on the
+session. The host destroys the session after the writer returns. The loader
+owns the encoded result until the next call or destruction.
+
+Writers use the GCodeFirmwareView lent in their execution payload. This
+view calls the borrowed instance with the firmware's own context and
+copies each length-delimited answer before going back to the host.
 """
 
 import ctypes
-import threading
-import weakref
 
+import slic3r_api_generated as raw
 from slic3r_abi import abi_requires_headers
-from slic3r_api_generated import (
-    EXTRUDER_ID_UNKNOWN, GCODE_SCRIPT_TYPE_INVALID, RAW_GCODE_SCRIPT_STATUS_SUCCESS,
-    RawGcodeScriptProcessor, RawGcodeScriptResult, SLIC3R_CONFIG_OPTION_BOOL,
-    SLIC3R_CONFIG_OPTION_FLOAT, SLIC3R_CONFIG_OPTION_FLOATS, SLIC3R_CONFIG_OPTION_INT,
-    SLIC3R_CONFIG_OPTION_INTS, SLIC3R_CONFIG_OPTION_STRING,
+from slic3r_api import PluginBase
+from slic3r_api_generated import GCODE_FIRMWARE
+from slic3r_datatree_views import Print
+from slic3r_extrusion_views import ExtrusionEntity
+from slic3r_pipeline import Session, _report_failure
+from slic3r_printing_plan_views import (
+    PrintingExtrusion, PrintingGroup, PrintingLayerGroup, PrintingPlan, PrintingToolGroup,
 )
-from slic3r_datatree_views import Config, MutableConfig
+from slic3r_run_context import PluginCall, PluginCancelled, _exception_snapshot
+from steps.gcode_script import GCodeScriptConfig, GCodeScriptContext, GCodeScriptProcessorView
 
 
-def _address(handle) -> int:
-    """Read a borrowed handle without taking ownership."""
-    if handle is None:
-        return 0
-    if isinstance(handle, ctypes.c_void_p):
-        return int(handle.value or 0)
-    if hasattr(handle, "c_handle"):
-        return _address(handle.c_handle())
-    if hasattr(handle, "address"):
-        return int(handle.address)
-    try:
-        return int(handle)
-    except (TypeError, ValueError):
-        return int(ctypes.cast(handle, ctypes.c_void_p).value or 0)
+@abi_requires_headers("slic3r_gcode_firmware.h", "steps/slic3r_step_gcode_firmware.h",
+                      "slic3r_gcode_script.h", "slic3r_plugin_call_context.h", "slic3r_plugin_types.h")
+class GCodeFirmwarePlugin(PluginBase):
+    """Render the ordered plan to G-code without writing the output file."""
+
+    def __init__(self, plugin_id: str, **metadata) -> None:
+        """Fix the firmware role and copy the provider descriptor."""
+        super().__init__(plugin_id, GCODE_FIRMWARE, **metadata)
+
+    def create(self, call: PluginCall, print: Print, scripts: GCodeScriptProcessorView | None) -> Session:
+        """Prepare one state borrowing the Print and optional script processor."""
+        raise NotImplementedError
+
+    def destroy(self, call: PluginCall, session: Session) -> None:
+        """Release any extra resources owned by the export session."""
+
+    def begin_print(self, call: PluginCall, session: Session, print: Print, plan: PrintingPlan) -> str:
+        """Return the print preamble, including opening events exactly once."""
+        raise NotImplementedError
+
+    def begin_group(self, call: PluginCall, session: Session, group: PrintingGroup) -> str:
+        """Return the text that opens one ordered group."""
+        raise NotImplementedError
+
+    def begin_layer(self, call: PluginCall, session: Session, layer: PrintingLayerGroup) -> str:
+        """Return the text that opens one layer group."""
+        raise NotImplementedError
+
+    def begin_tool_group(self, call: PluginCall, session: Session, tools: PrintingToolGroup) -> str:
+        """Return the text that opens one tool group."""
+        raise NotImplementedError
+
+    def write_extrusion(self, call: PluginCall, session: Session, item: PrintingExtrusion) -> str:
+        """Translate one ordered printing extrusion to text."""
+        raise NotImplementedError
+
+    def write_event(self, call: PluginCall, session: Session, root: ExtrusionEntity) -> str:
+        """Translate one ordered event subtree to text."""
+        raise NotImplementedError
+
+    def end_tool_group(self, call: PluginCall, session: Session) -> str:
+        """Return the text that closes the current tool group."""
+        raise NotImplementedError
+
+    def end_layer(self, call: PluginCall, session: Session) -> str:
+        """Return the text that closes the current layer group."""
+        raise NotImplementedError
+
+    def end_group(self, call: PluginCall, session: Session) -> str:
+        """Return the text that closes the current ordered group."""
+        raise NotImplementedError
+
+    def end_print(self, call: PluginCall, session: Session) -> str:
+        """Return the final G-code for the print."""
+        raise NotImplementedError
+
+    def reader_plugin_id(self, call: PluginCall, session: Session) -> str:
+        """Select the host's default Reader unless a provider id is returned."""
+        return ""
+
+    def _slic3r_firmware_create(self, api, address, print_, scripts):
+        """Prepare and transfer valid state without letting an exception reach C."""
+        call = PluginCall(api, address)
+        try:
+            call.throw_if_cancelled()
+            processor = GCodeScriptProcessorView(api, scripts) if scripts else None
+            state = self.create(call, Print(api, print_), processor)
+            if not isinstance(state, Session):
+                raise TypeError("firmware create must return a Session")
+            return state
+        except BaseException as exc:
+            _report_failure(call, "firmware create", exc)
+            return None
+
+    def _slic3r_firmware_text(self, api, address, state, operation, *handles):
+        """Lend each operation's views and return encoded text or an encoded error."""
+        call = PluginCall(api, address)
+        try:
+            call.throw_if_cancelled()
+            views = {
+                "begin_print": (Print, PrintingPlan), "begin_group": (PrintingGroup,),
+                "begin_layer": (PrintingLayerGroup,), "begin_tool_group": (PrintingToolGroup,),
+                "write_extrusion": (PrintingExtrusion,), "write_event": (ExtrusionEntity,),
+            }
+            arguments = (cls(api, handle) for cls, handle in zip(views.get(operation, ()), handles))
+            text = getattr(self, operation)(call, state, *arguments)
+            if not isinstance(text, str):
+                raise TypeError(f"{operation} must return str")
+            call.throw_if_cancelled()
+            return True, text.encode("utf-8")
+        except BaseException as exc:
+            if isinstance(exc, PluginCancelled) and call.is_cancelled():
+                return False, b""
+            return False, _exception_snapshot(exc)[1].encode("utf-8", "backslashreplace")
+
+    def _slic3r_firmware_destroy(self, api, address, state):
+        """Run cleanup even if export stopped, reporting any cleanup failure."""
+        call = PluginCall(api, address)
+        try:
+            self.destroy(call, state)
+        except BaseException as exc:
+            _report_failure(call, "firmware destroy", exc)
 
 
-@abi_requires_headers("slic3r_gcode_script.h", "slic3r_config.h", "slic3r_config_option.h")
-class GCodeScriptConfig:
-    """Borrow a prepared configuration with fixed option types and vector sizes."""
+@abi_requires_headers("slic3r_gcode_firmware.h", "slic3r_plugin_call_context.h")
+class GCodeFirmwareView:
+    """Borrow the writer's firmware instance without taking ownership."""
 
-    def __init__(self, context: "GCodeScriptContext", handle) -> None:
-        self._context = context
-        self._config = MutableConfig(context.api, handle)
+    def __init__(self, api, address):
+        """Borrow only a complete instance with its provider call."""
+        if not address:
+            raise ValueError("firmware instance is incomplete")
+        instance = ctypes.cast(address, ctypes.POINTER(raw.RawGcodeFirmwareInstance)).contents
+        if (instance.struct_size < ctypes.sizeof(instance) or not instance.call
+                or not instance.session or not instance.vtable):
+            raise ValueError("firmware instance is incomplete")
+        ops = instance.vtable.contents
+        if ops.struct_size < ctypes.sizeof(ops):
+            raise ValueError("firmware operation table is incomplete")
+        self._api = api
+        self._instance = instance
+        self._ops = ops
+        self._call = PluginCall(api, instance.call)
 
-    def _option(self, key: str, expected_type: int, *, mutable: bool = False):
-        """Check the prepared lifetime and type before borrowing an option."""
-        self._context._validate()
-        option = self._config.get_mutable(key) if mutable else self._config.get(key)
-        if option is None:
-            raise ValueError(f"unknown G-code script option: {key}")
-        if option.type() != int(expected_type):
-            raise TypeError(f"wrong type for G-code script option: {key}")
-        return option
+    def _text(self, name, *views) -> str:
+        """Invoke the operation and immediately copy its result or diagnostic."""
+        self._call.throw_if_cancelled()
+        callback = getattr(self._ops, name)
+        if not callback:
+            raise ValueError(f"firmware operation {name} is missing")
+        for view in views:
+            if view.api is not self._api:
+                raise ValueError("firmware arguments must belong to the same API")
+        result = raw.RawGcodeFirmwareResult()
+        result.struct_size = ctypes.sizeof(result)
+        callback(self._instance.call, self._instance.session,
+                 *(view.c_handle() for view in views), ctypes.byref(result))
+        self._call.throw_if_cancelled()
+        if result.status != raw.RAW_GCODE_FIRMWARE_STATUS_SUCCESS:
+            diagnostic = result.error_message
+            raise RuntimeError(diagnostic.decode("utf-8", "replace") if diagnostic else f"firmware {name} failed")
+        if not result.text_size:
+            return ""
+        pointer = ctypes.c_void_p.from_address(ctypes.addressof(result) + type(result).text.offset).value
+        if not pointer:
+            raise RuntimeError("firmware returned a null text buffer")
+        return ctypes.string_at(pointer, result.text_size).decode("utf-8")
 
-    def has(self, key: str) -> bool:
-        self._context._validate()
-        return self._config.has(key)
+    def begin_print(self, print: Print, plan: PrintingPlan) -> str:
+        """Copy the preamble for this Print and ordered plan."""
+        return self._text("begin_print", print, plan)
 
-    def set_int(self, key: str, value: int) -> None:
-        self._option(key, SLIC3R_CONFIG_OPTION_INT, mutable=True).set_int(value)
+    def begin_group(self, group: PrintingGroup) -> str:
+        """Copy the opening of one plan group."""
+        return self._text("begin_group", group)
 
-    def set_float(self, key: str, value: float) -> None:
-        self._option(key, SLIC3R_CONFIG_OPTION_FLOAT, mutable=True).set_float(value)
+    def begin_layer(self, layer: PrintingLayerGroup) -> str:
+        """Copy the opening of one layer group."""
+        return self._text("begin_layer", layer)
 
-    def set_bool(self, key: str, value: bool) -> None:
-        self._option(key, SLIC3R_CONFIG_OPTION_BOOL, mutable=True).set_bool(value)
+    def begin_tool_group(self, tools: PrintingToolGroup) -> str:
+        """Copy the opening of one tool group."""
+        return self._text("begin_tool_group", tools)
 
-    def set_string(self, key: str, value: str) -> None:
-        self._option(key, SLIC3R_CONFIG_OPTION_STRING, mutable=True).set_string(value)
+    def write_extrusion(self, item: PrintingExtrusion) -> str:
+        """Copy the text for one ordered extrusion."""
+        return self._text("write_extrusion", item)
 
-    def set_floats(self, key: str, values) -> None:
-        option = self._option(key, SLIC3R_CONFIG_OPTION_FLOATS, mutable=True)
-        copied = [float(value) for value in values]
-        if option.size() != len(copied):
-            raise ValueError(f"wrong vector size for G-code script option: {key}")
-        for index, value in enumerate(copied):
-            option.set_float(value, index)
+    def write_event(self, root: ExtrusionEntity) -> str:
+        """Copy the text for one ordered event."""
+        return self._text("write_event", root)
 
-    def set_ints(self, key: str, values) -> None:
-        option = self._option(key, SLIC3R_CONFIG_OPTION_INTS, mutable=True)
-        copied = [int(value) for value in values]
-        if option.size() != len(copied):
-            raise ValueError(f"wrong vector size for G-code script option: {key}")
-        for index, value in enumerate(copied):
-            option.set_int(value, index)
+    def end_tool_group(self) -> str:
+        """Copy the text ending the tool group."""
+        return self._text("end_tool_group")
 
-    def get_int(self, key: str) -> int:
-        return self._option(key, SLIC3R_CONFIG_OPTION_INT).get_int()
+    def end_layer(self) -> str:
+        """Copy the text ending the layer group."""
+        return self._text("end_layer")
 
-    def get_float(self, key: str) -> float:
-        return self._option(key, SLIC3R_CONFIG_OPTION_FLOAT).get_float()
+    def end_group(self) -> str:
+        """Copy the text ending the plan group."""
+        return self._text("end_group")
 
-    def get_bool(self, key: str) -> bool:
-        return self._option(key, SLIC3R_CONFIG_OPTION_BOOL).get_bool()
+    def end_print(self) -> str:
+        """Copy the text ending the print."""
+        return self._text("end_print")
 
-    def get_string(self, key: str) -> str:
-        return self._option(key, SLIC3R_CONFIG_OPTION_STRING).get_string()
-
-    def get_floats(self, key: str) -> list[float]:
-        option = self._option(key, SLIC3R_CONFIG_OPTION_FLOATS)
-        return [option.get_float(index) for index in range(option.size())]
-
-    def get_ints(self, key: str) -> list[int]:
-        option = self._option(key, SLIC3R_CONFIG_OPTION_INTS)
-        return [option.get_int(index) for index in range(option.size())]
-
-
-class _GCodeScriptProcessorState:
-    """Share invalidation state between views of the same processor."""
-
-    def __init__(self) -> None:
-        self.generation = 0
-        self.lock = threading.RLock()
-
-
-_states = weakref.WeakValueDictionary()
-_states_lock = threading.RLock()
-
-
-def _state(address: int) -> _GCodeScriptProcessorState:
-    """Share a lock and generation without owning the native processor."""
-    with _states_lock:
-        state = _states.get(address)
-        if state is None:
-            state = _GCodeScriptProcessorState()
-            _states[address] = state
-        return state
+    def reader_plugin_id(self) -> str:
+        """Copy the Reader id, empty when the firmware wants the default."""
+        return self._text("reader_plugin_id")
 
 
-@abi_requires_headers("slic3r_gcode_script.h", "slic3r_config.h")
-class GCodeScriptContext:
-    """Borrow the configuration prepared for one generation of the processor."""
-
-    def __init__(self, processor: "GCodeScriptProcessorView", config, generation: int):
-        self.api = processor.api
-        self._processor = processor
-        self._config_address = _address(config)
-        self._generation = generation
-
-    def _validate(self) -> None:
-        """Reject a view invalidated by another prepare."""
-        if self._generation != self._processor._state.generation:
-            raise RuntimeError("the G-code script context was invalidated by prepare()")
-
-    def config(self) -> GCodeScriptConfig:
-        self._validate()
-        return GCodeScriptConfig(self, self._config_address)
-
-    def process(self, script: str, current_extruder: int) -> str:
-        """Process text and copy the host result before releasing the processor lock."""
-        if not isinstance(script, str):
-            raise TypeError("script must be a string")
-        if not isinstance(current_extruder, int):
-            raise TypeError("current extruder must be an integer")
-        if current_extruder < EXTRUDER_ID_UNKNOWN or current_extruder > 0x7FFF:
-            raise ValueError("current extruder must be UNKNOWN or fit in extruder_index_t")
-        with self._processor._state.lock:
-            self._validate()
-            result = RawGcodeScriptResult()
-            result.struct_size = ctypes.sizeof(result)
-            processor = self._processor._pointer.contents
-            processor.process(processor.context, script.encode("utf-8"), current_extruder, ctypes.byref(result))
-            if result.status != RAW_GCODE_SCRIPT_STATUS_SUCCESS:
-                message = result.error_message.decode("utf-8", errors="replace") if result.error_message else "the G-code script processor failed"
-                raise RuntimeError(message)
-            # Read the pointer rather than the c_char_p value, which stops at NUL.
-            address = ctypes.c_void_p.from_address(ctypes.addressof(result) + type(result).text.offset).value
-            if not address and result.text_size:
-                raise RuntimeError("the G-code script processor returned invalid text")
-            raw = ctypes.string_at(address, result.text_size) if address else b""
-        return raw.decode("utf-8")
-
-
-@abi_requires_headers("slic3r_gcode_script.h", "slic3r_config.h")
-class GCodeScriptProcessorView:
-    """Borrow a host script processor without taking control of its lifetime."""
-
-    def __init__(self, api, processor=None) -> None:
-        self.api = api
-        self._pointer = ctypes.cast(processor, ctypes.POINTER(RawGcodeScriptProcessor)) if _address(processor) else ctypes.POINTER(RawGcodeScriptProcessor)()
-        if self._pointer:
-            value = self._pointer.contents
-            if (value.struct_size < ctypes.sizeof(RawGcodeScriptProcessor)
-                    or not value.context or not value.prepare or not value.process):
-                raise ValueError("the G-code script processor is incomplete")
-        self._state = _state(_address(self._pointer))
-
-    def valid(self) -> bool:
-        return bool(self._pointer)
-
-    def prepare(self, script_type: int, producer_config: Config | None = None) -> GCodeScriptContext:
-        """Prepare one script and invalidate every context produced earlier."""
-        if not self.valid():
-            raise RuntimeError("no G-code script processor is available")
-        if int(script_type) == int(GCODE_SCRIPT_TYPE_INVALID):
-            raise ValueError("a G-code script needs a valid type")
-        if producer_config is not None:
-            if not isinstance(producer_config, Config) or producer_config.api is not self.api:
-                raise ValueError("producer_config must use this API instance")
-        with self._state.lock:
-            self._state.generation += 1
-            generation = self._state.generation
-            value = self._pointer.contents
-            config = value.prepare(value.context, int(script_type),
-                                   None if producer_config is None else producer_config.c_handle())
-        if not _address(config):
-            raise RuntimeError("the host could not prepare the G-code script context")
-        return GCodeScriptContext(self, config, generation)
-
-
-__all__ = ["GCodeScriptConfig", "GCodeScriptContext", "GCodeScriptProcessorView"]
+__all__ = ["GCodeFirmwarePlugin", "GCodeFirmwareView", "GCodeScriptConfig",
+           "GCodeScriptContext", "GCodeScriptProcessorView"]

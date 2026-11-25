@@ -344,6 +344,7 @@ def register_plugin(api):
     from raw_steps_probe import make_raw_providers
     from seam_probe import OrderingSeamProbe, SeamProbe
     from bridge_probe import BridgeClientProbe, BridgeProbe
+    from gcode_service_probe import FirmwareProbe, LegacyFirmwareLoanProbe, ReaderProbe
 
     # The runtime only activates named production fixtures; these probes stay inactive.
     cases = (
@@ -362,4 +363,4 @@ def register_plugin(api):
             StatelessModuleProbe(), *make_providers(api), InfillGeneratorProbe(), InfillGeneratorProbe(True),
             LayerEditProbe(False), LayerEditProbe(True),
             *make_view_providers(), *make_raw_providers(), SeamProbe(api), OrderingSeamProbe(),
-            BridgeProbe(api), BridgeClientProbe(api)]
+            BridgeProbe(api), BridgeClientProbe(api), FirmwareProbe(api), ReaderProbe(), LegacyFirmwareLoanProbe(api)]

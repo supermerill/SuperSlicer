@@ -86,8 +86,9 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         generated_path.write_text(generator.generate(), encoding="utf-8")
         sys.path.insert(0, cls.generated_directory.name)
         cls.generated = importlib.import_module("slic3r_api_generated")
-        cls.reader_service = importlib.import_module("gcode_reader_v3_fixture")
-        cls.firmware = importlib.import_module("gcode_firmware_v6_fixture")
+        cls.reader_service = importlib.import_module("steps.gcode_reader")
+        cls.orchestrator_views = importlib.import_module("slic3r_orchestrator_views")
+        cls.firmware = importlib.import_module("steps.gcode_firmware")
         cls.script_views = importlib.import_module("steps.gcode_firmware")
         cls.thumbnail = importlib.import_module("thumbnail_v2_fixture")
         cls.thumbnail_data = importlib.import_module("steps.gcode_thumbnail")
@@ -133,9 +134,9 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             generated.RAW_GCODE_READER_EVENT_MARKER, items, len(items)
         )
         copied = self.reader_service._copied_items(event, event.kind)
-        self.assertEqual(copied[0][2], generated.RAW_GCODE_READER_MARKER_PAUSE_PRINT)
+        self.assertEqual(copied[0].value, generated.RAW_GCODE_READER_MARKER_PAUSE_PRINT)
 
-        with self.assertRaisesRegex(ValueError, "complete.*event-local marker"):
+        with self.assertRaisesRegex(ValueError, "event-local marker"):
             self.reader_service._copied_items(event)
 
         line_only = (generated.RawGcodeReaderEventItem * 1)(
@@ -146,7 +147,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         missing = generated.RawGcodeReaderEvent(
             generated.RAW_GCODE_READER_EVENT_MARKER, line_only, len(line_only)
         )
-        with self.assertRaisesRegex(ValueError, "needs a marker type"):
+        with self.assertRaisesRegex(ValueError, "needs a marker"):
             self.reader_service._copied_items(missing, missing.kind)
 
     def test_reader_diagnostic_is_typed_and_event_only(self):
@@ -169,9 +170,9 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
                 generated.RAW_GCODE_READER_EVENT_DIAGNOSTIC, items, len(items)
             )
             copied = self.reader_service._copied_items(event, event.kind)
-            self.assertEqual(copied[0][2], diagnostic_type)
+            self.assertEqual(copied[0].value, diagnostic_type)
 
-        with self.assertRaisesRegex(ValueError, "complete.*event-local diagnostic"):
+        with self.assertRaisesRegex(ValueError, "event-local diagnostic"):
             self.reader_service._copied_items(event)
 
         line_only = (generated.RawGcodeReaderEventItem * 1)(
@@ -184,7 +185,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             line_only,
             len(line_only),
         )
-        with self.assertRaisesRegex(ValueError, "needs a diagnostic type"):
+        with self.assertRaisesRegex(ValueError, "needs a diagnostic"):
             self.reader_service._copied_items(missing, missing.kind)
 
         items[0].target = 1
@@ -197,10 +198,11 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         items[0].value = (
             generated.RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT + 1
         )
-        with self.assertRaisesRegex(ValueError, "declared diagnostic type"):
+        with self.assertRaisesRegex(ValueError, "diagnostic must be a declared integral value"):
             self.reader_service._copied_items(event, event.kind)
 
-    def test_reader_service_routes_through_the_generic_orchestrator(self):
+    def test_reader_service_routes_through_the_dedicated_orchestrator(self):
+        """Drive the supplied callbacks and check the exact dedicated C record."""
         seen = {}
         generated = self.generated
 
@@ -213,13 +215,12 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             def orchestrator_plugin_step(_plugin):
                 return generated.GCODE_READER
 
-            def orchestrator_execute_plugin(
-                self, _orchestrator, _plugin, _print, payloads, payload_count
-            ):
-                self_outer.assertEqual(payload_count, 1)
-                payload = ctypes.cast(
-                    payloads[0].data, ctypes.POINTER(reader_payload)
-                ).contents
+            def orchestrator_read_gcode(self, _orchestrator, _plugin, parent, record):
+                payload = record._obj
+                self_outer.assertIsNone(parent)
+                self_outer.assertFalse(payload.print)
+                self_outer.assertFalse(payload.emit_probe)
+                self_outer.assertEqual(payload.operation, generated.RAW_GCODE_READER_OPERATION_READ)
                 chunks = []
                 while True:
                     chunk = generated.RawGcodeReaderChunk()
@@ -234,7 +235,8 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
                     )
                     if not chunk.bytes and chunk.byte_count == 0:
                         break
-                    chunks.append(ctypes.string_at(chunk.bytes, chunk.byte_count))
+                    pointer = ctypes.c_void_p.from_address(ctypes.addressof(chunk) + type(chunk).bytes.offset).value
+                    chunks.append(ctypes.string_at(pointer, chunk.byte_count))
                 seen["text"] = b"".join(chunks)
                 result = generated.RawGcodeReaderResult()
                 payload.emit_final_state(
@@ -248,32 +250,31 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
                 return generated.RAW_PLUGIN_EXECUTION_SUCCESS
 
         self_outer = self
-        reader_payload = self.reader_service.RunCtxGcodeReader
         api = types.SimpleNamespace(orchestrator=ctypes.c_void_p(1), host=Host())
-        service = self.firmware.GCodeReaderService(api)
-        items = ((self.generated.RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 7.0),)
+        service = self.orchestrator_views.OrchestratorView(api)
+        initial = self.reader_service.GCodeReaderState((
+            self.reader_service.GCodeReaderItem(self.generated.RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 7.0),))
 
         self.assertEqual(
-            service.read("gcode.reader.test", items, ("G1 ", "X4\n")), items
+            service.read_gcode("gcode.reader.test", (b"G1 ", b"X4\n"), initial, self.fail), initial
         )
         self.assertEqual(seen, {"id": "gcode.reader.test", "text": b"G1 X4\n"})
 
     def test_reader_service_callback_contract_is_absent_from_generated_api(self):
         self.assertFalse(hasattr(self.generated, "RawGcodeReaderService"))
         self.assertFalse(hasattr(self.generated, "GCODE_READER_SERVICE_READ"))
-        self.assertNotIn(
-            "reader_service",
-            dict(self.firmware.RunCtxGcodeFirmware._fields_),
-        )
+        self.assertFalse(hasattr(self.generated, "RawGcodeReaderInterface"))
+        self.assertNotIn("reader_service", dict(self.generated.RawGcodeFirmwareInstance._fields_))
 
     def test_firmware_context_no_longer_carries_the_thumbnail_renderer(self):
         """Thumbnails are rendered by the exporter, so the firmware context has no renderer."""
-        self.assertNotIn("thumbnail_renderer", dict(self.firmware.RunCtxGcodeFirmware._fields_))
-        self.assertFalse(hasattr(self.firmware.GCodeFirmwareContext, "thumbnail_renderer"))
+        self.assertNotIn("thumbnail_renderer", dict(self.generated.RawGcodeFirmwareInstance._fields_))
+        self.assertFalse(hasattr(self.firmware.GCodeFirmwareView, "thumbnail_renderer"))
 
     def test_reader_service_rejects_selection_and_completion_errors(self):
         generated = self.generated
-        items = ((generated.RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 0.0),)
+        initial = self.reader_service.GCodeReaderState((
+            self.reader_service.GCodeReaderItem(generated.RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 0.0),))
 
         class Host:
             selected = ""
@@ -286,30 +287,31 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             def orchestrator_plugin_step(self, _plugin):
                 return 999 if self.selected == "wrong.step" else generated.GCODE_READER
 
-            def orchestrator_execute_plugin(
-                self, _orchestrator, _plugin, _print, _payloads, _payload_count
-            ):
+            def orchestrator_read_gcode(self, _orchestrator, _plugin, _parent, _record):
                 return self.execution_status
+
+            def orchestrator_plugin_id(self, _plugin):
+                return self.selected.encode()
 
         host = Host()
         api = types.SimpleNamespace(orchestrator=ctypes.c_void_p(1), host=host)
-        service = self.firmware.GCodeReaderService(api)
+        service = self.orchestrator_views.OrchestratorView(api)
 
         with self.assertRaisesRegex(RuntimeError, "activation set"):
-            service.read("missing", items, "")
-        with self.assertRaisesRegex(RuntimeError, "not a G-code reader"):
-            service.read("wrong.step", items, "")
+            service.read_gcode("missing", [], initial, self.fail)
+        with self.assertRaisesRegex(ValueError, "not a G-code reader"):
+            service.read_gcode("wrong.step", [], initial, self.fail)
         with self.assertRaisesRegex(RuntimeError, "without a final state"):
-            service.read("valid.reader", items, "")
+            service.read_gcode("valid.reader", [], initial, self.fail)
 
         host.execution_status = generated.RAW_PLUGIN_EXECUTION_INACTIVE
         with self.assertRaisesRegex(RuntimeError, "no longer active"):
-            service.read("valid.reader", items, "")
+            service.read_gcode("valid.reader", [], initial, self.fail)
 
     def test_reader_service_rejects_premature_and_duplicate_final_states(self):
         generated = self.generated
-        reader_payload = self.reader_service.RunCtxGcodeReader
-        items = ((generated.RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 0.0),)
+        initial = self.reader_service.GCodeReaderState((
+            self.reader_service.GCodeReaderItem(generated.RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 0.0),))
 
         class Host:
             mode = "premature"
@@ -322,12 +324,8 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             def orchestrator_plugin_step(_plugin):
                 return generated.GCODE_READER
 
-            def orchestrator_execute_plugin(
-                self, _orchestrator, _plugin, _print, payloads, _payload_count
-            ):
-                payload = ctypes.cast(
-                    payloads[0].data, ctypes.POINTER(reader_payload)
-                ).contents
+            def orchestrator_read_gcode(self, _orchestrator, _plugin, _parent, record):
+                payload = record._obj
                 result = generated.RawGcodeReaderResult()
                 if self.mode == "premature":
                     payload.emit_final_state(
@@ -360,13 +358,60 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
 
         host = Host()
         api = types.SimpleNamespace(orchestrator=ctypes.c_void_p(1), host=host)
-        service = self.firmware.GCodeReaderService(api)
+        service = self.orchestrator_views.OrchestratorView(api)
         with self.assertRaisesRegex(RuntimeError, "before end-of-stream"):
-            service.read("reader", items, "G1 X1\n")
+            service.read_gcode("reader", [b"G1 X1\n"], initial, self.fail)
 
         host.mode = "duplicate"
         with self.assertRaisesRegex(RuntimeError, "more than one final state"):
-            service.read("reader", items, "G1 X1\n")
+            service.read_gcode("reader", [b"G1 X1\n"], initial, self.fail)
+
+    def test_reader_client_does_not_resume_after_consumer_failure(self):
+        """Contain a native provider that ignores callback status after rejection."""
+        raw = self.generated
+        statuses, forwarded, pulls = [], [], []
+
+        class Host:
+            def orchestrator_find_plugin(self, *_):
+                return 1
+
+            def orchestrator_plugin_step(self, *_):
+                return raw.GCODE_READER
+
+            def orchestrator_read_gcode(self, _host, _plugin, _parent, record):
+                """Try every callback after the consumer rejects the first event."""
+                payload = record._obj
+                result = raw.RawGcodeReaderResult()
+                initial = payload.initial_state.contents
+                event = raw.RawGcodeReaderEvent(raw.RAW_GCODE_READER_EVENT_STATE_UPDATE,
+                                               initial.items, initial.item_count)
+                output = raw.RawGcodeReaderChunk()
+                for callback, argument in ((payload.emit_event, ctypes.byref(event)),
+                                           (payload.get_next_chunk, ctypes.byref(output)),
+                                           (payload.emit_event, ctypes.byref(event)),
+                                           (payload.emit_final_state, payload.initial_state)):
+                    callback(None, argument, ctypes.byref(result))
+                    statuses.append(result.status)
+                return raw.RAW_PLUGIN_EXECUTION_SUCCESS
+
+        def chunks():
+            """Count any undesired advance of the chunk source."""
+            pulls.append("next")
+            yield b"G1 X1\n"
+
+        def reject(event):
+            """Reject the first event and record each unexpected retry."""
+            forwarded.append(event)
+            raise RuntimeError("first consumer failure")
+
+        api = types.SimpleNamespace(host=Host(), orchestrator=1)
+        state = self.reader_service.GCodeReaderState((
+            self.reader_service.GCodeReaderItem(raw.RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 0),))
+        with self.assertRaisesRegex(RuntimeError, "^first consumer failure$"):
+            self.orchestrator_views.OrchestratorView(api).read_gcode("reader", chunks(), state, reject)
+        self.assertEqual(statuses, [raw.RAW_GCODE_READER_STATUS_ERROR] * 4)
+        self.assertEqual(len(forwarded), 1)
+        self.assertEqual(pulls, [])
 
     def test_thumbnail_result_is_copied_and_parameters_are_explicit(self):
         pixels = (ctypes.c_uint8 * 8)(*range(8))
@@ -713,170 +758,13 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
     def setUp(self):
         self.api = types.SimpleNamespace(host=types.SimpleNamespace())
 
-    def destroy_instance(self, instance):
-        vtable = ctypes.cast(
-            instance.vtable, ctypes.POINTER(self.firmware.RawGcodeFirmwareVTable)
-        )
-        vtable.contents.destroy(instance.session)
-        instance.session = None
-        instance.vtable = None
-
-    def complete_session(self, *, fail_at=None):
-        calls = []
-        firmware = self.firmware
-
-        class Session(firmware.GCodeFirmwareSession):
-            def reader_plugin_id(self):
-                return "gcode.reader.test"
-
-            def begin_print(self, value, plan):
-                calls.append(("begin_print", value.address))
-                return "print\n"
-
-            def begin_group(self, value):
-                calls.append(("begin_group", value.address))
-                return "group\n"
-
-            def begin_layer(self, value):
-                calls.append(("begin_layer", value.address))
-                return "layer\n"
-
-            def begin_tool_group(self, value):
-                calls.append(("begin_tool_group", value.address))
-                return "tool\n"
-
-            def write_extrusion(self, value):
-                calls.append(("write_extrusion", value.address))
-                return "A\0B"
-
-            def write_event(self, value):
-                calls.append(("write_event", value.address))
-                if fail_at == "write_event":
-                    raise RuntimeError("event failed")
-                return "event\n"
-
-            def end_tool_group(self):
-                calls.append(("end_tool_group", None))
-                return "end tool\n"
-
-            def end_layer(self):
-                calls.append(("end_layer", None))
-                return "end layer\n"
-
-            def end_group(self):
-                calls.append(("end_group", None))
-                return "end group\n"
-
-            def end_print(self):
-                calls.append(("end_print", None))
-                return "end print\n"
-
-        self_outer = self
-        return Session(), calls
-
-    def test_complete_callback_order_and_embedded_nul_text(self):
-        session, calls = self.complete_session()
-        instance = self.firmware.make_gcode_firmware_instance(session, self.api)
-        try:
-            view = self.firmware.GCodeFirmwareView(self.api, instance)
-            self.assertEqual(view.reader_plugin_id(), "gcode.reader.test")
-            self.assertEqual(
-                view.begin_print(
-                    self.datatree.Print(self.api, 11),
-                    self.plan.PrintingPlan(self.api, 12),
-                ),
-                "print\n",
-            )
-            self.assertEqual(view.begin_group(self.plan.PrintingGroup(self.api, 12)), "group\n")
-            self.assertEqual(view.begin_layer(self.plan.PrintingLayerGroup(self.api, 13)), "layer\n")
-            self.assertEqual(view.begin_tool_group(self.plan.PrintingToolGroup(self.api, 14)), "tool\n")
-            self.assertEqual(view.write_extrusion(self.plan.PrintingExtrusion(self.api, 15)), "A\0B")
-            self.assertEqual(view.write_event(self.extrusion.ExtrusionEntity(self.api, 16)), "event\n")
-            self.assertEqual(view.end_tool_group(), "end tool\n")
-            self.assertEqual(view.end_layer(), "end layer\n")
-            self.assertEqual(view.end_group(), "end group\n")
-            self.assertEqual(view.end_print(), "end print\n")
-        finally:
-            self.destroy_instance(instance)
-
-        self.assertEqual(
-            calls,
-            [
-                ("begin_print", 11),
-                ("begin_group", 12),
-                ("begin_layer", 13),
-                ("begin_tool_group", 14),
-                ("write_extrusion", 15),
-                ("write_event", 16),
-                ("end_tool_group", None),
-                ("end_layer", None),
-                ("end_group", None),
-                ("end_print", None),
-            ],
-        )
-
-    def test_exception_is_contained_and_diagnostic_lives_until_next_call(self):
-        session, _calls = self.complete_session(fail_at="write_event")
-        instance = self.firmware.make_gcode_firmware_instance(session, self.api)
-        published = self.firmware._published_sessions[address(instance.session)]
-        view = self.firmware.GCodeFirmwareView(self.api, instance)
-        try:
-            with self.assertRaisesRegex(RuntimeError, "event failed"):
-                view.write_event(self.extrusion.ExtrusionEntity(self.api, 16))
-            self.assertIsNotNone(published.error)
-            self.assertEqual(published.error.value, b"event failed")
-            self.assertEqual(view.end_print(), "end print\n")
-            self.assertIsNone(published.error)
-        finally:
-            self.destroy_instance(instance)
-        self.assertIsNone(published.output)
-        self.assertIsNone(published.error)
-
-    def test_publication_transfers_unique_session_and_destroys_once(self):
-        destroyed = []
-        firmware = self.firmware
-
-        class Session(firmware.GCodeFirmwareSession):
-            def begin_print(self, _value, _plan): return ""
-            def begin_group(self, _value): return ""
-            def begin_layer(self, _value): return ""
-            def begin_tool_group(self, _value): return ""
-            def write_extrusion(self, _value): return ""
-            def write_event(self, _value): return ""
-            def end_tool_group(self): return ""
-            def end_layer(self): return ""
-            def end_group(self): return ""
-            def end_print(self): return ""
-            def __del__(self): destroyed.append(1)
-
-        self_outer = self
-        payload = self.firmware.RunCtxGcodeFirmware()
-        payload.print = ctypes.c_void_p(21)
-        common = self.generated.PluginRunContext()
-        common.step = self.generated.GCODE_FIRMWARE
-        common.data = ctypes.addressof(payload)
-        context = firmware.GCodeFirmwareContext.from_gcode_firmware_run_context(
-            self.api, ctypes.addressof(common)
-        )
-        session = Session()
-        reference = weakref.ref(session)
-        context.publish_gcode_firmware(session)
-        with self.assertRaisesRegex(ValueError, "already owns"):
-            context.publish_gcode_firmware(session)
-        with self.assertRaisesRegex(ValueError, "already been consumed"):
-            firmware.make_gcode_firmware_instance(session, self.api)
-
-        del session
-        gc.collect()
-        self.assertIsNotNone(reference())
-        self.destroy_instance(payload.instance)
-        gc.collect()
-        self.assertIsNone(reference())
-        self.assertEqual(destroyed, [1])
-
-    def test_gcode_context_returns_borrowed_firmware_view(self):
-        session, _calls = self.complete_session()
-        instance = self.firmware.make_gcode_firmware_instance(session, self.api)
+    def test_gcode_context_rejects_incomplete_firmware_operation_table(self):
+        """The legacy handle must not let a truncated table reach an operation."""
+        ops = self.generated.RawGcodeFirmwareVtable()
+        ops.struct_size = ctypes.sizeof(ops) - 1
+        instance = self.generated.RawGcodeFirmwareInstance(0, 17, ctypes.pointer(ops), 19)
+        instance.struct_size = ctypes.sizeof(instance)
+        self.api.host.plugin_call_is_cancelled = lambda call: False
         payload = self.generated.RunCtxGenerateGcode()
         payload.print = ctypes.c_void_p(1)
         payload.plan = ctypes.c_void_p(2)
@@ -891,17 +779,11 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         common = self.generated.PluginRunContext()
         common.step = self.generated.STEP_GCODE
         common.data = ctypes.addressof(payload)
-        try:
-            context = self.execution.GCodeContext.from_gcode_run_context(
-                self.api, ctypes.addressof(common)
-            )
-            self.assertEqual(context.gcode_firmware_handle(), ctypes.addressof(instance))
-            self.assertFalse(hasattr(context, "gcode_firmware"))
-            self.assertEqual(self.firmware.GCodeFirmwareView(
-                self.api, ctypes.cast(context.gcode_firmware_handle(),
-                                      ctypes.POINTER(self.firmware.RawGcodeFirmwareInstance))).end_print(), "end print\n")
-        finally:
-            self.destroy_instance(instance)
+        context = self.execution.GCodeContext.from_gcode_run_context(self.api, ctypes.addressof(common))
+        self.assertEqual(context.gcode_firmware_handle(), ctypes.addressof(instance))
+        self.assertFalse(hasattr(context, "gcode_firmware"))
+        with self.assertRaisesRegex(ValueError, "operation table is incomplete"):
+            self.firmware.GCodeFirmwareView(self.api, context.gcode_firmware_handle())
 
     def test_script_processor_copies_text_and_invalidates_old_context(self):
         output = ctypes.create_string_buffer(b"script\0result")
@@ -966,80 +848,11 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             stale.process("stale", 0)
         self.assertEqual(current.process("current", 0), "shared")
 
-    def test_invalid_instances_and_non_string_results_are_rejected(self):
+    def test_incomplete_firmware_instance_is_rejected(self):
+        """Reject an empty loan without entering an operation."""
+        instance = self.generated.RawGcodeFirmwareInstance()
         with self.assertRaisesRegex(ValueError, "incomplete"):
-            self.firmware.GCodeFirmwareView(
-                self.api, self.firmware.RawGcodeFirmwareInstance()
-            )
-
-        session, _calls = self.complete_session()
-        session.end_print = lambda: b"bytes are not text"
-        instance = self.firmware.make_gcode_firmware_instance(session, self.api)
-        try:
-            with self.assertRaisesRegex(RuntimeError, "must return str"):
-                self.firmware.GCodeFirmwareView(self.api, instance).end_print()
-        finally:
-            self.destroy_instance(instance)
-
-    def test_output_and_error_survive_native_thread_state_detach(self):
-        fixture_path = native_fixture_path()
-        if fixture_path is None:
-            self.skipTest("python_gcode_firmware_native_fixture has not been built")
-
-        fixture = ctypes.CDLL(str(fixture_path))
-        fixture.python_gcode_firmware_native_probe_create.argtypes = [
-            ctypes.POINTER(self.firmware.RawGcodeFirmwareInstance)
-        ]
-        fixture.python_gcode_firmware_native_probe_create.restype = ctypes.c_void_p
-        fixture.python_gcode_firmware_native_probe_status.argtypes = [ctypes.c_void_p]
-        fixture.python_gcode_firmware_native_probe_status.restype = ctypes.c_int32
-        for name in ("copy_text", "copy_error"):
-            callback = getattr(fixture, f"python_gcode_firmware_native_probe_{name}")
-            callback.argtypes = [
-                ctypes.c_void_p,
-                ctypes.POINTER(ctypes.c_char),
-                ctypes.c_uint32,
-            ]
-            callback.restype = ctypes.c_uint32
-        fixture.python_gcode_firmware_native_probe_destroy.argtypes = [ctypes.c_void_p]
-        fixture.python_gcode_firmware_native_probe_destroy.restype = None
-
-        for fails, expected_status, expected in (
-            (False, self.generated.RAW_GCODE_FIRMWARE_STATUS_SUCCESS, b"native\0text"),
-            (True, self.generated.RAW_GCODE_FIRMWARE_STATUS_ERROR, b"native firmware failure"),
-        ):
-            with self.subTest(fails=fails):
-                session, _calls = self.complete_session()
-                if fails:
-                    session.end_print = lambda: (_ for _ in ()).throw(
-                        RuntimeError("native firmware failure")
-                    )
-                else:
-                    session.end_print = lambda: "native\0text"
-                instance = self.firmware.make_gcode_firmware_instance(session, self.api)
-                probe = None
-                try:
-                    probe = fixture.python_gcode_firmware_native_probe_create(
-                        ctypes.byref(instance)
-                    )
-                    self.assertTrue(probe)
-                    self.assertEqual(
-                        fixture.python_gcode_firmware_native_probe_status(probe),
-                        expected_status,
-                    )
-                    output = ctypes.create_string_buffer(128)
-                    copy = (
-                        fixture.python_gcode_firmware_native_probe_copy_error
-                        if fails
-                        else fixture.python_gcode_firmware_native_probe_copy_text
-                    )
-                    length = copy(probe, output, len(output))
-                    self.assertEqual(length, len(expected))
-                    self.assertEqual(output.raw[:length], expected)
-                finally:
-                    if probe:
-                        fixture.python_gcode_firmware_native_probe_destroy(probe)
-                    self.destroy_instance(instance)
+            self.firmware.GCodeFirmwareView(self.api, ctypes.addressof(instance))
 
     def test_thumbnail_bytes_and_error_survive_native_thread_state_detach(self):
         fixture_path = native_fixture_path()

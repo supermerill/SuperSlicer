@@ -35,6 +35,10 @@
    a session reference from create until destroy after all workers join.
    A bridge detector similarly owns one session, with serial queries on that
    session and no serialization between different detectors.
+   Firmware writes through a sequential session. Its result bytes are retained
+   by that session until a subsequent call or cleanup, not by the worker thread.
+   The Reader borrows a fresh record for each read or probe and retains no
+   callback state between invocations.
    Each callback attaches
    its thread to Python without holding a provider or registry mutex.
    send_python_log() uses orchestrator_send_log() after resolving application
@@ -59,12 +63,16 @@
      pattern_prepare_bridge / pattern_generate_bridge / pattern_finish_bridge / recipe_modify_bridge
        PyObject_CallMethod (lend each record and keep state under the interpreter lock)
        infill_callback_status (copy the Boolean result or report an adapter failure)
-     seam / bridge create and destroy callbacks
+     seam / bridge / firmware create and destroy callbacks
        create_service_session / destroy_service_session (transfer or drop one owned reference under the GIL)
      seam_priority_bridge / seam_place_bridge
        PyObject_CallMethod (lend loop inputs and copy priority or position)
      bridge query and destruction callbacks
-       bridge_query (lend outputs and copy the scalar query result) */
+       bridge_query (lend outputs and copy the scalar query result)
+     firmware text callbacks
+       firmware_text (lend the ordered item and keep the encoded answer in the session)
+     reader_read / reader_probe
+       reader_operation (lend the operation-specific inputs to Python) */
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -118,6 +126,8 @@
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_bridge_detector.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_firmware.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 
@@ -889,6 +899,8 @@ private:
         switch (step) {
         case SEAM_PLACER: return has_python_base(plugin, "steps.seam_placer", "SeamPlacerPlugin");
         case BRIDGE_DETECTOR: return has_python_base(plugin, "steps.bridge_detector", "BridgeDetectorPlugin");
+        case GCODE_FIRMWARE: return has_python_base(plugin, "steps.gcode_firmware", "GCodeFirmwarePlugin");
+        case GCODE_READER: return has_python_base(plugin, "steps.gcode_reader", "GCodeReaderPlugin");
         default: return false;
         }
     }
@@ -916,14 +928,20 @@ private:
             return &plugin.m_seam.header;
         if (plugin.m_step == BRIDGE_DETECTOR && name == SLIC3R_BRIDGE_DETECTOR_INTERFACE_ID)
             return &plugin.m_bridge.header;
+        if (plugin.m_step == GCODE_FIRMWARE && name == SLIC3R_GCODE_FIRMWARE_INTERFACE_ID)
+            return &plugin.m_firmware.header;
+        if (plugin.m_step == GCODE_READER && name == SLIC3R_GCODE_READER_INTERFACE_ID)
+            return &plugin.m_reader.header;
         return nullptr;
     }
 
     // Diagnose a bridge failure through the borrowed call, and clear any pending Python exception.
-    // Each open service session owns one Python reference. The registered provider outlives the session.
+    // Hold one Python state and the last result buffer when an operation returns borrowed bytes.
+    // The provider outlives the session.
     struct ServiceSession {
         const PythonPlugin &provider;
         PyObject *state = nullptr;
+        PyObject *buffer = nullptr;
     };
 
     // Under the GIL, lend the create inputs and transfer one state reference, or return no session.
@@ -960,6 +978,7 @@ private:
         const std::unique_ptr<ServiceSession> owner(static_cast<ServiceSession *>(state));
         const PythonPlugin &plugin = owner->provider;
         PipelineGil gil;
+        Py_CLEAR(owner->buffer);
         PyObject *result = PyObject_CallMethod(plugin.m_plugin, method, format, plugin.m_service_api,
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)), owner->state, args...);
         if (result == nullptr)
@@ -1104,6 +1123,119 @@ private:
     // Copy the current layer identifier, or minus one when unavailable.
     static int32_t bridge_layer(const plugin_call_context *call, void *state) noexcept
     { return bridge_query(call, state, int32_t{-1}, "get_layer_id", "OKOs"); }
+
+    // Lend the Print and optional processor, then transfer the new session on success.
+    static void *firmware_create(void *ctx, const plugin_call_context *call, const print_handle *print,
+                                 const raw_gcode_script_processor *scripts) noexcept
+    {
+        return create_service_session(ctx, call, "Could not allocate a Python firmware session.",
+            "_slic3r_firmware_create", "OKKK",
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(print)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(scripts)));
+    }
+
+    // Release the last result, clean up the session, and drop its state even on error.
+    static void firmware_destroy(const plugin_call_context *call, void *state) noexcept
+    { destroy_service_session(call, state, "_slic3r_firmware_destroy", "OKO"); }
+
+    // Replace the previous loan with bytes owned by the session. No text is returned on failure.
+    template<class... Args>
+    static void firmware_text(const plugin_call_context *call, void *state, raw_gcode_firmware_result *out,
+                              const char *operation, const char *format, const Args *... args) noexcept
+    {
+        ServiceSession &owner = *static_cast<ServiceSession *>(state);
+        const PythonPlugin &plugin = owner.provider;
+        PipelineGil gil;
+        Py_CLEAR(owner.buffer);
+        out->status = RAW_GCODE_FIRMWARE_STATUS_ERROR;
+        out->text = nullptr;
+        out->text_size = 0;
+        out->error_message = nullptr;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_firmware_text", format, plugin.m_service_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)), owner.state, operation,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(args))...);
+        if (result != nullptr && PyTuple_Check(result) && PyTuple_GET_SIZE(result) == 2 &&
+            PyBool_Check(PyTuple_GET_ITEM(result, 0)) && PyBytes_Check(PyTuple_GET_ITEM(result, 1))) {
+            owner.buffer = PyTuple_GET_ITEM(result, 1);
+            Py_INCREF(owner.buffer);
+            if (PyTuple_GET_ITEM(result, 0) == Py_True) {
+                out->status = RAW_GCODE_FIRMWARE_STATUS_SUCCESS;
+                out->text = PyBytes_AS_STRING(owner.buffer);
+                out->text_size = static_cast<uint64_t>(PyBytes_GET_SIZE(owner.buffer));
+            } else if (PyBytes_GET_SIZE(owner.buffer) != 0) {
+                out->error_message = PyBytes_AS_STRING(owner.buffer);
+            }
+        } else {
+            if (result != nullptr)
+                PyErr_SetString(PyExc_TypeError, "Python firmware did not return a status and encoded result");
+            plugin.report_pipeline_error(call);
+        }
+        Py_XDECREF(result);
+    }
+
+    // Lend print and plan and publish the preamble.
+    static void firmware_begin_print(const plugin_call_context *call, void *state, const print_handle *print,
+                                     const printing_plan_handle *plan, raw_gcode_firmware_result *out) noexcept
+    { firmware_text(call, state, out, "begin_print", "OKOsKK", print, plan); }
+    // Lend the group and publish its opening text.
+    static void firmware_begin_group(const plugin_call_context *call, void *state, const printing_group_handle *group,
+                                     raw_gcode_firmware_result *out) noexcept
+    { firmware_text(call, state, out, "begin_group", "OKOsK", group); }
+    // Lend the layer group and publish its opening text.
+    static void firmware_begin_layer(const plugin_call_context *call, void *state, const printing_layer_group_handle *layer,
+                                     raw_gcode_firmware_result *out) noexcept
+    { firmware_text(call, state, out, "begin_layer", "OKOsK", layer); }
+    // Lend the tool group and publish its opening text.
+    static void firmware_begin_tool_group(const plugin_call_context *call, void *state, const printing_tool_group_handle *group,
+                                          raw_gcode_firmware_result *out) noexcept
+    { firmware_text(call, state, out, "begin_tool_group", "OKOsK", group); }
+    // Lend an extrusion and publish its G-code.
+    static void firmware_write_extrusion(const plugin_call_context *call, void *state, const printing_extrusion_handle *item,
+                                         raw_gcode_firmware_result *out) noexcept
+    { firmware_text(call, state, out, "write_extrusion", "OKOsK", item); }
+    // Lend an event subtree and publish its G-code.
+    static void firmware_write_event(const plugin_call_context *call, void *state, const extrusion_entity_handle *root,
+                                     raw_gcode_firmware_result *out) noexcept
+    { firmware_text(call, state, out, "write_event", "OKOsK", root); }
+    // Publish the text ending a tool group.
+    static void firmware_end_tool_group(const plugin_call_context *call, void *state, raw_gcode_firmware_result *out) noexcept
+    { firmware_text(call, state, out, "end_tool_group", "OKOs"); }
+    // Publish the text ending a layer group.
+    static void firmware_end_layer(const plugin_call_context *call, void *state, raw_gcode_firmware_result *out) noexcept
+    { firmware_text(call, state, out, "end_layer", "OKOs"); }
+    // Publish the text ending a group.
+    static void firmware_end_group(const plugin_call_context *call, void *state, raw_gcode_firmware_result *out) noexcept
+    { firmware_text(call, state, out, "end_group", "OKOs"); }
+    // Publish the text ending a print.
+    static void firmware_end_print(const plugin_call_context *call, void *state, raw_gcode_firmware_result *out) noexcept
+    { firmware_text(call, state, out, "end_print", "OKOs"); }
+    // Publish the Reader id, or successful empty text for the default.
+    static void firmware_reader_id(const plugin_call_context *call, void *state, raw_gcode_firmware_result *out) noexcept
+    { firmware_text(call, state, out, "reader_plugin_id", "OKOs"); }
+
+    // Borrow one input and its callbacks until Python returns success or reports a failure.
+    static int32_t reader_operation(void *ctx, const plugin_call_context *call,
+        const run_ctx_gcode_reader *input, bool probe) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_reader_run", "OKKO", plugin.m_service_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(input)), probe ? Py_True : Py_False);
+        if (result == nullptr)
+            plugin.report_pipeline_error(call);
+        const bool success = result == Py_True;
+        Py_XDECREF(result);
+        return success;
+    }
+
+    // Read the full source and publish its final state through the borrowed callbacks.
+    static int32_t reader_read(void *ctx, const plugin_call_context *call, const run_ctx_gcode_reader *input) noexcept
+    { return reader_operation(ctx, call, input, false); }
+
+    // Probe the bounded prefix and publish only a confidence through the borrowed callback.
+    static int32_t reader_probe(void *ctx, const plugin_call_context *call, const run_ctx_gcode_reader *input) noexcept
+    { return reader_operation(ctx, call, input, true); }
 
     void report_pipeline_error(const plugin_call_context *call) const noexcept
     {
@@ -1541,6 +1673,20 @@ private:
         &PythonPlugin::bridge_coverage, &PythonPlugin::bridge_edges, &PythonPlugin::bridge_angle,
         &PythonPlugin::bridge_set_length, &PythonPlugin::bridge_length,
         &PythonPlugin::bridge_set_layer, &PythonPlugin::bridge_layer
+    };
+    const raw_gcode_firmware_interface m_firmware = {
+        {sizeof(raw_gcode_firmware_interface), SLIC3R_PLUGIN_API_STEP_GCODE_FIRMWARE_MAJOR,
+         SLIC3R_PLUGIN_API_STEP_GCODE_FIRMWARE_MINOR, this}, &PythonPlugin::firmware_create,
+        {sizeof(raw_gcode_firmware_vtable), &PythonPlugin::firmware_destroy, &PythonPlugin::firmware_begin_print,
+         &PythonPlugin::firmware_begin_group, &PythonPlugin::firmware_begin_layer, &PythonPlugin::firmware_begin_tool_group,
+         &PythonPlugin::firmware_write_extrusion, &PythonPlugin::firmware_write_event, &PythonPlugin::firmware_end_tool_group,
+         &PythonPlugin::firmware_end_layer, &PythonPlugin::firmware_end_group, &PythonPlugin::firmware_end_print,
+         &PythonPlugin::firmware_reader_id}
+    };
+    const raw_gcode_reader_interface m_reader = {
+        {sizeof(raw_gcode_reader_interface), SLIC3R_PLUGIN_API_STEP_GCODE_READER_MAJOR,
+         SLIC3R_PLUGIN_API_STEP_GCODE_READER_MINOR, this},
+        &PythonPlugin::reader_read, &PythonPlugin::reader_probe
     };
 };
 

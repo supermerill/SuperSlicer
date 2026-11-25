@@ -65,6 +65,7 @@ add_executable(${_TEST_NAME}_tests
     test_printing_entity_property_traversal.cpp
     test_plugin_repository.cpp
     test_plugin_translation_catalogs.cpp
+    test_python_gcode_services.cpp
     test_python_plugin_clear.cpp
     test_repository_updater.cpp
     test_seam_placer_cost.cpp

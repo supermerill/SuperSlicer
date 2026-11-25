@@ -368,7 +368,8 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertEqual(catalog["headers"]["steps/slic3r_step_bridge_detector.h"]["version"], [2, 0])
             self.assertEqual(catalog["python_symbols"]["BridgeDetectorCreateInput"], ["slic3r_bridge_detector.h"])
             self.assertIn("slic3r_orchestrator.h", catalog["c_functions"]["orchestrator_create_bridge_detector"])
-            for name in ("orchestrator_read_gcode", "orchestrator_encode_gcode_thumbnail",
+            self.assertIn("slic3r_orchestrator.h", catalog["c_functions"]["orchestrator_read_gcode"])
+            for name in ("orchestrator_encode_gcode_thumbnail",
                          "orchestrator_gcode_thumbnail_supports_images"):
                 self.assertNotIn(name, catalog["c_functions"])
             for name in ("destroy", "detect_angle", "coverage", "unsupported_edges", "get_angle",
@@ -1286,6 +1287,26 @@ class AbiPackagingTests(unittest.TestCase):
                     else:
                         self.assertNotIn("steps/slic3r_step_bridge_detector.h", requirements)
                         self.assertGreaterEqual(requirements["slic3r_orchestrator.h"], (5, 0))
+
+    def test_firmware_and_reader_roles_generate_service_requirements(self):
+        """Resolve each typed provider's step and data headers from its base class."""
+        runtime = ROOT / "src/libslic3r/Api/plugin/python"
+        cases = (("gcode_firmware", "GCodeFirmwarePlugin", (7, 0), (7, 0)),
+                 ("gcode_reader", "GCodeReaderPlugin", (4, 0), (3, 0)))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _catalog, catalog = self._write_catalog(root)
+            for role, symbol, step, data in cases:
+                with self.subTest(role=role):
+                    entry, output = root / "plugin.py", root / "abi.ini"
+                    entry.write_text(f"from steps.{role} import {symbol}\nclass Provider({symbol}): pass\n",
+                                     encoding="utf-8")
+                    subprocess.run([sys.executable, str(runtime / "generate_python_plugin_abi.py"),
+                                    "--entry", str(entry), "--source-root", str(root), "--runtime-root", str(runtime),
+                                    "--catalog", str(catalog), "--output", str(output)], check=True, capture_output=True)
+                    requirements = manifest.read_ini_abi(output)
+                    self.assertEqual(requirements[f"steps/slic3r_step_{role}.h"], step)
+                    self.assertEqual(requirements[f"slic3r_{role}.h"], data)
 
     def test_repository_python_plugins_generate_targeted_manifests(self):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"

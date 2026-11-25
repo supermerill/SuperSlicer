@@ -79,21 +79,17 @@ PYTHON_EXCLUDED_HEADERS = {
 
 # Services with no dedicated Python client remain hidden.
 PYTHON_EXCLUDED_FUNCTIONS = {
-    "orchestrator_read_gcode",
     "orchestrator_encode_gcode_thumbnail", "orchestrator_gcode_thumbnail_supports_images",
 }
 PYTHON_EXCLUDED_SERVICE_CALLBACKS = {
     "gcode_thumbnail_encoder_destroy_fn", "gcode_thumbnail_encode_fn", "gcode_thumbnail_encode_image_fn",
-    "gcode_firmware_destroy_fn", "gcode_firmware_begin_print_fn", "gcode_firmware_begin_group_fn",
-    "gcode_firmware_begin_layer_fn", "gcode_firmware_begin_tool_group_fn", "gcode_firmware_write_extrusion_fn",
-    "gcode_firmware_write_event_fn", "gcode_firmware_end_scope_fn", "gcode_firmware_reader_plugin_id_fn",
+    "gcode_firmware_destroy_fn",
     "wipe_tower_edit_fn", "wipe_tower_collect_fn", "wipe_tower_generate_fn", "wipe_tower_report_request_fn",
     "orchestrator_emit_gcode_thumbnail_fn",
 }
 PYTHON_EXCLUDED_SERVICE_STRUCTS = {
     "raw_gcode_thumbnail_encoder_vtable", "raw_gcode_thumbnail_encoder_instance",
-    "raw_gcode_firmware_vtable", "raw_gcode_firmware_instance",
-    "raw_gcode_reader_interface", "run_ctx_gcode_reader",
+    "raw_gcode_reader_interface",
     "raw_wipe_tower_wipe_interface",
 }
 
@@ -520,7 +516,7 @@ def parse_structs(text: str) -> list[StructDef]:
     for match in typedef_pattern.finditer(body_text):
         name = match.group("name")
         # Python supplies registration metadata as object attributes, not C structures.
-        if name.endswith("_vtable") or name == "raw_plugin_descriptor":
+        if (name.endswith("_vtable") and name != "raw_gcode_firmware_vtable") or name == "raw_plugin_descriptor":
             continue
         fields = [field for field in (parse_field(part) for part in match.group("body").split(";")) if field]
         structs.append(StructDef(name, fields))
@@ -545,7 +541,7 @@ def parse_structs(text: str) -> list[StructDef]:
     )
     for match in named_pattern.finditer(body_text):
         name = match.group("name")
-        if name in parsed_names or name.endswith("_vtable") or name == "raw_plugin_descriptor":
+        if name in parsed_names or (name.endswith("_vtable") and name != "raw_gcode_firmware_vtable") or name == "raw_plugin_descriptor":
             continue
         fields = [field for field in (parse_field(part) for part in match.group("body").split(";")) if field]
         structs.append(StructDef(name, fields))
@@ -751,12 +747,14 @@ def generate() -> str:
 
 
 def emit_struct_fields(lines: list[str], struct: StructDef, class_names: set[str], callback_names: dict[str, str]) -> None:
-    """Emit the C layout, keeping hidden service callback slots as opaque pointers."""
+    """Emit the C layout, retaining opaque slots for hidden callbacks and the legacy firmware loan."""
     if not struct.fields:
         return
     lines.append(f"{class_name(struct.c_name)}._fields_ = [")
     for field in struct.fields:
-        field_type = ("ctypes.c_void_p" if field.c_type in PYTHON_EXCLUDED_SERVICE_CALLBACKS
+        opaque = (field.c_type in PYTHON_EXCLUDED_SERVICE_CALLBACKS or
+                  (struct.c_name == "run_ctx_generate_gcode" and field.name == "firmware"))
+        field_type = ("ctypes.c_void_p" if opaque
                       else ctype_expr(field.c_type, class_names, callback_names))
         if field.array_size is not None:
             field_type = f"{field_type} * {field.array_size}"

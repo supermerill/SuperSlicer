@@ -28,7 +28,7 @@ executions sequentially and use the parallelism within their callbacks.
 from __future__ import annotations
 
 import ctypes
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 from slic3r_abi import abi_requires_headers
@@ -52,9 +52,11 @@ from slic3r_config_def_views import (
 )
 
 if TYPE_CHECKING:
+    from slic3r_datatree_views import Print
     from slic3r_geometry_views import ExPolygon, ExPolygonCollection
     from slic3r_run_context import PluginCall
     from steps.bridge_detector import BridgeDetector
+    from steps.gcode_reader import GCodeReaderEvent, GCodeReaderState
 
 
 def _address(handle) -> int:
@@ -170,6 +172,17 @@ class OrchestratorView:
                 parent.throw_if_cancelled()
             raise RuntimeError("the host did not create a bridge detector")
         return result
+
+    @abi_requires_headers("slic3r_orchestrator.h", "slic3r_gcode_reader.h", "steps/slic3r_step_gcode_reader.h")
+    def read_gcode(
+        self, provider: str | PluginView, chunks: Iterable[bytes], initial: GCodeReaderState,
+        emit: Callable[[GCodeReaderEvent], None], *, print: Print | None = None,
+        parent: PluginCall | None = None,
+    ) -> GCodeReaderState:
+        """Read through an explicit active provider; copy events and the final state."""
+        from steps.gcode_reader import _read_gcode
+
+        return _read_gcode(self, provider, chunks, initial, emit, print, parent)
 
     def register_activation_group(self, group_id: str, members: Iterable[str]) -> None:
         """Accumulate one solidarity declaration; strings are copied by the host."""
@@ -291,6 +304,8 @@ class OrchestratorView:
         established by the host, produces a false ``PluginView``. ``execute()``
         defensively validates the handle and its activation again.
         """
+        if "\0" in plugin_id:
+            raise ValueError("plugin id must not contain NUL")
         handle = self.api.host.orchestrator_find_plugin(
             self.c_handle(), plugin_id.encode("utf-8")
         )

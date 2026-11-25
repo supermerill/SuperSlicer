@@ -15,7 +15,7 @@ from .layer_height import LayerConfigRange, LayerDescriptor, LayerHeightContext
 from .slicing import SlicingContext, SlicingLayerRange, SlicingVolumeRegion
 from .post_slicing import PostSlicingContext
 from .perimeter import PerimeterContext, PerimeterGenerationContextView, PerimeterNodeView
-from .gcode_firmware import (
+from .gcode_script import (
     GCodeScriptConfig,
     GCodeScriptContext,
     GCodeScriptProcessorView,
