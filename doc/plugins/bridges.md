@@ -45,8 +45,11 @@ the bridge tool: into the first extrusion of the same layer, otherwise one nozzl
 diameter past the first extrusion crossed on the layer below when the way stays
 free on the thread's layer, and never outside its island.
 An enabled `bridge_angle`, including zero, is authoritative. If detection
-finds no direction for an external bridge, it follows the layer's configured
-fill direction and the plugin reports a warning. An undetectable
+finds no direction for an external bridge, it takes PrusaSlicer's bridging
+direction: the edges of the bridge that rest on no lower slice hang, and the
+lines follow the direction that crosses the least length of them, which leaves
+the fewest line ends in the air; with no hanging edge, they follow the minor
+principal axis of the area, the shortest spans. An undetectable
 internal angle uses lower sparse's configured layer direction +90 degrees,
 including template, increment and alternating-layer settings; without a usable
 lower density it uses the current normal fill direction +90 degrees.

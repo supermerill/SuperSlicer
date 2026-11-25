@@ -12,6 +12,9 @@
    axial_expand() for the additional end margin. Only the uniform margin adds rows
    beside the original unsupported area.
 
+   bridging_direction() ports PrusaSlicer's direction choice for a bridge whose
+   direction the bridge detector cannot find.
+
    The boolean helpers combine or clip areas. XY coordinates and margin are scaled
    integers; angle is in radians. Inputs stay unchanged. Results belong to the
    caller's storage and must be destroyed before that storage.
@@ -42,6 +45,16 @@ StoredExPolygonCollection axial_expand(storage_handle *storage, const ExPolygonC
 // Inputs are borrowed; results use storage. Geometry failures and cancellation propagate.
 StoredExPolygonCollection expand_bridge(storage_handle *storage, const ExPolygonCollection &core,
     const ExPolygonCollection &domain, double angle, coord_t axial_margin, coord_t uniform_margin,
+    CancellationToken stop = {});
+// Return the bridging direction, in [0, PI) radians, that PrusaSlicer's
+// detect_bridging_direction() gives to to_cover over anchors. The edges of the
+// uncovered area farther than SCALED_EPSILON from anchors hang in the air: the
+// lines follow the direction that crosses the least length of them, which leaves
+// the fewest line ends in the air; ties keep the smallest edge normal angle.
+// Without hanging edges they follow the minor principal axis of that area, the
+// shortest spans; a degenerate area gives 0. Borrow geometry, use storage for
+// temporaries and propagate cancellation.
+double bridging_direction(storage_handle *storage, const ExPolygonCollection &to_cover, const ExPolygonCollection &anchors,
     CancellationToken stop = {});
 // Hash coordinates independently of contour start and collection order; winding
 // and the actual coordinates remain part of the key.
