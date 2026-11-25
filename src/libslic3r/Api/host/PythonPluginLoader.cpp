@@ -29,7 +29,9 @@
    Its setup transfers one Python session reference to the bridge, run borrows
    it, and finalize releases it after joined work. A PerimeterModulePlugin
    exposes the hooks implemented for a perimeter tree. Start transfers tree
-   state, node hooks borrow it, and end releases it. Each callback attaches
+   state, node hooks borrow it, and end releases it. Infill patterns own
+   optional per-Print state until the host finishes joined generation;
+   recipe modifiers borrow one writable set of parameters. Each callback attaches
    its thread to Python without holding a provider or registry mutex.
    send_python_log() uses orchestrator_send_log() after resolving application
    functions. The function comments describe errors during loading and execution.
@@ -49,7 +51,10 @@
        report_pipeline_error (report bridge failures through the host)
      module_start_bridge / module_node_bridge / module_end_bridge
        PyObject_CallMethod (lend the tree and node under the interpreter lock)
-       report_pipeline_error (report bridge failures on the module's call) */
+       report_pipeline_error (report bridge failures on the module's call)
+     pattern_prepare_bridge / pattern_generate_bridge / pattern_finish_bridge / recipe_modify_bridge
+       PyObject_CallMethod (lend each record and keep state under the interpreter lock)
+       infill_callback_status (copy the Boolean result or report an adapter failure) */
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -94,6 +99,8 @@
 #include <boost/nowide/fstream.hpp>
 
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
+#include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
+#include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
@@ -789,11 +796,19 @@ public:
         , m_pipeline_api(has_python_base(plugin, "slic3r_pipeline", "PluginPipeline") ? api : nullptr)
         , m_module_api(m_step == PERIMETER_GENERATION_MODULE &&
                        has_python_base(plugin, "steps.perimeter_module", "PerimeterModulePlugin") ? api : nullptr)
+        , m_infill_api((m_step == INFILL_PATTERN &&
+                        has_python_base(plugin, "steps.infill_pattern", "InfillPatternPlugin")) ||
+                       (m_step == INFILL_SURFACE_RECIPE_MODIFIER &&
+                        has_python_base(plugin, "steps.infill_recipe_modifier", "InfillSurfaceRecipeModifierPlugin"))
+                       ? api : nullptr)
         , m_report_call_error(functions.report_call_error)
-        , m_has_clear(m_pipeline_api == nullptr && m_module_api == nullptr && python_plugin_has_clear(plugin, m_id))
+        , m_has_clear(m_pipeline_api == nullptr && m_module_api == nullptr && m_infill_api == nullptr &&
+                      python_plugin_has_clear(plugin, m_id))
     {
         if (m_module_api != nullptr)
             set_module_hooks(plugin);
+        if (m_infill_api != nullptr && m_step == INFILL_PATTERN)
+            set_pattern_hooks(plugin);
         for (const std::string &dependency : m_dependencies)
             m_dependency_ptrs.push_back(dependency.c_str());
         for (const PythonUsedConfigKey &key : m_used_config_keys) {
@@ -816,6 +831,7 @@ public:
         Py_INCREF(m_plugin);
         Py_XINCREF(m_pipeline_api);
         Py_XINCREF(m_module_api);
+        Py_XINCREF(m_infill_api);
     }
 
     // Release the provider and its optional pipeline API reference while holding the GIL.
@@ -825,6 +841,7 @@ public:
         Py_DECREF(m_plugin);
         Py_XDECREF(m_pipeline_api);
         Py_XDECREF(m_module_api);
+        Py_XDECREF(m_infill_api);
         PyGILState_Release(gil_state);
     }
 
@@ -835,7 +852,7 @@ public:
         instance.ctx = this;
         m_instance_vtable = vtable();
         // A null callback must remain distinguishable from a Python method that participates in cleanup.
-        if (m_pipeline_api != nullptr || m_module_api != nullptr) {
+        if (m_pipeline_api != nullptr || m_module_api != nullptr || m_infill_api != nullptr) {
             m_instance_vtable.get_interface = &PythonPlugin::get_interface_bridge;
             m_instance_vtable.setup = nullptr;
             m_instance_vtable.setup_run = nullptr;
@@ -859,6 +876,12 @@ private:
             return &plugin.m_pipeline.header;
         if (plugin.m_module_api != nullptr && name == SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID)
             return &plugin.m_module.header;
+        if (plugin.m_infill_api != nullptr) {
+            if (plugin.m_step == INFILL_PATTERN && name == SLIC3R_INFILL_PATTERN_INTERFACE_ID)
+                return &plugin.m_pattern.header;
+            if (plugin.m_step == INFILL_SURFACE_RECIPE_MODIFIER && name == SLIC3R_INFILL_RECIPE_MODIFIER_INTERFACE_ID)
+                return &plugin.m_recipe.header;
+        }
         return nullptr;
     }
 
@@ -982,6 +1005,101 @@ private:
             plugin.report_pipeline_error(call);
         Py_XDECREF(result);
         Py_XDECREF(owned);
+    }
+
+    // Set paired hooks and preparation policy before publishing the provider. The GIL is held.
+    void set_pattern_hooks(PyObject *plugin)
+    {
+        const long mask = read_hook_mask(plugin, "_slic3r_pattern_hooks", "infill pattern");
+        if (mask != 0 && mask != 1 && mask != 3)
+            throw std::runtime_error("Invalid Python infill pattern hook mask");
+        m_pattern.requires_preparation = (mask & 2) != 0;
+        if (mask & 1) {
+            m_pattern.prepare = &PythonPlugin::pattern_prepare_bridge;
+            m_pattern.finish = &PythonPlugin::pattern_finish_bridge;
+        }
+    }
+
+    // Convert a borrowed Python result under GIL. A missing or invalid result is a diagnosed failure.
+    int32_t infill_callback_status(const plugin_call_context *call, PyObject *result) const noexcept
+    {
+        if (result == Py_True)
+            return 1;
+        if (result != Py_False) {
+            if (result != nullptr)
+                PyErr_SetString(PyExc_TypeError, "Python infill adapter did not return a Boolean status");
+            report_pipeline_error(call);
+        }
+        return 0;
+    }
+
+    // Lend the host batch and transfer any produced state even on stop, so the host can finish it.
+    static int32_t pattern_prepare_bridge(void *ctx, const plugin_call_context *call,
+                                          const run_ctx_infill_pattern_init *batch, void **state) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_pattern_prepare", "OKK", plugin.m_infill_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(batch)));
+        int32_t status = 0;
+        if (result != nullptr && PyTuple_Check(result) && PyTuple_GET_SIZE(result) == 2) {
+            status = plugin.infill_callback_status(call, PyTuple_GET_ITEM(result, 0));
+            PyObject *published = PyTuple_GET_ITEM(result, 1);
+            if (published != Py_None) {
+                Py_INCREF(published);
+                *state = published;
+            }
+        } else {
+            if (result != nullptr)
+                PyErr_SetString(PyExc_TypeError, "Python infill preparation did not return a status and state");
+            plugin.report_pipeline_error(call);
+        }
+        Py_XDECREF(result);
+        return status;
+    }
+
+    // Borrow the shared state and one surface and return its diagnosed success status.
+    static int32_t pattern_generate_bridge(void *ctx, const plugin_call_context *call, const void *state,
+                                           const run_ctx_infill_pattern *surface) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_pattern_generate", "OKKO", plugin.m_infill_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(surface)),
+            state != nullptr ? const_cast<PyObject *>(static_cast<const PyObject *>(state)) : Py_None);
+        const int32_t status = plugin.infill_callback_status(call, result);
+        Py_XDECREF(result);
+        return status;
+    }
+
+    // Finish the state once after the host joins generation, and release the owned reference under GIL.
+    static void pattern_finish_bridge(void *ctx, const plugin_call_context *call, void *state) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *owned = static_cast<PyObject *>(state);
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_pattern_finish", "OKO", plugin.m_infill_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)), owned);
+        if (result == nullptr)
+            plugin.report_pipeline_error(call);
+        Py_XDECREF(result);
+        Py_DECREF(owned);
+    }
+
+    // Lend one writable recipe to Python while the interpreter is locked, and return a nonzero value on success.
+    static int32_t recipe_modify_bridge(void *ctx, const plugin_call_context *call,
+                                        const run_ctx_infill_surface_recipe_modifier *recipe) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_recipe_modify", "OKK", plugin.m_infill_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(recipe)));
+        const int32_t status = plugin.infill_callback_status(call, result);
+        Py_XDECREF(result);
+        return status;
     }
 
     // Borrow the descriptor without calling Python, allocating or changing state.
@@ -1161,6 +1279,7 @@ private:
     std::vector<const char *> m_defined_config_key_ptrs;
     PyObject *m_pipeline_api = nullptr;
     PyObject *m_module_api = nullptr;
+    PyObject *m_infill_api = nullptr;
     decltype(&plugin_call_report_error) m_report_call_error = nullptr;
     bool m_has_clear = false;
     // Host hook and Orchestrator owning the messages returned by clear().
@@ -1178,6 +1297,16 @@ private:
         {sizeof(raw_perimeter_generation_module_interface), SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR,
          SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MINOR, this},
         nullptr, nullptr, nullptr, nullptr
+    };
+    raw_infill_pattern_interface m_pattern = {
+        {sizeof(raw_infill_pattern_interface), SLIC3R_PLUGIN_API_INFILL_PATTERN_INTERFACE_MAJOR,
+         SLIC3R_PLUGIN_API_INFILL_PATTERN_INTERFACE_MINOR, this},
+        false, nullptr, &PythonPlugin::pattern_generate_bridge, nullptr
+    };
+    const raw_infill_surface_recipe_modifier_interface m_recipe = {
+        {sizeof(raw_infill_surface_recipe_modifier_interface), SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MAJOR,
+         SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MINOR, this},
+        &PythonPlugin::recipe_modify_bridge
     };
 };
 

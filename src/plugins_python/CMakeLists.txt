@@ -139,6 +139,12 @@ if (TARGET Python3::Python)
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/../libslic3r/Api/plugin/python/steps/perimeter_module.py"
             "$<TARGET_FILE_DIR:python_plugin_loader>/python/steps/perimeter_module.py"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/../libslic3r/Api/plugin/python/steps/infill_pattern.py"
+            "$<TARGET_FILE_DIR:python_plugin_loader>/python/steps/infill_pattern.py"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/../libslic3r/Api/plugin/python/steps/infill_recipe_modifier.py"
+            "$<TARGET_FILE_DIR:python_plugin_loader>/python/steps/infill_recipe_modifier.py"
         COMMAND "${CMAKE_COMMAND}" -E rm -f
             "$<TARGET_FILE_DIR:python_plugin_loader>/python/steps/seam_placer.py"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different

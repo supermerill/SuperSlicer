@@ -337,6 +337,8 @@ class StatelessModuleProbe(PerimeterModulePlugin):
 
 def register_plugin(api):
     """Return disabled plugins for execution and description checks through the normal loader."""
+    from infill_probe import make_providers
+
     # The runtime only activates named production fixtures; these probes stay inactive.
     cases = (
         "success", "none", "error", "general", "unknown_id", "long_utf8",
@@ -351,4 +353,4 @@ def register_plugin(api):
             *(MetadataProbe(case) for case in ("absent", "minimum", "maximum", "label", "tooltip", "positional", "positional_label", "keyword")),
             *(PerimeterModuleProbe(case, api) for case in
               ("success", "error", "cancel", "no_transfer", "after_transfer", "start_none")),
-            StatelessModuleProbe()]
+            StatelessModuleProbe(), *make_providers(api)]

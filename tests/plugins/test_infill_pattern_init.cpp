@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <future>
 #include <initializer_list>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -54,6 +56,8 @@ The step-level cases also run the default generator with a failing pattern and
 with recipe-modifier probes. They check that callback failures stop the runner
 at the correct phase, that modifiers keep earlier edits but do not call a later
 provider, and that a modifier can observe contained pattern-callback results.
+The packaged Python case drives the same native generator and requires
+overlap inside the pattern's Python body, then finish after both exits.
 */
 
 using namespace Slic3r;
@@ -429,6 +433,197 @@ static void prepare_infill_inputs(PreparedPerimeterPrint &fixture, Orchestrator 
     Steps::StepSurfaceGeneration::clear(fixture.print);
     Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, host, fixture.print);
 }
+
+#ifdef SLIC3R_TEST_PYTHON_PLUGINS
+namespace {
+struct PythonInfillMeeting {
+    std::mutex mutex;
+    std::condition_variable ready;
+    struct Lifetime {
+        const void *print;
+        std::map<void *, std::thread::id> arrivals;
+        std::set<void *> exits;
+        bool finish = false, released = false;
+    };
+    std::map<size_t, Lifetime> states;
+    unsigned arrivals = 0;
+    int mode = 0;
+    Print *print_to_cancel = nullptr;
+};
+PythonInfillMeeting python_infill;
+}
+
+// Observe one state, wait for two distinct outputs, and record finish only after both have exited.
+#ifdef _WIN32
+extern "C" __declspec(dllexport) int32_t python_infill_probe_event(int32_t phase, size_t state, void *output);
+#else
+extern "C" int32_t python_infill_probe_event(int32_t phase, size_t state, void *output);
+#endif
+
+extern "C" int32_t python_infill_probe_event(int32_t phase, size_t state, void *output)
+{
+    try {
+        auto &meeting = python_infill;
+        std::unique_lock<std::mutex> lock(meeting.mutex);
+        if (phase == 5)
+            return meeting.mode;
+        if (phase == 0)
+            return state != 0 && output != nullptr &&
+                meeting.states.try_emplace(state, PythonInfillMeeting::Lifetime{output}).second;
+        const auto found = meeting.states.find(state);
+        if (found == meeting.states.end())
+            return 0;
+        auto &lifetime = found->second;
+        if (phase == 6)
+            return output == lifetime.print;
+        const size_t expected = meeting.mode == 5 ? 0 : meeting.mode == 6 ? 1 : 2;
+        if (phase == 1 && lifetime.arrivals.size() < expected && output != nullptr &&
+            lifetime.arrivals.emplace(output, std::this_thread::get_id()).second) {
+            if (++meeting.arrivals == 2 && meeting.print_to_cancel != nullptr)
+                meeting.print_to_cancel->cancel();
+            meeting.ready.notify_all();
+            return meeting.ready.wait_for(lock, std::chrono::seconds(5), [&] {
+                return meeting.arrivals == 2;
+            }) ? (meeting.mode == 1 ? -1 : 1) : 0;
+        }
+        if (phase == 2 && lifetime.arrivals.count(output) != 0)
+            return lifetime.exits.insert(output).second;
+        if (phase == 3 && lifetime.exits.size() == expected && !lifetime.finish)
+            return lifetime.finish = true;
+        if (phase == 4 && lifetime.finish && !lifetime.released)
+            return lifetime.released = true;
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Run the packaged recipe chain and pattern through the native discovery and emission dispatcher.
+TEST_CASE("Packaged Python infill pattern joins generation before releasing prepared state",
+          "[plugins][infill][patterns][python]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    REQUIRE(tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) >= 2);
+    const tbb::global_control two_workers(tbb::global_control::max_allowed_parallelism, 2);
+    const int mode = GENERATE(0, 1, 2, 3, 4, 5);
+    CAPTURE(mode);
+    const bool fail = mode == 1 || mode >= 4;
+    const bool cancel = mode == 2;
+    python_infill.states.clear();
+    python_infill.arrivals = 0;
+    python_infill.mode = mode;
+    auto &host = Orchestrator::instance();
+    PreparedPerimeterPrint prepared;
+    python_infill.print_to_cancel = cancel ? &prepared.print : nullptr;
+    TriangleMesh mesh = make_cube(10., 10., 3.);
+    auto right = make_cube(10., 8., 3.);
+    right.translate(14., 0., 0.);
+    mesh.merge(right);
+    prepare_objects_print(prepared.print, prepared.model, {mesh}, gyroid_test_config());
+    constexpr const char *pattern = "python.test.infill.pattern";
+    ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER,
+                               "infill.generator.default", "gyroid", "monotonic", pattern,
+                               "python.test.infill.select", "python.test.infill.density"});
+    REQUIRE(host.get_plugin(pattern)->infill_pattern_interface() != nullptr);
+    REQUIRE(host.get_plugin("python.test.infill.select")->infill_recipe_modifier_interface() != nullptr);
+    REQUIRE(host.get_plugin("python.test.infill.density")->infill_recipe_modifier_interface() != nullptr);
+    CHECK_FALSE(host.get_plugin(pattern)->has_legacy_lifecycle());
+    prepare_infill_inputs(prepared, host);
+    auto &object = prepared.print.object(0);
+    for (size_t index = 1; index < object.layer_count(); ++index)
+        for (LayerSliceIsland &island : object.layer(index).islands())
+            for (LayerRegionIsland &region : island.regions_islands())
+                region.set_fill_surfaces().clear();
+    host.consume_plugin_messages();
+    if (cancel)
+        CHECK_THROWS_AS(Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, prepared.print), CanceledException);
+    else if (fail)
+        CHECK_THROWS(Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, prepared.print));
+    else
+        REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, prepared.print));
+    const bool overlap = mode <= 2;
+    CHECK(python_infill.arrivals == (overlap ? 2u : 0u));
+    REQUIRE(python_infill.states.size() == (overlap || mode == 5 ? 1u : 0u));
+    for (const auto &[token, lifetime] : python_infill.states) {
+        CHECK(lifetime.print == &prepared.print);
+        if (overlap) {
+            REQUIRE(lifetime.arrivals.size() == 2);
+            CHECK(lifetime.arrivals.begin()->second != lifetime.arrivals.rbegin()->second);
+            CHECK(lifetime.exits.size() == 2);
+        }
+        CHECK(lifetime.finish);
+        CHECK(lifetime.released);
+    }
+    REQUIRE(object.layer(0).islands().size() == 2);
+    for (const LayerSliceIsland &island : object.layer(0).islands()) {
+        REQUIRE(island.regions_islands().size() == 1);
+        const auto &region = island.regions_island(0);
+        CHECK(region.has_extrusion(LayerRegionIsland::INFILLS) == !(fail || cancel));
+        if (!fail && !cancel)
+            CHECK(region.extrusion(LayerRegionIsland::INFILLS).total_volume() > 0);
+    }
+    size_t errors = 0, none_runs = 0;
+    for (const auto &message : host.consume_plugin_messages())
+        if (message.level == Orchestrator::PluginMessageLevel::Error) {
+            ++errors;
+            CHECK(message.plugin_id == pattern);
+            const char *text = mode == 1 ? "probe generation failure" :
+                mode == 4 ? "probe prepare failure" : "probe prepare failure after state";
+            CHECK(message.message.find(text) != std::string::npos);
+        } else if (message.plugin_id == pattern && message.message == "pattern generated with None")
+            ++none_runs;
+    CHECK(errors == (fail ? 1u : 0u));
+    CHECK(none_runs == (mode == 3 ? 2u : 0u));
+    python_infill.print_to_cancel = nullptr;
+}
+
+// Use one native generation job per Print so only cross-Print overlap can open the rendezvous.
+TEST_CASE("Packaged Python infill pattern keeps independent Print sessions", "[plugins][python][infill][patterns]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    auto &host = Orchestrator::instance();
+    PreparedPerimeterPrint first, second;
+    prepare_cube_print(first, gyroid_test_config());
+    prepare_cube_print(second, gyroid_test_config());
+    ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER,
+                               "infill.generator.default", "gyroid", "monotonic", "python.test.infill.pattern",
+                               "python.test.infill.select", "python.test.infill.density"});
+    for (PreparedPerimeterPrint *prepared : {&first, &second}) {
+        prepare_infill_inputs(*prepared, host);
+        auto &object = prepared->print.object(0);
+        for (size_t index = 1; index < object.layer_count(); ++index)
+            for (auto &island : object.layer(index).islands())
+                for (auto &region : island.regions_islands())
+                    region.set_fill_surfaces().clear();
+    }
+    python_infill.states.clear();
+    python_infill.arrivals = 0;
+    python_infill.mode = 6;
+    python_infill.print_to_cancel = nullptr;
+    host.consume_plugin_messages();
+    auto worker = std::async(std::launch::async, [&] {
+        Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, first.print);
+    });
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, second.print));
+    REQUIRE_NOTHROW(worker.get());
+    REQUIRE(python_infill.states.size() == 2);
+    CHECK(python_infill.arrivals == 2);
+    std::set<const void *> prints;
+    for (const auto &[token, lifetime] : python_infill.states) {
+        CHECK(prints.insert(lifetime.print).second);
+        CHECK(lifetime.arrivals.size() == 1);
+        CHECK(lifetime.exits.size() == 1);
+        CHECK(lifetime.finish);
+        CHECK(lifetime.released);
+    }
+    CHECK((prints == std::set<const void *>{&first.print, &second.print}));
+    const auto messages = host.consume_plugin_messages();
+    for (const auto &message : messages)
+        INFO(message.plugin_id << ": " << message.message);
+    CHECK(messages.empty());
+}
+
+#endif
 
 TEST_CASE("Default overlaps independent islands and preserves deterministic emission", "[plugins][infill][parallel-infill]")
 {

@@ -1,4 +1,5 @@
 #include "plugin_test_helpers.hpp"
+#include "perimeter_test_helpers.hpp"
 #include "support_grid_test_helpers.hpp"
 
 #include <algorithm>
@@ -618,6 +619,54 @@ const std::vector<InnerCase> &inner_cases()
                                               {"honeycomb", ipHoneycomb, 0.3f, 0.f, false}};
     return cases;
 }
+
+#ifdef SLIC3R_TEST_PYTHON_PLUGINS
+// Use the real support fill consumer, which lends no island or region-island to the pattern.
+TEST_CASE("Support fills a base area with a stateless packaged Python pattern",
+          "[plugins][support-pattern][infill][python]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    auto &host = Orchestrator::instance();
+    constexpr const char *id = "python.test.infill.support_pattern";
+    REQUIRE(host.set_plugin_active(id, true));
+    struct Activation {
+        Orchestrator &host;
+        const char *id;
+        // Keep the stateless provider active until the support service is destroyed.
+        ~Activation() { host.set_plugin_active(id, false); }
+    } activate{host, id};
+    const auto *pattern = host.get_plugin(id)->infill_pattern_interface();
+    REQUIRE(pattern != nullptr);
+    CHECK_FALSE(pattern->requires_preparation);
+    CHECK(pattern->prepare == nullptr);
+    CHECK(pattern->finish == nullptr);
+
+    PatternServiceFixture fixture;
+    const auto runtime_id = fixture.service->resolve_pattern_id(id);
+    REQUIRE(runtime_id != INFILL_PATTERN_RUNTIME_ID_INVALID);
+    const Flow flow = support_test_flow();
+    const raw_infill_pattern_params recipe = inner_recipe(runtime_id, flow, flow.spacing(), 0.5f, 0.f, 0.);
+    const ExPolygons areas{Test::PerimeterPluginTests::rectangle_expolygon(0., 0., 12., 8.)};
+    PluginStorage storage;
+    auto *scratch = reinterpret_cast<storage_handle *>(&storage);
+    slic3r_api::StoredExtrusionEntity output(scratch);
+    Plugin *toolpath = host.get_plugin("support.toolpath.legacy_sparse");
+    REQUIRE(toolpath != nullptr);
+    Orchestrator::RunContext run;
+    PluginExecution execution(host, *toolpath, fixture.print, STEP_SUPPORT_TOOLPATH, run);
+    host.consume_plugin_messages();
+    REQUIRE_NOTHROW(Common::fill_base_areas(slic3r_api::PluginCall(execution.handle()), fixture.payload, scratch, output.mutable_view(),
+        slic3r_api::ExPolygonCollection(reinterpret_cast<const expolygon_collection_handle *>(&areas)),
+        nullptr, recipe, false));
+    const auto &root = *reinterpret_cast<const ExtrusionEntity *>(output.handle());
+    CHECK(root.total_volume() > 0.);
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().plugin_id == id);
+    CHECK(messages.front().level == Orchestrator::PluginMessageLevel::Warning);
+    CHECK(messages.front().message == "Python pattern emitted support paths");
+}
+#endif
 
 Flow support_test_flow()
 {
