@@ -78,16 +78,19 @@ class PythonExecutionContextTests(unittest.TestCase):
         self.assertEqual(singleton.exclusive_group, "test.singleton")
         self.assertEqual(service.exclusive_group, "")
 
-    def test_perimeter_module_publication_is_unavailable(self):
-        """Report why the legacy wrapper cannot expose the typed service."""
+    def test_perimeter_module_publishes_only_overridden_hooks(self):
+        """Select typed hooks without offering the unsupported legacy record."""
         module = importlib.import_module("steps.perimeter_module")
-        message = "Python perimeter modules are unavailable"
-        with self.assertRaisesRegex(RuntimeError, message):
-            module.PerimeterModuleContext.from_perimeter_module_run_context(None, 1)
-        with self.assertRaisesRegex(RuntimeError, message):
-            module.PerimeterModuleContext().publish(after=lambda *_: None)
-        with self.assertRaisesRegex(RuntimeError, message):
-            module.PublishedPerimeterGenerationModule(None, None, None, None, None)
+
+        class Module(module.PerimeterModulePlugin):
+            def after(self, call, state, tree, node):
+                """Leave the borrowed node unchanged."""
+
+        provider = Module("test.module")
+        self.assertEqual(provider.step, self.api_module.PERIMETER_GENERATION_MODULE)
+        self.assertEqual(provider._slic3r_module_hooks(), 4)
+        self.assertFalse(hasattr(module, "PerimeterModuleContext"))
+        self.assertFalse(hasattr(module, "PublishedPerimeterGenerationModule"))
 
     def test_low_level_polyholes_releases_partial_allocations_on_failure(self):
         """Inject allocation and point-building failures; every created polygon is freed without touching an unrelated storage allocation."""

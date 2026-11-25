@@ -4,8 +4,15 @@
 #include "plugin_test_helpers.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <future>
+#include <map>
+#include <mutex>
+#include <set>
 #include <stdexcept>
+#include <thread>
 
 #include <tbb/global_control.h>
 
@@ -15,6 +22,11 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PerimeterStepViews.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
+#include "libslic3r/Steps/StepGeneratePerimeter.hpp"
+#include "libslic3r/Utils.hpp"
+#include "test_data.hpp"
 
 #include <cstring>
 
@@ -30,6 +42,8 @@ both providers. Each fixture owns copied output trees.
 
 Test-only modules request cancellation or raise errors inside the host's normal
 perimeter-module lifecycle; none replaces the production error reporting path.
+The packaged module calls python_module_probe_event from inside the Python hooks.
+It waits for a second native thread and records end and release for each tree.
 */
 
 namespace {
@@ -236,6 +250,161 @@ BoundaryExceptionModule &registered_boundary_exception_module()
 }
 
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
+struct PythonModuleTree {
+    const void *print;
+    unsigned stage = 0;
+    std::thread::id worker;
+};
+std::mutex python_module_mutex;
+std::condition_variable python_module_gate;
+std::map<size_t, PythonModuleTree> python_module_trees;
+unsigned python_module_arrivals = 0;
+bool python_module_cancel = false;
+} // namespace
+
+// Record the tree phase. At node entry, wait at most five seconds for both Python bodies.
+// Validate the callback's Print identity and cancel it before either body returns if requested.
+#ifdef _WIN32
+extern "C" __declspec(dllexport) int32_t python_module_probe_event(int32_t phase, size_t token, void *print);
+#else
+extern "C" int32_t python_module_probe_event(int32_t phase, size_t token, void *print);
+#endif
+
+extern "C" int32_t python_module_probe_event(int32_t phase, size_t token, void *print)
+{
+    try {
+        std::unique_lock<std::mutex> lock(python_module_mutex);
+        if (phase == 0)
+            return print != nullptr && python_module_trees.try_emplace(token, PythonModuleTree{print}).second;
+        const auto item = python_module_trees.find(token);
+        if (item == python_module_trees.end())
+            return 0;
+        auto &tree = item->second;
+        if (phase == 1 && tree.stage == 0 && print == tree.print) {
+            tree.worker = std::this_thread::get_id();
+            tree.stage = 1;
+            if (++python_module_arrivals == 2 && python_module_cancel)
+                static_cast<Print *>(print)->cancel();
+            python_module_gate.notify_all();
+            return python_module_gate.wait_for(lock, std::chrono::seconds(5), [] {
+                return python_module_arrivals == 2;
+            }) ? 1 : 0;
+        }
+        if ((phase == 2 && tree.stage == 1) ||
+            (phase == 3 && print == tree.print && (tree.stage == 0 || tree.stage == 2)) ||
+            (phase == 4 && tree.stage == 3)) {
+            tree.stage = unsigned(phase);
+            return 1;
+        }
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+namespace {
+// Verify the actual host orders Python tree hooks and drops states after completion or stop.
+TEST_CASE("Packaged Python perimeter modules join their hooks before releasing tree state",
+          "[plugins][python][perimeter][perimeter-module]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    REQUIRE(tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) >= 2);
+    const tbb::global_control two_workers(tbb::global_control::max_allowed_parallelism, 2);
+    const std::string scenario = GENERATE("success", "error", "cancel", "no_transfer", "after_transfer", "stateless", "start_none");
+    CAPTURE(scenario);
+    auto &host = Orchestrator::instance();
+    const std::string id = "python.test.module." + scenario;
+    const Plugin *plugin = host.get_plugin(id);
+    REQUIRE(plugin != nullptr);
+    REQUIRE(host.set_plugin_active(id, true));
+    REQUIRE(plugin->perimeter_module_interface() != nullptr);
+    CHECK_FALSE(plugin->has_legacy_lifecycle());
+    CHECK((plugin->perimeter_module_interface()->start == nullptr) == (scenario == "stateless"));
+    REQUIRE(host.set_plugin_active(id, false));
+
+    python_module_trees.clear();
+    python_module_arrivals = 0;
+    python_module_cancel = scenario == "cancel";
+    const bool overlap = scenario == "success" || scenario == "error" || scenario == "cancel";
+    ExPolygons islands{rectangle_expolygon(-9., -6., -1., 6.)};
+    if (overlap)
+        islands.push_back(rectangle_expolygon(1., -6., 9., 6.));
+    const auto capture = run_perimeter_cancellation_case(perimeter_config({}), {SIMPLE_PERIMETER_GENERATOR, id.c_str()},
+                                                          0, &islands);
+    const bool error = scenario == "error" || scenario == "no_transfer" || scenario == "after_transfer";
+    CHECK(capture.runtime_error == error);
+    CHECK(capture.host_cancelled == (scenario == "cancel"));
+    CHECK_FALSE(capture.plugin_cancelled);
+    CHECK(python_module_arrivals == (overlap ? 2u : 0u));
+    REQUIRE(python_module_trees.size() == (overlap ? 2u : scenario == "after_transfer" ? 1u : 0u));
+    for (const auto &[token, tree] : python_module_trees)
+        CHECK(tree.stage == 4);
+    if (overlap)
+        CHECK(python_module_trees.begin()->second.worker != python_module_trees.rbegin()->second.worker);
+    REQUIRE(capture.error_messages.size() == (error ? 1u : 0u));
+    if (error) {
+        CHECK(capture.error_messages.front().plugin_id == id);
+        CHECK(capture.error_messages.front().step == PERIMETER_GENERATION_MODULE);
+        const char *message = scenario == "error" ? "module node failure" :
+            scenario == "no_transfer" ? "module start failure" : "module stop after transfer";
+        CHECK(capture.error_messages.front().message.find(message) != std::string::npos);
+    }
+    if (scenario == "start_none") {
+        std::vector<std::string> warnings;
+        for (const auto &message : capture.warning_messages)
+            if (message.plugin_id == id)
+                warnings.push_back(message.message);
+        CHECK((warnings == std::vector<std::string>{"module start returned None", "module node received None",
+                                                   "module end received None"}));
+    }
+    const bool published = scenario == "success" || scenario == "stateless" || scenario == "start_none";
+    for (const auto &counts : capture.island_output_counts)
+        CHECK((counts[0] > 0) == published);
+}
+
+// Keep the provider active while two separate Prints enter its Python hook at the same time.
+TEST_CASE("Packaged Python perimeter module keeps independent Print sessions", "[plugins][python][perimeter-module]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    auto &host = Orchestrator::instance();
+    PreparedPerimeterPrint first, second;
+    const auto config = perimeter_config({});
+    prepare_objects_print(first.print, first.model, {make_cube(8., 8., 1.)}, config);
+    prepare_objects_print(second.print, second.model, {make_cube(10., 6., 1.)}, config);
+    REQUIRE(first.print.object(0).layer_count() == 1);
+    REQUIRE(second.print.object(0).layer_count() == 1);
+    const auto previous = host.get_active_plugins_for_step(STEP_PERIMETER);
+    const ScopeGuard active([&] {
+        host.set_plugin_active("python.test.module.success", false);
+        host.set_plugin_active(SIMPLE_PERIMETER_GENERATOR, false);
+        for (const Plugin *provider : previous)
+            host.set_plugin_active(provider->get_id(), true);
+    });
+    for (const Plugin *provider : previous)
+        REQUIRE(host.set_plugin_active(provider->get_id(), false));
+    REQUIRE(host.set_plugin_active(SIMPLE_PERIMETER_GENERATOR, true));
+    REQUIRE(host.set_plugin_active("python.test.module.success", true));
+    python_module_trees.clear();
+    python_module_arrivals = 0;
+    python_module_cancel = false;
+    host.consume_plugin_messages();
+    auto worker = std::async(std::launch::async, [&] {
+        Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, host, first.print);
+    });
+    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, host, second.print));
+    REQUIRE_NOTHROW(worker.get());
+    REQUIRE(python_module_trees.size() == 2);
+    CHECK(python_module_arrivals == 2);
+    CHECK(python_module_trees.begin()->second.worker != python_module_trees.rbegin()->second.worker);
+    std::set<const void *> prints;
+    for (const auto &[token, tree] : python_module_trees) {
+        CHECK(prints.insert(tree.print).second);
+        CHECK(tree.stage == 4);
+    }
+    CHECK((prints == std::set<const void *>{&first.print, &second.print}));
+    CHECK(host.consume_plugin_messages().empty());
+}
+
 bool has_error_message(const PerimeterCancellationCapture &capture, const std::string &expected)
 {
     for (const PerimeterCancellationCapture::Error &error : capture.error_messages)

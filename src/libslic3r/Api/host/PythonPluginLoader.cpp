@@ -27,7 +27,9 @@
    Initialization and cleanup return stored diagnostic ids on failure.
    A PluginPipeline instance instead exposes a stable slic3r.pipeline table.
    Its setup transfers one Python session reference to the bridge, run borrows
-   it, and finalize releases it after joined work. Each callback attaches
+   it, and finalize releases it after joined work. A PerimeterModulePlugin
+   exposes the hooks implemented for a perimeter tree. Start transfers tree
+   state, node hooks borrow it, and end releases it. Each callback attaches
    its thread to Python without holding a provider or registry mutex.
    send_python_log() uses orchestrator_send_log() after resolving application
    functions. The function comments describe errors during loading and execution.
@@ -44,7 +46,10 @@
        call_python_void
      pipeline_setup_bridge / pipeline_run_bridge / pipeline_finalize_bridge
        PyObject_CallMethod (enter Python with the borrowed host context)
-       report_pipeline_error (report bridge failures through the host) */
+       report_pipeline_error (report bridge failures through the host)
+     module_start_bridge / module_node_bridge / module_end_bridge
+       PyObject_CallMethod (lend the tree and node under the interpreter lock)
+       report_pipeline_error (report bridge failures on the module's call) */
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -91,6 +96,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
+#include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 
@@ -724,15 +730,29 @@ bool python_plugin_has_clear(PyObject *plugin, const std::string &plugin_id)
     return true;
 }
 
-// Recognize the SDK base without importing it for legacy packages or invoking Python instance hooks.
-bool is_python_pipeline(PyObject *plugin) noexcept;
+// Recognize a base already loaded by the provider without importing it or calling Python hooks.
+bool has_python_base(PyObject *plugin, const char *module_name, const char *base_name) noexcept;
 
-bool is_python_pipeline(PyObject *plugin) noexcept
+bool has_python_base(PyObject *plugin, const char *module_name, const char *base_name) noexcept
 {
-    PyObject *module = PyDict_GetItemString(PyImport_GetModuleDict(), "slic3r_pipeline");
+    PyObject *module = PyDict_GetItemString(PyImport_GetModuleDict(), module_name);
     PyObject *base = module == nullptr || !PyModule_Check(module)
-        ? nullptr : PyDict_GetItemString(PyModule_GetDict(module), "PluginPipeline");
+        ? nullptr : PyDict_GetItemString(PyModule_GetDict(module), base_name);
     return base != nullptr && PyType_Check(base) && PyType_IsSubtype(Py_TYPE(plugin), reinterpret_cast<PyTypeObject *>(base));
+}
+
+// Read an integer hook mask while the interpreter is locked. Borrow the provider
+// and strings; convert Python lookup or conversion failure into a load error.
+long read_hook_mask(PyObject *plugin, const char *method, const char *label);
+
+long read_hook_mask(PyObject *plugin, const char *method, const char *label)
+{
+    PyObject *result = PyObject_CallMethod(plugin, method, nullptr);
+    const long mask = result == nullptr ? -1 : PyLong_AsLong(result);
+    Py_XDECREF(result);
+    if (PyErr_Occurred())
+        throw std::runtime_error(std::string("Cannot read Python ") + label + " hooks: " + take_python_error());
+    return mask;
 }
 
 // Attach to CPython for a callback, releasing the GIL only after its objects have been released.
@@ -766,10 +786,14 @@ public:
         , m_dependencies(string_list_attribute(plugin, "dependencies"))
         , m_used_config_keys(used_config_key_list_attribute(plugin, "used_config_keys"))
         , m_defined_config_keys(string_list_attribute(plugin, "defined_config_keys"))
-        , m_pipeline_api(is_python_pipeline(plugin) ? api : nullptr)
+        , m_pipeline_api(has_python_base(plugin, "slic3r_pipeline", "PluginPipeline") ? api : nullptr)
+        , m_module_api(m_step == PERIMETER_GENERATION_MODULE &&
+                       has_python_base(plugin, "steps.perimeter_module", "PerimeterModulePlugin") ? api : nullptr)
         , m_report_call_error(functions.report_call_error)
-        , m_has_clear(m_pipeline_api == nullptr && python_plugin_has_clear(plugin, m_id))
+        , m_has_clear(m_pipeline_api == nullptr && m_module_api == nullptr && python_plugin_has_clear(plugin, m_id))
     {
+        if (m_module_api != nullptr)
+            set_module_hooks(plugin);
         for (const std::string &dependency : m_dependencies)
             m_dependency_ptrs.push_back(dependency.c_str());
         for (const PythonUsedConfigKey &key : m_used_config_keys) {
@@ -791,6 +815,7 @@ public:
         };
         Py_INCREF(m_plugin);
         Py_XINCREF(m_pipeline_api);
+        Py_XINCREF(m_module_api);
     }
 
     // Release the provider and its optional pipeline API reference while holding the GIL.
@@ -799,18 +824,19 @@ public:
         PyGILState_STATE gil_state = PyGILState_Ensure();
         Py_DECREF(m_plugin);
         Py_XDECREF(m_pipeline_api);
+        Py_XDECREF(m_module_api);
         PyGILState_Release(gil_state);
     }
 
-    // Publish a stable instance table. A pipeline provider never exposes legacy hooks.
+    // Publish a stable instance table, omitting legacy hooks for providers with a typed table.
     plugin_instance c_instance()
     {
         plugin_instance instance = {};
         instance.ctx = this;
         m_instance_vtable = vtable();
         // A null callback must remain distinguishable from a Python method that participates in cleanup.
-        if (m_pipeline_api != nullptr) {
-            m_instance_vtable.get_interface = &PythonPlugin::get_pipeline_bridge;
+        if (m_pipeline_api != nullptr || m_module_api != nullptr) {
+            m_instance_vtable.get_interface = &PythonPlugin::get_interface_bridge;
             m_instance_vtable.setup = nullptr;
             m_instance_vtable.setup_run = nullptr;
             m_instance_vtable.run = nullptr;
@@ -822,11 +848,18 @@ public:
     }
 
 private:
-    // Return the provider-owned table for the exact pipeline identifier without entering Python.
-    static const raw_interface_header *get_pipeline_bridge(void *ctx, const char *id) noexcept
+    // Lend the table matching the registered provider and exact interface ID without entering Python.
+    static const raw_interface_header *get_interface_bridge(void *ctx, const char *id) noexcept
     {
-        return id != nullptr && std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID
-            ? &static_cast<const PythonPlugin *>(ctx)->m_pipeline.header : nullptr;
+        if (id == nullptr)
+            return nullptr;
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        const std::string_view name(id);
+        if (plugin.m_pipeline_api != nullptr && name == SLIC3R_PIPELINE_INTERFACE_ID)
+            return &plugin.m_pipeline.header;
+        if (plugin.m_module_api != nullptr && name == SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID)
+            return &plugin.m_module.header;
+        return nullptr;
     }
 
     // Diagnose a bridge failure through the borrowed call, and clear any pending Python exception.
@@ -888,6 +921,67 @@ private:
             PyErr_Clear();
         Py_XDECREF(result);
         Py_DECREF(owned);
+    }
+
+    // Install optional hooks before registration. Reject an invalid hook mask without retaining the Python object.
+    void set_module_hooks(PyObject *plugin)
+    {
+        const long mask = read_hook_mask(plugin, "_slic3r_module_hooks", "perimeter");
+        if (mask < 0 || mask > 15)
+            throw std::runtime_error("Invalid Python perimeter hook mask");
+        m_module.start = mask & 1 ? &PythonPlugin::module_start_bridge : nullptr;
+        m_module.before = mask & 2 ? &PythonPlugin::module_node_bridge<false> : nullptr;
+        m_module.after = mask & 4 ? &PythonPlugin::module_node_bridge<true> : nullptr;
+        m_module.end = mask & 8 ? &PythonPlugin::module_end_bridge : nullptr;
+    }
+
+    // Borrow a tree during start; return one owned Python reference or null after reporting an adapter failure.
+    static void *module_start_bridge(void *ctx, const plugin_call_context *call, perimeter_generation_context *tree) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_module_start", "OKK", plugin.m_module_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(tree)));
+        if (result == nullptr)
+            plugin.report_pipeline_error(call);
+        else if (result != Py_None)
+            return result;
+        Py_XDECREF(result);
+        return nullptr;
+    }
+
+    // Lend state and node to the selected hook while the interpreter is locked, reporting errors on its call.
+    template<bool After>
+    static void module_node_bridge(void *ctx, void *state, const plugin_call_context *call,
+                                   perimeter_generation_context *tree, perimeter_node *node) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_module_node", "OKKKOO", plugin.m_module_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(tree)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(node)),
+            state != nullptr ? static_cast<PyObject *>(state) : Py_None, After ? Py_True : Py_False);
+        if (result == nullptr)
+            plugin.report_pipeline_error(call);
+        Py_XDECREF(result);
+    }
+
+    // Give end the optional state and release its reference under the interpreter lock even on failure.
+    static void module_end_bridge(void *ctx, void *state, const plugin_call_context *call,
+                                  perimeter_generation_context *tree) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *owned = static_cast<PyObject *>(state);
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_module_end", "OKKO", plugin.m_module_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(tree)), owned != nullptr ? owned : Py_None);
+        if (result == nullptr)
+            plugin.report_pipeline_error(call);
+        Py_XDECREF(result);
+        Py_XDECREF(owned);
     }
 
     // Borrow the descriptor without calling Python, allocating or changing state.
@@ -1066,6 +1160,7 @@ private:
     std::vector<std::string> m_defined_config_keys;
     std::vector<const char *> m_defined_config_key_ptrs;
     PyObject *m_pipeline_api = nullptr;
+    PyObject *m_module_api = nullptr;
     decltype(&plugin_call_report_error) m_report_call_error = nullptr;
     bool m_has_clear = false;
     // Host hook and Orchestrator owning the messages returned by clear().
@@ -1078,6 +1173,11 @@ private:
         {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
          SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, this},
         &PythonPlugin::pipeline_setup_bridge, &PythonPlugin::pipeline_run_bridge, &PythonPlugin::pipeline_finalize_bridge
+    };
+    raw_perimeter_generation_module_interface m_module = {
+        {sizeof(raw_perimeter_generation_module_interface), SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR,
+         SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MINOR, this},
+        nullptr, nullptr, nullptr, nullptr
     };
 };
 

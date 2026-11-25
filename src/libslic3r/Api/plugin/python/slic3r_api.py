@@ -152,7 +152,6 @@ from steps.layer_height import *
 from steps.slicing import *
 from steps.post_slicing import *
 from steps.perimeter import *
-from steps.perimeter_module import *
 from steps.gcode_firmware import *
 from steps.gcode_thumbnail import *
 from steps.post_perimeter import *
@@ -1060,10 +1059,6 @@ class Slic3rAPI:
     @abi_requires_headers("steps/slic3r_step_perimeter.h")
     def perimeter_context(self, run_ctx_address: int) -> PerimeterContext | None:
         return PerimeterContext.from_perimeter_run_context(self, run_ctx_address)
-
-    @abi_requires_headers("steps/slic3r_step_perimeter.h")
-    def perimeter_module_context(self, run_ctx_address: int) -> PerimeterModuleContext | None:
-        return PerimeterModuleContext.from_perimeter_module_run_context(self, run_ctx_address)
 
     @abi_requires_headers("steps/slic3r_step_surface_generation.h")
     def surface_generation_context(self, run_ctx_address: int) -> SurfaceGenerationContext | None:

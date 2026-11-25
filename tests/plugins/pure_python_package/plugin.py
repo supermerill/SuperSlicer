@@ -1,3 +1,10 @@
+"""Supply installed test providers for the native Python loader tests.
+
+register_plugin returns providers for metadata, cleanup, pipeline sessions
+and perimeter hook dispatch. The perimeter providers report tree events
+to a bounded rendezvous exported by the test executable.
+"""
+
 import ctypes
 import weakref
 
@@ -12,6 +19,7 @@ from slic3r_api import (
     store_error_message,
 )
 from slic3r_pipeline import Execution, PipelineStatus, PluginCancelled, PluginPipeline, Session, SKIP
+from steps.perimeter_module import PerimeterModulePlugin
 from steps.post_slicing import PostSlicingBatch
 
 
@@ -255,6 +263,78 @@ class PipelineProbe(PluginPipeline[PostSlicingBatch, Session]):
             raise RuntimeError("finalize error")
 
 
+class PerimeterModuleProbe(PerimeterModulePlugin):
+    """Track a state per tree through concurrent node calls and cleanup."""
+
+    def __init__(self, case, api):
+        """Choose a scenario and bind the test executable's probe export."""
+        super().__init__("python.test.module." + case)
+        self.case = case
+        self.event = api.host.python_module_probe_event
+        self.event.argtypes = [ctypes.c_int32, ctypes.c_size_t, ctypes.c_void_p]
+        self.event.restype = ctypes.c_int32
+
+    def start(self, call, tree):
+        """Return a session, a warning, or a failure before any state is transferred."""
+        if self.case == "no_transfer":
+            raise ValueError("module start failure")
+        if self.case == "start_none":
+            call.report_warning("module start returned None")
+            return None
+        state = Session()
+        state.token = id(state)
+        weakref.finalize(state, self.event, 4, state.token, None)
+        assert self.event(0, state.token, tree.perimeter_generation_print().c_handle()) == 1
+        if self.case == "after_transfer":
+            call.report_error("module stop after transfer")
+        return state
+
+    def after(self, call, state, tree, node):
+        """Hold the first depth in flight until another tree also enters Python."""
+        if node.perimeter_idx() != 0:
+            return
+        if self.case == "start_none":
+            assert state is None
+            call.report_warning("module node received None")
+            return
+        token = state.token
+        target = tree.perimeter_generation_print().c_handle()
+        try:
+            arrival = self.event(1, token, target)
+            assert arrival != 0, "second module body did not arrive"
+            if self.case == "error":
+                raise RuntimeError("module node failure")
+            call.throw_if_cancelled()
+        finally:
+            assert self.event(2, token, None) == 1
+
+    def end(self, call, state, tree):
+        """Record cleanup without using the tree once the hook returns."""
+        if self.case == "start_none":
+            assert state is None
+            call.report_warning("module end received None")
+            return
+        assert self.event(3, state.token, tree.perimeter_generation_print().c_handle()) == 1
+
+
+class StatelessModuleProbe(PerimeterModulePlugin):
+    """Check that the host enters and ends a module with no start hook."""
+
+    def __init__(self):
+        """Register a stateless module without allocating a session."""
+        super().__init__("python.test.module.stateless")
+
+    def after(self, call, state, tree, node):
+        """Verify the loader turns a null state into None."""
+        assert state is None
+        call.report_warning("stateless node")
+
+    def end(self, call, state, tree):
+        """Verify an entered stateless module is ended with None."""
+        assert state is None
+        call.report_warning("stateless end")
+
+
 def register_plugin(api):
     """Return disabled plugins for execution and description checks through the normal loader."""
     # The runtime only activates named production fixtures; these probes stay inactive.
@@ -268,4 +348,7 @@ def register_plugin(api):
             *(PipelineProbe(case, api) for case in ("success", "skip", "none", "setup_error",
                                                     "false_cancel", "error", "finalize_error", "overlap",
                                                     "cancel_after_setup", "error_then_finalize")),
-            *(MetadataProbe(case) for case in ("absent", "minimum", "maximum", "label", "tooltip", "positional", "positional_label", "keyword"))]
+            *(MetadataProbe(case) for case in ("absent", "minimum", "maximum", "label", "tooltip", "positional", "positional_label", "keyword")),
+            *(PerimeterModuleProbe(case, api) for case in
+              ("success", "error", "cancel", "no_transfer", "after_transfer", "start_none")),
+            StatelessModuleProbe()]

@@ -174,7 +174,7 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertEqual(catalog["c_functions"]["plugin_call_" + name], [header])
 
     def test_perimeter_module_contract(self):
-        """Check the ABI slot, generated hook signatures and manifest without enabling Python providers."""
+        """Check the ABI slot, generated hook signatures and manifest of the typed module."""
         import ctypes
         namespace = {}
         exec(self.generator.generate(), namespace)

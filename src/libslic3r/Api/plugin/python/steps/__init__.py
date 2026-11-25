@@ -15,7 +15,6 @@ from .layer_height import LayerConfigRange, LayerDescriptor, LayerHeightContext
 from .slicing import SlicingContext, SlicingLayerRange, SlicingVolumeRegion
 from .post_slicing import PostSlicingContext
 from .perimeter import PerimeterContext, PerimeterGenerationContextView, PerimeterNodeView
-from .perimeter_module import PerimeterModuleContext, PublishedPerimeterGenerationModule
 from .gcode_firmware import (
     GCodeScriptConfig,
     GCodeScriptContext,
@@ -63,8 +62,6 @@ __all__ = [
     "PerimeterContext",
     "PerimeterGenerationContextView",
     "PerimeterNodeView",
-    "PerimeterModuleContext",
-    "PublishedPerimeterGenerationModule",
     "GCodeScriptConfig",
     "GCodeScriptContext",
     "GCodeScriptProcessorView",
