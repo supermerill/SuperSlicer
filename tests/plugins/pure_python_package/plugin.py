@@ -340,6 +340,7 @@ def register_plugin(api):
     from infill_generator_probe import InfillGeneratorProbe
     from infill_probe import make_providers
     from layer_edit_probe import LayerEditProbe
+    from ported_steps_probe import make_view_providers
 
     # The runtime only activates named production fixtures; these probes stay inactive.
     cases = (
@@ -355,4 +356,5 @@ def register_plugin(api):
             *(MetadataProbe(case) for case in ("absent", "minimum", "maximum", "label", "tooltip", "positional", "positional_label", "keyword")),
             *(PerimeterModuleProbe(case, api) for case in
               ("success", "error", "cancel", "no_transfer", "after_transfer", "start_none")),
-            StatelessModuleProbe(), *make_providers(api), InfillGeneratorProbe(), InfillGeneratorProbe(True), LayerEditProbe(False), LayerEditProbe(True)]
+            StatelessModuleProbe(), *make_providers(api), InfillGeneratorProbe(), InfillGeneratorProbe(True), LayerEditProbe(False), LayerEditProbe(True),
+            *make_view_providers()]

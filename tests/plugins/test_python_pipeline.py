@@ -162,8 +162,8 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNone(plugin._slic3r_pipeline_setup(self.api, self.raw.STEP_PRE_PERIMETER, 123, 0))
         self.assertEqual(self.host.errors, [
             "Python pipeline_setup failed: Unsupported Python pipeline step STEP_PRE_PERIMETER; "
-            "supported steps: STEP_POST_SLICING, STEP_PERIMETER, STEP_POST_PERIMETER, STEP_SURFACE_GENERATION, "
-            "STEP_INFILL, STEP_LAYER_EXTRUSION_EDIT"
+            "supported steps: STEP_LAYER_HEIGHT, STEP_SLICING, STEP_POST_SLICING, STEP_PERIMETER, "
+            "STEP_POST_PERIMETER, STEP_SURFACE_GENERATION, STEP_INFILL, STEP_POST_INFILL, STEP_LAYER_EXTRUSION_EDIT"
         ])
 
     def test_diagnostics_escape_isolated_surrogates(self):

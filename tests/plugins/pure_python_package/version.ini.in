@@ -15,3 +15,6 @@ slic3r_infill_recipe_modifier.h = 1.0
 steps/slic3r_step_infill.h = 2.1
 steps/slic3r_step_layer_extrusion_edit.h = 1.2
 slic3r_printing_plan.h = 7.0
+steps/slic3r_step_layer_height.h = 1.1
+steps/slic3r_step_slicing.h = 1.1
+steps/slic3r_step_post_infill.h = 1.1

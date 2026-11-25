@@ -4,6 +4,12 @@
 #/|/
 
 """
+Pipeline providers get SlicingBatch from Execution.payload and borrow
+SlicingObject through object_at(); legacy providers use SlicingContext.
+Object inputs and mutable destinations expire when the callback returns.
+For pipeline mesh slicing, the temporary cancellation callback only polls
+Execution.call. Native mesh workers can invoke it until synchronous
+slicing returns, and Python polls it while processing the resulting layers.
 Python helper for STEP_SLICING plugins.
 
 Slicing plugins create or edit raw LayerRegion slices for one object. The
@@ -54,6 +60,8 @@ from typing import Iterable, Iterator
 
 from slic3r_api_generated import (
     CMeshSlicingParams,
+    PipelineSlicingPayload,
+    PLUGIN_IS_CANCELLED,
     PluginRunContext,
     RunCtxSlicing,
     STEP_SLICING,
@@ -148,30 +156,20 @@ class SlicingVolumeRegion:
 
 
 @abi_requires_headers("steps/slic3r_step_slicing.h")
-class SlicingContext(PluginRunContextView):
+class SlicingObject:
     """
     High-level wrapper around the STEP_SLICING payload.
 
-    The context is valid only for the current PluginBase.run() call. Mutable
+    The object view is valid only for the current callback. Mutable
     slices returned by borrow_layer_region_slices() are borrowed host storage;
     do not free them through plugin storage.
     """
 
-    def __init__(self, api, common: PluginRunContext, payload: RunCtxSlicing) -> None:
-        super().__init__(api, common)
+    def __init__(self, api, payload: RunCtxSlicing, call=None) -> None:
+        """Borrow the surface destinations and optional pipeline call."""
+        self.api = api
         self.payload = payload
-
-    @classmethod
-    def from_slicing_run_context(cls, api, run_ctx_address: int) -> "SlicingContext | None":
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_SLICING or not common.data:
-            return None
-        payload = ctypes.cast(common.data, ctypes.POINTER(RunCtxSlicing)).contents
-        if not payload.print or not payload.object or not payload.layer_region_borrow_mutable_slices:
-            return None
-        return cls(api, common, payload)
+        self._call = call
 
     def slicing_print(self) -> Print:
         return Print(self.api, self.payload.print)
@@ -215,12 +213,75 @@ class SlicingContext(PluginRunContextView):
         before it, raises ValueError before anything is allocated. The raw slicing polls the
         cancellation of this step context and raises PluginCancelled when it is cancelled.
         """
+        if self._call is None:
+            return volume.mesh().slice_to_expolygons(
+                self.plugin_storage(), volume.matrix(), z_mm_by_layer, params, ctypes.addressof(self.common)
+            )
+        call = self._call
+        call.throw_if_cancelled()
+
+        def is_cancelled(_user):
+            """Let native mesh workers poll only the borrowed pipeline call."""
+            try:
+                return int(call.is_cancelled())
+            except BaseException:
+                return 1
+
+        callback = PLUGIN_IS_CANCELLED(is_cancelled)
+        cancellation = PluginRunContext()
+        cancellation.is_cancelled = callback
         return volume.mesh().slice_to_expolygons(
-            self.plugin_storage(), volume.matrix(), z_mm_by_layer, params, ctypes.addressof(self.common)
+            call.execution_storage(), volume.matrix(), z_mm_by_layer, params, cancellation
         )
 
+
+@abi_requires_headers("steps/slic3r_step_slicing.h")
+class SlicingContext(SlicingObject, PluginRunContextView):
+    """Lend the legacy run context together with one object's slicing destinations."""
+
+    def __init__(self, api, common: PluginRunContext, payload: RunCtxSlicing) -> None:
+        """Borrow both legacy records without retaining the Print."""
+        PluginRunContextView.__init__(self, api, common)
+        SlicingObject.__init__(self, api, payload)
+
+    @classmethod
+    def from_slicing_run_context(cls, api, run_ctx_address: int) -> "SlicingContext | None":
+        """Check the legacy step and required handles before creating its view."""
+        if not run_ctx_address:
+            return None
+        common = PluginRunContext.from_address(int(run_ctx_address))
+        if common.step != STEP_SLICING or not common.data:
+            return None
+        payload = ctypes.cast(common.data, ctypes.POINTER(RunCtxSlicing)).contents
+        if not payload.print or not payload.object or not payload.layer_region_borrow_mutable_slices:
+            return None
+        return cls(api, common, payload)
+
+
+@abi_requires_headers("steps/slic3r_step_slicing.h")
+class SlicingBatch:
+    """Borrow the objects that will receive slices."""
+
+    def __init__(self, api, call, address: int) -> None:
+        """Borrow the host array and the pipeline call for this callback."""
+        self._api = api
+        self._call = call
+        self._record = PipelineSlicingPayload.from_address(address)
+
+    def object_count(self) -> int:
+        """Return the number of assigned objects."""
+        return self._record.count
+
+    def object_at(self, index: int) -> SlicingObject:
+        """Borrow the slicing destinations of one object."""
+        if not 0 <= index < self.object_count():
+            raise IndexError(index)
+        return SlicingObject(self._api, self._record.objects[index], self._call)
+
 __all__ = [
+    "SlicingBatch",
     "SlicingContext",
+    "SlicingObject",
     "SlicingLayerRange",
     "SlicingVolumeRegion",
 ]

@@ -4,6 +4,11 @@
 #/|/
 
 """
+Pipeline providers borrow LayerHeightBatch from Execution.payload and
+visit LayerHeightObject with object_at(). Legacy providers obtain
+LayerHeightContext from their run context. Both borrow the profile inputs
+and setter only until the callback returns; pipeline code uses
+Execution.call for cancellation and diagnostics.
 Python helper for STEP_LAYER_HEIGHT plugins.
 
 Layer-height plugins receive one object and must publish an explicit list of
@@ -56,7 +61,7 @@ from typing import Iterable, Iterator
 from slic3r_api_generated import (
     CLayerConfigRange,
     PluginRunContext,
-    RunCtxLayerHeightGeneration,
+    RunCtxLayerHeightGeneration, PipelineLayerHeightPayload,
     STEP_LAYER_HEIGHT,
 )
 from slic3r_datatree_views import Config, Object, Print
@@ -115,7 +120,7 @@ class LayerConfigRange:
 
 
 @abi_requires_headers("steps/slic3r_step_layer_height.h")
-class LayerHeightContext(PluginRunContextView):
+class LayerHeightObject:
     """
     High-level wrapper around the STEP_LAYER_HEIGHT payload.
 
@@ -124,22 +129,11 @@ class LayerHeightContext(PluginRunContextView):
     set_layer_descriptors() exactly once to publish the plugin result.
     """
 
-    def __init__(self, api, common: PluginRunContext, payload: RunCtxLayerHeightGeneration) -> None:
-        super().__init__(api, common)
+    def __init__(self, api, payload: RunCtxLayerHeightGeneration) -> None:
+        """Borrow the object and profile setter until this callback returns."""
+        self.api = api
         self.payload = payload
         self._last_descriptor_array = None
-
-    @classmethod
-    def from_layer_height_run_context(cls, api, run_ctx_address: int) -> "LayerHeightContext | None":
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_LAYER_HEIGHT or not common.data:
-            return None
-        payload = ctypes.cast(common.data, ctypes.POINTER(RunCtxLayerHeightGeneration)).contents
-        if not payload.print or not payload.object or not payload.set_layer_height_profile:
-            return None
-        return cls(api, common, payload)
 
     def layer_height_print(self) -> Print:
         return Print(self.api, self.payload.print)
@@ -206,7 +200,53 @@ class LayerHeightContext(PluginRunContextView):
             values.extend([int(top_z), int(height)])
         self.set_layer_descriptor_values(values)
 
+
+@abi_requires_headers("steps/slic3r_step_layer_height.h")
+class LayerHeightContext(LayerHeightObject, PluginRunContextView):
+    """Lend the legacy run context alongside one profile view."""
+
+    def __init__(self, api, common: PluginRunContext, payload: RunCtxLayerHeightGeneration) -> None:
+        """Borrow both legacy records without owning either."""
+        PluginRunContextView.__init__(self, api, common)
+        LayerHeightObject.__init__(self, api, payload)
+
+    @classmethod
+    def from_layer_height_run_context(cls, api, run_ctx_address: int) -> "LayerHeightContext | None":
+        """Check the legacy step and required handles before borrowing its profile."""
+        if not run_ctx_address:
+            return None
+        common = PluginRunContext.from_address(int(run_ctx_address))
+        if common.step != STEP_LAYER_HEIGHT or not common.data:
+            return None
+        payload = ctypes.cast(common.data, ctypes.POINTER(RunCtxLayerHeightGeneration)).contents
+        if not payload.print or not payload.object or not payload.set_layer_height_profile:
+            return None
+        return cls(api, common, payload)
+
+
+@abi_requires_headers("steps/slic3r_step_layer_height.h")
+class LayerHeightBatch:
+    """Borrow the profiles assigned to one pipeline callback."""
+
+    def __init__(self, api, call, address: int) -> None:
+        """Borrow the array; the provider reports through its own Execution.call."""
+        self._api = api
+        self._record = PipelineLayerHeightPayload.from_address(address)
+
+    def object_count(self) -> int:
+        """Return the number of profiles in the batch."""
+        return self._record.count
+
+    def object_at(self, index: int) -> LayerHeightObject:
+        """Borrow the profile of one assigned object."""
+        if not 0 <= index < self.object_count():
+            raise IndexError(index)
+        return LayerHeightObject(self._api, self._record.objects[index])
+
+
 __all__ = [
+    "LayerHeightBatch",
+    "LayerHeightObject",
     "LayerConfigRange",
     "LayerDescriptor",
     "LayerHeightContext",

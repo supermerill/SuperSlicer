@@ -28,9 +28,12 @@ from slic3r_api_generated import (
 )
 from slic3r_run_context import Execution, PayloadT, PluginCall, PluginCancelled, _exception_snapshot
 from steps.perimeter import PerimeterBatch
+from steps.layer_height import LayerHeightBatch
+from steps.post_infill import PostInfillBatch
 from steps.post_perimeter import PostPerimeterBatch
 from steps.post_slicing import PostSlicingBatch
 from steps.surface_generation import SurfaceGenerationBatch
+from steps.slicing import SlicingBatch
 
 
 class Session:
@@ -61,6 +64,9 @@ _PAYLOADS = {
     STEP_POST_PERIMETER: PostPerimeterBatch,
     STEP_POST_SLICING: PostSlicingBatch,
     STEP_SURFACE_GENERATION: SurfaceGenerationBatch,
+    _raw.STEP_LAYER_HEIGHT: LayerHeightBatch,
+    _raw.STEP_SLICING: SlicingBatch,
+    _raw.STEP_POST_INFILL: PostInfillBatch,
 }
 _STEP_NAMES = {value: name for name, value in vars(_raw).items()
                if name.startswith("STEP_") and isinstance(value, int)}

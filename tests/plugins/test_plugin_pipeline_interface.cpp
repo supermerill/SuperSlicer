@@ -26,8 +26,11 @@
 #include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_pre_perimeter.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_slicing.h"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Model.hpp"
@@ -1092,6 +1095,49 @@ TEST_CASE("Perimeter preparation pipeline exports a small STL without an injecte
 }
 
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
+// Lend each ported step's actual C record to its packaged Python provider.
+TEST_CASE("Packaged Python ports borrow typed object batches", "[plugins][python][ported-steps]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    auto &host = Orchestrator::instance();
+    struct Case { const char *name; slicing_step_t step; void *payload; };
+    Print print;
+    const auto *print_handle_ptr = reinterpret_cast<const print_handle *>(&print);
+    Model model;
+    const auto *object = reinterpret_cast<const object_handle *>(model.add_object());
+    run_ctx_layer_height_generation heights{};
+    heights.print = print_handle_ptr;
+    heights.object = object;
+    run_ctx_slicing slices{};
+    slices.print = print_handle_ptr;
+    slices.object = object;
+    run_ctx_post_infill_generation infill{};
+    infill.print = print_handle_ptr;
+    infill.object = object;
+    pipeline_layer_height_payload height_batch{1, &heights};
+    pipeline_slicing_payload slicing_batch{1, &slices};
+    pipeline_post_infill_payload infill_batch{1, &infill};
+    for (const Case &test : {Case{"layer_height", STEP_LAYER_HEIGHT, &height_batch},
+                            Case{"slicing", STEP_SLICING, &slicing_batch},
+                            Case{"post_infill", STEP_POST_INFILL, &infill_batch}}) {
+        CAPTURE(test.name);
+        const std::string id = std::string("python.test.ported.") + test.name;
+        Plugin *provider = host.get_plugin(id);
+        REQUIRE(provider != nullptr);
+        REQUIRE(host.set_plugin_active(id, true));
+        REQUIRE(provider->pipeline_interface() != nullptr);
+        const ScopeGuard deactivate([&] { host.set_plugin_active(id, false); });
+        host.consume_plugin_messages();
+        REQUIRE_NOTHROW(Test::Plugins::run_pipeline_plugin(host, print, test.step, *provider, test.payload));
+        const auto messages = host.consume_plugin_messages();
+        REQUIRE(messages.size() == 1);
+        CHECK(messages.front().plugin_id == id);
+        CHECK(messages.front().step == test.step);
+        CHECK(messages.front().level == Orchestrator::PluginMessageLevel::Warning);
+        CHECK(messages.front().message == std::string("ported step: ") + test.name);
+    }
+}
+
 // Prove admission depends on the manifest and errors cross both ctypes callbacks as failures.
 TEST_CASE("Packaged Python perimeter requires its payload and escapes callback diagnostics",
           "[plugins][perimeter][python][abi]")

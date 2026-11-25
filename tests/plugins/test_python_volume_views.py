@@ -1,6 +1,7 @@
 """Behavior and ownership tests for Python mesh, volume and painting views."""
 
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 import importlib
 import importlib.util
 import math
@@ -562,6 +563,56 @@ class PythonVolumeViewTests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0].storage(), 7)
         self.assertTrue(result[0].free_from_storage())
+
+    def test_pipeline_slice_cancels_between_layers_and_frees_collections(self):
+        """Poll the scoped C callback from another thread, then stop the Python layer loop."""
+        api = self.make_pipeline_api()
+        host = api.host
+        host.raw_layers = [[], []]
+        stopped = False
+        polls = []
+        raw_slice = host.triangle_mesh_slice_to_polygons
+        finish = host.clipper_union_ex
+
+        def slice_with_poll(mesh, params, z_values, output, count, context):
+            """Let a worker call the borrowed callback before raw slicing returns."""
+            self.assertIsNotNone(context)
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                result = workers.submit(context._obj.is_cancelled, None).result(timeout=5)
+            self.assertEqual(result, 0)
+            return raw_slice(mesh, params, z_values, output, count, context)
+
+        def stop_after_first_layer(*args):
+            """Request stop after the first layer begins producing its result."""
+            nonlocal stopped
+            result = finish(*args)
+            stopped = True
+            return result
+
+        def poll(handle):
+            """Record the bound call handle and return the current stop flag."""
+            polls.append(address(handle))
+            return stopped
+
+        host.triangle_mesh_slice_to_polygons = slice_with_poll
+        host.clipper_union_ex = stop_after_first_layer
+        host.plugin_call_is_cancelled = poll
+        host.plugin_call_execution_storage = lambda _call: 7
+        mesh = self.views.TriangleMesh(api, 12)
+        volume = SimpleNamespace(mesh=lambda: mesh, matrix=self.generated.CMatrix4d)
+        pipeline = importlib.import_module("slic3r_pipeline")
+        row = self.generated.RunCtxSlicing()
+        batch = self.generated.PipelineSlicingPayload(1, ctypes.pointer(row))
+        execution = pipeline._execution(api, pipeline.PluginCall(api, 44), self.generated.STEP_SLICING,
+                                        ctypes.addressof(batch))
+        with self.assertRaises(self.run_context_module.PluginCancelled):
+            execution.payload.object_at(0).slice_volume_to_expolygons(volume, [0.1, 0.2])
+        self.assertEqual([event[0] for event in host.calls].count("union_ex"), 1)
+        allocations = set(host.slice_calls[0]["output"]) | set(host.expolygon_lists)
+        freed = [handle for storage, handle in host.freed if storage == 7]
+        self.assertCountEqual(freed, allocations)
+        self.assertFalse(host.live_polygons)
+        self.assertEqual(polls, [44] * 4)
 
     def test_expolygon_slicing_offset_branches_follow_the_truncated_integers(self):
         generated = self.generated

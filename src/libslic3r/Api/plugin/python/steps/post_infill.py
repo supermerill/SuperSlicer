@@ -4,6 +4,10 @@
 #/|/
 
 """
+Pipeline providers get PostInfillBatch from Execution.payload and borrow
+PostInfillObject through object_at(). Legacy providers use PostInfillContext.
+The object views and borrowed mutable roots expire at callback return;
+pipeline code reports diagnostics using Execution.call.
 Python helper for STEP_POST_INFILL plugins.
 
 Post-infill plugins run after infill pattern generation has written extrusion
@@ -49,7 +53,7 @@ import ctypes
 
 from slic3r_api_generated import (
     PluginRunContext,
-    RunCtxPostInfillGeneration,
+    RunCtxPostInfillGeneration, PipelinePostInfillPayload,
     STEP_POST_INFILL,
 )
 from slic3r_datatree_views import LayerRegionIsland, Object, Print
@@ -69,35 +73,20 @@ def _address(handle) -> int:
 
 
 @abi_requires_headers("steps/slic3r_step_post_infill.h")
-class PostInfillContext(PluginRunContextView):
+class PostInfillObject:
     """
     High-level wrapper around the STEP_POST_INFILL payload.
 
-    The context keeps normal data-tree traversal read-only, then exposes the
+    The object view keeps normal data-tree traversal read-only, then exposes the
     one host-approved mutation for this step: borrowing a mutable extrusion root
     for infill, gap-fill, or ironing output already present on a
     LayerRegionIsland.
     """
 
-    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
-        super().__init__(api, common)
-        self._payload_ptr = payload_ptr
-        self.payload = payload_ptr.contents
-
-    @classmethod
-    def from_post_infill_run_context(cls, api, run_ctx_address: int) -> "PostInfillContext | None":
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_POST_INFILL or not common.data:
-            return None
-        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxPostInfillGeneration))
-        payload = payload_ptr.contents
-        if not payload.print or not payload.object:
-            return None
-        if not payload.get_region_island_mutable_extrusion:
-            return None
-        return cls(api, common, payload_ptr)
+    def __init__(self, api, payload) -> None:
+        """Borrow the object record and its callbacks, without owning their outputs."""
+        self.api = api
+        self.payload = payload
 
     def post_infill_print(self) -> Print:
         return Print(self.api, self.payload.print)
@@ -114,4 +103,48 @@ class PostInfillContext(PluginRunContextView):
         return MutableExtrusionEntity(self.api, handle)
 
 
-__all__ = ["PostInfillContext"]
+@abi_requires_headers("steps/slic3r_step_post_infill.h")
+class PostInfillContext(PostInfillObject, PluginRunContextView):
+    """Lend legacy diagnostics and storage beside the object record."""
+
+    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
+        """Borrow the legacy context and the pointed-to object record."""
+        PluginRunContextView.__init__(self, api, common)
+        PostInfillObject.__init__(self, api, payload_ptr.contents)
+
+    @classmethod
+    def from_post_infill_run_context(cls, api, run_ctx_address: int) -> "PostInfillContext | None":
+        """Check the legacy step and required object and mutation handles."""
+        if not run_ctx_address:
+            return None
+        common = PluginRunContext.from_address(int(run_ctx_address))
+        if common.step != STEP_POST_INFILL or not common.data:
+            return None
+        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxPostInfillGeneration))
+        payload = payload_ptr.contents
+        if not payload.print or not payload.object or not payload.get_region_island_mutable_extrusion:
+            return None
+        return cls(api, common, payload_ptr)
+
+
+@abi_requires_headers("steps/slic3r_step_post_infill.h")
+class PostInfillBatch:
+    """Borrow the objects assigned to one pipeline callback."""
+
+    def __init__(self, api, call, address: int) -> None:
+        """Borrow the host array; report through Execution.call."""
+        self._api = api
+        self._record = PipelinePostInfillPayload.from_address(address)
+
+    def object_count(self) -> int:
+        """Return the number of objects in the batch."""
+        return self._record.count
+
+    def object_at(self, index: int) -> PostInfillObject:
+        """Borrow the object at a valid index."""
+        if not 0 <= index < self.object_count():
+            raise IndexError(index)
+        return PostInfillObject(self._api, self._record.objects[index])
+
+
+__all__ = ["PostInfillBatch", "PostInfillContext", "PostInfillObject"]
