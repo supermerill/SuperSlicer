@@ -697,7 +697,7 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertNotIn("seam_placer_context", bindings.methods)
             self.assertNotIn("seam_placer_plan", bindings.methods)
             self.assertNotIn("publish_seam_placer", bindings.methods)
-            self.assertNotIn("place_seam", bindings.methods)
+            self.assertIn("steps/slic3r_step_seam_placer.h", bindings.methods["place_seam"])
 
     def test_auxiliary_fill_surface_mutator_abi(self):
         """Surface writes and object flow bindings declare the current data-tree API."""
@@ -1237,6 +1237,23 @@ class AbiPackagingTests(unittest.TestCase):
                                     "--entry", str(entry), "--source-root", str(root), "--runtime-root", str(runtime),
                                     "--catalog", str(catalog), "--output", str(output)], check=True, capture_output=True)
                     self.assertEqual(manifest.read_ini_abi(output)[f"steps/slic3r_step_{role}.h"], version)
+
+    def test_minimal_seam_provider_generates_its_step_header(self):
+        """Require the seam table version through a provider base import."""
+        runtime = ROOT / "src/libslic3r/Api/plugin/python"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _catalog, catalog = self._write_catalog(root)
+            entry = root / "plugin.py"
+            entry.write_text("from steps.seam_placer import SeamPlacerPlugin\n"
+                             "class Provider(SeamPlacerPlugin): pass\n", encoding="utf-8")
+            output = root / "abi.ini"
+            subprocess.run([sys.executable, str(runtime / "generate_python_plugin_abi.py"),
+                            "--entry", str(entry), "--source-root", str(root), "--runtime-root", str(runtime),
+                            "--catalog", str(catalog), "--output", str(output)], check=True, capture_output=True)
+            requirements = manifest.read_ini_abi(output)
+            self.assertEqual(requirements["steps/slic3r_step_seam_placer.h"], (4, 0))
+            self.assertEqual(requirements["slic3r_plugin_call_context.h"], (1, 0))
 
     def test_repository_python_plugins_generate_targeted_manifests(self):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"

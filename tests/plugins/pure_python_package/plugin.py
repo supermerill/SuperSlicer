@@ -342,6 +342,7 @@ def register_plugin(api):
     from layer_edit_probe import LayerEditProbe
     from ported_steps_probe import make_view_providers
     from raw_steps_probe import make_raw_providers
+    from seam_probe import OrderingSeamProbe, SeamProbe
 
     # The runtime only activates named production fixtures; these probes stay inactive.
     cases = (
@@ -359,4 +360,4 @@ def register_plugin(api):
               ("success", "error", "cancel", "no_transfer", "after_transfer", "start_none")),
             StatelessModuleProbe(), *make_providers(api), InfillGeneratorProbe(), InfillGeneratorProbe(True),
             LayerEditProbe(False), LayerEditProbe(True),
-            *make_view_providers(), *make_raw_providers()]
+            *make_view_providers(), *make_raw_providers(), SeamProbe(api), OrderingSeamProbe()]

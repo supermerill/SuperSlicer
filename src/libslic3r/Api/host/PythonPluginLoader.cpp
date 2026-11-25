@@ -31,7 +31,9 @@
    exposes the hooks implemented for a perimeter tree. Start transfers tree
    state, node hooks borrow it, and end releases it. Infill patterns own
    optional per-Print state until the host finishes joined generation;
-   recipe modifiers borrow one writable set of parameters. Each callback attaches
+   recipe modifiers borrow one writable set of parameters. Seam placement owns
+   a session reference from create until destroy after all workers join.
+   Each callback attaches
    its thread to Python without holding a provider or registry mutex.
    send_python_log() uses orchestrator_send_log() after resolving application
    functions. The function comments describe errors during loading and execution.
@@ -54,7 +56,11 @@
        report_pipeline_error (report bridge failures on the module's call)
      pattern_prepare_bridge / pattern_generate_bridge / pattern_finish_bridge / recipe_modify_bridge
        PyObject_CallMethod (lend each record and keep state under the interpreter lock)
-       infill_callback_status (copy the Boolean result or report an adapter failure) */
+       infill_callback_status (copy the Boolean result or report an adapter failure)
+     seam create and destroy callbacks
+       create_service_session / destroy_service_session (transfer or drop one owned reference under the GIL)
+     seam_priority_bridge / seam_place_bridge
+       PyObject_CallMethod (lend loop inputs and copy priority or position) */
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -89,6 +95,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -105,6 +112,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 
 namespace {
@@ -801,8 +809,10 @@ public:
                        (m_step == INFILL_SURFACE_RECIPE_MODIFIER &&
                         has_python_base(plugin, "steps.infill_recipe_modifier", "InfillSurfaceRecipeModifierPlugin"))
                        ? api : nullptr)
+        , m_service_api(service_base_matches(plugin, m_step) ? api : nullptr)
         , m_report_call_error(functions.report_call_error)
         , m_has_clear(m_pipeline_api == nullptr && m_module_api == nullptr && m_infill_api == nullptr &&
+                      m_service_api == nullptr &&
                       python_plugin_has_clear(plugin, m_id))
     {
         if (m_module_api != nullptr)
@@ -832,9 +842,10 @@ public:
         Py_XINCREF(m_pipeline_api);
         Py_XINCREF(m_module_api);
         Py_XINCREF(m_infill_api);
+        Py_XINCREF(m_service_api);
     }
 
-    // Release the provider and its optional pipeline API reference while holding the GIL.
+    // Release the provider and its retained API references while holding the interpreter lock.
     ~PythonPlugin()
     {
         PyGILState_STATE gil_state = PyGILState_Ensure();
@@ -842,6 +853,7 @@ public:
         Py_XDECREF(m_pipeline_api);
         Py_XDECREF(m_module_api);
         Py_XDECREF(m_infill_api);
+        Py_XDECREF(m_service_api);
         PyGILState_Release(gil_state);
     }
 
@@ -852,7 +864,7 @@ public:
         instance.ctx = this;
         m_instance_vtable = vtable();
         // A null callback must remain distinguishable from a Python method that participates in cleanup.
-        if (m_pipeline_api != nullptr || m_module_api != nullptr || m_infill_api != nullptr) {
+        if (m_pipeline_api != nullptr || m_module_api != nullptr || m_infill_api != nullptr || m_service_api != nullptr) {
             m_instance_vtable.get_interface = &PythonPlugin::get_interface_bridge;
             m_instance_vtable.setup = nullptr;
             m_instance_vtable.setup_run = nullptr;
@@ -865,6 +877,15 @@ public:
     }
 
 private:
+    // Check the SDK base for the declared service role before retaining its API.
+    static bool service_base_matches(PyObject *plugin, slicing_step_t step)
+    {
+        switch (step) {
+        case SEAM_PLACER: return has_python_base(plugin, "steps.seam_placer", "SeamPlacerPlugin");
+        default: return false;
+        }
+    }
+
     // Lend the table matching the registered provider and exact interface ID without entering Python.
     static const raw_interface_header *get_interface_bridge(void *ctx, const char *id) noexcept
     {
@@ -882,10 +903,120 @@ private:
             if (plugin.m_step == INFILL_SURFACE_RECIPE_MODIFIER && name == SLIC3R_INFILL_RECIPE_MODIFIER_INTERFACE_ID)
                 return &plugin.m_recipe.header;
         }
+        if (plugin.m_service_api == nullptr)
+            return nullptr;
+        if (plugin.m_step == SEAM_PLACER && name == SLIC3R_SEAM_PLACER_INTERFACE_ID)
+            return &plugin.m_seam.header;
         return nullptr;
     }
 
     // Diagnose a bridge failure through the borrowed call, and clear any pending Python exception.
+    // Each open seam session owns one Python reference. The registered provider
+    // outlives the session, and the host joins all placements before destruction.
+    struct ServiceSession {
+        const PythonPlugin &provider;
+        PyObject *state = nullptr;
+    };
+
+    // Under the GIL, lend the create inputs and transfer one state reference, or return no session.
+    template<class... Args>
+    static ServiceSession *create_service_session(void *ctx, const plugin_call_context *call,
+        const char *allocation_error, const char *method, const char *format, Args... args) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        std::unique_ptr<ServiceSession> owner(new (std::nothrow) ServiceSession{plugin});
+        if (!owner) {
+            plugin.m_report_call_error(call, allocation_error);
+            return nullptr;
+        }
+        PyObject *state = PyObject_CallMethod(plugin.m_plugin, method, format, plugin.m_service_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)), args...);
+        if (state == nullptr) {
+            plugin.report_pipeline_error(call);
+            return nullptr;
+        }
+        if (state == Py_None) {
+            Py_DECREF(state);
+            return nullptr;
+        }
+        owner->state = state;
+        return owner.release();
+    }
+
+    // Run cleanup on the borrowed call under the GIL, then drop the owned state and buffer even on failure.
+    template<class... Args>
+    static void destroy_service_session(const plugin_call_context *call, void *state,
+        const char *method, const char *format, Args... args) noexcept
+    {
+        const std::unique_ptr<ServiceSession> owner(static_cast<ServiceSession *>(state));
+        const PythonPlugin &plugin = owner->provider;
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, method, format, plugin.m_service_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)), owner->state, args...);
+        if (result == nullptr)
+            plugin.report_pipeline_error(call);
+        Py_XDECREF(result);
+        Py_DECREF(owner->state);
+    }
+
+    // Publish a created seam session even if the caller now needs to stop and destroy it.
+    static int32_t seam_create_bridge(void *ctx, const plugin_call_context *call, printing_plan_handle *plan,
+                                       const print_region_handle *const *regions, uint32_t count, void **out) noexcept
+    {
+        ServiceSession *state = create_service_session(ctx, call, "Could not allocate a Python seam session.",
+            "_slic3r_seam_create", "OKKKI",
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(plan)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(regions)), static_cast<unsigned int>(count));
+        if (state == nullptr)
+            return 0;
+        *out = state;
+        return 1;
+    }
+
+    // Enter Python with one borrowed loop, region and scalar output; return zero on a diagnosed stop or failure.
+    static int32_t seam_priority_bridge(const plugin_call_context *call, const void *state,
+        const extrusion_entity_handle *loop, const layer_region_handle *region, float *out) noexcept
+    {
+        const ServiceSession &owner = *static_cast<const ServiceSession *>(state);
+        const PythonPlugin &plugin = owner.provider;
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_seam_priority", "OKOKKK", plugin.m_service_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)), owner.state,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(loop)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(region)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(out)));
+        if (result == nullptr)
+            plugin.report_pipeline_error(call);
+        const bool success = result == Py_True;
+        Py_XDECREF(result);
+        return success;
+    }
+
+    // Lend one loop, layer region and output slot while passing the scaled approach by value.
+    static int32_t seam_place_bridge(const plugin_call_context *call, const void *state,
+        const extrusion_entity_handle *loop, const layer_region_handle *region, c_point approach, c_point *out) noexcept
+    {
+        const ServiceSession &owner = *static_cast<const ServiceSession *>(state);
+        const PythonPlugin &plugin = owner.provider;
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_seam_place", "OKOKKLLK", plugin.m_service_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)), owner.state,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(loop)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(region)),
+            static_cast<long long>(approach.x), static_cast<long long>(approach.y),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(out)));
+        if (result == nullptr)
+            plugin.report_pipeline_error(call);
+        const bool success = result == Py_True;
+        Py_XDECREF(result);
+        return success;
+    }
+
+    // Run Python cleanup with the borrowed call, then release the session reference even after failure.
+    static void seam_destroy_bridge(const plugin_call_context *call, void *state) noexcept
+    { destroy_service_session(call, state, "_slic3r_seam_destroy", "OKO"); }
+
     void report_pipeline_error(const plugin_call_context *call) const noexcept
     {
         try {
@@ -1280,6 +1411,7 @@ private:
     PyObject *m_pipeline_api = nullptr;
     PyObject *m_module_api = nullptr;
     PyObject *m_infill_api = nullptr;
+    PyObject *m_service_api = nullptr;
     decltype(&plugin_call_report_error) m_report_call_error = nullptr;
     bool m_has_clear = false;
     // Host hook and Orchestrator owning the messages returned by clear().
@@ -1307,6 +1439,12 @@ private:
         {sizeof(raw_infill_surface_recipe_modifier_interface), SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MAJOR,
          SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MINOR, this},
         &PythonPlugin::recipe_modify_bridge
+    };
+    const raw_seam_placer_interface m_seam = {
+        {sizeof(raw_seam_placer_interface), SLIC3R_PLUGIN_API_STEP_SEAM_PLACER_MAJOR,
+         SLIC3R_PLUGIN_API_STEP_SEAM_PLACER_MINOR, this},
+        &PythonPlugin::seam_create_bridge, &PythonPlugin::seam_destroy_bridge,
+        &PythonPlugin::seam_priority_bridge, &PythonPlugin::seam_place_bridge
     };
 };
 

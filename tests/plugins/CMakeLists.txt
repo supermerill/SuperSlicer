@@ -302,10 +302,6 @@ set_target_properties(plugin_loader_throw_register_fixture PROPERTIES FOLDER "te
 
 # Exercise Python callbacks from a native thread whose temporary interpreter
 # state ends before the returned diagnostic is inspected.
-add_library(python_seam_placer_native_fixture SHARED python_seam_placer_native_fixture.cpp)
-target_include_directories(python_seam_placer_native_fixture PRIVATE ../..)
-set_target_properties(python_seam_placer_native_fixture PROPERTIES FOLDER "tests/plugins")
-
 add_library(python_gcode_firmware_native_fixture SHARED python_gcode_firmware_native_fixture.cpp)
 target_include_directories(python_gcode_firmware_native_fixture PRIVATE ../..)
 set_target_properties(python_gcode_firmware_native_fixture PROPERTIES FOLDER "tests/plugins")
@@ -318,7 +314,6 @@ add_dependencies(${_TEST_NAME}_tests
     plugin_loader_short_api_table_fixture
     plugin_loader_long_api_table_fixture
     plugin_loader_throw_register_fixture
-    python_seam_placer_native_fixture
     python_gcode_firmware_native_fixture)
 target_compile_definitions(${_TEST_NAME}_tests PRIVATE
     SLIC3R_FILESYSTEM_TRANSACTION_TESTING

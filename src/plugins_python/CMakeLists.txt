@@ -151,7 +151,8 @@ if (TARGET Python3::Python)
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/../libslic3r/Api/plugin/python/steps/layer_extrusion_edit.py"
             "$<TARGET_FILE_DIR:python_plugin_loader>/python/steps/layer_extrusion_edit.py"
-        COMMAND "${CMAKE_COMMAND}" -E rm -f
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/../libslic3r/Api/plugin/python/steps/seam_placer.py"
             "$<TARGET_FILE_DIR:python_plugin_loader>/python/steps/seam_placer.py"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/../libslic3r/Api/plugin/python/steps/gcode_firmware.py"

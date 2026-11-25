@@ -8,8 +8,12 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -23,11 +27,15 @@
 #include "libslic3r/Geometry/ArcWelder.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
+#include "libslic3r/Steps/StepPipeline.hpp"
+#include "gcode_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
 #include "seam_placer_test_session.hpp"
+#include "test_data.hpp"
 
 /*
-These tests exercise native seam admission, lifetime and failure reporting.
+These tests exercise native and installed Python seam providers, including
+admission, lifetime and failure reporting.
 A registered provider lends its admitted table to a host binding. The
 session owns its state until both placement workers have joined; diagnostics
 are copied to the host and checked independently of later callbacks.
@@ -35,6 +43,9 @@ are copied to the host and checked independently of later callbacks.
     execute_seam_provider() -> bind the selected table -> create
         `-- test placement and ranking -> join workers -> destroy
     Plugin::validate_execution_interface() -> check table and package version
+    python_seam_probe_event() -> wait inside two placements without the GIL
+        `-- record exit, cleanup and release of their shared state
+    export_gcode() -> order a cube using the selected Python provider
 */
 
 namespace {
@@ -43,6 +54,22 @@ using namespace Slic3r;
 
 constexpr const char *SeamPluginId = "slic3r.test.seam_placer";
 constexpr const char *SeamPluginGroup = "seam_placer_plugin";
+
+struct PythonSeamMeeting {
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::set<std::thread::id> workers;
+    std::set<int64_t> approaches;
+    uintptr_t first_region = 0;
+    uintptr_t second_region = 0;
+    uintptr_t plan = 0;
+    uintptr_t layer_region = 0;
+    uintptr_t alternate_layer_region = 0;
+    Orchestrator::RunContext *stop_during_create = nullptr;
+    size_t state = 0;
+    unsigned creates = 0, exits = 0, destroys = 0, releases = 0;
+};
+PythonSeamMeeting python_seam;
 
 struct SeamTestState;
 class TestSeamSession;
@@ -555,6 +582,265 @@ TEST_CASE("Overlapping seam failures keep their provider and messages", "[plugin
     CHECK(messages[0].message != messages[1].message);
     CHECK(std::any_of(messages.begin(), messages.end(), [](const auto &message) { return message.message == "seam failure 11"; }));
     CHECK(std::any_of(messages.begin(), messages.end(), [](const auto &message) { return message.message == "seam failure 22"; }));
+}
+
+// Record borrowed region identities and the lifetime of one Python state.
+// A caller in a placement waits for its peer without holding the GIL.
+#ifdef _WIN32
+extern "C" __declspec(dllexport) int32_t python_seam_probe_event(int32_t phase, size_t token, int64_t value);
+#else
+extern "C" int32_t python_seam_probe_event(int32_t phase, size_t token, int64_t value);
+#endif
+
+extern "C" int32_t python_seam_probe_event(int32_t phase, size_t token, int64_t value)
+{
+    try {
+        PythonSeamMeeting &meeting = python_seam;
+        std::unique_lock<std::mutex> lock(meeting.mutex);
+        if (phase == 0)
+            return token == meeting.first_region && static_cast<uintptr_t>(value) == meeting.second_region &&
+                ++meeting.creates == 1;
+        if (phase == 5)
+            return token == meeting.plan;
+        if (phase == 6)
+            return token == meeting.layer_region;
+        if (phase == 7 && meeting.stop_during_create != nullptr) {
+            meeting.state = token;
+            meeting.stop_during_create->request_plugin_cancel();
+            return 1;
+        }
+        if (phase == 8)
+            return token == meeting.layer_region ? 201 : token == meeting.alternate_layer_region ? 202 : 0;
+        if (meeting.stop_during_create != nullptr && token == meeting.state) {
+            if (phase == 3)
+                return ++meeting.destroys == 1;
+            if (phase == 4)
+                return meeting.destroys == 1 && ++meeting.releases == 1;
+        }
+        if (phase == 1) {
+            if (meeting.state == 0)
+                meeting.state = token;
+            if (token != meeting.state || !meeting.approaches.insert(value).second ||
+                !meeting.workers.insert(std::this_thread::get_id()).second)
+                return 0;
+            meeting.ready.notify_all();
+            return meeting.ready.wait_for(lock, std::chrono::seconds(5), [&] { return meeting.workers.size() == 2; });
+        }
+        if (token != meeting.state || meeting.workers.size() != 2)
+            return 0;
+        if (phase == 2)
+            return ++meeting.exits <= 2;
+        if (phase == 3)
+            return meeting.exits == 2 && ++meeting.destroys == 1;
+        if (phase == 4)
+            return meeting.destroys == 1 && ++meeting.releases == 1;
+    } catch (...) {
+        return 0;
+    }
+    return 0;
+}
+
+TEST_CASE("Packaged Python seam placements overlap on one session",
+          "[plugins][python][seam-placer][concurrency]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    const std::string id = "python.test.seam_placer";
+    Plugin *provider = host.get_plugin(id);
+    REQUIRE(provider != nullptr);
+    REQUIRE(host.set_plugin_active(id, true));
+    REQUIRE(provider->seam_placer_interface() != nullptr);
+    CHECK_FALSE(provider->has_legacy_lifecycle());
+    Print print;
+    Orchestrator::RunContext run;
+    SeamServiceBinding first(host, *provider, &print, run, ServiceFailurePolicy::Local);
+    SeamServiceBinding second(host, *provider, &print, run, ServiceFailurePolicy::Local);
+    SeamServiceBinding invalid(host, *provider, &print, run, ServiceFailurePolicy::Local);
+    SeamServiceBinding detached(host, *provider, &print, run, ServiceFailurePolicy::Local);
+    SeamServiceBinding geometry(host, *provider, &print, run, ServiceFailurePolicy::Local);
+    const raw_seam_placer_interface &table = first.table();
+    int second_region = 0;
+    const print_region_handle *regions[] = {print_region_view().handle(),
+        reinterpret_cast<const print_region_handle *>(&second_region)};
+    python_seam.first_region = reinterpret_cast<uintptr_t>(regions[0]);
+    python_seam.second_region = reinterpret_cast<uintptr_t>(regions[1]);
+    auto *plan = reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan());
+    python_seam.plan = reinterpret_cast<uintptr_t>(plan);
+    python_seam.layer_region = reinterpret_cast<uintptr_t>(layer_region_view().handle());
+    const slic3r_api::LayerRegion alternate(reinterpret_cast<const layer_region_handle *>(&second_region));
+    python_seam.alternate_layer_region = reinterpret_cast<uintptr_t>(alternate.handle());
+    void *state = nullptr;
+    host.consume_plugin_messages();
+    void *sentinel = &second_region;
+    CHECK(table.create(table.header.ctx, invalid.execution().handle(), plan, regions, 1, &sentinel) == 0);
+    CHECK(sentinel == &second_region);
+    CHECK(python_seam.destroys == 0);
+    const auto initialization = host.consume_plugin_messages();
+    REQUIRE(initialization.size() == 1);
+    CHECK(initialization.front().plugin_id == id);
+    CHECK(initialization.front().step == SEAM_PLACER);
+    CHECK(initialization.front().message == "Python seam create failed: initialization failed");
+    REQUIRE(table.create(table.header.ctx, geometry.execution().handle(), plan, regions, 2, &state) == 1);
+    REQUIRE(state != nullptr);
+    static_assert(!std::is_copy_constructible_v<slic3r_api::SeamPlacer>);
+    slic3r_api::SeamPlacer original(table, geometry.execution().handle(), state);
+    slic3r_api::SeamPlacer owner(std::move(original));
+    CHECK_FALSE(original.valid());
+    REQUIRE(owner.valid());
+    CHECK_FALSE(slic3r_api::SeamPlacer().valid());
+    raw_seam_placer_interface incomplete = table;
+    incomplete.place_seam = nullptr;
+    const uint32_t size = incomplete.header.struct_size;
+    CHECK_THROWS_AS(slic3r_api::SeamPlacer(incomplete, geometry.execution().handle(), state), std::invalid_argument);
+    CHECK_THROWS_AS(slic3r_api::SeamPlacer(table, geometry.execution().handle(), nullptr), std::invalid_argument);
+    CHECK(incomplete.header.struct_size == size);
+    CHECK(python_seam.destroys == 0);
+    CHECK(python_seam.releases == 0);
+    ExtrusionEntity square = make_square_loop();
+    ExtrusionEntity arc = make_arc_loop();
+    CHECK(owner.get_priority(extrusion_view(square), layer_region_view()) == Approx(201.0));
+    CHECK(owner.get_priority(extrusion_view(square), alternate) == Approx(202.0));
+    const c_point straight = owner.place_seam(extrusion_view(square), layer_region_view(), {500, 0});
+    CHECK(straight.x == 500);
+    CHECK(straight.y == 0);
+    const c_point curved = owner.place_seam(extrusion_view(arc), layer_region_view(), {0, -1000});
+    CHECK(curved.x == 0);
+    CHECK(curved.y == -1000);
+    ExtrusionEntity::Children children;
+    children.emplace_back(new ExtrusionEntity(
+        false, ArcPolyline(Points{Point(0, 0), Point(1000, 0), Point(1000, 1000)})));
+    children.emplace_back(new ExtrusionEntity(
+        false, ArcPolyline(Points{Point(1000, 1000), Point(0, 1000), Point(0, 0)})));
+    ExtrusionEntity composite(std::move(children), false, false, true);
+    const c_point joined = owner.place_seam(extrusion_view(composite), layer_region_view(), {1000, 500});
+    CHECK(joined.x == 1000);
+    CHECK(joined.y == 500);
+    ExtrusionEntity open(false, ArcPolyline(Points{Point(0, 0), Point(1000, 0)}));
+    CHECK_THROWS_AS(owner.place_seam(extrusion_view(open), layer_region_view(), {500, 0}), std::invalid_argument);
+    const auto place = [&](const SeamServiceBinding &binding, c_point approach) {
+        c_point output{99, 99};
+        const int32_t result = table.place_seam(binding.execution().handle(), state,
+            extrusion_view(square).handle(), layer_region_view().handle(), approach, &output);
+        return result == 0 && output.x == 99 && output.y == 99;
+    };
+    auto a = std::async(std::launch::async, [&] { return place(first, {11, 0}); });
+    auto b = std::async(std::launch::async, [&] { return place(second, {22, 0}); });
+    CHECK(a.get());
+    CHECK(b.get());
+    CHECK(first.execution().failed());
+    CHECK(second.execution().failed());
+    CHECK_FALSE(run.plugin_cancel_requested());
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 2);
+    CHECK(std::all_of(messages.begin(), messages.end(), [&](const Orchestrator::PluginMessage &message) {
+        return message.plugin_id == id && message.step == SEAM_PLACER;
+    }));
+    std::set<std::string> diagnostics{messages[0].message, messages[1].message};
+    CHECK((diagnostics == std::set<std::string>{"Python seam placement failed: seam failure 11",
+                                               "Python seam placement failed: seam failure 22"}));
+    bool native_thread_failure = false;
+    std::thread worker([&] { native_thread_failure = place(detached, {33, 0}); });
+    worker.join();
+    CHECK(native_thread_failure);
+    const auto copied = host.consume_plugin_messages();
+    REQUIRE(copied.size() == 1);
+    CHECK(copied.front().plugin_id == id);
+    CHECK(copied.front().step == SEAM_PLACER);
+    constexpr std::string_view expected = "Python seam placement failed: native thread seam failure";
+    CHECK(copied.front().message.size() == expected.size());
+    CHECK(copied.front().message == expected);
+    CHECK_THROWS_MATCHES(owner.place_seam(extrusion_view(square), layer_region_view(), {500, 500}),
+        std::runtime_error, Catch::Matchers::Message("The seam placer returned a point outside the loop path."));
+    const auto outside = host.consume_plugin_messages();
+    REQUIRE(outside.size() == 1);
+    CHECK(outside.front().plugin_id == id);
+    CHECK(outside.front().step == SEAM_PLACER);
+    CHECK(outside.front().message == "The seam placer returned a point outside the loop path.");
+    owner = slic3r_api::SeamPlacer();
+    CHECK(python_seam.destroys == 1);
+    CHECK(python_seam.releases == 1);
+    CHECK_FALSE(owner.valid());
+    owner = slic3r_api::SeamPlacer();
+    CHECK(python_seam.creates == 1);
+    CHECK(python_seam.exits == 2);
+    CHECK(python_seam.destroys == 1);
+    CHECK(python_seam.releases == 1);
+    CHECK_FALSE(owner.valid());
+    CHECK(host.consume_plugin_messages().empty());
+
+    Orchestrator::RunContext cancelled;
+    SeamServiceBinding stopping(host, *provider, &print, cancelled, ServiceFailurePolicy::Local);
+    python_seam.creates = python_seam.destroys = python_seam.releases = 0;
+    python_seam.stop_during_create = &cancelled;
+    const print_region_handle *stopping_regions[]{regions[0], regions[1], regions[0]};
+    {
+        const slic3r_api::SeamPlacer stopped(table, stopping.execution().handle(), plan, stopping_regions, 3);
+        CHECK(stopped.valid());
+        CHECK(cancelled.plugin_cancel_requested());
+        CHECK(python_seam.destroys == 0);
+        CHECK(python_seam.releases == 0);
+    }
+    python_seam.stop_during_create = nullptr;
+    CHECK(python_seam.destroys == 1);
+    CHECK(python_seam.releases == 1);
+    CHECK(host.consume_plugin_messages().empty());
+    CHECK(host.set_plugin_active(id, false));
+}
+
+TEST_CASE("Native ordering enters the selected Python seam provider", "[plugins][python][seam-placer]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    const std::string id = "python.test.seam_ordering";
+    Plugin *provider = host.get_plugin(id);
+    REQUIRE(provider != nullptr);
+    // Select this alternative in the native selector, which admits one provider at a time.
+    struct RestoreActivation {
+        Orchestrator &host;
+        const std::string &id;
+        std::vector<Plugin *> previous;
+        const bool advanced_was_active;
+        // Restore the two selections so later tests use their original providers.
+        ~RestoreActivation()
+        {
+            host.set_plugin_active(id, false);
+            for (Plugin *plugin : previous)
+                host.set_plugin_active(plugin, true);
+            if (!advanced_was_active)
+                host.set_plugin_active("ordering.extrusion_tree.advanced", false);
+        }
+    } restore{host, id, host.get_active_plugins_for_step(SEAM_PLACER),
+        host.is_plugin_active(host.get_plugin("ordering.extrusion_tree.advanced"))};
+    for (Plugin *plugin : restore.previous)
+        REQUIRE(host.set_plugin_active(plugin, false));
+    REQUIRE(host.set_plugin_active(id, true));
+    REQUIRE(host.get_active_plugins_for_step(SEAM_PLACER) == std::vector<Plugin *>{provider});
+    REQUIRE(host.set_plugin_active("ordering.extrusion_tree.advanced", true));
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"perimeters", "2"}, {"skirts", "0"}});
+    const std::string ordering = Steps::plugin_exclusive_group_option_key(host, STEP_ORDERING, "ordering.extrusion_tree");
+    REQUIRE_FALSE(ordering.empty());
+    config.set_deserialize_strict(ordering, "ordering.extrusion_tree.advanced");
+    Print print;
+    Model model;
+    Test::init_print({make_cube(8., 8., 1.)}, print, model, config);
+    host.consume_plugin_messages();
+    REQUIRE_NOTHROW(print.process());
+    const auto path = Test::GCode::temporary_gcode_path();
+    REQUIRE_NOTHROW(host.export_gcode(print, path.string(), nullptr));
+    Test::GCode::remove_output_pair(path);
+    REQUIRE(print.is_step_done(STEP_ORDERING));
+    const auto messages = host.consume_plugin_messages();
+    for (const auto &message : messages)
+        UNSCOPED_INFO(message.plugin_id << ": " << message.message);
+    CHECK(std::any_of(messages.begin(), messages.end(), [&](const Orchestrator::PluginMessage &message) {
+        return message.plugin_id == id && message.step == SEAM_PLACER &&
+            message.level == Orchestrator::PluginMessageLevel::Warning &&
+            message.message == "Python seam ordering placed a loop";
+    }));
 }
 
 // Reject incomplete state without invoking destroy, and invalid factory inputs without publishing.
