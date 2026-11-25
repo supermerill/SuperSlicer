@@ -1,0 +1,5 @@
+[plugin]
+id = @fixture_id@
+name = Python perimeter payload test
+description = Probe the native perimeter admission and callback boundaries.
+slicer = SuperSlicer

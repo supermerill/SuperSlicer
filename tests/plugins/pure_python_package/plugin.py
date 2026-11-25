@@ -1,4 +1,5 @@
 import ctypes
+import weakref
 
 from slic3r_datatree_views import LayerSupportProperty
 from slic3r_api import (
@@ -10,6 +11,8 @@ from slic3r_api import (
     run_context,
     store_error_message,
 )
+from slic3r_pipeline import Execution, PipelineStatus, PluginCancelled, PluginPipeline, Session, SKIP
+from steps.post_slicing import PostSlicingBatch
 
 
 class ExternalPackageRootPlugin(PluginBase):
@@ -189,6 +192,69 @@ class MetadataProbe(PluginBase):
             self.exclusive_group_tooltip = ""
 
 
+class PipelineProbe(PluginPipeline[PostSlicingBatch, Session]):
+    """Report the lifecycle and scratch order to the native runner test."""
+
+    def __init__(self, case, api):
+        """Keep the immutable requested outcome on the registered provider."""
+        super().__init__("python.test.pipeline." + case, STEP_POST_SLICING, exclusive_group="")
+        self.case = case
+        self.api = api
+        self.released = None
+
+    def pipeline_setup(self, execution: Execution[PostSlicingBatch]) -> Session:
+        """Record setup, then skip or publish a fresh session, optionally with a setup error."""
+        call = execution.call
+        call.report_warning("setup")
+        if self.released is not None:
+            assert self.released() is None, "the loader still owns the previous session"
+            call.report_warning("previous session released")
+        if self.case == "skip":
+            return SKIP
+        if self.case == "none":
+            return None
+        session = Session()
+        session.indices = []
+        if self.case in ("success", "cancel_after_setup", "error_then_finalize"):
+            self.released = weakref.ref(session)
+        if self.case == "setup_error":
+            call.report_error("setup error after creating state")
+        return session
+
+    def pipeline_run(self, execution: Execution[PostSlicingBatch], session: Session) -> None:
+        """Visit three tasks in order or raise the requested provider failure."""
+        call = execution.call
+        call.report_warning("run")
+        if self.case == "false_cancel":
+            raise PluginCancelled("not cancelled")
+        if self.case in ("error", "error_then_finalize"):
+            raise RuntimeError("run error")
+
+        def visit(worker, index, scratch):
+            """Check independently borrowed scratch and record its index."""
+            worker.throw_if_cancelled()
+            assert scratch and scratch != worker.execution_storage()
+            if self.case == "overlap" and index == 1:
+                # The test executable exports this bounded rendezvous. CDLL
+                # releases the GIL, allowing the second Print to enter Python.
+                rendezvous = self.api.host.python_pipeline_probe_rendezvous
+                rendezvous.argtypes = []
+                rendezvous.restype = ctypes.c_int32
+                assert rendezvous() == 1, "second Print did not enter Python"
+            session.indices.append(index)
+
+        call.serial_for(1, 4, visit)
+
+    def pipeline_finalize(
+        self, execution: Execution[PostSlicingBatch], session: Session, status: PipelineStatus,
+    ) -> None:
+        """Record the host outcome and the indices left by joined tasks."""
+        indices = ",".join(str(i) for i in session.indices)
+        execution.call.report_warning(f"finalize:{status.name}:{indices}")
+        if self.case in ("finalize_error", "error_then_finalize"):
+            raise RuntimeError("finalize error")
+
+
 def register_plugin(api):
     """Return disabled plugins for execution and description checks through the normal loader."""
     # The runtime only activates named production fixtures; these probes stay inactive.
@@ -199,4 +265,7 @@ def register_plugin(api):
     )
     return [ExternalPackageRootPlugin(), *(ClearResultPlugin(case) for case in cases),
             NoncallableClearPlugin(), FreezeCapabilityPlugin(api), RegistrationLifetimeProbe(), InitializationFailureProbe(),
+            *(PipelineProbe(case, api) for case in ("success", "skip", "none", "setup_error",
+                                                    "false_cancel", "error", "finalize_error", "overlap",
+                                                    "cancel_after_setup", "error_then_finalize")),
             *(MetadataProbe(case) for case in ("absent", "minimum", "maximum", "label", "tooltip", "positional", "positional_label", "keyword"))]

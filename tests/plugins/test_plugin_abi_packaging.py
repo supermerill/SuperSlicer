@@ -1191,8 +1191,9 @@ class AbiPackagingTests(unittest.TestCase):
             catalog, _catalog_path = self._write_catalog(root)
             bindings = self.analyzer.build_binding_index(runtime, catalog)
             full_count = len(catalog.headers)
+            self.assertEqual(bindings.symbols["SKIP"], {"slic3r_pipeline_interface.h"})
             entries = [
-                (plugins / "examples/example_python_plugin.py", None),
+                (plugins / "examples/example_python_plugin.py", "steps/slic3r_step_post_slicing.h"),
                 (plugins / "polyholes/polyholes_low_level.py", "steps/slic3r_step_post_slicing.h"),
                 (plugins / "polyholes/polyholes_high_level.py", "steps/slic3r_step_post_slicing.h"),
                 (plugins / "perimeter/simple_perimeter_generator.py", "steps/slic3r_step_perimeter.h"),
@@ -1206,6 +1207,8 @@ class AbiPackagingTests(unittest.TestCase):
                 with self.subTest(entry=entry.name):
                     requirements = self.analyzer.analyze_plugin(entry, plugins, catalog, bindings)
                     self.assertIn("slic3r_plugin_types.h", requirements)
+                    self.assertIn("slic3r_pipeline_interface.h", requirements)
+                    self.assertIn("slic3r_plugin_call_context.h", requirements)
                     self.assertLess(len(requirements), full_count)
                     if expected_step is not None:
                         self.assertIn(expected_step, requirements)

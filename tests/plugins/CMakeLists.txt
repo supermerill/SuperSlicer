@@ -480,6 +480,22 @@ if (TARGET python_plugin_loader)
         configure_file("${_package}/version.ini.in" "${_package}/version.ini" @ONLY)
     endforeach()
 
+    set(_python_payload_fixture_commands)
+    foreach(_variant declared missing)
+        set(fixture_id "python.test.perimeter_payload.${_variant}")
+        set(payload_requirement "")
+        if(_variant STREQUAL "declared")
+            set(payload_requirement "steps/slic3r_step_perimeter.h = 1.1")
+        endif()
+        foreach(_file description.ini version.ini plugin.py)
+            configure_file("python_perimeter_payload_package/${_file}.in" "${fixture_id}/${_file}" @ONLY)
+        endforeach()
+        list(APPEND _python_payload_fixture_commands
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                "${CMAKE_CURRENT_BINARY_DIR}/${fixture_id}"
+                "${_python_test_runtime_directory}/plugins/${fixture_id}")
+    endforeach()
+
     add_custom_target(${_TEST_NAME}_python_runtime
         COMMAND "${CMAKE_COMMAND}" -E remove_directory
             "${_python_test_runtime_directory}/plugins/python"
@@ -502,6 +518,7 @@ if (TARGET python_plugin_loader)
             "${CMAKE_CURRENT_BINARY_DIR}/pure_python_package/version.ini"
             "${_python_test_runtime_directory}/plugins/python.external.package_root/version.ini"
         ${_python_plugin_copy_commands}
+        ${_python_payload_fixture_commands}
         COMMAND "${CMAKE_COMMAND}" -E remove_directory
             "${_python_test_runtime_directory}/plugins/python.test.priority.low"
         COMMAND "${CMAKE_COMMAND}" -E copy_directory

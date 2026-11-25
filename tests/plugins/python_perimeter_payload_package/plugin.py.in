@@ -1,0 +1,42 @@
+"""Return unannotated perimeter providers for the packaged loader tests.
+
+The package manifest determines whether the host admits the providers.
+For either admitted provider the native island or node dispatcher must
+receive a failure and leave the island unpublished.
+"""
+
+from slic3r_api import STEP_PERIMETER
+from slic3r_pipeline import PluginPipeline, Session
+
+
+class PerimeterProbe(PluginPipeline):
+    """Raise an exception with an isolated surrogate inside a C callback."""
+
+    def __init__(self, location):
+        """Choose where the exception is raised without annotating the payload."""
+        super().__init__("@fixture_id@." + location, STEP_PERIMETER)
+        self.location = location
+
+    def pipeline_setup(self, execution):
+        """Return an empty session for this execution."""
+        return Session()
+
+    def pipeline_run(self, execution, session):
+        """Enter the first island and fail before the generator can publish it."""
+        execution.payload.run_island(0, self.generate_island)
+
+    def generate_island(self, call, island):
+        """Raise immediately or let the native region traversal invoke a failing node."""
+        if self.location == "island":
+            raise RuntimeError("island \ud800")
+        regions = list(island.perimeter_island().regions())
+        island.run_region_group(regions, None, None, self.generate_node)
+
+    def generate_node(self, state, generation, node, inner, fill):
+        """Fail inside the native perimeter node traversal."""
+        raise RuntimeError("node \ud800")
+
+
+def register_plugin(api):
+    """Return both callback variants from this installed package."""
+    return [PerimeterProbe("island"), PerimeterProbe("node")]

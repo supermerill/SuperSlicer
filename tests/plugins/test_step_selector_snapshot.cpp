@@ -12,6 +12,7 @@
 #include <boost/filesystem/path.hpp>
 
 #include "plugin_test_helpers.hpp"
+#include "scoped_plugin_rejection.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
@@ -63,6 +64,8 @@ void append_registered(std::vector<std::string> &rows, const Orchestrator &host,
 // Match the borrowed provider's package-root basename against Python packages installed by tests/plugins/CMakeLists.txt, not provider-id spelling.
 // State and ownership are unchanged; path and allocation errors propagate.
 bool python_package_provider(const Plugin &plugin);
+// Verify named admission probes without adding their Python providers to the native snapshot.
+void check_python_admission_probes(Orchestrator &host);
 // Check that every selector choice belongs to the requested group and return ids outside Python packages.
 std::vector<std::string> finalized_members(const Orchestrator &host, slicing_step_t step,
                                          const std::string &group, const std::string &key);
@@ -234,9 +237,43 @@ bool python_package_provider(const Plugin &plugin)
         "python", "python.example.noop", "python.perimeter.post_process.hairy_object",
         "python.surface.initial_typed_surface_builder", "python.polyholes.high_level", "python.polyholes",
         "python.perimeter.generator.simple", "python.external.package_root", "python.test.clear.invalid_registration",
-        "python.test.priority.low", "python.test.priority.high"
+        "python.test.priority.low", "python.test.priority.high",
+        "python.test.perimeter_payload.declared", "python.test.perimeter_payload.missing"
     };
     return packages.count(package) != 0;
+}
+
+void check_python_admission_probes(Orchestrator &host)
+{
+    if (!Test::Plugins::python_plugin_test_runtime_available())
+        return;
+    const char *perimeter = "STEP_PERIMETER pipeline requires steps/slic3r_step_perimeter.h 1.1 or later within major 1";
+    const std::map<std::string, const char *> refused{
+        {"python.test.perimeter_payload.missing.island", perimeter},
+        {"python.test.perimeter_payload.missing.node", perimeter},
+    };
+    for (const auto &[id, reason] : refused) {
+        CAPTURE(id);
+        REQUIRE(host.get_plugin(id) != nullptr);
+        const Test::Plugins::ScopedPluginRejection rejection(host, id);
+        REQUIRE_FALSE(host.set_plugin_active(id, true));
+        CHECK_FALSE(host.is_plugin_active(id));
+        CHECK(host.blocked_plugin_activations().at(id) == "Plugin '" + id + "': " + reason + ".");
+    }
+    // A new provider in these packages must pass admission unless named above.
+    const std::set<std::string> packages{
+        "python.test.perimeter_payload.declared", "python.test.perimeter_payload.missing",
+    };
+    for (Plugin *plugin : host.registered_plugins()) {
+        const std::string &id = plugin->get_id();
+        const std::string package = boost::filesystem::path(plugin->get_package_root()).filename().string();
+        if (!packages.count(package) || refused.count(id))
+            continue;
+        CAPTURE(id);
+        const Test::Plugins::ScopedPluginRejection cleanup(host, id);
+        REQUIRE(host.set_plugin_active(plugin, true));
+        CHECK(host.is_plugin_active(plugin));
+    }
 }
 
 std::vector<std::string> finalized_members(const Orchestrator &host, slicing_step_t step,
@@ -416,6 +453,7 @@ TEST_CASE("Generated exclusive selectors keep their keys, scopes, categories and
         const bool active = provider_ids.count(plugin->get_id()) != 0 && startup.active_provider_ids.count(plugin->get_id()) != 0;
         REQUIRE(host.set_plugin_active(plugin, active));
     }
+    check_python_admission_probes(host);
     const slicing_step_t steps[] = {
         STEP_LAYER_HEIGHT, STEP_SLICING, STEP_POST_SLICING, STEP_ALERT_SUPPORTS_NEEDED,
         STEP_PRE_PERIMETER, STEP_PERIMETER, STEP_POST_PERIMETER, STEP_SURFACE_GENERATION, STEP_SKIRT_BRIM,
@@ -468,8 +506,10 @@ TEST_CASE("Generated exclusive selectors keep their keys, scopes, categories and
     }
     // Enable all startup providers outside Python packages to record even disabled alternatives.
     // The group rows above and ordering selection below use startup activation instead.
-    for (Plugin *plugin : host.registered_plugins())
+    for (Plugin *plugin : host.registered_plugins()) {
+        CAPTURE(plugin->get_id());
         REQUIRE(host.set_plugin_active(plugin, provider_ids.count(plugin->get_id()) != 0));
+    }
     for (Steps::StepExclusivePluginGroup &entry : Steps::active_exclusive_plugin_groups(host)) {
         if (excluded_keys.count(entry.group.option_key_storage) != 0) continue;
         std::vector<std::pair<std::string, std::string>> providers;

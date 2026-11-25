@@ -15,8 +15,10 @@
 #include <stdexcept>
 
 #include "gcode_test_helpers.hpp"
+#include "perimeter_test_helpers.hpp"
 #include "plugin_e2e_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
+#include "scoped_plugin_rejection.hpp"
 #include "test_data.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
@@ -24,6 +26,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_pre_perimeter.h"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -1087,3 +1090,178 @@ TEST_CASE("Perimeter preparation pipeline exports a small STL without an injecte
     });
     CHECK(extruding > 0);
 }
+
+#ifdef SLIC3R_TEST_PYTHON_PLUGINS
+// Prove admission depends on the manifest and errors cross both ctypes callbacks as failures.
+TEST_CASE("Packaged Python perimeter requires its payload and escapes callback diagnostics",
+          "[plugins][perimeter][python][abi]")
+{
+    using namespace Slic3r::Test::PerimeterPluginTests;
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    for (const std::string location : {"island", "node"}) {
+        CAPTURE(location);
+        const std::string missing = "python.test.perimeter_payload.missing." + location;
+        const std::string declared = "python.test.perimeter_payload.declared." + location;
+        const Plugin *rejected = host.get_plugin(missing);
+        REQUIRE(rejected != nullptr);
+        const Test::Plugins::ScopedPluginRejection rejection(host, missing);
+        CHECK_FALSE(host.set_plugin_active(missing, true));
+        CHECK_FALSE(host.is_plugin_active(rejected));
+        const Plugin *accepted = host.get_plugin(declared);
+        REQUIRE(accepted != nullptr);
+        REQUIRE(host.set_plugin_active(declared, true));
+        REQUIRE(accepted->pipeline_interface() != nullptr);
+        REQUIRE(host.set_plugin_active(declared, false));
+        const ExPolygons islands{rectangle_expolygon(-8., -6., 8., 6.)};
+        const auto capture = run_perimeter_cancellation_case(perimeter_config({}), {declared.c_str()}, 0, &islands);
+        REQUIRE(capture.runtime_error);
+        CHECK_FALSE(capture.host_cancelled);
+        CHECK_FALSE(capture.plugin_cancelled);
+        CHECK(capture.perimeter_output_count == 0);
+        CHECK(capture.infill_area_count == 0);
+        CHECK(capture.infill_free_area_count == 0);
+        REQUIRE(capture.error_messages.size() == 1);
+        CHECK(capture.error_messages.front().plugin_id == declared);
+        CHECK(capture.error_messages.front().step == STEP_PERIMETER);
+        CHECK(capture.error_messages.front().message.find(location + " \\ud800") != std::string::npos);
+    }
+}
+
+namespace {
+std::mutex python_probe_mutex;
+std::condition_variable python_probe_gate;
+unsigned python_probe_entered = 0;
+}
+
+// Let the first Python task wait without the GIL until another Print enters the same provider.
+// This rendezvous returns zero on timeout so the test fails instead of leaving either worker blocked.
+#ifdef _WIN32
+extern "C" __declspec(dllexport) int32_t python_pipeline_probe_rendezvous();
+#else
+extern "C" int32_t python_pipeline_probe_rendezvous();
+#endif
+
+extern "C" int32_t python_pipeline_probe_rendezvous()
+{
+    std::unique_lock<std::mutex> lock(python_probe_mutex);
+    ++python_probe_entered;
+    python_probe_gate.notify_all();
+    return python_probe_gate.wait_for(lock, std::chrono::seconds(5), [] { return python_probe_entered == 2; })
+        ? 1 : 0;
+}
+
+// Observe the native runner's calls to a package installed beside the Python loader.
+TEST_CASE("Packaged Python pipeline reports native outcomes and joins scratch tasks", "[plugins][python][pipeline-v2]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    struct Case {
+        const char *name;
+        bool runs;
+        const char *finalization;
+        const char *error;
+        bool check_release = false;
+        bool stop_after_setup = false;
+    };
+    for (const Case &test : {
+            Case{"success", true, "finalize:SUCCESS:1,2,3", nullptr, true},
+            Case{"skip", false, nullptr, nullptr},
+            Case{"none", false, nullptr, "pipeline_setup must return Session or SKIP"},
+            Case{"setup_error", false, "finalize:SETUP_FAILED:", "setup error after creating state"},
+            Case{"false_cancel", true, "finalize:RUN_FAILED:", "not cancelled"},
+            Case{"error", true, "finalize:RUN_FAILED:", "run error"},
+            Case{"cancel_after_setup", false, "finalize:CANCELLED:", nullptr, true, true},
+            Case{"error_then_finalize", true, "finalize:RUN_FAILED:", "run error", true},
+            Case{"finalize_error", true, "finalize:SUCCESS:1,2,3", "finalize error"}}) {
+        DYNAMIC_SECTION(test.name) {
+            const std::string id = std::string("python.test.pipeline.") + test.name;
+            Plugin *plugin = host.get_plugin(id);
+            REQUIRE(plugin != nullptr);
+            REQUIRE(host.set_plugin_active(plugin, true));
+            struct Restore {
+                Orchestrator &host;
+                Plugin *plugin;
+                // Disable this probe without removing it from the registry.
+                ~Restore() { host.set_plugin_active(plugin, false); }
+            } restore{host, plugin};
+            REQUIRE_FALSE(plugin->has_legacy_lifecycle());
+            REQUIRE_FALSE(plugin->has_clear());
+            REQUIRE(plugin->pipeline_interface() != nullptr);
+            host.consume_plugin_messages();
+            for (unsigned pass = 0; pass < (test.check_release ? 2u : 1u); ++pass) {
+                Print print;
+                pipeline_post_slicing_payload payload{};
+                if (test.stop_after_setup) {
+                    // Stop only after the runner has received the session.
+                    const Test::Plugins::ScopedPrintRun scope(host, print);
+                    CHECK_THROWS_AS(Steps::Detail::run_pipeline_plugin(host, print, STEP_POST_SLICING,
+                        *plugin, *plugin->pipeline_interface(), &payload, {}, nullptr,
+                        [&](const PluginExecution &) { print.cancel(); return true; }), CanceledException);
+                } else if (test.error != nullptr) {
+                    CHECK_THROWS(Test::Plugins::run_pipeline_plugin(host, print, STEP_POST_SLICING, *plugin, &payload));
+                } else {
+                    CHECK_NOTHROW(Test::Plugins::run_pipeline_plugin(host, print, STEP_POST_SLICING, *plugin, &payload));
+                }
+                std::vector<std::string> warnings;
+                std::vector<std::string> errors;
+                for (const auto &message : host.consume_plugin_messages()) {
+                    CHECK(message.plugin_id == id);
+                    CHECK(message.step == STEP_POST_SLICING);
+                    (message.level == Orchestrator::PluginMessageLevel::Warning ? warnings : errors).push_back(message.message);
+                }
+                std::vector<std::string> expected{"setup"};
+                if (pass != 0)
+                    expected.emplace_back("previous session released");
+                if (test.runs)
+                    expected.emplace_back("run");
+                if (test.finalization != nullptr)
+                    expected.emplace_back(test.finalization);
+                // Exact events reject duplicate finalization or a run after the stop.
+                CHECK(warnings == expected);
+                if (test.error != nullptr) {
+                    REQUIRE(errors.size() == 1);
+                    CHECK(errors.front().find(test.error) != std::string::npos);
+                } else {
+                    CHECK(errors.empty());
+                }
+            }
+        }
+    }
+}
+
+// Drive two Prints from native threads and prove their Python task bodies overlap.
+TEST_CASE("Packaged Python pipeline keeps concurrent Print sessions independent", "[plugins][python][pipeline-v2]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("python.test.pipeline.overlap");
+    REQUIRE(plugin != nullptr);
+    REQUIRE(host.set_plugin_active(plugin, true));
+    struct Restore {
+        Orchestrator &host;
+        Plugin *plugin;
+        // Disable the probe only after the two native tasks have joined.
+        ~Restore() { host.set_plugin_active(plugin, false); }
+    } restore{host, plugin};
+
+    host.consume_plugin_messages();
+    auto run = [&] {
+        Print print;
+        pipeline_post_slicing_payload payload{};
+        Test::Plugins::run_pipeline_plugin(host, print, STEP_POST_SLICING, *plugin, &payload);
+    };
+    auto first = std::async(std::launch::async, run);
+    auto second = std::async(std::launch::async, run);
+    CHECK_NOTHROW(first.get());
+    CHECK_NOTHROW(second.get());
+    CHECK(python_probe_entered == 2);
+    unsigned finalized = 0;
+    for (const auto &message : host.consume_plugin_messages()) {
+        CHECK(message.level == Orchestrator::PluginMessageLevel::Warning);
+        if (message.message == "finalize:SUCCESS:1,2,3")
+            ++finalized;
+    }
+    CHECK(finalized == 2);
+}
+#endif
