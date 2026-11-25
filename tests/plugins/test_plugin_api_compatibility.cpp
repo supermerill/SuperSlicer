@@ -246,12 +246,12 @@ TEST_CASE("Layer height accepts legacy and current package requirements", "[plug
 TEST_CASE("Orchestrator package requirements require major 5 and reject newer minors", "[plugins][abi][repository]")
 {
     const std::string version = GENERATE(std::string("3.5"), std::string("4.0"), std::string("4.1"),
-                                         std::string("5.0"), std::string("5.1"));
+                                         std::string("5.0"), std::string("5.1"), std::string("5.2"));
     PluginPackageMetadata metadata;
     std::string error;
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
         plugin_types_abi + "slic3r_orchestrator.h=" + version + "\n", metadata, error));
-    CHECK(metadata.compatibility.compatible() == (version == "5.0"));
+    CHECK(metadata.compatibility.compatible() == (version == "5.0" || version == "5.1"));
 }
 
 // Check additive data-tree requirements against the host's compiled version table.

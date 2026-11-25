@@ -12,8 +12,8 @@
    instances; orchestrator_find_plugin() finds enabled ones for execution.
    Package-loading functions bracket resource registration and record load errors.
 
-   A service is a directly callable plugin job. Select a registered instance,
-   then orchestrator_execute_plugin() prepares and runs its per-call data.
+   Use orchestrator_execute_plugin() for jobs with the generic lifecycle.
+   Use the dedicated entry points below for typed G-code services.
    Step and property registration functions name processing stages and associated
    values; their function comments describe ownership and valid call times.
 
@@ -28,7 +28,7 @@
 #define slic3r_orchestrator_h_
 
 #define SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR 5u
-#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR 0u
+#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR 1u
 
 /*
 Property registration guide:
@@ -314,6 +314,43 @@ SLIC3R_HOST_API raw_plugin_execution_status orchestrator_execute_plugin(
     const raw_plugin_run_payload *payloads,
     uint32_t run_count
 );
+
+struct raw_gcode_thumbnail_renderer;
+struct raw_gcode_thumbnail_render_request;
+struct raw_gcode_thumbnail_encoded_image_result;
+struct run_ctx_gcode_reader;
+struct plugin_run_context;
+
+/* Borrow an active thumbnail provider; return 1 if it supports raw images, 0
+   if it does not, or a negative raw_plugin_execution_status on error.
+   Do not open a session or request pixels. */
+SLIC3R_HOST_API int32_t orchestrator_gcode_thumbnail_supports_images(
+    orchestrator_handle *orchestrator, const orchestrator_plugin_handle *plugin);
+
+/* Copy any needed result data during this callback; it cannot throw or retain
+   the record, bytes or message. Text leaves format UNSET and dimensions zero. */
+typedef void (*orchestrator_emit_gcode_thumbnail_fn)(
+    void *context, const struct raw_gcode_thumbnail_encoded_image_result *result);
+
+/* Perform one synchronous text (raw_image == 0) or raw image encode. The
+   optional Print, renderer and export parent, and the required request and
+   emitter, are borrowed through return. Destroy the encoder before publishing
+   SUCCESS or SKIPPED. Emit an ERROR result with a borrowed diagnostic for
+   provider failures when available. A cancelled call publishes no result.
+   An encoder error does not stop the enclosing export. */
+SLIC3R_HOST_API raw_plugin_execution_status orchestrator_encode_gcode_thumbnail(
+    orchestrator_handle *orchestrator, const orchestrator_plugin_handle *plugin,
+    const print_handle *print, const struct raw_gcode_thumbnail_renderer *renderer,
+    const struct plugin_run_context *parent, const struct raw_gcode_thumbnail_render_request *request,
+    int32_t raw_image, void *context, orchestrator_emit_gcode_thumbnail_fn emit);
+
+/* Read through the active provider using synchronous input/output callbacks
+   from slic3r_step_gcode_reader.h. Borrow input and its optional Print until
+   return. An optional parent belongs to the same host and Print and supplies
+   the run. A Reader error remains local; report a parent stop as CANCELLED. */
+SLIC3R_HOST_API raw_plugin_execution_status orchestrator_read_gcode(
+    orchestrator_handle *orchestrator, const orchestrator_plugin_handle *plugin,
+    const plugin_call_context *parent, const struct run_ctx_gcode_reader *input);
 
 /*
 Report a package-loading failure discovered by a secondary loader.

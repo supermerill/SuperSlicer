@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
@@ -494,16 +495,84 @@ struct GCodeThumbnailRequest {
 class GCodeThumbnailEncoder {
 public:
     // Select and borrow a provider, or throw if the requested provider is unavailable.
-    SLIC3R_HOST_API GCodeThumbnailEncoder(const OrchestratorView &, const Print &, const Config &config,
-        const raw_gcode_thumbnail_renderer *, const std::string &provider_id = {},
-        const plugin_run_context *parent = nullptr);
+    GCodeThumbnailEncoder(const OrchestratorView &orchestrator, const Print &print, const Config &config,
+        const raw_gcode_thumbnail_renderer *renderer, const std::string &provider_id = {},
+        const plugin_run_context *parent = nullptr)
+        : m_host(orchestrator.handle()), m_provider(nullptr), m_print(print.valid() ? print.handle() : nullptr),
+          m_renderer(renderer), m_parent(parent)
+    {
+        const PluginView plugin = provider_id.empty() ?
+            orchestrator.select_plugin(config.handle(), GCODE_THUMBNAIL, "thumbnail_encoder_plugin") :
+            orchestrator.find_plugin(provider_id);
+        if (!plugin.valid() && provider_id.empty() && config.has("thumbnails_format")) {
+            const std::string requested = config.get("thumbnails_format").serialize();
+            if (!requested.empty())
+                throw std::invalid_argument("GCODE_THUMBNAIL provider '" + requested + "' is not active");
+        }
+        if (!plugin.valid() || plugin.step() != GCODE_THUMBNAIL)
+            throw std::invalid_argument(provider_id.empty() ? "No active G-code thumbnail encoder." :
+                                        "Unknown GCODE_THUMBNAIL provider: " + provider_id);
+        m_provider = plugin.handle();
+    }
+
     // Check the admitted table without creating a session or rendering.
-    SLIC3R_HOST_API bool supports_images() const;
+    bool supports_images() const
+    {
+        const int32_t supported = orchestrator_gcode_thumbnail_supports_images(m_host, m_provider);
+        if (supported < 0)
+            throw std::runtime_error("The G-code thumbnail encoder is unavailable.");
+        return supported == 1;
+    }
     // Encode and copy a text block, releasing the session even on failure.
-    SLIC3R_HOST_API GCodeThumbnailEncodedBlock encode(const raw_gcode_thumbnail_render_request &) const;
+    GCodeThumbnailEncodedBlock encode(const raw_gcode_thumbnail_render_request &request) const
+    {
+        GCodeThumbnailEncodedImageBlock result = encode_result(request, false);
+        return {result.status, std::move(result.bytes)};
+    }
     // Encode and copy a raw image, releasing the session even on failure.
-    SLIC3R_HOST_API GCodeThumbnailEncodedImageBlock encode_image(const raw_gcode_thumbnail_render_request &) const;
+    GCodeThumbnailEncodedImageBlock encode_image(const raw_gcode_thumbnail_render_request &request) const
+    {
+        validate_gcode_thumbnail_render_request(request);
+        if (!supports_images())
+            throw std::runtime_error("The G-code thumbnail encoder does not support raw images.");
+        return encode_result(request, true);
+    }
 private:
+    // Copy the borrowed C result without unwinding into the host; throw on stop or failure after return.
+    GCodeThumbnailEncodedImageBlock encode_result(const raw_gcode_thumbnail_render_request &request, bool raw_image) const
+    {
+        validate_gcode_thumbnail_render_request(request);
+        struct Result {
+            GCodeThumbnailEncodedImageBlock block{};
+            std::string message;
+            std::exception_ptr copy_error;
+        } output;
+        const raw_plugin_execution_status status = orchestrator_encode_gcode_thumbnail(
+            m_host, m_provider, m_print, m_renderer, m_parent, &request, raw_image, &output,
+            [](void *context, const raw_gcode_thumbnail_encoded_image_result *result) noexcept {
+                Result &copy = *static_cast<Result *>(context);
+                try {
+                    copy.block.status = result->status;
+                    copy.block.format = result->format;
+                    copy.block.width = result->width;
+                    copy.block.height = result->height;
+                    if (result->bytes_size != 0)
+                        copy.block.bytes.assign(reinterpret_cast<const char *>(result->bytes), size_t(result->bytes_size));
+                    if (result->error_message != nullptr)
+                        copy.message = result->error_message;
+                } catch (...) {
+                    copy.copy_error = std::current_exception();
+                }
+            });
+        if (status == RAW_PLUGIN_EXECUTION_CANCELLED)
+            throw PluginCancelled{};
+        if (output.copy_error)
+            std::rethrow_exception(output.copy_error);
+        if (status != RAW_PLUGIN_EXECUTION_SUCCESS)
+            throw std::runtime_error(output.message.empty() ? "The G-code thumbnail encoder failed." : output.message);
+        return std::move(output.block);
+    }
+
     orchestrator_handle *m_host;
     const orchestrator_plugin_handle *m_provider;
     const print_handle *m_print;

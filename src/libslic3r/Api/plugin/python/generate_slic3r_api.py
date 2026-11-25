@@ -78,12 +78,16 @@ PYTHON_EXCLUDED_HEADERS = {
 }
 
 # Bridge geometry records remain available without binding detector operations.
-PYTHON_EXCLUDED_FUNCTIONS = {"orchestrator_create_bridge_detector"}
+PYTHON_EXCLUDED_FUNCTIONS = {
+    "orchestrator_create_bridge_detector", "orchestrator_read_gcode",
+    "orchestrator_encode_gcode_thumbnail", "orchestrator_gcode_thumbnail_supports_images",
+}
 PYTHON_EXCLUDED_SERVICE_CALLBACKS = {
     "gcode_thumbnail_encoder_destroy_fn", "gcode_thumbnail_encode_fn", "gcode_thumbnail_encode_image_fn",
     "gcode_firmware_destroy_fn", "gcode_firmware_begin_print_fn", "gcode_firmware_begin_group_fn",
     "gcode_firmware_begin_layer_fn", "gcode_firmware_begin_tool_group_fn", "gcode_firmware_write_extrusion_fn",
     "gcode_firmware_write_event_fn", "gcode_firmware_end_scope_fn", "gcode_firmware_reader_plugin_id_fn",
+    "orchestrator_emit_gcode_thumbnail_fn",
 }
 PYTHON_EXCLUDED_SERVICE_STRUCTS = {
     "raw_gcode_thumbnail_encoder_vtable", "raw_gcode_thumbnail_encoder_instance",

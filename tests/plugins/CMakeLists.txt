@@ -360,6 +360,20 @@ add_dependencies(${_TEST_NAME}_tests plugin_loader_metadata_fixture)
 target_compile_definitions(${_TEST_NAME}_tests PRIVATE
     SLIC3R_TEST_PLUGIN_METADATA_DLL=R"\($<TARGET_FILE:plugin_loader_metadata_fixture>\)")
 
+if(MSVC)
+    # Link an independent SDK client to the production host, then check its PE import table.
+    add_library(gcode_facade_import_fixture SHARED gcode_facade_import_fixture.cpp)
+    target_compile_definitions(gcode_facade_import_fixture PRIVATE SLIC3R_PLUGIN_EXPORTS)
+    target_include_directories(gcode_facade_import_fixture PRIVATE ../../src)
+    target_link_libraries(gcode_facade_import_fixture PRIVATE Slic3r)
+    set_target_properties(gcode_facade_import_fixture PROPERTIES FOLDER "tests/plugins")
+    add_dependencies(${_TEST_NAME}_tests gcode_facade_import_fixture)
+    add_test(NAME plugins_gcode_facade_c_imports COMMAND "${CMAKE_COMMAND}"
+        "-DLINKER=${CMAKE_LINKER}" "-DHOST=$<TARGET_FILE_NAME:Slic3r>"
+        "-DPROBE=$<TARGET_FILE:gcode_facade_import_fixture>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_gcode_facade_imports.cmake")
+endif()
+
 target_link_libraries(${_TEST_NAME}_tests test_common test_common_data libslic3r)
 if (SLIC3R_PCH AND NOT SLIC3R_SYNTAXONLY)
     # Catch's implementation macros must be set before its first include.

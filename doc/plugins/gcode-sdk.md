@@ -54,6 +54,11 @@ Returning empty text from that encoder does **not** suppress the accounting rese
 
 ## Reader
 
+The SDK's `GCodeReaderService` is compiled with the plugin. It calls the host
+through `orchestrator_read_gcode` (orchestrator 5.1); it does not import a
+host C++ method. A Reader may be selected explicitly and used with no Print.
+Dialect detection still belongs to the host's import path.
+
 Include `libslic3r/Api/plugin/cpp/gcode/BuiltinGCodeReaderBase.hpp` and derive from
 `slic3r_api::GCodeGeneration::Reader::BuiltinGCodeReaderBase`. Its historical name
 is retained, but this base now belongs to the public SDK and is usable externally.
@@ -78,7 +83,19 @@ Register the reader separately and return its id from the firmware session's
 `reader_plugin_id()`. This supports preview reading and custom-script state
 reconciliation without forwarding events through another reader.
 
+## Thumbnail encoding
+
+`GCodeThumbnailEncoder` selects an active provider using either a configured
+choice or an explicit id. `supports_images()` checks capability without
+opening an encoder or requesting pixels. Encoding uses the orchestrator 5.1
+C entry point; the SDK copies the result into plugin-owned text or image
+bytes during the result callback. Do not retain the callback's pointers.
+
 ## Isolated link and runtime test
+
+On MSVC, `plugins_gcode_facade_c_imports` checks a module built from public SDK
+headers against the production host. It requires the three C imports and
+rejects decorated C++ imports from that host.
 
 `tests/plugins/gcode_sdk_only` is an independent CMake project. It copies only
 the public SDK and bundled fast_float into a sandbox, builds the SDK without

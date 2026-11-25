@@ -96,7 +96,7 @@ public:
         Invocation invocation(std::move(source), m_print, initial_state);
         run_ctx_gcode_reader context = invocation.context();
         const raw_plugin_execution_status status =
-            execute_read(m_orchestrator.handle(), plugin.handle(), m_parent, context);
+            orchestrator_read_gcode(m_orchestrator.handle(), plugin.handle(), m_parent, &context);
         if (status == RAW_PLUGIN_EXECUTION_CANCELLED)
             throw PluginCancelled{};
         // A provider must stop when a host callback rejects its data. Retain
@@ -127,8 +127,6 @@ public:
 
 private:
     // Run one read with local failure and release its storage before returning.
-    static SLIC3R_HOST_API raw_plugin_execution_status execute_read(orchestrator_handle *,
-        const orchestrator_plugin_handle *, const plugin_call_context *, const run_ctx_gcode_reader &);
     static orchestrator_handle *require_orchestrator(orchestrator_handle *orchestrator)
     {
         if (orchestrator == nullptr)

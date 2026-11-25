@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Orchestrator 5.1 adds C entry points for thumbnail capability, thumbnail
+  encoding and Reader dispatch. The C++ SDK facades compile into the plugin
+  and no longer import C++ symbols from the host. Rebuild native facade
+  clients against 5.1; existing 5.0 C callers remain compatible.
+
 - `GCODE_FIRMWARE` and `GCODE_READER` use typed provider tables. Firmware
   and `STEP_GCODE` require 7.0; the Reader operation and step headers require
   3.0 and 4.0 respectively. Each Reader operation has private storage and

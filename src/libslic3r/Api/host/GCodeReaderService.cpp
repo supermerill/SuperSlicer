@@ -662,13 +662,26 @@ std::string GCodeReaderService::validated_reader_id(std::string_view reader_plug
 
 } // namespace Slic3r
 
-namespace slic3r_api {
+// Validate the borrowed handles and callback record, then contain all failures
+// from dispatching one local read. No callback data is retained.
+extern "C" raw_plugin_execution_status orchestrator_read_gcode(orchestrator_handle *,
+    const orchestrator_plugin_handle *, const plugin_call_context *, const run_ctx_gcode_reader *);
 
-raw_plugin_execution_status GCodeReaderService::execute_read(orchestrator_handle *host,
-    const orchestrator_plugin_handle *provider, const plugin_call_context *parent, const run_ctx_gcode_reader &input)
+raw_plugin_execution_status orchestrator_read_gcode(orchestrator_handle *host,
+    const orchestrator_plugin_handle *provider, const plugin_call_context *parent, const run_ctx_gcode_reader *input)
 {
-    return Slic3r::execute_reader(*reinterpret_cast<Slic3r::Orchestrator *>(host),
-        *reinterpret_cast<Slic3r::Plugin *>(const_cast<orchestrator_plugin_handle *>(provider)), parent, input);
+    try {
+        auto *orchestrator = reinterpret_cast<Slic3r::Orchestrator *>(host);
+        auto *plugin = reinterpret_cast<Slic3r::Plugin *>(const_cast<orchestrator_plugin_handle *>(provider));
+        if (orchestrator == nullptr || !orchestrator->owns_plugin(plugin) || plugin->get_step() != GCODE_READER ||
+            input == nullptr || input->operation != RAW_GCODE_READER_OPERATION_READ ||
+            input->initial_state == nullptr || input->get_next_chunk == nullptr ||
+            input->emit_event == nullptr || input->emit_final_state == nullptr)
+            return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
+        if (!orchestrator->is_plugin_active(plugin))
+            return RAW_PLUGIN_EXECUTION_INACTIVE;
+        return Slic3r::execute_reader(*orchestrator, *plugin, parent, *input);
+    } catch (...) {
+        return RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
+    }
 }
-
-} // namespace slic3r_api

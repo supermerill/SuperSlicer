@@ -303,6 +303,11 @@ can parse without a Print. Firmware passes its provider call as parent when
 rereading scripts; a parent stop is observed without propagating Reader errors
 back to the parent. Python retains data views without callable service tables.
 
+Native clients of the SDK Reader facade declare `slic3r_orchestrator.h = 5.1`
+for `orchestrator_read_gcode`. The host lends the input record and invokes its
+callbacks synchronously; there is no C++ host import. Packages declaring
+orchestrator 5.0 that do not use the new entry points remain compatible.
+
 ### `GCODE_THUMBNAIL`
 
 Providers declare `slic3r_gcode_thumbnail.h = 3.0` and
@@ -318,6 +323,12 @@ The `STEP_EXPORT` 4.2 payload and renderer signatures are unchanged. QUERY
 reads capabilities without opening a session or rendering. Native exporters
 calling the encoder declare its 3.0 and 2.0 headers; Python exposes the data
 and renderer views, not the encoder service.
+
+The native thumbnail facade also declares `slic3r_orchestrator.h = 5.1`.
+`orchestrator_gcode_thumbnail_supports_images` only inspects the table.
+`orchestrator_encode_gcode_thumbnail` runs one encode and lends copied data
+to the client's callback after destroying the session. The client keeps only
+its own copy. Rebuild native clients that imported the former C++ symbols.
 
 ### `BRIDGE_DETECTOR`
 

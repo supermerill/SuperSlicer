@@ -98,6 +98,19 @@ _Static_assert(SLIC3R_PLUGIN_API_GCODE_THUMBNAIL_MAJOR == 3 &&
                SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL_MAJOR == 2 &&
                offsetof(raw_gcode_thumbnail_interface, header) == 0,
                "Thumbnail encoder uses the typed v2 table");
+_Static_assert(SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 5 &&
+               SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR == 1 &&
+    _Generic(&orchestrator_read_gcode, raw_plugin_execution_status (*)(orchestrator_handle *,
+        const orchestrator_plugin_handle *, const plugin_call_context *, const run_ctx_gcode_reader *): 1, default: 0) &&
+    _Generic(&orchestrator_gcode_thumbnail_supports_images,
+        int32_t (*)(orchestrator_handle *, const orchestrator_plugin_handle *): 1, default: 0) &&
+    _Generic(&orchestrator_encode_gcode_thumbnail, raw_plugin_execution_status (*)(orchestrator_handle *,
+        const orchestrator_plugin_handle *, const print_handle *, const raw_gcode_thumbnail_renderer *,
+        const plugin_run_context *, const raw_gcode_thumbnail_render_request *, int32_t, void *,
+        orchestrator_emit_gcode_thumbnail_fn): 1, default: 0) &&
+    _Generic((orchestrator_emit_gcode_thumbnail_fn)0,
+        void (*)(void *, const raw_gcode_thumbnail_encoded_image_result *): 1, default: 0),
+    "G-code clients use the synchronous orchestrator 5.1 C entry points");
 _Static_assert(_Generic(((raw_gcode_thumbnail_interface *)0)->create,
     void *(*)(void *, const plugin_call_context *, const print_handle *, const raw_gcode_thumbnail_renderer *): 1, default: 0) &&
     _Generic(((raw_gcode_thumbnail_encoder_vtable *)0)->encode,
