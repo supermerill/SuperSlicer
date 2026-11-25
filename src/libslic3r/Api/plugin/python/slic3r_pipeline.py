@@ -73,8 +73,13 @@ def _execution(api, call: PluginCall, step: int, payload: int) -> Execution:
         # The infill batch needs the call and shares input views with patterns, which use Session.
         from steps.infill import InfillBatch
         view = InfillBatch
+    if step == _raw.STEP_LAYER_EXTRUSION_EDIT:
+        # Imported here to avoid a cycle: the layer editor base derives from PluginPipeline.
+        from steps.layer_extrusion_edit import LayerEditBatch
+        view = LayerEditBatch
     if view is None:
-        supported = ", ".join(_STEP_NAMES[number] for number in sorted((*_PAYLOADS, _raw.STEP_INFILL)))
+        supported = ", ".join(_STEP_NAMES[number] for number in
+                              sorted((*_PAYLOADS, _raw.STEP_INFILL, _raw.STEP_LAYER_EXTRUSION_EDIT)))
         raise ValueError(f"Unsupported Python pipeline step {_STEP_NAMES.get(step, step)}; supported steps: {supported}")
     return Execution(call, view(api, call, payload))
 

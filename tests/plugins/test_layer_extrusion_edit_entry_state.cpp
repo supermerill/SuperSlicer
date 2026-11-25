@@ -30,8 +30,8 @@ PrintingLayerGroup entry-state tests
 
 These tests build the final ordered plan directly. That keeps the scenarios
 focused on the boundary-state contract: the producer must scan once in plan
-order, while every parallel run may write only the properties of its assigned
-layer-group.
+order, while every parallel run may write only the local outputs of its
+assigned layer-group: cloned extrusion trees, properties and events.
 Fixture trees acquire canonical storage when they enter the plan, before the
 stage validates them. Identity assertions borrow the published root thereafter.
 The provider-order test uses the entry-state producer and two consumers.
@@ -42,6 +42,8 @@ the second receives all layers in one session.
     `-- run_step() dispatches the producer and both consumers in order
         |-- prepare() checks the batch and builds a session
         `-- edit_group() marks each position with its batch index
+The packaged Python case edits one layer's event list and leaves its
+neighbor untouched. An error in the first task prevents later tasks.
 */
 
 namespace {
@@ -535,3 +537,57 @@ TEST_CASE("Layer edit dispatch completes each provider before starting the next"
         CHECK(position->x == coord_t(i + 1));
     }
 }
+
+#ifdef SLIC3R_TEST_PYTHON_PLUGINS
+// Run the packaged layer editor twice and check group-local events and abort on failure.
+TEST_CASE("Packaged Python layer editor keeps events local to its assigned group",
+          "[plugins][layer-extrusion-edit][python]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    auto &host = Orchestrator::instance();
+    const bool fail = GENERATE(false, true);
+    const char *id = fail ? "python.test.layer_edit.fail" : "python.test.layer_edit.ok";
+    const ScopedActivePlugins active({id});
+    REQUIRE(host.get_plugin(id)->pipeline_interface() != nullptr);
+    for (int execution = 0; execution < 2; ++execution) {
+        CAPTURE(fail, execution);
+        Print print;
+        auto &plan = print.mutable_printing_plan();
+        plan.groups.resize(2);
+        for (auto &group : plan.groups) {
+            group.layers.emplace_back();
+            group.layers.back().print_z = scale_i(0.2);
+        }
+        host.consume_plugin_messages();
+        if (fail)
+            CHECK_THROWS(Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, host, print));
+        else
+            REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, host, print));
+        const auto &first = plan.groups[0].layers.front().events;
+        const auto &second = plan.groups[1].layers.front().events;
+        CHECK(second.before().child_count() == 0);
+        REQUIRE(first.before().child_count() == (fail ? 0u : 1u));
+        if (!fail) {
+            const auto &event = first.before().child(0);
+            const auto *text = event.get_property<ExtrusionPropertyCustomGcode>();
+            REQUIRE(text != nullptr);
+            CHECK(event.custom_gcode_string(*text) == "; python layer event");
+        }
+        std::vector<std::string> warnings;
+        std::vector<std::string> errors;
+        for (const auto &message : host.consume_plugin_messages()) {
+            REQUIRE(message.plugin_id == id);
+            REQUIRE(message.step == STEP_LAYER_EXTRUSION_EDIT);
+            (message.level == Orchestrator::PluginMessageLevel::Warning ? warnings : errors).push_back(message.message);
+        }
+        if (fail) {
+            CHECK(warnings == std::vector<std::string>{"layer group 0"});
+            REQUIRE(errors.size() == 1);
+            CHECK(errors.front().find("layer edit stopped") != std::string::npos);
+        } else {
+            CHECK(warnings == std::vector<std::string>{"layer group 0", "layer group 1"});
+            CHECK(errors.empty());
+        }
+    }
+}
+#endif

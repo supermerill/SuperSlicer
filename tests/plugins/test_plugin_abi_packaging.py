@@ -285,6 +285,28 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertEqual(json.loads(self.generator.generate_abi_catalog())["headers"][header]["version"], [1, 2])
         self.assertIn(header + " = 1.2\n", self.generator.generate_abi_manifest())
 
+    def test_minimal_layer_editor_generates_its_pipeline_requirements(self):
+        """Package a subclass that does not directly import the general pipeline base."""
+        runtime = ROOT / "src/libslic3r/Api/plugin/python"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _catalog, catalog = self._write_catalog(root)
+            entry = root / "editor.py"
+            entry.write_text(
+                "from steps.layer_extrusion_edit import LayerExtrusionEditPlugin\n"
+                "class Editor(LayerExtrusionEditPlugin):\n"
+                "    def edit_group(self, call, group, session, scratch): pass\n",
+                encoding="utf-8",
+            )
+            output = root / "abi.ini"
+            subprocess.run([sys.executable, str(runtime / "generate_python_plugin_abi.py"),
+                            "--entry", str(entry), "--source-root", str(root), "--runtime-root", str(runtime),
+                            "--catalog", str(catalog), "--output", str(output)], check=True, capture_output=True)
+            abi = manifest.read_ini_abi(output)
+            self.assertEqual(abi["slic3r_pipeline_interface.h"], (1, 0))
+            self.assertEqual(abi["slic3r_plugin_call_context.h"], (1, 0))
+            self.assertEqual(abi["steps/slic3r_step_layer_extrusion_edit.h"], (1, 2))
+
     def test_union_and_failed_generation_never_publish_partial_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
