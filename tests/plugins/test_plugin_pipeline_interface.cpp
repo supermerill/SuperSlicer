@@ -27,10 +27,17 @@
 #include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_extrusion_edit.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_pre_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_skirt_brim.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Model.hpp"
@@ -1135,6 +1142,63 @@ TEST_CASE("Packaged Python ports borrow typed object batches", "[plugins][python
         CHECK(messages.front().step == test.step);
         CHECK(messages.front().level == Orchestrator::PluginMessageLevel::Warning);
         CHECK(messages.front().message == std::string("ported step: ") + test.name);
+    }
+}
+
+// Activate each packaged provider and run it against the record its native step supplies.
+TEST_CASE("Packaged Python reads the generated payload at each minimal step",
+          "[plugins][python][ported-steps]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    auto &host = Orchestrator::instance();
+    struct Case { const char *name; slicing_step_t step; void *payload; };
+    Print print;
+    auto *print_ptr = reinterpret_cast<print_handle *>(&print);
+    auto *const_print = static_cast<const print_handle *>(print_ptr);
+    auto *plan = reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan());
+    Model model;
+    auto *object = reinterpret_cast<object_handle *>(model.add_object());
+    const auto *const_object = static_cast<const object_handle *>(object);
+    run_ctx_prepare_for_perimeters pre{};
+    pre.object = object;
+    pipeline_pre_perimeter_payload pre_batch{1, &pre};
+    pipeline_support_demand_payload demand{1, &const_object};
+    run_ctx_skirt_brim skirt{print_ptr};
+    run_ctx_extrusion_edition edit{const_print, plan};
+    run_ctx_extrusion_ordering ordering{const_print, plan};
+    run_ctx_finalize_slicing finalize{};
+    finalize.object = const_object;
+    pipeline_finalize_slicing_payload finalize_batch{1, &finalize};
+    run_ctx_support_toolpath toolpath{};
+    toolpath.object = const_object;
+    const uint32_t index = 0;
+    pipeline_support_toolpath_payload toolpath_batch{1, &toolpath, &index, 1};
+    run_ctx_generate_support support{};
+    support.object = const_object;
+    pipeline_generate_support_payload support_batch{1, &support};
+    for (const Case &test : {Case{"pre_perimeter", STEP_PRE_PERIMETER, &pre_batch},
+                            Case{"support_demand", STEP_SUPPORT_DEMAND, &demand},
+                            Case{"skirt_brim", STEP_SKIRT_BRIM, &skirt},
+                            Case{"extrusion_edit", STEP_EXTRUSION_EDIT, &edit},
+                            Case{"ordering", STEP_ORDERING, &ordering},
+                            Case{"finalize_slicing", STEP_FINALIZE_SLICING, &finalize_batch},
+                            Case{"support_toolpath", STEP_SUPPORT_TOOLPATH, &toolpath_batch},
+                            Case{"support", STEP_SUPPORT, &support_batch}}) {
+        CAPTURE(test.name);
+        const std::string id = std::string("python.test.raw.") + test.name;
+        Plugin *provider = host.get_plugin(id);
+        REQUIRE(provider != nullptr);
+        REQUIRE(host.set_plugin_active(id, true));
+        REQUIRE(provider->pipeline_interface() != nullptr);
+        const ScopeGuard deactivate([&] { host.set_plugin_active(id, false); });
+        host.consume_plugin_messages();
+        REQUIRE_NOTHROW(Test::Plugins::run_pipeline_plugin(host, print, test.step, *provider, test.payload));
+        const auto messages = host.consume_plugin_messages();
+        REQUIRE(messages.size() == 1);
+        CHECK(messages.front().plugin_id == id);
+        CHECK(messages.front().step == test.step);
+        CHECK(messages.front().level == Orchestrator::PluginMessageLevel::Warning);
+        CHECK(messages.front().message == std::string("raw step: ") + test.name);
     }
 }
 

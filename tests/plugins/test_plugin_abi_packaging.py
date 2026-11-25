@@ -1205,6 +1205,39 @@ class AbiPackagingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unknown Python plugin API symbol 'method_only'"):
                 self.analyzer.analyze_plugin(entry, root, catalog, bindings)
 
+    def test_minimal_generated_payloads_generate_step_headers(self):
+        """Generate a manifest from the named raw record, not a hand-written manifest."""
+        runtime = ROOT / "src/libslic3r/Api/plugin/python"
+        cases = (
+            ("PipelinePrePerimeterPayload", "pre_perimeter", (1, 0)),
+            ("PipelineSupportDemandPayload", "support_demand", (2, 1)),
+            ("RunCtxSkirtBrim", "skirt_brim", (1, 0)),
+            ("RunCtxExtrusionEdition", "extrusion_edit", (1, 0)),
+            ("RunCtxExtrusionOrdering", "ordering", (1, 0)),
+            ("PipelineFinalizeSlicingPayload", "finalize_slicing", (2, 1)),
+            ("PipelineSupportToolpathPayload", "support_toolpath", (2, 1)),
+            ("PipelineGenerateSupportPayload", "support", (1, 4)),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _catalog, catalog = self._write_catalog(root)
+            for record, role, version in cases:
+                with self.subTest(role=role):
+                    entry = root / "plugin.py"
+                    entry.write_text(
+                        "from slic3r_pipeline import PluginPipeline\n"
+                        f"from slic3r_api_generated import {record}\n"
+                        "class Provider(PluginPipeline):\n"
+                        "    def pipeline_run(self, execution, session):\n"
+                        f"        assert isinstance(execution.payload, {record})\n",
+                        encoding="utf-8",
+                    )
+                    output = root / "abi.ini"
+                    subprocess.run([sys.executable, str(runtime / "generate_python_plugin_abi.py"),
+                                    "--entry", str(entry), "--source-root", str(root), "--runtime-root", str(runtime),
+                                    "--catalog", str(catalog), "--output", str(output)], check=True, capture_output=True)
+                    self.assertEqual(manifest.read_ini_abi(output)[f"steps/slic3r_step_{role}.h"], version)
+
     def test_repository_python_plugins_generate_targeted_manifests(self):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"
         plugins = ROOT / "src/plugins_python"

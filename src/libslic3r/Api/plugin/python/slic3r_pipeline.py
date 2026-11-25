@@ -68,15 +68,28 @@ _PAYLOADS = {
     _raw.STEP_SLICING: SlicingBatch,
     _raw.STEP_POST_INFILL: PostInfillBatch,
 }
+_RAW_PAYLOADS = {
+    _raw.STEP_PRE_PERIMETER: _raw.PipelinePrePerimeterPayload,
+    _raw.STEP_SUPPORT_DEMAND: _raw.PipelineSupportDemandPayload,
+    _raw.STEP_SKIRT_BRIM: _raw.RunCtxSkirtBrim,
+    _raw.STEP_EXTRUSION_EDIT: _raw.RunCtxExtrusionEdition,
+    _raw.STEP_ORDERING: _raw.RunCtxExtrusionOrdering,
+    _raw.STEP_FINALIZE_SLICING: _raw.PipelineFinalizeSlicingPayload,
+    _raw.STEP_SUPPORT_TOOLPATH: _raw.PipelineSupportToolpathPayload,
+    _raw.STEP_SUPPORT: _raw.PipelineGenerateSupportPayload,
+}
 _STEP_NAMES = {value: name for name, value in vars(_raw).items()
                if name.startswith("STEP_") and isinstance(value, int)}
 
 
 def _execution(api, call: PluginCall, step: int, payload: int) -> Execution:
     """Borrow the step's view or report which steps the SDK can interpret."""
+    raw = _RAW_PAYLOADS.get(step)
+    if raw is not None:
+        return Execution(call, raw.from_address(payload))
     view = _PAYLOADS.get(step)
     if step == _raw.STEP_INFILL:
-        # The infill batch needs the call and shares input views with patterns, which use Session.
+        # The infill batch needs the call and shares input view types with the pattern module.
         from steps.infill import InfillBatch
         view = InfillBatch
     if step == _raw.STEP_LAYER_EXTRUSION_EDIT:
@@ -85,7 +98,7 @@ def _execution(api, call: PluginCall, step: int, payload: int) -> Execution:
         view = LayerEditBatch
     if view is None:
         supported = ", ".join(_STEP_NAMES[number] for number in
-                              sorted((*_PAYLOADS, _raw.STEP_INFILL, _raw.STEP_LAYER_EXTRUSION_EDIT)))
+                              sorted((*_PAYLOADS, *_RAW_PAYLOADS, _raw.STEP_INFILL, _raw.STEP_LAYER_EXTRUSION_EDIT)))
         raise ValueError(f"Unsupported Python pipeline step {_STEP_NAMES.get(step, step)}; supported steps: {supported}")
     return Execution(call, view(api, call, payload))
 

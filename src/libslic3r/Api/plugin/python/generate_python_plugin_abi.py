@@ -269,12 +269,13 @@ def runtime_source_paths(runtime_root: Path) -> list[Path]:
 
 
 def build_binding_index(runtime_root: Path, catalog: AbiCatalog) -> BindingIndex:
-    """Infer transitive ABI requirements for shared Python binding callables."""
+    """Index wrapper requirements and recognize raw imports through the generated catalogue."""
     callables = []
     classes = {}
     class_bases = {}
     symbol_aliases = {}
-    module_names = set()
+    # The catalogue already describes this generated module even in an unpacked source tree.
+    module_names = {"slic3r_api_generated"}
 
     for path in runtime_source_paths(runtime_root):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
