@@ -71,7 +71,7 @@
        create_service_session / destroy_service_session (transfer or drop one owned reference under the GIL)
      seam_priority_bridge / seam_place_bridge
        PyObject_CallMethod (lend loop inputs and copy priority or position)
-     bridge query and destruction callbacks
+     bridge query callbacks
        bridge_query (lend outputs and copy the scalar query result)
      firmware text callbacks
        firmware_text (lend the ordered item and keep the encoded answer in the session)
@@ -1102,12 +1102,7 @@ private:
 
     // Run cleanup even on a stopped call, then drop the instance's state reference under the GIL.
     static void bridge_destroy(const plugin_call_context *call, void *state) noexcept
-    {
-        const std::unique_ptr<ServiceSession> owner(static_cast<ServiceSession *>(state));
-        bridge_query(call, state, 0, "destroy", "OKOs");
-        PipelineGil gil;
-        Py_DECREF(owner->state);
-    }
+    { destroy_service_session(call, state, "_slic3r_bridge_query", "OKOs", "destroy"); }
 
     // Query a direction; return zero if detection found none or this call failed.
     static int32_t bridge_detect(const plugin_call_context *call, void *state, double angle) noexcept
