@@ -844,6 +844,11 @@ Source: `src/libslic3r/Api/plugin/cpp/RegionSettingsViews.hpp:126`.
 
 A service may be provided by an external plugin: the API cannot name the members of its opaque private state. The tables list the ABI fields and, where they exist, the storage of the shipped provider/host. Sessions have their own dedicated destructors; they must not be freed with `storage_free`.
 
+The host binding borrows the admitted provider table and owns the call context
+and execution storage. For a stateful provider, the call stays live through
+session destruction. For a Reader operation or wipe phase, storage expires
+when the callback returns; move or copy any output that must survive.
+
 ### Geometry services
 
 | Class / member | Ownership / write | Const / lifetime |
@@ -864,7 +869,7 @@ A service may be provided by an external plugin: the API cannot name the members
 
 The built-in bridge detector replaces the coverage/unsupported edges output collections; do not assume an append that keeps the previous elements. Mesh scenes/results can be read concurrently, but not during their destruction.
 
-Sources: `src/libslic3r/Plugins/BridgeDetector.cpp:76`, `src/libslic3r/Api/host/slic3r_mesh_queries.cpp:24`, `src/libslic3r/Api/plugin/c/slic3r_mesh_queries.h`.
+Sources: `src/libslic3r/Api/host/slic3r_bridge_detector.cpp`, `src/libslic3r/Api/host/slic3r_mesh_queries.cpp`, `src/libslic3r/Api/plugin/c/slic3r_mesh_queries.h`.
 
 ### Seam placement
 
@@ -887,18 +892,37 @@ Source: `src/libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h:21`.
 | `GCodeScriptProcessor::Impl::m_public_config` | Config copied/prepared, then mutable by the processor's user | Until the next prepare/destruction; **modifiable during G-code**, distinct from the frozen input configs |
 | `GCodeScriptProcessor::Impl::{m_output,m_error}` | Owned result texts | Borrows until the next prepare/process/destruction |
 | `GCodeFirmwareSessionHolder::{session,output,error}` | Provider state and C++ helper buffers | Until the next callback/destruction; a const interface does not make the firmware state immutable |
+| `raw_gcode_firmware_instance::call` | Provider call borrowed by the writer and firmware session | Same call across generation and destruction; firmware passes it to the Reader for script rereads |
 | `GCodeThumbnailRenderer::{m_image,m_error}` | Owned image/diagnostic | Next render/destruction |
 | `ThumbnailData::{pixels,width,height}` | Owned pixels and dimensions copied into the view | Borrowed const pixels, never storage_free |
-| `GCodeThumbnailEncoderHolder::{session,bytes,image,error,mutex}` | Owned session, framed text block and compressed image (`image.bytes` backs the pointer of `encode_image`) | Next encode or encode_image/destruction; the callback lock does not extend the borrow |
+| `GCodeThumbnailEncoderHolder::{session,bytes,image,error}` | Owned session, framed text block and compressed image (`image.bytes` backs the pointer of `encode_image`) | Borrow during the synchronous operation, copy before destruction; the holder has no mutex |
 | `ViewerReaderInvocation::m_active_chunk` | string_view of the chunk supplied by the source | Next chunk/end of call; not the owner of the bytes |
 | `ProbeInvocation::m_prefix` | Borrowed prefix | Probe call |
 | `raw_gcode_reader_event::items`, `raw_gcode_reader_state::items` | Synchronous borrowed arrays | Recipient copies what it keeps |
 | `GCodeStateTracker::{m_state_items,m_state}` | Owned array and the view referencing it | Tracker update invalidates/rewrites previous views |
-| `run_ctx_gcode::{print,plan,firmware,output_path,reader_source_context}` | Borrows and publication context | Export call; plan/source read-only, firmware session with its own state |
+| `run_ctx_generate_gcode::{print,plan,firmware,output_path,reader_source_context}` | Borrows and publication context | `STEP_GCODE` writer call; plan/source read-only, firmware session with its own state |
 
 Streams, reader services and per-export host buffers are temporary; the published path is copied into Print. The preview result is built then moved to the caller, and is not a plugin storage allocation. Final statistics and host operational state are outputs separate from the plan: the statistics do not reopen its final properties for writing.
 
-Sources: `src/libslic3r/Api/host/GCodeScriptProcessor.cpp:181`, `src/libslic3r/Api/plugin/cpp/gcode/GCodeFirmwareViews.hpp:118`, `src/libslic3r/Api/host/GCodeThumbnailRenderer.hpp:34`, `src/libslic3r/Api/host/GCodeReaderService.cpp:74`.
+Each Reader read or probe creates a local binding. The optional parent belongs
+to the same Print and run and outlives the operation; cancel the child when the
+parent stops without promoting a Reader error back to the parent. Each thumbnail
+encode likewise binds one local operation, observes its enclosing export's
+cancellation callback, and destroys its session before reporting success.
+
+Sources: `src/libslic3r/Api/host/GCodeScriptProcessor.cpp`, `src/libslic3r/Api/plugin/cpp/gcode/GCodeFirmwareViews.hpp`, `src/libslic3r/Steps/StepGenerateGcode.cpp`, `src/libslic3r/Api/host/GCodeThumbnailEncoder.cpp`, `src/libslic3r/Api/host/GCodeReaderService.cpp`.
+
+### Wipe tower
+
+`run_ctx_generate_wipe_tower` lends the manager a list of service indices
+for its run. Each typed dispatcher lends one provider call and its storage
+until the phase returns. Only EDIT gets a mutable plan. COLLECT's reporter
+copies each request and retains no provider pointer. GENERATE borrows the
+manager's request, band, exit point and output roots; geometry moved into those
+roots belongs to the manager and survives the end of provider storage.
+
+Sources: `src/libslic3r/Api/plugin/c/steps/slic3r_step_wipe_tower_wipe.h`,
+`src/libslic3r/Steps/StepGenerateWipeTower.cpp`, `src/libslic3r/Plugins/WipeTower/WipeTowerManager.cpp`.
 
 ### Registration metadata and service values
 

@@ -330,10 +330,13 @@ storage still valid. Encoders borrow the renderer and Print; consumers
 copy bytes before the operation ends. Errors remain local to the encode
 instead of cancelling its parent or Print.
 
-The `STEP_EXPORT` 4.2 payload and renderer signatures are unchanged. QUERY
-reads capabilities without opening a session or rendering. Native exporters
-calling the encoder declare its 3.0 and 2.0 headers; Python exposes the data
-and renderer views, not the encoder service.
+The `STEP_EXPORT` 4.2 payload and renderer signatures are unchanged. Its header
+includes `slic3r_gcode_thumbnail.h`, so native exporters must still rebuild and
+declare thumbnail 3.0 as a transitive dependency, even if they never encode an
+image. Exporters that invoke the encoder also declare
+`steps/slic3r_step_gcode_thumbnail.h = 2.0`. QUERY reads capabilities without
+opening a session or rendering. Python exposes the data and renderer views,
+not the encoder service.
 
 The native thumbnail facade also declares `slic3r_orchestrator.h = 5.1`.
 `orchestrator_gcode_thumbnail_supports_images` only inspects the table.

@@ -24,6 +24,8 @@
   each run with their own provider context and report failures without
   cancelling the Print. Export QUERY reads capabilities without opening an
   encoder or rendering. The renderer and export 4.2 payload are unchanged.
+  Rebuild native exporters for the transitive thumbnail 3.0 header, even
+  without encoder calls. Encoder callers also declare the encoder step at 2.0.
   Python retains the thumbnail data views but cannot use the encoder service.
 
 - `BRIDGE_DETECTOR` now requires `slic3r.bridge_detector` and both detector
