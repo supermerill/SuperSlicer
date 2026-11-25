@@ -311,10 +311,12 @@ def build_binding_index(runtime_root: Path, catalog: AbiCatalog) -> BindingIndex
             elif isinstance(item, (ast.Assign, ast.AnnAssign)):
                 value = item.value
                 targets = item.targets if isinstance(item, ast.Assign) else [item.target]
-                if isinstance(value, ast.Name):
+                source = value.func if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) \
+                    and value.func.id in classes else value
+                if isinstance(source, ast.Name):
                     for target in targets:
                         if isinstance(target, ast.Name):
-                            symbol_aliases[target.id] = value.id
+                            symbol_aliases[target.id] = source.id
 
     top_level_by_simple = {}
     top_level_by_module = {}
@@ -715,6 +717,9 @@ class PluginUseVisitor(ast.NodeVisitor):
         self._visit_decorated_scope(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        """Account for the SDK bases (including typed payload parameters) before visiting hooks."""
+        for base in node.bases:
+            self.visit(base)
         self._visit_decorated_scope(node)
 
 

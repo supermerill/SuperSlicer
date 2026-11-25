@@ -9,6 +9,7 @@ import sys
 import tempfile
 import types
 import unittest
+import weakref
 from unittest import mock
 
 
@@ -587,18 +588,25 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
             ctypes.pointer(payload),
         )
 
-        def cancel_provider(_state, _generation, _node, _inner, _inner_fill):
+        state = types.SimpleNamespace()
+
+        def cancel_provider(received, _generation, _node, _inner, _inner_fill):
+            self.assertIs(received, state)
             raise self.run_context.PluginCancelled("provider cancelled")
 
+        callback_reference = weakref.ref(cancel_provider)
         with self.assertRaisesRegex(
             self.run_context.PluginCancelled, "provider cancelled"
         ):
-            context.run_region_group([], None, object(), cancel_provider)
+            context.run_region_group([], None, state, cancel_provider)
+        del cancel_provider
 
         self.assertEqual(native_events, [("callback returned", 0)])
         self.assertEqual(errors, [])
-        self.assertEqual(context._states, {})
-        self.assertEqual(context._callbacks, [])
+        self.assertIsNone(callback_reference())
+        context_reference = weakref.ref(context)
+        del context
+        self.assertIsNone(context_reference())
 
     def test_perimeter_callback_propagates_native_cancellation_after_return(self):
         cancelled = False
@@ -642,12 +650,76 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
             ctypes.pointer(payload),
         )
 
+        class State:
+            pass
+
+        state = State()
+        state_reference = weakref.ref(state)
+        callback = lambda *_args: True
+        callback_reference = weakref.ref(callback)
         with self.assertRaises(self.run_context.PluginCancelled):
-            context.run_region_group([], None, object(), lambda *_args: True)
+            context.run_region_group([], None, state, callback)
+        del state, callback
 
         self.assertEqual(native_events, [("callback returned", 1)])
-        self.assertEqual(context._states, {})
-        self.assertEqual(context._callbacks, [])
+        self.assertIsNone(state_reference())
+        self.assertIsNone(callback_reference())
+
+    def test_perimeter_node_callback_returns_failure_when_reporting_fails(self):
+        """Keep the C failure result even if the diagnostic hook raises in Python."""
+        outcomes = []
+        generation = self.generated.PerimeterGenerationContext()
+        node = self.generated.PerimeterNode()
+
+        @self.generated.PERIMETER_RUN_REGION_GROUP
+        def visit(_payload, _regions, _count, _root, state, callback):
+            """Record the raw callback result before returning from the host."""
+            outcomes.append(callback(state, ctypes.pointer(generation), ctypes.pointer(node), 31, 32))
+            return 0
+
+        def fail(*_args):
+            """Fail before the group can publish output."""
+            raise RuntimeError("node failure")
+
+        payload = self.generated.RunCtxGeneratePerimeter()
+        payload.run_region_group = visit
+        call = mock.Mock()
+        call.is_cancelled.return_value = False
+        call.report_error.side_effect = RuntimeError("reporting failure")
+        island = self.perimeter.PerimeterIsland(types.SimpleNamespace(), call, ctypes.pointer(payload))
+        with self.assertRaisesRegex(RuntimeError, "node failure"):
+            island.run_region_group([], None, None, fail)
+        self.assertEqual(outcomes, [0])
+        call.report_error.assert_called_once_with("Python perimeter generator callback failed: node failure")
+
+    def test_perimeter_island_callback_returns_failure_when_reporting_fails(self):
+        """Do not return uninitialized ctypes result data when reporting itself raises."""
+        outcomes = []
+        records = (self.generated.RunCtxGeneratePerimeter * 1)()
+        common = self.generated.PluginRunContext()
+        common.data = ctypes.addressof(records[0])
+
+        @self.generated.PERIMETER_RUN_ISLAND
+        def visit(_record, _call, state, callback):
+            """Observe the callback result before returning the island outcome."""
+            outcomes.append(callback(state, ctypes.pointer(common)))
+            return outcomes[-1]
+
+        def fail(_call, _island):
+            """Abort work inside the island scope."""
+            raise RuntimeError("island failure")
+
+        records[0].run_island = visit
+        payload = self.generated.PipelinePerimeterPayload(1, records)
+        call = mock.Mock()
+        call._handle = ctypes.c_void_p(42)
+        call.is_cancelled.return_value = False
+        call.report_error.side_effect = RuntimeError("reporting failure")
+        batch = self.perimeter.PerimeterBatch(types.SimpleNamespace(), call, ctypes.addressof(payload))
+        with self.assertRaisesRegex(RuntimeError, "Host did not complete the perimeter island"):
+            batch.run_island(0, fail)
+        self.assertEqual(outcomes, [0])
+        call.report_error.assert_called_once_with("Python perimeter island failed: island failure")
 
 
 if __name__ == "__main__":

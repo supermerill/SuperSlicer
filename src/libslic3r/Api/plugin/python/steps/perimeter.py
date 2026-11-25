@@ -6,8 +6,11 @@
 """
 Python helper for the perimeter generation plugin step.
 
-The STEP_PERIMETER payload gives a plugin one layer island at a time. A normal
-perimeter generator groups compatible layer regions, then calls
+Pipeline providers receive a PerimeterBatch. During run, call run_island
+once per assigned island unless stopped, from the execution thread or a
+task bound to it. The body borrows a PerimeterIsland until it returns.
+Legacy providers receive a PerimeterContext for the current island.
+Both paths group compatible layer regions and call
 run_region_group(). The host owns the perimeter-node tree, calls registered
 perimeter modules before/after each generated ring, and publishes the final
 extrusions and fill areas back into the layer data tree.
@@ -15,7 +18,7 @@ extrusions and fill areas back into the layer data tree.
 Context contents
 ----------------
 
-PerimeterContext exposes:
+PerimeterIsland and PerimeterContext expose:
 
 * read-only perimeter_print(), perimeter_object(), perimeter_layer(), and
   perimeter_island() views for the island being processed;
@@ -37,20 +40,9 @@ perimeters.
 Typical use
 -----------
 
-    ctx = api.perimeter_context(run_ctx_address)
-    if ctx is None:
-        return
-
-    island = ctx.perimeter_island()
-    regions = list(island.regions())
-    flow = regions[0].flow(RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER)
-
-    def generate(state, generation, node, inner_areas, inner_fill_areas):
-        # Write node.extrusions(), then move generated child areas into
-        # inner_areas / inner_fill_areas.
-        return True
-
-    ctx.run_region_group(regions, island.slice(), {"flow": flow}, generate)
+    # Inside pipeline_run; generate_island groups regions and calls run_region_group.
+    for index in range(execution.payload.island_count()):
+        execution.payload.run_island(index, generate_island)
 
 The generator callback is synchronous. The state object and ctypes callback are
 kept alive until run_region_group() returns.
@@ -62,10 +54,12 @@ import ctypes
 from typing import Callable, Iterable
 
 from slic3r_api_generated import (
+    PERIMETER_GENERATE_ISLAND,
     PERIMETER_GENERATE_NODE,
     PerimeterGenerationContext,
     PerimeterNode,
     PerimeterNodeSpan,
+    PipelinePerimeterPayload,
     PluginRunContext,
     RAW_EXTRUSION_ROLE_INTERNAL_PERIMETER,
     RunCtxGeneratePerimeter,
@@ -77,7 +71,7 @@ from slic3r_geometry_views import ExPolygon, ExPolygonCollection, MutableExPolyg
 from slic3r_region_settings_views import RegionSettings
 from slic3r_abi import abi_requires_headers
 from slic3r_run_context import (
-    PluginCancelled,
+    PluginCall,
     PluginRunContextView,
     _clear_exception_references,
     _exception_snapshot,
@@ -333,36 +327,20 @@ class PerimeterGenerationContextView:
 
 
 @abi_requires_headers("steps/slic3r_step_perimeter.h")
-class PerimeterContext(PluginRunContextView):
+class PerimeterIsland:
     """
     High-level wrapper around the STEP_PERIMETER payload.
 
-    The context is valid only for the current PluginBase.run() call. Use
-    run_region_group() for new generators; the low-level publication callbacks
-    are intentionally not wrapped here.
+    Use run_region_group() inside the host's island scope. The object,
+    callbacks and context are borrowed and expire on return from that scope.
     """
 
-    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
-        super().__init__(api, common)
+    def __init__(self, api, call, payload_ptr) -> None:
+        """Borrow the island payload and the context used for diagnostics."""
+        self.api = api
+        self._call = call
         self._payload_ptr = payload_ptr
         self.payload = payload_ptr.contents
-        self._callbacks = []
-        self._states = {}
-
-    @classmethod
-    def from_perimeter_run_context(cls, api, run_ctx_address: int) -> "PerimeterContext | None":
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_PERIMETER or not common.data:
-            return None
-        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxGeneratePerimeter))
-        payload = payload_ptr.contents
-        if not payload.print or not payload.object or not payload.layer or not payload.island:
-            return None
-        if not payload.run_region_group:
-            return None
-        return cls(api, common, payload_ptr)
 
     def perimeter_print(self) -> Print:
         return Print(self.api, self.payload.print)
@@ -400,61 +378,122 @@ class PerimeterContext(PluginRunContextView):
             bool | int,
         ],
     ) -> int:
+        """Generate a region group and contain failures until the native traversal returns."""
         region_addresses = [_region_handle(region) for region in regions]
         region_array = None
         if region_addresses:
             region_array = (ctypes.c_void_p * len(region_addresses))(*region_addresses)
 
-        state_key = id(generator_state)
-        self._states[state_key] = generator_state
-        callback_cancellations = []
+        call = self._call
+        deferred = None
 
-        def callback(raw_state, raw_context, raw_node, inner_areas, inner_fill_areas) -> int:
+        def callback(_user, raw_context, raw_node, inner_areas, inner_fill_areas) -> int:
+            """Run the node body, returning failure even when its diagnostic cannot be sent."""
+            nonlocal deferred
             try:
-                if callback_cancellations:
-                    return 0
-                state = self._states.get(_address(raw_state))
-                if state is None or not raw_context or not raw_node:
+                if deferred is not None or not raw_context or not raw_node:
                     return 0
                 generation = PerimeterGenerationContextView(self.api, raw_context)
                 node = PerimeterNodeView(self.api, raw_node)
                 inner = MutableExPolygonCollection(self.api, inner_areas)
                 inner_fill = MutableExPolygonCollection(self.api, inner_fill_areas)
-                return 1 if generate_node(state, generation, node, inner, inner_fill) else 0
-            except PluginCancelled as exc:
-                # ctypes callbacks cannot unwind through the host. Retain only
-                # inert exception data and rethrow after the native traversal.
-                callback_cancellations.append(_exception_snapshot(exc))
-                _clear_exception_references(exc)
-                return 0
+                return 1 if generate_node(generator_state, generation, node, inner, inner_fill) else 0
             except BaseException as exc:
-                self.report_error(f"Python perimeter generator callback failed: {exc}")
+                snapshot = _exception_snapshot(exc)
+                deferred = snapshot
+                try:
+                    if not snapshot[2] and not call.is_cancelled():
+                        call.report_error(f"Python perimeter generator callback failed: {snapshot[1]}")
+                        deferred = None
+                    _clear_exception_references(exc)
+                except BaseException:
+                    # A broken reporting hook must not escape through ctypes.
+                    pass
                 return 0
 
         c_callback = PERIMETER_GENERATE_NODE(callback)
-        self._callbacks.append(c_callback)
-        try:
-            status = int(self.payload.run_region_group(
-                ctypes.cast(self._payload_ptr, ctypes.c_void_p),
-                region_array,
-                len(region_addresses),
-                _void_p(_expolygon_handle(root_area)),
-                ctypes.c_void_p(state_key),
-                c_callback,
-            ))
-            if callback_cancellations:
-                _raise_exception_snapshot(callback_cancellations[0])
-            # A native perimeter module may defer cancellation until this
-            # ctypes call has returned. Convert it to Python control flow now.
-            self.throw_if_cancelled()
-            return status
-        finally:
-            self._states.pop(state_key, None)
-            self._callbacks.remove(c_callback)
+        status = int(self.payload.run_region_group(
+            ctypes.cast(self._payload_ptr, ctypes.c_void_p),
+            region_array,
+            len(region_addresses),
+            _void_p(_expolygon_handle(root_area)),
+            None,
+            c_callback,
+        ))
+        if deferred is not None:
+            _raise_exception_snapshot(deferred)
+        call.throw_if_cancelled()
+        return status
 
 
-__all__ = [
-    "PerimeterContext",
-    "PerimeterGenerationContextView",
-    "PerimeterNodeView",
-]
+@abi_requires_headers("steps/slic3r_step_perimeter.h")
+class PerimeterContext(PerimeterIsland, PluginRunContextView):
+    """Add the legacy run context to the borrowed island record."""
+
+    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
+        """Borrow both records without taking ownership."""
+        PluginRunContextView.__init__(self, api, common)
+        PerimeterIsland.__init__(self, api, PluginRunContextView(api, common), payload_ptr)
+
+    @classmethod
+    def from_perimeter_run_context(cls, api, run_ctx_address: int) -> "PerimeterContext | None":
+        """Return the legacy view for a usable island in this step, or None."""
+        if not run_ctx_address:
+            return None
+        common = PluginRunContext.from_address(int(run_ctx_address))
+        if common.step != STEP_PERIMETER or not common.data:
+            return None
+        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxGeneratePerimeter))
+        payload = payload_ptr.contents
+        if not payload.print or not payload.object or not payload.layer or not payload.island:
+            return None
+        if not payload.run_region_group:
+            return None
+        return cls(api, common, payload_ptr)
+
+
+@abi_requires_headers("steps/slic3r_step_perimeter.h", "slic3r_plugin_call_context.h")
+class PerimeterBatch:
+    """Borrow the assigned islands and enter their scopes one at a time."""
+
+    def __init__(self, api, call: PluginCall, address: int) -> None:
+        """Borrow the host API, context and pipeline payload for this callback."""
+        self._api = api
+        self._call = call
+        self._batch = PipelinePerimeterPayload.from_address(address)
+
+    def island_count(self) -> int:
+        """Return the number of assigned islands."""
+        return self._batch.count
+
+    def run_island(self, index: int, body: Callable[[PluginCall, PerimeterIsland], None]) -> None:
+        """Enter once per island during run, on its execution thread or a bound task."""
+        if not 0 <= index < self.island_count():
+            raise IndexError(index)
+        self._call.throw_if_cancelled()
+        record = self._batch.islands[index]
+        call = self._call
+
+        def generate(_user_data, context):
+            """Run the body on the host's bound island and return success or diagnosed failure."""
+            try:
+                payload = ctypes.cast(context.contents.data, ctypes.POINTER(RunCtxGeneratePerimeter))
+                body(call, PerimeterIsland(self._api, call, payload))
+                return 0 if call.is_cancelled() else 1
+            except BaseException as exc:
+                try:
+                    if not call.is_cancelled():
+                        call.report_error(f"Python perimeter island failed: {_exception_snapshot(exc)[1]}")
+                except BaseException:
+                    # The host still receives failure and cannot publish this island.
+                    pass
+                return 0
+
+        callback = PERIMETER_GENERATE_ISLAND(generate)
+        status = record.run_island(ctypes.byref(record), call._handle, None, callback)
+        self._call.throw_if_cancelled()
+        if not status:
+            raise RuntimeError("Host did not complete the perimeter island")
+
+
+__all__ = ["PerimeterBatch", "PerimeterContext", "PerimeterGenerationContextView", "PerimeterIsland", "PerimeterNodeView"]

@@ -14,7 +14,9 @@ bridge, sparse, solid, and so on.
 Context contents
 ----------------
 
-SurfaceGenerationContext exposes:
+Pipeline providers borrow a SurfaceGenerationBatch and visit its assigned
+SurfaceGenerationObject records inside bound tasks. Legacy providers borrow
+a SurfaceGenerationContext from their run context address. Both expose:
 
 * read-only surface_generation_print() and surface_generation_object() views;
   the plugin iterates layers, islands, and LayerRegionIslands through the
@@ -25,8 +27,10 @@ SurfaceGenerationContext exposes:
   Surface objects from ExPolygon areas and move them into a LayerRegionIsland;
 * append_surface_like(), for copying the non-geometric attributes of an
   existing Surface while replacing its geometry;
-* clear_fill_surfaces(), plugin_storage(), cancellation, progress, warning, and
-  error helpers.
+* clear_fill_surfaces(), which removes the surfaces from one destination.
+
+Use Execution.call for pipeline cancellation, progress and diagnostics.
+The legacy context supplies those operations directly.
 
 Typical use
 -----------
@@ -49,8 +53,10 @@ alive until set_fill_surfaces() returns.
 from __future__ import annotations
 
 import ctypes
+from typing import Iterator
 
 from slic3r_api_generated import (
+    PipelineSurfaceGenerationPayload,
     PluginRunContext,
     RunCtxSurfaceGeneration,
     STEP_SURFACE_GENERATION,
@@ -85,34 +91,14 @@ def _areas_handle(areas) -> int:
 
 
 @abi_requires_headers("steps/slic3r_step_surface_generation.h")
-class SurfaceGenerationContext(PluginRunContextView):
-    """
-    High-level wrapper around the STEP_SURFACE_GENERATION payload.
+class SurfaceGenerationObject:
+    """Borrow read-only Print and object views and publish typed fill surfaces."""
 
-    The context is valid only for the current PluginBase.run() call. It exposes
-    read-only print/object views plus publishing callbacks for the fill surfaces
-    owned by LayerRegionIsland.
-    """
-
-    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
-        super().__init__(api, common)
-        self._payload_ptr = payload_ptr
-        self.payload = payload_ptr.contents
-
-    @classmethod
-    def from_surface_generation_run_context(cls, api, run_ctx_address: int) -> "SurfaceGenerationContext | None":
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_SURFACE_GENERATION or not common.data:
-            return None
-        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxSurfaceGeneration))
-        payload = payload_ptr.contents
-        if not payload.print or not payload.object:
-            return None
-        if not payload.set_region_island_fill_surfaces or not payload.append_surface_like:
-            return None
-        return cls(api, common, payload_ptr)
+    def __init__(self, api, payload, storage: int) -> None:
+        """Borrow the object's record and storage for temporary surfaces."""
+        self.api = api
+        self.payload = payload
+        self._storage = storage
 
     def surface_generation_print(self) -> Print:
         return Print(self.api, self.payload.print)
@@ -131,7 +117,7 @@ class SurfaceGenerationContext(PluginRunContextView):
         are appended to one temporary collection before the callback is called,
         so top/bottom/internal classification does not overwrite itself.
         """
-        storage = _void_p(self.plugin_storage())
+        storage = _void_p(self._storage)
         surfaces = self.api.host.storage_new_surface_collection(storage)
         if not surfaces:
             return False
@@ -173,6 +159,56 @@ class SurfaceGenerationContext(PluginRunContextView):
         return bool(self.payload.set_region_island_fill_surfaces(region_island.c_handle(), None))
 
 
-__all__ = [
-    "SurfaceGenerationContext",
-]
+@abi_requires_headers("steps/slic3r_step_surface_generation.h")
+class SurfaceGenerationContext(SurfaceGenerationObject, PluginRunContextView):
+    """Add the legacy run context to the borrowed object record."""
+
+    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
+        """Borrow both records; neither is released by this view."""
+        PluginRunContextView.__init__(self, api, common)
+        SurfaceGenerationObject.__init__(self, api, payload_ptr.contents, self.plugin_storage())
+
+    @classmethod
+    def from_surface_generation_run_context(cls, api, run_ctx_address: int) -> "SurfaceGenerationContext | None":
+        """Return the legacy view for a usable object in this step, or None."""
+        if not run_ctx_address:
+            return None
+        common = PluginRunContext.from_address(int(run_ctx_address))
+        if common.step != STEP_SURFACE_GENERATION or not common.data:
+            return None
+        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxSurfaceGeneration))
+        payload = payload_ptr.contents
+        if not payload.print or not payload.object:
+            return None
+        if not payload.set_region_island_fill_surfaces or not payload.append_surface_like:
+            return None
+        return cls(api, common, payload_ptr)
+
+
+@abi_requires_headers("steps/slic3r_step_surface_generation.h")
+class SurfaceGenerationBatch:
+    """Borrow the assigned surface generation objects, in host order."""
+
+    def __init__(self, api, call, address: int) -> None:
+        """Borrow the payload and storage used to build temporary surfaces."""
+        self._api = api
+        self._storage = call.execution_storage()
+        self._batch = PipelineSurfaceGenerationPayload.from_address(address)
+
+    def object_count(self) -> int:
+        """Return the number of assigned records."""
+        return self._batch.count
+
+    def object_at(self, index: int) -> SurfaceGenerationObject:
+        """Borrow the record at a valid index; reject out-of-range access."""
+        if not 0 <= index < self.object_count():
+            raise IndexError(index)
+        return SurfaceGenerationObject(self._api, self._batch.objects[index], self._storage)
+
+    def objects(self) -> Iterator[SurfaceGenerationObject]:
+        """Yield the assigned objects in order while the payload is valid."""
+        for index in range(self.object_count()):
+            yield self.object_at(index)
+
+
+__all__ = ["SurfaceGenerationBatch", "SurfaceGenerationContext", "SurfaceGenerationObject"]

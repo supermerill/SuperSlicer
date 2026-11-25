@@ -14,7 +14,9 @@ areas that the surface-generation step will consume.
 Context contents
 ----------------
 
-PostPerimeterContext exposes:
+Pipeline providers borrow a PostPerimeterBatch and visit its assigned
+PostPerimeterObject records inside bound tasks. Legacy providers obtain a
+PostPerimeterContext from their run context address. Both object views expose:
 
 * read-only post_perimeter_print() and post_perimeter_object() views; topology
   is not edited directly here;
@@ -24,7 +26,10 @@ PostPerimeterContext exposes:
   island-level areas consumed by surface generation;
 * project_painting_to_polygons(), which projects a generic facet-painting key
   into one polygon collection per object layer;
-* plugin_storage(), cancellation, progress, warning, and error helpers.
+* temporary geometry for painting, allocated in the callback's available storage.
+
+Use Execution.call for pipeline cancellation, progress and diagnostics.
+The legacy context supplies those operations directly.
 
 Typical use
 -----------
@@ -38,14 +43,16 @@ Typical use
                     root.disable_sort()
 
 Handles returned by this module are borrowed from the host and are valid only
-for the current PluginBase.run() call.
+for the current pipeline callback or legacy PluginBase.run() call.
 """
 
 from __future__ import annotations
 
 import ctypes
+from typing import Iterator
 
 from slic3r_api_generated import (
+    PipelinePostPerimeterPayload,
     RAW_FACET_PAINTING_ENFORCER,
     RunCtxPostPerimeterGeneration,
     PluginRunContext,
@@ -79,7 +86,7 @@ def _void_p(handle) -> ctypes.c_void_p:
 
 
 @abi_requires_headers("steps/slic3r_step_post_perimeter.h")
-class PostPerimeterContext(PluginRunContextView):
+class PostPerimeterObject:
     """
     High-level wrapper around the STEP_POST_PERIMETER payload.
 
@@ -88,23 +95,11 @@ class PostPerimeterContext(PluginRunContextView):
     generic facet painting into per-layer polygon collections.
     """
 
-    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
-        super().__init__(api, common)
-        self._payload_ptr = payload_ptr
-        self.payload = payload_ptr.contents
-
-    @classmethod
-    def from_post_perimeter_run_context(cls, api, run_ctx_address: int) -> "PostPerimeterContext | None":
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_POST_PERIMETER or not common.data:
-            return None
-        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxPostPerimeterGeneration))
-        payload = payload_ptr.contents
-        if not payload.print or not payload.object:
-            return None
-        return cls(api, common, payload_ptr)
+    def __init__(self, api, payload, storage: int) -> None:
+        """Borrow the object's callbacks and the storage used to project paint."""
+        self.api = api
+        self.payload = payload
+        self._storage = storage
 
     def post_perimeter_print(self) -> Print:
         return Print(self.api, self.payload.print)
@@ -149,11 +144,61 @@ class PostPerimeterContext(PluginRunContextView):
         facets.
         """
         return _project_painting_to_polygons(
-            self.plugin_storage(),
+            self._storage,
             self.post_perimeter_object(),
             paint_key,
             painting_value,
         )
 
 
-__all__ = ["PostPerimeterContext"]
+@abi_requires_headers("steps/slic3r_step_post_perimeter.h")
+class PostPerimeterContext(PostPerimeterObject, PluginRunContextView):
+    """Borrow the legacy run context together with its object record."""
+
+    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
+        """Use the legacy storage for paint projection without taking ownership."""
+        PluginRunContextView.__init__(self, api, common)
+        PostPerimeterObject.__init__(self, api, payload_ptr.contents, self.plugin_storage())
+
+    @classmethod
+    def from_post_perimeter_run_context(cls, api, run_ctx_address: int) -> "PostPerimeterContext | None":
+        """Return the legacy view for this step and a valid object, or None."""
+        if not run_ctx_address:
+            return None
+        common = PluginRunContext.from_address(int(run_ctx_address))
+        if common.step != STEP_POST_PERIMETER or not common.data:
+            return None
+        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxPostPerimeterGeneration))
+        payload = payload_ptr.contents
+        if not payload.print or not payload.object:
+            return None
+        return cls(api, common, payload_ptr)
+
+
+@abi_requires_headers("steps/slic3r_step_post_perimeter.h")
+class PostPerimeterBatch:
+    """Borrow the assigned post-perimeter object records in host order."""
+
+    def __init__(self, api, call, address: int) -> None:
+        """Borrow the payload and use execution storage for paint projection."""
+        self._api = api
+        self._storage = call.execution_storage()
+        self._batch = PipelinePostPerimeterPayload.from_address(address)
+
+    def object_count(self) -> int:
+        """Return the number of assigned records."""
+        return self._batch.count
+
+    def object_at(self, index: int) -> PostPerimeterObject:
+        """Borrow the record at a valid index; reject out-of-range access."""
+        if not 0 <= index < self.object_count():
+            raise IndexError(index)
+        return PostPerimeterObject(self._api, self._batch.objects[index], self._storage)
+
+    def objects(self) -> Iterator[PostPerimeterObject]:
+        """Yield the assigned objects in order while the payload is valid."""
+        for index in range(self.object_count()):
+            yield self.object_at(index)
+
+
+__all__ = ["PostPerimeterBatch", "PostPerimeterContext", "PostPerimeterObject"]

@@ -790,9 +790,12 @@ def generate_abi_manifest() -> str:
 
 
 def generate_abi_catalog() -> str:
-    """Describe generated Python symbols and the versioned headers that own them."""
+    """Describe generated symbols and versioned requirements, including private loader tables."""
     root = HEADER_ROOT.resolve()
     paths = [path.resolve() for path in header_paths() if path.is_file()]
+    binding_paths = set(paths)
+    paths.extend(sorted(path.resolve() for path in (*root.glob("*.h"), *root.glob("steps/*.h"))
+                        if path.name in PYTHON_EXCLUDED_HEADERS))
     path_by_name = {path.relative_to(root).as_posix(): path for path in paths}
     versions = {}
     direct_dependencies = {}
@@ -842,6 +845,8 @@ def generate_abi_catalog() -> str:
             owners.append(header)
 
     for name, path in path_by_name.items():
+        if path not in binding_paths:
+            continue
         raw_text = path.read_text(encoding="utf-8")
         text = join_continuations(strip_comments(raw_text))
         for constant, _value in parse_constants(text):

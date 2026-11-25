@@ -25,6 +25,10 @@
    through register_python_group_definitions() after introducing each object.
    initialize_bridge() and execution functions acquire Python's interpreter lock.
    Initialization and cleanup return stored diagnostic ids on failure.
+   A PluginPipeline instance instead exposes a stable slic3r.pipeline table.
+   Its setup transfers one Python session reference to the bridge, run borrows
+   it, and finalize releases it after joined work. Each callback attaches
+   its thread to Python without holding a provider or registry mutex.
    send_python_log() uses orchestrator_send_log() after resolving application
    functions. The function comments describe errors during loading and execution.
 
@@ -37,7 +41,10 @@
                register_python_plugin_object
                  register_python_group_definitions
      initialize_bridge
-       call_python_void */
+       call_python_void
+     pipeline_setup_bridge / pipeline_run_bridge / pipeline_finalize_bridge
+       PyObject_CallMethod (enter Python with the borrowed host context)
+       report_pipeline_error (report bridge failures through the host) */
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -74,6 +81,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -83,6 +91,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 
 namespace {
@@ -112,6 +121,7 @@ struct OrchestratorFunctions
     OrchestratorFinishPackageLoadFn finish_package_load = nullptr;
     // Host hook used to turn Python failures into retrievable diagnostic ids.
     OrchestratorSetErrorMessageFn set_error_message = nullptr;
+    decltype(&plugin_call_report_error) report_call_error = nullptr;
 };
 
 OrchestratorSendLogFn s_send_log = nullptr;
@@ -714,6 +724,25 @@ bool python_plugin_has_clear(PyObject *plugin, const std::string &plugin_id)
     return true;
 }
 
+// Recognize the SDK base without importing it for legacy packages or invoking Python instance hooks.
+bool is_python_pipeline(PyObject *plugin) noexcept;
+
+bool is_python_pipeline(PyObject *plugin) noexcept
+{
+    PyObject *module = PyDict_GetItemString(PyImport_GetModuleDict(), "slic3r_pipeline");
+    PyObject *base = module == nullptr || !PyModule_Check(module)
+        ? nullptr : PyDict_GetItemString(PyModule_GetDict(module), "PluginPipeline");
+    return base != nullptr && PyType_Check(base) && PyType_IsSubtype(Py_TYPE(plugin), reinterpret_cast<PyTypeObject *>(base));
+}
+
+// Attach to CPython for a callback, releasing the GIL only after its objects have been released.
+struct PipelineGil
+{
+    PyGILState_STATE state = PyGILState_Ensure();
+    // Detach the callback thread or restore its original interpreter lock state.
+    ~PipelineGil() { PyGILState_Release(state); }
+};
+
 class PythonPlugin
 {
 public:
@@ -721,10 +750,11 @@ public:
     // Retain the Python object only after successful construction.
     // Slicing data is unchanged. Invalid attributes and allocation failures throw before registration exposes the object.
     PythonPlugin(PyObject *plugin,
-                 const OrchestratorSetErrorMessageFn set_error_message,
+                 PyObject *api,
+                 const OrchestratorFunctions &functions,
                  orchestrator_handle *orchestrator)
         : m_plugin(plugin)
-        , m_set_error_message(set_error_message)
+        , m_set_error_message(functions.set_error_message)
         , m_orchestrator(orchestrator)
         , m_id(string_attribute(plugin, "plugin_id", "python.unnamed"))
         , m_name(string_attribute(plugin, "name", m_id.c_str()))
@@ -736,7 +766,9 @@ public:
         , m_dependencies(string_list_attribute(plugin, "dependencies"))
         , m_used_config_keys(used_config_key_list_attribute(plugin, "used_config_keys"))
         , m_defined_config_keys(string_list_attribute(plugin, "defined_config_keys"))
-        , m_has_clear(python_plugin_has_clear(plugin, m_id))
+        , m_pipeline_api(is_python_pipeline(plugin) ? api : nullptr)
+        , m_report_call_error(functions.report_call_error)
+        , m_has_clear(m_pipeline_api == nullptr && python_plugin_has_clear(plugin, m_id))
     {
         for (const std::string &dependency : m_dependencies)
             m_dependency_ptrs.push_back(dependency.c_str());
@@ -758,27 +790,106 @@ public:
             m_used_config_key_views.data(), m_defined_config_key_ptrs.data()
         };
         Py_INCREF(m_plugin);
+        Py_XINCREF(m_pipeline_api);
     }
 
+    // Release the provider and its optional pipeline API reference while holding the GIL.
     ~PythonPlugin()
     {
         PyGILState_STATE gil_state = PyGILState_Ensure();
         Py_DECREF(m_plugin);
+        Py_XDECREF(m_pipeline_api);
         PyGILState_Release(gil_state);
     }
 
+    // Publish a stable instance table. A pipeline provider never exposes legacy hooks.
     plugin_instance c_instance()
     {
         plugin_instance instance = {};
         instance.ctx = this;
         m_instance_vtable = vtable();
         // A null callback must remain distinguishable from a Python method that participates in cleanup.
-        m_instance_vtable.clear = m_has_clear ? &PythonPlugin::clear_bridge : nullptr;
+        if (m_pipeline_api != nullptr) {
+            m_instance_vtable.get_interface = &PythonPlugin::get_pipeline_bridge;
+            m_instance_vtable.setup = nullptr;
+            m_instance_vtable.setup_run = nullptr;
+            m_instance_vtable.run = nullptr;
+        } else {
+            m_instance_vtable.clear = m_has_clear ? &PythonPlugin::clear_bridge : nullptr;
+        }
         instance.vt = &m_instance_vtable;
         return instance;
     }
 
 private:
+    // Return the provider-owned table for the exact pipeline identifier without entering Python.
+    static const raw_interface_header *get_pipeline_bridge(void *ctx, const char *id) noexcept
+    {
+        return id != nullptr && std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID
+            ? &static_cast<const PythonPlugin *>(ctx)->m_pipeline.header : nullptr;
+    }
+
+    // Diagnose a bridge failure through the borrowed call, and clear any pending Python exception.
+    void report_pipeline_error(const plugin_call_context *call) const noexcept
+    {
+        try {
+            const std::string message = PyErr_Occurred() ? take_python_error() : std::string();
+            m_report_call_error(call, message.empty() ? "Python pipeline bridge failed." : message.c_str());
+        } catch (...) {
+            PyErr_Clear();
+        }
+    }
+
+    // Invoke setup with the borrowed payload. Transfer the new session reference unless Python returns None.
+    static void *pipeline_setup_bridge(void *ctx, const plugin_call_context *call, void *payload) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_pipeline_setup", "OiKK",
+            plugin.m_pipeline_api, int(plugin.m_step), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(payload)));
+        if (result == nullptr)
+            plugin.report_pipeline_error(call);
+        else if (result != Py_None)
+            return result;
+        Py_XDECREF(result);
+        return nullptr;
+    }
+
+    // Invoke run with the borrowed session and return zero or a diagnosed failure to the host.
+    static int32_t pipeline_run_bridge(void *ctx, const plugin_call_context *call, void *payload, void *session) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_pipeline_run", "OiKKO",
+            plugin.m_pipeline_api, int(plugin.m_step), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(payload)), static_cast<PyObject *>(session));
+        const long status = result == nullptr ? -1 : PyLong_AsLong(result);
+        Py_XDECREF(result);
+        if (status < 0)
+            plugin.report_pipeline_error(call);
+        return status == 0 ? 0 : 1;
+    }
+
+    // After all submitted work has completed, pass the host outcome to Python, then
+    // release the owned session even if cleanup fails.
+    static void pipeline_finalize_bridge(void *ctx, const plugin_call_context *call, void *payload,
+                                         void *session, raw_pipeline_status status) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *owned = static_cast<PyObject *>(session);
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_pipeline_finalize", "OiKKOi",
+            plugin.m_pipeline_api, int(plugin.m_step), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(payload)), owned, int(status));
+        if (result == nullptr && status == RAW_PIPELINE_SUCCESS)
+            plugin.report_pipeline_error(call);
+        else
+            PyErr_Clear();
+        Py_XDECREF(result);
+        Py_DECREF(owned);
+    }
+
     // Borrow the descriptor without calling Python, allocating or changing state.
     static const raw_plugin_descriptor *get_plugin_data_bridge(void *plugin_ctx) noexcept
     {
@@ -954,6 +1065,8 @@ private:
     std::vector<raw_used_config_key> m_used_config_key_views;
     std::vector<std::string> m_defined_config_keys;
     std::vector<const char *> m_defined_config_key_ptrs;
+    PyObject *m_pipeline_api = nullptr;
+    decltype(&plugin_call_report_error) m_report_call_error = nullptr;
     bool m_has_clear = false;
     // Host hook and Orchestrator owning the messages returned by clear().
     OrchestratorSetErrorMessageFn m_set_error_message = nullptr;
@@ -961,6 +1074,11 @@ private:
     plugin_vtable m_instance_vtable = {};
     // Points into this adapter's copied strings and arrays; valid while the adapter is registered.
     raw_plugin_descriptor m_descriptor = {};
+    const raw_pipeline_interface m_pipeline = {
+        {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+         SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, this},
+        &PythonPlugin::pipeline_setup_bridge, &PythonPlugin::pipeline_run_bridge, &PythonPlugin::pipeline_finalize_bridge
+    };
 };
 
 bool resolve_registration_functions(const boost::filesystem::path &host_library_path,
@@ -991,12 +1109,13 @@ bool resolve_registration_functions(const boost::filesystem::path &host_library_
     FARPROC report_farproc = GetProcAddress(module, "orchestrator_report_plugin_package_load_error");
     FARPROC finish_farproc = GetProcAddress(module, "orchestrator_finish_plugin_package_load");
     FARPROC error_message_farproc = GetProcAddress(module, "orchestrator_set_error_message");
+    FARPROC call_error_farproc = GetProcAddress(module, "plugin_call_report_error");
     FARPROC group_farproc = GetProcAddress(module, "orchestrator_register_exclusive_group");
     FARPROC find_farproc = GetProcAddress(module, "orchestrator_is_plugin_registered");
     FARPROC log_farproc = GetProcAddress(module, "orchestrator_send_log");
     s_send_log = reinterpret_cast<OrchestratorSendLogFn>(log_farproc);
     if (begin_farproc == NULL || report_farproc == NULL || finish_farproc == NULL ||
-        error_message_farproc == NULL || group_farproc == NULL || find_farproc == NULL || log_farproc == NULL) {
+        error_message_farproc == NULL || call_error_farproc == NULL || group_farproc == NULL || find_farproc == NULL || log_farproc == NULL) {
         send_python_log(RAW_PLUGIN_LOG_ERROR, "Host library '" + host_library_path.string() + "' does not export plugin package diagnostic functions.");
         return false;
     }
@@ -1006,6 +1125,7 @@ bool resolve_registration_functions(const boost::filesystem::path &host_library_
     functions.report_package_error = reinterpret_cast<OrchestratorReportPackageErrorFn>(report_farproc);
     functions.finish_package_load = reinterpret_cast<OrchestratorFinishPackageLoadFn>(finish_farproc);
     functions.set_error_message = reinterpret_cast<OrchestratorSetErrorMessageFn>(error_message_farproc);
+    functions.report_call_error = reinterpret_cast<decltype(functions.report_call_error)>(call_error_farproc);
     functions.register_exclusive_group = reinterpret_cast<OrchestratorRegisterExclusiveGroupFn>(group_farproc);
     functions.is_plugin_registered = reinterpret_cast<OrchestratorIsPluginRegisteredFn>(find_farproc);
     functions.send_log = reinterpret_cast<OrchestratorSendLogFn>(log_farproc);
@@ -1016,12 +1136,13 @@ bool resolve_registration_functions(const boost::filesystem::path &host_library_
     void *report_symbol = dlsym(RTLD_DEFAULT, "orchestrator_report_plugin_package_load_error");
     void *finish_symbol = dlsym(RTLD_DEFAULT, "orchestrator_finish_plugin_package_load");
     void *error_message_symbol = dlsym(RTLD_DEFAULT, "orchestrator_set_error_message");
+    void *call_error_symbol = dlsym(RTLD_DEFAULT, "plugin_call_report_error");
     void *group_symbol = dlsym(RTLD_DEFAULT, "orchestrator_register_exclusive_group");
     void *find_symbol = dlsym(RTLD_DEFAULT, "orchestrator_is_plugin_registered");
     void *log_symbol = dlsym(RTLD_DEFAULT, "orchestrator_send_log");
     s_send_log = reinterpret_cast<OrchestratorSendLogFn>(log_symbol);
     if (symbol != nullptr && package_symbol != nullptr && begin_symbol != nullptr &&
-        report_symbol != nullptr && finish_symbol != nullptr && error_message_symbol != nullptr &&
+        report_symbol != nullptr && finish_symbol != nullptr && error_message_symbol != nullptr && call_error_symbol != nullptr &&
         group_symbol != nullptr && find_symbol != nullptr && log_symbol != nullptr) {
         functions.register_plugin = reinterpret_cast<OrchestratorRegisterPluginFn>(symbol);
         functions.register_package_plugin = reinterpret_cast<OrchestratorRegisterPluginFromPackageFn>(package_symbol);
@@ -1029,6 +1150,7 @@ bool resolve_registration_functions(const boost::filesystem::path &host_library_
         functions.report_package_error = reinterpret_cast<OrchestratorReportPackageErrorFn>(report_symbol);
         functions.finish_package_load = reinterpret_cast<OrchestratorFinishPackageLoadFn>(finish_symbol);
         functions.set_error_message = reinterpret_cast<OrchestratorSetErrorMessageFn>(error_message_symbol);
+        functions.report_call_error = reinterpret_cast<decltype(functions.report_call_error)>(call_error_symbol);
         functions.register_exclusive_group = reinterpret_cast<OrchestratorRegisterExclusiveGroupFn>(group_symbol);
         functions.is_plugin_registered = reinterpret_cast<OrchestratorIsPluginRegisteredFn>(find_symbol);
         functions.send_log = reinterpret_cast<OrchestratorSendLogFn>(log_symbol);
@@ -1055,12 +1177,13 @@ bool resolve_registration_functions(const boost::filesystem::path &host_library_
     report_symbol = dlsym(module, "orchestrator_report_plugin_package_load_error");
     finish_symbol = dlsym(module, "orchestrator_finish_plugin_package_load");
     error_message_symbol = dlsym(module, "orchestrator_set_error_message");
+    call_error_symbol = dlsym(module, "plugin_call_report_error");
     group_symbol = dlsym(module, "orchestrator_register_exclusive_group");
     find_symbol = dlsym(module, "orchestrator_is_plugin_registered");
     log_symbol = dlsym(module, "orchestrator_send_log");
     s_send_log = reinterpret_cast<OrchestratorSendLogFn>(log_symbol);
     if (begin_symbol == nullptr || report_symbol == nullptr || finish_symbol == nullptr ||
-        error_message_symbol == nullptr || group_symbol == nullptr || find_symbol == nullptr || log_symbol == nullptr) {
+        error_message_symbol == nullptr || call_error_symbol == nullptr || group_symbol == nullptr || find_symbol == nullptr || log_symbol == nullptr) {
         send_python_log(RAW_PLUGIN_LOG_ERROR, "Host library '" + host_library_path.string() + "' does not export plugin package diagnostic functions.");
         return false;
     }
@@ -1070,6 +1193,7 @@ bool resolve_registration_functions(const boost::filesystem::path &host_library_
     functions.report_package_error = reinterpret_cast<OrchestratorReportPackageErrorFn>(report_symbol);
     functions.finish_package_load = reinterpret_cast<OrchestratorFinishPackageLoadFn>(finish_symbol);
     functions.set_error_message = reinterpret_cast<OrchestratorSetErrorMessageFn>(error_message_symbol);
+    functions.report_call_error = reinterpret_cast<decltype(functions.report_call_error)>(call_error_symbol);
     functions.register_exclusive_group = reinterpret_cast<OrchestratorRegisterExclusiveGroupFn>(group_symbol);
     functions.is_plugin_registered = reinterpret_cast<OrchestratorIsPluginRegisteredFn>(find_symbol);
     functions.send_log = reinterpret_cast<OrchestratorSendLogFn>(log_symbol);
@@ -1099,7 +1223,7 @@ void register_python_plugin_object(PyObject *plugin_object,
         return;
 
     const std::string package_id = package_root.empty() ? current_module_path().parent_path().filename().string() : package_root.filename().string();
-    std::unique_ptr<PythonPlugin> plugin(new PythonPlugin(plugin_object, functions.set_error_message, orchestrator));
+    std::unique_ptr<PythonPlugin> plugin(new PythonPlugin(plugin_object, api, functions, orchestrator));
     plugin_instance instance = plugin->c_instance();
     const raw_plugin_descriptor *data = instance.vt->get_plugin_data(instance.ctx);
     const char *id = data->id;

@@ -146,7 +146,9 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [5, 1])
         self.assertEqual(catalog["headers"]["slic3r_def.h"]["version"], [1, 8])
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_PIPELINE_INTERFACE"], 63)
-        self.assertNotIn("slic3r_pipeline_interface.h", catalog["headers"])
+        self.assertEqual(catalog["headers"]["slic3r_pipeline_interface.h"]["version"], [1, 0])
+        self.assertIn("slic3r_plugin_call_context.h", catalog["headers"]["slic3r_pipeline_interface.h"]["dependencies"])
+        self.assertNotIn("RawPipelineInterface", catalog["python_symbols"])
         self.assertNotIn("RawPipelineInterface", namespace)
         self.assertEqual(namespace["PLUGIN_INITIALIZE"]._restype_, ctypes.c_int32)
         self.assertEqual(self.generator.ctype_expr("raw_plugin_log_level", set(), {}), "ctypes.c_int")
@@ -341,7 +343,7 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertNotIn("RawSeamPlacerInstance", catalog["python_symbols"])
             self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [5, 1])
             self.assertEqual(catalog["headers"]["slic3r_bridge_detector.h"]["version"], [2, 0])
-            self.assertNotIn("steps/slic3r_step_bridge_detector.h", catalog["headers"])
+            self.assertEqual(catalog["headers"]["steps/slic3r_step_bridge_detector.h"]["version"], [2, 0])
             self.assertEqual(catalog["python_symbols"]["BridgeDetectorCreateInput"], ["slic3r_bridge_detector.h"])
             self.assertNotIn("orchestrator_create_bridge_detector", catalog["c_functions"])
             for name in ("orchestrator_read_gcode", "orchestrator_encode_gcode_thumbnail",
@@ -349,13 +351,13 @@ class AbiPackagingTests(unittest.TestCase):
                 self.assertNotIn(name, catalog["c_functions"])
             self.assertFalse(any(name.startswith("bridge_detector_") for name in catalog["c_functions"]))
             self.assertEqual(catalog["headers"]["slic3r_gcode_thumbnail.h"]["version"], [3, 0])
-            self.assertNotIn("steps/slic3r_step_gcode_thumbnail.h", catalog["headers"])
+            self.assertEqual(catalog["headers"]["steps/slic3r_step_gcode_thumbnail.h"]["version"], [2, 0])
             self.assertIn("RawGcodeThumbnailRenderer", catalog["python_symbols"])
             self.assertNotIn("RawGcodeThumbnailEncoderInstance", catalog["python_symbols"])
             self.assertEqual(catalog["headers"]["slic3r_gcode_firmware.h"]["version"], [7, 0])
             self.assertEqual(catalog["headers"]["slic3r_gcode_reader.h"]["version"], [3, 0])
             self.assertEqual(catalog["headers"]["steps/slic3r_step_gcode.h"]["version"], [7, 0])
-            self.assertNotIn("steps/slic3r_step_gcode_firmware.h", catalog["headers"])
+            self.assertEqual(catalog["headers"]["steps/slic3r_step_gcode_firmware.h"]["version"], [7, 0])
             self.assertNotIn("RawGcodeReaderInterface", catalog["python_symbols"])
             for header in ("steps/slic3r_step_wipetower.h", "steps/slic3r_step_wipe_tower_wipe.h"):
                 self.assertEqual(catalog["headers"][header]["version"], [3, 0])
@@ -767,7 +769,7 @@ class AbiPackagingTests(unittest.TestCase):
                 "slic3r_slicing_step.h",
             }.issubset(requirements))
 
-    def test_common_context_methods_require_only_the_common_run_context(self):
+    def test_typed_context_methods_require_only_their_own_context(self):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -782,9 +784,16 @@ class AbiPackagingTests(unittest.TestCase):
             ):
                 with self.subTest(method=method):
                     self.assertEqual(
-                        bindings.methods[method],
+                        bindings.method_requirements("PluginRunContextView", method),
                         {"slic3r_plugin_run_context.h"},
                     )
+                    if method != "plugin_storage":
+                        self.assertEqual(bindings.method_requirements("PluginCall", method),
+                                         {"slic3r_plugin_call_context.h"})
+                        self.assertEqual(bindings.methods[method],
+                                         {"slic3r_plugin_run_context.h", "slic3r_plugin_call_context.h"})
+                    else:
+                        self.assertEqual(bindings.methods[method], {"slic3r_plugin_run_context.h"})
 
     def test_python_script_views_do_not_require_encoder_or_firmware_contracts(self):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"
