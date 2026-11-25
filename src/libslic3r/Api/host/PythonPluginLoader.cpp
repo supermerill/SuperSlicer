@@ -41,8 +41,9 @@
    callback state between invocations.
    A thumbnail session holds its encoded block or image until the host
    makes a copy and destroys the session. Image encoding is optional.
-   Each service retains the SDK API once, regardless of how many
-   sessions it opens.
+   Wipe providers have no session. They borrow the plan, reporter or
+   output roots only for the active phase. Each service retains the SDK
+   API once, regardless of how many sessions it opens.
    Each callback attaches
    its thread to Python without holding a provider or registry mutex.
    send_python_log() uses orchestrator_send_log() after resolving application
@@ -78,7 +79,9 @@
      reader_read / reader_probe
        reader_operation (lend the operation-specific inputs to Python)
      thumbnail_encode / thumbnail_encode_image
-       thumbnail_result (lend the render request and retain the returned bytes) */
+       thumbnail_result (lend the render request and retain the returned bytes)
+     wipe_edit / wipe_collect / wipe_generate
+       wipe_operation (lend the plan, reporter or generation outputs) */
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -136,6 +139,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_wipe_tower_wipe.h"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 
 namespace {
@@ -916,6 +920,7 @@ private:
         case GCODE_FIRMWARE: return has_python_base(plugin, "steps.gcode_firmware", "GCodeFirmwarePlugin");
         case GCODE_READER: return has_python_base(plugin, "steps.gcode_reader", "GCodeReaderPlugin");
         case GCODE_THUMBNAIL: return has_python_base(plugin, "steps.gcode_thumbnail", "GCodeThumbnailPlugin");
+        case WIPE_TOWER_WIPE: return has_python_base(plugin, "steps.wipe_tower", "WipeTowerWipePlugin");
         default: return false;
         }
     }
@@ -949,6 +954,8 @@ private:
             return &plugin.m_reader.header;
         if (plugin.m_step == GCODE_THUMBNAIL && name == SLIC3R_GCODE_THUMBNAIL_INTERFACE_ID)
             return &plugin.m_thumbnail.header;
+        if (plugin.m_step == WIPE_TOWER_WIPE && name == SLIC3R_WIPE_TOWER_WIPE_INTERFACE_ID)
+            return &plugin.m_wipe.header;
         return nullptr;
     }
 
@@ -1318,6 +1325,41 @@ private:
     // Invoke cleanup even on error, and drop the session and its last buffer.
     static void thumbnail_destroy(const plugin_call_context *call, void *state) noexcept
     { destroy_service_session(call, state, "_slic3r_thumbnail_destroy", "OKO"); }
+
+    // Acquire the GIL and lend the Print, plan and phase arguments until Python returns.
+    // Copy an uncaught Python exception to the borrowed call instead of letting it cross C.
+    template<class... Args>
+    static void wipe_operation(void *ctx, const plugin_call_context *call, const print_handle *print,
+        const printing_plan_handle *plan, const char *method, const char *format, Args... args) noexcept
+    {
+        const PythonPlugin &plugin = *static_cast<const PythonPlugin *>(ctx);
+        PipelineGil gil;
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, method, format, plugin.m_service_api,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(print)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(plan)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(args))...);
+        if (result == nullptr)
+            plugin.report_pipeline_error(call);
+        Py_XDECREF(result);
+    }
+
+    // Lend the mutable whole plan to the provider before requests are collected.
+    static void wipe_edit(void *ctx, const plugin_call_context *call, const print_handle *print,
+                          printing_plan_handle *plan) noexcept
+    { wipe_operation(ctx, call, print, plan, "_slic3r_wipe_edit", "OKKK"); }
+
+    // Lend the post-edit plan and reporter, which copies requests synchronously.
+    static void wipe_collect(void *ctx, const plugin_call_context *call, const print_handle *print,
+        const printing_plan_handle *plan, void *report_context, wipe_tower_report_request_fn report) noexcept
+    { wipe_operation(ctx, call, print, plan, "_slic3r_wipe_collect", "OKKKKK", report_context, report); }
+
+    // Lend the local band and its roots for Python to edit under the GIL.
+    // The manager owns the roots; Python writes exit only on successful generation.
+    static void wipe_generate(void *ctx, const plugin_call_context *call, const print_handle *print,
+        const printing_plan_handle *plan, const c_wipe_tower_request *request, const c_wipe_tower_band *band,
+        c_vec2d *exit) noexcept
+    { wipe_operation(ctx, call, print, plan, "_slic3r_wipe_generate", "OKKKKKK", request, band, exit); }
 
     void report_pipeline_error(const plugin_call_context *call) const noexcept
     {
@@ -1774,6 +1816,11 @@ private:
         {sizeof(raw_gcode_thumbnail_interface), SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL_MAJOR,
          SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL_MINOR, this}, &PythonPlugin::thumbnail_create,
         {sizeof(raw_gcode_thumbnail_encoder_vtable), &PythonPlugin::thumbnail_destroy, &PythonPlugin::thumbnail_encode, nullptr}
+    };
+    const raw_wipe_tower_wipe_interface m_wipe = {
+        {sizeof(raw_wipe_tower_wipe_interface), SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MAJOR,
+         SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MINOR, this},
+        &PythonPlugin::wipe_edit, &PythonPlugin::wipe_collect, &PythonPlugin::wipe_generate
     };
 };
 

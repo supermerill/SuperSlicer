@@ -213,6 +213,8 @@ const PluginTestStartupSets &plugin_test_startup_sets();
 const PluginPackageLoadReport &python_priority_package_report(bool upper);
 // Complete shared startup and borrow immutable saved log text for obsolete Python attributes; startup/allocation failures propagate.
 const std::string &python_metadata_warnings();
+// Borrow the startup admission report even after a test clears the host's reports.
+const PluginPackageLoadReport &python_service_admission_report();
 // Register/activate permanent providers once, finalize settings and FFF/SLA config caches, and copy startup identities before tests add registrations.
 // The manager owns wrappers borrowing static providers; call before Print or full_print_config().
 // Disable regional seam/storage probes and aligned, contiguous, cost and random seam placers; the failed selector probe is disabled during initialization,
@@ -356,6 +358,7 @@ bool g_empty_option_list_error_reported = false;
 
 bool g_python_plugins_loaded = false;
 Slic3r::PluginPackageLoadReport g_python_invalid_clear_package_report;
+Slic3r::PluginPackageLoadReport g_python_service_admission_report;
 Slic3r::PluginPackageLoadReport g_python_priority_low_report;
 Slic3r::PluginPackageLoadReport g_python_priority_high_report;
 std::string g_python_metadata_warnings;
@@ -463,6 +466,10 @@ bool load_python_plugins_for_tests(orchestrator_handle *orchestrator)
     if (report == nullptr)
         throw std::runtime_error("Invalid Python clear package was not discovered.");
     g_python_invalid_clear_package_report = *report;
+    report = Slic3r::Orchestrator::instance().plugin_package_load_report("python.test.service_admission.missing");
+    if (report == nullptr)
+        throw std::runtime_error("Python service admission package was not discovered.");
+    g_python_service_admission_report = *report;
     report = Slic3r::Orchestrator::instance().plugin_package_load_report("python.test.priority.low");
     if (report == nullptr) throw std::runtime_error("Low Python priority package was not discovered.");
     g_python_priority_low_report = *report;
@@ -1341,6 +1348,12 @@ const PluginPackageLoadReport &python_invalid_clear_package_report()
 {
     ensure_plugin_test_runtime_initialized();
     return g_python_invalid_clear_package_report;
+}
+
+const PluginPackageLoadReport &python_service_admission_report()
+{
+    ensure_plugin_test_runtime_initialized();
+    return g_python_service_admission_report;
 }
 #endif
 

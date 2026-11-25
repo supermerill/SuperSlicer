@@ -9,11 +9,13 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_firmware.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_wipe_tower_wipe.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "gcode_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
+#include "scoped_plugin_rejection.hpp"
 #include "test_data.hpp"
 
 /*
@@ -32,6 +34,9 @@ borrowed firmware result, which the test reads only after joining the thread.
   Thumbnail test
     QUERY -> legacy client -> encode -> copy result after session destruction
     encode on worker -> join -> inspect retained raw bytes or error
+  Wipe test
+    native manager -> provider edit -> collect -> generate into borrowed roots
+    native writer -> command markers in the exported artifact
 */
 
 namespace {
@@ -115,6 +120,43 @@ extern "C" void python_thumbnail_probe_created();
 extern "C" void python_thumbnail_probe_created()
 {
     thumbnail_create_observed = true;
+}
+
+// Change only the packaged ABI declarations, then test activation through the host.
+TEST_CASE("Installed Python services require their declared ABI before activation", "[plugins][python][abi][gcode]")
+{
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    for (const char *role : {"seam", "bridge", "firmware", "reader", "thumbnail", "wipe"}) {
+        CAPTURE(role);
+        const std::string missing = std::string("python.test.service_admission.missing.") + role;
+        const std::string declared = std::string("python.test.service_admission.declared.") + role;
+        Plugin *rejected = host.get_plugin(missing);
+        Plugin *accepted = host.get_plugin(declared);
+        REQUIRE(rejected != nullptr);
+        REQUIRE(accepted != nullptr);
+        const Test::Plugins::ScopedPluginRejection rejection(host, missing);
+        CHECK_FALSE(host.set_plugin_active(rejected, true));
+        CHECK_FALSE(host.is_plugin_active(rejected));
+        REQUIRE(host.set_plugin_active(accepted, true));
+        CHECK(host.is_plugin_active(accepted));
+        REQUIRE(host.set_plugin_active(accepted, false));
+    }
+    CHECK(host.get_plugin("python.test.service_admission.missing.masked_thumbnail") == nullptr);
+    const std::string masked = "python.test.service_admission.declared.masked_thumbnail";
+    REQUIRE(host.set_plugin_active(masked, true));
+    const auto *table = host.get_plugin(masked)->gcode_thumbnail_interface();
+    REQUIRE(table != nullptr);
+    CHECK(table->operations.encode_image != nullptr);
+    CHECK(host.set_plugin_active(masked, false));
+    const PluginPackageLoadReport &report = Test::Plugins::python_service_admission_report();
+    CHECK(std::count_if(report.issues.begin(), report.issues.end(), [](const PluginPackageLoadIssue &issue) {
+        return issue.code == PluginPackageLoadErrorCode::PythonRegistrationFailed &&
+            issue.detail == "Python thumbnail hook mask must be 0 or 1.";
+    }) == 1);
+    host.consume_plugin_messages();
 }
 
 TEST_CASE("Packaged Python firmware lends results and reads with its own call",
@@ -696,4 +738,68 @@ TEST_CASE("Packaged Python thumbnail services expose capability and retain their
         CHECK(std::string(reinterpret_cast<const char *>(encoded.bytes), encoded.bytes_size) == "\x04\x01\x03");
     image_table.operations.destroy(image_call, image_state);
     host.consume_plugin_messages();
+}
+
+TEST_CASE("Native wipe manager consumes the installed Python wipe provider",
+          "[plugins][python][wipe-tower]")
+{
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *provider = host.get_plugin("python.test.wipe");
+    REQUIRE(provider != nullptr);
+    struct Deactivate {
+        Orchestrator &host;
+        Plugin *provider;
+        // Deactivate the provider after checking its output.
+        ~Deactivate() { host.set_plugin_active(provider, false); }
+    } deactivate{host, provider};
+    REQUIRE(host.set_plugin_active(provider, true));
+    REQUIRE(provider->wipe_tower_wipe_interface() != nullptr);
+    CHECK_FALSE(provider->has_legacy_lifecycle());
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"filament_diameter", "1.75,1.75"},
+        {"single_extruder_multi_material", "0"}, {"perimeter_extruder", "1"}, {"infill_extruder", "2"},
+        {"wipe_tower", "1"}, {"wipe_tower_x", "40"}, {"wipe_tower_y", "60"},
+        {"step_wipetower_plugin", "wipe_tower.manager.default"},
+        {"wiping_volumes_matrix", "0,140,140,0"}, {"filament_minimal_purge_on_wipe_tower", "15,15"}});
+    config.set_num_extruders(2);
+    Print print;
+    Model model;
+    Test::init_print({make_cube(8., 8., 2.)}, print, model, config);
+    host.consume_plugin_messages();
+    REQUIRE_NOTHROW(print.process());
+    const auto output = Test::GCode::temporary_gcode_path();
+    const auto exported = host.export_gcode(print, output.string(), nullptr);
+    const auto gcode = Test::GCode::read_text_file(exported);
+    Test::GCode::remove_output_pair(output);
+    CHECK(print.is_step_done(STEP_WIPETOWER));
+    CHECK(gcode.find("; Python wipe request 101") != std::string::npos);
+    CHECK(gcode.find("; Python wipe request 102") != std::string::npos);
+    std::vector<std::string> events;
+    for (const auto &message : host.consume_plugin_messages()) {
+        if (message.plugin_id == provider->get_id()) {
+            CHECK(message.step == WIPE_TOWER_WIPE);
+            CHECK(message.level == Orchestrator::PluginMessageLevel::Warning);
+            events.push_back(message.message);
+        }
+    }
+    CHECK((events == std::vector<std::string>{"wipe Python edit", "wipe Python collect",
+        "wipe Python generate 101", "wipe Python generate 102"}));
+
+    Orchestrator::RunContext run;
+    ServiceBinding<raw_wipe_tower_wipe_interface, &Plugin::wipe_tower_wipe_interface>
+        binding(host, *provider, &print, run, ServiceFailurePolicy::Local);
+    const auto &table = binding.table();
+    unsigned attempts = 0;
+    table.collect(table.header.ctx, binding.execution().handle(), reinterpret_cast<const print_handle *>(&print),
+        reinterpret_cast<const printing_plan_handle *>(print.printing_plan()), &attempts,
+        [](void *opaque, const c_wipe_tower_request *) -> int32_t {
+            ++*static_cast<unsigned *>(opaque);
+            return 0;
+        });
+    CHECK(attempts == 1);
+    CHECK_FALSE(binding.execution().failed());
+    CHECK(host.consume_plugin_messages().empty());
 }

@@ -346,6 +346,7 @@ def register_plugin(api):
     from bridge_probe import BridgeClientProbe, BridgeProbe
     from gcode_service_probe import FirmwareProbe, LegacyFirmwareLoanProbe, ReaderProbe
     from thumbnail_probe import ImageThumbnailProbe, TextThumbnailProbe, ThumbnailClientProbe
+    from wipe_probe import WipeProbe
 
     # The runtime only activates named production fixtures; these probes stay inactive.
     cases = (
@@ -365,4 +366,4 @@ def register_plugin(api):
             LayerEditProbe(False), LayerEditProbe(True),
             *make_view_providers(), *make_raw_providers(), SeamProbe(api), OrderingSeamProbe(),
             BridgeProbe(api), BridgeClientProbe(api), FirmwareProbe(api), ReaderProbe(), LegacyFirmwareLoanProbe(api),
-            ImageThumbnailProbe(api), TextThumbnailProbe(api), ThumbnailClientProbe(api)]
+            ImageThumbnailProbe(api), TextThumbnailProbe(api), ThumbnailClientProbe(api), WipeProbe()]

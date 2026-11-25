@@ -1308,6 +1308,39 @@ class AbiPackagingTests(unittest.TestCase):
                     self.assertEqual(requirements[f"steps/slic3r_step_{role}.h"], step)
                     self.assertEqual(requirements[f"slic3r_{role}.h"], data)
 
+    def test_reader_thumbnail_clients_and_wipe_provider_generate_minimal_manifests(self):
+        """Generate the requirements for dedicated clients and the wipe provider."""
+        runtime = ROOT / "src/libslic3r/Api/plugin/python"
+        cases = (
+            ("reader", "    return view.read_gcode('reader', chunks, state, emit)\n"),
+            ("thumbnail", "    view.gcode_thumbnail_supports_images('encoder')\n"
+                          "    return view.encode_gcode_thumbnail('encoder', state)\n"),
+            ("wipe_tower_wipe", None),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _catalog, catalog = self._write_catalog(root)
+            for role, body in cases:
+                with self.subTest(role=role):
+                    entry, output = root / "plugin.py", root / "abi.ini"
+                    source = ("from steps.wipe_tower import WipeTowerWipePlugin\n"
+                              "class Provider(WipeTowerWipePlugin): pass\n" if body is None else
+                              "from slic3r_orchestrator_views import OrchestratorView\n"
+                              "def dispatch(view: OrchestratorView, chunks, state, emit):\n" + body)
+                    entry.write_text(source, encoding="utf-8")
+                    subprocess.run([sys.executable, str(runtime / "generate_python_plugin_abi.py"),
+                                    "--entry", str(entry), "--source-root", str(root), "--runtime-root", str(runtime),
+                                    "--catalog", str(catalog), "--output", str(output)], check=True, capture_output=True)
+                    requirements = manifest.read_ini_abi(output)
+                    if body is None:
+                        self.assertEqual(requirements["steps/slic3r_step_wipe_tower_wipe.h"], (3, 0))
+                        self.assertNotIn("steps/slic3r_step_wipetower.h", requirements)
+                    else:
+                        self.assertEqual(requirements["slic3r_orchestrator.h"], (5, 1))
+                        self.assertEqual(requirements[f"slic3r_gcode_{role}.h"], (3, 0))
+                        self.assertNotIn("steps/slic3r_step_gcode_firmware.h", requirements)
+                        self.assertNotIn("steps/slic3r_step_gcode_thumbnail.h", requirements)
+
     def test_repository_python_plugins_generate_targeted_manifests(self):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"
         plugins = ROOT / "src/plugins_python"

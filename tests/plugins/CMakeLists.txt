@@ -485,6 +485,35 @@ if (TARGET python_plugin_loader)
                 "${_python_test_runtime_directory}/plugins/${fixture_id}")
     endforeach()
 
+    set(_python_service_admission_commands)
+    foreach(_variant declared missing)
+        set(fixture_id "python.test.service_admission.${_variant}")
+        set(service_requirements "")
+        set(thumbnail_mask 2)
+        if(_variant STREQUAL "declared")
+            set(thumbnail_mask 1)
+            set(service_requirements [=[
+steps/slic3r_step_seam_placer.h = 4.0
+slic3r_bridge_detector.h = 2.0
+steps/slic3r_step_bridge_detector.h = 2.0
+slic3r_gcode_firmware.h = 7.0
+steps/slic3r_step_gcode_firmware.h = 7.0
+slic3r_gcode_reader.h = 3.0
+steps/slic3r_step_gcode_reader.h = 4.0
+slic3r_gcode_thumbnail.h = 3.0
+steps/slic3r_step_gcode_thumbnail.h = 2.0
+steps/slic3r_step_wipe_tower_wipe.h = 3.0
+]=])
+        endif()
+        foreach(_file description.ini version.ini plugin.py)
+            configure_file("python_service_admission_package/${_file}.in" "${fixture_id}/${_file}" @ONLY)
+        endforeach()
+        list(APPEND _python_service_admission_commands
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                "${CMAKE_CURRENT_BINARY_DIR}/${fixture_id}"
+                "${_python_test_runtime_directory}/plugins/${fixture_id}")
+    endforeach()
+
     add_custom_target(${_TEST_NAME}_python_runtime
         COMMAND "${CMAKE_COMMAND}" -E remove_directory
             "${_python_test_runtime_directory}/plugins/python"
@@ -508,6 +537,7 @@ if (TARGET python_plugin_loader)
             "${_python_test_runtime_directory}/plugins/python.external.package_root/version.ini"
         ${_python_plugin_copy_commands}
         ${_python_payload_fixture_commands}
+        ${_python_service_admission_commands}
         COMMAND "${CMAKE_COMMAND}" -E remove_directory
             "${_python_test_runtime_directory}/plugins/python.test.priority.low"
         COMMAND "${CMAKE_COMMAND}" -E copy_directory

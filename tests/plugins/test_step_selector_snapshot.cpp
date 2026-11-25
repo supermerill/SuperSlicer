@@ -238,7 +238,8 @@ bool python_package_provider(const Plugin &plugin)
         "python.surface.initial_typed_surface_builder", "python.polyholes.high_level", "python.polyholes",
         "python.perimeter.generator.simple", "python.external.package_root", "python.test.clear.invalid_registration",
         "python.test.priority.low", "python.test.priority.high",
-        "python.test.perimeter_payload.declared", "python.test.perimeter_payload.missing"
+        "python.test.perimeter_payload.declared", "python.test.perimeter_payload.missing",
+        "python.test.service_admission.declared", "python.test.service_admission.missing"
     };
     return packages.count(package) != 0;
 }
@@ -254,6 +255,12 @@ void check_python_admission_probes(Orchestrator &host)
         {"python.test.perimeter_payload.missing.phase", perimeter},
         {"python.test.perimeter_payload.missing.diagnosed", perimeter},
         {"python.test.perimeter_payload.missing.groups", perimeter},
+        {"python.test.service_admission.missing.seam", "slic3r.seam_placer requires a matching steps/slic3r_step_seam_placer.h declaration"},
+        {"python.test.service_admission.missing.bridge", "slic3r.bridge_detector requires matching bridge detector header declarations"},
+        {"python.test.service_admission.missing.firmware", "slic3r.gcode_firmware requires matching firmware header declarations"},
+        {"python.test.service_admission.missing.reader", "slic3r.gcode_reader requires matching Reader header declarations"},
+        {"python.test.service_admission.missing.thumbnail", "slic3r.gcode_thumbnail requires matching thumbnail header declarations"},
+        {"python.test.service_admission.missing.wipe", "slic3r.wipe_tower_wipe requires a matching service declaration"},
     };
     for (const auto &[id, reason] : refused) {
         CAPTURE(id);
@@ -266,6 +273,7 @@ void check_python_admission_probes(Orchestrator &host)
     // A new provider in these packages must pass admission unless named above.
     const std::set<std::string> packages{
         "python.test.perimeter_payload.declared", "python.test.perimeter_payload.missing",
+        "python.test.service_admission.declared", "python.test.service_admission.missing",
     };
     for (Plugin *plugin : host.registered_plugins()) {
         const std::string &id = plugin->get_id();

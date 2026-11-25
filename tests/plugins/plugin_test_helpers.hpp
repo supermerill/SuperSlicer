@@ -104,6 +104,8 @@ void ensure_plugin_test_runtime_initialized();
 bool python_plugin_test_runtime_available();
 // Return the owned startup snapshot, unaffected by tests clearing live reports.
 const PluginPackageLoadReport &python_invalid_clear_package_report();
+// Borrow the saved service package report, unaffected by tests clearing live reports.
+const PluginPackageLoadReport &python_service_admission_report();
 // Borrow the saved package report for a preference below or above the signed 32-bit range.
 const PluginPackageLoadReport &python_priority_package_report(bool upper);
 // Borrow saved startup log text containing warnings for obsolete Python attributes.
