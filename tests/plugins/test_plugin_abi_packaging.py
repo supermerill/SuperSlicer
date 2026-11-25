@@ -1341,6 +1341,31 @@ class AbiPackagingTests(unittest.TestCase):
                         self.assertNotIn("steps/slic3r_step_gcode_firmware.h", requirements)
                         self.assertNotIn("steps/slic3r_step_gcode_thumbnail.h", requirements)
 
+    def test_writer_and_wipe_steps_generate_borrowed_payload_requirements(self):
+        """Declare the data used by each pipeline payload without publishing a provider table."""
+        runtime = ROOT / "src/libslic3r/Api/plugin/python"
+        cases = (("GCodePayload", "gcode", (7, 0)), ("WipeTowerPayload", "wipetower", (3, 0)))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _catalog, catalog = self._write_catalog(root)
+            for symbol, step, version in cases:
+                with self.subTest(step=step):
+                    entry, output = root / "plugin.py", root / "abi.ini"
+                    entry.write_text("from slic3r_pipeline import PluginPipeline, Session\n"
+                                     f"from steps.execution import {symbol}\n"
+                                     f"class Provider(PluginPipeline[{symbol}, Session]): pass\n",
+                                     encoding="utf-8")
+                    subprocess.run([sys.executable, str(runtime / "generate_python_plugin_abi.py"),
+                                    "--entry", str(entry), "--source-root", str(root), "--runtime-root", str(runtime),
+                                    "--catalog", str(catalog), "--output", str(output)], check=True, capture_output=True)
+                    requirements = manifest.read_ini_abi(output)
+                    self.assertEqual(requirements[f"steps/slic3r_step_{step}.h"], version)
+                    if step == "gcode":
+                        self.assertEqual(requirements["slic3r_gcode_firmware.h"], (7, 0))
+                    else:
+                        self.assertEqual(requirements["steps/slic3r_step_wipe_tower_wipe.h"], (3, 0))
+                    self.assertEqual(requirements["slic3r_pipeline_interface.h"], (1, 0))
+
     def test_repository_python_plugins_generate_targeted_manifests(self):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"
         plugins = ROOT / "src/plugins_python"

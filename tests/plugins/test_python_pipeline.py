@@ -158,14 +158,14 @@ class PipelineTests(unittest.TestCase):
 
     def test_unsupported_step_names_the_available_payloads(self):
         """Diagnose an unsupported step before touching its payload."""
-        plugin = self.sdk.PluginPipeline("test.unsupported", self.raw.STEP_GCODE)
-        self.assertIsNone(plugin._slic3r_pipeline_setup(self.api, self.raw.STEP_GCODE, 123, 0))
+        plugin = self.sdk.PluginPipeline("test.unsupported", self.raw.STEP_EXPORT)
+        self.assertIsNone(plugin._slic3r_pipeline_setup(self.api, self.raw.STEP_EXPORT, 123, 0))
         self.assertEqual(self.host.errors, [
-            "Python pipeline_setup failed: Unsupported Python pipeline step STEP_GCODE; "
+            "Python pipeline_setup failed: Unsupported Python pipeline step STEP_EXPORT; "
             "supported steps: STEP_LAYER_HEIGHT, STEP_SLICING, STEP_POST_SLICING, STEP_PRE_PERIMETER, "
             "STEP_PERIMETER, STEP_POST_PERIMETER, STEP_SURFACE_GENERATION, STEP_SKIRT_BRIM, STEP_INFILL, "
             "STEP_POST_INFILL, STEP_SUPPORT_DEMAND, STEP_SUPPORT, STEP_SUPPORT_TOOLPATH, STEP_FINALIZE_SLICING, "
-            "STEP_ORDERING, STEP_LAYER_EXTRUSION_EDIT, STEP_EXTRUSION_EDIT"
+            "STEP_ORDERING, STEP_WIPETOWER, STEP_LAYER_EXTRUSION_EDIT, STEP_EXTRUSION_EDIT, STEP_GCODE"
         ])
 
     def test_diagnostics_escape_isolated_surrogates(self):

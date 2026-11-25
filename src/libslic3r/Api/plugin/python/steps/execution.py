@@ -5,13 +5,14 @@
 
 """High-level Python views for the remaining execution-step payloads.
 
-Each class validates both the step id and the payload before exposing borrowed
-host objects. Data-tree and printing-plan handles are wrapped in their normal
-Python views. A firmware handle stays an integer because that service has
-no generic Python ownership model.
+Each legacy context validates both the step id and the payload before exposing
+borrowed host objects; the pipeline payloads are selected by the pipeline step
+that supplied their record. Data-tree and printing-plan handles are wrapped in their normal
+Python views. The legacy G-code context returns the opaque firmware
+address; the pipeline writer borrows a typed view of that instance.
 
 All returned handles are borrowed and valid only during the current
-``PluginBase.setup_run()`` or ``PluginBase.run()`` callback. Collection setters
+legacy or pipeline callback. Collection setters
 document the few operations that move plugin-owned content into the host.
 Nothing in this module frees a payload or a host-owned data-tree object.
 
@@ -24,6 +25,11 @@ After success, the wrappers for those copies own the old contents.
 from __future__ import annotations
 
 import ctypes
+from collections.abc import Callable
+import operator
+from typing import TYPE_CHECKING
+
+import slic3r_api_generated as _raw
 
 from slic3r_abi import abi_requires_headers
 from slic3r_api_generated import (
@@ -87,7 +93,11 @@ from slic3r_printing_plan_views import (
     PrintingPlan,
 )
 from slic3r_surface_views import Surface
-from slic3r_run_context import PluginRunContextView
+from slic3r_run_context import PluginCall, PluginRunContextView, _exception_snapshot, _raise_exception_snapshot
+
+if TYPE_CHECKING:
+    from steps.gcode_firmware import GCodeFirmwareView
+    from steps.wipe_tower import WipeTowerBand, WipeTowerRequest
 
 
 def _address(handle) -> int:
@@ -302,6 +312,80 @@ class WipeTowerContext(_PayloadContext):
     def wipe_tower_plan(self) -> MutablePrintingPlan:
         """Borrow the working plan for whole-plan edits during this callback."""
         return MutablePrintingPlan(self.api, self.payload.plan)
+
+
+@abi_requires_headers("steps/slic3r_step_wipetower.h", "slic3r_printing_plan.h", "slic3r_plugin_call_context.h")
+class WipeTowerPayload:
+    """Borrow the whole plan and its dispatchers for the active manager."""
+
+    def __init__(self, api, call: PluginCall, address: int):
+        """Keep the original payload and call together for dispatch."""
+        self._api = api
+        self._call = call
+        self._record = RunCtxGenerateWipeTower.from_address(address)
+
+    def print(self) -> Print:
+        """Borrow the read-only source Print."""
+        return Print(self._api, self._record.print)
+
+    def plan(self) -> MutablePrintingPlan:
+        """Borrow the working plan owned by the manager's host."""
+        return MutablePrintingPlan(self._api, self._record.plan)
+
+    def wipe_plugin_count(self) -> int:
+        """Return the number of available wipe providers in dispatch order."""
+        return self._record.wipe_plugin_count
+
+    def _dispatch(self, name, index, *arguments) -> bool:
+        """Pass the unchanged record and call with an in-range provider index."""
+        index = operator.index(index)
+        if not 0 <= index < self.wipe_plugin_count():
+            raise IndexError("wipe provider index out of range")
+        callback = getattr(self._record, name)
+        if not callback:
+            raise RuntimeError(f"the host did not supply {name}")
+        return bool(callback(ctypes.byref(self._record), self._call._handle, index, *arguments))
+
+    def edit_wipe(self, index: int) -> bool:
+        """Dispatch an edit; False tells the manager to stop."""
+        return self._dispatch("edit_wipe", index)
+
+    def collect_wipe(self, index: int, report: Callable[[WipeTowerRequest], bool]) -> bool:
+        """Copy requests into the reporter; an exception is re-raised after dispatch, and a refusal is final."""
+        from steps.wipe_tower import WipeTowerRequest
+
+        failure = None
+        refused = False
+
+        @_raw.WIPE_TOWER_REPORT_REQUEST
+        def receive(_, request):
+            """Keep a refusal terminal and never let an exception leave the C callback."""
+            nonlocal failure, refused
+            if not refused:
+                try:
+                    refused = not report(WipeTowerRequest._copy(request.contents))
+                except BaseException as exc:
+                    failure = _exception_snapshot(exc)
+                    refused = True
+            return int(not refused)
+
+        success = self._dispatch("collect_wipe", index, None, receive)
+        if failure is not None:
+            self._call.throw_if_cancelled()
+            _raise_exception_snapshot(failure)
+        return success
+
+    def generate_wipe(self, index: int, request: WipeTowerRequest, band: WipeTowerBand) -> _raw.CVec2d | None:
+        """Lend the manager's roots to one provider and copy its exit on success."""
+        request_record = request._raw()
+        band_record = _raw.CWipeTowerBand(band.tower_catalog_id, band.print_z, band.layer_height,
+            band.min, band.max, band.entry, band.extrusion_width,
+            _address(band.outgoing_root), _address(band.incoming_root), band.line_spacing)
+        exit = _raw.CVec2d(band.entry.x, band.entry.y)
+        if not self._dispatch("generate_wipe", index, ctypes.byref(request_record),
+                              ctypes.byref(band_record), ctypes.byref(exit)):
+            return None
+        return exit
 
 
 @abi_requires_headers("steps/slic3r_step_finalize_slicing.h")
@@ -554,6 +638,43 @@ class GCodeContext(_PrintingPlanContext):
             raise RuntimeError("the host rejected the G-code Reader source path")
 
 
+@abi_requires_headers("steps/slic3r_step_gcode.h", "slic3r_gcode_firmware.h", "slic3r_plugin_call_context.h")
+class GCodePayload:
+    """Borrow the final plan, firmware instance and destination for a writer."""
+
+    def __init__(self, api, call: PluginCall, address: int):
+        """Keep the record and writer call for this callback; the firmware is called through its own instance."""
+        self._api = api
+        self._call = call
+        self._record = RunCtxGenerateGcode.from_address(address)
+
+    def print(self) -> Print:
+        """Borrow the read-only source Print."""
+        return Print(self._api, self._record.print)
+
+    def plan(self) -> PrintingPlan:
+        """Borrow the finalized read-only plan."""
+        return PrintingPlan(self._api, self._record.plan)
+
+    def firmware(self) -> GCodeFirmwareView:
+        """Borrow the host's instance without taking ownership."""
+        from steps.gcode_firmware import GCodeFirmwareView
+
+        return GCodeFirmwareView(self._api, self._record.firmware)
+
+    def output_path(self) -> str:
+        """Copy the destination from the writer's record."""
+        return self._record.output_path.decode("utf-8")
+
+    def publish_reader_source_path(self, path: str) -> None:
+        """Publish one complete Reader source; the host copies the path, not the file."""
+        if not isinstance(path, str) or not path or "\0" in path:
+            raise ValueError("the G-code Reader source path must be a non-empty string without NUL")
+        self._call.throw_if_cancelled()
+        if not self._record.publish_reader_source_path(self._record.reader_source_context, path.encode("utf-8")):
+            self._call.throw_if_cancelled()
+            raise RuntimeError("the host rejected the G-code Reader source path")
+
 @abi_requires_headers("steps/slic3r_step_infill.h")
 class InfillContext(_PrintObjectContext):
     """High-level dispatcher used by STEP_INFILL generators."""
@@ -743,6 +864,7 @@ __all__ = [
     "ExtrusionEditContext",
     "ExtrusionSimplificationContext",
     "GCodeContext",
+    "GCodePayload",
     "InfillContext",
     "InfillGroupingContext",
     "InfillPatternContext",
@@ -759,4 +881,5 @@ __all__ = [
     "SupportSpotContext",
     "SupportToolpathContext",
     "WipeTowerContext",
+    "WipeTowerPayload",
 ]

@@ -27,6 +27,7 @@ from slic3r_api_generated import (
     STEP_PERIMETER, STEP_POST_PERIMETER, STEP_POST_SLICING, STEP_SURFACE_GENERATION,
 )
 from slic3r_run_context import Execution, PayloadT, PluginCall, PluginCancelled, _exception_snapshot
+from steps.execution import GCodePayload, WipeTowerPayload
 from steps.perimeter import PerimeterBatch
 from steps.layer_height import LayerHeightBatch
 from steps.post_infill import PostInfillBatch
@@ -67,6 +68,8 @@ _PAYLOADS = {
     _raw.STEP_LAYER_HEIGHT: LayerHeightBatch,
     _raw.STEP_SLICING: SlicingBatch,
     _raw.STEP_POST_INFILL: PostInfillBatch,
+    _raw.STEP_GCODE: GCodePayload,
+    _raw.STEP_WIPETOWER: WipeTowerPayload,
 }
 _RAW_PAYLOADS = {
     _raw.STEP_PRE_PERIMETER: _raw.PipelinePrePerimeterPayload,

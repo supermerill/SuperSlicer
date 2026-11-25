@@ -80,7 +80,6 @@ PYTHON_EXCLUDED_HEADERS = {
 PYTHON_EXCLUDED_SERVICE_CALLBACKS = {
     "gcode_thumbnail_encoder_destroy_fn", "gcode_thumbnail_encode_fn", "gcode_thumbnail_encode_image_fn",
     "gcode_firmware_destroy_fn",
-    "wipe_tower_edit_fn", "wipe_tower_collect_fn", "wipe_tower_generate_fn",
 }
 PYTHON_EXCLUDED_SERVICE_STRUCTS = {
     "raw_gcode_thumbnail_encoder_vtable", "raw_gcode_thumbnail_encoder_instance",

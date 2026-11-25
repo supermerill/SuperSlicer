@@ -5,6 +5,7 @@ import gc
 import importlib
 import importlib.util
 from pathlib import Path
+import re
 import sys
 import tempfile
 import types
@@ -37,6 +38,7 @@ class PythonExecutionContextTests(unittest.TestCase):
         cls.run_context = importlib.import_module("slic3r_run_context")
         cls.execution = importlib.import_module("steps.execution")
         cls.api_module = importlib.import_module("slic3r_api")
+        cls.pipeline = importlib.import_module("slic3r_pipeline")
 
     @classmethod
     def tearDownClass(cls):
@@ -218,7 +220,7 @@ class PythonExecutionContextTests(unittest.TestCase):
         payload = self.generated.RunCtxGenerateWipeTower()
         fields = dict(payload._fields_)
         for name in ("edit_wipe", "collect_wipe", "generate_wipe"):
-            self.assertIs(fields[name], ctypes.c_void_p)
+            self.assertTrue(issubclass(fields[name], ctypes._CFuncPtr))
         self.assertFalse(hasattr(self.generated, "RawWipeTowerWipeInterface"))
         payload.print = ctypes.c_void_p(71)
         payload.plan = ctypes.c_void_p(72)
@@ -240,6 +242,97 @@ class PythonExecutionContextTests(unittest.TestCase):
             api, ctypes.addressof(common)
         ))
         self.assertTrue(keepalive)
+
+    def test_pipeline_steps_match_native_runner_exactly(self):
+        """Compare each named native runner predicate with the Python dispatch keys."""
+        native = (ROOT / "src/libslic3r/Steps/StepPipeline.hpp").read_text(encoding="utf-8")
+        predicate = re.search(r"inline bool step_uses_pipeline_runner\([^)]*\) noexcept\s*{([^}]*)}", native)
+        self.assertIsNotNone(predicate)
+        names = set(re.findall(r"\bstep == (STEP_\w+)", predicate[1]))
+        self.assertEqual(len(names), 19)
+        from_steps = {getattr(self.generated, name) for name in names}
+        python_steps = (set(self.pipeline._PAYLOADS) | set(self.pipeline._RAW_PAYLOADS) |
+                        {self.generated.STEP_INFILL, self.generated.STEP_LAYER_EXTRUSION_EDIT})
+        self.assertEqual(python_steps, from_steps)
+
+    def test_wipe_pipeline_uses_the_original_record_and_parent(self):
+        """Observe indexed dispatch and copy the reported request and exit before return."""
+        raw = self.generated
+        wipe = importlib.import_module("steps.wipe_tower")
+        record = raw.RunCtxGenerateWipeTower()
+        calls = []
+        api = types.SimpleNamespace(host=types.SimpleNamespace(plugin_call_is_cancelled=lambda _: False))
+        call = self.run_context.PluginCall(api, 91)
+        view = self.execution.WipeTowerPayload(api, call, ctypes.addressof(record))
+        record.print, record.plan = 71, 72
+        self.assertEqual((view.print().address, view.plan().address), (71, 72))
+        self.assertEqual(view.wipe_plugin_count(), 0)
+        with self.assertRaises(IndexError):
+            view.edit_wipe(0)
+        record.wipe_plugin_count = 1
+        record.host_context = 123
+        anchor = wipe.WipeTowerAnchor(0, 1, 2, 3)
+        value = wipe.WipeTowerRequest(4, anchor, anchor, False, True, 5.0, False)
+        root = self.execution.MutableExtrusionEntity(api, 73)
+        band = wipe.WipeTowerBand(6, 0.3, 0.2, raw.CVec2d(0, 0), raw.CVec2d(4, 3),
+                                  raw.CVec2d(1, 2), 0.4, None, root, 0.42)
+        request_out = []
+        dispatcher_accepts = True
+        report_statuses = []
+
+        @raw.WIPE_TOWER_EDIT
+        def edit(pointer, parent, index):
+            calls.append(("edit", pointer, parent, index))
+            return 1
+
+        @raw.WIPE_TOWER_COLLECT
+        def collect(pointer, parent, index, context, report):
+            calls.append(("collect", pointer, parent, index))
+            incoming = value._raw()
+            if not dispatcher_accepts:
+                return 0
+            report_statuses.append(report(context, ctypes.byref(incoming)))
+            incoming.private_id = 19
+            if report_statuses[-1] == 0:
+                report_statuses.append(report(context, ctypes.byref(incoming)))
+            return 1
+
+        @raw.WIPE_TOWER_GENERATE
+        def generate(pointer, parent, index, request, input_band, exit):
+            calls.append(("generate", pointer, parent, index))
+            request_out.append((request.contents.private_id, input_band.contents.outgoing_root,
+                                exit.contents.x))
+            exit.contents.x = 7
+            return int(len(request_out) == 1)
+
+        record.edit_wipe, record.collect_wipe, record.generate_wipe = edit, collect, generate
+        self.assertTrue(view.edit_wipe(0))
+        collected = []
+        self.assertTrue(view.collect_wipe(0, lambda item: collected.append(item) or True))
+        self.assertEqual(collected, [value])
+        self.assertTrue(view.collect_wipe(0, lambda _: False))
+        self.assertEqual(report_statuses, [1, 0, 0])
+        dispatcher_accepts = False
+        self.assertFalse(view.collect_wipe(0, lambda _: self.fail("dispatch refusal ran the reporter")))
+        self.assertEqual(report_statuses, [1, 0, 0])
+        dispatcher_accepts = True
+        raised_reports = []
+
+        def fail_report(item):
+            """Reject the first request by raising instead of returning false."""
+            raised_reports.append(item)
+            raise ValueError("first wipe reporter failure")
+
+        with self.assertRaisesRegex(ValueError, "^first wipe reporter failure$"):
+            view.collect_wipe(0, fail_report)
+        self.assertEqual(raised_reports, [value])
+        self.assertEqual(report_statuses, [1, 0, 0, 0, 0])
+        self.assertEqual(view.generate_wipe(0, value, band).x, 7)
+        self.assertIsNone(view.generate_wipe(0, value, band))
+        self.assertEqual(request_out, [(4, 73, 1.0)] * 2)
+        self.assertEqual(calls, [(phase, ctypes.addressof(record), 91, 0)
+                                 for phase in ("edit", "collect", "collect", "collect", "collect",
+                                               "generate", "generate")])
 
     def test_support_demand_edit_goes_through_the_run_context(self):
         generated = self.generated

@@ -29,14 +29,16 @@ borrowed firmware result, which the test reads only after joining the thread.
     write_event/end_print -> join worker -> inspect retained text or error
     destroy -> drop the Python session and its last result
   Export test
-    export_gcode -> select firmware -> native writer -> publish Reader path
-    GCodeReaderService::read -> installed Reader consumes that file
+    export_gcode -> select firmware -> native or Python writer -> publish Reader path
+    legacy observer -> borrow the same installed firmware through GCodeContext
+    GCodeReaderService::read -> installed Reader consumes the published file
   Thumbnail test
     QUERY -> legacy client -> encode -> copy result after session destruction
     encode on worker -> join -> inspect retained raw bytes or error
   Wipe test
     native manager -> provider edit -> collect -> generate into borrowed roots
     native writer -> command markers in the exported artifact
+    Python manager -> native dispatchers -> native service writes local roots
 */
 
 namespace {
@@ -430,8 +432,8 @@ TEST_CASE("Installed Reader rejects bad results and makes its first callback fai
     }
 }
 
-TEST_CASE("Native writer exports with Python firmware and selects its Python Reader",
-          "[plugins][python][gcode][firmware][reader]")
+TEST_CASE("Native and Python writers export with Python firmware and select its Python Reader",
+          "[plugins][python][gcode][firmware][reader][gcode-step]")
 {
     using namespace Slic3r;
     Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -439,23 +441,44 @@ TEST_CASE("Native writer exports with Python firmware and selects its Python Rea
     Orchestrator &host = Orchestrator::instance();
     const std::string firmware_id = "python.test.gcode_firmware";
     const std::string reader_id = "python.test.gcode_reader";
-    const std::string observer = "python.test.legacy_firmware_loan";
+    const std::string writer_id = "python.test.pipeline.writer";
+    const std::string native_writer_id = "gcode.printing_plan_file_writer";
+    const std::string observer_id = "python.test.legacy_firmware_loan";
     struct Restore {
-        const std::string &observer;
         Orchestrator &host;
         const std::string &firmware;
         const std::string &reader;
+        const std::string &writer;
+        const std::string &native_writer;
+        const std::string &observer;
+        bool native_writer_active;
         std::vector<Plugin *> previous;
         // Restore the native selection after the export observer finishes.
         ~Restore()
         {
-            host.set_plugin_active(observer, false);
             host.set_plugin_active(firmware, false);
             host.set_plugin_active(reader, false);
+            host.set_plugin_active(writer, false);
+            host.set_plugin_active(observer, false);
+            host.set_plugin_active(native_writer, native_writer_active);
             for (Plugin *plugin : previous)
                 host.set_plugin_active(plugin, true);
         }
-    } restore{observer, host, firmware_id, reader_id, host.get_active_plugins_for_step(GCODE_FIRMWARE)};
+    } restore{host, firmware_id, reader_id, writer_id, native_writer_id, observer_id,
+        host.is_plugin_active(host.get_plugin(native_writer_id)), host.get_active_plugins_for_step(GCODE_FIRMWARE)};
+    bool python_writer = false;
+    SECTION("native writer with legacy firmware observer") {
+        REQUIRE(host.set_plugin_active(observer_id, true));
+        REQUIRE(host.get_plugin(observer_id)->has_legacy_lifecycle());
+    }
+    SECTION("installed Python writer") {
+        python_writer = true;
+        REQUIRE(host.set_plugin_active(native_writer_id, false));
+        REQUIRE(host.set_plugin_active(writer_id, true));
+        Plugin *writer = host.get_plugin(writer_id);
+        REQUIRE(writer != nullptr);
+        CHECK_FALSE(writer->has_legacy_lifecycle());
+    }
     for (Plugin *plugin : restore.previous)
         REQUIRE(host.set_plugin_active(plugin, false));
     REQUIRE(host.set_plugin_active(firmware_id, true));
@@ -467,8 +490,6 @@ TEST_CASE("Native writer exports with Python firmware and selects its Python Rea
     Print print;
     Model model;
     Test::init_print({make_cube(8., 8., 1.)}, print, model, config);
-    REQUIRE(host.set_plugin_active(observer, true));
-    REQUIRE(host.get_plugin(observer)->has_legacy_lifecycle());
     print.process();
     host.consume_plugin_messages();
     const auto output = Test::GCode::temporary_gcode_path();
@@ -483,19 +504,21 @@ TEST_CASE("Native writer exports with Python firmware and selects its Python Rea
     const auto initial = service.initial_state(reader_id);
     REQUIRE_NOTHROW(service.read(reader_id, initial.state(), gcode));
     Test::GCode::remove_output_pair(output);
-    unsigned readbacks = 0, destructions = 0, loans = 0;
+    unsigned readbacks = 0, destructions = 0, python_publications = 0, legacy_loans = 0;
     for (const auto &message : host.consume_plugin_messages()) {
-        if (message.plugin_id == observer &&
-            message.message == "legacy writer borrowed the installed firmware")
-            ++loans;
         if (message.plugin_id == reader_id && message.message == "Python Reader consumed the native writer output")
             ++readbacks;
         if (message.plugin_id == firmware_id && message.message == "Python firmware destroyed")
             ++destructions;
+        if (message.plugin_id == writer_id && message.message == "Python writer published its Reader source")
+            ++python_publications;
+        if (message.plugin_id == observer_id && message.message == "legacy writer borrowed the installed firmware")
+            ++legacy_loans;
     }
-    CHECK(loans == 1);
     CHECK(readbacks == 1);
     CHECK(destructions == 1);
+    CHECK(python_publications == (python_writer ? 1 : 0));
+    CHECK(legacy_loans == (python_writer ? 0 : 1));
 }
 
 TEST_CASE("Packaged Python thumbnail services expose capability and retain their encode results",
@@ -802,4 +825,76 @@ TEST_CASE("Native wipe manager consumes the installed Python wipe provider",
     CHECK(attempts == 1);
     CHECK_FALSE(binding.execution().failed());
     CHECK(host.consume_plugin_messages().empty());
+}
+
+TEST_CASE("Installed Python wipe manager uses the native dispatchers",
+          "[plugins][python][wipe-tower][wipe-tower-step]")
+{
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    const bool refuse = GENERATE(false, true);
+    const std::string python_id = refuse ? "python.test.pipeline.wipe_manager.refuse" : "python.test.pipeline.wipe_manager";
+    const std::string native_id = "wipe_tower.manager.default";
+    Plugin *manager = host.get_plugin(python_id);
+    REQUIRE(manager != nullptr);
+    struct Restore {
+        Orchestrator &host;
+        const std::string &python_id, &native_id;
+        bool native_active;
+        // Restore the native manager when this print has finished.
+        ~Restore()
+        {
+            host.set_plugin_active(python_id, false);
+            host.set_plugin_active(native_id, native_active);
+        }
+    } restore{host, python_id, native_id, host.is_plugin_active(host.get_plugin(native_id))};
+    REQUIRE(host.set_plugin_active(native_id, false));
+    REQUIRE(host.set_plugin_active(python_id, true));
+    REQUIRE(host.get_active_plugins_for_step(STEP_WIPETOWER) == std::vector<Plugin *>{manager});
+    CHECK_FALSE(manager->has_legacy_lifecycle());
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"filament_diameter", "1.75,1.75"},
+        {"single_extruder_multi_material", "0"}, {"perimeter_extruder", "1"}, {"infill_extruder", "2"},
+        {"wipe_tower", "1"}, {"wipe_tower_x", "40"}, {"wipe_tower_y", "60"},
+        {"wiping_volumes_matrix", "0,140,140,0"}, {"filament_minimal_purge_on_wipe_tower", "15,15"}});
+    config.set_num_extruders(2);
+    Print print;
+    Model model;
+    Test::init_print({make_cube(8., 8., 2.)}, print, model, config);
+    host.consume_plugin_messages();
+    REQUIRE_NOTHROW(print.process());
+    if (refuse) {
+        const auto output = Test::GCode::temporary_gcode_path();
+        CHECK_THROWS_WITH(host.export_gcode(print, output.string(), nullptr),
+            Catch::Matchers::Contains("WIPE_TOWER_WIPE stopped after plugin 'wipe_tower.wipe.toolchange.default'"
+                                      " reported an error during GENERATE."));
+        Test::GCode::remove_output_pair(output);
+        const auto messages = host.consume_plugin_messages();
+        CHECK_FALSE(print.is_step_done(STEP_WIPETOWER));
+        CHECK(std::count_if(messages.begin(), messages.end(), [](const auto &message) {
+            return message.plugin_id == "wipe_tower.wipe.toolchange.default" &&
+                message.message == "Tool-change wipe requires the roots of its enabled parts.";
+        }) == 1);
+        CHECK(std::count_if(messages.begin(), messages.end(), [&](const auto &message) {
+            return message.plugin_id == python_id && message.message == "Python wipe manager finalized after 1 generation";
+        }) == 1);
+        CHECK(std::none_of(messages.begin(), messages.end(), [&](const auto &message) {
+            return message.plugin_id == python_id && message.message == "Python wipe manager dispatched every native phase";
+        }));
+        return;
+    }
+    const auto output = Test::GCode::temporary_gcode_path();
+    REQUIRE_NOTHROW(host.export_gcode(print, output.string(), nullptr));
+    Test::GCode::remove_output_pair(output);
+    REQUIRE(print.is_step_done(STEP_WIPETOWER));
+    const auto messages = host.consume_plugin_messages();
+    for (const auto &message : messages)
+        UNSCOPED_INFO(message.plugin_id << ": " << message.message);
+    CHECK(std::count_if(messages.begin(), messages.end(), [&](const auto &message) {
+        return message.plugin_id == python_id &&
+            message.step == STEP_WIPETOWER &&
+            message.message == "Python wipe manager dispatched every native phase";
+    }) == 1);
 }
