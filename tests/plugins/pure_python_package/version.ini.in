@@ -3,6 +3,8 @@ package_version = 1.0.0.0
 slicer_version = 2.7.63.0
 [abi]
 steps/slic3r_step_gcode.h = 7.0
+slic3r_gcode_thumbnail.h = 3.0
+steps/slic3r_step_gcode_thumbnail.h = 2.0
 slic3r_gcode_firmware.h = 7.0
 slic3r_gcode_reader.h = 3.0
 steps/slic3r_step_gcode_firmware.h = 7.0

@@ -54,9 +54,10 @@ from slic3r_config_def_views import (
 if TYPE_CHECKING:
     from slic3r_datatree_views import Print
     from slic3r_geometry_views import ExPolygon, ExPolygonCollection
-    from slic3r_run_context import PluginCall
+    from slic3r_run_context import PluginCall, PluginRunContextView
     from steps.bridge_detector import BridgeDetector
     from steps.gcode_reader import GCodeReaderEvent, GCodeReaderState
+    from steps.gcode_thumbnail import GCodeThumbnailEncodedImage, GCodeThumbnailRendererView, GCodeThumbnailRequest
 
 
 def _address(handle) -> int:
@@ -183,6 +184,24 @@ class OrchestratorView:
         from steps.gcode_reader import _read_gcode
 
         return _read_gcode(self, provider, chunks, initial, emit, print, parent)
+
+    @abi_requires_headers("slic3r_orchestrator.h", "slic3r_gcode_thumbnail.h")
+    def gcode_thumbnail_supports_images(self, provider: str | PluginView) -> bool:
+        """Read the active provider's image capability without opening a session."""
+        from steps.gcode_thumbnail import _thumbnail_supports_images
+
+        return _thumbnail_supports_images(self, provider)
+
+    @abi_requires_headers("slic3r_orchestrator.h", "slic3r_gcode_thumbnail.h")
+    def encode_gcode_thumbnail(
+        self, provider: str | PluginView, request: GCodeThumbnailRequest, *, raw_image: bool = False,
+        print: Print | None = None, renderer: GCodeThumbnailRendererView | None = None,
+        parent: PluginRunContextView | None = None,
+    ) -> bytes | GCodeThumbnailEncodedImage | None:
+        """Encode and copy one thumbnail, or return None when the provider skips it."""
+        from steps.gcode_thumbnail import _encode_thumbnail
+
+        return _encode_thumbnail(self, provider, request, raw_image, print, renderer, parent)
 
     def register_activation_group(self, group_id: str, members: Iterable[str]) -> None:
         """Accumulate one solidarity declaration; strings are copied by the host."""

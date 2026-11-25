@@ -371,7 +371,7 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertIn("slic3r_orchestrator.h", catalog["c_functions"]["orchestrator_read_gcode"])
             for name in ("orchestrator_encode_gcode_thumbnail",
                          "orchestrator_gcode_thumbnail_supports_images"):
-                self.assertNotIn(name, catalog["c_functions"])
+                self.assertIn("slic3r_orchestrator.h", catalog["c_functions"][name])
             for name in ("destroy", "detect_angle", "coverage", "unsupported_edges", "get_angle",
                          "set_max_bridge_length", "get_max_bridge_length", "set_layer_id", "get_layer_id"):
                 self.assertEqual(catalog["c_functions"]["bridge_detector_" + name], ["slic3r_bridge_detector.h"])

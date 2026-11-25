@@ -8,6 +8,7 @@
 #include "libslic3r/Api/host/GCodeReaderService.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_firmware.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
@@ -28,9 +29,14 @@ borrowed firmware result, which the test reads only after joining the thread.
   Export test
     export_gcode -> select firmware -> native writer -> publish Reader path
     GCodeReaderService::read -> installed Reader consumes that file
+  Thumbnail test
+    QUERY -> legacy client -> encode -> copy result after session destruction
+    encode on worker -> join -> inspect retained raw bytes or error
 */
 
 namespace {
+
+bool thumbnail_create_observed = false;
 
 class MalformedCompletionReader final : public slic3r_api::PluginBase
 {
@@ -98,6 +104,18 @@ private:
 };
 
 } // namespace
+
+// Let the borrowed parent observe a synchronous create from the installed encoder.
+#ifdef _WIN32
+extern "C" __declspec(dllexport) void python_thumbnail_probe_created();
+#else
+extern "C" void python_thumbnail_probe_created();
+#endif
+
+extern "C" void python_thumbnail_probe_created()
+{
+    thumbnail_create_observed = true;
+}
 
 TEST_CASE("Packaged Python firmware lends results and reads with its own call",
           "[plugins][python][gcode][firmware][reader]")
@@ -436,4 +454,246 @@ TEST_CASE("Native writer exports with Python firmware and selects its Python Rea
     CHECK(loans == 1);
     CHECK(readbacks == 1);
     CHECK(destructions == 1);
+}
+
+TEST_CASE("Packaged Python thumbnail services expose capability and retain their encode results",
+          "[plugins][python][gcode][thumbnail]")
+{
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *text = host.get_plugin("python.test.thumbnail.text");
+    Plugin *image = host.get_plugin("python.test.thumbnail.image");
+    Plugin *client = host.get_plugin("python.test.thumbnail.client");
+    REQUIRE(text != nullptr);
+    REQUIRE(image != nullptr);
+    REQUIRE(client != nullptr);
+    struct Deactivate {
+        Orchestrator &host;
+        Plugin *text, *image, *client;
+        // Leave all three observers inactive for other tests.
+        ~Deactivate()
+        {
+            host.set_plugin_active(text, false);
+            host.set_plugin_active(image, false);
+            host.set_plugin_active(client, false);
+        }
+    } deactivate{host, text, image, client};
+    REQUIRE(host.set_plugin_active(text, true));
+    REQUIRE(host.set_plugin_active(image, true));
+    REQUIRE(host.set_plugin_active(client, true));
+    Plugin *jpg = host.get_plugin("JPG");
+    REQUIRE(jpg != nullptr);
+    REQUIRE(host.get_plugin("test.missing_thumbnail") == nullptr);
+    struct RestoreJpg {
+        Orchestrator &host;
+        Plugin *provider;
+        bool was_active;
+        // Restore the configured encoder after explicit lookup tests.
+        ~RestoreJpg() { host.set_plugin_active(provider, was_active); }
+    } restore_jpg{host, jpg, host.is_plugin_active(jpg)};
+    REQUIRE(host.set_plugin_active(jpg, false));
+    CHECK_FALSE(host.is_plugin_active(jpg));
+    REQUIRE(text->gcode_thumbnail_interface() != nullptr);
+    REQUIRE(image->gcode_thumbnail_interface() != nullptr);
+    CHECK(text->gcode_thumbnail_interface()->operations.encode_image == nullptr);
+    CHECK(image->gcode_thumbnail_interface()->operations.encode_image != nullptr);
+    auto *handle = reinterpret_cast<orchestrator_handle *>(&host);
+    const auto *text_handle = reinterpret_cast<const orchestrator_plugin_handle *>(text);
+    const auto *image_handle = reinterpret_cast<const orchestrator_plugin_handle *>(image);
+    host.consume_plugin_messages();
+    CHECK(orchestrator_gcode_thumbnail_supports_images(handle, text_handle) == 0);
+    CHECK(orchestrator_gcode_thumbnail_supports_images(handle, image_handle) == 1);
+    CHECK(host.consume_plugin_messages().empty());
+    Print print;
+    Model model;
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Test::init_print({make_cube(8., 8., 1.)}, print, model, config);
+    REQUIRE_NOTHROW(print.process());
+    const auto client_messages = host.consume_plugin_messages();
+    std::vector<std::string> observed;
+    for (const auto &message : client_messages) {
+        if (message.plugin_id == text->get_id() || message.plugin_id == image->get_id() ||
+            message.plugin_id == client->get_id()) {
+            CHECK(message.level == Orchestrator::PluginMessageLevel::Warning);
+            observed.push_back(message.message);
+        }
+    }
+    CHECK((observed == std::vector<std::string>{"thumbnail create True False", "thumbnail destroy",
+        "thumbnail state released", "thumbnail create False False", "thumbnail destroy",
+        "thumbnail state released", "thumbnail Python client completed"}));
+
+    raw_gcode_thumbnail_render_request request{};
+    request.struct_size = sizeof(request);
+    request.width = 4;
+    request.height = 3;
+    struct Answer {
+        Orchestrator *host = nullptr;
+        int count = 0;
+        raw_gcode_thumbnail_status status = RAW_GCODE_THUMBNAIL_STATUS_UNSET;
+        std::string bytes, error;
+        uint32_t width = 0, height = 0;
+        raw_gcode_thumbnail_encoded_format format = RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_UNSET;
+        std::vector<Orchestrator::PluginMessage> before_publication;
+    } answer;
+    const auto receive = [](void *opaque, const raw_gcode_thumbnail_encoded_image_result *result) {
+        auto &copy = *static_cast<Answer *>(opaque);
+        ++copy.count;
+        copy.status = result->status;
+        if (result->bytes != nullptr)
+            copy.bytes.assign(reinterpret_cast<const char *>(result->bytes), result->bytes_size);
+        if (result->error_message != nullptr)
+            copy.error = result->error_message;
+        copy.width = result->width;
+        copy.height = result->height;
+        copy.format = result->format;
+        if (copy.host != nullptr)
+            copy.before_publication = copy.host->consume_plugin_messages();
+    };
+    CHECK(orchestrator_encode_gcode_thumbnail(handle, text_handle, nullptr, nullptr, nullptr,
+        &request, 1, &answer, receive) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
+    CHECK(answer.count == 0);
+    CHECK(host.consume_plugin_messages().empty());
+    plugin_run_context stopped{};
+    stopped.is_cancelled = [](plugin_host_context *) { return 1; };
+    CHECK(orchestrator_encode_gcode_thumbnail(handle, text_handle, nullptr, nullptr, &stopped,
+        &request, 0, &answer, receive) == RAW_PLUGIN_EXECUTION_CANCELLED);
+    CHECK(answer.count == 0);
+    CHECK(host.consume_plugin_messages().empty());
+    struct Rendered {
+        uint8_t pixels[4 * 4 * 3] = {};
+        unsigned calls = 0;
+    } rendered;
+    const raw_gcode_thumbnail_renderer renderer{sizeof(renderer), &rendered,
+        [](void *opaque, const raw_gcode_thumbnail_render_request *input, raw_gcode_thumbnail_render_result *result) {
+            auto &render = *static_cast<Rendered *>(opaque);
+            ++render.calls;
+            result->status = RAW_GCODE_THUMBNAIL_STATUS_SUCCESS;
+            result->image = {sizeof(result->image), render.pixels, sizeof(render.pixels),
+                input->width, input->height, input->width * 4,
+                RAW_GCODE_THUMBNAIL_PIXEL_FORMAT_RGBA8, RAW_GCODE_THUMBNAIL_ORIGIN_TOP_LEFT};
+        }};
+    answer.host = &host;
+    CHECK(orchestrator_encode_gcode_thumbnail(handle, text_handle, nullptr, &renderer, nullptr,
+        &request, 0, &answer, receive) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    CHECK(answer.count == 1);
+    CHECK(rendered.calls == 1);
+    CHECK(answer.bytes == std::string("\x04\0\x03", 3));
+    REQUIRE(answer.before_publication.size() == 3);
+    CHECK(answer.before_publication[0].message == "thumbnail create False True");
+    CHECK(answer.before_publication[1].message == "thumbnail destroy");
+    CHECK(answer.before_publication[2].message == "thumbnail state released");
+    thumbnail_create_observed = false;
+    plugin_run_context stop_after_create{};
+    stop_after_create.is_cancelled = [](plugin_host_context *) { return int(thumbnail_create_observed); };
+    answer = {};
+    const auto *handle_print = reinterpret_cast<const print_handle *>(&print);
+    CHECK(orchestrator_encode_gcode_thumbnail(handle, text_handle, handle_print, &renderer, &stop_after_create,
+        &request, 0, &answer, receive) == RAW_PLUGIN_EXECUTION_CANCELLED);
+    CHECK(thumbnail_create_observed);
+    CHECK(answer.count == 0);
+    CHECK(rendered.calls == 1);
+    const auto cancelled = host.consume_plugin_messages();
+    REQUIRE(cancelled.size() == 4);
+    CHECK(cancelled[0].message == "thumbnail create True True");
+    CHECK(cancelled[1].message == "thumbnail inputs " + std::to_string(reinterpret_cast<uintptr_t>(&print)) +
+        " " + std::to_string(reinterpret_cast<uintptr_t>(&renderer)));
+    CHECK(cancelled[2].message == "thumbnail destroy");
+    CHECK(cancelled[3].message == "thumbnail state released");
+    for (uint32_t width : {7u, 8u}) {
+        request.width = width;
+        answer = {};
+        answer.host = &host;
+        const auto status = orchestrator_encode_gcode_thumbnail(handle, text_handle, nullptr, nullptr, nullptr,
+            &request, 0, &answer, receive);
+        CHECK(status == (width == 7 ? RAW_PLUGIN_EXECUTION_PLUGIN_ERROR : RAW_PLUGIN_EXECUTION_SUCCESS));
+        REQUIRE(answer.count == 1);
+        CHECK(answer.status == (width == 7 ? RAW_GCODE_THUMBNAIL_STATUS_ERROR : RAW_GCODE_THUMBNAIL_STATUS_SKIPPED));
+        CHECK(answer.bytes.empty());
+        if (width == 7)
+            CHECK(answer.error.find("python codec failed") != std::string::npos);
+    }
+    for (uint32_t width : {4u, 7u, 8u, 9u, 10u}) {
+        CAPTURE(width);
+        request.width = width;
+        answer = {};
+        answer.host = &host;
+        const auto status = orchestrator_encode_gcode_thumbnail(handle, image_handle, nullptr, nullptr, nullptr,
+            &request, 1, &answer, receive);
+        REQUIRE(answer.count == 1);
+        const auto &messages = answer.before_publication;
+        REQUIRE(messages.size() >= 3);
+        CHECK(std::count_if(messages.begin(), messages.end(), [](const auto &message) {
+            return message.message == "thumbnail destroy";
+        }) == 1);
+        CHECK(std::count_if(messages.begin(), messages.end(), [](const auto &message) {
+            return message.message == "thumbnail state released";
+        }) == 1);
+        CHECK(host.consume_plugin_messages().empty());
+        if (width == 4) {
+            CHECK(status == RAW_PLUGIN_EXECUTION_SUCCESS);
+            CHECK(answer.status == RAW_GCODE_THUMBNAIL_STATUS_SUCCESS);
+            CHECK(answer.format == RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_QOI);
+            CHECK(answer.width == 4);
+            CHECK(answer.height == 3);
+            CHECK(answer.bytes == std::string("\x04\x01\x03", 3));
+        } else if (width == 8) {
+            CHECK(status == RAW_PLUGIN_EXECUTION_SUCCESS);
+            CHECK(answer.status == RAW_GCODE_THUMBNAIL_STATUS_SKIPPED);
+            CHECK(answer.bytes.empty());
+        } else {
+            CHECK(status == RAW_PLUGIN_EXECUTION_PLUGIN_ERROR);
+            CHECK(answer.status == RAW_GCODE_THUMBNAIL_STATUS_ERROR);
+            CHECK(answer.bytes.empty());
+            const char *diagnostic = width == 7 ? "python image codec failed" :
+                width == 9 ? "unknown image format" : "unexpected dimensions";
+            CHECK(answer.error.find(diagnostic) != std::string::npos);
+        }
+    }
+    Orchestrator::RunContext run;
+    ServiceBinding<raw_gcode_thumbnail_interface, &Plugin::gcode_thumbnail_interface>
+        binding(host, *text, nullptr, run, ServiceFailurePolicy::Local);
+    const auto &table = binding.table();
+    const auto *call = binding.execution().handle();
+    void *state = table.create(table.header.ctx, call, nullptr, nullptr);
+    REQUIRE(state != nullptr);
+    raw_gcode_thumbnail_encode_result result{sizeof(result)};
+    request.width = 11;
+    std::thread bytes([&] { table.operations.encode(call, state, &request, &result); });
+    bytes.join();
+    CHECK(result.status == RAW_GCODE_THUMBNAIL_STATUS_SUCCESS);
+    REQUIRE(result.bytes != nullptr);
+    CHECK(result.bytes_size == sizeof("native\0thumbnail") - 1);
+    CHECK(std::string(reinterpret_cast<const char *>(result.bytes), result.bytes_size) ==
+        std::string("native\0thumbnail", sizeof("native\0thumbnail") - 1));
+    request.width = 12;
+    std::thread error([&] { table.operations.encode(call, state, &request, &result); });
+    error.join();
+    CHECK(result.status == RAW_GCODE_THUMBNAIL_STATUS_ERROR);
+    CHECK(result.bytes == nullptr);
+    REQUIRE(result.error_message != nullptr);
+    CHECK(std::strlen(result.error_message) == sizeof("native thumbnail failure") - 1);
+    CHECK(std::string(result.error_message) == "native thumbnail failure");
+    table.operations.destroy(call, state);
+    ServiceBinding<raw_gcode_thumbnail_interface, &Plugin::gcode_thumbnail_interface>
+        image_binding(host, *image, nullptr, run, ServiceFailurePolicy::Local);
+    const auto &image_table = image_binding.table();
+    const auto *image_call = image_binding.execution().handle();
+    void *image_state = image_table.create(image_table.header.ctx, image_call, nullptr, nullptr);
+    REQUIRE(image_state != nullptr);
+    raw_gcode_thumbnail_encoded_image_result encoded{sizeof(encoded)};
+    request.width = 4;
+    std::thread image_worker([&] { image_table.operations.encode_image(image_call, image_state, &request, &encoded); });
+    image_worker.join();
+    CHECK(encoded.status == RAW_GCODE_THUMBNAIL_STATUS_SUCCESS);
+    CHECK(encoded.format == RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_QOI);
+    CHECK(encoded.width == 4);
+    CHECK(encoded.height == 3);
+    CHECK(encoded.bytes_size == 3);
+    CHECK(encoded.bytes != nullptr);
+    if (encoded.bytes != nullptr)
+        CHECK(std::string(reinterpret_cast<const char *>(encoded.bytes), encoded.bytes_size) == "\x04\x01\x03");
+    image_table.operations.destroy(image_call, image_state);
+    host.consume_plugin_messages();
 }

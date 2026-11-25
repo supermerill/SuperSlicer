@@ -20,7 +20,7 @@ from .gcode_script import (
     GCodeScriptContext,
     GCodeScriptProcessorView,
 )
-from .gcode_thumbnail import (
+from .gcode_thumbnail_data import (
     GCodeThumbnailEncodedImage,
     GCodeThumbnailImage,
     GCodeThumbnailRendererView,

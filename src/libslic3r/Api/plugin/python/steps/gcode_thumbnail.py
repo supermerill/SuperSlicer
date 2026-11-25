@@ -3,144 +3,186 @@
 #/|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 #/|/
 
-"""Thumbnail data views for Python clients.
+"""Encode a rendered thumbnail through one export-owned session.
 
-Wrap a render request to validate and copy it. A borrowed renderer returns
-an owned RGBA8 image. The image record for compressed data holds owned bytes
-and metadata; it does not acquire or call an encoder.
+A GCodeThumbnailPlugin transfers a Session from create, then supplies
+one text result or, if implemented, one compressed image. None means
+SKIPPED for either result. The Print and renderer are borrowed until
+destroy. Image data returned by the renderer is copied. The native host destroys
+the session before publishing a copied success or skipped result.
+
+Clients call the dedicated orchestrator capability or encode function;
+they do not acquire the encoder session. The optional parent is an
+existing legacy run context.
 """
 
 import ctypes
-from dataclasses import dataclass
 
+import slic3r_api_generated as raw
 from slic3r_abi import abi_requires_headers
-from slic3r_api_generated import (
-    RAW_GCODE_THUMBNAIL_BACKGROUND_SOLID,
-    RAW_GCODE_THUMBNAIL_CAMERA_CUSTOM,
-    RAW_GCODE_THUMBNAIL_COLOR_BY_FILAMENT,
-    RAW_GCODE_THUMBNAIL_FRAMING_CUSTOM,
-    RAW_GCODE_THUMBNAIL_ORIGIN_TOP_LEFT,
-    RAW_GCODE_THUMBNAIL_PIXEL_FORMAT_RGBA8,
-    RAW_GCODE_THUMBNAIL_PROJECTION_PERSPECTIVE,
-    RAW_GCODE_THUMBNAIL_STATUS_SKIPPED,
-    RAW_GCODE_THUMBNAIL_STATUS_SUCCESS,
-    RawGcodeThumbnailImage,
-    RawGcodeThumbnailRenderRequest,
-    RawGcodeThumbnailRenderResult,
-    RawGcodeThumbnailRenderer,
+from slic3r_api import PluginBase
+from slic3r_datatree_views import Print
+from slic3r_pipeline import Session, _report_failure
+from slic3r_run_context import PluginCall, PluginCancelled, PluginRunContextView, _exception_snapshot
+from steps.gcode_thumbnail_data import (
+    GCodeThumbnailEncodedImage, GCodeThumbnailImage, GCodeThumbnailRendererView, GCodeThumbnailRequest,
 )
 
 
-@dataclass(frozen=True)
-class GCodeThumbnailRequest:
-    """Owned snapshot of a render request; the ctypes value remains mutable."""
-
-    raw: RawGcodeThumbnailRenderRequest
-
-    def __post_init__(self) -> None:
-        """Copy the record and reject invalid geometry dimensions, modes or flags."""
-        if not isinstance(self.raw, RawGcodeThumbnailRenderRequest):
-            raise TypeError("raw must be a RawGcodeThumbnailRenderRequest")
-        request = RawGcodeThumbnailRenderRequest.from_buffer_copy(bytes(self.raw))
-        object.__setattr__(self, "raw", request)
-        if (
-            request.struct_size < ctypes.sizeof(RawGcodeThumbnailRenderRequest)
-            or not 0 < request.width <= 2048
-            or not 0 < request.height <= 2048
-            or not 0 <= request.camera <= RAW_GCODE_THUMBNAIL_CAMERA_CUSTOM
-            or not 0 <= request.projection <= RAW_GCODE_THUMBNAIL_PROJECTION_PERSPECTIVE
-            or not 0 <= request.framing <= RAW_GCODE_THUMBNAIL_FRAMING_CUSTOM
-            or not 0 <= request.color_mode <= RAW_GCODE_THUMBNAIL_COLOR_BY_FILAMENT
-            or not 0 <= request.background <= RAW_GCODE_THUMBNAIL_BACKGROUND_SOLID
-            or request.show_bed not in (0, 1)
-            or request.printable_only not in (0, 1)
-            or request.parts_only not in (0, 1)
-            or request.with_format_tag not in (0, 1)
-            or any(request.reserved)
-        ):
-            raise ValueError("the G-code thumbnail render request is invalid")
-        # Camera geometry is reserved: the renderer still uses automatic framing.
-
-    @property
-    def width(self) -> int:
-        """Return the requested width in pixels."""
-        return int(self.raw.width)
-
-    @property
-    def height(self) -> int:
-        """Return the requested height in pixels."""
-        return int(self.raw.height)
+_FORMATS = (raw.RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_PNG, raw.RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_JPG,
+            raw.RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_QOI)
 
 
-@dataclass(frozen=True)
-class GCodeThumbnailImage:
-    """Owned RGBA8 pixels, with row stride and origin."""
+@abi_requires_headers("slic3r_gcode_thumbnail.h", "steps/slic3r_step_gcode_thumbnail.h",
+                      "slic3r_plugin_call_context.h", "slic3r_plugin_types.h")
+class GCodeThumbnailPlugin(PluginBase):
+    """Publish text encoding and optional raw image encoding."""
 
-    pixels: bytes
-    width: int
-    height: int
-    stride_bytes: int
-    origin: int
+    def __init__(self, plugin_id: str, **metadata) -> None:
+        """Register this provider's identity and fixed step."""
+        super().__init__(plugin_id, raw.GCODE_THUMBNAIL, **metadata)
 
+    def create(self, call: PluginCall, print: Print | None,
+               renderer: GCodeThumbnailRendererView | None) -> Session:
+        """Prepare one state borrowing any supplied Print or renderer."""
+        raise NotImplementedError
 
-@dataclass(frozen=True)
-class GCodeThumbnailEncodedImage:
-    """Owned compressed file bytes and their format and dimensions."""
+    def encode(self, call: PluginCall, session: Session, request: GCodeThumbnailRequest) -> bytes | None:
+        """Return an encoded comment block or None to skip."""
+        raise NotImplementedError
 
-    format: int
-    width: int
-    height: int
-    data: bytes
+    def encode_image(self, call: PluginCall, session: Session,
+                     request: GCodeThumbnailRequest) -> GCodeThumbnailEncodedImage | None:
+        """Return compressed image data or None to skip, if this operation is supplied."""
+        raise NotImplementedError
 
+    def destroy(self, call: PluginCall, session: Session) -> None:
+        """Release extra resources, including when the encoding failed."""
 
-@abi_requires_headers("slic3r_gcode_thumbnail.h")
-class GCodeThumbnailRendererView:
-    """Borrow a renderer and copy each returned image immediately."""
+    def _slic3r_thumbnail_hooks(self) -> int:
+        """Advertise raw images only when encode_image is overridden."""
+        return int(type(self).encode_image is not GCodeThumbnailPlugin.encode_image)
 
-    def __init__(self, renderer=None) -> None:
-        """Accept an absent renderer or borrow a complete one."""
-        self._renderer = ctypes.cast(renderer, ctypes.POINTER(RawGcodeThumbnailRenderer)) if renderer else None
-        if self._renderer:
-            raw = self._renderer.contents
-            if raw.struct_size < ctypes.sizeof(RawGcodeThumbnailRenderer) or not raw.render:
-                raise ValueError("the G-code thumbnail renderer is incomplete")
-
-    def valid(self) -> bool:
-        """Return whether a renderer was supplied."""
-        return bool(self._renderer)
-
-    def render(self, request: GCodeThumbnailRequest) -> GCodeThumbnailImage | None:
-        """Copy valid pixels, return None for a skipped render, or raise on failure."""
-        if not isinstance(request, GCodeThumbnailRequest):
-            raise TypeError("request must be a GCodeThumbnailRequest")
-        if not self._renderer:
+    def _slic3r_thumbnail_create(self, api, address, print_, renderer):
+        """Lend optional inputs and transfer a valid state reference."""
+        call = PluginCall(api, address)
+        try:
+            call.throw_if_cancelled()
+            state = self.create(call, Print(api, print_) if print_ else None,
+                                GCodeThumbnailRendererView(renderer) if renderer else None)
+            if not isinstance(state, Session):
+                raise TypeError("thumbnail create must return a Session")
+            return state
+        except BaseException as exc:
+            _report_failure(call, "thumbnail create", exc)
             return None
-        result = RawGcodeThumbnailRenderResult()
-        result.struct_size = ctypes.sizeof(result)
-        result.image.struct_size = ctypes.sizeof(RawGcodeThumbnailImage)
-        renderer = self._renderer.contents
-        renderer.render(renderer.context, ctypes.byref(request.raw), ctypes.byref(result))
-        if result.status == RAW_GCODE_THUMBNAIL_STATUS_SKIPPED:
-            return None
-        if result.status != RAW_GCODE_THUMBNAIL_STATUS_SUCCESS:
-            message = result.error_message.decode("utf-8", errors="replace") if result.error_message else "thumbnail rendering failed"
-            raise RuntimeError(message)
-        image = result.image
-        minimum_stride = image.width * 4
-        required_size = (image.height - 1) * image.stride_bytes + minimum_stride if image.height else 0
-        if (
-            image.struct_size < ctypes.sizeof(RawGcodeThumbnailImage)
-            or not image.pixels
-            or image.width != request.width
-            or image.height != request.height
-            or image.stride_bytes < minimum_stride
-            or image.pixel_format != RAW_GCODE_THUMBNAIL_PIXEL_FORMAT_RGBA8
-            or not 0 <= image.origin <= RAW_GCODE_THUMBNAIL_ORIGIN_TOP_LEFT
-            or required_size > image.pixels_size
-        ):
-            raise RuntimeError("the host returned an invalid RGBA8 thumbnail")
-        return GCodeThumbnailImage(ctypes.string_at(image.pixels, required_size), image.width,
-                                   image.height, image.stride_bytes, image.origin)
+
+    def _slic3r_thumbnail_encode(self, api, address, session, request, image):
+        """Return status, image metadata and the owned bytes or diagnostic."""
+        call = PluginCall(api, address)
+        try:
+            call.throw_if_cancelled()
+            view = GCodeThumbnailRequest(raw.RawGcodeThumbnailRenderRequest.from_address(request))
+            value = (self.encode_image if image else self.encode)(call, session, view)
+            call.throw_if_cancelled()
+            if value is None:
+                return raw.RAW_GCODE_THUMBNAIL_STATUS_SKIPPED, 0, 0, 0, b""
+            if image:
+                if not isinstance(value, GCodeThumbnailEncodedImage):
+                    raise TypeError("encode_image must return a GCodeThumbnailEncodedImage or None")
+                if value.format not in _FORMATS:
+                    raise ValueError("thumbnail has an unknown image format")
+                if (value.width, value.height) != (view.width, view.height):
+                    raise ValueError("thumbnail has unexpected dimensions")
+                if not isinstance(value.data, bytes) or not value.data:
+                    raise ValueError("thumbnail image must contain encoded bytes")
+                return raw.RAW_GCODE_THUMBNAIL_STATUS_SUCCESS, value.format, view.width, view.height, value.data
+            if not isinstance(value, bytes):
+                raise TypeError("encode must return bytes or None")
+            return raw.RAW_GCODE_THUMBNAIL_STATUS_SUCCESS, 0, 0, 0, value
+        except BaseException as exc:
+            message = b"" if isinstance(exc, PluginCancelled) and call.is_cancelled() else (
+                _exception_snapshot(exc)[1] or type(exc).__name__).encode("utf-8", "backslashreplace")
+            return raw.RAW_GCODE_THUMBNAIL_STATUS_ERROR, 0, 0, 0, message
+
+    def _slic3r_thumbnail_destroy(self, api, address, state):
+        """Run provider cleanup on the same call before releasing the state."""
+        call = PluginCall(api, address)
+        try:
+            self.destroy(call, state)
+        except BaseException as exc:
+            _report_failure(call, "thumbnail destroy", exc)
 
 
-__all__ = ["GCodeThumbnailEncodedImage", "GCodeThumbnailImage", "GCodeThumbnailRendererView", "GCodeThumbnailRequest"]
+def _provider(orchestrator, provider):
+    """Resolve a named active encoder or check a borrowed view from this host."""
+    from slic3r_orchestrator_views import PluginView
+
+    plugin = orchestrator.find_plugin(provider) if isinstance(provider, str) else provider
+    if (not isinstance(plugin, PluginView) or plugin.api is not orchestrator.api or
+            plugin.orchestrator_address != orchestrator.address):
+        raise ValueError("thumbnail provider must belong to this orchestrator")
+    if not plugin:
+        raise ValueError(f"Unknown or inactive GCODE_THUMBNAIL provider: {provider}")
+    if plugin.step() != raw.GCODE_THUMBNAIL:
+        raise ValueError(f"GCODE_THUMBNAIL provider expected, got {plugin.id()!r}")
+    return plugin
+
+
+def _thumbnail_supports_images(orchestrator, provider) -> bool:
+    """Ask the host about the optional image callback without starting a session."""
+    plugin = _provider(orchestrator, provider)
+    status = orchestrator.api.host.orchestrator_gcode_thumbnail_supports_images(orchestrator.c_handle(), plugin.c_handle())
+    if status < 0:
+        raise RuntimeError(f"thumbnail capability query failed ({status})")
+    return bool(status)
+
+
+def _encode_thumbnail(orchestrator, provider, request, raw_image, print_, renderer, parent):
+    """Borrow only the supplied legacy parent and copy the synchronous C result."""
+    plugin = _provider(orchestrator, provider)
+    if not isinstance(request, GCodeThumbnailRequest):
+        raise TypeError("request must be a GCodeThumbnailRequest")
+    if print_ is not None and (not isinstance(print_, Print) or print_.api is not orchestrator.api):
+        raise ValueError("thumbnail Print must belong to this API")
+    if renderer is not None and not isinstance(renderer, GCodeThumbnailRendererView):
+        raise TypeError("renderer must be a GCodeThumbnailRendererView")
+    if parent is not None and (not isinstance(parent, PluginRunContextView) or parent.api is not orchestrator.api):
+        raise TypeError("parent must be a PluginRunContextView from this API or None")
+    result = None
+    received = False
+    failure = None
+
+    @raw.ORCHESTRATOR_EMIT_GCODE_THUMBNAIL
+    def receive(_, pointer):
+        """Copy the host output before the host releases its temporary record."""
+        nonlocal result, received, failure
+        try:
+            received = True
+            value = ctypes.cast(pointer, ctypes.POINTER(raw.RawGcodeThumbnailEncodedImageResult)).contents
+            if value.status == raw.RAW_GCODE_THUMBNAIL_STATUS_ERROR:
+                raise RuntimeError(value.error_message.decode("utf-8", "replace") if value.error_message else
+                                   "thumbnail encode failed")
+            if value.status == raw.RAW_GCODE_THUMBNAIL_STATUS_SKIPPED:
+                return
+            if value.status != raw.RAW_GCODE_THUMBNAIL_STATUS_SUCCESS:
+                raise RuntimeError("thumbnail returned an invalid status")
+            data = ctypes.string_at(value.bytes, value.bytes_size) if value.bytes_size else b""
+            result = GCodeThumbnailEncodedImage(value.format, value.width, value.height, data) if raw_image else data
+        except BaseException as exc:
+            failure = _exception_snapshot(exc)[1] or type(exc).__name__
+
+    status = orchestrator.api.host.orchestrator_encode_gcode_thumbnail(orchestrator.c_handle(), plugin.c_handle(),
+        None if print_ is None else print_.c_handle(), None if renderer is None else renderer._renderer,
+        None if parent is None else ctypes.byref(parent.common), ctypes.byref(request.raw), int(raw_image), None, receive)
+    if status == raw.RAW_PLUGIN_EXECUTION_CANCELLED:
+        raise PluginCancelled()
+    if failure is not None:
+        raise RuntimeError(failure)
+    if status != raw.RAW_PLUGIN_EXECUTION_SUCCESS or not received:
+        raise RuntimeError(f"thumbnail encode failed ({status})")
+    return result
+
+
+__all__ = ["GCodeThumbnailPlugin", "GCodeThumbnailEncodedImage", "GCodeThumbnailImage",
+           "GCodeThumbnailRendererView", "GCodeThumbnailRequest"]

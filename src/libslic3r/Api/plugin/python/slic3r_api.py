@@ -153,7 +153,7 @@ from steps.slicing import *
 from steps.post_slicing import *
 from steps.perimeter import *
 from steps.gcode_script import *
-from steps.gcode_thumbnail import *
+from steps.gcode_thumbnail_data import *
 from steps.post_perimeter import *
 from steps.post_infill import *
 from steps.surface_generation import *

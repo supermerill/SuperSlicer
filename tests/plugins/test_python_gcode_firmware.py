@@ -1,24 +1,12 @@
-"""Test Python providers and consumers of the GCODE_FIRMWARE service.
+"""Check Python G-code service data and the generated client call boundary.
 
-Controlled C-facing contexts invoke Python session callbacks, inspect their
-UTF-8 output and diagnostics, and check that buffers remain valid for the promised
-callback interval. Consumer tests verify copied results and malformed responses.
-Fixtures own session instances and keep callback storage alive until the call
-finishes; no complete slicing job is needed to check this binary boundary.
-
-Representative direct calls (branches are not a timeline):
-
-    test_complete_callback_order_and_embedded_nul_text()
-        |-- self.complete_session()
-        |-- self.firmware.make_gcode_firmware_instance()
-        |-- self.firmware.GCodeFirmwareView()
-        |-- view.reader_plugin_id()
-        |-- view.begin_print()
-        `-- self.datatree.Print()
+The Reader tests drive supplied callbacks and check copied items and malformed
+responses. The writer view uses the firmware's borrowed call, not the writer's
+own context. The thumbnail data tests keep copied pixels after renderer return.
+The installed-provider and session-lifetime witnesses live in the native tests.
 """
 
 import ctypes
-import gc
 import importlib
 import importlib.util
 from pathlib import Path
@@ -26,7 +14,6 @@ import sys
 import tempfile
 import types
 import unittest
-import weakref
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,38 +28,6 @@ def load_python_module(name, path):
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
-
-
-def address(handle):
-    if handle is None:
-        return 0
-    if isinstance(handle, ctypes.c_void_p):
-        return int(handle.value or 0)
-    try:
-        return int(handle)
-    except (TypeError, ValueError):
-        return int(ctypes.cast(handle, ctypes.c_void_p).value or 0)
-
-
-def native_fixture_path():
-    """Locate the CMake-built native firmware callback probe."""
-    names = (
-        "python_gcode_firmware_native_fixture.dll",
-        "libpython_gcode_firmware_native_fixture.so",
-        "libpython_gcode_firmware_native_fixture.dylib",
-    )
-    directories = (
-        ROOT / "build/tests/plugins/Debug",
-        ROOT / "build/tests/plugins/Release",
-        ROOT / "build/tests/plugins/RelWithDebInfo",
-        ROOT / "build/tests/plugins",
-    )
-    for directory in directories:
-        for name in names:
-            candidate = directory / name
-            if candidate.is_file():
-                return candidate
-    return None
 
 
 class PythonGCodeFirmwareTests(unittest.TestCase):
@@ -90,7 +45,6 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         cls.orchestrator_views = importlib.import_module("slic3r_orchestrator_views")
         cls.firmware = importlib.import_module("steps.gcode_firmware")
         cls.script_views = importlib.import_module("steps.gcode_firmware")
-        cls.thumbnail = importlib.import_module("thumbnail_v2_fixture")
         cls.thumbnail_data = importlib.import_module("steps.gcode_thumbnail")
         cls.datatree = importlib.import_module("slic3r_datatree_views")
         cls.extrusion = importlib.import_module("slic3r_extrusion_views")
@@ -480,257 +434,35 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         custom.custom_scale = 1.0
         self.thumbnail_data.GCodeThumbnailRequest(custom)  # Reserved camera fields are ignored.
 
-    def test_thumbnail_encoder_copies_bytes_contains_errors_and_destroys_once(self):
-        destroyed = []
-        thumbnail = self.thumbnail
-
-        class Session(thumbnail.GCodeThumbnailEncoderSession):
-            def encode(self, request):
-                if request.width == 7:
-                    raise RuntimeError("python codec failed")
-                if request.width == 8:
-                    return b""
-                return bytes((request.width, 0, request.height))
-
-            def __del__(self):
-                destroyed.append(1)
-
-        session = Session()
-        reference = weakref.ref(session)
-        instance = thumbnail.make_gcode_thumbnail_encoder_instance(session)
-        view = thumbnail.GCodeThumbnailEncoderView(ctypes.pointer(instance))
-        raw = self.generated.RawGcodeThumbnailRenderRequest()
-        raw.struct_size = ctypes.sizeof(raw)
-        raw.width = 4
-        raw.height = 3
-        raw.custom_scale = 1.0
-        request = thumbnail.GCodeThumbnailRequest(raw)
-        self.assertEqual(view.encode(request), b"\x04\x00\x03")
-        raw.width = 7
-        with self.assertRaisesRegex(RuntimeError, "python codec failed"):
-            view.encode(thumbnail.GCodeThumbnailRequest(raw))
-        raw.width = 8
-        self.assertIsNone(view.encode(thumbnail.GCodeThumbnailRequest(raw)))
-        with self.assertRaisesRegex(ValueError, "already been consumed"):
-            thumbnail.make_gcode_thumbnail_encoder_instance(session)
-
-        table = ctypes.cast(
-            instance.vtable, ctypes.POINTER(thumbnail.RawGcodeThumbnailEncoderVTable)
-        )
-        del session
-        gc.collect()
-        self.assertIsNotNone(reference())
-        table.contents.destroy(instance.session)
-        instance.session = None
-        instance.vtable = None
-        gc.collect()
-        self.assertIsNone(reference())
-        self.assertEqual(destroyed, [1])
-
-    def test_inactive_stored_encoder_is_named(self):
-        """Check that a rejected configured choice names the stored encoder without executing it."""
-        calls = []
-        config = types.SimpleNamespace(get=lambda key: types.SimpleNamespace(serialize=lambda: "JPG"))
-        print_view = types.SimpleNamespace(config=lambda: config)
-
-        class Orchestrator:
-            def select_plugin(self, received_config, step, group):
-                calls.append((received_config, step, group))
-                return types.SimpleNamespace(valid=lambda: False)
-
-            def execute_one(self, *args, **kwargs):
-                raise AssertionError("Rejected selections must not execute")
-
-        with self.assertRaisesRegex(ValueError, "^GCODE_THUMBNAIL provider 'JPG' is not active$"):
-            self.thumbnail.GCodeThumbnailEncoder(Orchestrator(), print_view, None)
-        self.assertEqual(calls, [(config, self.generated.GCODE_THUMBNAIL, "thumbnail_encoder_plugin")])
-
-    def test_empty_stored_encoder_selection_is_invalid(self):
-        """Check that an empty stored choice is rejected before an encoder executes."""
-        calls = []
-        config = types.SimpleNamespace(get=lambda key: types.SimpleNamespace(serialize=lambda: ""))
-        print_view = types.SimpleNamespace(config=lambda: config)
-
-        class Orchestrator:
-            def select_plugin(self, received_config, step, group):
-                calls.append((received_config, step, group))
-                return types.SimpleNamespace(valid=lambda: False)
-
-            def execute_one(self, *args, **kwargs):
-                raise AssertionError("Rejected selections must not execute")
-
-        with self.assertRaises(ValueError) as raised:
-            self.thumbnail.GCodeThumbnailEncoder(Orchestrator(), print_view, None)
-        self.assertEqual(str(raised.exception), "Invalid GCODE_THUMBNAIL provider selection")
-        self.assertEqual(calls, [(config, self.generated.GCODE_THUMBNAIL, "thumbnail_encoder_plugin")])
-
-    def test_explicit_unknown_encoder_is_named(self):
-        """Explicit lookup neither reads print configuration nor executes an unknown provider."""
-        calls = []
-
-        class Orchestrator:
-            def find_plugin(self, identifier):
-                calls.append(identifier)
-                return types.SimpleNamespace(valid=lambda: False)
-
-            def execute_one(self, *args, **kwargs):
-                raise AssertionError("Rejected selections must not execute")
-
-        with self.assertRaises(ValueError) as raised:
-            self.thumbnail.GCodeThumbnailEncoder(Orchestrator(), object(), None, "missing.encoder")
-        self.assertEqual(str(raised.exception), "Unknown GCODE_THUMBNAIL provider: missing.encoder")
-        self.assertEqual(calls, ["missing.encoder"])
-    def test_thumbnail_encoder_with_encode_image_publishes_format_and_bytes(self):
-        thumbnail = self.thumbnail
+    def test_explicit_thumbnail_provider_errors_do_not_encode(self):
+        """Lookup an explicit id and reject empty, unknown, inactive or wrong-role inputs."""
+        looked_up = []
         generated = self.generated
 
-        class Session(thumbnail.GCodeThumbnailEncoderSession):
-            def encode(self, request):
-                return b"text"
+        class Host:
+            def orchestrator_find_plugin(self, _manager, identifier):
+                looked_up.append(identifier)
+                return 42 if identifier == b"wrong.role" else 0
 
-            def encode_image(self, request):
-                if request.width == 7:
-                    raise RuntimeError("python image codec failed")
-                if request.width == 8:
-                    return thumbnail.GCodeThumbnailEncodedImage(generated.RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_JPG, 8, 3, b"")
-                if request.width == 9:
-                    return thumbnail.GCodeThumbnailEncodedImage(generated.RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_UNSET, 9, 3, b"x")
-                if request.width == 10:
-                    return thumbnail.GCodeThumbnailEncodedImage(generated.RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_QOI, 3, 3, b"x")
-                return thumbnail.GCodeThumbnailEncodedImage(
-                    generated.RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_QOI, request.width, request.height,
-                    bytes((request.width, 1, request.height)))
+            def orchestrator_plugin_id(self, _plugin):
+                return b"wrong.role"
 
-        instance = thumbnail.make_gcode_thumbnail_encoder_instance(Session())
-        table = ctypes.cast(instance.vtable, ctypes.POINTER(thumbnail.RawGcodeThumbnailEncoderVTable))
-        self.assertTrue(table.contents.encode_image)
-        view = thumbnail.GCodeThumbnailEncoderView(ctypes.pointer(instance))
-        self.assertTrue(view.supports_images())
-        raw = generated.RawGcodeThumbnailRenderRequest()
-        raw.struct_size = ctypes.sizeof(raw)
-        raw.width = 4
-        raw.height = 3
-        raw.custom_scale = 1.0
-        image = view.encode_image(thumbnail.GCodeThumbnailRequest(raw))
-        self.assertEqual(
-            image, thumbnail.GCodeThumbnailEncodedImage(generated.RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_QOI, 4, 3, b"\x04\x01\x03"))
-        raw.width = 7
-        with self.assertRaisesRegex(RuntimeError, "python image codec failed"):
-            view.encode_image(thumbnail.GCodeThumbnailRequest(raw))
-        raw.width = 8
-        self.assertIsNone(view.encode_image(thumbnail.GCodeThumbnailRequest(raw)))
-        raw.width = 9
-        with self.assertRaisesRegex(RuntimeError, "unknown image format"):
-            view.encode_image(thumbnail.GCodeThumbnailRequest(raw))
-        raw.width = 10
-        with self.assertRaisesRegex(RuntimeError, "unexpected dimensions"):
-            view.encode_image(thumbnail.GCodeThumbnailRequest(raw))
+            def orchestrator_plugin_step(self, _plugin):
+                return generated.GCODE_READER
 
-        # The bytes behind the pointer stay valid while the Python side collects garbage, until the next call.
-        raw.width = 4
-        request = thumbnail.GCodeThumbnailRequest(raw)
-        result = generated.RawGcodeThumbnailEncodedImageResult()
-        result.struct_size = ctypes.sizeof(result)
-        table.contents.encode_image(instance.session, ctypes.byref(request.raw), ctypes.byref(result))
-        gc.collect()
-        self.assertEqual(int(result.status), int(generated.RAW_GCODE_THUMBNAIL_STATUS_SUCCESS))
-        self.assertEqual(int(result.format), int(generated.RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_QOI))
-        self.assertEqual(ctypes.string_at(thumbnail._raw_pointer(result, "bytes"), int(result.bytes_size)), b"\x04\x01\x03")
-        table.contents.destroy(instance.session)
-
-    def test_thumbnail_encoder_without_encode_image_publishes_a_null_callback(self):
-        thumbnail = self.thumbnail
-
-        class Session(thumbnail.GCodeThumbnailEncoderSession):
-            def encode(self, request):
-                return b"text"
-
-        instance = thumbnail.make_gcode_thumbnail_encoder_instance(Session())
-        table = ctypes.cast(instance.vtable, ctypes.POINTER(thumbnail.RawGcodeThumbnailEncoderVTable))
-        self.assertFalse(table.contents.encode_image)
-        view = thumbnail.GCodeThumbnailEncoderView(ctypes.pointer(instance))
-        self.assertFalse(view.supports_images())
-        raw = self.generated.RawGcodeThumbnailRenderRequest()
-        raw.struct_size = ctypes.sizeof(raw)
-        raw.width = 4
-        raw.height = 3
-        raw.custom_scale = 1.0
-        with self.assertRaisesRegex(RuntimeError, "does not support raw images"):
-            view.encode_image(thumbnail.GCodeThumbnailRequest(raw))
-        table.contents.destroy(instance.session)
-
-    def test_owned_encoder_uses_orchestrator_and_cleans_failed_publication(self):
-        import copy
-        destroyed = []
-        thumbnail = self.thumbnail
-        generated = self.generated
-
-        class Session(thumbnail.GCodeThumbnailEncoderSession):
-            def encode(self, request): return b"copied"
-            def __del__(self): destroyed.append(True)
-
-        class Orchestrator:
-            def __init__(self): self.status = generated.RAW_PLUGIN_EXECUTION_SUCCESS
-            def find_plugin(self, identifier):
-                self.identifier = identifier
-                return types.SimpleNamespace(valid=lambda: True, step=lambda: int(generated.GCODE_THUMBNAIL))
-            def select_plugin(self, config, step, group):
-                self.group = group
-                return self.find_plugin("selected")
-            def execute_one(self, plugin, payload, print):
-                payload.instance = thumbnail.make_gcode_thumbnail_encoder_instance(Session())
-                return self.status
-
-        orch = Orchestrator()
-        print_view = types.SimpleNamespace(c_handle=lambda: ctypes.c_void_p(1),
-                                          config=lambda: types.SimpleNamespace(get=lambda key: None))
-        raw = generated.RawGcodeThumbnailRenderRequest()
-        raw.struct_size = ctypes.sizeof(raw)
-        raw.width = raw.height = 4
-        request = thumbnail.GCodeThumbnailRequest(raw)
-        with thumbnail.GCodeThumbnailEncoder(orch, print_view, None, "JPG") as encoder:
-            self.assertEqual(orch.identifier, "JPG")
-            self.assertEqual(encoder.encode(request), b"copied")
-            self.assertFalse(encoder.supports_images())
-            with self.assertRaisesRegex(RuntimeError, "does not support raw images"): encoder.encode_image(request)
-            with self.assertRaises(TypeError): copy.copy(encoder)
-            with self.assertRaises(TypeError): copy.deepcopy(encoder)
-        encoder.close()
-        self.assertEqual(len(destroyed), 1)
-        with self.assertRaises(RuntimeError): encoder.encode(request)
-        with self.assertRaises(RuntimeError): encoder.supports_images()
-        with self.assertRaises(RuntimeError): encoder.encode_image(request)
-        orch.status = generated.RAW_PLUGIN_EXECUTION_PLUGIN_ERROR
-        with self.assertRaises(RuntimeError): thumbnail.GCodeThumbnailEncoder(orch, print_view, None)
-        gc.collect()
-        self.assertEqual(orch.group, "thumbnail_encoder_plugin")
-        self.assertEqual(len(destroyed), 2)
-
-    def test_thumbnail_context_borrows_inputs_and_transfers_one_session(self):
-        thumbnail = self.thumbnail
-
-        class Session(thumbnail.GCodeThumbnailEncoderSession):
-            def encode(self, _request):
-                return b"block"
-
-        payload = thumbnail.RunCtxGcodeThumbnail()
-        payload.print = ctypes.c_void_p(21)
-        common = self.generated.PluginRunContext()
-        common.step = self.generated.GCODE_THUMBNAIL
-        common.data = ctypes.addressof(payload)
-        context = thumbnail.GCodeThumbnailContext.from_gcode_thumbnail_run_context(
-            self.api, ctypes.addressof(common)
-        )
-        self.assertEqual(context.print().address, 21)
-        self.assertFalse(context.renderer().valid())
-        context.publish(Session())
-        with self.assertRaisesRegex(ValueError, "already owns"):
-            context.publish(Session())
-        table = ctypes.cast(
-            payload.instance.vtable,
-            ctypes.POINTER(thumbnail.RawGcodeThumbnailEncoderVTable),
-        )
-        table.contents.destroy(payload.instance.session)
+        api = types.SimpleNamespace(host=Host(), orchestrator=ctypes.c_void_p(1))
+        manager = self.orchestrator_views.OrchestratorView(api)
+        for identifier, diagnostic in (("", "provider"), ("JPG", "JPG"),
+                                       ("missing.encoder", "missing.encoder"), ("wrong.role", "wrong.role")):
+            with self.subTest(provider=identifier):
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    manager.gcode_thumbnail_supports_images(identifier)
+        self.assertEqual(looked_up, [b"", b"JPG", b"missing.encoder", b"wrong.role"])
+        for operation in (manager.gcode_thumbnail_supports_images,
+                          lambda identifier: manager.read_gcode(identifier, (), None, self.fail)):
+            with self.assertRaisesRegex(ValueError, "NUL"):
+                operation("wrong.role\0suffix")
+        self.assertEqual(looked_up, [b"", b"JPG", b"missing.encoder", b"wrong.role"])
 
     def test_thumbnail_wrappers_declare_minimal_contracts(self):
         header_attribute = "__slic3r_abi_headers__"
@@ -740,15 +472,15 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         )
         self.assertIn(
             "slic3r_gcode_thumbnail.h",
-            getattr(self.thumbnail.GCodeThumbnailEncoderView, header_attribute),
+            getattr(self.orchestrator_views.OrchestratorView.encode_gcode_thumbnail, header_attribute),
         )
         self.assertIn(
             "steps/slic3r_step_gcode_thumbnail.h",
-            getattr(self.thumbnail.GCodeThumbnailContext, header_attribute),
+            getattr(self.thumbnail_data.GCodeThumbnailPlugin, header_attribute),
         )
 
     def test_thumbnail_sdk_keeps_data_without_encoder_operations(self):
-        """Verify that only the test fixture exposes legacy encoder calls."""
+        """Keep renderer data and specific calls without exposing the legacy encoder instance."""
         self.assertTrue(hasattr(self.thumbnail_data, "GCodeThumbnailRendererView"))
         self.assertTrue(hasattr(self.thumbnail_data, "GCodeThumbnailEncodedImage"))
         self.assertFalse(hasattr(self.thumbnail_data, "GCodeThumbnailEncoder"))
@@ -853,80 +585,6 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         instance = self.generated.RawGcodeFirmwareInstance()
         with self.assertRaisesRegex(ValueError, "incomplete"):
             self.firmware.GCodeFirmwareView(self.api, ctypes.addressof(instance))
-
-    def test_thumbnail_bytes_and_error_survive_native_thread_state_detach(self):
-        fixture_path = native_fixture_path()
-        if fixture_path is None:
-            self.skipTest("python_gcode_firmware_native_fixture has not been built")
-
-        fixture = ctypes.CDLL(str(fixture_path))
-        fixture.python_gcode_thumbnail_native_probe_create.argtypes = [
-            ctypes.POINTER(self.thumbnail.RawGcodeThumbnailEncoderInstance),
-            ctypes.POINTER(self.generated.RawGcodeThumbnailRenderRequest),
-        ]
-        fixture.python_gcode_thumbnail_native_probe_create.restype = ctypes.c_void_p
-        fixture.python_gcode_thumbnail_native_probe_status.argtypes = [ctypes.c_void_p]
-        fixture.python_gcode_thumbnail_native_probe_status.restype = ctypes.c_int32
-        for name in ("copy_bytes", "copy_error"):
-            callback = getattr(fixture, f"python_gcode_thumbnail_native_probe_{name}")
-            callback.argtypes = [
-                ctypes.c_void_p,
-                ctypes.POINTER(ctypes.c_char),
-                ctypes.c_uint32,
-            ]
-            callback.restype = ctypes.c_uint32
-        fixture.python_gcode_thumbnail_native_probe_destroy.argtypes = [ctypes.c_void_p]
-        fixture.python_gcode_thumbnail_native_probe_destroy.restype = None
-
-        request = self.generated.RawGcodeThumbnailRenderRequest()
-        request.struct_size = ctypes.sizeof(request)
-        request.width = 4
-        request.height = 3
-        request.custom_scale = 1.0
-        thumbnail = self.thumbnail
-
-        for fails, expected_status, expected in (
-            (False, self.generated.RAW_GCODE_THUMBNAIL_STATUS_SUCCESS,
-             b"native\0thumbnail"),
-            (True, self.generated.RAW_GCODE_THUMBNAIL_STATUS_ERROR,
-             b"native thumbnail failure"),
-        ):
-            with self.subTest(fails=fails):
-                class Session(thumbnail.GCodeThumbnailEncoderSession):
-                    def encode(self, _request):
-                        if fails:
-                            raise RuntimeError("native thumbnail failure")
-                        return b"native\0thumbnail"
-
-                instance = thumbnail.make_gcode_thumbnail_encoder_instance(Session())
-                probe = None
-                try:
-                    probe = fixture.python_gcode_thumbnail_native_probe_create(
-                        ctypes.byref(instance), ctypes.byref(request)
-                    )
-                    self.assertTrue(probe)
-                    self.assertEqual(
-                        fixture.python_gcode_thumbnail_native_probe_status(probe),
-                        expected_status,
-                    )
-                    output = ctypes.create_string_buffer(128)
-                    copy = (
-                        fixture.python_gcode_thumbnail_native_probe_copy_error
-                        if fails
-                        else fixture.python_gcode_thumbnail_native_probe_copy_bytes
-                    )
-                    length = copy(probe, output, len(output))
-                    self.assertEqual(length, len(expected))
-                    self.assertEqual(output.raw[:length], expected)
-                finally:
-                    if probe:
-                        fixture.python_gcode_thumbnail_native_probe_destroy(probe)
-                    table = ctypes.cast(
-                        instance.vtable,
-                        ctypes.POINTER(thumbnail.RawGcodeThumbnailEncoderVTable),
-                    )
-                    table.contents.destroy(instance.session)
-
 
 if __name__ == "__main__":
     unittest.main()

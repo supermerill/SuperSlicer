@@ -77,15 +77,10 @@ PYTHON_EXCLUDED_HEADERS = {
     "slic3r_step_gcode_thumbnail.h", "slic3r_step_gcode_firmware.h",
 }
 
-# Services with no dedicated Python client remain hidden.
-PYTHON_EXCLUDED_FUNCTIONS = {
-    "orchestrator_encode_gcode_thumbnail", "orchestrator_gcode_thumbnail_supports_images",
-}
 PYTHON_EXCLUDED_SERVICE_CALLBACKS = {
     "gcode_thumbnail_encoder_destroy_fn", "gcode_thumbnail_encode_fn", "gcode_thumbnail_encode_image_fn",
     "gcode_firmware_destroy_fn",
     "wipe_tower_edit_fn", "wipe_tower_collect_fn", "wipe_tower_generate_fn", "wipe_tower_report_request_fn",
-    "orchestrator_emit_gcode_thumbnail_fn",
 }
 PYTHON_EXCLUDED_SERVICE_STRUCTS = {
     "raw_gcode_thumbnail_encoder_vtable", "raw_gcode_thumbnail_encoder_instance",
@@ -733,8 +728,6 @@ def generate() -> str:
     )
 
     for function in functions:
-        if function.c_name in PYTHON_EXCLUDED_FUNCTIONS:
-            continue
         return_expr = ctype_expr(function.return_type, class_names, callback_names, for_return=True)
         arg_exprs = [ctype_expr(arg, class_names, callback_names) for arg in function.args]
         lines.append(f'    ("{function.c_name}", {return_expr}, [{", ".join(arg_exprs)}]),')
@@ -856,8 +849,7 @@ def generate_abi_catalog() -> str:
             if callback.c_name not in PYTHON_EXCLUDED_SERVICE_CALLBACKS:
                 add_symbol(symbols, callback_name(callback.c_name), name)
         for function in parse_functions(text):
-            if function.c_name not in PYTHON_EXCLUDED_FUNCTIONS:
-                add_symbol(functions, function.c_name, name)
+            add_symbol(functions, function.c_name, name)
 
     catalog = {
         "format_version": 1,

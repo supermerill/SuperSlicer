@@ -39,6 +39,10 @@
    by that session until a subsequent call or cleanup, not by the worker thread.
    The Reader borrows a fresh record for each read or probe and retains no
    callback state between invocations.
+   A thumbnail session holds its encoded block or image until the host
+   makes a copy and destroys the session. Image encoding is optional.
+   Each service retains the SDK API once, regardless of how many
+   sessions it opens.
    Each callback attaches
    its thread to Python without holding a provider or registry mutex.
    send_python_log() uses orchestrator_send_log() after resolving application
@@ -63,7 +67,7 @@
      pattern_prepare_bridge / pattern_generate_bridge / pattern_finish_bridge / recipe_modify_bridge
        PyObject_CallMethod (lend each record and keep state under the interpreter lock)
        infill_callback_status (copy the Boolean result or report an adapter failure)
-     seam / bridge / firmware create and destroy callbacks
+     seam / bridge / firmware / thumbnail create and destroy callbacks
        create_service_session / destroy_service_session (transfer or drop one owned reference under the GIL)
      seam_priority_bridge / seam_place_bridge
        PyObject_CallMethod (lend loop inputs and copy priority or position)
@@ -72,7 +76,9 @@
      firmware text callbacks
        firmware_text (lend the ordered item and keep the encoded answer in the session)
      reader_read / reader_probe
-       reader_operation (lend the operation-specific inputs to Python) */
+       reader_operation (lend the operation-specific inputs to Python)
+     thumbnail_encode / thumbnail_encode_image
+       thumbnail_result (lend the render request and retain the returned bytes) */
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -128,6 +134,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_bridge_detector.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_firmware.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_seam_placer.h"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 
@@ -835,6 +842,13 @@ public:
             set_module_hooks(plugin);
         if (m_infill_api != nullptr && m_step == INFILL_PATTERN)
             set_pattern_hooks(plugin);
+        if (m_service_api != nullptr && m_step == GCODE_THUMBNAIL) {
+            const long mask = read_hook_mask(plugin, "_slic3r_thumbnail_hooks", "thumbnail");
+            if (mask != 0 && mask != 1)
+                throw std::invalid_argument("Python thumbnail hook mask must be 0 or 1.");
+            if (mask == 1)
+                m_thumbnail.operations.encode_image = &PythonPlugin::thumbnail_encode_image;
+        }
         for (const std::string &dependency : m_dependencies)
             m_dependency_ptrs.push_back(dependency.c_str());
         for (const PythonUsedConfigKey &key : m_used_config_keys) {
@@ -901,6 +915,7 @@ private:
         case BRIDGE_DETECTOR: return has_python_base(plugin, "steps.bridge_detector", "BridgeDetectorPlugin");
         case GCODE_FIRMWARE: return has_python_base(plugin, "steps.gcode_firmware", "GCodeFirmwarePlugin");
         case GCODE_READER: return has_python_base(plugin, "steps.gcode_reader", "GCodeReaderPlugin");
+        case GCODE_THUMBNAIL: return has_python_base(plugin, "steps.gcode_thumbnail", "GCodeThumbnailPlugin");
         default: return false;
         }
     }
@@ -932,6 +947,8 @@ private:
             return &plugin.m_firmware.header;
         if (plugin.m_step == GCODE_READER && name == SLIC3R_GCODE_READER_INTERFACE_ID)
             return &plugin.m_reader.header;
+        if (plugin.m_step == GCODE_THUMBNAIL && name == SLIC3R_GCODE_THUMBNAIL_INTERFACE_ID)
+            return &plugin.m_thumbnail.header;
         return nullptr;
     }
 
@@ -1236,6 +1253,76 @@ private:
     // Probe the bounded prefix and publish only a confidence through the borrowed callback.
     static int32_t reader_probe(void *ctx, const plugin_call_context *call, const run_ctx_gcode_reader *input) noexcept
     { return reader_operation(ctx, call, input, true); }
+
+    // Transfer one encoder state, borrowing the Print and renderer through destruction.
+    static void *thumbnail_create(void *ctx, const plugin_call_context *call, const print_handle *print,
+                                  const raw_gcode_thumbnail_renderer *renderer) noexcept
+    {
+        return create_service_session(ctx, call, "Could not allocate a Python thumbnail session.",
+            "_slic3r_thumbnail_create", "OKKK",
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(print)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(renderer)));
+    }
+
+    // Copy status and image metadata and lend session-owned bytes until the next operation or destruction.
+    template<class Result>
+    static void thumbnail_result(const plugin_call_context *call, void *state,
+        const raw_gcode_thumbnail_render_request *request, Result *out) noexcept
+    {
+        constexpr bool image = std::is_same_v<Result, raw_gcode_thumbnail_encoded_image_result>;
+        ServiceSession &owner = *static_cast<ServiceSession *>(state);
+        const PythonPlugin &plugin = owner.provider;
+        PipelineGil gil;
+        Py_CLEAR(owner.buffer);
+        out->status = RAW_GCODE_THUMBNAIL_STATUS_ERROR;
+        out->bytes = nullptr;
+        out->bytes_size = 0;
+        out->error_message = nullptr;
+        if constexpr (image) {
+            out->format = RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_UNSET;
+            out->width = 0;
+            out->height = 0;
+        }
+        PyObject *result = PyObject_CallMethod(plugin.m_plugin, "_slic3r_thumbnail_encode", "OKOKO",
+            plugin.m_service_api, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(call)), owner.state,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(request)), image ? Py_True : Py_False);
+        int status = RAW_GCODE_THUMBNAIL_STATUS_ERROR, format = 0;
+        unsigned int width = 0, height = 0;
+        PyObject *buffer = nullptr;
+        if (result != nullptr && PyArg_ParseTuple(result, "iiIIO!", &status, &format, &width, &height, &PyBytes_Type, &buffer)) {
+            owner.buffer = buffer;
+            Py_INCREF(owner.buffer);
+            out->status = static_cast<raw_gcode_thumbnail_status>(status);
+            if (out->status == RAW_GCODE_THUMBNAIL_STATUS_SUCCESS) {
+                out->bytes = reinterpret_cast<const uint8_t *>(PyBytes_AS_STRING(buffer));
+                out->bytes_size = static_cast<uint64_t>(PyBytes_GET_SIZE(buffer));
+                if constexpr (image) {
+                    out->format = static_cast<raw_gcode_thumbnail_encoded_format>(format);
+                    out->width = width;
+                    out->height = height;
+                }
+            } else if (out->status == RAW_GCODE_THUMBNAIL_STATUS_ERROR && PyBytes_GET_SIZE(buffer) != 0) {
+                out->error_message = PyBytes_AS_STRING(buffer);
+            }
+        } else {
+            plugin.report_pipeline_error(call);
+        }
+        Py_XDECREF(result);
+    }
+
+    // Encode a comment block, preserving embedded NUL bytes.
+    static void thumbnail_encode(const plugin_call_context *call, void *state,
+        const raw_gcode_thumbnail_render_request *request, raw_gcode_thumbnail_encode_result *out) noexcept
+    { thumbnail_result(call, state, request, out); }
+
+    // Encode one compressed image with the dimensions requested by the host.
+    static void thumbnail_encode_image(const plugin_call_context *call, void *state,
+        const raw_gcode_thumbnail_render_request *request, raw_gcode_thumbnail_encoded_image_result *out) noexcept
+    { thumbnail_result(call, state, request, out); }
+
+    // Invoke cleanup even on error, and drop the session and its last buffer.
+    static void thumbnail_destroy(const plugin_call_context *call, void *state) noexcept
+    { destroy_service_session(call, state, "_slic3r_thumbnail_destroy", "OKO"); }
 
     void report_pipeline_error(const plugin_call_context *call) const noexcept
     {
@@ -1687,6 +1774,11 @@ private:
         {sizeof(raw_gcode_reader_interface), SLIC3R_PLUGIN_API_STEP_GCODE_READER_MAJOR,
          SLIC3R_PLUGIN_API_STEP_GCODE_READER_MINOR, this},
         &PythonPlugin::reader_read, &PythonPlugin::reader_probe
+    };
+    raw_gcode_thumbnail_interface m_thumbnail = {
+        {sizeof(raw_gcode_thumbnail_interface), SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL_MAJOR,
+         SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL_MINOR, this}, &PythonPlugin::thumbnail_create,
+        {sizeof(raw_gcode_thumbnail_encoder_vtable), &PythonPlugin::thumbnail_destroy, &PythonPlugin::thumbnail_encode, nullptr}
     };
 };
 
