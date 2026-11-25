@@ -372,8 +372,9 @@ bool run_generator_for_island(Orchestrator &orchestrator, Plugin &plugin, Print 
 void run_pipeline_perimeters(Orchestrator &host, Print &print, Plugin &plugin,
                              const raw_pipeline_interface &table, size_t count,
                              const std::vector<PerimeterModuleExecution> &modules, std::atomic_bool &first_error);
-// Run a borrowed generator body in this island's scope and publish fill areas on success.
-// Report failures on the generator's execution and return zero without crossing the C ABI.
+// Run a borrowed generator body only during pipeline run, then publish fill areas on success.
+// Refuse other phases without touching the island; report failures on the generator's
+// execution and return zero without crossing the C ABI.
 int32_t run_pipeline_island(const run_ctx_generate_perimeter *record, const plugin_call_context *call,
                             void *user, perimeter_generate_island_fn generate) noexcept;
 
@@ -1372,7 +1373,8 @@ int32_t run_pipeline_island(const run_ctx_generate_perimeter *record, const plug
                             void *user, perimeter_generate_island_fn generate) noexcept
 {
     const PluginExecution *owner = PluginExecution::from_handle(call);
-    if (record == nullptr || record->host_context == nullptr || owner == nullptr || generate == nullptr)
+    if (record == nullptr || record->host_context == nullptr || owner == nullptr ||
+        !owner->pipeline_running() || generate == nullptr)
         return 0;
     PerimeterRunContext &run = *static_cast<PerimeterRunContext *>(record->host_context);
     const PluginExecution &execution = *owner;

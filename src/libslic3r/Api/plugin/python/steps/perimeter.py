@@ -360,6 +360,7 @@ class PerimeterIsland:
         role: int,
         extrusion,
     ) -> bool:
+        """Transfer extrusion to a group in the active island, or return False if refused."""
         if not self.payload.set_region_island_extrusion:
             return False
         return bool(self.payload.set_region_island_extrusion(
@@ -378,7 +379,7 @@ class PerimeterIsland:
             bool | int,
         ],
     ) -> int:
-        """Generate a region group and contain failures until the native traversal returns."""
+        """Generate one region group with local state; repeat for other groups in this island."""
         region_addresses = [_region_handle(region) for region in regions]
         region_array = None
         if region_addresses:
@@ -420,9 +421,9 @@ class PerimeterIsland:
             None,
             c_callback,
         ))
+        call.throw_if_cancelled()
         if deferred is not None:
             _raise_exception_snapshot(deferred)
-        call.throw_if_cancelled()
         return status
 
 
@@ -467,7 +468,7 @@ class PerimeterBatch:
         return self._batch.count
 
     def run_island(self, index: int, body: Callable[[PluginCall, PerimeterIsland], None]) -> None:
-        """Enter once per island during run, on its execution thread or a bound task."""
+        """Enter one island during run and borrow its view until the body returns."""
         if not 0 <= index < self.island_count():
             raise IndexError(index)
         self._call.throw_if_cancelled()

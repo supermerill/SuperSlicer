@@ -251,6 +251,9 @@ void check_python_admission_probes(Orchestrator &host)
     const std::map<std::string, const char *> refused{
         {"python.test.perimeter_payload.missing.island", perimeter},
         {"python.test.perimeter_payload.missing.node", perimeter},
+        {"python.test.perimeter_payload.missing.phase", perimeter},
+        {"python.test.perimeter_payload.missing.diagnosed", perimeter},
+        {"python.test.perimeter_payload.missing.groups", perimeter},
     };
     for (const auto &[id, reason] : refused) {
         CAPTURE(id);

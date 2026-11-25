@@ -1,6 +1,7 @@
 #include <catch2/catch.hpp>
 
 #include "perimeter_test_helpers.hpp"
+#include "plugin_test_helpers.hpp"
 
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionProperty.hpp"
@@ -140,6 +141,60 @@ std::vector<PerimeterRegionIslandCapture> run_half_override(const char *generato
 }
 
 } // namespace
+
+#ifdef SLIC3R_TEST_PYTHON_PLUGINS
+// Verify phase refusal and that a stopped callback cannot replace the first cause.
+TEST_CASE("Packaged Python perimeter refuses out of phase islands and retains its diagnostic",
+          "[plugins][perimeter][python]")
+{
+    REQUIRE(Slic3r::Test::Plugins::python_plugin_test_runtime_available());
+    const bool diagnosed = GENERATE(false, true);
+    const char *id = diagnosed ? "python.test.perimeter_payload.declared.diagnosed" :
+                                 "python.test.perimeter_payload.declared.phase";
+    const ExPolygons areas{rectangle_expolygon(-8., -6., 8., 6.)};
+    const auto capture = run_perimeter_cancellation_case(perimeter_config({}), {id}, 0, &areas);
+    CHECK(capture.runtime_error == diagnosed);
+    CHECK_FALSE(capture.host_cancelled);
+    CHECK_FALSE(capture.plugin_cancelled);
+    CHECK(capture.perimeter_output_count == 0);
+    CHECK(capture.infill_area_count == 0);
+    CHECK(capture.infill_free_area_count == 0);
+    std::vector<std::string> warnings;
+    for (const auto &message : capture.warning_messages)
+        if (message.plugin_id == id)
+            warnings.push_back(message.message);
+    if (diagnosed) {
+        CHECK(warnings.empty());
+        REQUIRE(capture.error_messages.size() == 1);
+        CHECK(capture.error_messages.front().plugin_id == id);
+        CHECK(capture.error_messages.front().message == "primary perimeter diagnostic");
+    } else {
+        CHECK((warnings == std::vector<std::string>{"perimeter refusal: setup", "perimeter refusal: finalize"}));
+        CHECK(capture.error_messages.empty());
+    }
+}
+
+// Drive another packaged Python generator through two region groups on one island.
+TEST_CASE("Packaged Python perimeter transfers independent region groups",
+          "[plugins][perimeter][perimeter-region-groups][python]")
+{
+    REQUIRE(Slic3r::Test::Plugins::python_plugin_test_runtime_available());
+    const auto config = perimeter_config({{"nozzle_diameter", "0.4,0.6"}});
+    const auto captures = run_half_override("python.test.perimeter_payload.declared.groups", config,
+                                           {{"perimeter_extruder", "2"}});
+    const auto groups = group_summaries(captures);
+    REQUIRE(groups.size() == 2);
+    CHECK(groups[0].region_count == 1);
+    CHECK(groups[1].region_count == 1);
+    CHECK(groups[0].extruder_id != groups[1].extruder_id);
+    const auto leaves = printed_leaves(captures);
+    REQUIRE(leaves.size() == 2);
+    CHECK(leaves[0].points.size() == 2);
+    CHECK(leaves[1].points.size() == 2);
+    CHECK(leaves[0].mm3_per_mm > 0);
+    CHECK(leaves[1].mm3_per_mm > 0);
+}
+#endif
 
 TEST_CASE("Perimeter generators give each region group its own settings",
           "[plugins][perimeter][perimeter-region-groups]")

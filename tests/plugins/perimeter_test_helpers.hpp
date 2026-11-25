@@ -98,6 +98,7 @@ struct PerimeterCancellationCapture
     std::vector<std::array<size_t, 3>> island_output_counts;
     std::string runtime_error_message;
     std::vector<Error> error_messages;
+    std::vector<Error> warning_messages;
 };
 
 struct VerticalSplitCounts

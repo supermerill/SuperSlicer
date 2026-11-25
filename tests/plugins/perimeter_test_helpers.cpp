@@ -720,6 +720,8 @@ PerimeterCancellationCapture run_perimeter_cancellation_case(
     for (const Orchestrator::PluginMessage &message : orchestrator.consume_plugin_messages())
         if (message.level == Orchestrator::PluginMessageLevel::Error)
             capture.error_messages.push_back({message.message, message.plugin_id, message.step});
+        else if (message.level == Orchestrator::PluginMessageLevel::Warning)
+            capture.warning_messages.push_back({message.message, message.plugin_id, message.step});
     orchestrator.reset_plugin_cancel();
 
     for (const LayerSliceIsland &island : layer.islands()) {
