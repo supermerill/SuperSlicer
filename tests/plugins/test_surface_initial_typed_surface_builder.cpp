@@ -401,7 +401,7 @@ private:
 
 } // namespace
 
-// Check the same ordered native passes with either the native or legacy Python builder.
+// Check the same ordered passes with either the native or Python pipeline builder.
 TEST_CASE("Surface generation cleans groups before completion and bound append refuses after stop",
           "[plugins][surface-generation]")
 {
@@ -469,7 +469,8 @@ TEST_CASE("Surface generation cleans groups before completion and bound append r
     }
     Plugin *builder = host.get_plugin(selected);
     REQUIRE(builder != nullptr);
-    CHECK(builder->has_legacy_lifecycle() == python);
+    CHECK_FALSE(builder->has_legacy_lifecycle());
+    REQUIRE(builder->pipeline_interface() != nullptr);
     const uint64_t builder_runs = builder->get_run_count();
     plan.emplace_back(probe.id);
     prepared.print.pipeline_progress().initialize({{STEP_SURFACE_GENERATION, plan}});
@@ -496,7 +497,7 @@ TEST_CASE("Surface generation cleans groups before completion and bound append r
     host.consume_plugin_messages();
     Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, host, prepared.print);
     prepared.print.set_status_silent();
-    CHECK(builder->get_run_count() == builder_runs + (python ? 2 : 1));
+    CHECK(builder->get_run_count() == builder_runs + 1);
     for (size_t i = 0; i < runs.size(); ++i) {
         CHECK(runs[i].first->get_run_count() == runs[i].second + (i == 0 && python ? 0 : 1));
         if (prefixes[i] == nullptr || (i == 0 && python))

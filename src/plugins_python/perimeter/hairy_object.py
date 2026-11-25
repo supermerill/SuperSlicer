@@ -21,8 +21,6 @@ from dataclasses import dataclass
 
 from slic3r_api import (
     EPropertyAttributes,
-    PluginCancelled,
-    PluginBase,
     RAW_CO_FLOAT,
     RAW_CO_INT,
     RAW_CO_VECTOR_FLOAT,
@@ -43,10 +41,11 @@ from slic3r_api import (
     make_point,
     norm,
     scale_i,
-    throw_if_cancelled,
     unscaled,
     used_config_key,
 )
+from slic3r_pipeline import Execution, PluginCall, PluginPipeline, Session
+from steps.post_perimeter import PostPerimeterBatch
 
 
 PLUGIN_ID = "python.perimeter.post_process.hairy_object"
@@ -150,9 +149,10 @@ def _sample_hairs_on_polyline(
     settings: HairSettings,
     sampling: LayerSampling,
     ccw: bool,
-    run_ctx_address: int,
+    call: PluginCall,
 ):
-    throw_if_cancelled(run_ctx_address)
+    """Sample distinct outward strokes on a clipped contour, observing cancellation."""
+    call.throw_if_cancelled()
     points = polyline.points()
     if len(points) < 2:
         return []
@@ -161,7 +161,7 @@ def _sample_hairs_on_polyline(
     next_distance = sampling.start_offset_scaled
     for idx in range(1, len(points)):
         if idx % 64 == 0:
-            throw_if_cancelled(run_ctx_address)
+            call.throw_if_cancelled()
         a = points[idx - 1]
         b = points[idx]
         dx = float(b.x - a.x)
@@ -172,7 +172,7 @@ def _sample_hairs_on_polyline(
 
         while next_distance <= segment_length:
             if len(hairs) % 64 == 0:
-                throw_if_cancelled(run_ctx_address)
+                call.throw_if_cancelled()
             start = _point_lerp(a, b, next_distance / segment_length)
             end = _normal_endpoint(island_area, start, dx, dy, settings.length_scaled, ccw)
             if end is not None and not _points_equal(start, end):
@@ -261,8 +261,9 @@ def _contour_piece_collection(api, storage: int, contour, paint_expolygons):
         line.free_from_storage()
 
 
-def _build_hair_group(api, storage: int, hairs, settings: HairSettings, run_ctx_address: int):
-    throw_if_cancelled(run_ctx_address)
+def _build_hair_group(api, storage: int, hairs, settings: HairSettings, call: PluginCall):
+    """Allocate the stroke group in borrowed storage and stop on host request."""
+    call.throw_if_cancelled()
     group = StoredExtrusionEntity(api, storage)
     group.set_flags(RAW_EXTRUSION_FLAG_SORTABLE)
 
@@ -275,7 +276,7 @@ def _build_hair_group(api, storage: int, hairs, settings: HairSettings, run_ctx_
 
     for hair_idx, (start, end) in enumerate(hairs):
         if hair_idx % 64 == 0:
-            throw_if_cancelled(run_ctx_address)
+            call.throw_if_cancelled()
         hair = StoredExtrusionEntity(api, storage, [start, end])
         hair.set_flags(0)
         hair_attributes = hair.property(EPropertyAttributes)
@@ -306,7 +307,7 @@ def _make_root_append_only(api, storage: int, root) -> None:
         root.disable_sort()
 
 
-class HairyObjectPlugin(PluginBase):
+class HairyObjectPlugin(PluginPipeline[PostPerimeterBatch, Session]):
     def __init__(self, api):
         super().__init__(
             PLUGIN_ID,
@@ -378,27 +379,28 @@ class HairyObjectPlugin(PluginBase):
             priority=50,
         )
 
-    def run(self, run_ctx_address: int) -> None:
-        throw_if_cancelled(run_ctx_address)
-        ctx = self.api.post_perimeter_context(run_ctx_address)
-        if ctx is None:
-            return
+    def pipeline_setup(self, execution: Execution[PostPerimeterBatch]) -> Session:
+        """Create a session with no state retained between hooks."""
+        return Session()
 
-        try:
-            self._run(ctx, run_ctx_address)
-        except PluginCancelled:
-            raise
-        except Exception as exc:
-            ctx.report_error(f"HairyObject failed: {exc}")
+    def pipeline_run(self, execution: Execution[PostPerimeterBatch], session: Session) -> None:
+        """Apply painted strokes in object order while the host binds each task."""
+        batch: PostPerimeterBatch = execution.payload
 
-    def _run(self, ctx, run_ctx_address: int) -> None:
-        throw_if_cancelled(run_ctx_address)
-        storage = ctx.plugin_storage()
+        def one_object(call, index, scratch):
+            """Write one borrowed object's paths before the task scratch expires."""
+            self._run(batch.object_at(index), call, scratch)
+
+        execution.call.serial_for(0, batch.object_count(), one_object)
+
+    def _run(self, ctx, call: PluginCall, storage: int) -> None:
+        """Project paint and add strokes to matching islands on this object only."""
+        call.throw_if_cancelled()
         obj = ctx.post_perimeter_object()
         painted_by_layer = ctx.project_painting_to_polygons(PAINT_KEY, RAW_FACET_PAINTING_ENFORCER)
         try:
             for layer_idx, layer in enumerate(obj.layers()):
-                throw_if_cancelled(run_ctx_address)
+                call.throw_if_cancelled()
                 if layer_idx >= len(painted_by_layer) or painted_by_layer[layer_idx].empty():
                     continue
 
@@ -408,9 +410,9 @@ class HairyObjectPlugin(PluginBase):
                 try:
                     for island_idx, island in enumerate(layer.islands()):
                         if island_idx % 64 == 0:
-                            throw_if_cancelled(run_ctx_address)
+                            call.throw_if_cancelled()
                         self._process_island(
-                            ctx, storage, layer_idx, layer, island, paint_expolygons, run_ctx_address
+                            ctx, storage, layer_idx, layer, island, paint_expolygons, call
                         )
                 finally:
                     paint_expolygons.free_from_storage()
@@ -419,9 +421,10 @@ class HairyObjectPlugin(PluginBase):
                 polygons.free_from_storage()
 
     def _process_island(
-        self, ctx, storage: int, layer_idx: int, layer, island, paint_expolygons, run_ctx_address: int
+        self, ctx, storage: int, layer_idx: int, layer, island, paint_expolygons, call: PluginCall
     ) -> None:
-        throw_if_cancelled(run_ctx_address)
+        """Append strokes to the first writable perimeter bucket that can receive them."""
+        call.throw_if_cancelled()
         regions = list(island.regions())
         if not regions:
             return
@@ -446,10 +449,10 @@ class HairyObjectPlugin(PluginBase):
             island_area = island.slice()
             for piece_idx, piece in enumerate(clipped):
                 if piece_idx % 64 == 0:
-                    throw_if_cancelled(run_ctx_address)
+                    call.throw_if_cancelled()
                 hairs.extend(
                     _sample_hairs_on_polyline(
-                        island_area, piece, settings, sampling, ccw, run_ctx_address
+                        island_area, piece, settings, sampling, ccw, call
                     )
                 )
             if not hairs:
@@ -458,7 +461,7 @@ class HairyObjectPlugin(PluginBase):
             root = None
             for region_island_idx, region_island in enumerate(island.region_islands()):
                 if region_island_idx % 64 == 0:
-                    throw_if_cancelled(run_ctx_address)
+                    call.throw_if_cancelled()
                 root = ctx.post_perimeter_mutable_extrusion(
                     region_island, RAW_EXTRUSION_ROLE_PERIMETER
                 )
@@ -467,7 +470,7 @@ class HairyObjectPlugin(PluginBase):
             if root is None:
                 return
 
-            group = _build_hair_group(self.api, storage, hairs, settings, run_ctx_address)
+            group = _build_hair_group(self.api, storage, hairs, settings, call)
             try:
                 _make_root_append_only(self.api, storage, root)
                 root.add_child_move(group)

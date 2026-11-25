@@ -22,8 +22,6 @@ from dataclasses import dataclass
 from slic3r_api import (
     CPoint,
     GuiRule,
-    PluginCancelled,
-    PluginBase,
     RAW_CO_BOOL,
     RAW_CO_FLOAT_OR_PERCENT,
     RAW_CONFIG_OPTION_MODE_ADV_EXP,
@@ -40,10 +38,11 @@ from slic3r_api import (
     make_point,
     round_coord,
     scale_i,
-    throw_if_cancelled,
     unscaled,
     used_config_key,
 )
+from slic3r_pipeline import Execution, PluginCall, PluginPipeline, Session
+from steps.post_slicing import PostSlicingBatch
 
 
 POLYHOLES_KEY = "hole_to_polyhole"
@@ -99,9 +98,10 @@ def _create_polyholes(
     radius_scaled: float,
     nozzle_diameter_scaled: int,
     twist: bool,
-    run_ctx_address: int,
+    call: PluginCall,
 ) -> list[StoredPolygon]:
-    throw_if_cancelled(run_ctx_address)
+    """Allocate replacements in the supplied scratch storage, checking for a host stop."""
+    call.throw_if_cancelled()
     if nozzle_diameter_scaled <= 0:
         nozzle_diameter_scaled = 1
     radius_mm = unscaled(radius_scaled)
@@ -113,12 +113,12 @@ def _create_polyholes(
 
     polygons = [api.new_polygon(storage) for _ in range(polyhole_count)]
     for poly_idx in range(polyhole_count):
-        throw_if_cancelled(run_ctx_address)
+        call.throw_if_cancelled()
         polygon_idx = poly_idx // 2 if poly_idx % 2 == 0 else (polyhole_count + 1) // 2 + poly_idx // 2
         polygon = polygons[polygon_idx]
         for edge_idx in range(edge_count):
             if edge_idx % 64 == 0:
-                throw_if_cancelled(run_ctx_address)
+                call.throw_if_cancelled()
             angle_rad = rotation_rad * poly_idx + 2.0 * math.pi * edge_idx / edge_count
             x_scaled = round_coord(float(center_scaled.x) + new_radius_scaled * math.cos(angle_rad))
             y_scaled = round_coord(float(center_scaled.y) + new_radius_scaled * math.sin(angle_rad))
@@ -137,7 +137,7 @@ def _replace_matching_hole(
     return False
 
 
-class PythonPolyholesHighLevelPlugin(PluginBase):
+class PythonPolyholesHighLevelPlugin(PluginPipeline[PostSlicingBatch, Session]):
     def __init__(self, api):
         """Retain the borrowed application API and copy a group description for registration after this object."""
         super().__init__(
@@ -248,31 +248,32 @@ class PythonPolyholesHighLevelPlugin(PluginBase):
         GuiRule.activate(POLYHOLES_THRESHOLD_KEY).when_true(POLYHOLES_KEY).add_to(self.api)
         GuiRule.activate(POLYHOLES_TWISTED_KEY).when_true(POLYHOLES_KEY).add_to(self.api)
 
-    def run(self, run_ctx_address: int) -> None:
-        throw_if_cancelled(run_ctx_address)
-        ctx = self.api.post_slicing_context(run_ctx_address)
-        if ctx is None:
-            return
+    def pipeline_setup(self, execution: Execution[PostSlicingBatch]) -> Session:
+        """Create an empty session; the step supplies the objects for this run."""
+        return Session()
 
-        try:
-            self._run_polyholes(ctx, run_ctx_address)
-        except PluginCancelled:
-            raise
-        except Exception as exc:
-            ctx.report_error(f"Python Polyholes high level failed: {exc}")
+    def pipeline_run(self, execution: Execution[PostSlicingBatch], session: Session) -> None:
+        """Edit assigned objects in order using their bound callbacks and temporary storage."""
+        batch: PostSlicingBatch = execution.payload
 
-    def _run_polyholes(self, ctx, run_ctx_address: int) -> None:
-        """Replace suitable slice holes and rebuild changed layers; release temporary handles individually without clearing shared storage."""
-        throw_if_cancelled(run_ctx_address)
+        def one_object(call, index, scratch):
+            """Process one borrowed object before the host releases scratch."""
+            self._run_polyholes(batch.object_at(index), call, scratch)
+
+        execution.call.serial_for(0, batch.object_count(), one_object)
+
+    def _run_polyholes(self, ctx, call: PluginCall, storage: int) -> None:
+        """Replace suitable holes and rebuild edited layers inside the bound object task."""
+        call.throw_if_cancelled()
         obj = ctx.post_slicing_object()
         layer_count = obj.layer_count()
         layer_holes: list[list[HoleData]] = [[] for _ in range(layer_count)]
 
         for layer_idx, layer in enumerate(obj.layers()):
-            throw_if_cancelled(run_ctx_address)
+            call.throw_if_cancelled()
             for region_idx, layer_region in enumerate(layer.regions()):
                 if region_idx % 64 == 0:
-                    throw_if_cancelled(run_ctx_address)
+                    call.throw_if_cancelled()
                 region_config = layer_region.print_region().config()
                 if not region_config.bool(POLYHOLES_KEY):
                     continue
@@ -283,10 +284,10 @@ class PythonPolyholesHighLevelPlugin(PluginBase):
 
                 for expolygon_idx, expolygon in enumerate(layer_region.slices()):
                     if expolygon_idx % 64 == 0:
-                        throw_if_cancelled(run_ctx_address)
+                        call.throw_if_cancelled()
                     for hole_idx, hole in enumerate(expolygon.holes()):
                         if hole_idx % 64 == 0:
-                            throw_if_cancelled(run_ctx_address)
+                            call.throw_if_cancelled()
                         points_scaled = hole.points()
                         if len(points_scaled) <= 8:
                             continue
@@ -299,7 +300,7 @@ class PythonPolyholesHighLevelPlugin(PluginBase):
                         radius_sum_scaled = 0.0
                         for point_idx, point in enumerate(points_scaled):
                             if point_idx % 64 == 0:
-                                throw_if_cancelled(run_ctx_address)
+                                call.throw_if_cancelled()
                             distance_scaled = _point_distance_scaled(point, center_scaled)
                             min_radius_scaled = min(min_radius_scaled, distance_scaled)
                             max_radius_scaled = max(max_radius_scaled, distance_scaled)
@@ -310,7 +311,7 @@ class PythonPolyholesHighLevelPlugin(PluginBase):
                         previous = points_scaled[-1]
                         for point_idx, point in enumerate(points_scaled):
                             if point_idx % 64 == 0:
-                                throw_if_cancelled(run_ctx_address)
+                                call.throw_if_cancelled()
                             midline_scaled = _point_mid_scaled(previous, point)
                             distance_scaled = _point_distance_scaled(center_scaled, midline_scaled)
                             min_line_radius_scaled = min(min_line_radius_scaled, distance_scaled)
@@ -330,33 +331,33 @@ class PythonPolyholesHighLevelPlugin(PluginBase):
                                 points_scaled=points_scaled,
                                 layer_region_idx=region_idx,
                             ))
-            ctx.report_progress((layer_idx + 1) / max(1, layer_count), "Python Polyholes high level: searching holes")
+            call.report_progress((layer_idx + 1) / max(1, layer_count), "Python Polyholes high level: searching holes")
 
-        through_holes = self._group_holes(obj, layer_holes, run_ctx_address)
+        through_holes = self._group_holes(obj, layer_holes, call)
         print_config = ctx.post_slicing_print().config()
 
         prepared_replacements: list[tuple[ThroughHole, list[StoredPolygon]]] = []
         for through_hole in through_holes:
-            throw_if_cancelled(run_ctx_address)
+            call.throw_if_cancelled()
             nozzle_diameter_scaled = scale_i(print_config.float(
                 "nozzle_diameter",
                 max(0, through_hole.hole_data.extruder_id),
             ))
             replacements = _create_polyholes(
                 self.api,
-                ctx.plugin_storage(),
+                storage,
                 through_hole.hole_data.center_scaled,
                 through_hole.hole_data.max_radius_scaled,
                 nozzle_diameter_scaled,
                 through_hole.hole_data.twist,
-                run_ctx_address,
+                call,
             )
             prepared_replacements.append((through_hole, replacements))
 
         # Raw slices and their derived layer caches form one consistency commit.
         # Once mutation starts, every touched layer is recomputed before the next
         # cancellation check so callers cannot observe stale slice-island caches.
-        throw_if_cancelled(run_ctx_address)
+        call.throw_if_cancelled()
         modified_layers: set[int] = set()
         for hole_idx, (through_hole, replacements) in enumerate(prepared_replacements):
             for layer_hole in through_hole.layers:
@@ -370,7 +371,7 @@ class PythonPolyholesHighLevelPlugin(PluginBase):
                         modified += 1
                 if modified:
                     modified_layers.add(layer_hole.layer_idx)
-            ctx.report_progress(
+            call.report_progress(
                 (hole_idx + 1) / max(1, len(through_holes)),
                 "Python Polyholes high level: converting holes",
             )
@@ -382,27 +383,28 @@ class PythonPolyholesHighLevelPlugin(PluginBase):
             for polygon in replacements:
                 polygon.free_from_storage()
 
-        throw_if_cancelled(run_ctx_address)
+        call.throw_if_cancelled()
 
     def _group_holes(
-        self, obj, layer_holes: list[list[HoleData]], run_ctx_address: int
+        self, obj, layer_holes: list[list[HoleData]], call: PluginCall
     ) -> list[ThroughHole]:
-        throw_if_cancelled(run_ctx_address)
+        """Group compatible holes of consecutive layers, stopping on host request."""
+        call.throw_if_cancelled()
         through_holes: list[ThroughHole] = []
         min_layer_count = 2
         layer_count = len(layer_holes)
 
         for layer_idx in range(layer_count):
             if layer_idx % 64 == 0:
-                throw_if_cancelled(run_ctx_address)
+                call.throw_if_cancelled()
             for main_hole_idx, main_hole in enumerate(list(layer_holes[layer_idx])):
                 if main_hole_idx % 64 == 0:
-                    throw_if_cancelled(run_ctx_address)
+                    call.throw_if_cancelled()
                 max_z_scaled = obj.layer(layer_idx).print_z()
                 holes = [LayerHole(main_hole.points_scaled, layer_idx, main_hole.layer_region_idx)]
                 for search_layer_idx in range(layer_idx + 1, layer_count):
                     if search_layer_idx % 64 == 0:
-                        throw_if_cancelled(run_ctx_address)
+                        call.throw_if_cancelled()
                     search_layer = obj.layer(search_layer_idx)
                     if search_layer.print_z() - search_layer.height() - max_z_scaled > 0:
                         break
@@ -410,7 +412,7 @@ class PythonPolyholesHighLevelPlugin(PluginBase):
                     candidates = layer_holes[search_layer_idx]
                     for search_hole_idx, search_hole in enumerate(candidates):
                         if search_hole_idx % 64 == 0:
-                            throw_if_cancelled(run_ctx_address)
+                            call.throw_if_cancelled()
                         if (
                             main_hole.extruder_id == search_hole.extruder_id
                             and _point_distance_scaled(main_hole.center_scaled, search_hole.center_scaled) < main_hole.max_deviation_scaled

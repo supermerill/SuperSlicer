@@ -5,6 +5,8 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/host/steps/PostSlicingStep.hpp"
 #include "libslic3r/Api/internal/LayerAccess.hpp"
 #include "libslic3r/Api/internal/LayerRegionAccess.hpp"
@@ -848,8 +850,8 @@ TEST_CASE("Exclusive-group option ownership rejects wrong-group definitions duri
 }
 
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
-// Observe distinct geometry edits from native XY and legacy Python in one chain.
-TEST_CASE("Legacy Python Polyholes runs after native XY compensation in post-slicing", "[plugins][polyholes][python]")
+// Observe distinct geometry edits from the native XY compensation and Python plugins in one pipeline chain.
+TEST_CASE("Python Polyholes runs after native XY compensation in post-slicing", "[plugins][polyholes][python]")
 {
     using namespace Slic3r;
     REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
@@ -862,8 +864,8 @@ TEST_CASE("Legacy Python Polyholes runs after native XY compensation in post-sli
     REQUIRE(xy != nullptr);
     REQUIRE(python != nullptr);
     REQUIRE(xy->pipeline_interface() != nullptr);
-    REQUIRE(python->has_legacy_lifecycle());
-    REQUIRE(python->pipeline_interface() == nullptr);
+    REQUIRE_FALSE(python->has_legacy_lifecycle());
+    REQUIRE(python->pipeline_interface() != nullptr);
     REQUIRE(xy->get_exclusive_group() != python->get_exclusive_group());
 
     DynamicPrintConfig config = polyhole_config(python_polyhole_keys[0], false);
@@ -941,35 +943,37 @@ TEST_CASE("Python low-level Polyholes releases polygons after repeated runs and 
         for (const size_t cancel_at : {size_t(1), size_t(11)}) {
             assign_raw_slices_to_all_layers(object, source_slices);
             struct Probe : plugin_host_context {
-                PluginStorage &storage;
-                size_t initial_count;
+                const PluginStorage *storage = nullptr;
                 size_t cancel_at;
                 size_t live_checks = 0;
                 bool cancelled = false;
-                bool error = false;
             } probe {orchestrator.prepare_plugin_host_context(STEP_POST_SLICING, plugin, &print),
-                     storage, initial_count, cancel_at};
+                     nullptr, cancel_at};
             run_ctx_post_slicing payload = ApiHost::Steps::make_post_slicing_run_context(print, 0);
-            plugin_run_context run = {};
-            run.step = STEP_POST_SLICING;
-            run.print = reinterpret_cast<const print_handle *>(&print);
-            run.plugin_storage = reinterpret_cast<storage_handle *>(&storage);
-            run.data = &payload;
-            run.host_context = &probe;
+            pipeline_post_slicing_payload batch{1, &payload};
+            plugin_run_context parent = {};
+            parent.host_context = &probe;
             // Keep cancellation deterministic by counting only checks made with live replacement allocations.
-            run.is_cancelled = [](plugin_host_context *host) {
+            parent.is_cancelled = [](plugin_host_context *host) {
                 Probe &probe = *static_cast<Probe *>(host);
-                if (probe.storage.size() > probe.initial_count && ++probe.live_checks >= probe.cancel_at)
+                if (probe.storage->size() > 0 && ++probe.live_checks >= probe.cancel_at)
                     probe.cancelled = true;
                 return probe.cancelled ? 1 : 0;
             };
-            // Record errors without throwing across the C callback boundary; cancellation must not report an error.
-            run.report_error = [](plugin_host_context *host, const char *) {
-                static_cast<Probe *>(host)->error = true;
-            };
-            plugin->run(run);
+            Orchestrator::RunContext context;
+            // A borrowed parent lets the test cancel at an exact allocation check.
+            PluginExecution execution(orchestrator, *plugin, &print, STEP_POST_SLICING, context,
+                                      ServiceFailurePolicy::Local, nullptr, &parent);
+            probe.storage = reinterpret_cast<const PluginStorage *>(execution.execution_storage());
+            const auto &table = *plugin->pipeline_interface();
+            void *session = table.setup(table.header.ctx, execution.handle(), &batch);
+            REQUIRE(session != nullptr);
+            const int32_t status = table.run(table.header.ctx, execution.handle(), &batch, session);
+            table.finalize(table.header.ctx, execution.handle(), &batch, session, RAW_PIPELINE_CANCELLED);
+            CHECK(status == 0);
             CHECK(probe.cancelled);
-            CHECK_FALSE(probe.error);
+            CHECK_FALSE(execution.failed());
+            CHECK(probe.storage->size() == 0);
             CHECK(storage.size() == initial_count);
             CHECK(first_hole(object, 0).points == source_slices.front().holes.front().points);
         }

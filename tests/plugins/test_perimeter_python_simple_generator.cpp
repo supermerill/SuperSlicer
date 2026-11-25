@@ -295,7 +295,7 @@ TEST_CASE("Native Simple perimeter pipeline restores deferred module cancellatio
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
 TEST_CASE("Python SimplePerimeterGenerator publishes perimeter and fill output", "[plugins][perimeter][python]")
 {
-    // The Python generator runs one island at a time through the legacy path.
+    // The Python generator visits one island at a time through the pipeline.
     // It should generate one external loop and return fill through run_region_group().
     REQUIRE(Slic3r::Test::Plugins::python_plugin_test_runtime_available());
 
@@ -369,6 +369,7 @@ TEST_CASE("Python perimeter generation contains native module cancellation at th
 
     REQUIRE(probe.after_calls() == 1);
     REQUIRE(capture.plugin_cancelled);
+    CHECK(capture.error_messages.empty());
     REQUIRE(capture.perimeter_output_count == 0);
     REQUIRE(capture.infill_area_count == 0);
     REQUIRE(capture.infill_free_area_count == 0);
@@ -389,6 +390,7 @@ TEST_CASE("Python perimeter generation defers host cancellation from a native mo
     REQUIRE(probe.end_calls() == 1);
     REQUIRE(capture.host_cancelled);
     REQUIRE_FALSE(capture.runtime_error);
+    CHECK(capture.error_messages.empty());
     REQUIRE(capture.perimeter_output_count == 0);
     REQUIRE(capture.infill_area_count == 0);
     REQUIRE(capture.infill_free_area_count == 0);

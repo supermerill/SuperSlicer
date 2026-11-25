@@ -9,7 +9,6 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -128,13 +127,13 @@ class PythonExecutionContextTests(unittest.TestCase):
                     polygon_push_back=push_point,
                     polygon_make_clockwise=lambda handle: None,
                 )
-                with patch.object(polyholes, "throw_if_cancelled", return_value=None):
-                    with self.assertRaises(MemoryError if failure != "points" else RuntimeError):
-                        polyholes._create_polyholes(
-                            api, 900, self.api_module.CPoint(0, 0),
-                            self.api_module.scale_i(2.5), self.api_module.scale_i(0.4),
-                            True, 0.0, 0,
-                        )
+                call = types.SimpleNamespace(throw_if_cancelled=lambda: None)
+                with self.assertRaises(MemoryError if failure != "points" else RuntimeError):
+                    polyholes._create_polyholes(
+                        api, 900, self.api_module.CPoint(0, 0),
+                        self.api_module.scale_i(2.5), self.api_module.scale_i(0.4),
+                        True, 0.0, call,
+                    )
                 self.assertEqual(len(allocated), 5 if failure == "points" else 2)
                 self.assertEqual(released, allocated)
                 self.assertEqual(live, {999})

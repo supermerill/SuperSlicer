@@ -12,16 +12,18 @@ This plugin intentionally does not modify the print. It proves the full path:
 2. The loader imports this .py file.
 3. This file returns a Python plugin object to the loader.
 4. The loader registers a normal plugin_instance through the C ABI.
-5. The host later calls setup()/run() through the loader-created vtable.
+5. The host calls the pipeline hooks through the loader's private table.
 
-The example runs late in the pipeline and only reports progress once, so it is
+The example runs after slicing and only reports progress once, so it is
 safe to keep enabled while testing the loader.
 """
 
-from slic3r_api import PluginBase, STEP_POST_SLICING, report_progress, throw_if_cancelled
+from slic3r_api import STEP_POST_SLICING
+from slic3r_pipeline import Execution, PluginPipeline, Session
+from steps.post_slicing import PostSlicingBatch
 
 
-class ExamplePythonPlugin(PluginBase):
+class ExamplePythonPlugin(PluginPipeline[PostSlicingBatch, Session]):
     def __init__(self):
         super().__init__(
             "python.example.noop",
@@ -31,10 +33,14 @@ class ExamplePythonPlugin(PluginBase):
             priority=100000,
         )
 
-    def run(self, run_ctx_address):
-        throw_if_cancelled(run_ctx_address)
-        if run_ctx_address:
-            report_progress(run_ctx_address, 1.0, "Python example plugin")
+    def pipeline_setup(self, execution: Execution[PostSlicingBatch]) -> Session:
+        """Create an empty session for one post-slicing run."""
+        return Session()
+
+    def pipeline_run(self, execution: Execution[PostSlicingBatch], session: Session) -> None:
+        """Observe cancellation and report completion without editing the Print."""
+        execution.call.throw_if_cancelled()
+        execution.call.report_progress(1.0, "Python example plugin")
 
 
 def register_plugin(api):

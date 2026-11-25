@@ -39,17 +39,16 @@ from slic3r_api import (
     CFlow,
     EPropertyAttributes,
     EPropertyPerimeter,
-    PluginCancelled,
-    PluginBase,
     RAW_EXTRUSION_FLAG_REVERSIBLE,
     RegionSettings,
     RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER,
     RAW_EXTRUSION_ROLE_INTERNAL_PERIMETER,
     STEP_PERIMETER,
     StoredExtrusionEntity,
-    throw_if_cancelled,
     unscaled,
 )
+from slic3r_pipeline import Execution, PluginCall, PluginPipeline, Session
+from steps.perimeter import PerimeterBatch
 
 
 PLUGIN_ID = "python.perimeter.generator.simple"
@@ -81,7 +80,7 @@ class SimpleGeneratorState:
     flow: CFlow  # external perimeter flow, used by the first loop
     internal_flow: CFlow  # used by the following loops
     perimeter_count: int
-    run_ctx_address: int
+    call: PluginCall
 
 
 def _offset_area(api, storage: int, area, delta: float):
@@ -125,10 +124,10 @@ def _make_perimeter_extrusion(
     role: int,
     perimeter_idx: int,
     line_offset: float,
-    run_ctx_address: int,
+    call: PluginCall,
 ) -> StoredExtrusionEntity:
-    """Return owned offset loops using the selected shell's role and flow."""
-    throw_if_cancelled(run_ctx_address)
+    """Build an owned perimeter in the supplied storage using the shell's role and flow, checking for cancellation."""
+    call.throw_if_cancelled()
     extrusion = StoredExtrusionEntity(api, storage)
     extrusion.disable_reverse().disable_sort()
 
@@ -136,36 +135,34 @@ def _make_perimeter_extrusion(
     try:
         for loop_idx, loop in enumerate(loops):
             if loop_idx % 64 == 0:
-                throw_if_cancelled(run_ctx_address)
+                call.throw_if_cancelled()
             _append_perimeter_loop(extrusion, loop.contour(), flow, role, perimeter_idx, LOOP_ROLE_DEFAULT)
             for hole_idx, hole in enumerate(loop.holes()):
                 if hole_idx % 64 == 0:
-                    throw_if_cancelled(run_ctx_address)
+                    call.throw_if_cancelled()
                 _append_perimeter_loop(extrusion, hole, flow, role, perimeter_idx, LOOP_ROLE_HOLE)
     finally:
         loops.free_from_storage()
     return extrusion
 
 
-class PythonSimplePerimeterGeneratorPlugin(PluginBase):
+class PythonSimplePerimeterGeneratorPlugin(PluginPipeline[PerimeterBatch, Session]):
     def __init__(self, api):
         super().__init__(PLUGIN_ID, STEP_PERIMETER, priority=0)
         self.api = api
 
-    def run(self, run_ctx_address: int) -> None:
-        throw_if_cancelled(run_ctx_address)
-        ctx = self.api.perimeter_context(run_ctx_address)
-        if ctx is None:
-            return
+    def pipeline_setup(self, execution: Execution[PerimeterBatch]) -> Session:
+        """Create an empty state for the assigned perimeter batch."""
+        return Session()
 
-        try:
-            self._run_perimeter(ctx, run_ctx_address)
-        except PluginCancelled:
-            raise
-        except Exception as exc:
-            ctx.report_error(f"Python simple perimeter generator failed: {exc}")
+    def pipeline_run(self, execution: Execution[PerimeterBatch], session: Session) -> None:
+        """Enter each host island scope in order and join its work before the next island."""
+        batch: PerimeterBatch = execution.payload
+        for index in range(batch.island_count()):
+            batch.run_island(index, self._run_perimeter)
 
-    def _run_perimeter(self, ctx, run_ctx_address: int) -> None:
+    def _run_perimeter(self, call: PluginCall, ctx) -> None:
+        """Generate compatible region groups inside one borrowed island scope."""
         island = ctx.perimeter_island()
         if island.region_count() == 0:
             return
@@ -173,7 +170,7 @@ class PythonSimplePerimeterGeneratorPlugin(PluginBase):
         # Regions that agree on the perimeter count, the extruder and the
         # settings of both flows share one tree; an accept-all clip keeps the
         # whole slice when every region agrees.
-        settings = RegionSettings(self.api, ctx.plugin_storage(), island, [_GROUP_KEYS])
+        settings = RegionSettings(self.api, call.execution_storage(), island, [_GROUP_KEYS])
         settings.segregate(island.slice())
 
         for values, clip in settings.get_areas(_GROUP_KEYS[0]):
@@ -185,18 +182,19 @@ class PythonSimplePerimeterGeneratorPlugin(PluginBase):
                 regions[0].flow(RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER),
                 regions[0].flow(RAW_EXTRUSION_ROLE_INTERNAL_PERIMETER),
                 max(0, values.get_int("perimeters")),
-                run_ctx_address,
+                call,
             )
             root_areas = clip.intersections(island.slice())
             try:
                 for root_area in root_areas:
-                    throw_if_cancelled(run_ctx_address)
+                    call.throw_if_cancelled()
                     ctx.run_region_group(regions, root_area, state, self._generate_node)
             finally:
                 root_areas.free_from_storage()
 
     def _generate_node(self, state: SimpleGeneratorState, generation, node, inner_areas, inner_fill_areas) -> bool:
-        throw_if_cancelled(state.run_ctx_address)
+        """Generate the node's ring, or hand its area and fill area to deeper steps at the last perimeter."""
+        state.call.throw_if_cancelled()
         storage = generation.perimeter_generation_plugin_storage()
 
         if state.perimeter_count > 0:
@@ -231,7 +229,7 @@ class PythonSimplePerimeterGeneratorPlugin(PluginBase):
             role,
             perimeter_idx,
             line_offset,
-            state.run_ctx_address,
+            state.call,
         )
         try:
             node.extrusions().move_from(extrusion)

@@ -17,17 +17,16 @@ from __future__ import annotations
 from collections import defaultdict
 
 from slic3r_api import (
-    PluginCancelled,
-    PluginBase,
     RAW_SURFACE_TYPE_DENS_SOLID,
     RAW_SURFACE_TYPE_DENS_SPARSE,
     RAW_SURFACE_TYPE_POS_BOTTOM,
     RAW_SURFACE_TYPE_POS_INTERNAL,
     RAW_SURFACE_TYPE_POS_TOP,
     STEP_SURFACE_GENERATION,
-    throw_if_cancelled,
 )
 from slic3r_geometry_views import StoredExPolygonCollection
+from slic3r_pipeline import Execution, PluginCall, PluginPipeline, Session
+from steps.surface_generation import SurfaceGenerationBatch
 
 
 PLUGIN_ID = "python.surface.initial_typed_surface_builder"
@@ -153,7 +152,7 @@ def _free_surface_groups(groups) -> None:
         areas.free_from_storage()
 
 
-class PythonInitialTypedSurfaceBuilderPlugin(PluginBase):
+class PythonInitialTypedSurfaceBuilderPlugin(PluginPipeline[SurfaceGenerationBatch, Session]):
     def __init__(self, api):
         """Retain the borrowed application API and copy a group description for registration after this object."""
         super().__init__(
@@ -169,36 +168,38 @@ class PythonInitialTypedSurfaceBuilderPlugin(PluginBase):
                                      tooltip="Choose which active plugin converts perimeter fill areas into infill surfaces.")
         self.api = api
 
-    def run(self, run_ctx_address: int) -> None:
-        throw_if_cancelled(run_ctx_address)
-        ctx = self.api.surface_generation_context(run_ctx_address)
-        if ctx is None:
-            return
+    def pipeline_setup(self, execution: Execution[SurfaceGenerationBatch]) -> Session:
+        """Create a session with no state retained between hooks."""
+        return Session()
 
-        try:
-            self._run_surface_generation(ctx, run_ctx_address)
-        except PluginCancelled:
-            raise
-        except Exception as exc:
-            ctx.report_error(f"Python initial typed surface builder failed: {exc}")
+    def pipeline_run(self, execution: Execution[SurfaceGenerationBatch], session: Session) -> None:
+        """Classify each assigned object in a bound, ordered host task."""
+        batch: SurfaceGenerationBatch = execution.payload
 
-    def _run_surface_generation(self, ctx, run_ctx_address: int) -> None:
-        throw_if_cancelled(run_ctx_address)
-        storage = ctx.plugin_storage()
+        def one_object(call, index, scratch):
+            """Publish one object's surfaces before the task scratch expires."""
+            self._run_surface_generation(batch.object_at(index), call, scratch)
+
+        execution.call.serial_for(0, batch.object_count(), one_object)
+
+    def _run_surface_generation(self, ctx, call: PluginCall, storage: int) -> None:
+        """Classify each selected island and publish its fill surfaces."""
+        call.throw_if_cancelled()
         object_view = ctx.surface_generation_object()
         for layer_idx, layer in enumerate(object_view.layers()):
-            throw_if_cancelled(run_ctx_address)
+            call.throw_if_cancelled()
             for island_idx, island in enumerate(layer.islands()):
                 if island_idx % 64 == 0:
-                    throw_if_cancelled(run_ctx_address)
+                    call.throw_if_cancelled()
                 self._build_island_surfaces(
-                    ctx, storage, object_view, island, layer_idx == 0, run_ctx_address
+                    ctx, storage, object_view, island, layer_idx == 0, call
                 )
 
     def _build_island_surfaces(
-        self, ctx, storage: int, object_view, island, is_first_layer: bool, run_ctx_address: int
+        self, ctx, storage: int, object_view, island, is_first_layer: bool, call: PluginCall
     ) -> None:
-        throw_if_cancelled(run_ctx_address)
+        """Publish one fill group per infill extruder, freeing temporary geometry."""
+        call.throw_if_cancelled()
         grouped_regions = _regions_by_infill_extruder(island)
         if not grouped_regions:
             return
@@ -206,13 +207,13 @@ class PythonInitialTypedSurfaceBuilderPlugin(PluginBase):
         single_group = len(grouped_regions) == 1
         for region_idx, (extruder_id, regions) in enumerate(grouped_regions.items()):
             if region_idx % 64 == 0:
-                throw_if_cancelled(run_ctx_address)
+                call.throw_if_cancelled()
             region_island = island.get_or_create_region_island(regions, extruder_id)
             if region_island is None:
                 continue
 
             if single_group:
-                throw_if_cancelled(run_ctx_address)
+                call.throw_if_cancelled()
                 groups = _classify_areas(self.api, storage, object_view, island, island.infill_areas(), is_first_layer)
                 try:
                     ctx.set_fill_surface_groups(region_island, groups)
@@ -222,7 +223,7 @@ class PythonInitialTypedSurfaceBuilderPlugin(PluginBase):
 
             clipped_areas = _clip_infill_areas_to_regions(self.api, storage, island, regions)
             try:
-                throw_if_cancelled(run_ctx_address)
+                call.throw_if_cancelled()
                 groups = _classify_areas(self.api, storage, object_view, island, clipped_areas, is_first_layer)
                 try:
                     ctx.set_fill_surface_groups(region_island, groups)
