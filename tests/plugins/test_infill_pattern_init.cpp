@@ -623,6 +623,102 @@ TEST_CASE("Packaged Python infill pattern keeps independent Print sessions", "[p
     CHECK(messages.empty());
 }
 
+// Have the host build the surfaces and a native pattern consume the Python generator's discoveries.
+TEST_CASE("Packaged Python infill generator reports assignments and publishes from an open island",
+          "[plugins][infill][python]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    auto &host = Orchestrator::instance();
+    PreparedPerimeterPrint prepared;
+    prepare_cube_print(prepared, gyroid_test_config());
+    const bool refuse = GENERATE(false, true);
+    CAPTURE(refuse);
+    const char *id = refuse ? "python.test.infill.generator_refuse" : "python.test.infill.generator";
+    using Test::ProbePatternPlugin::probe_pattern_id;
+    ScopedActivePlugins only({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER, id, probe_pattern_id});
+    const auto *generator = host.get_plugin(id);
+    REQUIRE(generator != nullptr);
+    REQUIRE(generator->pipeline_interface() != nullptr);
+    struct TableAccess : Plugin {
+        // Borrow the active table slot so the test can observe the original native callbacks.
+        static const raw_infill_pattern_interface *&table(Plugin &plugin)
+        { return plugin.*(&TableAccess::m_infill_pattern_interface); }
+    };
+    auto &cached = TableAccess::table(*host.get_plugin(probe_pattern_id));
+    REQUIRE(cached != nullptr);
+    struct Discovery {
+        const raw_infill_pattern_interface *original;
+        size_t surfaces = 0;
+        size_t generation = 0;
+        bool prepared = false;
+        bool recipes_match = true;
+    } observed{cached};
+    raw_infill_pattern_interface table = *cached;
+    REQUIRE(table.prepare != nullptr);
+    REQUIRE(table.finish != nullptr);
+    table.header.ctx = &observed;
+    table.prepare = [](void *ctx, const plugin_call_context *call, const run_ctx_infill_pattern_init *batch, void **state) {
+        auto &probe = *static_cast<Discovery *>(ctx);
+        for (uint32_t i = 0; i < batch->object_count; ++i)
+            for (uint32_t j = 0; j < batch->objects[i].assignment_count; ++j) {
+                const auto &assignment = batch->objects[i].assignments[j];
+                probe.recipes_match &= assignment.params != nullptr && assignment.params->density == 0.25f &&
+                    assignment.params->extrusion_role == RAW_EXTRUSION_ROLE_INTERNAL_INFILL;
+                probe.surfaces += assignment.surface_count;
+            }
+        const auto &original = *probe.original;
+        const int32_t status = original.prepare(original.header.ctx, call, batch, state);
+        probe.prepared = status != 0;
+        return status;
+    };
+    table.generate = [](void *ctx, const plugin_call_context *call, const void *state, const run_ctx_infill_pattern *surface) {
+        auto &probe = *static_cast<Discovery *>(ctx);
+        probe.recipes_match &= probe.prepared && state != nullptr && surface->params->density == 0.25f;
+        ++probe.generation;
+        return probe.original->generate(probe.original->header.ctx, call, state, surface);
+    };
+    table.finish = [](void *ctx, const plugin_call_context *call, void *state) {
+        const auto &original = *static_cast<Discovery *>(ctx)->original;
+        original.finish(original.header.ctx, call, state);
+    };
+    cached = &table;
+    const ScopeGuard restore([&] { cached = observed.original; });
+    prepare_infill_inputs(prepared, host);
+    const auto count = generator->get_run_count();
+    host.consume_plugin_messages();
+    if (refuse)
+        CHECK_THROWS(Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, prepared.print));
+    else
+        REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, prepared.print));
+    CHECK(generator->get_run_count() == count + 1);
+    double volume = 0.;
+    size_t buckets = 0;
+    for (const Layer &layer : prepared.print.object(0).layers())
+        for (const LayerSliceIsland &island : layer.islands())
+            for (const LayerRegionIsland &region : island.regions_islands())
+                if (region.has_extrusion(LayerRegionIsland::INFILLS)) {
+                    ++buckets;
+                    volume += region.extrusion(LayerRegionIsland::INFILLS).total_volume();
+                }
+    REQUIRE(observed.surfaces > 1);
+    CHECK(observed.prepared);
+    CHECK(observed.recipes_match);
+    CHECK(observed.generation == (refuse ? 0 : observed.surfaces));
+    CHECK((volume > 0.) == !refuse);
+    if (refuse)
+        CHECK(buckets == 0);
+    size_t emissions = 0, errors = 0;
+    for (const auto &message : host.consume_plugin_messages()) {
+        if (message.level == Orchestrator::PluginMessageLevel::Error) {
+            ++errors;
+            CHECK(message.plugin_id == id);
+            CHECK(message.message.find("pattern generation refused") != std::string::npos);
+        } else if (message.plugin_id == id && message.message == "generator emission")
+            ++emissions;
+    }
+    CHECK(emissions == (refuse ? 1 : observed.surfaces));
+    CHECK(errors == (refuse ? 1u : 0u));
+}
 #endif
 
 TEST_CASE("Default overlaps independent islands and preserves deterministic emission", "[plugins][infill][parallel-infill]")

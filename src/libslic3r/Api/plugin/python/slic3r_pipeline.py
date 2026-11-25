@@ -69,8 +69,12 @@ _STEP_NAMES = {value: name for name, value in vars(_raw).items()
 def _execution(api, call: PluginCall, step: int, payload: int) -> Execution:
     """Borrow the step's view or report which steps the SDK can interpret."""
     view = _PAYLOADS.get(step)
+    if step == _raw.STEP_INFILL:
+        # The infill batch needs the call and shares input views with patterns, which use Session.
+        from steps.infill import InfillBatch
+        view = InfillBatch
     if view is None:
-        supported = ", ".join(_STEP_NAMES[number] for number in sorted(_PAYLOADS))
+        supported = ", ".join(_STEP_NAMES[number] for number in sorted((*_PAYLOADS, _raw.STEP_INFILL)))
         raise ValueError(f"Unsupported Python pipeline step {_STEP_NAMES.get(step, step)}; supported steps: {supported}")
     return Execution(call, view(api, call, payload))
 
