@@ -1217,7 +1217,7 @@ class AbiPackagingTests(unittest.TestCase):
             ("RunCtxSkirtBrim", "skirt_brim", (1, 0)),
             ("RunCtxExtrusionEdition", "extrusion_edit", (1, 0)),
             ("RunCtxExtrusionOrdering", "ordering", (1, 0)),
-            ("PipelineFinalizeSlicingPayload", "finalize_slicing", (2, 1)),
+            ("PipelineFinalizeSlicingPayload", "finalize_slicing", (3, 0)),
             ("PipelineSupportToolpathPayload", "support_toolpath", (2, 1)),
             ("PipelineGenerateSupportPayload", "support", (1, 4)),
         )

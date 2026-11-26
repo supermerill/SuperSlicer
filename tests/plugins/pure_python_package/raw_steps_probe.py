@@ -24,8 +24,9 @@ _RECORDS = {
 class RawStepProbe(PluginPipeline):
     """Read a native payload without constructing an additional SDK view."""
 
-    def __init__(self, step):
-        """Bind the known record class and report name to the step."""
+    def __init__(self, api, step):
+        """Bind the host API, known record class and report name to the step."""
+        self.api = api
         self.role, self.record = _RECORDS[step]
         super().__init__("python.test.raw." + self.role, step)
 
@@ -41,6 +42,11 @@ class RawStepProbe(PluginPipeline):
             assert record.count == 1
             first = record.objects[0]
             assert first if self.role == "support_demand" else first.object
+            if self.role == "finalize_slicing":
+                # The native test lends a record whose object is not owned by the Print.
+                final = self.api.finalize_slicing_context(execution.call, first)
+                assert final.finalize_slicing_print().address == first.print
+                assert not final.replace_infill_buckets([])
         else:
             assert record.print
             if self.role in ("ordering", "extrusion_edit"):
@@ -48,6 +54,6 @@ class RawStepProbe(PluginPipeline):
         execution.call.report_warning("raw step: " + self.role)
 
 
-def make_raw_providers():
+def make_raw_providers(api):
     """Return the providers that stay inactive for the native cases."""
-    return [RawStepProbe(step) for step in _RECORDS]
+    return [RawStepProbe(api, step) for step in _RECORDS]

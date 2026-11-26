@@ -35,6 +35,6 @@ steps/slic3r_step_support_demand.h = 2.1
 steps/slic3r_step_skirt_brim.h = 1.0
 steps/slic3r_step_extrusion_edit.h = 1.0
 steps/slic3r_step_ordering.h = 1.0
-steps/slic3r_step_finalize_slicing.h = 2.1
+steps/slic3r_step_finalize_slicing.h = 3.0
 steps/slic3r_step_support_toolpath.h = 2.1
 steps/slic3r_step_support.h = 1.4

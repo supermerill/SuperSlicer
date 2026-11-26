@@ -5,10 +5,10 @@
 #ifndef slic3r_step_finalize_slicing_h_
 #define slic3r_step_finalize_slicing_h_
 
-#define SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR 2u
-#define SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR 1u
+#define SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR 3u
+#define SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR 0u
 
-#include "slic3r_step_common.h"
+#include "../slic3r_data_tree.h"
 #include "../slic3r_extrusion_entity.h"
 #include "../slic3r_plugin_call_context.h"
 
@@ -25,12 +25,10 @@ skirt/brim generation, before STEP_ORDERING builds the PrintingPlan. Later steps
 read this tree and write their results into the PrintingPlan.
 
 Read support completion before interpreting an empty request or path set.
-Legacy callbacks borrow one record from plugin_ctx_as_finalize_slicing() and
-publish via its replace_infill_buckets callback with the legacy plugin storage.
-Pipeline callbacks borrow all records until the session ends. They publish
+Pipeline callbacks borrow all records until the execution ends. They publish
 with replace_infill_buckets_v2() and allocate donors in the call's execution
-storage. Pipeline records do not expose the legacy publication callback.
-Joined workers may publish to disjoint objects. Both publication calls require
+storage.
+Joined workers may publish to disjoint objects. Publication requires
 exclusive access to the destination roots, donors and all their descendants
 for the entire call. Keep them alive until the call returns. Cancellation is
 checked before the first exchange, with no further check or rollback once
@@ -45,27 +43,14 @@ typedef struct raw_final_infill_replacement {
     extrusion_entity_handle *prepared;
 } raw_final_infill_replacement;
 
-struct run_ctx_finalize_slicing;
 /* Borrow the final request mask on an island of this object, without allocation
    or mutation. Null returns null. The mask follows the island's lifetime; inspect
-   it only during this run, and only interpret emptiness when demand is computed.
-   No exception crosses C. */
+   it only during this run, and treat an empty mask as meaningful only when demand
+   was computed. No exception crosses C. */
 typedef const expolygon_collection_handle *(*final_requested_support_areas_fn)(const layer_island_handle *island);
-/* Validate every destination and storage-owned donor before exchanging any content.
-   Pass this payload unchanged and its run's storage. Destinations and donors must
-   each be unique; donors cannot be live object buckets. The array is borrowed
-   synchronously and not retained. Return 1 on success, leaving donors owning old
-   content, or 0 with both sides unchanged on rejection or cancellation. A caught
-   failure also requests plugin stop; no exception crosses C. No allocation,
-   cancellation check or plugin call occurs between the nonthrowing swaps. */
-typedef int32_t (*final_replace_infill_fn)(const struct run_ctx_finalize_slicing *ctx,
-    storage_handle *storage, const raw_final_infill_replacement *replacements, uint32_t count);
-
 typedef struct run_ctx_finalize_slicing {
     const print_handle *print;
     const object_handle *object;
-    /* Opaque host state; pass this payload unchanged to replace_infill_buckets(). */
-    void *host_context;
     /* 1 when final local requests were computed, including an empty result; else 0. */
     uint32_t support_demand_computed;
     /* 1 when matching support producers completed, or no material was expected;
@@ -73,7 +58,6 @@ typedef struct run_ctx_finalize_slicing {
        and raft paths at their actual Z through the data tree. */
     uint32_t support_material_generated;
     final_requested_support_areas_fn get_requested_support_areas;
-    final_replace_infill_fn replace_infill_buckets;
 } run_ctx_finalize_slicing;
 
 /* Pipeline callbacks borrow the host-owned, read-only objects[0..count)
@@ -94,16 +78,6 @@ typedef struct pipeline_finalize_slicing_payload {
    execution. No exception crosses C. */
 SLIC3R_HOST_API int32_t replace_infill_buckets_v2(const plugin_call_context *call,
     const object_handle *object, const raw_final_infill_replacement *replacements, uint32_t count);
-
-/* Borrow this run's payload, or return null for a null context or another step;
-   no ownership transfer, allocation or mutation occurs. */
-static inline const run_ctx_finalize_slicing *
-plugin_ctx_as_finalize_slicing(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_FINALIZE_SLICING)
-        return NULL;
-    return (const run_ctx_finalize_slicing *)ctx->data;
-}
 
 #ifdef __cplusplus
 }

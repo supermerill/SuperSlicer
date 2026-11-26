@@ -495,6 +495,30 @@ TEST_CASE("Activation validates the typed infill recipe modifier table", "[plugi
     CHECK(host.blocked_plugin_activations().at(modifier.data.id).find(invalid) != std::string::npos);
 }
 
+// A finalizer may carry generic callbacks, but only its batched table is executable.
+TEST_CASE("The generic executor cannot run a hybrid finalizer", "[plugins][pipeline-v2][abi]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static LegacyProbe probe("test.finalize.hybrid");
+    static const bool registered = [&] {
+        probe.data.step = STEP_FINALIZE_SLICING;
+        plugin_vtable table = legacy_table;
+        table.get_interface = legacy_interface;
+        return host.register_plugin({&probe, &table});
+    }();
+    REQUIRE(registered);
+    REQUIRE(host.set_plugin_active(probe.data.id, true));
+    const ScopeGuard deactivate([&] { host.set_plugin_active(probe.data.id, false); });
+    Plugin &provider = *host.get_plugin(probe.data.id);
+    REQUIRE(provider.has_legacy_lifecycle());
+    REQUIRE(provider.pipeline_interface() != nullptr);
+    raw_plugin_run_payload payload{};
+    Print print;
+    CHECK(host.execute_plugin(provider, &print, &payload, 1) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
+    CHECK(probe.calls == 0);
+}
+
 TEST_CASE("Activation validates pattern session callbacks", "[plugins][pipeline-v2][infill][abi]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -1170,6 +1194,7 @@ TEST_CASE("Packaged Python reads the generated payload at each minimal step",
     run_ctx_extrusion_edition edit{const_print, plan};
     run_ctx_extrusion_ordering ordering{const_print, plan};
     run_ctx_finalize_slicing finalize{};
+    finalize.print = const_print;
     finalize.object = const_object;
     pipeline_finalize_slicing_payload finalize_batch{1, &finalize};
     run_ctx_support_toolpath toolpath{};

@@ -59,7 +59,6 @@ from slic3r_api_generated import (
     RunCtxSupportToolpath,
     STEP_EXTRUSION_EDIT,
     STEP_EXTRUSION_SIMPLIFICATION,
-    STEP_FINALIZE_SLICING,
     STEP_GCODE,
     STEP_INFILL,
     STEP_INFILL_GROUP,
@@ -388,24 +387,27 @@ class WipeTowerPayload:
         return exit
 
 
-@abi_requires_headers("steps/slic3r_step_finalize_slicing.h")
-class FinalizeSlicingContext(_PrintObjectContext):
+@abi_requires_headers("steps/slic3r_step_finalize_slicing.h", "slic3r_plugin_call_context.h")
+class FinalizeSlicingContext:
     """Replace corrected infill before path ordering, with support paths available.
 
     The context, object and request masks are borrowed only for the current run.
     Query completion before interpreting an empty mask as a calculated result.
     """
 
-    @classmethod
-    def from_finalize_slicing_run_context(cls, api, address: int):
-        """Wrap this finalization run's payload, or return None for an invalid context."""
-        return cls._from_run_context(api, address, STEP_FINALIZE_SLICING, RunCtxFinalizeSlicing, ("print", "object"))
+    def __init__(self, api, call: PluginCall, record: RunCtxFinalizeSlicing):
+        """Borrow one object record from the batch for the duration of its synchronous call."""
+        self.api = api
+        self._call = call
+        self.payload = record
 
     def finalize_slicing_print(self) -> Print:
-        return self._print()
+        """Borrow the source Print from the object record."""
+        return Print(self.api, self.payload.print)
 
     def finalize_slicing_object(self) -> Object:
-        return self._object()
+        """Borrow the object whose infill roots may be exchanged."""
+        return Object(self.api, self.payload.object)
 
     def support_demand_computed(self) -> bool:
         """Return whether final requests were computed, including an empty result."""
@@ -425,11 +427,11 @@ class FinalizeSlicingContext(_PrintObjectContext):
         """
         return ExPolygonCollection(self.api, self.payload.get_requested_support_areas(island.c_handle()))
 
-    def replace_infill_buckets(self, storage, replacements) -> bool:
+    def replace_infill_buckets(self, replacements) -> bool:
         """Exchange unique existing buckets with storage-owned donors as one checked batch.
 
         Each pair is (borrowed_destination, stored_donor), or their addresses.
-        Use this run's storage and only this object's existing infill/gap/ironing
+        Use this call's execution storage and only this object's existing infill/gap/ironing
         roots. Destinations and donors must each be unique. False leaves both sides
         unchanged; success leaves donors owning old contents and invalidates prior
         descendant views. Python conversion/allocation errors propagate before C.
@@ -439,8 +441,8 @@ class FinalizeSlicingContext(_PrintObjectContext):
         for index, (destination, donor) in enumerate(pairs):
             entries[index].destination = _address(destination)
             entries[index].prepared = _address(donor)
-        return bool(self.payload.replace_infill_buckets(
-            self._payload_ptr, _void_p(storage), entries, len(entries)
+        return bool(self.api.host.replace_infill_buckets_v2(
+            self._call.c_handle(), self.payload.object, entries, len(entries)
         ))
 
 

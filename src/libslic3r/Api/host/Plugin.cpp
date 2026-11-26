@@ -14,6 +14,7 @@
 #include "Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_export.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
@@ -504,6 +505,8 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_interface_error = "slic3r.pipeline is required for STEP_SURFACE_GENERATION";
     if (m_step == STEP_POST_INFILL && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for STEP_POST_INFILL";
+    if (m_step == STEP_FINALIZE_SLICING && m_validated_vtable.get_interface == nullptr)
+        return m_interface_error = "slic3r.pipeline is required for STEP_FINALIZE_SLICING";
     if (m_step == STEP_LAYER_EXTRUSION_EDIT && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for STEP_LAYER_EXTRUSION_EDIT";
     if (m_validated_vtable.get_interface == nullptr)
@@ -516,7 +519,8 @@ const char *Plugin::validate_pipeline_interface() noexcept
     }
     if (header == nullptr)
         return m_step != STEP_INFILL && m_step != STEP_LAYER_EXTRUSION_EDIT &&
-               m_step != STEP_SURFACE_GENERATION && m_step != STEP_POST_INFILL && has_legacy_lifecycle() ? nullptr :
+               m_step != STEP_SURFACE_GENERATION && m_step != STEP_POST_INFILL &&
+               m_step != STEP_FINALIZE_SLICING && has_legacy_lifecycle() ? nullptr :
             (m_interface_error = "slic3r.pipeline is missing");
     if (header->struct_size < sizeof(raw_interface_header))
         return m_interface_error = "slic3r.pipeline has an incomplete header";
@@ -527,6 +531,10 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_interface_error = "slic3r.pipeline has an incomplete table";
     if (m_step == STEP_INFILL && !declares_payload("steps/slic3r_step_infill.h", 2, 1))
         return m_interface_error = "STEP_INFILL pipeline requires steps/slic3r_step_infill.h 2.1 or later within major 2";
+    if (m_step == STEP_FINALIZE_SLICING &&
+        !declares_payload("steps/slic3r_step_finalize_slicing.h", SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR,
+                          SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR))
+        return m_interface_error = "STEP_FINALIZE_SLICING requires the version 3 finalization header declaration";
     const raw_pipeline_interface *table = reinterpret_cast<const raw_pipeline_interface *>(header);
     if (table->setup == nullptr || table->run == nullptr || table->finalize == nullptr)
         return m_interface_error = "slic3r.pipeline has missing callbacks";

@@ -2693,7 +2693,7 @@ raw_plugin_execution_status Orchestrator::execute_plugin(
 {
     if (reported_error != nullptr)
         reported_error->clear();
-    if (!this->owns_plugin(&plugin) || plugin.get_step() == STEP_EXPORT ||
+    if (!this->owns_plugin(&plugin) || plugin.get_step() == STEP_EXPORT || plugin.get_step() == STEP_FINALIZE_SLICING ||
         (run_count != 0 && payloads == nullptr) ||
         (reported_error != nullptr && run_count > 1) || !plugin.has_legacy_lifecycle())
         return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;

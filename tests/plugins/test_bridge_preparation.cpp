@@ -81,6 +81,7 @@
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Layer.hpp"
@@ -153,12 +154,12 @@ void visit_leaves(const ExtrusionEntity &root,const std::function<void(const Ext
     const ExtrusionAttributes *inherited=nullptr);
 
 // Run a scoped action through the actual dispatcher after the bridge finalizer.
-// The action borrows its payload only for the call; PluginBase guards the C boundary.
-class FinalProbe final : public slic3r_api::PluginBase {
+// The action borrows each object record until the typed call returns.
+class FinalProbe final : public slic3r_api::PluginPipeline<pipeline_finalize_slicing_payload, slic3r_api::EmptySession> {
 public:
     // Bind the process-held probe to the test host without taking ownership.
-    explicit FinalProbe(orchestrator_handle *orch) : PluginBase(orch) {}
-    std::function<void(const run_ctx_finalize_slicing &,const plugin_run_context &)> action;
+    explicit FinalProbe(orchestrator_handle *orch) : PluginPipeline(orch) {}
+    std::function<void(const run_ctx_finalize_slicing &,slic3r_api::PluginCall)> action;
 private:
     // Expose a stable id for the test's direct activation scopes.
     const char *id_impl() const noexcept override { return "test.bridge.final_probe"; }
@@ -168,8 +169,18 @@ private:
     slicing_step_t step_impl() const noexcept override { return STEP_FINALIZE_SLICING; }
     // Observe the result after the bridge finalizer at priority 20.
     int32_t priority_impl() const noexcept override { return 90; }
-    // Invoke the installed action; thrown failures are translated by PluginBase.
-    void run_impl(const plugin_run_context *ctx) const override { action(*plugin_ctx_as_finalize_slicing(ctx),*ctx); }
+    // Open an empty session for the borrowed batch.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(
+        slic3r_api::PluginCall, pipeline_finalize_slicing_payload &) const override
+    { return std::make_unique<slic3r_api::EmptySession>(); }
+    // Invoke the action for each borrowed record until the execution stops.
+    void pipeline_run(slic3r_api::PluginCall call, pipeline_finalize_slicing_payload &payload, slic3r_api::EmptySession &) const override
+    {
+        for (uint32_t i = 0; i < payload.count; ++i) {
+            call.throw_if_cancelled();
+            action(payload.objects[i], call);
+        }
+    }
 };
 // Register once, then reset the callback at the end of every test scope.
 struct ProbeScope {
@@ -522,8 +533,8 @@ TEST_CASE("Surface volume searches the requested excess below variable layers an
     SurfaceCollection &second=middle.island(0).get_or_add_region_island(middle.island(0).regions(),0).set_fill_surfaces();
     second.append(full,stPosInternal|stDensSparse);
     ProbeScope scope;
-    scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,const plugin_run_context &run) {
-        slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,run.plugin_storage,slic3r_api::CancellationToken(&run));
+    scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,slic3r_api::PluginCall call) {
+        slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,call.storage(),slic3r_api::CancellationToken(call));
         // A=.128, pitch=.4 and h=.2 means 160% deposition: .12 mm extra.
         // The 30% sparse band gives .07, leaving .05 to seek in the older band.
         const std::vector<Clearance::SectionPiece> pieces=index.sections({scale_i(-4.),0},{scale_i(4.),0},.2,.2,.128,.4,.5,.02);
@@ -540,7 +551,7 @@ TEST_CASE("Surface volume searches the requested excess below variable layers an
             path.add_property(ExtrusionAttributes(ExtrusionRole::InternalInfill,ExtrusionFlow(.08,.4f,.2f)));
             object.layer(1).island(0).regions_islands().front().mutable_extrusion(LayerRegionIsland::INFILLS).append_child(std::move(path));
         }
-        slic3r_api::BridgeSurfaceVolume::Index changed(slic3r_api::Object(ctx.object),ctx,run.plugin_storage,slic3r_api::CancellationToken(&run));
+        slic3r_api::BridgeSurfaceVolume::Index changed(slic3r_api::Object(ctx.object),ctx,call.storage(),slic3r_api::CancellationToken(call));
         const std::vector<Clearance::SectionPiece> repeated=changed.sections({scale_i(-4.),0},{scale_i(4.),0},.2,.2,.128,.4,.5,.02);
         REQUIRE(repeated.size()==pieces.size());CHECK(changed.signature()==signature);
         for (size_t i=0;i<pieces.size();++i) { CHECK(repeated[i].area==pieces[i].area);CHECK(repeated[i].clearance==pieces[i].clearance); }
@@ -557,8 +568,8 @@ TEST_CASE("Surface volume treats perimeter as a barrier and never credits void b
     SurfaceCollection &surfaces=lower.regions_islands().front().set_fill_surfaces();
     surfaces.clear();surfaces.append(lower.infill_areas(),stPosInternal|stDensVoid);
     ProbeScope scope;
-    scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,const plugin_run_context &run) {
-        const slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,run.plugin_storage,slic3r_api::CancellationToken(&run));
+    scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,slic3r_api::PluginCall call) {
+        const slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,call.storage(),slic3r_api::CancellationToken(call));
         const std::vector<Clearance::SectionPiece> pieces=index.sections({scale_i(-4.),0},{scale_i(4.),0},.2,.2,.18,.4,.6,.02);
         REQUIRE(pieces.size()==3);
         CHECK(pieces[0].area==Approx(.08));CHECK(pieces[1].area==Approx(.16));CHECK(pieces[2].area==Approx(.08));
@@ -575,8 +586,8 @@ TEST_CASE("Surface volume stops once sufficient and keeps only unusable support 
     support.get_or_add_property<LayerSupportProperty>().interface_id=0;
     ApiInternal::LayerAccess::set_islands(support,ExPolygons{rectangle_expolygon(-2,-2,0,2)});
     ProbeScope scope;
-    scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,const plugin_run_context &run) {
-        const slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,run.plugin_storage,slic3r_api::CancellationToken(&run));
+    scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,slic3r_api::PluginCall call) {
+        const slic3r_api::BridgeSurfaceVolume::Index index(slic3r_api::Object(ctx.object),ctx,call.storage(),slic3r_api::CancellationToken(call));
         // .04 mm excess is satisfied in the .1 mm air gap above the unknown
         // support; the search must stop without consulting that lower material.
         const std::vector<Clearance::SectionPiece> enough=index.sections({scale_i(-1.5),0},{scale_i(1.5),0},.2,.2,.096,.4,.5,.02);
@@ -1280,27 +1291,30 @@ TEST_CASE("The finalization host refuses foreign duplicate and non-extrusion don
 {
     Fixture fixture;fixture.prepare();fixture.add_paths();
     ProbeScope scope;
-    scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,const plugin_run_context &run) {
+    scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,slic3r_api::PluginCall call) {
         LayerRegionIsland &lower=fixture.prepared.print.object(0).layer(0).island(0).regions_islands().front();
         LayerRegionIsland &upper=fixture.island().regions_islands().front();
         ExtrusionEntity &a=lower.mutable_extrusion(LayerRegionIsland::INFILLS);
         ExtrusionEntity &b=upper.mutable_extrusion(LayerRegionIsland::INFILLS);
         const uint64_t id=a.get_id();
         const double amount=a.child(0).get_property<ExtrusionAttributes>()->mm3_per_mm;
-        slic3r_api::StoredExtrusionEntity donor(run.plugin_storage,slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(&a)));
+        slic3r_api::StoredExtrusionEntity donor(call.storage(),slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(&a)));
         donor.mutable_view().child_mutable(0).get_or_add(slic3r_api::EPropertyAttributes::key).mm3_per_mm(.01);
         raw_final_infill_replacement entries[]={{reinterpret_cast<const extrusion_entity_handle *>(&a),donor.mutable_handle()},
             {reinterpret_cast<const extrusion_entity_handle *>(&a),donor.mutable_handle()}};
-        CHECK_FALSE(ctx.replace_infill_buckets(&ctx,run.plugin_storage,entries,2));
-        slic3r_api::StoredPolyline wrong_type(run.plugin_storage);
+        CHECK_FALSE(replace_infill_buckets_v2(call.context(),ctx.object,entries,2));
+        slic3r_api::StoredPolyline wrong_type(call.storage());
         entries[1]={reinterpret_cast<const extrusion_entity_handle *>(&b),reinterpret_cast<extrusion_entity_handle *>(wrong_type.mutable_handle())};
-        CHECK_FALSE(ctx.replace_infill_buckets(&ctx,run.plugin_storage,entries,2));
+        CHECK_FALSE(replace_infill_buckets_v2(call.context(),ctx.object,entries,2));
         PluginStorage foreign;
-        CHECK_FALSE(ctx.replace_infill_buckets(&ctx,reinterpret_cast<storage_handle *>(&foreign),entries,1));
+        slic3r_api::StoredExtrusionEntity foreign_donor(reinterpret_cast<storage_handle *>(&foreign),
+            slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(&a)));
+        const raw_final_infill_replacement foreign_entry{entries[0].destination, foreign_donor.mutable_handle()};
+        CHECK_FALSE(replace_infill_buckets_v2(call.context(),ctx.object,&foreign_entry,1));
         entries[1]={reinterpret_cast<const extrusion_entity_handle *>(&lower.mutable_extrusion(LayerRegionIsland::PERIMETERS)),donor.mutable_handle()};
-        CHECK_FALSE(ctx.replace_infill_buckets(&ctx,run.plugin_storage,entries,2));
+        CHECK_FALSE(replace_infill_buckets_v2(call.context(),ctx.object,entries,2));
         CHECK(a.child(0).get_property<ExtrusionAttributes>()->mm3_per_mm==amount);
-        CHECK(ctx.replace_infill_buckets(&ctx,run.plugin_storage,entries,1));
+        CHECK(replace_infill_buckets_v2(call.context(),ctx.object,entries,1));
         CHECK(a.get_id()==id);
         CHECK(a.child(0).get_property<ExtrusionAttributes>()->mm3_per_mm==.01);
         CHECK(donor.readonly().child(0).get(slic3r_api::EPropertyAttributes::key)->mm3_per_mm()==amount);
@@ -1324,7 +1338,7 @@ TEST_CASE("Later finalization plugins cannot change or remove bridge certificate
             if ((status.flags & PrintBase::SlicingStatus::MAIN_STATE) && status.percent > 0 && status.main_text.empty())
                 completed.push_back(status.percent);
         });
-        scope.probe.action=[&](const run_ctx_finalize_slicing &,const plugin_run_context &) {
+        scope.probe.action=[&](const run_ctx_finalize_slicing &,slic3r_api::PluginCall) {
             CHECK(completed == std::vector<int>{50});
             for (LayerRegionIsland &region : fixture.island().regions_islands())
                 if (region.has_extrusion(LayerRegionIsland::INFILLS)) {
@@ -1724,14 +1738,14 @@ TEST_CASE("Cancellation is observed before publishing a final infill batch","[pl
     Fixture fixture;fixture.prepare();fixture.add_paths();
     ProbeScope scope;
     bool checked=false;
-    scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,const plugin_run_context &run) {
+    scope.probe.action=[&](const run_ctx_finalize_slicing &ctx,slic3r_api::PluginCall call) {
         ExtrusionEntity &root=fixture.island().regions_islands().front().mutable_extrusion(LayerRegionIsland::INFILLS);
         const double nominal=root.child(0).get_property<ExtrusionAttributes>()->mm3_per_mm;
-        slic3r_api::StoredExtrusionEntity donor(run.plugin_storage,slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(&root)));
+        slic3r_api::StoredExtrusionEntity donor(call.storage(),slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(&root)));
         donor.mutable_view().child_mutable(0).get_or_add(slic3r_api::EPropertyAttributes::key).mm3_per_mm(.01);
         const raw_final_infill_replacement replacement{reinterpret_cast<const extrusion_entity_handle *>(&root),donor.mutable_handle()};
-        Orchestrator::instance().request_plugin_cancel();
-        CHECK_FALSE(ctx.replace_infill_buckets(&ctx,run.plugin_storage,&replacement,1));
+        fixture.prepared.print.cancel();
+        CHECK_FALSE(replace_infill_buckets_v2(call.context(),ctx.object,&replacement,1));
         CHECK(root.child(0).get_property<ExtrusionAttributes>()->mm3_per_mm==nominal);
         checked=true;
     };

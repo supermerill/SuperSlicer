@@ -365,7 +365,7 @@ def register_plugin(api):
               ("success", "error", "cancel", "no_transfer", "after_transfer", "start_none")),
             StatelessModuleProbe(), *make_providers(api), InfillGeneratorProbe(), InfillGeneratorProbe(True),
             LayerEditProbe(False), LayerEditProbe(True),
-            *make_view_providers(), *make_raw_providers(), SeamProbe(api), OrderingSeamProbe(),
+            *make_view_providers(), *make_raw_providers(api), SeamProbe(api), OrderingSeamProbe(),
             BridgeProbe(api), BridgeClientProbe(api), FirmwareProbe(api), ReaderProbe(), LegacyFirmwareLoanProbe(api),
             ImageThumbnailProbe(api), TextThumbnailProbe(api), ThumbnailClientProbe(api), WipeProbe(),
             WriterProbe(), WipeManagerProbe(), WipeManagerProbe(refuse=True)]

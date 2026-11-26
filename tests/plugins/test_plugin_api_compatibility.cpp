@@ -24,8 +24,8 @@ static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MAJOR == 2u);
 static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MINOR == 0u);
-static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR == 2u);
-static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR == 3u);
+static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR == 0u);
 static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR == 1u);
@@ -221,15 +221,15 @@ TEST_CASE("Surface generation package requirements select the explicit callback 
     CHECK(metadata.compatibility.compatible() == (version == "2.0"));
 }
 
-// Keep legacy finalizers compatible with the additive pipeline publication API.
-TEST_CASE("Finalize slicing accepts legacy and current package requirements", "[plugins][abi][repository]")
+// Require the typed-only finalization layout at its current major and minor.
+TEST_CASE("Finalize slicing accepts only current package requirements", "[plugins][abi][repository]")
 {
-    const std::string version = GENERATE(std::string("2.0"), std::string("2.1"), std::string("2.2"));
+    const std::string version = GENERATE(std::string("2.0"), std::string("2.1"), std::string("3.0"), std::string("3.1"));
     PluginPackageMetadata metadata;
     std::string error;
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
         plugin_types_abi + "steps/slic3r_step_finalize_slicing.h=" + version + "\n", metadata, error));
-    CHECK(metadata.compatibility.compatible() == (version != "2.2"));
+    CHECK(metadata.compatibility.compatible() == (version == "3.0"));
 }
 
 // Accept the unchanged legacy layer-height record and the added object array.

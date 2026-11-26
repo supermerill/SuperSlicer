@@ -99,9 +99,10 @@ callback signature compatible. Rebuild native consumers such as DenseInfill
 and repackage Python consumers such as InitialTypedSurfaceBuilder with the
 2.0 header requirement.
 
-`STEP_FINALIZE_SLICING` 2.1 adds a borrowed array of object records and
-`replace_infill_buckets_v2` for execution-owned donors. Legacy finalizers
-continue to publish through the per-object callback with their plugin storage.
+`STEP_FINALIZE_SLICING` 3.0 requires `slic3r.pipeline` and lends an array of
+object records. To exchange roots, use `replace_infill_buckets_v2` with the
+explicit call and donors from its execution storage. The per-object legacy
+callback and its plugin storage are no longer available.
 
 `STEP_LAYER_HEIGHT` 1.1 adds a borrowed array of the unchanged object records.
 The host keeps the converted profiles and range arrays alive through

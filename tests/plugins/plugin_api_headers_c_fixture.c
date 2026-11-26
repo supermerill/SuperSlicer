@@ -225,14 +225,16 @@ _Static_assert(offsetof(pipeline_layer_height_payload, count) == 0 &&
 _Static_assert(_Generic(((pipeline_layer_height_payload *)0)->objects,
                         const run_ctx_layer_height_generation *: 1, default: 0),
                "Layer height borrows the legacy object records");
-_Static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR == 2u && SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR == 1u,
-               "Finalize slicing 2.1 adds a batched pipeline payload");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR == 3u && SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR == 0u,
+               "Finalize slicing 3.0 requires typed pipeline publication");
 _Static_assert(offsetof(pipeline_finalize_slicing_payload, count) == 0 &&
                sizeof(((pipeline_finalize_slicing_payload *)0)->count) == sizeof(uint32_t),
                "Finalize slicing payload starts with a 32-bit count");
 _Static_assert(_Generic(((pipeline_finalize_slicing_payload *)0)->objects,
                         const run_ctx_finalize_slicing *: 1, default: 0),
-               "Finalize slicing payload borrows the legacy object records");
+               "Finalize slicing payload borrows the object records");
+_Static_assert(offsetof(run_ctx_finalize_slicing, support_demand_computed) == 2 * sizeof(void *),
+               "Finalize slicing publishes the support flags directly after the object handles");
 _Static_assert(_Generic(&replace_infill_buckets_v2,
                         int32_t (*)(const plugin_call_context *, const object_handle *,
                                     const raw_final_infill_replacement *, uint32_t): 1, default: 0),
@@ -397,24 +399,13 @@ static const plugin_vtable c_plugin_table = {
     .run = c_plugin_run
 };
 
-/* Borrow but ignore the payload, storage and entries; return success without
-   mutation. Its exact C signature checks the finalization callback type. */
-static int32_t c_final_replace(const run_ctx_finalize_slicing *ctx, storage_handle *storage,
-    const raw_final_infill_replacement *entries, uint32_t count)
-{
-    (void)ctx; (void)storage; (void)entries; (void)count;
-    return 1;
-}
-
-/* Compile-only probe, never called: assign and invoke both finalization callbacks
+/* Compile-only probe, never called: invoke support lookup and the typed exchange
    and instantiate bridge payloads so missing fields or incompatible types fail. */
-void test_finalize_callback_types_c(run_ctx_finalize_slicing *ctx)
+void test_finalize_callback_types_c(const plugin_call_context *call, const run_ctx_finalize_slicing *ctx)
 {
-    final_replace_infill_fn replace = c_final_replace;
     c_bridge_surface_property surface = {0};
     c_bridge_volume_property volume = {0};
-    ctx->replace_infill_buckets = replace;
-    (void)ctx->replace_infill_buckets(ctx, NULL, NULL, 0);
+    (void)replace_infill_buckets_v2(call, ctx->object, NULL, 0);
     (void)ctx->get_requested_support_areas(NULL);
     (void)surface; (void)volume;
 }

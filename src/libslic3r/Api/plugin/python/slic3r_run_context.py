@@ -136,6 +136,10 @@ class PluginCall:
         self._api = api
         self._handle = ctypes.c_void_p(address)
 
+    def c_handle(self) -> ctypes.c_void_p:
+        """Borrow the call handle for synchronous typed host operations."""
+        return self._handle
+
     def is_cancelled(self) -> bool:
         """Return whether the Print or this execution has stopped."""
         return bool(self._api.host.plugin_call_is_cancelled(self._handle))
