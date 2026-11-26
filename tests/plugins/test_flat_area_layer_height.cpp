@@ -544,11 +544,12 @@ TEST_CASE("Shared host containment stops the bound layer height worker and the s
         PluginExecution execution(host, *plugin, print, STEP_LAYER_HEIGHT, run);
         REQUIRE_THROWS_AS(slic3r_api::PluginCall(execution.handle()).parallel_for(0, 1,
             [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
-                // Model an exception at the setter's C boundary without forcing allocation failure.
+                // Keep another Print bound while checking the setter's stopped destination.
+                const Orchestrator::RunScope unrelated = host.enter_run(other_run, &other);
                 try {
                     throw std::runtime_error("layer height host callback test failure");
                 } catch (...) {
-                    Steps::Detail::contain_callback_failure(host, STEP_LAYER_HEIGHT);
+                    Steps::Detail::contain_callback_failure(host, STEP_LAYER_HEIGHT, &print);
                 }
                 coord_t descriptors[]{scale_i(.2), scale_i(.2)};
                 inputs->context_step.set_layer_height_profile(inputs->context_step.object, descriptors, 2);

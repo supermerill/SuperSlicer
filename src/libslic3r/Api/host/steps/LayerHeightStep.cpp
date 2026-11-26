@@ -56,8 +56,10 @@ std::vector<coord_t> layer_profile_from_legacy_height_profile(const PrintObject 
 // failure is handed to contain_callback_failure(), which stops the step. There is no return value. When the
 // plugin stop is requested or the print is cancelled, it returns at once without touching the profile and
 // without a message (a cancelled print is not an error; the runner rethrows the cancellation).
-// Pipeline workers and legacy callbacks bind their execution before calling this setter.
-// With no Print argument, cancellation and failure handling use the run bound to this thread.
+// The object identifies the Print even when the worker has another run bound.
+void set_layer_height_profile(const object_handle *object_handler, coord_t *layer_descriptors,
+                              uint32_t descriptor_count) noexcept;
+
 void set_layer_height_profile(const object_handle *object_handler,
                               coord_t *layer_descriptors,
                               uint32_t descriptor_count) noexcept
@@ -66,7 +68,9 @@ void set_layer_height_profile(const object_handle *object_handler,
         return;
 
     PrintObject *object = const_cast<PrintObject *>(reinterpret_cast<const PrintObject *>(object_handler));
-    if (Orchestrator::instance().is_plugin_cancelled() || object->print()->canceled())
+    const Print *print = object->print();
+    Orchestrator &host = Orchestrator::instance();
+    if (Slic3r::Steps::Detail::owner_callback_stopped(host, STEP_LAYER_HEIGHT, *print))
         return;
     try {
         std::vector<coord_t> new_layer_profile;
@@ -75,7 +79,7 @@ void set_layer_height_profile(const object_handle *object_handler,
             new_layer_profile.push_back(layer_descriptors[i]);
         ApiInternal::PrintObjectAccess::set_layer_profile(*object, std::move(new_layer_profile));
     } catch (...) {
-        Slic3r::Steps::Detail::contain_callback_failure(Orchestrator::instance(), STEP_LAYER_HEIGHT);
+        Slic3r::Steps::Detail::contain_callback_failure(host, STEP_LAYER_HEIGHT, print);
     }
 }
 

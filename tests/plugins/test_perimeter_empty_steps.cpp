@@ -15,6 +15,7 @@
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/host/steps/PostSlicingStep.hpp"
 #include "libslic3r/Api/internal/LayerAccess.hpp"
 #include "libslic3r/Api/internal/LayerIslandAccess.hpp"
 #include "libslic3r/Api/internal/LayerRegionAccess.hpp"
@@ -39,6 +40,7 @@
 #include "libslic3r/Steps/StepPrepareForPeriemters.hpp"
 #include "libslic3r/Steps/StepSlicing.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
+#include "libslic3r/Steps/StepRunner.hpp"
 
 /* Exercise plugin lifecycle, mutable step outputs and direct perimeter publication.
    Recording plugins run on small sliced prints and inspect output after callbacks
@@ -263,6 +265,8 @@ public:
     // Bind the probe to the host that registers it.
     explicit PostPerimeterProbe(orchestrator_handle *host) : PluginPipeline(host) {}
     mutable bool saw_legacy_edit = false;
+    mutable bool probe_stopped_setters = false;
+    mutable bool refused_both = false;
     mutable raw_pipeline_status status = RAW_PIPELINE_CANCELLED;
 private:
     // Register a post-perimeter observer after the priority-zero legacy writer.
@@ -276,6 +280,20 @@ private:
     // Confirm the legacy writer ran before this probe and publish local progress.
     void pipeline_run(slic3r_api::PluginCall call, pipeline_post_perimeter_payload &payload, slic3r_api::EmptySession &) const override
     {
+        if (probe_stopped_setters) {
+            const run_ctx_post_perimeter_generation &object = payload.objects[0];
+            const layer_island_handle *island = layer_get_island(object_get_layer(object.object, 0), 0);
+            Print other;
+            Orchestrator &host = Orchestrator::instance();
+            Orchestrator::RunContext other_run;
+            const Orchestrator::RunScope unrelated = host.enter_run(other_run, &other);
+            const Print *owner = reinterpret_cast<const Print *>(object.print);
+            host.find_run_context(owner)->request_plugin_cancel();
+            const int fill = object.set_island_fill_areas(island, nullptr);
+            const int free = object.set_island_fill_free_areas(island, nullptr);
+            refused_both = fill == 0 && free == 0 && call.cancelled() && !host.is_plugin_cancelled(&other);
+            return;
+        }
         saw_legacy_edit = payload.count == 1 && g_post_mutator.saw_mutable_extrusion;
         call.progress(0.5, "Post-perimeter pipeline probe");
     }
@@ -1079,6 +1097,25 @@ TEST_CASE("Post-perimeter step exposes mutable perimeter outputs", "[plugins][pe
     REQUIRE(registered);
     probe.saw_legacy_edit = false;
     probe.status = RAW_PIPELINE_CANCELLED;
+    SECTION("both setters refuse a stopped owner while a different Print is bound")
+    {
+        const ExPolygons fill = generated_island.infill_areas();
+        const ExPolygons free = generated_island.infill_free_areas();
+        ScopedActivePlugins active_scope({"test.post_perimeter.pipeline"});
+        probe.probe_stopped_setters = true;
+        probe.refused_both = false;
+        CHECK_THROWS_AS(Test::Plugins::run_print_step(Steps::StepPostPerimeterGeneration::run_step, host, prepared.print),
+                        Steps::Detail::PluginStopped);
+        probe.probe_stopped_setters = false;
+        g_post_mutator.mutate_post_perimeter_outputs = false;
+        CHECK(probe.refused_both);
+        CHECK(probe.status == RAW_PIPELINE_CANCELLED);
+        CHECK(generated_island.infill_areas() == fill);
+        CHECK(generated_island.infill_free_areas() == free);
+        return;
+    }
+    SECTION("the pipeline observer sees the legacy edit")
+    {
     bool saw_progress = false;
     std::vector<int> completion;
     prepared.print.pipeline_progress().initialize({{STEP_POST_PERIMETER,
@@ -1107,6 +1144,7 @@ TEST_CASE("Post-perimeter step exposes mutable perimeter outputs", "[plugins][pe
     CHECK(mutated_island.infill_areas().empty());
     CHECK(mutated_island.infill_free_areas().empty());
     CHECK(mutated_island.infill_areas_bboxes().empty());
+    }
 }
 
 // The built-in providers must publish a complete pipeline table and count their assigned work.
@@ -1162,7 +1200,54 @@ TEST_CASE("Built-in post-perimeter providers report their completed work", "[plu
     prepared.print.set_status_silent();
 }
 
-// Validate the Wave package pipeline table from the configured repository without running geometry.
+// Run the linked Wave provider on an overhang whose fill-area setter refuses publication.
+TEST_CASE("Overhang Wave reports a refused fill area without asserting", "[plugins][perimeter][steps][wave]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *wave = host.get_plugin(EXTRA_PERIMETER_OVERHANG_WAVE);
+    REQUIRE(wave != nullptr);
+    PreparedPerimeterPrint prepared;
+    prepare_cube_print(prepared, perimeter_config({
+        {"extra_perimeters_on_overhangs", "1"}, {"perimeters", "2"},
+        {"bridged_infill_margin", "200%"}, {"bridge_precision", "10%"}, {"infill_overlap", "0"}
+    }));
+    PrintObject &object = prepared.print.object(0);
+    REQUIRE(object.layer_count() > 1);
+    replace_single_layer_island(object.layer(0), rectangle_expolygon(-12., -8., -3., 8.));
+    replace_single_layer_island(object.layer(1), rectangle_expolygon(-12., -8., 12., 8.));
+    rebuild_island_overlap_graph(object);
+    {
+        ScopedActivePlugins active_scope({SIMPLE_PERIMETER_GENERATOR});
+        Steps::StepGeneratePerimeter::clear(prepared.print);
+        Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, host, prepared.print);
+    }
+    run_ctx_post_perimeter_generation callbacks{};
+    callbacks.print = reinterpret_cast<const print_handle *>(&prepared.print);
+    callbacks.object = reinterpret_cast<const object_handle *>(&object);
+    callbacks.get_region_island_mutable_extrusion =
+        [](const layer_region_island_handle *handle, raw_extrusion_role) -> extrusion_entity_handle * {
+            LayerRegionIsland &island = *const_cast<LayerRegionIsland *>(reinterpret_cast<const LayerRegionIsland *>(handle));
+            return island.has_extrusion(LayerRegionIsland::PERIMETERS) ?
+                reinterpret_cast<extrusion_entity_handle *>(&island.mutable_extrusion(LayerRegionIsland::PERIMETERS)) : nullptr;
+        };
+    callbacks.set_island_fill_areas = [](const layer_island_handle *, const expolygon_collection_handle *) -> int32_t {
+        return 0;
+    };
+    callbacks.set_island_fill_free_areas = [](const layer_island_handle *, const expolygon_collection_handle *) -> int32_t {
+        return 0;
+    };
+    pipeline_post_perimeter_payload payload{1, &callbacks};
+    host.consume_plugin_messages();
+    CHECK_THROWS_AS(Test::Plugins::run_pipeline_plugin(host, prepared.print, STEP_POST_PERIMETER, *wave, &payload),
+                    Steps::Detail::PluginStopped);
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().plugin_id == wave->get_id());
+    CHECK(messages.front().message == "The host refused to update the island's fill areas.");
+}
+
+// Validate the Wave package pipeline table without running geometry across the two Windows hosts.
 TEST_CASE("The native Wave package registers its post-perimeter pipeline table", "[.][wave-package-table]")
 {
     REQUIRE(std::getenv("SLIC3R_TEST_OVERHANG_WAVE_REPOSITORY") != nullptr);
@@ -1308,6 +1393,97 @@ TEST_CASE("Post-slicing completes legacy and native editors before attaching reg
         CHECK(island.regions().count(&object.layer(0).region(0)) == 1);
         CHECK_FALSE(island.overlaps_above.empty());
     }
+}
+
+// Stop through the real layer mutator while another Print is bound, then reject follow-up
+// writes and preserve the host diagnostic through a failed run result and finalization.
+TEST_CASE("Post-slicing keeps the host failure after pipeline finalization", "[plugins][post-slicing][pipeline-v2]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("slicing.xy_size_compensation");
+    REQUIRE(plugin != nullptr);
+    PreparedPerimeterPrint prepared;
+    prepare_cube_print(prepared, perimeter_config({}));
+    Layer &layer = prepared.print.object(0).layer(0);
+    REQUIRE(layer.region_count() == 1);
+    REQUIRE_FALSE(layer.lslices().empty());
+    ApiInternal::LayerAccess::add_region(layer, layer.region(0).region());
+    const coord_t outside_clipper = coord_t(0x4000000000000000LL);
+    set_single_region_area(layer.region(1), ExPolygon(Polygon({Point(0, 0), Point(outside_clipper, 0),
+                                                               Point(0, outside_clipper)})));
+    const ExPolygons before = layer.lslices();
+    ExPolygons source{rectangle_expolygon(-1., -1., 1., 1.)};
+    struct Probe {
+        run_ctx_post_slicing callbacks;
+        layer_handle *layer;
+        ExPolygons &source;
+        Print *other = nullptr;
+        Orchestrator::RunContext *other_run = nullptr;
+        bool joined = false;
+        bool worker_stopped = false;
+        raw_pipeline_status outcome = RAW_PIPELINE_SUCCESS;
+    } probe{ApiHost::Steps::make_post_slicing_run_context(prepared.print, 0),
+            reinterpret_cast<layer_handle *>(&layer), source};
+    Print other;
+    Orchestrator::RunContext run, other_run;
+    host.consume_plugin_messages();
+    SECTION("a valid layer with no registered execution is refused")
+    {
+        const Orchestrator::RunScope unrelated = host.enter_run(other_run, &other);
+        probe.callbacks.layer_assign_islands_by_moving_contents(probe.layer,
+            reinterpret_cast<expolygon_collection_handle *>(&source));
+        const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+        REQUIRE(messages.size() == 1);
+        CHECK(messages.front().message == "Host mutation requires a registered Print execution.");
+        CHECK_FALSE(host.is_plugin_cancelled(&other));
+        const Orchestrator::RunScope unbound = host.bind_run(nullptr);
+        CHECK_FALSE(host.is_plugin_cancelled());
+    }
+    SECTION("the host failure is first even if run returns failure and finalize tries to report")
+    {
+        const Orchestrator::RunScope owner = host.enter_run(run, &prepared.print);
+        probe.other = &other;
+        probe.other_run = &other_run;
+        const raw_pipeline_interface table{
+            {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+             SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, &probe},
+            [](void *state, const plugin_call_context *, void *) -> void * { return state; },
+            [](void *state, const plugin_call_context *context, void *, void *) -> int32_t {
+                Probe &result = *static_cast<Probe *>(state);
+                const slic3r_api::PluginCall call(context);
+                try {
+                    call.parallel_for(0, 1, [&](slic3r_api::PluginCall worker, uint32_t, storage_handle *) {
+                        const Orchestrator::RunScope unrelated =
+                            Orchestrator::instance().enter_run(*result.other_run, result.other);
+                        result.callbacks.layer_recompute_slices_and_islands_from_layer_region(result.layer);
+                        result.worker_stopped = worker.cancelled();
+                        result.callbacks.layer_assign_islands_by_moving_contents(result.layer,
+                            reinterpret_cast<expolygon_collection_handle *>(&result.source));
+                        worker.error("late worker error");
+                    });
+                } catch (const slic3r_api::PluginCancelled &) {
+                    result.joined = true;
+                }
+                return 1;
+            },
+            [](void *state, const plugin_call_context *context, void *, void *, raw_pipeline_status status) {
+                static_cast<Probe *>(state)->outcome = status;
+                slic3r_api::PluginCall(context).error("late finalize error");
+            }};
+        CHECK_THROWS_WITH(Steps::Detail::run_pipeline_plugin(host, prepared.print, STEP_POST_SLICING, *plugin,
+                          table, nullptr), Catch::Matchers::Contains("after a host failure"));
+        CHECK(probe.joined);
+        CHECK(probe.worker_stopped);
+        CHECK(probe.outcome == RAW_PIPELINE_CANCELLED);
+        CHECK(run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host);
+        CHECK_FALSE(host.is_plugin_cancelled(&other));
+        const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+        REQUIRE(messages.size() == 1);
+        CHECK(messages.front().message == "Coordinate outside allowed range");
+    }
+    CHECK(layer.lslices() == before);
+    CHECK(source.size() == 1);
 }
 
 TEST_CASE("Perimeter clear resets retained region fill caches", "[plugins][perimeter][steps][cache]")

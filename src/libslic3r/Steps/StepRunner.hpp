@@ -162,14 +162,30 @@ public:
     using RuntimeError::RuntimeError;
 };
 
+// Check the registered owner of a mutable handle without consulting the thread or global stop flags.
+// Report an unregistered owner without stopping any Print; contain lookup and diagnostic failures.
+inline bool owner_callback_stopped(Orchestrator &orchestrator, slicing_step_t step, const Print &print) noexcept
+{
+    try {
+        if (const Orchestrator::RunContext *run = orchestrator.find_run_context(&print))
+            return print.canceled() || run->plugin_cancel_requested();
+        orchestrator.add_plugin_message(Orchestrator::PluginMessageLevel::Error, nullptr, step,
+                                        "Host mutation requires a registered Print execution.");
+    } catch (...) {
+    }
+    return true;
+}
+
 // Claim the first host failure for this Print or for the execution bound to this thread.
-// Without a registered execution, retain the host's usual stop behavior.
+// A supplied owner without an execution must not stop another run or the global host.
 inline bool claim_first_host_failure(Orchestrator &orchestrator, const Print *print)
 {
     if (print != nullptr && print->canceled())
         return false;
     if (Orchestrator::RunContext *run = orchestrator.find_run_context(print))
         return run->try_stop_on_host_error();
+    if (print != nullptr)
+        return false;
     orchestrator.request_plugin_cancel_after_host_failure(print);
     return true;
 }
@@ -187,7 +203,7 @@ inline void contain_callback_failure(Orchestrator &orchestrator, slicing_step_t 
     // allocate, so their failure is swallowed: it must neither escape nor undo the cancellation request.
     const auto record = [&orchestrator, step, print](const char *message) noexcept {
         try {
-            if (step == STEP_INFILL || step == STEP_LAYER_EXTRUSION_EDIT) {
+            if (print != nullptr || step == STEP_INFILL || step == STEP_LAYER_EXTRUSION_EDIT) {
                 if (!claim_first_host_failure(orchestrator, print))
                     return;
             } else
@@ -201,7 +217,14 @@ inline void contain_callback_failure(Orchestrator &orchestrator, slicing_step_t 
     try {
         throw;
     } catch (const PluginStopped &) {
-        orchestrator.request_plugin_cancel(print);
+        if (print == nullptr)
+            orchestrator.request_plugin_cancel();
+        else
+            try {
+                if (Orchestrator::RunContext *run = orchestrator.find_run_context(print))
+                    run->request_plugin_cancel();
+            } catch (...) {
+            }
     } catch (const CanceledException &) {
     } catch (const std::exception &error) {
         record(error.what());

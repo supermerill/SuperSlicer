@@ -5,6 +5,7 @@
 // because it cannot throw, the two writers run their throwing work in a try block and hand a failure to
 // Detail::contain_callback_failure(), which records it and stops the step. Once a stop is requested, the
 // writers return 0 at once without touching the island and without a new message.
+// The island's owning layer identifies the Print that receives the stop.
 
 /* StepSelectorTraits.hpp defines the selector metadata this module registers with Orchestrator, the plugin manager.
    Call graph:
@@ -106,13 +107,25 @@ extrusion_entity_handle *get_region_island_mutable_extrusion_callback(
 // island; returns 0 at once (no change, no new message) when the plugin stop is already requested.
 // Otherwise the copy, ensure_valid() and the bounding-box computation inside set_infill_areas() may throw
 // (bad_alloc); they all run before the island is written, so on a contained failure the island is
-// unchanged and contain_callback_failure() stops the step. A print cancellation is not checked here: the
-// runner rethrows the cancellation at the phase boundary.
+// unchanged and contain_callback_failure() stops its Print's run. An unregistered owner is diagnosed,
+// and a cancelled Print is refused without a write.
+int32_t set_island_fill_areas_callback(const layer_island_handle *island_handle,
+                                      const expolygon_collection_handle *areas_handle) noexcept;
+
+// Replace the free-fill areas with a validated copy; preserve them on stop or failure.
+int32_t set_island_fill_free_areas_callback(const layer_island_handle *island_handle,
+                                           const expolygon_collection_handle *areas_handle) noexcept;
+
 int32_t set_island_fill_areas_callback(const layer_island_handle *island_handle,
                                        const expolygon_collection_handle *areas_handle) noexcept
 {
     LayerSliceIsland *island = to_layer_island(island_handle);
-    if (island == nullptr || Orchestrator::instance().is_plugin_cancelled())
+    if (island == nullptr)
+        return 0;
+    const Layer *layer = island->layer();
+    const Print *print = layer != nullptr && layer->object() != nullptr ? layer->object()->print() : nullptr;
+    Orchestrator &host = Orchestrator::instance();
+    if (print == nullptr || Detail::owner_callback_stopped(host, STEP_POST_PERIMETER, *print))
         return 0;
 
     try {
@@ -121,20 +134,21 @@ int32_t set_island_fill_areas_callback(const layer_island_handle *island_handle,
         ApiInternal::LayerIslandAccess::set_infill_areas(*island, std::move(areas));
         return 1;
     } catch (...) {
-        Detail::contain_callback_failure(Orchestrator::instance(), STEP_POST_PERIMETER);
+        Detail::contain_callback_failure(host, STEP_POST_PERIMETER, print);
         return 0;
     }
 }
 
-// Same contract as set_island_fill_areas_callback() for the free (no-encroachment) areas: the copy and
-// ensure_valid() may throw and run first; the final write is a non-throwing move, so a failure leaves the
-// island unchanged, returns 0 and stops the step. A NULL island returns 0 without stopping; an already
-// requested plugin stop returns 0 at once with no change and no message.
 int32_t set_island_fill_free_areas_callback(const layer_island_handle *island_handle,
                                             const expolygon_collection_handle *areas_handle) noexcept
 {
     LayerSliceIsland *island = to_layer_island(island_handle);
-    if (island == nullptr || Orchestrator::instance().is_plugin_cancelled())
+    if (island == nullptr)
+        return 0;
+    const Layer *layer = island->layer();
+    const Print *print = layer != nullptr && layer->object() != nullptr ? layer->object()->print() : nullptr;
+    Orchestrator &host = Orchestrator::instance();
+    if (print == nullptr || Detail::owner_callback_stopped(host, STEP_POST_PERIMETER, *print))
         return 0;
 
     try {
@@ -143,7 +157,7 @@ int32_t set_island_fill_free_areas_callback(const layer_island_handle *island_ha
         ApiInternal::LayerIslandAccess::infill_free_areas_mutable(*island) = std::move(areas);
         return 1;
     } catch (...) {
-        Detail::contain_callback_failure(Orchestrator::instance(), STEP_POST_PERIMETER);
+        Detail::contain_callback_failure(host, STEP_POST_PERIMETER, print);
         return 0;
     }
 }

@@ -31,54 +31,64 @@ namespace {
 // contain_callback_failure(), which stops the step. The source is cleared only after success. When the
 // plugin stop is requested or the print is cancelled, it returns at once: the layer and the source are
 // untouched and no message is added (a cancelled print is not an error; the runner rethrows it).
+void layer_assign_islands_by_moving_contents(layer_handle *me, expolygon_collection_handle *in_out_islands) noexcept;
+
+// Rebuild the layer slices from its islands; preserve the layer on stop or failure.
+void layer_recompute_slices_from_islands(layer_handle *me) noexcept;
+
+// Rebuild slices and islands from the layer regions; preserve the layer on stop or failure.
+void layer_recompute_slices_and_islands_from_layer_region(layer_handle *me) noexcept;
+
 void layer_assign_islands_by_moving_contents(layer_handle *me, expolygon_collection_handle *in_out_islands) noexcept
 {
     if (me == nullptr || in_out_islands == nullptr)
         return;
 
     Layer &layer = *reinterpret_cast<Layer *>(me);
-    if (Orchestrator::instance().is_plugin_cancelled() || layer.object()->print()->canceled())
+    const Print *print = layer.object()->print();
+    Orchestrator &host = Orchestrator::instance();
+    if (Slic3r::Steps::Detail::owner_callback_stopped(host, STEP_POST_SLICING, *print))
         return;
 
     ExPolygons *islands = reinterpret_cast<ExPolygons *>(in_out_islands);
     try {
-        ApiInternal::LayerAccess::set_islands(*reinterpret_cast<Layer *>(me), std::move(*islands));
+        ApiInternal::LayerAccess::set_islands(layer, std::move(*islands));
     } catch (...) {
-        Slic3r::Steps::Detail::contain_callback_failure(Orchestrator::instance(), STEP_POST_SLICING);
+        Slic3r::Steps::Detail::contain_callback_failure(host, STEP_POST_SLICING, print);
         return;
     }
     islands->clear();
 }
 
-// Rebuild the layer slices from its islands. The native call is transactional: on failure the layer is
-// unchanged and contain_callback_failure() stops the step. Like the other mutators, it returns at once
-// when the plugin stop is requested or the print is cancelled.
 void layer_recompute_slices_from_islands(layer_handle *me) noexcept
 {
-    if (me == nullptr ||
-        Orchestrator::instance().is_plugin_cancelled() ||
-        reinterpret_cast<Layer *>(me)->object()->print()->canceled())
+    if (me == nullptr)
+        return;
+    Layer &layer = *reinterpret_cast<Layer *>(me);
+    const Print *print = layer.object()->print();
+    Orchestrator &host = Orchestrator::instance();
+    if (Slic3r::Steps::Detail::owner_callback_stopped(host, STEP_POST_SLICING, *print))
         return;
     try {
-        ApiInternal::LayerAccess::recompute_slices_from_islands(*reinterpret_cast<Layer *>(me));
+        ApiInternal::LayerAccess::recompute_slices_from_islands(layer);
     } catch (...) {
-        Slic3r::Steps::Detail::contain_callback_failure(Orchestrator::instance(), STEP_POST_SLICING);
+        Slic3r::Steps::Detail::contain_callback_failure(host, STEP_POST_SLICING, print);
     }
 }
 
-// Rebuild the layer slices and islands from the layer regions. Same failure behaviour as above: the layer
-// is unchanged and the step is stopped. Like the other mutators, it returns at once when the plugin stop
-// is requested or the print is cancelled.
 void layer_recompute_slices_and_islands_from_layer_region(layer_handle *me) noexcept
 {
-    if (me == nullptr ||
-        Orchestrator::instance().is_plugin_cancelled() ||
-        reinterpret_cast<Layer *>(me)->object()->print()->canceled())
+    if (me == nullptr)
+        return;
+    Layer &layer = *reinterpret_cast<Layer *>(me);
+    const Print *print = layer.object()->print();
+    Orchestrator &host = Orchestrator::instance();
+    if (Slic3r::Steps::Detail::owner_callback_stopped(host, STEP_POST_SLICING, *print))
         return;
     try {
-        ApiInternal::LayerAccess::recompute_slices_from_layer_regions(*reinterpret_cast<Layer *>(me));
+        ApiInternal::LayerAccess::recompute_slices_from_layer_regions(layer);
     } catch (...) {
-        Slic3r::Steps::Detail::contain_callback_failure(Orchestrator::instance(), STEP_POST_SLICING);
+        Slic3r::Steps::Detail::contain_callback_failure(host, STEP_POST_SLICING, print);
     }
 }
 

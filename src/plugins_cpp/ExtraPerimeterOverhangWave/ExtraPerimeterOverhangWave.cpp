@@ -912,11 +912,19 @@ void prepend_extra_perimeter_zone_groups_to_root(storage_handle *storage,
     root.disable_reverse();
 }
 
+// Publish independently staged area replacements. Stop before the next write on cancellation
+// or when the host rejects a replacement, reporting only refusals without an existing stop.
 void update_fill_areas(storage_handle *storage,
                        const run_ctx_post_perimeter_generation &ctx,
                        const LayerIsland &island,
                        const OverhangGenerationOutput &generated,
-                       coord_t infill_overlap)
+                       coord_t infill_overlap, PluginCall call);
+
+void update_fill_areas(storage_handle *storage,
+                       const run_ctx_post_perimeter_generation &ctx,
+                       const LayerIsland &island,
+                       const OverhangGenerationOutput &generated,
+                       coord_t infill_overlap, PluginCall call)
 {
     // The generated paths now occupy part of the infill area. Keep the strict
     // free area conservative, and rebuild the wider fill area with the same
@@ -941,11 +949,15 @@ void update_fill_areas(storage_handle *storage,
     }
 
     const int32_t fill_ok = ctx.set_island_fill_areas(island.handle(), next_fill_areas.handle());
+    call.throw_if_cancelled();
+    if (fill_ok == 0) {
+        call.error("The host refused to update the island's fill areas.");
+        return;
+    }
     const int32_t free_ok = ctx.set_island_fill_free_areas(island.handle(), next_free_areas.handle());
-    assert(fill_ok != 0);
-    assert(free_ok != 0);
-    (void)fill_ok;
-    (void)free_ok;
+    call.throw_if_cancelled();
+    if (free_ok == 0)
+        call.error("The host refused to update the island's free fill areas.");
 }
 
 MutableExtrusionEntity first_mutable_perimeter_root(const run_ctx_post_perimeter_generation &ctx,
@@ -1013,7 +1025,8 @@ void process_island(const run_ctx_post_perimeter_generation &ctx,
     }
 
     prepend_extra_perimeter_zone_groups_to_root(storage, root, generated.extra_perimeters);
-    update_fill_areas(storage, ctx, island, generated, infill_overlap_for_island(island, perimeter_flow, external_flow));
+    update_fill_areas(storage, ctx, island, generated, infill_overlap_for_island(island, perimeter_flow, external_flow),
+                      run_ctx);
 }
 
 void process_layer(uint32_t layer_idx,
