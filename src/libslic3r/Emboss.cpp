@@ -536,7 +536,8 @@ bool fill_trouble_holes(const Polygons &holes, const Points &duplicates, const P
     if (fill.empty())
         return false;
 
-    shape = union_ex(shape, fill);
+    // The holes are a few units wide: Clipper's usual cleanup at SCALED_EPSILON would erase what they add.
+    shape = union_ex_without_cleanup(shape, fill);
     return true;
 }
 
@@ -634,7 +635,8 @@ bool heal_dupl_inter(ExPolygons &shape, unsigned max_iteration)
             holes.push_back(hole);
         }
 
-        shape = Slic3r::diff_ex(shape, holes, ApplySafetyOffset::No);
+        // The holes are a few units wide: Clipper's usual cleanup at SCALED_EPSILON would erase their notches.
+        shape = Slic3r::diff_ex_without_cleanup(shape, holes);
         // ApplySafetyOffset::Yes is incompatible with function fill_trouble_holes
     }
 

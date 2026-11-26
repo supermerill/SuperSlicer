@@ -1543,6 +1543,35 @@ Slic3r::ExPolygons diff_ex(const Slic3r::SurfacesPtr &subject, const Slic3r::Pol
 Slic3r::ExPolygons diff_ex(const Slic3r::SurfacesPtr &subject, const Slic3r::ExPolygons &clip, ApplySafetyOffset do_safety_offset)
     { return _clipper_ex(ClipperLib::ctDifference, ClipperUtils::SurfacesPtrProvider(subject), ClipperUtils::ExPolygonsProvider(clip), do_safety_offset); }
 
+// Same passes as clipper_do_polytree(): the operation, the removal of small areas, then a union that
+// builds the hierarchy. Both Clipper instances keep their output vertices, however close.
+static Slic3r::ExPolygons clipper_ex_without_cleanup(ClipperLib::ClipType clip_type, const Slic3r::ExPolygons &subject,
+    const Slic3r::Polygons &clip)
+{
+    CLIPPER_UTILS_TIME_LIMIT_MILLIS(CLIPPER_UTILS_TIME_LIMIT_DEFAULT);
+    ClipperLib::Paths output;
+    {
+        ClipperLib::Clipper clipper;
+        clipper.CleanDistance(0.);
+        clipper.AddPaths(ClipperUtils::ExPolygonsProvider(subject), ClipperLib::ptSubject, true);
+        clipper.AddPaths(ClipperUtils::PolygonsProvider(clip), ClipperLib::ptClip, true);
+        clipper.Execute(clip_type, output, ClipperLib::pftNonZero, ClipperLib::pftNonZero);
+    }
+    if (output.empty())
+        return {};
+    remove_small_areas(output);
+    ClipperLib::Clipper clipper;
+    clipper.CleanDistance(0.);
+    clipper.AddPaths(output, ClipperLib::ptSubject, true);
+    ClipperLib::PolyTree polytree;
+    clipper.Execute(ClipperLib::ctUnion, polytree, ClipperLib::pftNonZero, ClipperLib::pftNonZero);
+    return PolyTreeToExPolygons(std::move(polytree));
+}
+Slic3r::ExPolygons diff_ex_without_cleanup(const Slic3r::ExPolygons &subject, const Slic3r::Polygons &clip)
+    { return clipper_ex_without_cleanup(ClipperLib::ctDifference, subject, clip); }
+Slic3r::ExPolygons union_ex_without_cleanup(const Slic3r::ExPolygons &subject, const Slic3r::Polygons &subject2)
+    { return clipper_ex_without_cleanup(ClipperLib::ctUnion, subject, subject2); }
+
 Slic3r::ExPolygons intersection_ex(const Slic3r::Polygons &subject, const Slic3r::Polygons &clip, ApplySafetyOffset do_safety_offset)
     { return _clipper_ex(ClipperLib::ctIntersection, ClipperUtils::PolygonsProvider(subject), ClipperUtils::PolygonsProvider(clip), do_safety_offset); }
 Slic3r::ExPolygons intersection_ex(const Slic3r::Polygons &subject, const Slic3r::ExPolygons &clip, ApplySafetyOffset do_safety_offset)
