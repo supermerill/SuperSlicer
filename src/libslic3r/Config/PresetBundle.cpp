@@ -70,7 +70,7 @@ Main loading and composition paths:
         bundle_option_identity - match canonical names and registered simple aliases, retaining unknown names.
     PrintConfigDef::handle_legacy_map - convert surviving source names and values before typed parsing.
     validate_preset_custom_settings / preserve_unknown_preset_settings - retain valid unrecognized settings.
-    Preset::normalize - adjust parsed options after default copies and invalid-value replacements are applied.
+    Preset::normalize - adjust parsed options after default copies, invalid-value replacements and the removal of misplaced keys.
   PresetBundle::load_config_file_config - split an external configuration into matching presets.
     parse_profile_sections / apply_profile_section - restore permitted project profile metadata to each copy.
   PresetBundle::full_config - compose selected presets with the separate project configuration.
@@ -98,8 +98,8 @@ Representative direct calls (branches are not a timeline):
         |-- pt::read_ini()
         |-- flatten_configbundle_hierarchy()
         |-- validate_preset_custom_settings()
-        |-- Preset::normalize()
         |-- preserve_unknown_preset_settings()
+        |-- Preset::normalize()
         `-- presets->load_preset()
 
     PresetBundle::full_config()
@@ -1874,8 +1874,6 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_configbundle(
                 throw ConfigurationError(format("Invalid configuration bundle \"%1%\", section [%2%]: ", path, section.first) + e.what());
             }
             validate_preset_custom_settings(config);
-            if (!defaults_state.active)
-                Preset::normalize(config);
             // Report configuration fields, which are misplaced into a wrong group.
             ConfigSubstitutions preserved_substitutions = std::move(substitution_context).data();
             std::string incorrect_keys = Preset::remove_invalid_keys(config, *default_config, &preserved_substitutions);
@@ -1883,9 +1881,9 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_configbundle(
             if (! incorrect_keys.empty())
                 BOOST_LOG_TRIVIAL(error) << "Error in a Vendor Config Bundle \"" << path << "\": The printer preset \"" << 
                     section.first << "\" contains the following incorrect keys: " << incorrect_keys << ", which were removed";
-            // A technology change can leave inherited FFF vectors in an SLA preset; filter them before resizing vectors.
-            if (defaults_state.active)
-                Preset::normalize(config);
+            // Normalize only once the misplaced keys are removed: a technology change can leave inherited FFF vectors
+            // in an SLA preset, and a misplaced nozzle_diameter would be read as the extruder count of a printer.
+            Preset::normalize(config);
             if (flags.has(LoadConfigBundleAttribute::LoadSystem) && presets == &printers) {
                 // Filter out printer presets, which are not mentioned in the vendor profile.
                 // These presets are considered not installed.
