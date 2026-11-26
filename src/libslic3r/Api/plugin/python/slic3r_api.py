@@ -1036,6 +1036,10 @@ class Slic3rAPI:
     def triangle_mesh(self, handle: int) -> TriangleMesh:
         return TriangleMesh(self, handle)
 
+    @abi_requires_headers("steps/slic3r_step_post_infill.h")
+    def post_infill_context(self, run_ctx_address: int) -> PostInfillContext | None:
+        return PostInfillContext.from_post_infill_run_context(self, run_ctx_address)
+
     @abi_requires_headers("steps/slic3r_step_layer_height.h")
     def layer_height_context(self, run_ctx_address: int) -> LayerHeightContext | None:
         return LayerHeightContext.from_layer_height_run_context(self, run_ctx_address)
@@ -1052,17 +1056,9 @@ class Slic3rAPI:
     def post_perimeter_context(self, run_ctx_address: int) -> PostPerimeterContext | None:
         return PostPerimeterContext.from_post_perimeter_run_context(self, run_ctx_address)
 
-    @abi_requires_headers("steps/slic3r_step_post_infill.h")
-    def post_infill_context(self, run_ctx_address: int) -> PostInfillContext | None:
-        return PostInfillContext.from_post_infill_run_context(self, run_ctx_address)
-
     @abi_requires_headers("steps/slic3r_step_perimeter.h")
     def perimeter_context(self, run_ctx_address: int) -> PerimeterContext | None:
         return PerimeterContext.from_perimeter_run_context(self, run_ctx_address)
-
-    @abi_requires_headers("steps/slic3r_step_surface_generation.h")
-    def surface_generation_context(self, run_ctx_address: int) -> SurfaceGenerationContext | None:
-        return SurfaceGenerationContext.from_surface_generation_run_context(self, run_ctx_address)
 
     @abi_requires_headers("steps/slic3r_step_pre_perimeter.h")
     def pre_perimeter_context(self, address: int) -> PrePerimeterContext | None:

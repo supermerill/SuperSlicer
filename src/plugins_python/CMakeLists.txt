@@ -260,7 +260,7 @@ if (TARGET Python3::Python)
         python_initial_typed_surface_builder_package
         python.surface.initial_typed_surface_builder
         surface/initial_typed_surface_builder.py
-        VERSION 1.0.0
+        VERSION 1.0.1
         CHANGELOG surface/initial_typed_surface_builder.changelog.json
         NAME "Python initial typed surface builder"
         DESCRIPTION "Python example that creates initial bottom, internal, and top infill surfaces."

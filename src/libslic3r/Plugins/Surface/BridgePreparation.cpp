@@ -132,9 +132,10 @@ double direction(orchestrator_handle *orch, const Config &print_config, const La
     const ExPolygonCollection &core, const ExPolygonCollection &lower, uint32_t layer_idx, bool &from_user,
     const Config &fallback, uint32_t fallback_layer, PluginCall run_ctx, bool external);
 // Copy the source surface's data onto the extended area, store its chosen angle
-// and mark it with BridgeSurfaceInfo. A failed angle write throws before replacement.
+// and mark it with BridgeSurfaceInfo. Borrow the worker call for the metadata
+// copy. A failed angle or type write throws before the bridge info is stored.
 void append_prepared(const run_ctx_surface_generation &ctx, Destination &destination, const Piece &source,
-    const ExPolygonCollection &areas, double angle, const BridgeSurfaceInfo &info);
+    const ExPolygonCollection &areas, double angle, const BridgeSurfaceInfo &info, PluginCall run_ctx);
 // Group nearby bridges before they take area from the surrounding infill. Each
 // member must match the group's representative, not just its immediate neighbor.
 std::vector<std::vector<size_t>> make_groups(storage_handle *storage,const std::vector<Candidate> &candidates,
@@ -417,7 +418,7 @@ void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation 
         info.policy_signature=(1469598103934665603ull^uint64_t(candidate.margins.axial))*1099511628211ull;
         info.policy_signature=(info.policy_signature^uint64_t(candidate.margins.uniform))*1099511628211ull;
         info.angle_from_user=candidate.from_user; info.extension_requested=candidate.margins.axial>0 || candidate.margins.uniform>0;
-        append_prepared(ctx,outputs[destination],source,expanded.readonly(),candidate.angle,info);
+        append_prepared(ctx,outputs[destination],source,expanded.readonly(),candidate.angle,info,run_ctx);
     }
     prepare_internal(orch,ctx,storage,island,layer_idx,island_idx,pieces,internals,sparse.readonly(),lower.readonly(),
         first_destination,outputs,claimed,run_ctx);
@@ -426,7 +427,7 @@ void prepare_island(orchestrator_handle *orch, const run_ctx_surface_generation 
         StoredExPolygonCollection remaining=piece.area.readonly().clone(storage);
         const std::map<const layer_region_handle *,StoredExPolygonCollection>::const_iterator reserved=claimed.find(piece.region.handle());
         if (reserved!=claimed.end()) remaining=subtract(storage,remaining.readonly(),reserved->second.readonly());
-        if (!remaining.empty()) ctx.append_surface_like(outputs[piece.destination].output.mutable_handle(),piece.source.handle(),remaining.handle());
+        if (!remaining.empty()) ctx.append_surface_like(run_ctx.context(), outputs[piece.destination].output.mutable_handle(),piece.source.handle(),remaining.handle());
     }
 
     // Check for missing, overlapping or extra fill area before changing the island.
@@ -584,10 +585,10 @@ double direction(orchestrator_handle *orch, const Config &print_config, const La
 }
 
 void append_prepared(const run_ctx_surface_generation &ctx, Destination &destination, const Piece &source,
-    const ExPolygonCollection &areas, double angle, const BridgeSurfaceInfo &info)
+    const ExPolygonCollection &areas, double angle, const BridgeSurfaceInfo &info, PluginCall run_ctx)
 {
     const uint32_t start=destination.output.size();
-    ctx.append_surface_like(destination.output.mutable_handle(),source.source.handle(),areas.handle());
+    ctx.append_surface_like(run_ctx.context(), destination.output.mutable_handle(),source.source.handle(),areas.handle());
     for (uint32_t idx=start; idx<destination.output.size(); ++idx) {
         if (info.core_rule==2 && !destination.output.set_type(idx,source.source.type()|RAW_SURFACE_TYPE_MOD_BRIDGE))
             throw std::runtime_error("The internal bridge classification could not be stored.");
@@ -711,7 +712,7 @@ void prepare_internal(orchestrator_handle *orch,const run_ctx_surface_generation
             info.logical_key=(info.logical_key^value)*1099511628211ull;
         info.policy_signature=(uint64_t(extension)^uint64_t(scale_i(reach)))*1099511628211ull;
         info.angle_from_user=from_user;info.extension_requested=extension;
-        append_prepared(ctx,outputs[destination],piece,expanded.readonly(),angle,info);
+        append_prepared(ctx,outputs[destination],piece,expanded.readonly(),angle,info,run_ctx);
     }
 }
 

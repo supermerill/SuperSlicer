@@ -296,8 +296,9 @@ TEST_CASE("TopSurfaceExpansion does not publish when copying a retained bridge f
             return ApiInternal::LayerRegionAccess::set_fill_surfaces(reinterpret_cast<LayerRegionIsland *>(target),
                                                                      reinterpret_cast<SurfaceCollection *>(surfaces));
         },
-        [](surface_collection_handle *, const surface_handle *, const expolygon_collection_handle *) {
-            Orchestrator::instance().request_plugin_cancel_after_host_failure();
+        [](const plugin_call_context *call, surface_collection_handle *, const surface_handle *, const expolygon_collection_handle *) {
+            if (const PluginExecution *execution = PluginExecution::from_handle(call))
+                execution->run_context().request_plugin_cancel_after_host_failure();
         }};
     pipeline_surface_generation_payload payload{1, &record};
     Orchestrator::RunContext run;

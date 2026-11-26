@@ -327,7 +327,7 @@ void process_surface_marker_surface(storage_handle *storage,
     if (surface_type_is_solid(surface.type())) {
         StoredExPolygonCollection single(storage);
         single.push_back(surface.expolygon());
-        ctx.append_surface_like(surface_output.mutable_handle(),surface.handle(),single.handle());
+        ctx.append_surface_like(run_ctx.context(), surface_output.mutable_handle(),surface.handle(),single.handle());
         return;
     }
 

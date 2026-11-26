@@ -1375,6 +1375,7 @@ class AbiPackagingTests(unittest.TestCase):
             bindings = self.analyzer.build_binding_index(runtime, catalog)
             full_count = len(catalog.headers)
             self.assertEqual(bindings.symbols["SKIP"], {"slic3r_pipeline_interface.h"})
+            self.assertEqual(catalog.headers["steps/slic3r_step_surface_generation.h"]["version"], [2, 0])
             entries = [
                 (plugins / "examples/example_python_plugin.py", "steps/slic3r_step_post_slicing.h"),
                 (plugins / "polyholes/polyholes_low_level.py", "steps/slic3r_step_post_slicing.h"),

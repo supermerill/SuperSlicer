@@ -15,8 +15,7 @@ Context contents
 ----------------
 
 Pipeline providers borrow a SurfaceGenerationBatch and visit its assigned
-SurfaceGenerationObject records inside bound tasks. Legacy providers borrow
-a SurfaceGenerationContext from their run context address. Both expose:
+SurfaceGenerationObject records inside bound tasks. Each record exposes:
 
 * read-only surface_generation_print() and surface_generation_object() views;
   the plugin iterates layers, islands, and LayerRegionIslands through the
@@ -25,17 +24,16 @@ a SurfaceGenerationContext from their run context address. Both expose:
   after the plugin has resolved the destination extruder;
 * set_fill_surfaces() and set_fill_surface_groups(), which build host-owned
   Surface objects from ExPolygon areas and move them into a LayerRegionIsland;
-* append_surface_like(), for copying the non-geometric attributes of an
-  existing Surface while replacing its geometry;
+* append_surface_like(call, ...), for copying the non-geometric attributes of
+  an existing Surface using the current pipeline worker's call;
 * clear_fill_surfaces(), which removes the surfaces from one destination.
 
 Use Execution.call for pipeline cancellation, progress and diagnostics.
-The legacy context supplies those operations directly.
 
 Typical use
 -----------
 
-    ctx = api.surface_generation_context(run_ctx_address)
+    ctx = execution.payload.object_at(0)
     obj = ctx.surface_generation_object()
     for layer in obj.layers():
         for island in layer.islands():
@@ -57,15 +55,12 @@ from typing import Iterator
 
 from slic3r_api_generated import (
     PipelineSurfaceGenerationPayload,
-    PluginRunContext,
-    RunCtxSurfaceGeneration,
-    STEP_SURFACE_GENERATION,
 )
 from slic3r_datatree_views import LayerRegionIsland, Object, Print
 from slic3r_geometry_views import ExPolygonCollection
 from slic3r_surface_views import Surface
 from slic3r_abi import abi_requires_headers
-from slic3r_run_context import PluginRunContextView
+from slic3r_run_context import PluginCall
 
 
 def _address(handle) -> int:
@@ -136,12 +131,14 @@ class SurfaceGenerationObject:
         finally:
             self.api.host.storage_free(storage, surfaces)
 
-    def append_surface_like(self, surface_collection, source: Surface, areas) -> None:
+    @abi_requires_headers("slic3r_plugin_call_context.h")
+    def append_surface_like(self, call: PluginCall, surface_collection, source: Surface, areas) -> None:
         """
         Append clipped pieces of an existing Surface to a temporary collection.
 
         Use this when a surface-generation plugin splits an existing Surface and
-        must keep the host-side metadata attached to it. New surfaces with only
+        must keep the host-side metadata attached to it. Pass the live call of
+        the worker preparing the parts. New surfaces with only
         a type bitmask should use surface_collection_append_expolygons_copy()
         instead.
         """
@@ -150,6 +147,7 @@ class SurfaceGenerationObject:
         if hasattr(areas, "empty") and areas.empty():
             return
         self.payload.append_surface_like(
+            call._handle,
             _void_p(surface_collection),
             source.c_handle(),
             _void_p(_areas_handle(areas)),
@@ -157,32 +155,6 @@ class SurfaceGenerationObject:
 
     def clear_fill_surfaces(self, region_island: LayerRegionIsland) -> bool:
         return bool(self.payload.set_region_island_fill_surfaces(region_island.c_handle(), None))
-
-
-@abi_requires_headers("steps/slic3r_step_surface_generation.h")
-class SurfaceGenerationContext(SurfaceGenerationObject, PluginRunContextView):
-    """Add the legacy run context to the borrowed object record."""
-
-    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
-        """Borrow both records; neither is released by this view."""
-        PluginRunContextView.__init__(self, api, common)
-        SurfaceGenerationObject.__init__(self, api, payload_ptr.contents, self.plugin_storage())
-
-    @classmethod
-    def from_surface_generation_run_context(cls, api, run_ctx_address: int) -> "SurfaceGenerationContext | None":
-        """Return the legacy view for a usable object in this step, or None."""
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_SURFACE_GENERATION or not common.data:
-            return None
-        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxSurfaceGeneration))
-        payload = payload_ptr.contents
-        if not payload.print or not payload.object:
-            return None
-        if not payload.set_region_island_fill_surfaces or not payload.append_surface_like:
-            return None
-        return cls(api, common, payload_ptr)
 
 
 @abi_requires_headers("steps/slic3r_step_surface_generation.h")
@@ -211,4 +183,4 @@ class SurfaceGenerationBatch:
             yield self.object_at(index)
 
 
-__all__ = ["SurfaceGenerationBatch", "SurfaceGenerationContext", "SurfaceGenerationObject"]
+__all__ = ["SurfaceGenerationBatch", "SurfaceGenerationObject"]

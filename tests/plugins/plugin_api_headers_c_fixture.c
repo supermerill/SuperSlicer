@@ -237,8 +237,12 @@ _Static_assert(_Generic(&replace_infill_buckets_v2,
                         int32_t (*)(const plugin_call_context *, const object_handle *,
                                     const raw_final_infill_replacement *, uint32_t): 1, default: 0),
                "Finalize slicing v2 checks the call and object before publishing");
-_Static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MAJOR == 1u && SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MINOR == 1u,
-               "Surface generation 1.1 adds a batched pipeline payload");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MAJOR == 2u && SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MINOR == 0u,
+               "Surface generation 2.0 copies metadata with an explicit call");
+_Static_assert(_Generic(((run_ctx_surface_generation *)0)->append_surface_like,
+                        void (*)(const plugin_call_context *, surface_collection_handle *,
+                                 const surface_handle *, const expolygon_collection_handle *): 1, default: 0),
+               "Temporary surface copies receive the current call");
 _Static_assert(offsetof(pipeline_surface_generation_payload, count) == 0 &&
                sizeof(((pipeline_surface_generation_payload *)0)->count) == sizeof(uint32_t),
                "Surface generation payload starts with a 32-bit count");

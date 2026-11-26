@@ -5,10 +5,11 @@
 #ifndef slic3r_step_surface_generation_h_
 #define slic3r_step_surface_generation_h_
 
-#define SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MINOR 1u
+#define SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MAJOR 2u
+#define SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MINOR 0u
 
 #include "slic3r_step_common.h"
+#include "../slic3r_plugin_call_context.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,9 +21,8 @@ Payload for STEP_SURFACE_GENERATION.
 The perimeter step has already published island-level infill areas. A surface
 generation plugin converts those areas into LayerRegionIsland fill surfaces.
 
-In a legacy callback, use plugin_ctx_as_surface_generation() for the current
-object. In a pipeline callback, read pipeline_surface_generation_payload for
-all objects. For each object:
+This step requires slic3r.pipeline. Read pipeline_surface_generation_payload
+for all assigned objects. For each object:
 - iterate object -> layers -> islands with the data-tree API;
 - group island regions that can share the same fill surfaces;
 - resolve the effective extruder for each group, then call
@@ -62,12 +62,13 @@ fields that are not represented by the small C surface type bitmask. Newly
 created surfaces can still use the surface_collection_append_expolygon*()
 helpers.
 
-There is no return value. If the host fails while appending (for example out
-of memory), dst keeps its previous content and the step is stopped like a
-plugin-requested stop in the execution bound to the calling thread. Once a stop
-was already requested, the call returns at once and leaves dst unchanged.
+Pass the live call borrowed by the current surface-generation callback.
+The host does not retain call, dst, source or areas. If appending fails,
+dst keeps its previous content and the host stops that Print's run.
+A missing or stopped call leaves dst unchanged.
 */
 typedef void (*surface_generation_append_surface_like_fn)(
+    const plugin_call_context *call,
     surface_collection_handle *dst,
     const surface_handle *source,
     const expolygon_collection_handle *areas);
@@ -89,15 +90,6 @@ typedef struct pipeline_surface_generation_payload {
     uint32_t count;
     const run_ctx_surface_generation *objects;
 } pipeline_surface_generation_payload;
-
-// Borrow the legacy object record, or return NULL for another step.
-static inline const run_ctx_surface_generation *
-plugin_ctx_as_surface_generation(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_SURFACE_GENERATION)
-        return NULL;
-    return (const run_ctx_surface_generation *)ctx->data;
-}
 
 #ifdef __cplusplus
 }

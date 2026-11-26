@@ -22,8 +22,8 @@ static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MAJOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MINOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR == 1u);
-static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MAJOR == 1u);
-static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MINOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MAJOR == 2u);
+static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MINOR == 0u);
 static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR == 2u);
 static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR == 1u);
@@ -209,15 +209,16 @@ TEST_CASE("Post-slicing accepts legacy and current package requirements", "[plug
     CHECK(metadata.compatibility.compatible() == (version != "1.2"));
 }
 
-// Accept the legacy and current surface generation versions, but not a newer minor.
-TEST_CASE("Surface generation accepts legacy and current package requirements", "[plugins][abi][repository]")
+// Check that the package manifest selects the version with the explicit call.
+TEST_CASE("Surface generation package requirements select the explicit callback ABI", "[plugins][abi][repository]")
 {
-    const std::string version = GENERATE(std::string("1.0"), std::string("1.1"), std::string("1.2"));
+    const std::string version = GENERATE(std::string("1.0"), std::string("1.1"), std::string("1.2"),
+                                         std::string("2.0"), std::string("2.1"));
     PluginPackageMetadata metadata;
     std::string error;
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
         plugin_types_abi + "steps/slic3r_step_surface_generation.h=" + version + "\n", metadata, error));
-    CHECK(metadata.compatibility.compatible() == (version != "1.2"));
+    CHECK(metadata.compatibility.compatible() == (version == "2.0"));
 }
 
 // Keep legacy finalizers compatible with the additive pipeline publication API.

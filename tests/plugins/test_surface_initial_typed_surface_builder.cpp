@@ -10,6 +10,7 @@
 #include "libslic3r/Api/internal/LayerRegionAccess.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_data_tree.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -348,7 +349,7 @@ private:
     {
         std::vector<int> appended(payload.count);
         std::vector<int> failures(payload.count);
-        call.parallel_for(0, payload.count, [&](slic3r_api::PluginCall, uint32_t index, storage_handle *) {
+        call.parallel_for(0, payload.count, [&](slic3r_api::PluginCall worker, uint32_t index, storage_handle *) {
             const run_ctx_surface_generation &record = payload.objects[index];
             const Print *print = reinterpret_cast<const Print *>(record.print);
             Orchestrator &host = Orchestrator::instance();
@@ -358,7 +359,7 @@ private:
             const ExPolygons areas{geometry};
             const Surface source(stPosInternal | stDensSparse, geometry);
             SurfaceCollection output;
-            record.append_surface_like(reinterpret_cast<surface_collection_handle *>(&output),
+            record.append_surface_like(worker.context(), reinterpret_cast<surface_collection_handle *>(&output),
                                        reinterpret_cast<const surface_handle *>(&source),
                                        reinterpret_cast<const expolygon_collection_handle *>(&areas));
             appended[index] = output.surfaces.size() == 1 && output.surfaces.front().surface_type == source.surface_type;
@@ -366,24 +367,28 @@ private:
                 return;
             Orchestrator::RunContext *outer = host.find_run_context(nullptr);
             Orchestrator::RunContext failed;
-            plugin_host_context context;
-            context.print = const_cast<Print *>(print);
-            context.run_context = &failed;
+            Print other_print;
             {
-                const Orchestrator::RunScope binding = host.bind_run(&context);
-                // Stop only the inner binding before testing the real append callback.
+                const Orchestrator::RunScope registration = host.enter_run(failed, &other_print);
+                PluginExecution other(host, *host.get_plugin(id), other_print, STEP_SURFACE_GENERATION, failed);
+                // Stop the other Print, then use both calls while it is the ambient run.
                 try {
                     throw std::runtime_error("bound surface stop probe");
                 } catch (...) {
-                    Steps::Detail::contain_callback_failure(host, STEP_SURFACE_GENERATION);
+                    Steps::Detail::contain_callback_failure(host, STEP_SURFACE_GENERATION, &other_print);
                 }
-                record.append_surface_like(reinterpret_cast<surface_collection_handle *>(&output),
+                record.append_surface_like(other.handle(), reinterpret_cast<surface_collection_handle *>(&output),
+                                           reinterpret_cast<const surface_handle *>(&source),
+                                           reinterpret_cast<const expolygon_collection_handle *>(&areas));
+                failures[index] = output.surfaces.size() == 1;
+                record.append_surface_like(worker.context(), reinterpret_cast<surface_collection_handle *>(&output),
                                            reinterpret_cast<const surface_handle *>(&source),
                                            reinterpret_cast<const expolygon_collection_handle *>(&areas));
             }
-            failures[index] = failed.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host &&
+            failures[index] = failures[index] &&
+                failed.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host &&
                 !outer->plugin_cancel_requested() && host.find_run_context(nullptr) == outer &&
-                output.surfaces.size() == 1;
+                output.surfaces.size() == 2;
         });
         append_uses_bound_context = std::all_of(appended.begin(), appended.end(), [](int ok) { return ok == 1; });
         append_refuses_after_bound_stop = !failures.empty() && failures.front() == 1;

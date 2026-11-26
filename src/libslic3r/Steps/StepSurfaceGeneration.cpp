@@ -16,14 +16,14 @@
 // plugins build temporary SurfaceCollections with the host callbacks below, then publish them into a
 // LayerRegionIsland. After each plugin returns, the host removes empty groups
 // before it marks that plugin complete. The pipeline runner borrows an array of
-// object records; the legacy runner calls each object separately. Validation
+// object records. Validation
 // checks overlap and coverage of the finished fill areas. The publishing callback
-// only moves vectors (noexcept). The appending callback contains any failure through
-// Detail::contain_callback_failure() using the execution bound to the calling thread.
+// only moves vectors (noexcept), the appending one contains any failure through
+// Detail::contain_callback_failure() for the Print named by the supplied call.
 //
 // run_step()
-//     `-- run_pipeline_plugin() or run_object_step_plugin()
-//         `-- remove_empty_region_islands() -> complete_plugin()
+//     |-- run_pipeline_plugin()
+//     `-- remove_empty_region_islands() -> complete_plugin()
 
 #include "StepSurfaceGeneration.hpp"
 
@@ -35,6 +35,7 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/internal/LayerRegionAccess.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_surface_generation.h"
 #include "libslic3r/ClipperUtils.hpp"
@@ -53,6 +54,12 @@
 
 namespace Slic3r::Steps::StepSurfaceGeneration {
 namespace {
+
+// Copy source metadata onto the new pieces in dst. On failure, roll back additions and stop
+// the Print supplied by the call. No exception crosses the C callback boundary.
+void append_surface_like_callback(const plugin_call_context *call, surface_collection_handle *dst_handle,
+                                  const surface_handle *source_handle,
+                                  const expolygon_collection_handle *areas_handle) noexcept;
 
 // Check borrowed island surfaces without mutation; return false and optionally write the first geometric error.
 bool validate_island_surface_partition(const LayerSliceIsland &island,
@@ -193,20 +200,17 @@ int32_t set_region_island_fill_surfaces_callback(layer_region_island_handle *reg
         to_layer_region_island(region_island_handle), to_surface_collection(surfaces_handle));
 }
 
-// Append one surface per ExPolygon of areas_handle to dst, copying the metadata of source. Output: dst
-// grows. On failure (bad_alloc) the surfaces added so far are erased, which cannot throw, so dst keeps
-// its previous content; contain_callback_failure() then stops the step. There is no return value. Once the
-// plugin stop is already requested it returns at once, leaving dst untouched and adding no message. A print
-// cancellation is not checked here: the runner rethrows the cancellation at the phase boundary.
-void append_surface_like_callback(surface_collection_handle *dst_handle,
+void append_surface_like_callback(const plugin_call_context *call, surface_collection_handle *dst_handle,
                                   const surface_handle *source_handle,
                                   const expolygon_collection_handle *areas_handle) noexcept
 {
     // A Surface contains more than its ExPolygon and type bitmask. When a
     // plugin splits an existing Surface, this callback lets the host preserve
     // all metadata while replacing only the geometry pieces.
-    if (dst_handle == nullptr || source_handle == nullptr || areas_handle == nullptr ||
-        Orchestrator::instance().is_plugin_cancelled())
+    const PluginExecution *execution = PluginExecution::from_handle(call);
+    if (execution == nullptr || execution->step() != STEP_SURFACE_GENERATION ||
+        execution->print_or_null() == nullptr || execution->stopped() ||
+        dst_handle == nullptr || source_handle == nullptr || areas_handle == nullptr)
         return;
 
     SurfaceCollection &dst = *to_surface_collection(dst_handle);
@@ -216,7 +220,7 @@ void append_surface_like_callback(surface_collection_handle *dst_handle,
     } catch (...) {
         // Drop the trailing surfaces appended before the failure (shrinking never allocates).
         dst.surfaces.erase(dst.surfaces.begin() + previous_size, dst.surfaces.end());
-        Detail::contain_callback_failure(Orchestrator::instance(), STEP_SURFACE_GENERATION);
+        Detail::contain_callback_failure(Orchestrator::instance(), STEP_SURFACE_GENERATION, execution->print_or_null());
     }
 }
 
@@ -293,36 +297,17 @@ void run_step(Orchestrator &orchestrator, Print &print)
         if (plugin == nullptr)
             continue;
 
-        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
-            std::vector<run_ctx_surface_generation> objects;
-            objects.reserve(print.objects().size());
-            for (const PrintObject &object : print.objects())
-                objects.push_back({reinterpret_cast<const print_handle *>(&print),
-                                   reinterpret_cast<const object_handle *>(&object),
-                                   &set_region_island_fill_surfaces_callback,
-                                   &append_surface_like_callback});
-            pipeline_surface_generation_payload payload{uint32_t(objects.size()), objects.data()};
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_SURFACE_GENERATION, *plugin, *table,
-                                        &payload, [&] { remove_empty_region_islands(print); });
-            continue;
-        }
-
-        Detail::run_object_step_plugin(
-            orchestrator,
-            print,
-            STEP_SURFACE_GENERATION,
-            *plugin,
-            print.objects().size(),
-            [&print](const size_t object_idx) {
-            run_ctx_surface_generation payload = {};
-            payload.print = reinterpret_cast<const print_handle *>(&print);
-            payload.object = reinterpret_cast<const object_handle *>(&print.object(object_idx));
-            payload.set_region_island_fill_surfaces = &set_region_island_fill_surfaces_callback;
-            payload.append_surface_like = &append_surface_like_callback;
-            return payload;
-        });
-        remove_empty_region_islands(print);
-        print.pipeline_progress().complete_plugin(STEP_SURFACE_GENERATION, plugin->get_id());
+        std::vector<run_ctx_surface_generation> objects;
+        objects.reserve(print.objects().size());
+        for (const PrintObject &object : print.objects())
+            objects.push_back({reinterpret_cast<const print_handle *>(&print),
+                               reinterpret_cast<const object_handle *>(&object),
+                               &set_region_island_fill_surfaces_callback,
+                               &append_surface_like_callback});
+        pipeline_surface_generation_payload payload{uint32_t(objects.size()), objects.data()};
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_SURFACE_GENERATION, *plugin,
+                                    *plugin->pipeline_interface(), &payload,
+                                    [&] { remove_empty_region_islands(print); });
     }
 }
 

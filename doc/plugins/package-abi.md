@@ -90,10 +90,13 @@ per-object records. Polyholes 1.0.2 uses that array in the pipeline runner.
 Legacy providers, including Python Polyholes, still receive one object per
 callback.
 
-`STEP_SURFACE_GENERATION` 1.1 adds a count and a borrowed array of the unchanged
-per-object records. DenseInfill 1.0.4 requires the surface-generation pipeline
-runner for its surface marker. The DenseInfill recipe modifier still uses legacy
-dispatch.
+`STEP_SURFACE_GENERATION` 2.0 requires the borrowed pipeline call when
+`append_surface_like` copies metadata to a temporary surface collection.
+A stopped call leaves the destination unchanged. The per-object records
+are still borrowed in an array; their layout does not make the older
+callback signature compatible. Rebuild native consumers such as DenseInfill
+and repackage Python consumers such as InitialTypedSurfaceBuilder with the
+2.0 header requirement.
 
 `STEP_FINALIZE_SLICING` 2.1 adds a borrowed array of object records and
 `replace_infill_buckets_v2` for execution-owned donors. Legacy finalizers

@@ -471,7 +471,7 @@ void clean_region_island_surfaces(const run_ctx_surface_generation &ctx,
         if (surface.get(BridgeSurfaceInfo::key)!=nullptr) { has_prepared=true; continue; }
         StoredExPolygonCollection single(storage);
         single.push_back(surface.expolygon());
-        ctx.append_surface_like(ordinary.mutable_handle(),surface.handle(),single.handle());
+        ctx.append_surface_like(run_ctx.context(), ordinary.mutable_handle(),surface.handle(),single.handle());
     }
     const SurfaceCollection input=has_prepared ? ordinary.readonly() : original;
     if (input.empty()) return;
@@ -525,7 +525,7 @@ void clean_region_island_surfaces(const run_ctx_surface_generation &ctx,
             if (surface.get(BridgeSurfaceInfo::key)!=nullptr) {
                 StoredExPolygonCollection single(storage);
                 single.push_back(surface.expolygon());
-                ctx.append_surface_like(normalized.mutable_handle(),surface.handle(),single.handle());
+                ctx.append_surface_like(run_ctx.context(), normalized.mutable_handle(),surface.handle(),single.handle());
             }
     throw_if_cancelled(run_ctx);
     set_region_island_surfaces(ctx, region_island, normalized);

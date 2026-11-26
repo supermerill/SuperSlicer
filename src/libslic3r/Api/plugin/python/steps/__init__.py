@@ -28,7 +28,6 @@ from .gcode_thumbnail_data import (
 )
 from .post_perimeter import PostPerimeterContext
 from .post_infill import PostInfillContext
-from .surface_generation import SurfaceGenerationContext
 from .execution import (
     ExtrusionEditContext,
     ExtrusionSimplificationContext,
@@ -71,7 +70,6 @@ __all__ = [
     "GCodeThumbnailRequest",
     "PostPerimeterContext",
     "PostInfillContext",
-    "SurfaceGenerationContext",
     "ExtrusionEditContext",
     "ExtrusionSimplificationContext",
     "GCodeContext",

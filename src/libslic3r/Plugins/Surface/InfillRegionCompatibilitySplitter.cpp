@@ -315,34 +315,57 @@ StoredSurfaceCollection &surfaces_for_region_key(std::vector<PendingSurfaceGroup
     return groups.back().surfaces;
 }
 
-void append_surface_like(const run_ctx_surface_generation &ctx,
-                         StoredSurfaceCollection &dst,
-                         const Surface &source,
-                         const ExPolygonCollection &areas)
+// Copy surface metadata onto borrowed areas using the current worker call.
+void append_surface_like(const run_ctx_surface_generation &ctx, StoredSurfaceCollection &dst,
+                         const Surface &source, const ExPolygonCollection &areas, PluginCall call);
+
+// Clip the source and stage its pieces without publishing them.
+void append_surface_piece(StoredSurfaceCollection &dst, const run_ctx_surface_generation &ctx,
+                          const Surface &surface, const RegionSettingsClip &clip, PluginCall call);
+
+// Stage a whole surface under the key shared by its target regions.
+void append_unsplit_surface(std::vector<PendingSurfaceGroup> &groups, storage_handle *storage,
+                            const run_ctx_surface_generation &ctx, const std::vector<LayerRegion> &regions,
+                            const Surface &surface, PluginCall call);
+
+// Stage a surface once per distinct set of region settings, without changing the source.
+void split_surface_by_region_settings(orchestrator_handle *orchestrator, storage_handle *storage,
+                                      const run_ctx_surface_generation &ctx, const Config &print_config,
+                                      const std::vector<LayerRegion> &regions, const Surface &surface,
+                                      std::vector<PendingSurfaceGroup> &groups, PluginCall call);
+
+// Stage a region island's contributions and report whether its destination keys changed.
+bool collect_region_island_groups(orchestrator_handle *orchestrator, const run_ctx_surface_generation &ctx,
+                                  storage_handle *storage, const Config &print_config,
+                                  const LayerRegionIsland &region_island,
+                                  std::vector<PendingSurfaceGroup> &island_groups, PluginCall call);
+
+void append_surface_like(const run_ctx_surface_generation &ctx, StoredSurfaceCollection &dst,
+                         const Surface &source, const ExPolygonCollection &areas, PluginCall call)
 {
     // The splitter only changes geometry. The host callback preserves every
     // other Surface field, including metadata that the C++ view does not expose.
     assert(ctx.append_surface_like != nullptr);
     if (!areas.empty() && ctx.append_surface_like != nullptr)
-        ctx.append_surface_like(dst.mutable_handle(), source.handle(), areas.handle());
+        ctx.append_surface_like(call.context(), dst.mutable_handle(), source.handle(), areas.handle());
 }
 
 void append_surface_piece(StoredSurfaceCollection &dst,
                           const run_ctx_surface_generation &ctx,
                           const Surface &surface,
-                          const RegionSettingsClip &clip)
+                          const RegionSettingsClip &clip, PluginCall call)
 {
     // Preserve every non-geometry field by appending "like" the source surface.
     // The only thing that changes is the ExPolygon produced by the split.
     StoredExPolygonCollection clipped = clip.intersections(surface.expolygon());
-    append_surface_like(ctx, dst, surface, clipped.readonly());
+    append_surface_like(ctx, dst, surface, clipped.readonly(), call);
 }
 
 void append_unsplit_surface(std::vector<PendingSurfaceGroup> &groups,
                             storage_handle *storage,
                             const run_ctx_surface_generation &ctx,
                             const std::vector<LayerRegion> &regions,
-                            const Surface &surface)
+                            const Surface &surface, PluginCall call)
 {
     RegionKey region_key;
     const raw_extrusion_role role = raw_role_for_surface(surface);
@@ -352,7 +375,7 @@ void append_unsplit_surface(std::vector<PendingSurfaceGroup> &groups,
     StoredSurfaceCollection &surfaces = surfaces_for_region_key(groups, storage, std::move(region_key));
     StoredExPolygonCollection single(storage);
     single.push_back(surface.expolygon());
-    append_surface_like(ctx, surfaces, surface, single.readonly());
+    append_surface_like(ctx, surfaces, surface, single.readonly(), call);
 }
 
 void split_surface_by_region_settings(orchestrator_handle *orchestrator,
@@ -361,12 +384,12 @@ void split_surface_by_region_settings(orchestrator_handle *orchestrator,
                                       const Config &print_config,
                                       const std::vector<LayerRegion> &regions,
                                       const Surface &surface,
-                                      std::vector<PendingSurfaceGroup> &groups)
+                                      std::vector<PendingSurfaceGroup> &groups, PluginCall call)
 {
     RegionSettings::OptionKeyGroup option_group =
         option_group_for_surface(orchestrator, print_config, regions, surface);
     if (option_group.empty()) {
-        append_unsplit_surface(groups, storage, ctx, regions, surface);
+        append_unsplit_surface(groups, storage, ctx, regions, surface, call);
         return;
     }
 
@@ -380,7 +403,7 @@ void split_surface_by_region_settings(orchestrator_handle *orchestrator,
 
     const char *primary_key = option_group.front().c_str();
     if (!settings.has_many_config(primary_key)) {
-        append_unsplit_surface(groups, storage, ctx, regions, surface);
+        append_unsplit_surface(groups, storage, ctx, regions, surface, call);
         return;
     }
 
@@ -396,7 +419,7 @@ void split_surface_by_region_settings(orchestrator_handle *orchestrator,
             continue;
 
         StoredSurfaceCollection &surfaces = surfaces_for_region_key(groups, storage, std::move(target_key));
-        append_surface_piece(surfaces, ctx, surface, setting_clip);
+        append_surface_piece(surfaces, ctx, surface, setting_clip, call);
     }
 }
 
@@ -441,7 +464,7 @@ bool collect_region_island_groups(orchestrator_handle *orchestrator,
                                     storage_handle *storage,
                                     const Config &print_config,
                                     const LayerRegionIsland &region_island,
-                                    std::vector<PendingSurfaceGroup> &island_groups)
+                                    std::vector<PendingSurfaceGroup> &island_groups, PluginCall call)
 {
     const SurfaceCollection input_surfaces = region_island.fill_surfaces_collection();
     if (input_surfaces.empty())
@@ -468,7 +491,7 @@ bool collect_region_island_groups(orchestrator_handle *orchestrator,
                                          print_config,
                                          regions,
                                          surface,
-                                         groups);
+                                         groups, call);
 
     const bool changed = !has_same_single_group(groups, original_region_key);
     // Even an unchanged source contributes to a destination another source may use.
@@ -477,7 +500,7 @@ bool collect_region_island_groups(orchestrator_handle *orchestrator,
         for (const Surface surface : group.surfaces.readonly()) {
             StoredExPolygonCollection single(storage);
             single.push_back(surface.expolygon());
-            append_surface_like(ctx, destination, surface, single.readonly());
+            append_surface_like(ctx, destination, surface, single.readonly(), call);
         }
     }
     return changed;
@@ -510,7 +533,7 @@ void process_layer(orchestrator_handle *orchestrator,
         std::vector<PendingSurfaceGroup> groups;
         bool changed = false;
         for (const LayerRegionIsland &region_island : region_islands)
-            changed = collect_region_island_groups(orchestrator, ctx, storage, print_config, region_island, groups) || changed;
+            changed = collect_region_island_groups(orchestrator, ctx, storage, print_config, region_island, groups, call) || changed;
         call.throw_if_cancelled();
         // The common already-compatible case keeps its original collections.
         if (changed)

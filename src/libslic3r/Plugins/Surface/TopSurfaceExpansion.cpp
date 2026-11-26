@@ -379,10 +379,16 @@ StoredExPolygonCollection projected_top_margin_rings(storage_handle *storage,
     return union_collection(storage, rings.readonly());
 }
 
+// Copy untouched surfaces, borrowing call so the bridge metadata copy observes the current run.
 void append_surfaces_not_rebuilt(StoredSurfaceCollection &out,
                                  const run_ctx_surface_generation &ctx,
                                  storage_handle *storage,
-                                 const SurfaceCollection &input_surfaces)
+                                 const SurfaceCollection &input_surfaces, PluginCall call);
+
+void append_surfaces_not_rebuilt(StoredSurfaceCollection &out,
+                                 const run_ctx_surface_generation &ctx,
+                                 storage_handle *storage,
+                                 const SurfaceCollection &input_surfaces, PluginCall call)
 {
     // Lower-layer propagation rebuilds only ordinary internal sparse/void
     // surfaces. Everything else is copied before per-region settings clips are
@@ -392,7 +398,7 @@ void append_surfaces_not_rebuilt(StoredSurfaceCollection &out,
             StoredExPolygonCollection single = collection_from_expolygon(storage, surface.expolygon());
             // Prepared direction, provenance and thickness travel with the geometry.
             if (surface.get(BridgeSurfaceInfo::key)!=nullptr)
-                ctx.append_surface_like(out.mutable_handle(),surface.handle(),single.handle());
+                ctx.append_surface_like(call.context(), out.mutable_handle(),surface.handle(),single.handle());
             else
                 append_surface_group(out, single.readonly(), surface.type());
         }
@@ -431,7 +437,7 @@ void propagate_top_margin_to_region_island(const run_ctx_surface_generation &ctx
 
     const coord_t shell_width = max_shell_width_reference(island);
     StoredSurfaceCollection output(storage);
-    append_surfaces_not_rebuilt(output, ctx, storage, input_surfaces);
+    append_surfaces_not_rebuilt(output, ctx, storage, input_surfaces, call);
 
     const RegionSettings::AreaMap &areas = settings.get_areas(k_external_infill_margin_key);
     for (const auto &[setting_value, setting_clip] : areas) {
@@ -469,11 +475,18 @@ void propagate_top_margin_to_region_island(const run_ctx_surface_generation &ctx
             output.mutable_handle());
 }
 
+// Stage the non-top remainder, passing the worker call when copying bridge metadata.
 void append_same_layer_non_top_results(StoredSurfaceCollection &out,
                                        const run_ctx_surface_generation &ctx,
                                        storage_handle *storage,
                                        const SurfaceCollection &input_surfaces,
-                                       const ExPolygonCollection &expanded_top)
+                                       const ExPolygonCollection &expanded_top, PluginCall call);
+
+void append_same_layer_non_top_results(StoredSurfaceCollection &out,
+                                       const run_ctx_surface_generation &ctx,
+                                       storage_handle *storage,
+                                       const SurfaceCollection &input_surfaces,
+                                       const ExPolygonCollection &expanded_top, PluginCall call)
 {
     // Once top surfaces are expanded, every other surface is reduced by the
     // same union. This keeps the LayerRegionIsland fill surfaces a clean
@@ -482,7 +495,7 @@ void append_same_layer_non_top_results(StoredSurfaceCollection &out,
     for (const Surface surface : input_surfaces) {
         StoredExPolygonCollection single = collection_from_expolygon(storage, surface.expolygon());
         if (surface.get(BridgeSurfaceInfo::key)!=nullptr) {
-            ctx.append_surface_like(out.mutable_handle(),surface.handle(),single.handle());
+            ctx.append_surface_like(call.context(), out.mutable_handle(),surface.handle(),single.handle());
             continue;
         }
         if (is_top_surface(surface.type()))
@@ -532,7 +545,7 @@ void expand_top_surfaces_in_region_island(const run_ctx_surface_generation &ctx,
 
     StoredSurfaceCollection output(storage);
     append_surface_group(output, expanded_top.readonly(), k_top_solid);
-    append_same_layer_non_top_results(output, ctx, storage, input_surfaces, expanded_top.readonly());
+    append_same_layer_non_top_results(output, ctx, storage, input_surfaces, expanded_top.readonly(), call);
 
     call.throw_if_cancelled();
     if (ctx.set_region_island_fill_surfaces != nullptr)
