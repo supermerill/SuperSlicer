@@ -265,8 +265,12 @@ _Static_assert(offsetof(pipeline_post_perimeter_payload, count) == 0 &&
 _Static_assert(_Generic(((pipeline_post_perimeter_payload *)0)->objects,
                         const run_ctx_post_perimeter_generation *: 1, default: 0),
                "Post-perimeter payload borrows the legacy object records");
-_Static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MAJOR == 1u && SLIC3R_PLUGIN_API_STEP_POST_INFILL_MINOR == 1u,
-               "Post-infill 1.1 adds a batched pipeline payload");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MAJOR == 2u && SLIC3R_PLUGIN_API_STEP_POST_INFILL_MINOR == 0u,
+               "Post-infill 2.0 borrows extrusion roots with an explicit call");
+_Static_assert(_Generic(((run_ctx_post_infill_generation *)0)->get_region_island_mutable_extrusion,
+                        extrusion_entity_handle *(*)(const plugin_call_context *,
+                            const layer_region_island_handle *, raw_extrusion_role): 1, default: 0),
+               "Post-infill root borrowing receives the current call");
 _Static_assert(offsetof(pipeline_post_infill_payload, count) == 0 &&
                sizeof(((pipeline_post_infill_payload *)0)->count) == sizeof(uint32_t),
                "Post-infill payload starts with a 32-bit count");

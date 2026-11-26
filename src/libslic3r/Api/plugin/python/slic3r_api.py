@@ -1036,10 +1036,6 @@ class Slic3rAPI:
     def triangle_mesh(self, handle: int) -> TriangleMesh:
         return TriangleMesh(self, handle)
 
-    @abi_requires_headers("steps/slic3r_step_post_infill.h")
-    def post_infill_context(self, run_ctx_address: int) -> PostInfillContext | None:
-        return PostInfillContext.from_post_infill_run_context(self, run_ctx_address)
-
     @abi_requires_headers("steps/slic3r_step_layer_height.h")
     def layer_height_context(self, run_ctx_address: int) -> LayerHeightContext | None:
         return LayerHeightContext.from_layer_height_run_context(self, run_ctx_address)

@@ -470,6 +470,8 @@ const char *Plugin::validate_pipeline_interface() noexcept
     m_interface_error = nullptr;
     if (m_step == STEP_SURFACE_GENERATION && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for STEP_SURFACE_GENERATION";
+    if (m_step == STEP_POST_INFILL && m_validated_vtable.get_interface == nullptr)
+        return m_interface_error = "slic3r.pipeline is required for STEP_POST_INFILL";
     if (m_step == STEP_LAYER_EXTRUSION_EDIT && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for STEP_LAYER_EXTRUSION_EDIT";
     if (m_validated_vtable.get_interface == nullptr)
@@ -482,7 +484,7 @@ const char *Plugin::validate_pipeline_interface() noexcept
     }
     if (header == nullptr)
         return m_step != STEP_INFILL && m_step != STEP_LAYER_EXTRUSION_EDIT &&
-               m_step != STEP_SURFACE_GENERATION && has_legacy_lifecycle() ? nullptr :
+               m_step != STEP_SURFACE_GENERATION && m_step != STEP_POST_INFILL && has_legacy_lifecycle() ? nullptr :
             (m_interface_error = "slic3r.pipeline is missing");
     if (header->struct_size < sizeof(raw_interface_header))
         return m_interface_error = "slic3r.pipeline has an incomplete header";

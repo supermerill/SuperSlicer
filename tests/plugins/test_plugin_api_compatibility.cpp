@@ -16,8 +16,8 @@
 using namespace Slic3r;
 
 extern "C" int test_plugin_api_headers_c(void);
-static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MAJOR == 1u);
-static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MINOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MAJOR == 2u);
+static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MINOR == 0u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MAJOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MINOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR == 1u);

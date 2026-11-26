@@ -7,7 +7,8 @@
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
 #include "plugin_test_helpers.hpp"
@@ -52,12 +53,13 @@ option_def_error_code accepted_catalog_result = OPTION_DEF_ERROR_INVALID_ARGUMEN
 option_def_error_code ordinary_option_result = OPTION_DEF_ERROR_OK;
 PluginPackageLoadReport external_catalog_report;
 
-class ExternalSelectorProvider final : public slic3r_api::PluginBase
+class ExternalSelectorProvider final :
+    public slic3r_api::PluginPipeline<pipeline_post_infill_payload, slic3r_api::EmptySession>
 {
 public:
     // Borrow the startup application and permanent identity strings without registering during construction.
     ExternalSelectorProvider(orchestrator_handle *host, const char *id, const char *group)
-        : PluginBase(host), m_id(id), m_group(group) {}
+        : PluginPipeline(host), m_id(id), m_group(group) {}
 private:
     // Return the permanent id also used as this member's catalogue name.
     const char *id_impl() const noexcept override { return m_id; }
@@ -69,8 +71,15 @@ private:
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Return the constant execution priority. Nothing is changed or transferred, and the call cannot fail.
     int32_t priority_impl() const noexcept override { return 0; }
-    // Ignore the borrowed run context without changing Print data or failing.
-    void run_impl(const plugin_run_context *) const override {}
+    // Open an empty session; no Print data is retained or changed.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(
+        slic3r_api::PluginCall, pipeline_post_infill_payload &) const override
+    {
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Leave the borrowed batch unchanged; the test only needs provider metadata.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_post_infill_payload &,
+                      slic3r_api::EmptySession &) const override {}
     const char *m_id;
     const char *m_group;
 };

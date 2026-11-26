@@ -195,7 +195,7 @@ void fill_region(storage_handle *storage, const run_ctx_post_infill_generation &
     std::unordered_map<uint64_t, Surface> sources;
     for (const Surface surface : region.fill_surfaces())
         sources.emplace(surface.id(), surface);
-    MutableExtrusionEntity root(ctx.get_region_island_mutable_extrusion(region.handle(), RAW_EXTRUSION_ROLE_INTERNAL_INFILL));
+    MutableExtrusionEntity root(ctx.get_region_island_mutable_extrusion(call.context(), region.handle(), RAW_EXTRUSION_ROLE_INTERNAL_INFILL));
     if (!root.valid())
         return;
     for (uint32_t c = 0; c < root.child_count(); ++c) {

@@ -5,7 +5,7 @@
 
 """
 Pipeline providers get PostInfillBatch from Execution.payload and borrow
-PostInfillObject through object_at(). Legacy providers use PostInfillContext.
+PostInfillObject through object_at().
 The object views and borrowed mutable roots expire at callback return;
 pipeline code reports diagnostics using Execution.call.
 Python helper for STEP_POST_INFILL plugins.
@@ -18,30 +18,30 @@ the final infill geometry as input.
 Context contents
 ----------------
 
-PostInfillContext exposes:
+PostInfillObject exposes:
 
 * read-only post_infill_print() and post_infill_object() views;
 * data-tree helpers such as LayerIsland.get_or_create_region_island(), used
   after the plugin has resolved the destination extruder;
-* post_infill_mutable_extrusion(), the explicit callback that borrows one infill-owned
-  extrusion bucket from a LayerRegionIsland;
-* plugin_storage(), cancellation, progress, warning, and error helpers.
+* post_infill_mutable_extrusion(), which borrows one infill-owned extrusion
+  bucket from a LayerRegionIsland using the current worker's PluginCall.
 
 Typical use
 -----------
 
-    ctx = api.post_infill_context(run_ctx_address)
+    call = execution.call
+    ctx = execution.payload.object_at(0)
     for layer in ctx.post_infill_object().layers():
         for island in layer.islands():
             region_island = island.get_or_create_region_island(list(island.regions()), extruder_id=0)
             if region_island is not None:
-                root = ctx.post_infill_mutable_extrusion(region_island, RAW_EXTRUSION_ROLE_INTERNAL_INFILL)
+                root = ctx.post_infill_mutable_extrusion(call, region_island, RAW_EXTRUSION_ROLE_INTERNAL_INFILL)
                 if root is not None:
                     # Edit the generated infill tree in place.
                     root.disable_reverse()
 
 The mutable handle is borrowed from the host and remains valid only for the
-current PluginBase.run() call. For infill, gap-fill, and ironing roles the
+current pipeline callback. For infill, gap-fill, and ironing roles the
 callback returns a root collection, creating an empty root when needed. It
 returns None for roles owned by another step, such as perimeter or support
 roles.
@@ -49,27 +49,13 @@ roles.
 
 from __future__ import annotations
 
-import ctypes
-
 from slic3r_api_generated import (
-    PluginRunContext,
-    RunCtxPostInfillGeneration, PipelinePostInfillPayload,
-    STEP_POST_INFILL,
+    PipelinePostInfillPayload,
 )
 from slic3r_datatree_views import LayerRegionIsland, Object, Print
 from slic3r_extrusion_views import MutableExtrusionEntity
 from slic3r_abi import abi_requires_headers
-from slic3r_run_context import PluginRunContextView
-
-
-def _address(handle) -> int:
-    if handle is None:
-        return 0
-    if isinstance(handle, ctypes.c_void_p):
-        return int(handle.value or 0)
-    if hasattr(handle, "c_handle"):
-        return _address(handle.c_handle())
-    return int(handle)
+from slic3r_run_context import PluginCall
 
 
 @abi_requires_headers("steps/slic3r_step_post_infill.h")
@@ -79,8 +65,8 @@ class PostInfillObject:
 
     The object view keeps normal data-tree traversal read-only, then exposes the
     one host-approved mutation for this step: borrowing a mutable extrusion root
-    for infill, gap-fill, or ironing output already present on a
-    LayerRegionIsland.
+    for infill, gap-fill, or ironing. The host creates a missing root even on
+    a LayerRegionIsland with no member regions, as long as the call is active.
     """
 
     def __init__(self, api, payload) -> None:
@@ -94,37 +80,15 @@ class PostInfillObject:
     def post_infill_object(self) -> Object:
         return Object(self.api, self.payload.object)
 
+    @abi_requires_headers("slic3r_plugin_call_context.h")
     def post_infill_mutable_extrusion(
-        self, region_island: LayerRegionIsland, role: int
+        self, call: PluginCall, region_island: LayerRegionIsland, role: int
     ) -> MutableExtrusionEntity | None:
-        handle = self.payload.get_region_island_mutable_extrusion(region_island.c_handle(), int(role))
+        """Borrow the requested root for this worker, or return None if unavailable."""
+        handle = self.payload.get_region_island_mutable_extrusion(call._handle, region_island.c_handle(), int(role))
         if not handle:
             return None
         return MutableExtrusionEntity(self.api, handle)
-
-
-@abi_requires_headers("steps/slic3r_step_post_infill.h")
-class PostInfillContext(PostInfillObject, PluginRunContextView):
-    """Lend legacy diagnostics and storage beside the object record."""
-
-    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
-        """Borrow the legacy context and the pointed-to object record."""
-        PluginRunContextView.__init__(self, api, common)
-        PostInfillObject.__init__(self, api, payload_ptr.contents)
-
-    @classmethod
-    def from_post_infill_run_context(cls, api, run_ctx_address: int) -> "PostInfillContext | None":
-        """Check the legacy step and required object and mutation handles."""
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_POST_INFILL or not common.data:
-            return None
-        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxPostInfillGeneration))
-        payload = payload_ptr.contents
-        if not payload.print or not payload.object or not payload.get_region_island_mutable_extrusion:
-            return None
-        return cls(api, common, payload_ptr)
 
 
 @abi_requires_headers("steps/slic3r_step_post_infill.h")
@@ -147,4 +111,4 @@ class PostInfillBatch:
         return PostInfillObject(self._api, self._record.objects[index])
 
 
-__all__ = ["PostInfillBatch", "PostInfillContext", "PostInfillObject"]
+__all__ = ["PostInfillBatch", "PostInfillObject"]

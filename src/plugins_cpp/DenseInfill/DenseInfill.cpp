@@ -923,7 +923,7 @@ void publish_dense_children_by_priority(const run_ctx_post_infill_generation &ct
 
     extrusion_entity_handle *destination_root_handle =
         ctx.get_region_island_mutable_extrusion(
-            destination_region_island,
+            call.context(), destination_region_island,
             RAW_EXTRUSION_ROLE_INTERNAL_INFILL);
     if (destination_root_handle == nullptr)
         return;
@@ -982,7 +982,7 @@ void process_post_infill_layer(uint32_t layer_idx,
                 continue;
 
             extrusion_entity_handle *root_handle = ctx->get_region_island_mutable_extrusion(
-                region_island.handle(),
+                call.context(), region_island.handle(),
                 RAW_EXTRUSION_ROLE_INTERNAL_INFILL);
             if (root_handle == nullptr)
                 continue;

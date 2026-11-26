@@ -1,6 +1,9 @@
 {
   "format_version": 1,
   "versions": {
+    "1.0.7": [
+      "Pass the worker call when borrowing infill roots through the post-infill interface."
+    ],
     "1.0.6": [
       "Pass the worker call when copying metadata through the surface generation 2.0 interface."
     ],

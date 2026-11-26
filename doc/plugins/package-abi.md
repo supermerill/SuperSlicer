@@ -76,10 +76,11 @@ requirement in the package changelog.
 `run_ctx_generate_wipe_tower` payload; legacy managers can also use the
 3.0 dispatchers. See `WIPE_TOWER_WIPE` below for the provider requirements.
 
-`STEP_POST_INFILL` 1.1 adds `pipeline_post_infill_payload`, a count and a
-borrowed array of the unchanged per-object records. DenseInfill 1.0.3
-requires this payload and the runner for `STEP_POST_INFILL`; its surface
-marker and recipe modifier still use legacy dispatch.
+`STEP_POST_INFILL` 2.0 keeps the borrowed array of per-object records and
+requires the worker's call when borrowing a mutable extrusion root. An
+empty region list does not prevent borrowing. Build native providers and
+repackage Python providers against the new callback signature; DenseInfill
+declares the 2.0 requirement for its ordering pass.
 
 `STEP_POST_PERIMETER` 1.1 adds a count and borrowed array of its unchanged
 per-object records. ExtraPerimeterOverhangWave 1.0.2 requires this payload and

@@ -194,7 +194,7 @@ void correct_region_island(const run_ctx_post_infill_generation &ctx,
         return;
 
     extrusion_entity_handle *root_handle =
-        ctx.get_region_island_mutable_extrusion(region_island.handle(), RAW_EXTRUSION_ROLE_INTERNAL_INFILL);
+        ctx.get_region_island_mutable_extrusion(call.context(), region_island.handle(), RAW_EXTRUSION_ROLE_INTERNAL_INFILL);
     if (root_handle == nullptr)
         return;
 

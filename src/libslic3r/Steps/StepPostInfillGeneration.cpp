@@ -2,15 +2,16 @@
 // Post-infill step: host callback given to post-infill plugins through run_ctx_post_infill_generation.
 // A plugin borrows the mutable extrusion root of an infill-owned bucket of a region island and appends its
 // generated subtrees to it. The callback may create the root, so it can throw (bad_alloc): it is noexcept,
-// hands a failure to Detail::contain_callback_failure() (which stops the step) and returns NULL. Once a
-// stop is requested it returns NULL at once. After each plugin finishes, empty roots are removed before its progress is completed.
+// hands a failure to Detail::contain_callback_failure() for the Print supplied by the call and returns
+// NULL. An already stopped call returns NULL. After each plugin finishes, empty roots are removed
+// before its progress is completed.
 
 /* StepSelectorTraits.hpp defines the selector metadata this module registers with Orchestrator, the plugin manager.
    Call graph:
      register_selector_traits
        Orchestrator::register_builtin_step_selector
      run_step
-       Detail::run_pipeline_plugin or Detail::run_object_step_plugin
+       Detail::run_pipeline_plugin
        remove_empty_region_islands before completing each provider
    Plugins edit infill extrusion roots through the callback described above; empty results are removed afterward. */
 #include "StepPostInfillGeneration.hpp"
@@ -77,12 +78,14 @@ ExtrusionRole bucket_role_from_raw(raw_extrusion_role role)
 }
 
 // Borrow the mutable extrusion root of the bucket matching role, creating the empty root if needed.
-// Returns NULL for a NULL island, a role not owned by this step, or a contained failure: creating the
-// root can throw (bad_alloc), which is handed to contain_callback_failure() and stops the step. Once the
-// plugin stop is already requested it also returns NULL, without creating anything or adding a message.
-// A print cancellation is not checked here: the runner rethrows the cancellation at the phase boundary.
+// A live call identifies the Print even when the island has no member regions.
+// Return null for unsupported roles, missing arguments, stop or allocation failure.
 extrusion_entity_handle *get_region_island_mutable_extrusion_callback(
-    const layer_region_island_handle *region_island_handle,
+    const plugin_call_context *call, const layer_region_island_handle *region_island_handle,
+    raw_extrusion_role role) noexcept;
+
+extrusion_entity_handle *get_region_island_mutable_extrusion_callback(
+    const plugin_call_context *call, const layer_region_island_handle *region_island_handle,
     raw_extrusion_role role) noexcept
 {
     LayerRegionIsland *region_island = to_layer_region_island(region_island_handle);
@@ -93,7 +96,9 @@ extrusion_entity_handle *get_region_island_mutable_extrusion_callback(
     // It may be empty when the plugin is about to append the first generated
     // child subtree. Empty roots are removed by the step cleanup after the
     // plugin returns, so a harmless probe does not permanently dirty the tree.
-    if (Orchestrator::instance().is_plugin_cancelled())
+    const PluginExecution *execution = PluginExecution::from_handle(call);
+    if (execution == nullptr || execution->step() != STEP_POST_INFILL ||
+        execution->print_or_null() == nullptr || execution->stopped())
         return nullptr;
 
     try {
@@ -101,7 +106,7 @@ extrusion_entity_handle *get_region_island_mutable_extrusion_callback(
         ExtrusionEntity &collection = region_island->mutable_extrusion(bucket_role);
         return reinterpret_cast<extrusion_entity_handle *>(&collection);
     } catch (...) {
-        Detail::contain_callback_failure(Orchestrator::instance(), STEP_POST_INFILL);
+        Detail::contain_callback_failure(Orchestrator::instance(), STEP_POST_INFILL, execution->print_or_null());
         return nullptr;
     }
 }
@@ -164,15 +169,9 @@ void run_step(Orchestrator &orchestrator, Print &print)
         if (plugin == nullptr)
             continue;
 
-        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
-            pipeline_post_infill_payload payload{uint32_t(objects.size()), objects.data()};
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_POST_INFILL, *plugin, *table, &payload, after_run);
-        } else {
-            Detail::run_object_step_plugin(orchestrator, print, STEP_POST_INFILL, *plugin, objects.size(),
-                [&objects](size_t object_idx) { return objects[object_idx]; });
-            remove_empty_region_islands(print);
-            print.pipeline_progress().complete_plugin(STEP_POST_INFILL, plugin->get_id());
-        }
+        pipeline_post_infill_payload payload{uint32_t(objects.size()), objects.data()};
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_POST_INFILL, *plugin, *plugin->pipeline_interface(),
+                                    &payload, after_run);
     }
 }
 

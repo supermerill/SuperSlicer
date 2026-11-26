@@ -27,7 +27,6 @@ from .gcode_thumbnail_data import (
     GCodeThumbnailRequest,
 )
 from .post_perimeter import PostPerimeterContext
-from .post_infill import PostInfillContext
 from .execution import (
     ExtrusionEditContext,
     ExtrusionSimplificationContext,
@@ -69,7 +68,6 @@ __all__ = [
     "GCodeThumbnailRendererView",
     "GCodeThumbnailRequest",
     "PostPerimeterContext",
-    "PostInfillContext",
     "ExtrusionEditContext",
     "ExtrusionSimplificationContext",
     "GCodeContext",
