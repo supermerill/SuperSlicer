@@ -58,5 +58,7 @@ Domain enum_domain(const std::string &key);
 // Both use a binary STL round trip. Remove its temporary file on success and try
 // cleanup on failure; filesystem and import failures propagate.
 TriangleMesh stl_fixture(bool bridge_frame);
+// Round-trip caller-provided geometry through a temporary binary STL.
+TriangleMesh stl_round_trip(TriangleMesh mesh);
 }
 #endif

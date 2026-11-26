@@ -2,6 +2,8 @@
 
 #include "perimeter_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
+#include "plugin_e2e_test_helpers.hpp"
+#include "gcode_test_helpers.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -478,6 +480,52 @@ TEST_CASE("Python SimplePerimeterGenerator publishes perimeter and fill output",
     REQUIRE_FALSE(generated.fill_surfaces.empty());
     REQUIRE_FALSE(generated.fill_no_overlap_surfaces.empty());
     require_simple_generator_first_child_area_partition(generated, surface);
+}
+
+// Slice the same STL with Python and native code alternating across stages, then export G-code.
+TEST_CASE("Python perimeter and typed surface providers reach native G-code",
+          "[plugins][plugin-e2e][perimeter][surface-generation][python]")
+{
+    using namespace Slic3r;
+    using namespace Slic3r::Test::PerimeterPluginTests;
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    const bool python_perimeters = GENERATE(true, false);
+    const char *perimeter = python_perimeters ? PYTHON_SIMPLE_PERIMETER_GENERATOR : SIMPLE_PERIMETER_GENERATOR;
+    constexpr const char *native_surface = "surface.initial_typed_surface_builder";
+    constexpr const char *python_surface = "python.surface.initial_typed_surface_builder";
+    const char *surface = python_perimeters ? native_surface : python_surface;
+    struct Restore {
+        Orchestrator &host;
+        bool native_active, python_active;
+        // Restore the selector's activation flags before the next test.
+        ~Restore()
+        {
+            host.set_plugin_active("surface.initial_typed_surface_builder", native_active);
+            host.set_plugin_active("python.surface.initial_typed_surface_builder", python_active);
+        }
+    } restore{host, host.is_plugin_active(native_surface), host.is_plugin_active(python_surface)};
+    REQUIRE(host.set_plugin_active(native_surface, python_perimeters));
+    REQUIRE(host.set_plugin_active(python_surface, !python_perimeters));
+    const Plugin *walls = host.get_plugin(perimeter);
+    const Plugin *surfaces = host.get_plugin(surface);
+    REQUIRE(walls != nullptr);
+    REQUIRE(surfaces != nullptr);
+    REQUIRE(host.is_plugin_active(walls));
+    const uint64_t wall_runs = walls->get_run_count(), surface_runs = surfaces->get_run_count();
+    DynamicPrintConfig config = perimeter_config({{"step_perimeter_plugin", perimeter}, {"binary_gcode", "0"},
+        {"perimeters", "1"}, {"fill_density", "30%"}, {"skirts", "0"},
+        {"gcode_exporter_plugin", "gcode.exporter.simple"}});
+    Model model;
+    Print print;
+    Test::init_print({Test::PluginE2E::stl_fixture(true)}, print, model, config);
+    print.process();
+    CHECK(walls->get_run_count() > wall_runs);
+    CHECK(surfaces->get_run_count() > surface_runs);
+    const auto path = Test::GCode::temporary_gcode_path();
+    const std::string gcode = Test::GCode::read_text_file(host.export_gcode(print, path.string(), nullptr));
+    Test::GCode::remove_output_pair(path);
+    CHECK(gcode.find("\nG1 ") != std::string::npos);
 }
 
 TEST_CASE("Python SimplePerimeterGenerator gives the internal loops the internal role and flow",

@@ -1,6 +1,8 @@
 #include <catch2/catch.hpp>
 
 #include "plugin_test_helpers.hpp"
+#include "plugin_e2e_test_helpers.hpp"
+#include "gcode_test_helpers.hpp"
 #include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
@@ -1025,6 +1027,65 @@ TEST_CASE("Python Polyholes converts round holes to polygons with the expected p
             REQUIRE(hole_point_counts.size() > 1);
             CHECK(hole_point_counts[1] == expected_polyhole_edge_count(radius_mm, 0.4));
         }
+    }
+}
+
+// Pass a real round-bore STL through the installed Python provider and native exporter.
+TEST_CASE("Python Polyholes exports a round-bore STL with converted holes",
+          "[plugins][plugin-e2e][polyholes][python]")
+{
+    using namespace Slic3r;
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    indexed_triangle_set ring;
+    constexpr int n = 128;
+    for (int band = 0; band < 4; ++band)
+        for (int i = 0; i < n; ++i) {
+            const double angle = 2. * PI * i / n;
+            const double radius = band % 2 ? 2.5 : 8.;
+            ring.vertices.emplace_back(float(radius * std::cos(angle)), float(radius * std::sin(angle)),
+                                       band < 2 ? 0.f : 1.2f);
+        }
+    for (int i = 0; i < n; ++i) {
+        const int j = (i + 1) % n;
+        ring.indices.insert(ring.indices.end(), {{i, j, j+2*n}, {i, j+2*n, i+2*n},
+            {j+n, i+n, i+3*n}, {j+n, i+3*n, j+3*n}, {i, i+n, j+n}, {i, j+n, j},
+            {i+2*n, j+2*n, j+3*n}, {i+2*n, j+3*n, i+3*n}});
+    }
+    const TriangleMesh mesh = Test::PluginE2E::stl_round_trip(TriangleMesh(std::move(ring)));
+    for (const PolyholeOptionKeys &keys : python_polyhole_keys) {
+        CAPTURE(keys.selector_plugin_id);
+        const Plugin *provider = host.get_plugin(keys.selector_plugin_id);
+        REQUIRE(provider != nullptr);
+        REQUIRE(provider->pipeline_interface() != nullptr);
+        REQUIRE(host.is_plugin_active(provider));
+        DynamicPrintConfig config = polyhole_config(keys, false);
+        config.set_deserialize_strict({{"skirts", "0"}, {"binary_gcode", "0"},
+                                       {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+                                       {"gcode_exporter_plugin", "gcode.exporter.simple"}});
+        std::string outputs[2];
+        for (int enabled = 0; enabled <= 1; ++enabled) {
+            CAPTURE(enabled);
+            config.set_deserialize_strict(keys.enabled_key, enabled ? "1" : "0");
+            Model model;
+            Print print;
+            Test::init_print({mesh}, print, model, config);
+            const uint64_t runs = provider->get_run_count();
+            print.process();
+            CHECK(provider->get_run_count() > runs);
+            const size_t edges = first_hole(print.object(0), 1).size();
+            if (enabled)
+                CHECK(edges == expected_polyhole_edge_count(2.5, 0.4));
+            else
+                CHECK(edges > expected_polyhole_edge_count(2.5, 0.4));
+            const auto path = Test::GCode::temporary_gcode_path();
+            outputs[enabled] = Test::GCode::read_text_file(host.export_gcode(print, path.string(), nullptr));
+            Test::GCode::remove_output_pair(path);
+            REQUIRE(outputs[enabled].find("\nG1 ") != std::string::npos);
+        }
+        const size_t first_move_off = outputs[0].find("\nG1 ");
+        const size_t first_move_on = outputs[1].find("\nG1 ");
+        CHECK(outputs[0].substr(first_move_off) != outputs[1].substr(first_move_on));
     }
 }
 

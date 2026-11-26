@@ -126,6 +126,11 @@ TriangleMesh stl_fixture(bool bridge_frame)
         roof.translate(0.f, 0.f, .6f);ledge.translate(0.f, 8.f, .6f);pad.translate(0.f, 0.f, 1.f);
         mesh.merge(roof);mesh.merge(ledge);mesh.merge(pad);
     }
+    return stl_round_trip(std::move(mesh));
+}
+
+TriangleMesh stl_round_trip(TriangleMesh mesh)
+{
     boost::filesystem::path path = GCode::temporary_gcode_path();
     path.replace_extension(".stl");
     // Import the file, not the in-memory source mesh, so every suite exercises
