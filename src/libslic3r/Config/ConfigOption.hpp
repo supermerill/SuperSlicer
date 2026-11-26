@@ -1558,14 +1558,15 @@ public:
 
 private:
     friend class cereal::access;
+    // The base keeps the flags and the enabled state of each value, which operator== and clone() rely on.
     template<class Archive> void save(Archive &archive) const {
-        archive(flags);
+        archive(cereal::base_class<ConfigOptionVectorBase>(this));
         size_t cnt = this->m_values.size();
         archive(cnt);
         archive.saveBinary((const char *) this->m_values.data(), sizeof(Vec2d) * cnt);
     }
     template<class Archive> void load(Archive &archive) {
-        archive(flags);
+        archive(cereal::base_class<ConfigOptionVectorBase>(this));
         size_t cnt;
         archive(cnt);
         this->m_values.assign(cnt, Vec2d());
