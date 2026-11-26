@@ -148,12 +148,13 @@ SCENARIO("2D convex hull of sinking object", "[3mf]") {
             };
 
             // Allow 1um error due to floating point rounding.
+            const coord_t tolerance = scale_i(0.001);
             bool res = hull_2d.points.size() == result.size();
             if (res)
                 for (size_t i = 0; i < result.size(); ++ i) {
                     const Point &p1 = result[i];
                     const Point &p2 = hull_2d.points[i];
-                    if (std::abs(p1.x() - p2.x()) > 1 || std::abs(p1.y() - p2.y()) > 1) {
+                    if (std::abs(p1.x() - p2.x()) > tolerance || std::abs(p1.y() - p2.y()) > tolerance) {
                         res = false;
                         break;
                     }

@@ -116,11 +116,14 @@ TEST_CASE("Find the closest point from ExPolys", "[ClosestPoint]") {
     //          1 - 2
     //[0,0]
     ///////////////////
+    // One unit is one millimeter: a polygon drops a last point within SCALED_EPSILON / 2 of its first one.
+    const coord_t u = scale_i(1.);
     ExPolygons ex_polys{
-        /*Ex0*/ {{0, 4}, {0, 1}, {2, 1}, {2, 4}}, 
-        /*Ex1*/ {{4, 3}, {4, 0}, {6, 0}, {6, 3}}
+        /*Ex0*/ {{0, 4 * u}, {0, u}, {2 * u, u}, {2 * u, 4 * u}},
+        /*Ex1*/ {{4 * u, 3 * u}, {4 * u, 0}, {6 * u, 0}, {6 * u, 3 * u}}
     };
-    Vec2d p{2.5, 3.5};
+    Vec2d p{2.5 * u, 3.5 * u};
+    const double unit_sq = double(u) * double(u);
 
     std::vector<Linef> lines;
     auto add_lines = [&lines](const Polygon& poly) {
@@ -141,10 +144,10 @@ TEST_CASE("Find the closest point from ExPolys", "[ClosestPoint]") {
     Vec2d  hit_point_out; 
     [[maybe_unused]] double distance_sq =
         AABBTreeLines::squared_distance_to_indexed_lines(
-        lines, tree, p, hit_idx_out, hit_point_out, 0.24/* < (0.5*0.5) */);
+        lines, tree, p, hit_idx_out, hit_point_out, 0.24 * unit_sq/* < (0.5*0.5) */);
     CHECK(hit_idx_out == std::numeric_limits<size_t>::max());
     distance_sq = AABBTreeLines::squared_distance_to_indexed_lines(
-        lines, tree, p, hit_idx_out, hit_point_out, 0.26);
+        lines, tree, p, hit_idx_out, hit_point_out, 0.26 * unit_sq);
     CHECK(hit_idx_out != std::numeric_limits<size_t>::max());
 
     //double distance = sqrt(distance_sq);

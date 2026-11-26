@@ -82,8 +82,9 @@ TEST_CASE("Triangulation polygon", "[triangulation]")
 
 TEST_CASE("Triangulation M shape polygon", "[triangulation]")
 {
-    //                      0            1            2            3            4
-    Polygon shape_M = {Point(0, 0), Point(2, 0), Point(2, 2), Point(1, 1), Point(0, 2)};
+    // In millimeters: a polygon drops a last point within SCALED_EPSILON / 2 of its first one.
+    //                      0                       1                       2                       3                       4
+    Polygon shape_M = {Point::new_scale(0, 0), Point::new_scale(2, 0), Point::new_scale(2, 2), Point::new_scale(1, 1), Point::new_scale(0, 2)};
 
     std::vector<Vec3i32> triangles = Triangulation::triangulate(shape_M);
     

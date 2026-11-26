@@ -209,13 +209,15 @@ TEST_CASE("Creating a polyline generates the obvious lines", "[Geometry]"){
     REQUIRE(polyline.lines().at(1).b == Point(20,0));
 }
 
+// Polygons drop a last point within SCALED_EPSILON / 2 of the first one: polygon coordinates must be scaled.
 TEST_CASE("Splitting a Polygon generates a polyline correctly", "[Geometry]"){
-    Slic3r::Polygon polygon(Points({Point(0, 0), Point(10, 0), Point(5, 5)}));
+    Slic3r::Polygon polygon(Points({Point::new_scale(0, 0), Point::new_scale(10, 0), Point::new_scale(5, 5)}));
     Slic3r::Polyline split = polygon.split_at_index(1);
-    REQUIRE(split.points[0]==Point(10,0));
-    REQUIRE(split.points[1]==Point(5,5));
-    REQUIRE(split.points[2]==Point(0,0));
-    REQUIRE(split.points[3]==Point(10,0));
+    REQUIRE(split.points.size() == 4);
+    REQUIRE(split.points[0]==Point::new_scale(10,0));
+    REQUIRE(split.points[1]==Point::new_scale(5,5));
+    REQUIRE(split.points[2]==Point::new_scale(0,0));
+    REQUIRE(split.points[3]==Point::new_scale(10,0));
 }
 
 
@@ -247,10 +249,11 @@ SCENARIO("BoundingBox", "[Geometry]") {
     }
 }
 
+// Clipper results are cleaned at SCALED_EPSILON: offset coordinates must be scaled.
 TEST_CASE("Offseting a line generates a polygon correctly", "[Geometry]"){
-	Slic3r::Polyline tmp = { Point(10,10), Point(20,10) };
-    Slic3r::Polygon area = offset(tmp,5).at(0);
-    REQUIRE(area.area() == Slic3r::Polygon(Points({Point(10,5),Point(20,5),Point(20,15),Point(10,15)})).area());
+	Slic3r::Polyline tmp = { Point::new_scale(10,10), Point::new_scale(20,10) };
+    Slic3r::Polygon area = offset(tmp, scale_d(5)).at(0);
+    REQUIRE(area.area() == Slic3r::Polygon(Points({Point::new_scale(10,5),Point::new_scale(20,5),Point::new_scale(20,15),Point::new_scale(10,15)})).area());
 }
 
 SCENARIO("Circle Fit, 3 points", "[Geometry]") {

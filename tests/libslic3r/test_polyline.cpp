@@ -98,41 +98,43 @@ SCENARIO("Simplify polyne, template", "[Polyline]")
 
 SCENARIO("Simplify polyline", "[Polyline]")
 {
+    // Douglas-Peucker keeps a minimum tolerance of 100 units (0.1 um): coordinates are in millimeters.
+    const auto p = [](double x, double y) { return Point::new_scale(x, y); };
     GIVEN("polyline 1") {
-        auto polyline = Polyline{ {0,0},{1,0},{2,0},{2,1},{2,2},{1,2},{0,2},{0,1},{0,0} };
+        auto polyline = Polyline{ p(0,0), p(1,0), p(2,0), p(2,1), p(2,2), p(1,2), p(0,2), p(0,1), p(0,0) };
         WHEN("simplified with Douglas-Peucker") {
-            polyline.simplify(1.);
+            polyline.simplify(scale_d(1.));
             THEN("simplified correctly") {
-                REQUIRE(polyline == Polyline{ {0,0}, {2,0}, {2,2}, {0,2}, {0,0} });
+                REQUIRE(polyline == Polyline{ p(0,0), p(2,0), p(2,2), p(0,2), p(0,0) });
             }
         }
     }
     GIVEN("polyline 2") {
-        auto polyline = Polyline{ {0,0}, {50,50}, {100,0}, {125,-25}, {150,50} };
+        auto polyline = Polyline{ p(0,0), p(50,50), p(100,0), p(125,-25), p(150,50) };
         WHEN("simplified with Douglas-Peucker") {
-            polyline.simplify(25.);
+            polyline.simplify(scale_d(25.));
             THEN("not simplified") {
-                REQUIRE(polyline == Polyline{ {0,0}, {50,50}, {125,-25}, {150,50} });
+                REQUIRE(polyline == Polyline{ p(0,0), p(50,50), p(125,-25), p(150,50) });
             }
         }
     }
 
     GIVEN("polyline 3") {
-        auto polyline = Polyline{ {0,0}, {100,0}, {50,10} };
+        auto polyline = Polyline{ p(0,0), p(100,0), p(50,10) };
         WHEN("simplified with Douglas-Peucker") {
-            polyline.simplify(25.);
+            polyline.simplify(scale_d(25.));
             THEN("not simplified") {
-                REQUIRE(polyline == Polyline{ {0,0}, {100, 0}, {50,10} });
+                REQUIRE(polyline == Polyline{ p(0,0), p(100,0), p(50,10) });
             }
         }
     }
 
     GIVEN("polyline 4") {
-        auto polyline = Polyline{ {0,0}, {20,0}, {50,0}, {80,0}, {100,0} };
+        auto polyline = Polyline{ p(0,0), p(20,0), p(50,0), p(80,0), p(100,0) };
         WHEN("simplified with Douglas-Peucker") {
-            polyline.simplify(2.);
+            polyline.simplify(scale_d(2.));
             THEN("not simplified") {
-                REQUIRE(polyline == Polyline{ {0,0}, {100,0} });
+                REQUIRE(polyline == Polyline{ p(0,0), p(100,0) });
             }
         }
     }
