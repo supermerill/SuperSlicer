@@ -57,13 +57,16 @@ ExPolygons raster_to_polygons(const RasterGrayscaleAA &rst, Vec2i32 windowsize)
     pxd.h_mm = (rst.resolution().height_px * pxd.h_mm) / (rst.resolution().height_px - 1);
     
     for (const marchsq::Ring &ring : rings) {
-        Polygon poly; Points &pts = poly.points;
+        Points pts;
         pts.reserve(ring.size());
         
         for (const marchsq::Coord &crd : ring)
             pts.emplace_back(scale_i(crd.c * pxd.w_mm), scale_i(crd.r * pxd.h_mm));
         
-        polys.emplace_back(poly);
+        // Interpolation can bring the last vertex onto the first one, which Polygon(Points&&) drops.
+        // The union below discards rings too small to enclose an area.
+        if (pts.size() >= 3)
+            polys.emplace_back(std::move(pts));
     }
     
     // reverse the raster transformations
