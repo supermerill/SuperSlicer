@@ -1,5 +1,6 @@
 #include "catch2/catch.hpp"
 
+#include <array>
 #include <chrono>
 #include <thread>
 
