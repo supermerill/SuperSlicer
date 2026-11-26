@@ -26,6 +26,7 @@ TEST_CASE("Check parsing and comparing of config versions", "[Version]") {
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-rc2")));
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0")));
 
+    // Unlike PrusaSlicer, a released SuperSlicer also loads a pre-release configuration within its range.
     v.config_version      = *Semver::parse("1.1.2-alpha");
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-alpha")));
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-alpha1")));
@@ -33,7 +34,7 @@ TEST_CASE("Check parsing and comparing of config versions", "[Version]") {
     REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0-beta1")));
     REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0-beta1")));
     REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0-rc2")));
-    REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0")));
+    REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0")));
 
     v.config_version      = *Semver::parse("1.1.2-alpha1");
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-alpha")));
@@ -42,7 +43,7 @@ TEST_CASE("Check parsing and comparing of config versions", "[Version]") {
     REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0-beta1")));
     REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0-beta1")));
     REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0-rc2")));
-    REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0")));
+    REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0")));
 
     v.config_version      = *Semver::parse("1.1.2-beta");
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-alpha")));
@@ -52,7 +53,7 @@ TEST_CASE("Check parsing and comparing of config versions", "[Version]") {
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-beta1")));
     REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0-rc")));
     REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0-rc2")));
-    REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0")));
+    REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0")));
 
     v.config_version      = *Semver::parse("1.1.2-rc");
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-alpha")));
@@ -62,7 +63,7 @@ TEST_CASE("Check parsing and comparing of config versions", "[Version]") {
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-beta1")));
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-rc")));
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-rc2")));
-    REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0")));
+    REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0")));
 
     v.config_version      = *Semver::parse("1.1.2-rc2");
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-alpha")));
@@ -72,7 +73,7 @@ TEST_CASE("Check parsing and comparing of config versions", "[Version]") {
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-beta1")));
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-rc")));
     REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0-rc2")));
-    REQUIRE(! v.is_slic3r_supported(*Semver::parse("1.39.0")));
+    REQUIRE(v.is_slic3r_supported(*Semver::parse("1.39.0")));
 
     // Test the upper boundary.
     v.config_version     = *Semver::parse("1.1.2");
