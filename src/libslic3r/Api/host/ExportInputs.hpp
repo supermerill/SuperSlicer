@@ -10,8 +10,23 @@
 #include <vector>
 
 #include "libslic3r/Config/ConfigDef.hpp"
+#include "libslic3r/PrintBase.hpp"
 
 namespace Slic3r {
+
+// Carry the export cancellation message and distinguish a stopped Print from a stopped export.
+class ExportCanceledException final : public CanceledException
+{
+public:
+    // Remember whether the owning Print was cancelled rather than just the attempt.
+    explicit ExportCanceledException(bool print_cancelled) noexcept : m_print_cancelled(print_cancelled) {}
+    // Return the export cancellation text used by command-line callers.
+    const char *what() const noexcept override { return "G-code export was cancelled."; }
+    // Tell the worker whether it must still observe cancellation on the Print.
+    bool print_cancelled() const noexcept { return m_print_cancelled; }
+private:
+    bool m_print_cancelled;
+};
 
 /*
 Inputs that an exporter asks for

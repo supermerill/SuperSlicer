@@ -3,10 +3,12 @@
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 
+#include <cassert>
 #include <optional>
 #include <utility>
 
 #include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "GCodeThumbnailEncoder.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeThumbnailViews.hpp"
 
 /*
@@ -35,8 +37,6 @@ extern "C" raw_plugin_execution_status orchestrator_encode_gcode_thumbnail(orche
     orchestrator_emit_gcode_thumbnail_fn);
 
 namespace {
-using ThumbnailBinding = Slic3r::ServiceBinding<raw_gcode_thumbnail_interface, &Slic3r::Plugin::gcode_thumbnail_interface>;
-
 // Validate the borrowed provider before accessing its table; do not open it.
 raw_plugin_execution_status validate_provider(const Slic3r::Orchestrator *host, const Slic3r::Plugin *provider);
 
@@ -45,21 +45,25 @@ raw_plugin_execution_status validate_provider(const Slic3r::Orchestrator *host, 
 template<class Operation>
 auto encode_one(Slic3r::Orchestrator &host, Slic3r::Plugin &provider,
                 const print_handle *print, const raw_gcode_thumbnail_renderer *renderer,
-                const plugin_run_context *parent, Operation operation);
+                const Slic3r::PluginExecution *parent, const plugin_run_context *legacy_parent, Operation operation);
 
 template<class Operation>
 auto encode_one(Slic3r::Orchestrator &host, Slic3r::Plugin &provider,
                 const print_handle *print, const raw_gcode_thumbnail_renderer *renderer,
-                const plugin_run_context *parent, Operation operation)
+                const Slic3r::PluginExecution *parent, const plugin_run_context *legacy_parent, Operation operation)
 {
     auto *native_print = reinterpret_cast<Slic3r::Print *>(const_cast<print_handle *>(print));
-    Slic3r::Orchestrator::RunContext *run = native_print != nullptr ? host.find_run_context(native_print) : nullptr;
+    Slic3r::Orchestrator::RunContext *run = parent != nullptr ? &parent->run_context() :
+        native_print != nullptr ? host.find_run_context(native_print) : nullptr;
     std::optional<Slic3r::Orchestrator::RunContext> standalone;
     if (run == nullptr)
         run = &standalone.emplace();
-    ThumbnailBinding binding(host, provider, native_print, *run, Slic3r::ServiceFailurePolicy::Local, nullptr, parent);
-    const Slic3r::PluginExecution &execution = binding.execution();
-    const raw_gcode_thumbnail_interface &table = binding.table();
+    // Keep the diagnostic private until cleanup has decided whether the parent stopped.
+    std::string reported_error;
+    const Slic3r::PluginExecution execution(host, provider, native_print, GCODE_THUMBNAIL, *run,
+        Slic3r::ServiceFailurePolicy::Local, parent, legacy_parent, &reported_error);
+    provider.note_pipeline_run();
+    const raw_gcode_thumbnail_interface &table = *provider.gcode_thumbnail_interface();
     const plugin_call_context *call = execution.handle();
     void *state = nullptr;
     struct Session {
@@ -81,6 +85,19 @@ auto encode_one(Slic3r::Orchestrator &host, Slic3r::Plugin &provider,
         ~Session() { close(); }
     } session{table.operations, call, state};
 
+    // Publish the selected error only if cleanup did not discover parent cancellation.
+    const auto finish_failure = [&](const char *message) {
+        const bool already_reported = execution.failed() && !reported_error.empty();
+        session.close();
+        if (execution.stopped_externally())
+            throw PluginCancelled{};
+        try {
+            host.add_plugin_message(Slic3r::Orchestrator::PluginMessageLevel::Error, &provider, GCODE_THUMBNAIL,
+                                    already_reported ? reported_error.c_str() : message);
+        } catch (...) {
+            // Failure to copy the notification must not hide the encoder error.
+        }
+    };
     try {
         if (execution.stopped_externally())
             throw PluginCancelled{};
@@ -100,16 +117,10 @@ auto encode_one(Slic3r::Orchestrator &host, Slic3r::Plugin &provider,
     } catch (const PluginCancelled &) {
         throw;
     } catch (const std::exception &error) {
-        if (execution.stopped_externally())
-            throw PluginCancelled{};
-        if (!execution.failed())
-            execution.report_error(error.what());
+        finish_failure(error.what());
         throw std::runtime_error("Thumbnail provider '" + provider.get_id() + "' failed: " + error.what());
     } catch (...) {
-        if (execution.stopped_externally())
-            throw PluginCancelled{};
-        if (!execution.failed())
-            execution.report_error("Unknown thumbnail provider exception.");
+        finish_failure("Unknown thumbnail provider exception.");
         throw std::runtime_error("Thumbnail provider '" + provider.get_id() + "' failed.");
     }
 }
@@ -136,9 +147,12 @@ int32_t orchestrator_gcode_thumbnail_supports_images(orchestrator_handle *host, 
     }
 }
 
-raw_plugin_execution_status orchestrator_encode_gcode_thumbnail(
+// Validate the selected provider and request, encode using either borrowed
+// parent, and publish a synchronous result only after releasing the session.
+static raw_plugin_execution_status encode_thumbnail(
     orchestrator_handle *host, const orchestrator_plugin_handle *plugin, const print_handle *print,
-    const raw_gcode_thumbnail_renderer *renderer, const plugin_run_context *parent,
+    const raw_gcode_thumbnail_renderer *renderer, const Slic3r::PluginExecution *parent,
+    const plugin_run_context *legacy_parent,
     const raw_gcode_thumbnail_render_request *request, int32_t raw_image,
     void *context, orchestrator_emit_gcode_thumbnail_fn emit)
 {
@@ -159,7 +173,7 @@ raw_plugin_execution_status orchestrator_encode_gcode_thumbnail(
             return status;
         if (raw_image && provider->gcode_thumbnail_interface()->operations.encode_image == nullptr)
             return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
-        const GCodeThumbnailEncodedImageBlock block = encode_one(*orchestrator, *provider, print, renderer, parent,
+        const GCodeThumbnailEncodedImageBlock block = encode_one(*orchestrator, *provider, print, renderer, parent, legacy_parent,
             [&](const GCodeThumbnailEncoderView &view) -> GCodeThumbnailEncodedImageBlock {
                 if (raw_image)
                     return view.encode_image(*request);
@@ -189,4 +203,27 @@ raw_plugin_execution_status orchestrator_encode_gcode_thumbnail(
     } catch (...) {
     }
     return RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
+}
+
+// Keep the public 5.1 entry point polling its borrowed legacy parent; no typed loan is required.
+raw_plugin_execution_status orchestrator_encode_gcode_thumbnail(
+    orchestrator_handle *host, const orchestrator_plugin_handle *plugin, const print_handle *print,
+    const raw_gcode_thumbnail_renderer *renderer, const plugin_run_context *parent,
+    const raw_gcode_thumbnail_render_request *request, int32_t raw_image,
+    void *context, orchestrator_emit_gcode_thumbnail_fn emit)
+{
+    return encode_thumbnail(host, plugin, print, renderer, nullptr, parent, request, raw_image, context, emit);
+}
+
+// Encode within the live export's run. The host owns the parent and the Print
+// and guarantees that they belong together until emission returns.
+raw_plugin_execution_status Slic3r::encode_export_thumbnail(
+    Orchestrator &host, const orchestrator_plugin_handle *provider, const Print &print,
+    const raw_gcode_thumbnail_renderer *renderer, const PluginExecution &parent,
+    const raw_gcode_thumbnail_render_request *request, int32_t raw_image,
+    void *context, gcode_exporter_emit_thumbnail_fn emit)
+{
+    assert(parent.belongs_to(host, &print) && parent.step() == STEP_EXPORT);
+    return encode_thumbnail(host.handle(), provider, reinterpret_cast<const print_handle *>(&print), renderer,
+                            &parent, nullptr, request, raw_image, context, emit);
 }

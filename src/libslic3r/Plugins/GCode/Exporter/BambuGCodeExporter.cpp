@@ -131,7 +131,7 @@ std::string xml_item(const std::string &key, const std::string &value, const cha
 void archive_metadata(const Config &config, const GCodeExportMetadataView &metadata, const Identity &identity,
     const std::vector<GCodeExportObject> &objects, std::string &header, std::string &trailer, std::string &slice);
 // Write header/reference/trailer progressively to the borrowed ZIP and return their MD5.
-std::string add_gcode(mz_zip_archive &zip, const plugin_run_context &context, std::string_view reference,
+std::string add_gcode(mz_zip_archive &zip, CancellationToken cancellation, std::string_view reference,
     const std::string &header, const std::string &trailer);
 // Collect owned plate values from SDK slices and copied final-plan footprints, retaining no view after return.
 PlateJsonDescription collect_plate_json(const Print &print, const Config &config,
@@ -168,11 +168,9 @@ private:
     // Append the Bambu save-path description, with both complete and short suffix patterns.
     void input_definitions(const Config &config, std::vector<raw_config_option_def> &definitions) const override;
     // Require Bambu firmware and PNG image capability without geometry access or rendering.
-    GCodeExportQuery query_impl(const Print &print, const Config &config, std::string_view firmware) const override;
+    GCodeExportQuery query_impl(PluginCall, const Print &print, const Config &config, std::string_view firmware) const override;
     // Publish the complete archive from borrowed synchronous inputs, reporting only after commit.
-    void export_impl(const plugin_run_context &context, const Print &print, const Config &config,
-        std::string_view reference, GCodeThumbnailRendererView renderer, const raw_gcode_export_metadata *metadata,
-        const GCodeExportResultReporter &result) const override;
+    void export_impl(PluginCall call, const raw_gcode_export_request &request) const override;
 };
 
 // Own the miniz writer state, but borrow the private FILE; init failure throws and destruction releases archive allocations before the FILE owner.
@@ -304,7 +302,7 @@ void archive_metadata(const Config &config, const GCodeExportMetadataView &metad
     }
 }
 // Feed the exact borrowed reference with its envelope and a separating LF only if needed to ZIP and MD5; the bound reserves that optional byte, local compressor ownership precedes archive destruction and cancellation/read/compression failures throw without finishing a failed entry.
-std::string add_gcode(mz_zip_archive &zip, const plugin_run_context &context, std::string_view reference,
+std::string add_gcode(mz_zip_archive &zip, CancellationToken cancellation, std::string_view reference,
     const std::string &header, const std::string &trailer)
 {
     const std::string path(reference);
@@ -322,7 +320,7 @@ std::string add_gcode(mz_zip_archive &zip, const plugin_run_context &context, st
     boost::uuids::detail::md5 digest;
     // The same bytes enter both consumers, including header and trailer, with cancellation inside the active staged entry.
     const std::function<void(const char *, size_t)> append = [&](const char *bytes, size_t count) {
-        throw_if_cancelled(&context);
+        cancellation.throw_if_cancelled();
         if (count != 0 && !mz_zip_writer_add_staged_data(&stage, bytes, count))
             throw std::runtime_error("Cannot write Bambu G-code ZIP entry.");
         digest.process_bytes(bytes, count);
@@ -354,7 +352,7 @@ void BambuGCodeExporter::input_definitions(const Config &config, std::vector<raw
     append_gcode_output_path_input_definition(format, config, definitions, description);
 }
 // Inspect the borrowed firmware identity, then PNG presence and image capability; return owned incompatibility text for an unavailable encoder without rendering or writes, while other service failures propagate.
-GCodeExportQuery BambuGCodeExporter::query_impl(const Print &print, const Config &config, std::string_view firmware) const
+GCodeExportQuery BambuGCodeExporter::query_impl(PluginCall, const Print &print, const Config &config, std::string_view firmware) const
 {
     GCodeExportQuery query;
     query.status = RAW_GCODE_EXPORT_QUERY_INCOMPATIBLE;
@@ -381,17 +379,18 @@ std::string png_incompatibility(const OrchestratorView &orchestrator, const Prin
     return gcode_thumbnail_image_incompatibility(encoder, config, "PNG");
 }
 // Validate destination before private-file creation, write through the borrowed publisher stream and report only the committed path; inputs stay borrowed and cancellation/rendering/translation/I/O failures propagate.
-void BambuGCodeExporter::export_impl(const plugin_run_context &context, const Print &print, const Config &config,
-    std::string_view reference, GCodeThumbnailRendererView renderer, const raw_gcode_export_metadata *metadata,
-    const GCodeExportResultReporter &result) const
+void BambuGCodeExporter::export_impl(PluginCall call, const raw_gcode_export_request &request) const
 {
+    const Print print(request.print);
+    const Config config(request.config);
     const GCodeFileFormat format = {id_impl(), ".gcode.3mf", {}};
-    const std::string path = publish_gcode_file(context, format, gcode_export_output_path(config), reference,
+    const std::string path = publish_gcode_file(CancellationToken(call), format, gcode_export_output_path(config), request.reference_path,
         [&](std::ostream &output) {
-            write_bambu_gcode_archive(context, OrchestratorView(m_orchestrator), print, config, reference, renderer.handle(), metadata, output);
+            write_bambu_gcode_archive(CancellationToken(call), call, OrchestratorView(m_orchestrator), print, config, request.reference_path,
+                                      request.thumbnail_renderer, request.metadata, output, &request);
             return true;
         });
-    result.report(path, "Bambu sliced file");
+    GCodeExportResultReporter(request).report(path, "Bambu sliced file");
 }
 
 void merge_plate_box(std::optional<std::array<double, 4>> &box, const std::array<double, 4> &part)
@@ -510,9 +509,10 @@ std::string bambu_md5_hex(boost::uuids::detail::md5 &digest)
 }
 // Copy owned plan facts, then write ZIP entries for G-code, settings, PNGs and first-layer JSON.
 // Collection, encoding and I/O failures propagate to the caller.
-void write_bambu_gcode_archive(const plugin_run_context &context, const OrchestratorView &orchestrator,
+void write_bambu_gcode_archive(CancellationToken cancellation, PluginCall call, const OrchestratorView &orchestrator,
     const Print &print, const Config &config, std::string_view reference,
-    const raw_gcode_thumbnail_renderer *renderer, const raw_gcode_export_metadata *metadata, std::ostream &output)
+    const raw_gcode_thumbnail_renderer *renderer, const raw_gcode_export_metadata *metadata, std::ostream &output,
+    const raw_gcode_export_request *request)
 {
     const std::string unavailable = png_incompatibility(orchestrator, print, config);
     if (!unavailable.empty())
@@ -526,7 +526,7 @@ void write_bambu_gcode_archive(const plugin_run_context &context, const Orchestr
         std::string warnings;
         for (const std::string &warning : translation.warnings)
             warnings += warning + "\n";
-        report_warning(&context, warnings.c_str());
+        call.warning(warnings.c_str());
     }
     GCodePrivateFile file(reference, "bambu3mf");
     {
@@ -535,14 +535,14 @@ void write_bambu_gcode_archive(const plugin_run_context &context, const Orchestr
         // Every small entry is copied synchronously by miniz; image data is already compressed and stored verbatim.
         const std::function<void(const char *, const std::string &, mz_uint)> add =
             [&](const char *name, const std::string &bytes, mz_uint compression) {
-                throw_if_cancelled(&context);
+                cancellation.throw_if_cancelled();
                 if (!mz_zip_writer_add_mem(&zip, name, bytes.data(), bytes.size(), compression))
                     throw std::runtime_error(std::string("Cannot write Bambu archive entry: ") + name);
             };
         std::vector<GCodeThumbnailRequest> requests;
         for (uint32_t size : {512u, 128u})
             requests.push_back({gcode_thumbnail_request_for_size(config, size, size), "PNG", RAW_GCODE_THUMBNAIL_BEFORE_START_GCODE, false});
-        const std::vector<GCodeThumbnailEncodedImage> images = encode_gcode_thumbnail_images(orchestrator, print, config, renderer, requests, &context);
+        const std::vector<GCodeThumbnailEncodedImage> images = encode_gcode_thumbnail_images(orchestrator, print, config, renderer, requests, request);
         bool large = false, small = false;
         add("[Content_Types].xml", "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
             "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
@@ -578,7 +578,7 @@ void write_bambu_gcode_archive(const plugin_run_context &context, const Orchestr
         for (const std::pair<std::string, std::string> &entry : Slic3r::bambu_config_block(translation))
             header += "; " + entry.first + " = " + entry.second + "\n";
         header += "; CONFIG_BLOCK_END\n; EXECUTABLE_BLOCK_START\n";
-        const std::string md5 = add_gcode(zip, context, reference, header, trailer);
+        const std::string md5 = add_gcode(zip, cancellation, reference, header, trailer);
         add("Metadata/plate_1.gcode.md5", md5, MZ_DEFAULT_COMPRESSION);
         std::string settings = "<config><plate>\n" + xml_item("plater_id", "1") + xml_item("plater_name", "") +
             xml_item("locked", "false") + xml_item("gcode_file", k_gcode);
@@ -599,7 +599,7 @@ void write_bambu_gcode_archive(const plugin_run_context &context, const Orchestr
     }
     file.close();
     file.open_read();
-    copy_private_gcode_file(context, file.handle(), output);
+    copy_private_gcode_file(cancellation, file.handle(), output);
     file.close();
 }
 // Register one statically owned provider through the borrowed orchestrator; host registration failures propagate.

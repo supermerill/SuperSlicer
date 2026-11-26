@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-#include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 /*
 Transactional publication of an exported file
@@ -70,7 +70,7 @@ bool gcode_destination_matches_format(std::string_view destination, const GCodeF
 using GCodeFileWriter = std::function<bool(std::ostream &output)>;
 
 // Check the borrowed destination/reference, write and reread a unique sibling stream, then transactionally replace the destination; return its published path or empty on writer refusal, and throw on validation, I/O, fingerprint, cancellation, or replacement failure.
-std::string publish_gcode_file(const plugin_run_context &run_context,
+std::string publish_gcode_file(CancellationToken cancellation,
                                const GCodeFileFormat &format,
                                std::string_view destination_utf8,
                                std::string_view reference_path_utf8,

@@ -1441,7 +1441,6 @@ void StepPipeline::run_export(Orchestrator &orchestrator, Print &print)
     if (!print.should_execute_step(STEP_EXPORT))
         throw RuntimeError("No export was requested: deposit an export request before running the export.");
 
-    orchestrator.reset_plugin_cancel();
     // The export is an operation of its own: it gets a fresh progress plan holding this step only, whatever
     // the unfinished plan of an earlier operation was. The plan starts at the percentage already shown, which is
     // not the percentage of the previous plan: process() resets that plan when nothing is left to slice, and

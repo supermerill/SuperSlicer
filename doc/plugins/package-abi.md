@@ -9,12 +9,12 @@ slicer_version = 2.7.63.0-alpha+UNKNOWN
 
 [abi]
 slic3r_plugin_types.h = 6.0
-slic3r_orchestrator.h = 5.0
+slic3r_orchestrator.h = 5.1
 slic3r_slicing_step.h = 2.4
 slic3r_config_def.h = 1.7
 slic3r_extrusion_entity.h = 1.0
 steps/slic3r_step_post_perimeter.h = 1.0
-steps/slic3r_step_gcode_export.h = 4.2
+steps/slic3r_step_gcode_export.h = 5.0
 slic3r_gcode_thumbnail.h = 3.0
 
 [contracts]
@@ -219,12 +219,13 @@ Def 1.8 adds `raw_property_data_kind`. Data-tree 5.7 and extrusion property
 `*_geometry_count()`, `*_geometry_key_at()` and the `_at`/`_find` readers.
 These are additions only.
 
-The G-code exporter step is at 4.2: QUERY requires a borrowed Print in its
-payload, while the generic execution-context Print remains null. Exporter 3.x
-packages are incompatible. QUERY reads settings from its configuration argument
+The G-code exporter step is at 5.0. Providers publish `slic3r.gcode_export`
+with separate QUERY and EXPORT callbacks; 4.x and earlier packages are
+incompatible. A QUERY borrows a Print without inheriting its cancellation.
+It reads settings from its configuration argument
 and only computation-stable Print data (applied configuration and selected
-services), never geometry or layers. It may acquire a service to inspect a
-capability, but must stay quick, without rendering or writing, including on the
+services), never geometry or layers. It may inspect encoder capabilities but
+does not open a session, render or write, including on the
 GUI thread. Compatibility cannot depend on request-only destination settings.
 Compatible QUERY answers may append `action_label` (optional UTF-8 text without
 ellipsis, translated by the GUI in the provider's domain) and
@@ -245,7 +246,9 @@ without the Z offset) from the printing plan, and a per-tool array of length (mm
 volume (mm3) and weight (g) with their totals. The plan facts are zero until STEP_GCODE
 has published them, also for a direct export of a reference it did not produce. The times and the material are valid if and
 only if the numeric statistics exist and the text `statistics` list is not empty, else zero. All of it is host memory
-borrowed for the synchronous EXPORT call. Plugins built for 4.1 keep working.
+borrowed for the synchronous EXPORT call. The host collects any form
+definitions before lending the EXPORT request, and calls the exporter to
+publish only after copying all validated answers into the request configuration.
 
 Native packages embed a pointer-free, versioned ASCII ABI record through
 `slic3r_plugin_register_version.h`, using the same header-version macros as the

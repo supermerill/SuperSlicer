@@ -304,10 +304,11 @@ void BackgroundSlicingProcess::thread_proc()
 		m_state = STATE_RUNNING;
 		lck.unlock();
 		std::exception_ptr exception;
+		bool export_cancelled = false;
 #ifdef _WIN32
-		this->call_process_seh_throw(exception);
+		this->call_process_seh_throw(exception, export_cancelled);
 #else
-		this->call_process(exception);
+		this->call_process(exception, export_cancelled);
 #endif
 		m_print->finalize();
 		lck.lock();
@@ -316,7 +317,7 @@ void BackgroundSlicingProcess::thread_proc()
 			// Only post the canceled event, if canceled by user.
 			// Don't post the canceled event, if canceled from Print::apply().
 			SlicingProcessCompletedEvent evt(m_event_finished_id, 0, 
-				(m_state == STATE_CANCELED) ? SlicingProcessCompletedEvent::Cancelled :
+				(m_state == STATE_CANCELED || export_cancelled) ? SlicingProcessCompletedEvent::Cancelled :
 				exception ? SlicingProcessCompletedEvent::Error : SlicingProcessCompletedEvent::Finished, exception);
         	wxQueueEvent(GUI::wxGetApp().mainframe->m_plater, evt.Clone());
         	// Cancelled by the user, not internally. The FFF Print keeps the partial
@@ -379,19 +380,20 @@ static void rethrow_seh_exception(unsigned long win32_seh_catched)
 }
 
 // Wrapper for Win32 structured exceptions. Win32 structured exception blocks and C++ exception blocks cannot be mixed in the same function.
-unsigned long BackgroundSlicingProcess::call_process_seh(std::exception_ptr &ex) throw()
+unsigned long BackgroundSlicingProcess::call_process_seh(std::exception_ptr &ex, bool &export_cancelled) throw()
 {
 	unsigned long win32_seh_catched = 0;
 	__try {
-		this->call_process(ex);
+		this->call_process(ex, export_cancelled);
 	} __except (is_win32_seh_harware_exception(GetExceptionCode())) {
 		win32_seh_catched = GetExceptionCode();
 	}
 	return win32_seh_catched;
 }
-void BackgroundSlicingProcess::call_process_seh_throw(std::exception_ptr &ex) throw()
+// Translate a hardware fault to the worker's captured error, leaving ordinary cancellation to call_process.
+void BackgroundSlicingProcess::call_process_seh_throw(std::exception_ptr &ex, bool &export_cancelled) throw()
 {
-	unsigned long win32_seh_catched = this->call_process_seh(ex);
+	unsigned long win32_seh_catched = this->call_process_seh(ex, export_cancelled);
 	if (win32_seh_catched) {
 		// Rethrow SEH exception as Slicer::HardCrash.
 	try {
@@ -413,7 +415,8 @@ public:
 
 #endif // _WIN32
 
-void BackgroundSlicingProcess::call_process(std::exception_ptr &ex) throw()
+// Capture failures and distinguish an abandoned export from cancellation of the owning Print.
+void BackgroundSlicingProcess::call_process(std::exception_ptr &ex, bool &export_cancelled) throw()
 {
 	try {
 		assert(m_print != nullptr);
@@ -421,6 +424,13 @@ void BackgroundSlicingProcess::call_process(std::exception_ptr &ex) throw()
 		case ptFFF: this->process_fff(); break;
 		case ptSLA: this->process_sla(); break;
 		default: m_print->process(); break;
+		}
+	} catch (const ExportCanceledException &cancelled) {
+		if (cancelled.print_cancelled()) {
+			assert(m_print->canceled());
+			ex = std::current_exception();
+		} else {
+			export_cancelled = true;
 		}
 	} catch (CanceledException& /* ex */) {
 		// Canceled, this is all right.

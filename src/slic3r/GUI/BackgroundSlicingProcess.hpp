@@ -240,15 +240,15 @@ private:
     // Call Print::process() and catch all exceptions into ex, thus no exception could be thrown
     // by this method. This exception behavior is required to combine C++ exceptions with Win32 SEH exceptions
     // on the same thread.
-	void    call_process(std::exception_ptr &ex) throw();
+	void    call_process(std::exception_ptr &ex, bool &export_cancelled) throw();
 
 #ifdef _WIN32
 	// Wrapper for Win32 structured exceptions. Win32 structured exception blocks and C++ exception blocks cannot be mixed in the same function.
 	// Catch a SEH exception and return its ID or zero if no SEH exception has been catched.
-	unsigned long call_process_seh(std::exception_ptr &ex) throw();
+	unsigned long call_process_seh(std::exception_ptr &ex, bool &export_cancelled) throw();
 	// Calls call_process_seh(), rethrows a Slic3r::HardCrash exception based on SEH exception
 	// returned by call_process_seh().
-	void    	  call_process_seh_throw(std::exception_ptr &ex) throw();
+	void    	  call_process_seh_throw(std::exception_ptr &ex, bool &export_cancelled) throw();
 #endif // _WIN32
 
 	// Currently active print. It is one of m_fff_print and m_sla_print.

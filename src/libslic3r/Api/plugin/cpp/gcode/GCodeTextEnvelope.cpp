@@ -152,12 +152,12 @@ GCodeTextEnvelope build_gcode_text_envelope(const OrchestratorView &orchestrator
                                              const raw_gcode_thumbnail_renderer *renderer,
                                              const std::vector<GCodeThumbnailRequest> &requests,
                                              const raw_gcode_export_metadata *metadata,
-                                             const plugin_run_context *parent)
+                                             const raw_gcode_export_request *export_request)
 {
     const GCodeExportMetadataView metadata_view(metadata);
     std::array<std::string, 3> blocks;
     if (!requests.empty())
-        blocks = encode_gcode_thumbnails(orchestrator, print, config, renderer, requests, parent);
+        blocks = encode_gcode_thumbnails(orchestrator, print, config, renderer, requests, export_request);
 
     GCodeTextEnvelope envelope;
     envelope.header = blocks[RAW_GCODE_THUMBNAIL_FILE_PREFIX] + format_gcode_generated_by() +
@@ -170,7 +170,7 @@ GCodeTextEnvelope build_gcode_text_envelope(const OrchestratorView &orchestrator
 
 
 // Open the borrowed UTF-8 reference, write the borrowed envelope around bounded blocks into the caller-owned stream, and throw on read, write or cancellation failure without closing that stream.
-void write_gcode_text_file(const plugin_run_context &run_context,
+void write_gcode_text_file(CancellationToken cancellation,
                            std::string_view reference_path_utf8,
                            std::ostream &output,
                            const GCodeTextEnvelope &envelope)
@@ -186,7 +186,7 @@ void write_gcode_text_file(const plugin_run_context &run_context,
 
     std::array<char, 64 * 1024> buffer;
     while (true) {
-        throw_if_cancelled(&run_context);
+        cancellation.throw_if_cancelled();
         input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const std::streamsize count = input.gcount();
         if (count > 0) {

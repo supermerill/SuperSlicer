@@ -100,16 +100,10 @@ private:
     void input_definitions(const Config &config, std::vector<raw_config_option_def> &definitions) const override;
 
     // Accept every firmware configuration and advertise the text-file suffix.
-    GCodeExportQuery query_impl(const Print &, const Config &, std::string_view) const override;
+    GCodeExportQuery query_impl(PluginCall, const Print &, const Config &, std::string_view) const override;
 
     // Format the host metadata with the configuration copy, write it around the reference into a sibling of the destination, replace the destination and report the published file; borrowed inputs are retained only for the call and render, I/O, or cancellation failures throw. A failure or cancellation before the replacement leaves the destination as it was; a failed replacement only tries to restore it, and a cancellation after the replacement leaves the new file published (and reported).
-    void export_impl(const plugin_run_context &run_context,
-                     const Print &print,
-                     const Config &config,
-                     std::string_view reference_path_utf8,
-                     GCodeThumbnailRendererView thumbnail_renderer,
-                     const raw_gcode_export_metadata *metadata,
-                     const GCodeExportResultReporter &result) const override;
+    void export_impl(PluginCall call, const raw_gcode_export_request &request) const override;
 };
 
 } // namespace
@@ -124,7 +118,7 @@ void DefaultGCodeExporter::input_definitions(const Config &config, std::vector<r
     append_gcode_output_path_input_definition(format, config, definitions);
 }
 // Ignore the borrowed Print, settings and firmware ID, returning owned text-file action information suitable for removable media without changing Print state or failing.
-GCodeExportQuery DefaultGCodeExporter::query_impl(const Print &, const Config &, std::string_view) const
+GCodeExportQuery DefaultGCodeExporter::query_impl(PluginCall, const Print &, const Config &, std::string_view) const
 {
     GCodeExportQuery query;
     query.status = RAW_GCODE_EXPORT_QUERY_COMPATIBLE;
@@ -135,31 +129,28 @@ GCodeExportQuery DefaultGCodeExporter::query_impl(const Print &, const Config &,
 }
 
 // Check the destination first (publish_gcode_file), then format thumbnails, notes, widths and metadata and write the envelope around the reference into the helper-owned stream. The helper verifies and publishes the sibling; a refusal renders no thumbnail, borrowed inputs are not retained, and cancellation, encoding or I/O failures throw.
-void DefaultGCodeExporter::export_impl(const plugin_run_context &run_context,
-                                       const Print &print,
-                                       const Config &config,
-                                       std::string_view reference_path_utf8,
-                                       GCodeThumbnailRendererView thumbnail_renderer,
-                                       const raw_gcode_export_metadata *metadata,
-                                       const GCodeExportResultReporter &result) const
+void DefaultGCodeExporter::export_impl(PluginCall call, const raw_gcode_export_request &request) const
 {
-    throw_if_cancelled(&run_context);
+    call.throw_if_cancelled();
+    const Print print(request.print);
+    const Config config(request.config);
+    const CancellationToken cancellation(call);
 
     GCodeFileFormat format;
     format.exporter_id = id_impl();
     format.extension = k_default_gcode_exporter_extension;
     format.aliases.assign(k_default_gcode_exporter_aliases.begin(), k_default_gcode_exporter_aliases.end());
     const std::string published = publish_gcode_file(
-        run_context, format, gcode_export_output_path(config), reference_path_utf8,
+        cancellation, format, gcode_export_output_path(config), request.reference_path,
         [&](std::ostream &output) {
             const GCodeTextEnvelope envelope = build_gcode_text_envelope(
-                OrchestratorView(m_orchestrator), print, config, thumbnail_renderer.handle(),
-                default_gcode_thumbnail_requests(config), metadata, &run_context);
-            throw_if_cancelled(&run_context);
-            write_gcode_text_file(run_context, reference_path_utf8, output, envelope);
+                OrchestratorView(m_orchestrator), print, config, request.thumbnail_renderer,
+                default_gcode_thumbnail_requests(config), request.metadata, &request);
+            call.throw_if_cancelled();
+            write_gcode_text_file(cancellation, request.reference_path, output, envelope);
             return true;
         });
-    result.report(published, "G-code file");
+    GCodeExportResultReporter(request).report(published, "G-code file");
 }
 
 }}} // namespace slic3r_api::GCodeGeneration::Exporter

@@ -123,11 +123,11 @@ private:
 };
 
 // Read a closed sibling in bounded blocks and return its byte count and CRC-32; I/O errors or cancellation throw.
-GCodeFileFingerprint fingerprint_gcode_file(const plugin_run_context &run_context,
+GCodeFileFingerprint fingerprint_gcode_file(CancellationToken cancellation,
                                            const boost::filesystem::path &path);
 
 // Open the reserved sibling, invoke the writer, close it, and compare the written and reread fingerprints; false is propagated and failures throw.
-bool write_and_verify_sibling(const plugin_run_context &run_context,
+bool write_and_verify_sibling(CancellationToken cancellation,
                               const boost::filesystem::path &sibling,
                               const GCodeFileWriter &write);
 
@@ -201,7 +201,7 @@ int GCodeFingerprintStreambuf::sync()
 }
 
 // Read the closed sibling in fixed-size chunks, checking cancellation between reads and rejecting open/read failures.
-GCodeFileFingerprint fingerprint_gcode_file(const plugin_run_context &run_context,
+GCodeFileFingerprint fingerprint_gcode_file(CancellationToken cancellation,
                                             const boost::filesystem::path &path)
 {
     const std::string path_utf8 = path.string();
@@ -212,7 +212,7 @@ GCodeFileFingerprint fingerprint_gcode_file(const plugin_run_context &run_contex
     GCodeFileFingerprintBuilder fingerprint;
     std::array<char, 64 * 1024> buffer;
     while (true) {
-        throw_if_cancelled(&run_context);
+        cancellation.throw_if_cancelled();
         input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const std::streamsize count = input.gcount();
         if (count > 0)
@@ -226,7 +226,7 @@ GCodeFileFingerprint fingerprint_gcode_file(const plugin_run_context &run_contex
 }
 
 // Open the helper-owned sibling and lend its stream to the writer; return false on writer refusal, otherwise close and reread it, throwing on writer, I/O, cancellation, or fingerprint failures.
-bool write_and_verify_sibling(const plugin_run_context &run_context,
+bool write_and_verify_sibling(CancellationToken cancellation,
                               const boost::filesystem::path &sibling,
                               const GCodeFileWriter &write)
 {
@@ -254,7 +254,7 @@ bool write_and_verify_sibling(const plugin_run_context &run_context,
         return false;
 
     const GCodeFileFingerprint written = fingerprint.result();
-    const GCodeFileFingerprint reread = fingerprint_gcode_file(run_context, sibling);
+    const GCodeFileFingerprint reread = fingerprint_gcode_file(cancellation, sibling);
     if (!same_gcode_file_fingerprint(written, reread))
         throw std::runtime_error("G-code export temporary file changed while writing.");
     return true;
@@ -308,7 +308,7 @@ void replace_destination(const boost::filesystem::path &staging, const boost::fi
 } // namespace
 
 // Validate borrowed paths, own sibling cleanup, and replace the destination only after the writer's stream matches its reread; return the published path or empty on writer refusal, and throw on validation, I/O, fingerprint, cancellation, or replacement failure.
-std::string publish_gcode_file(const plugin_run_context &run_context,
+std::string publish_gcode_file(CancellationToken cancellation,
                                const GCodeFileFormat &format,
                                std::string_view destination_utf8,
                                std::string_view reference_path_utf8,
@@ -319,12 +319,12 @@ std::string publish_gcode_file(const plugin_run_context &run_context,
     const boost::filesystem::path sibling = reserve_sibling(format, destination);
 
     try {
-        if (!write_and_verify_sibling(run_context, sibling, write)) {
+        if (!write_and_verify_sibling(cancellation, sibling, write)) {
             boost::system::error_code cleanup_error;
             boost::filesystem::remove(sibling, cleanup_error);
             return std::string();
         }
-        throw_if_cancelled(&run_context);
+        cancellation.throw_if_cancelled();
         boost::system::error_code filesystem_error;
         if (!boost::filesystem::is_regular_file(sibling, filesystem_error) || filesystem_error)
             throw std::runtime_error("G-code exporter did not create a regular output file.");

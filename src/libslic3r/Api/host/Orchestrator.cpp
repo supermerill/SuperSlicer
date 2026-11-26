@@ -8,6 +8,7 @@
 #include "GCodeExportMetadata.hpp"
 #include "GCodeReaderService.hpp"
 #include "GCodeThumbnailRenderer.hpp"
+#include "GCodeThumbnailEncoder.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -108,9 +109,10 @@ without writing output. EXPORT then uses a completed G-code reference and an
 export-specific configuration. The reference belongs to the print; it is not
 the destination file and must remain unchanged by the exporter.
 
-The export entry points connect that two-operation contract to plugin execution.
-They are separate from plugin registration and ordinary geometry processing:
-choosing a file format is not a request to recompute sliced geometry.
+The host calls the admitted export table directly. QUERY runs alone and does
+not borrow the Print's stop state. EXPORT describes the form, copies validated
+answers, then lends the renderer for publication. A form refusal stops only
+this attempt and any call that borrows it, not the Print or other exports.
 
 Operation notes:
 - elect_exclusive_group_definitions
@@ -140,6 +142,14 @@ Representative direct calls (branches are not a timeline):
         |-- this->prepare_plugin_run_context()
         |-- plugin.setup()
         `-- parallel_for()
+
+    Orchestrator::select_gcode_exporter()
+        `-- table.query [copy one compatibility answer]
+
+    Orchestrator::export_print()
+        |-- table.describe_inputs [copy form definitions, if any]
+        |-- ExportInputsReceiver::ask [validate and commit answers]
+        `-- table.export_gcode [publish, optionally encode using the typed parent]
 */
 
 namespace Slic3r {
@@ -181,6 +191,7 @@ namespace {
 
 struct GCodeExportQueryCapture
 {
+    std::mutex mutex;
     uint32_t result_count = 0;
     raw_gcode_export_query_status status = RAW_GCODE_EXPORT_QUERY_UNSET;
     std::string extension;
@@ -192,7 +203,7 @@ struct GCodeExportQueryCapture
 
 // Validate one borrowed callback answer and copy its text into call-owned state; record validation or allocation exceptions for the caller without throwing across the C callback.
 void capture_gcode_export_query(void *callback_context,
-                                const raw_gcode_export_query_result *result);
+                                const raw_gcode_export_query_result *result) noexcept;
 
 // Receives the outcome that an exporter reports and records it in the Print as soon as it arrives. It accepts one report
 // and copies the borrowed strings during the call. It lives on the stack of Orchestrator::export_print(), so the
@@ -200,6 +211,7 @@ void capture_gcode_export_query(void *callback_context,
 class ExportResultReceiver
 {
 public:
+    // Borrow the Print that owns the publication result.
     explicit ExportResultReceiver(Print &print) : m_print(print) {}
     // C callback given to the exporter; return 1 when the report was recorded, 0 when it was refused. Never throws.
     static int32_t report_callback(void *context, const char *local_path, const char *label) noexcept;
@@ -209,53 +221,117 @@ private:
     int32_t report(const char *local_path, const char *label) noexcept;
 
     Print &m_print;
+    std::mutex m_mutex;
     bool   m_reported = false;
 };
 
-// Answers the exporter's request for inputs during its setup_run: it converts the definitions it receives, builds the form
-// with the values the export already holds, asks the requester through the callback of the export request and copies the
-// answers into the configuration of the export. It accepts one request. Every refusal (cancelled by the requester, refused
-// definition, no requester, failing requester) is kept here, the Print is cancelled for a cancellation, and the plugin
-// is asked to stop so that run() is not executed even if the exporter ignores the answer. It lives on the stack of
-// Orchestrator::export_print(), so the callback cannot outlive the objects it updates; its destructor withdraws the stop request,
-// which concerns this export only (the next QUERY or export must not be cancelled by it).
+// Own the stop state and diagnostic of one synchronous QUERY or EXPORT. EXPORT shares the
+// state between description, publication and thumbnail children. The optional
+// Print is read for cancellation only; this run does not replace its registration.
+struct ExportAttempt {
+    Orchestrator::RunContext run;
+    std::string error;
+    PluginExecution execution;
+
+    // Bind the call to this attempt and optionally to a cancellable Print.
+    ExportAttempt(Orchestrator &host, Plugin &plugin, Print *print)
+        : execution(host, plugin, print, STEP_EXPORT, run, ServiceFailurePolicy::Local, nullptr, nullptr, &error) {}
+};
+
+// Request a stop only on this attempt's call and any children borrowing it.
+void stop_export_attempt(ExportAttempt &attempt) noexcept { attempt.execution.request_stop(); }
+
+// Copy one definition list, ask the requester after the provider joins, and
+// commit only validated values. Refusal stops the attempt before publication.
 class ExportInputsReceiver
 {
 public:
-    ExportInputsReceiver(Orchestrator &orchestrator, Print &print, DynamicPrintConfig &config, const Plugin &plugin,
+    // Borrow the attempt, provider and configuration, and own the requester callback.
+    ExportInputsReceiver(Orchestrator &orchestrator, ExportAttempt &attempt, DynamicPrintConfig &config, const Plugin &plugin,
                          ExportInputsCallback callback) :
-        m_orchestrator(orchestrator), m_print(print), m_config(config), m_plugin(plugin), m_callback(std::move(callback)) {}
-    ~ExportInputsReceiver() { if (m_plugin_stopped) m_orchestrator.reset_plugin_cancel(); }
+        m_orchestrator(orchestrator), m_attempt(attempt), m_config(config), m_plugin(plugin), m_callback(std::move(callback)) {}
     ExportInputsReceiver(const ExportInputsReceiver &) = delete;
     ExportInputsReceiver &operator=(const ExportInputsReceiver &) = delete;
-    // C callback given to the exporter; return 1 when the answers are in the configuration, 0 when the exporter has to stop. Never throws.
-    static int32_t request_callback(void *context, const raw_config_option_def *definitions, size_t count) noexcept;
+    // Copy the borrowed form definitions without opening a form. Return 0 on refusal.
+    static int32_t emit_callback(void *context, const raw_config_option_def *definitions, size_t count) noexcept;
+    // Open the copied form and apply validated answers before publication.
+    void ask();
     // Whether the requester cancelled the export.
     bool               canceled() const { return m_canceled; }
-    // Message of the failure that this receiver detected, or an empty string.
+    // Borrow the first diagnostic, which may be empty if allocation failed.
     const std::string &error() const { return m_error; }
+    // Record whether the receiver refused a definition or an answer.
+    bool failed() const noexcept { return m_failed; }
 
 private:
-    // Handle one request; throw std::exception for a refusal and return 0 for a cancellation.
-    int32_t request(const raw_config_option_def *definitions, size_t count);
+    // Copy definitions at most once and reject an invalid array.
+    int32_t emit(const raw_config_option_def *definitions, size_t count);
     // Convert the definitions and propose a value for each; throw when a definition is refused.
     ExportInputForm make_form(const raw_config_option_def *definitions, size_t count) const;
     // Copy the answers of a validated form into the configuration; throw when an answer is missing or of another type.
     void copy_answers(const ExportInputForm &form);
     // Record the cause of a failure (the first one is kept) and ask the plugin to stop; return 0.
-    int32_t fail(const std::string &message);
-    // Ask the plugin to stop, so that run() is not executed, and remember to withdraw the request.
-    void stop_plugin();
+    int32_t fail(const char *message) noexcept;
 
     Orchestrator       &m_orchestrator;
-    Print              &m_print;
+    ExportAttempt      &m_attempt;
     DynamicPrintConfig &m_config;
     const Plugin       &m_plugin;
     ExportInputsCallback m_callback;
+    std::mutex          m_mutex;
     bool                m_asked    = false;
     bool                m_canceled = false;
-    bool                m_plugin_stopped = false;
+    bool                m_failed   = false;
     std::string         m_error;
+    ExportInputForm     m_form;
+};
+
+// Translate a provider's status after checking the attempt's own diagnostic.
+// The caller first checks user cancellation and form errors for EXPORT.
+void check_export_provider(const ExportAttempt &attempt, raw_gcode_export_status status, const char *failure)
+{
+    if (attempt.execution.failed())
+        throw RuntimeError(attempt.error.empty() ? failure : attempt.error);
+    if (status == RAW_GCODE_EXPORT_CANCELLED || attempt.execution.stopped_externally()) {
+        const Print *print = attempt.execution.print_or_null();
+        throw ExportCanceledException(print != nullptr && print->canceled());
+    }
+    if (status != RAW_GCODE_EXPORT_OK)
+        throw RuntimeError(failure);
+}
+
+// Call an admitted operation synchronously and contain foreign exceptions.
+template<class Callback, class Record>
+raw_gcode_export_status invoke_export_operation(ExportAttempt &attempt, Callback callback, void *ctx, const Record &record)
+{
+    try {
+        return callback(ctx, attempt.execution.handle(), &record);
+    } catch (const slic3r_api::PluginCancelled &) {
+        return RAW_GCODE_EXPORT_CANCELLED;
+    } catch (const std::exception &error) {
+        attempt.execution.report_error(error.what());
+    } catch (...) {
+        attempt.execution.report_error("Unknown G-code exporter exception.");
+    }
+    return RAW_GCODE_EXPORT_ERROR;
+}
+
+// Lend a host renderer and a typed parent to each synchronous encode of the attempt.
+struct ExportThumbnailLoan {
+    Orchestrator &host;
+    const Print &print;
+    const raw_gcode_thumbnail_renderer *renderer;
+    const PluginExecution &parent;
+
+    // Use this export's fixed renderer and parent, never data supplied by the exporter.
+    static raw_plugin_execution_status encode(void *context, const orchestrator_plugin_handle *provider,
+        const raw_gcode_thumbnail_render_request *request, int32_t raw_image,
+        void *result_context, gcode_exporter_emit_thumbnail_fn emit_result)
+    {
+        const auto &loan = *static_cast<const ExportThumbnailLoan *>(context);
+        return encode_export_thumbnail(loan.host, provider, loan.print, loan.renderer, loan.parent,
+                                       request, raw_image, result_context, emit_result);
+    }
 };
 } // namespace
 
@@ -799,13 +875,15 @@ namespace {
 
 // Copy one borrowed QUERY answer into call-owned strings, reading optional action fields only within struct_size and otherwise keeping empty text and removable suitability; reject short prefixes, repeated or malformed answers by saving an exception for the caller.
 void capture_gcode_export_query(void *callback_context,
-                                const raw_gcode_export_query_result *result)
+                                const raw_gcode_export_query_result *result) noexcept
 {
     if (callback_context == nullptr)
         return;
 
     GCodeExportQueryCapture &capture = *static_cast<GCodeExportQueryCapture *>(callback_context);
+    std::unique_lock<std::mutex> lock(capture.mutex, std::defer_lock);
     try {
+        lock.lock();
         if (capture.result_count != 0)
             throw std::invalid_argument("G-code exporter QUERY returned more than one result.");
         capture.result_count = 1;
@@ -844,7 +922,7 @@ void capture_gcode_export_query(void *callback_context,
         }
         throw std::invalid_argument("G-code exporter QUERY returned an unknown status.");
     } catch (...) {
-        if (!capture.callback_exception)
+        if (lock.owns_lock() && !capture.callback_exception)
             capture.callback_exception = std::current_exception();
     }
 }
@@ -859,9 +937,10 @@ int32_t ExportResultReceiver::report_callback(void *context, const char *local_p
 // Copy the strings into the Print under its own lock; an allocation failure refuses the report instead of crossing the C ABI.
 int32_t ExportResultReceiver::report(const char *local_path, const char *label) noexcept
 {
-    if (m_reported)
-        return 0;
     try {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_reported)
+            return 0;
         Print::ExportResult result;
         if (local_path != nullptr)
             result.local_path = local_path;
@@ -876,21 +955,24 @@ int32_t ExportResultReceiver::report(const char *local_path, const char *label) 
 }
 
 // Forward to the receiver in the context; a missing context refuses the request.
-int32_t ExportInputsReceiver::request_callback(void *context, const raw_config_option_def *definitions, size_t count) noexcept
+int32_t ExportInputsReceiver::emit_callback(void *context, const raw_config_option_def *definitions, size_t count) noexcept
 {
     ExportInputsReceiver *receiver = static_cast<ExportInputsReceiver *>(context);
     if (receiver == nullptr)
         return 0;
+    std::unique_lock<std::mutex> lock(receiver->m_mutex, std::defer_lock);
     try {
-        return receiver->request(definitions, count);
+        lock.lock();
+        return receiver->emit(definitions, count);
     } catch (const std::exception &error) {
-        return receiver->fail(error.what());
+        return lock.owns_lock() ? receiver->fail(error.what()) : 0;
     } catch (...) {
-        return receiver->fail("The request for the inputs of the export failed with an unknown exception.");
+        return lock.owns_lock() ? receiver->fail("The request for the inputs of the export failed with an unknown exception.") : 0;
     }
 }
 
-int32_t ExportInputsReceiver::request(const raw_config_option_def *definitions, size_t count)
+// Copy borrowed definitions while the emitter still owns their strings.
+int32_t ExportInputsReceiver::emit(const raw_config_option_def *definitions, size_t count)
 {
     if (m_asked)
         return this->fail("The exporter asked for its inputs more than once: an export asks once.");
@@ -900,25 +982,39 @@ int32_t ExportInputsReceiver::request(const raw_config_option_def *definitions, 
     if (definitions == nullptr)
         return this->fail("The exporter asked for inputs without giving definitions.");
 
-    ExportInputForm form = this->make_form(definitions, count);
-    if (!m_callback)
-        return this->fail("This export needs inputs, but no input form is available.");
-
-    bool validated = false;
-    try {
-        validated = m_callback(form);
-    } catch (const CanceledException &) {
-        validated = false;
-    }
-    if (!validated) {
-        // Cancelling the Print is what every caller already understands as "the user stopped the process".
-        m_canceled = true;
-        m_print.cancel();
-        this->stop_plugin();
-        return 0;
-    }
-    this->copy_answers(form);
+    m_form = this->make_form(definitions, count);
     return 1;
+}
+
+// Apply the requester's answers, or keep the failure in the attempt without touching the Print.
+void ExportInputsReceiver::ask()
+{
+    if (m_form.definitions.empty() || m_failed)
+        return;
+    if (!m_callback) {
+        this->fail("This export needs inputs, but no input form is available.");
+        return;
+    }
+    try {
+        ExportInputForm presented = m_form;
+        for (ConfigOptionDef &definition : presented.definitions)
+            if (definition.graph_settings)
+                definition.graph_settings = std::make_shared<GraphSettings>(*definition.graph_settings);
+        if (m_callback(presented)) {
+            this->copy_answers(presented);
+            return;
+        }
+    } catch (const CanceledException &) {
+        // Treat a thrown requester cancellation like a rejected form.
+    } catch (const std::exception &error) {
+        this->fail(error.what());
+        return;
+    } catch (...) {
+        this->fail("The request for the inputs of the export failed with an unknown exception.");
+        return;
+    }
+    m_canceled = true;
+    stop_export_attempt(m_attempt);
 }
 
 ExportInputForm ExportInputsReceiver::make_form(const raw_config_option_def *definitions, size_t count) const
@@ -944,30 +1040,93 @@ ExportInputForm ExportInputsReceiver::make_form(const raw_config_option_def *def
     return form;
 }
 
+// Validate with the provider's private definitions. Clone into a temporary
+// config and exchange it only after every answer was copied.
 void ExportInputsReceiver::copy_answers(const ExportInputForm &form)
 {
-    // Check every answer before copying any, so that a refused form leaves the configuration as it was.
-    for (const ConfigOptionDef &definition : form.definitions) {
+    // A dynamic enum borrows its name map. Keep this export-local map alive
+    // even if the caller copies the answer after the form has gone away.
+    class EnumAnswer final : public ConfigOptionEnumGeneric {
+    public:
+        // Copy the authoritative map and preserve the requester's selected value and flags.
+        EnumAnswer(const ConfigOptionEnumGeneric &definition, const ConfigOption &answer)
+            : m_names(std::make_shared<const t_config_enum_values>(*definition.keys_map))
+        {
+            keys_map = m_names.get();
+            set(answer);
+        }
+        // Share the immutable name map with the copied value.
+        ConfigOption *clone() const override { return new EnumAnswer(*this); }
+    private:
+        std::shared_ptr<const t_config_enum_values> m_names;
+    };
+    DynamicPrintConfig updated(m_config);
+    for (const ConfigOptionDef &definition : m_form.definitions) {
         const ConfigOption *answer = form.values.option(definition.opt_key);
         if (answer == nullptr || answer->type() != definition.type)
             throw std::invalid_argument("The answer for the input '" + definition.opt_key + "' is missing or has the wrong type.");
+        const auto in_range = [&](double number) {
+            return std::isfinite(number) && number >= definition.min && number <= definition.max;
+        };
+        bool valid = true;
+        switch (definition.type) {
+        case coInt: valid = in_range(answer->get_int()); break;
+        case coFloat:
+        case coPercent:
+        case coFloatOrPercent: valid = in_range(static_cast<const ConfigOptionFloat &>(*answer).value); break;
+        case coPoint: {
+            const Vec2d &point = static_cast<const ConfigOptionPoint &>(*answer).value;
+            valid = in_range(point.x()) && in_range(point.y());
+            break;
+        }
+        case coEnum:
+            valid = definition.enum_def && definition.enum_def->is_valid_closed_enum() && answer->get_int() >= 0 &&
+                size_t(answer->get_int()) < definition.enum_def->values().size();
+            break;
+        case coString:
+            if (definition.gui_type == ConfigOptionDef::GUIType::select_close)
+                valid = definition.enum_def && std::find(definition.enum_def->values().begin(),
+                    definition.enum_def->values().end(), static_cast<const ConfigOptionString &>(*answer).value) !=
+                    definition.enum_def->values().end();
+            break;
+        case coGraph: {
+            const GraphData &graph = static_cast<const ConfigOptionGraph &>(*answer).value;
+            valid = graph.type < GraphData::GraphType::COUNT && graph.validate();
+            if (const GraphSettings *settings = definition.graph_settings.get(); valid && settings != nullptr)
+                valid = settings->allowed_types.empty() ||
+                    std::find(settings->allowed_types.begin(), settings->allowed_types.end(), graph.type) != settings->allowed_types.end();
+            break;
+        }
+        default: break;
+        }
+        if (!valid)
+            throw std::invalid_argument("The answer for the input '" + definition.opt_key + "' is outside the allowed values.");
+        std::unique_ptr<ConfigOption> owned;
+        if (definition.type == coEnum) {
+            const std::unique_ptr<ConfigOption> option(definition.create_empty_option());
+            owned = std::make_unique<EnumAnswer>(static_cast<const ConfigOptionEnumGeneric &>(*option), *answer);
+        } else {
+            owned.reset(answer->clone());
+        }
+        updated.set_key_value(definition.opt_key, owned.get());
+        owned.release();
     }
-    for (const ConfigOptionDef &definition : form.definitions)
-        m_config.set_key_value(definition.opt_key, form.values.option(definition.opt_key)->clone());
+    m_config.swap(updated);
 }
 
-int32_t ExportInputsReceiver::fail(const std::string &message)
+// Preserve the first form error and stop only this export, even if copying the diagnostic fails.
+int32_t ExportInputsReceiver::fail(const char *message) noexcept
 {
-    if (m_error.empty())
-        m_error = message;
-    this->stop_plugin();
+    if (!m_failed) {
+        m_failed = true;
+        try {
+            m_error = message;
+        } catch (...) {
+            // The failure flag remains authoritative without a diagnostic.
+        }
+    }
+    stop_export_attempt(m_attempt);
     return 0;
-}
-
-void ExportInputsReceiver::stop_plugin()
-{
-    m_plugin_stopped = true;
-    m_orchestrator.request_plugin_cancel();
 }
 } // namespace
 
@@ -2534,7 +2693,8 @@ raw_plugin_execution_status Orchestrator::execute_plugin(
 {
     if (reported_error != nullptr)
         reported_error->clear();
-    if (!this->owns_plugin(&plugin) || (run_count != 0 && payloads == nullptr) ||
+    if (!this->owns_plugin(&plugin) || plugin.get_step() == STEP_EXPORT ||
+        (run_count != 0 && payloads == nullptr) ||
         (reported_error != nullptr && run_count > 1) || !plugin.has_legacy_lifecycle())
         return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
     if (plugin.has_clear() && print == nullptr)
@@ -3976,28 +4136,16 @@ Orchestrator::GCodeExporterSelection Orchestrator::select_gcode_exporter(const P
     if (firmware == nullptr)
         throw RuntimeError("No active G-code firmware provider is selected.");
 
+    const raw_gcode_export_interface &table = *plugin->gcode_export_interface();
     GCodeExportQueryCapture capture;
-    run_ctx_gcode_export context = {};
-    context.operation = RAW_GCODE_EXPORT_OPERATION_QUERY;
-    context.print = reinterpret_cast<const print_handle *>(&print);
-    context.config = ApiHost::to_config_handle(&config);
-    context.firmware_plugin_id = firmware->get_id().c_str();
-    context.query_callback_context = &capture;
-    context.emit_query_result = capture_gcode_export_query;
-    raw_plugin_run_payload payload = {};
-    payload.data = &context;
-
-    std::string reported_error;
-    const raw_plugin_execution_status status =
-        this->execute_plugin(*plugin, nullptr, &payload, 1, false, &reported_error);
+    const raw_gcode_export_query query{reinterpret_cast<const print_handle *>(&print), ApiHost::to_config_handle(&config),
+        firmware->get_id().c_str(), &capture, &capture_gcode_export_query};
+    ExportAttempt attempt(*this, *plugin, nullptr);
+    plugin->note_pipeline_run();
+    const raw_gcode_export_status status = invoke_export_operation(attempt, table.query, table.header.ctx, query);
     if (capture.callback_exception)
         std::rethrow_exception(capture.callback_exception);
-    if (status != RAW_PLUGIN_EXECUTION_SUCCESS) {
-        if (!reported_error.empty())
-            throw RuntimeError(reported_error);
-        throw RuntimeError(status == RAW_PLUGIN_EXECUTION_CANCELLED ?
-            "G-code exporter QUERY was cancelled." : "G-code exporter QUERY failed.");
-    }
+    check_export_provider(attempt, status, "G-code exporter QUERY failed.");
     if (capture.result_count != 1)
         throw RuntimeError("G-code exporter QUERY did not return a result.");
     if (capture.status == RAW_GCODE_EXPORT_QUERY_INCOMPATIBLE)
@@ -4017,8 +4165,8 @@ Orchestrator::GCodeExporterSelection Orchestrator::select_gcode_exporter(const P
 // (setting output_path) and publishes its output itself; this function only prepares what it needs from the host: own the
 // filtered metadata, sliced widths and, when the Print has available statistics, their formatted lines and numeric values
 // (the plan facts of the numeric part, layer count and highest Z, need no statistics; they are zero without a plan), give it the
-// thumbnail renderer, and run it synchronously. If the exporter asks for inputs while it sets up, the callback
-// of the request asks the requester and the answers are copied into config. QUERY is not run again: the caller selected the exporter. What the
+// thumbnail renderer, and run it synchronously. Collect form definitions and
+// copy answers into config before lending the publication record. QUERY is not run again. What the
 // exporter reports about its output is recorded in the Print (Print::export_result()) when it reports it, so a failure or
 // a cancellation after that still leaves the result to the caller. Failures and cancellation throw; the reference is never
 // reread or changed.
@@ -4089,40 +4237,39 @@ void Orchestrator::export_print(Print &print,
     metadata.total_volume_mm3 = statistics.total_volume_mm3;
     metadata.total_weight_g = statistics.total_weight_g;
 
+    const raw_gcode_export_interface &table = *plugin->gcode_export_interface();
+    ExportAttempt attempt(*this, *plugin, &print);
+    ExportInputsReceiver inputs_receiver(*this, attempt, config, *plugin, std::move(inputs_cb));
+    // Check user cancellation before a form error, and a form error before a provider status.
+    const auto check = [&](raw_gcode_export_status status) {
+        if (print.canceled())
+            throw ExportCanceledException(true);
+        if (inputs_receiver.canceled())
+            throw ExportCanceledException(false);
+        if (inputs_receiver.failed())
+            throw RuntimeError(inputs_receiver.error().empty() ? "The export input form failed." : inputs_receiver.error());
+        check_export_provider(attempt, status, "G-code exporter failed.");
+    };
+    check(RAW_GCODE_EXPORT_OK);
+    plugin->note_pipeline_run();
+    if (table.describe_inputs != nullptr) {
+        const raw_gcode_export_inputs inputs{ApiHost::to_config_handle(&config), &inputs_receiver,
+            &ExportInputsReceiver::emit_callback};
+        check(invoke_export_operation(attempt, table.describe_inputs, table.header.ctx, inputs));
+        inputs_receiver.ask();
+        check(RAW_GCODE_EXPORT_OK);
+    }
+
     ExportResultReceiver result_receiver(print);
-    ExportInputsReceiver inputs_receiver(*this, print, config, *plugin, std::move(inputs_cb));
-    run_ctx_gcode_export context = {};
-    context.operation = RAW_GCODE_EXPORT_OPERATION_EXPORT;
     // The renderer lives until the plugin returns. It asks the GUI for each image in turn, without
     // holding any Print state lock, and returns SKIPPED when no callback exists.
     const GCodeThumbnailRenderer thumbnail_renderer(print, std::move(thumbnail_cb));
-    context.config = ApiHost::to_config_handle(&config);
-    context.thumbnail_renderer = thumbnail_renderer.c_renderer();
-    context.print = reinterpret_cast<const print_handle *>(&print);
-    context.reference_path = reference_path.c_str();
-    context.metadata = &metadata;
-    context.result_callback_context = &result_receiver;
-    context.report_export_result = &ExportResultReceiver::report_callback;
-    context.input_callback_context = &inputs_receiver;
-    context.request_export_inputs = &ExportInputsReceiver::request_callback;
-    raw_plugin_run_payload payload = {};
-    payload.data = &context;
-
-    std::string reported_error;
-    // cancel_on_error is false: the thumbnail encoders that the exporter starts do not raise the global stop flag.
-    const raw_plugin_execution_status status =
-        this->execute_plugin(*plugin, &print, &payload, 1, false, &reported_error);
-    // The cause that the host detected while the exporter asked for its inputs comes first: the exporter only reports that it stopped.
-    if (inputs_receiver.canceled())
-        throw CanceledException();
-    if (!inputs_receiver.error().empty())
-        throw RuntimeError(inputs_receiver.error());
-    if (status != RAW_PLUGIN_EXECUTION_SUCCESS) {
-        if (!reported_error.empty())
-            throw RuntimeError(reported_error);
-        throw RuntimeError(status == RAW_PLUGIN_EXECUTION_CANCELLED ?
-            "G-code export was cancelled." : "G-code exporter failed.");
-    }
+    ExportThumbnailLoan loan{*this, print, thumbnail_renderer.c_renderer(), attempt.execution};
+    const raw_gcode_export_request request{reinterpret_cast<const print_handle *>(&print), ApiHost::to_config_handle(&config), reference_path.c_str(),
+        &metadata, loan.renderer, &loan, &ExportThumbnailLoan::encode,
+        &result_receiver, &ExportResultReceiver::report_callback};
+    check(RAW_GCODE_EXPORT_OK);
+    check(invoke_export_operation(attempt, table.export_gcode, table.header.ctx, request));
 }
 
 // Run STEP_EXPORT alone for the deposited request. The result of the exporter is kept in Print::export_result(). The

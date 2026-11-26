@@ -133,25 +133,14 @@ private:
     // Append the shared save-path request using the `.bgcode` suffix.
     void input_definitions(const Config &config, std::vector<raw_config_option_def> &definitions) const override;
     // Check printer support and requested thumbnail image capability without rendering, and advertise `.bgcode` when compatible.
-    GCodeExportQuery query_impl(const Print &print, const Config &config, std::string_view firmware_plugin_id) const override;
+    GCodeExportQuery query_impl(PluginCall, const Print &print, const Config &config, std::string_view firmware_plugin_id) const override;
     // Publish a binary file from borrowed export inputs; validation, rendering, binarizer and I/O failures throw before a result is reported.
-    void export_impl(const plugin_run_context &run_context,
-                     const Print &print,
-                     const Config &config,
-                     std::string_view reference_path_utf8,
-                     GCodeThumbnailRendererView thumbnail_renderer,
-                     const raw_gcode_export_metadata *metadata,
-                     const GCodeExportResultReporter &result) const override;
+    void export_impl(PluginCall call, const raw_gcode_export_request &request) const override;
 };
 
 // Populate metadata and thumbnail blocks, append notes and reference bytes without line-ending conversion, then copy the closed private file to the publisher stream.
-void write_binary_gcode_file(const plugin_run_context &run_context,
-                             const OrchestratorView &orchestrator,
-                             const Print &print,
-                             const Config &config,
-                             std::string_view reference_path_utf8,
-                             GCodeThumbnailRendererView thumbnail_renderer,
-                             const raw_gcode_export_metadata *metadata,
+void write_binary_gcode_file(CancellationToken cancellation, const OrchestratorView &orchestrator,
+                             const raw_gcode_export_request &request,
                              std::ostream &output);
 
 // Copy only the named borrowed metadata entries, in requested order, into owned binarizer storage.
@@ -174,41 +163,38 @@ std::string format_two_decimals(double value);
 void check_binarizer_result(bgcode::core::EResult result, const char *operation);
 
 // Append notes and the reference's original line endings to libbgcode, preserving whether the final line had a newline.
-void append_reference_gcode(const plugin_run_context &run_context,
+void append_reference_gcode(CancellationToken cancellation,
                             bgcode::binarize::Binarizer &binarizer,
                             std::string_view reference_path_utf8,
                             const Config &config);
 
 // Use borrowed export inputs to build blocks in a unique-named file beside the reference, append notes and reference bytes, finalize, then copy to the publisher stream; the guard owns cleanup, and cancellation, binarizer, reference-I/O or output errors abort the writer.
-void write_binary_gcode_file(const plugin_run_context &run_context,
-                             const OrchestratorView &orchestrator,
-                             const Print &print,
-                             const Config &config,
-                             std::string_view reference_path_utf8,
-                             GCodeThumbnailRendererView thumbnail_renderer,
-                             const raw_gcode_export_metadata *metadata,
+void write_binary_gcode_file(CancellationToken cancellation, const OrchestratorView &orchestrator,
+                             const raw_gcode_export_request &request,
                              std::ostream &output)
 {
-    GCodePrivateFile private_file(reference_path_utf8);
+    const Print print(request.print);
+    const Config config(request.config);
+    GCodePrivateFile private_file(request.reference_path);
     bgcode::binarize::Binarizer binarizer;
     binarizer.set_enabled(true);
 
     const std::vector<GCodeThumbnailRequest> requests = default_gcode_thumbnail_requests(config);
     const std::vector<GCodeThumbnailEncodedImage> images = requests.empty() ?
         std::vector<GCodeThumbnailEncodedImage>() :
-        encode_gcode_thumbnail_images(orchestrator, print, config, thumbnail_renderer.handle(), requests, &run_context);
-    populate_binary_metadata(binarizer, metadata);
+        encode_gcode_thumbnail_images(orchestrator, print, config, request.thumbnail_renderer, requests, &request);
+    populate_binary_metadata(binarizer, request.metadata);
     append_binary_thumbnails(binarizer, images);
 
     bgcode::binarize::BinarizerConfig binarizer_config = Slic3r::GCodeProcessor::get_binarizer_config();
     check_binarizer_result(binarizer.initialize(*private_file.handle(), binarizer_config),
                            "initialization");
-    append_reference_gcode(run_context, binarizer, reference_path_utf8, config);
+    append_reference_gcode(cancellation, binarizer, request.reference_path, config);
     check_binarizer_result(binarizer.finalize(), "finalization");
 
     private_file.close();
     private_file.open_read();
-    copy_private_gcode_file(run_context, private_file.handle(), output);
+    copy_private_gcode_file(cancellation, private_file.handle(), output);
     private_file.close();
 }
 
@@ -330,7 +316,7 @@ void check_binarizer_result(bgcode::core::EResult result, const char *operation)
 }
 
 // Read the borrowed UTF-8 reference in binary mode, preserve its line endings, prefix notes to the first chunk and append chunks; file, cancellation or binarizer failures throw, and no reference bytes are retained.
-void append_reference_gcode(const plugin_run_context &run_context,
+void append_reference_gcode(CancellationToken cancellation,
                             bgcode::binarize::Binarizer &binarizer,
                             std::string_view reference_path_utf8,
                             const Config &config)
@@ -344,7 +330,7 @@ void append_reference_gcode(const plugin_run_context &run_context,
     bool notes_appended = false;
     std::string line;
     while (std::getline(input, line)) {
-        throw_if_cancelled(&run_context);
+        cancellation.throw_if_cancelled();
         if (!input.eof())
             line.push_back('\n');
         if (!notes_appended && !notes.empty()) {
@@ -356,7 +342,7 @@ void append_reference_gcode(const plugin_run_context &run_context,
     if (input.bad() || (input.fail() && !input.eof()))
         throw std::runtime_error("Failed while reading the G-code reference file.");
     if (!notes_appended && !notes.empty()) {
-        throw_if_cancelled(&run_context);
+        cancellation.throw_if_cancelled();
         check_binarizer_result(binarizer.append_gcode(notes), "notes append");
     }
 }
@@ -372,7 +358,7 @@ void BinaryGCodeExporter::input_definitions(const Config &config,
 }
 
 // Check binary support and the selected encoder's advertised image capability without creating a session or rendering.
-GCodeExportQuery BinaryGCodeExporter::query_impl(const Print &print, const Config &config, std::string_view) const
+GCodeExportQuery BinaryGCodeExporter::query_impl(PluginCall, const Print &print, const Config &config, std::string_view) const
 {
     GCodeExportQuery query;
     if (!config.bool_or_default("binary_gcode", false)) {
@@ -396,27 +382,22 @@ GCodeExportQuery BinaryGCodeExporter::query_impl(const Print &print, const Confi
 }
 
 // Let the publisher validate the destination before its writer creates a private reference-side file; render and binarize in that writer, then report the committed path, while any validation, cancellation or I/O error throws before a report.
-void BinaryGCodeExporter::export_impl(const plugin_run_context &run_context,
-                                      const Print &print,
-                                      const Config &config,
-                                      std::string_view reference_path_utf8,
-                                      GCodeThumbnailRendererView thumbnail_renderer,
-                                      const raw_gcode_export_metadata *metadata,
-                                      const GCodeExportResultReporter &result) const
+void BinaryGCodeExporter::export_impl(PluginCall call, const raw_gcode_export_request &request) const
 {
-    throw_if_cancelled(&run_context);
+    call.throw_if_cancelled();
+    const Config config(request.config);
+    const CancellationToken cancellation(call);
 
     GCodeFileFormat format;
     format.exporter_id = id_impl();
     format.extension = k_binary_gcode_exporter_extension;
     const std::string published = publish_gcode_file(
-        run_context, format, gcode_export_output_path(config), reference_path_utf8,
+        cancellation, format, gcode_export_output_path(config), request.reference_path,
         [&](std::ostream &output) {
-            write_binary_gcode_file(run_context, OrchestratorView(m_orchestrator), print, config,
-                                    reference_path_utf8, thumbnail_renderer, metadata, output);
+            write_binary_gcode_file(cancellation, OrchestratorView(m_orchestrator), request, output);
             return true;
         });
-    result.report(published, "Binary G-code file");
+    GCodeExportResultReporter(request).report(published, "Binary G-code file");
 }
 
 } // namespace

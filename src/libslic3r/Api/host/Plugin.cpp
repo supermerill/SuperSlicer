@@ -13,6 +13,7 @@
 
 #include "Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_export.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
@@ -237,6 +238,7 @@ Plugin::Plugin(plugin_instance c_api,
           m_step != SEAM_PLACER &&
           m_step != BRIDGE_DETECTOR &&
           m_step != GCODE_THUMBNAIL &&
+          m_step != STEP_EXPORT &&
           m_step != GCODE_READER &&
           m_step != GCODE_FIRMWARE &&
           m_step != WIPE_TOWER_WIPE &&
@@ -269,6 +271,7 @@ const char *Plugin::validate_execution_interface() noexcept
     m_seam_placer_interface = nullptr;
     m_bridge_detector_interface = nullptr;
     m_gcode_thumbnail_interface = nullptr;
+    m_gcode_export_interface = nullptr;
     m_gcode_reader_interface = nullptr;
     m_gcode_firmware_interface = nullptr;
     m_wipe_tower_wipe_interface = nullptr;
@@ -285,6 +288,8 @@ const char *Plugin::validate_execution_interface() noexcept
         return m_interface_error = validate_bridge_detector_interface();
     if (m_step == GCODE_THUMBNAIL)
         return m_interface_error = validate_gcode_thumbnail_interface();
+    if (m_step == STEP_EXPORT)
+        return m_interface_error = validate_gcode_export_interface();
     if (m_step == GCODE_READER)
         return m_interface_error = validate_gcode_reader_interface();
     if (m_step == GCODE_FIRMWARE)
@@ -353,6 +358,33 @@ const char *Plugin::validate_bridge_detector_interface() noexcept
         !table->get_max_bridge_length || !table->set_layer_id || !table->get_layer_id)
         return "slic3r.bridge_detector has missing callbacks";
     m_bridge_detector_interface = table;
+    return nullptr;
+}
+
+// Borrow the exporter's table only if it declares the current layout and supplies both required operations.
+// Return a static diagnostic on rejection, including exceptions from the lookup.
+const char *Plugin::validate_gcode_export_interface() noexcept
+{
+    const raw_interface_header *header = nullptr;
+    try {
+        if (m_validated_vtable.get_interface != nullptr)
+            header = m_validated_vtable.get_interface(m_c_api.ctx, SLIC3R_GCODE_EXPORT_INTERFACE_ID);
+    } catch (...) {
+        return "slic3r.gcode_export: get_interface threw an exception";
+    }
+    if (header == nullptr)
+        return "slic3r.gcode_export is required";
+    if (header->struct_size < sizeof(raw_gcode_export_interface))
+        return "slic3r.gcode_export has an incomplete table";
+    if (header->major != SLIC3R_GCODE_EXPORT_INTERFACE_MAJOR || header->minor > SLIC3R_GCODE_EXPORT_INTERFACE_MINOR)
+        return "slic3r.gcode_export has an incompatible version";
+    if (!declares_payload("steps/slic3r_step_gcode_export.h", SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT_MAJOR,
+                          SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT_MINOR))
+        return "slic3r.gcode_export requires the version 5 export header declaration";
+    const auto *table = reinterpret_cast<const raw_gcode_export_interface *>(header);
+    if (table->query == nullptr || table->export_gcode == nullptr)
+        return "slic3r.gcode_export has missing callbacks";
+    m_gcode_export_interface = table;
     return nullptr;
 }
 

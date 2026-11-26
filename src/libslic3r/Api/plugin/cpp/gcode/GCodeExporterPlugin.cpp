@@ -5,124 +5,119 @@
 
 #include "GCodeExporterPlugin.hpp"
 
+#include <cstring>
 #include <stdexcept>
 
 #include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 
 /*
-G-code exporter provider adapter
-=================================
+Adapt the host's synchronous export table to C++ providers. Each adapter
+borrows the call and its inputs and converts cancellation or exceptions to
+C statuses. The host copies response text and form definitions before return.
 
-This file validates one synchronous STEP_EXPORT payload and dispatches its
-operation to the derived C++ provider. QUERY strings stay owned by a local
-GCodeExportQuery until the host callback copies them. EXPORT views and metadata
-refer to host storage only for the duration of the provider call. The reporter
-gives the host the outcome of the export; the host refuses a second report.
-
-Representative direct calls (branches are not a timeline):
-
-    GCodeExporterPluginBase::run_impl()
-        |-- plugin_ctx_as_gcode_export()
-        |-- query_impl()
-        |-- context->emit_query_result()
-        `-- export_impl()
+    query -> query_impl -> emit_result [copy the compatibility answer]
+    describe -> input_definitions -> emit_definitions [copy the form fields]
+    publish -> export_impl -> report_result [copy the published outcome]
 */
 
 namespace slic3r_api {
-
-// Read the destination of the export from its configuration; empty when the request set none.
-std::string gcode_export_output_path(const Config &config)
+namespace {
+// Execute one synchronous operation on a borrowed call. Stop on cancellation
+// and report other exceptions through the same call before returning failure.
+template<class Callback>
+raw_gcode_export_status invoke_export_callback(const plugin_call_context *context, Callback callback) noexcept
 {
-    if (!config.has("output_path"))
-        return std::string();
-    return config.get("output_path").get_string();
+    PluginCall call(context);
+    try {
+        call.throw_if_cancelled();
+        callback(call);
+        call.throw_if_cancelled();
+        return RAW_GCODE_EXPORT_OK;
+    } catch (const PluginCancelled &) {
+        return RAW_GCODE_EXPORT_CANCELLED;
+    } catch (const std::exception &error) {
+        call.error(error.what());
+    } catch (...) {
+        call.error("Unknown G-code exporter exception.");
+    }
+    return RAW_GCODE_EXPORT_ERROR;
+}
 }
 
-// Copy both strings into owned storage, give them to the host and throw when the host refuses the report.
+// Copy the request's destination from the borrowed configuration, or return empty if unset.
+std::string gcode_export_output_path(const Config &config)
+{
+    return config.has("output_path") ? config.get("output_path").get_string() : std::string();
+}
+
+// Lend null-terminated copies to the host for immediate copying; throw if it refuses the report.
 void GCodeExportResultReporter::report(std::string_view local_path_utf8, std::string_view label) const
 {
-    if (m_context.report_export_result == nullptr)
-        throw std::runtime_error("The host did not provide an export result callback.");
     const std::string local_path(local_path_utf8);
     const std::string owned_label(label);
-    if (!m_context.report_export_result(m_context.result_callback_context, local_path.c_str(), owned_label.c_str()))
+    if (!m_context.report_result(m_context.result_context, local_path.c_str(), owned_label.c_str()))
         throw std::runtime_error("The host refused the export result: an export reports one result.");
 }
 
-// Default: the export asks for nothing.
+// Leave the output definitions unchanged for providers that require no form.
 void GCodeExporterPluginBase::input_definitions(const Config &, std::vector<raw_config_option_def> &) const {}
 
-// In EXPORT only, collect the definitions of the exporter and give them to the host, which asks the requester and blocks until
-// the answer; throw an ordinary exception when the host answers that the export has to stop, which makes the host skip run.
-// The host already holds the cause of the stop, so the message here is not shown. A cancellation of the plugin is not used:
-// PluginBase would swallow it and the host would still run.
-void GCodeExporterPluginBase::setup_run_impl(const plugin_run_context *run_context) const
+// Borrow this registered provider's table only for the exact non-null identifier.
+const raw_interface_header *GCodeExporterPluginBase::get_export_table(void *ctx, const char *id) noexcept
 {
-    const run_ctx_gcode_export *context = plugin_ctx_as_gcode_export(run_context);
-    if (context == nullptr || context->operation != RAW_GCODE_EXPORT_OPERATION_EXPORT || context->config == nullptr ||
-        context->request_export_inputs == nullptr)
-        return;
-
-    const Config config(context->config);
-    std::vector<raw_config_option_def> definitions;
-    this->input_definitions(config, definitions);
-    if (definitions.empty())
-        return;
-    if (!context->request_export_inputs(context->input_callback_context, definitions.data(), definitions.size()))
-        throw std::runtime_error("The export was stopped while its inputs were asked.");
+    return id != nullptr && std::strcmp(id, SLIC3R_GCODE_EXPORT_INTERFACE_ID) == 0
+        ? &static_cast<GCodeExporterPluginBase *>(static_cast<PluginBase *>(ctx))->m_table.header : nullptr;
 }
-// Validate borrowed run data including the payload Print, lend owned QUERY text and suitability during its synchronous callback, or dispatch EXPORT views with non-null metadata; invalid fields and provider failures throw without retaining caller storage.
-void GCodeExporterPluginBase::run_impl(const plugin_run_context *run_context) const
+
+// Send the provider's owned query strings to the borrowed emitter and contain provider failures.
+raw_gcode_export_status GCodeExporterPluginBase::query(void *ctx, const plugin_call_context *context,
+                                                      const raw_gcode_export_query *request) noexcept
 {
-    throw_if_cancelled(run_context);
-    const run_ctx_gcode_export *context = plugin_ctx_as_gcode_export(run_context);
-    if (context == nullptr)
-        throw std::invalid_argument("G-code exporter received an incomplete synchronous context.");
-
-    if (context->operation == RAW_GCODE_EXPORT_OPERATION_QUERY) {
-        if (context->config == nullptr || context->firmware_plugin_id == nullptr ||
-            context->query_callback_context == nullptr || context->emit_query_result == nullptr ||
-            context->print == nullptr || context->reference_path != nullptr ||
-            context->thumbnail_renderer != nullptr || context->metadata != nullptr ||
-            context->result_callback_context != nullptr || context->report_export_result != nullptr ||
-            context->input_callback_context != nullptr || context->request_export_inputs != nullptr)
+    return invoke_export_callback(context, [&](PluginCall call) {
+        if (request == nullptr || request->print == nullptr || request->config == nullptr ||
+            request->firmware_plugin_id == nullptr || request->emit_result == nullptr)
             throw std::invalid_argument("G-code exporter QUERY received invalid operation fields.");
+        const auto &provider = *static_cast<const GCodeExporterPluginBase *>(ctx);
+        const GCodeExportQuery answer = provider.query_impl(call, Print(request->print), Config(request->config),
+                                                           request->firmware_plugin_id);
+        const bool compatible = answer.status == RAW_GCODE_EXPORT_QUERY_COMPATIBLE;
+        const raw_gcode_export_query_result result{
+            sizeof(result), answer.status, answer.extension.empty() ? nullptr : answer.extension.c_str(),
+            answer.message.empty() ? nullptr : answer.message.c_str(),
+            compatible && !answer.action_label.empty() ? answer.action_label.c_str() : nullptr,
+            compatible && answer.supports_removable_media ? 1 : 0};
+        request->emit_result(request->result_context, &result);
+    });
+}
 
-        const Config config(context->config);
-        const Print print(context->print);
-        const GCodeExportQuery query = query_impl(print, config, context->firmware_plugin_id);
-        throw_if_cancelled(run_context);
-        raw_gcode_export_query_result result = {};
-        result.struct_size = sizeof(result);
-        result.status = query.status;
-        result.extension = query.extension.empty() ? nullptr : query.extension.c_str();
-        result.message = query.message.empty() ? nullptr : query.message.c_str();
-        if (query.status == RAW_GCODE_EXPORT_QUERY_COMPATIBLE) {
-            result.action_label = query.action_label.empty() ? nullptr : query.action_label.c_str();
-            result.supports_removable_media = query.supports_removable_media ? 1 : 0;
-        }
-        context->emit_query_result(context->query_callback_context, &result);
-        throw_if_cancelled(run_context);
-        return;
-    }
+// Collect definitions against the borrowed setup configuration and lend them during emission only.
+raw_gcode_export_status GCodeExporterPluginBase::describe(void *ctx, const plugin_call_context *context,
+                                                         const raw_gcode_export_inputs *request) noexcept
+{
+    return invoke_export_callback(context, [&](PluginCall) {
+        if (request == nullptr || request->config == nullptr || request->emit_definitions == nullptr)
+            throw std::invalid_argument("G-code exporter inputs received invalid operation fields.");
+        const auto &provider = *static_cast<const GCodeExporterPluginBase *>(ctx);
+        std::vector<raw_config_option_def> definitions;
+        provider.input_definitions(Config(request->config), definitions);
+        if (!definitions.empty() && !request->emit_definitions(request->definitions_context, definitions.data(), definitions.size()))
+            throw std::runtime_error("The host refused the export input definitions.");
+    });
+}
 
-    if (context->operation != RAW_GCODE_EXPORT_OPERATION_EXPORT || context->print == nullptr ||
-        context->config == nullptr ||
-        context->reference_path == nullptr || context->reference_path[0] == '\0' ||
-        context->thumbnail_renderer == nullptr || context->metadata == nullptr ||
-        context->report_export_result == nullptr || context->request_export_inputs == nullptr ||
-        context->firmware_plugin_id != nullptr ||
-        context->query_callback_context != nullptr || context->emit_query_result != nullptr)
-        throw std::invalid_argument("G-code exporter EXPORT received invalid operation fields.");
-
-    const Print print(context->print);
-    const Config config(context->config);
-    const GCodeThumbnailRendererView renderer(context->thumbnail_renderer);
-    const GCodeExportResultReporter result(*context);
-    export_impl(*run_context, print, config, context->reference_path, renderer, context->metadata, result);
-    throw_if_cancelled(run_context);
+// Lend the publication request to the provider and contain cancellation and I/O exceptions.
+raw_gcode_export_status GCodeExporterPluginBase::publish(void *ctx, const plugin_call_context *context,
+                                                        const raw_gcode_export_request *request) noexcept
+{
+    return invoke_export_callback(context, [&](PluginCall call) {
+        if (request == nullptr || request->print == nullptr || request->config == nullptr ||
+            request->reference_path == nullptr || request->reference_path[0] == '\0' ||
+            request->metadata == nullptr || request->thumbnail_renderer == nullptr ||
+            request->encode_thumbnail == nullptr || request->report_result == nullptr)
+            throw std::invalid_argument("G-code exporter EXPORT received invalid operation fields.");
+        static_cast<const GCodeExporterPluginBase *>(ctx)->export_impl(call, *request);
+    });
 }
 
 } // namespace slic3r_api

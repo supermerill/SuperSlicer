@@ -19,15 +19,17 @@ STEP_EXPORT separates a synchronous compatibility/action QUERY from publication
 by the provider. Size-prefixed responses allow optional appended information.
 */
 
-#define SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT_MAJOR 4u
-#define SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT_MINOR 2u
+#define SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT_MAJOR 5u
+#define SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT_MINOR 0u
 
 #include <stddef.h>
 #include <stdint.h>
 
-#include "slic3r_step_common.h"
+#include "../slic3r_data_tree.h"
 #include "../slic3r_config_def.h"
 #include "../slic3r_gcode_thumbnail.h"
+#include "../slic3r_orchestrator.h"
+#include "../slic3r_plugin_call_context.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -92,12 +94,6 @@ typedef struct raw_gcode_export_metadata {
     double total_weight_g;
 } raw_gcode_export_metadata;
 
-/* Choose whether a run checks exporter compatibility or exports the G-code reference. */
-typedef enum raw_gcode_export_operation {
-    RAW_GCODE_EXPORT_OPERATION_QUERY = 1,
-    RAW_GCODE_EXPORT_OPERATION_EXPORT
-} raw_gcode_export_operation;
-
 /* QUERY returns compatibility; operational failures use report_error or an exception. */
 typedef enum raw_gcode_export_query_status {
     RAW_GCODE_EXPORT_QUERY_UNSET = 0,
@@ -133,28 +129,19 @@ typedef int32_t (*gcode_exporter_report_result_fn)(
     const char *label);
 
 /*
-Ask the requester for the values of the given settings, blocking until the answer.
-Return 1 when the answers are in config, 0 when the exporter has to stop.
+Submit definitions during describe_inputs. The host copies them before return.
+Return 1 on acceptance or 0 when the exporter has to stop.
 */
-typedef int32_t (*gcode_exporter_request_inputs_fn)(
+typedef int32_t (*gcode_exporter_emit_inputs_fn)(
     void *callback_context,
     const raw_config_option_def *definitions,
     size_t count);
 
 /*
-Synchronous STEP_EXPORT payload.
-
-An exporter is a plugin of STEP_EXPORT. The step runs only when an export is
-requested, on the G-code reference that STEP_GCODE finished. The host owns the
-payload, handles, strings, callbacks, callback contexts and optional services for
-one plugin run. QUERY requires print, config, firmware_plugin_id, query_callback_context
-and emit_query_result; EXPORT requires config, print, reference_path,
-thumbnail_renderer, metadata, report_export_result and request_export_inputs. Fields of the other
-operation are null except print and config, shared by both operations. In QUERY,
-print is supplied only in this payload; the exporter's own execution has no generic
-Print, so it ignores Print cancellation and does not register cleanup on that Print.
-An exporter may inspect the selected thumbnail provider's capabilities in
-QUERY without opening an encoder session or rendering.
+The host owns the records, handles, strings, callbacks and callback contexts.
+Borrow them only until the synchronous operation returns, including joined
+workers. QUERY borrows a Print but is independent of Print cancellation. It
+may inspect thumbnail capabilities without opening an encoder session.
 The configuration, Print, firmware identity and paths are
 borrowed read-only inputs. New fields are appended after the existing ones, in
 minor versions.
@@ -182,9 +169,8 @@ QUERY runs on the calling thread, which may be the GUI thread, and the host may
 repeat it around one export: it must be quick and free of side effects, with no
 rendering or writing. It may inspect only Print data stable during computation:
 its applied configuration and selected plugins/services, never geometry or layers.
-Its settings still come from config, not from the Print configuration. Acquiring
-and releasing another plugin's service session to inspect a capability is allowed,
-without rendering or writing. QUERY calls emit_query_result exactly once. The host checks
+Its settings still come from config, not from the Print configuration. QUERY
+calls emit_result exactly once. The host checks
 struct_size before reading any other member. The prefix through message is the
 minimum size; larger structures are accepted and fields added after this prefix
 are read only when they fit in the supplied size. Missing action_label defaults
@@ -239,7 +225,7 @@ statistics list is not empty. A structure whose size stops before total_weight_g
 an exporter that needs them treats it as an older host. The filaments array and
 everything it points to are owned by the host and borrowed like the lists above.
 
-The exporter reports its outcome with report_export_result, at most once: a local
+The exporter reports its outcome with report_result, at most once: a local
 path when it wrote a file that the requester can read, and a label that the
 requester may display. The host records the outcome when it is reported, so a
 cancellation that arrives afterwards does not hide a file that was already
@@ -249,11 +235,8 @@ The exporter checks is_cancelled during long work and stops when cancellation is
 requested. I/O failure or cancellation fails the step; the host preserves the
 reference.
 
-Asking for inputs (since 3.1). In EXPORT only, during setup_run and at most once per
-export, an exporter that needs values from the requester calls request_export_inputs
-with an array of definitions (contiguous raw_config_option_def, count entries). The
-call blocks until the requester has answered. The host copies what it keeps during
-the call; the exporter keeps every pointed string valid until the call returns. A
+During describe_inputs, an exporter may emit one array of contiguous definitions.
+The host copies them during the call and presents the form after describe_inputs returns. A
 definition describes one setting: its key, its type, its label, its default value and
 its GUI type; the host never registers it in the global catalogue. The type must be a
 single value that a form can edit (not a list, not RAW_CO_POINT3) and a key may appear
@@ -262,44 +245,76 @@ RAW_GUI_TYPE_SAVE_PATH and RAW_GUI_TYPE_OPEN_PATH use sidetext as a file filter 
 the wxWidgets format (for example "G-code (*.gcode)|*.gcode"). The requester sees one
 field per definition, filled with the value that config already holds for the key
 when it has the same type and is not empty, else with the default value of the
-definition. When the requester validates, the host copies every answer into config,
-as volatile settings of this export only, and returns 1: the exporter reads them
-from config, with the same pointer, from that moment on, in setup_run as well as in
-run. The metadata of the export are those taken before the answers and do not
-contain them. The call returns 0 when the requester cancelled, when a definition was
-refused, when the requester gave an invalid answer, when no requester is available or
-when it is called a second time. The host already knows the cause and reports it: the
-exporter must stop by throwing an ordinary exception, never by cancelling itself, and
-what it reports afterwards does not replace the cause. The host then also requests the
-cancellation of the plugin, so that run is not executed even if the exporter ignores
-the 0.
+definition. The host copies all validated answers before calling export_gcode.
+Metadata are from before the form. No form is shown for zero definitions.
+A refusal, error or cancellation skips publication. The host prefers user
+cancellation to a form error, and a form error to provider status.
 */
-typedef struct run_ctx_gcode_export {
-    raw_gcode_export_operation operation;
-    /* QUERY and EXPORT: full read-only configuration copy used for the settings. */
+typedef struct raw_gcode_export_query {
+    /* Read-only source and settings; no renderer, reference or form callback. */
+    const print_handle *print;
     const config_handle *config;
     const char *firmware_plugin_id;
-    void *query_callback_context;
-    gcode_exporter_emit_query_result_fn emit_query_result;
-    const print_handle *print;
-    const char *reference_path;
-    const raw_gcode_thumbnail_renderer *thumbnail_renderer;
-    const raw_gcode_export_metadata *metadata;
-    void *result_callback_context;
-    gcode_exporter_report_result_fn report_export_result;
-    /* EXPORT, since 3.1: the callback that asks the requester for inputs. Null in QUERY. */
-    void *input_callback_context;
-    gcode_exporter_request_inputs_fn request_export_inputs;
-} run_ctx_gcode_export;
+    /* Pass result_context unchanged to emit_result exactly once. */
+    void *result_context;
+    gcode_exporter_emit_query_result_fn emit_result;
+} raw_gcode_export_query;
 
-/* Return the borrowed export payload only for a non-null STEP_EXPORT context with data. */
-static inline const run_ctx_gcode_export *
-plugin_ctx_as_gcode_export(const plugin_run_context *ctx)
-{
-    if (ctx == NULL || ctx->step != STEP_EXPORT || ctx->data == NULL)
-        return NULL;
-    return (const run_ctx_gcode_export *)ctx->data;
-}
+typedef struct raw_gcode_export_inputs {
+    const config_handle *config;
+    void *definitions_context;
+    gcode_exporter_emit_inputs_fn emit_definitions;
+} raw_gcode_export_inputs;
+
+/* Copy retained bytes or diagnostics during emission. Cancellation emits nothing. */
+typedef void (*gcode_exporter_emit_thumbnail_fn)(
+    void *context, const raw_gcode_thumbnail_encoded_image_result *result);
+
+/* Encode a text block (0) or a raw image (1) using this attempt's renderer and stop state. */
+typedef raw_plugin_execution_status (*gcode_exporter_encode_thumbnail_fn)(
+    void *context, const orchestrator_plugin_handle *provider,
+    const raw_gcode_thumbnail_render_request *request, int32_t raw_image,
+    void *result_context, gcode_exporter_emit_thumbnail_fn emit_result);
+
+typedef struct raw_gcode_export_request {
+    const print_handle *print;
+    const config_handle *config;
+    const char *reference_path;
+    const raw_gcode_export_metadata *metadata;
+    const raw_gcode_thumbnail_renderer *thumbnail_renderer;
+    void *thumbnail_context;
+    gcode_exporter_encode_thumbnail_fn encode_thumbnail;
+    void *result_context;
+    gcode_exporter_report_result_fn report_result;
+} raw_gcode_export_request;
+
+#define SLIC3R_GCODE_EXPORT_INTERFACE_ID "slic3r.gcode_export"
+#define SLIC3R_GCODE_EXPORT_INTERFACE_MAJOR 1u
+#define SLIC3R_GCODE_EXPORT_INTERFACE_MINOR 0u
+
+typedef int32_t raw_gcode_export_status;
+enum {
+    RAW_GCODE_EXPORT_OK = 0,
+    RAW_GCODE_EXPORT_CANCELLED = 1,
+    RAW_GCODE_EXPORT_ERROR = 2
+};
+
+/* Emit one compatibility response without preparing or publishing an export. */
+typedef raw_gcode_export_status (*gcode_exporter_query_fn)(
+    void *ctx, const plugin_call_context *call, const raw_gcode_export_query *query);
+/* Optionally describe the form. This operation cannot publish output. */
+typedef raw_gcode_export_status (*gcode_exporter_describe_inputs_fn)(
+    void *ctx, const plugin_call_context *call, const raw_gcode_export_inputs *inputs);
+/* Publish synchronously using the configuration containing the validated answers. */
+typedef raw_gcode_export_status (*gcode_exporter_export_fn)(
+    void *ctx, const plugin_call_context *call, const raw_gcode_export_request *request);
+
+typedef struct raw_gcode_export_interface {
+    raw_interface_header header;
+    gcode_exporter_query_fn query;
+    gcode_exporter_describe_inputs_fn describe_inputs;
+    gcode_exporter_export_fn export_gcode;
+} raw_gcode_export_interface;
 
 #ifdef __cplusplus
 }

@@ -149,7 +149,8 @@ PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Pri
 
 PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print *print, slicing_step_t step,
                                  Orchestrator::RunContext &run_context, ServiceFailurePolicy failure_policy,
-                                 const PluginExecution *parent, const plugin_run_context *legacy_parent)
+                                 const PluginExecution *parent, const plugin_run_context *legacy_parent,
+                                 std::string *reported_error)
     : m_run_context(run_context), m_parent(parent), m_legacy_parent(legacy_parent)
 {
     assert(parent == nullptr || (&parent->m_run_context == &run_context && parent->m_context.print == print));
@@ -161,6 +162,7 @@ PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Pri
     m_context.execution_error = &m_failed;
     m_context.first_error = &m_failed;
     m_context.cancel_on_error = failure_policy == ServiceFailurePolicy::Shared;
+    m_context.reported_error = reported_error;
 }
 
 const plugin_call_context *PluginExecution::handle() const noexcept

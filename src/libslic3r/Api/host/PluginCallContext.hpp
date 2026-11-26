@@ -39,7 +39,8 @@ public:
     // A legacy parent is borrowed only to poll its cancellation callback.
     PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print *print, slicing_step_t step,
                     Orchestrator::RunContext &run_context, ServiceFailurePolicy failure_policy,
-                    const PluginExecution *parent = nullptr, const plugin_run_context *legacy_parent = nullptr);
+                    const PluginExecution *parent = nullptr, const plugin_run_context *legacy_parent = nullptr,
+                    std::string *reported_error = nullptr);
 
     // Borrow a stable C handle for this execution, valid until it is destroyed.
     const plugin_call_context *handle() const noexcept;

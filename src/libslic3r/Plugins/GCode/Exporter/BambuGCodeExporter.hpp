@@ -62,8 +62,9 @@ void register_bambu_gcode_exporter_plugin(orchestrator_handle *orchestrator);
 // Finish a progressive MD5 as 32 uppercase hexadecimal characters without a newline.
 std::string bambu_md5_hex(boost::uuids::detail::md5 &digest);
 // Write a private finalized archive to the borrowed sequential stream, cleaning private files on every exit.
-void write_bambu_gcode_archive(const plugin_run_context &run_context, const OrchestratorView &orchestrator,
+void write_bambu_gcode_archive(CancellationToken cancellation, PluginCall call, const OrchestratorView &orchestrator,
     const Print &print, const Config &config, std::string_view reference,
-    const raw_gcode_thumbnail_renderer *renderer, const raw_gcode_export_metadata *metadata, std::ostream &output);
+    const raw_gcode_thumbnail_renderer *renderer, const raw_gcode_export_metadata *metadata, std::ostream &output,
+    const raw_gcode_export_request *request = nullptr);
 }
 #endif

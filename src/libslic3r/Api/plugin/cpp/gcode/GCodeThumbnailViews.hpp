@@ -25,6 +25,7 @@
 #include "../DataTreeViews.hpp"
 #include "../PluginBase.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_export.h"
 
 /*
 The renderer view asks the host for pixels; an encoder session consumes those
@@ -497,9 +498,9 @@ public:
     // Select and borrow a provider, or throw if the requested provider is unavailable.
     GCodeThumbnailEncoder(const OrchestratorView &orchestrator, const Print &print, const Config &config,
         const raw_gcode_thumbnail_renderer *renderer, const std::string &provider_id = {},
-        const plugin_run_context *parent = nullptr)
+        const plugin_run_context *parent = nullptr, const raw_gcode_export_request *export_request = nullptr)
         : m_host(orchestrator.handle()), m_provider(nullptr), m_print(print.valid() ? print.handle() : nullptr),
-          m_renderer(renderer), m_parent(parent)
+          m_renderer(renderer), m_parent(parent), m_export_request(export_request)
     {
         const PluginView plugin = provider_id.empty() ?
             orchestrator.select_plugin(config.handle(), GCODE_THUMBNAIL, "thumbnail_encoder_plugin") :
@@ -547,9 +548,7 @@ private:
             std::string message;
             std::exception_ptr copy_error;
         } output;
-        const raw_plugin_execution_status status = orchestrator_encode_gcode_thumbnail(
-            m_host, m_provider, m_print, m_renderer, m_parent, &request, raw_image, &output,
-            [](void *context, const raw_gcode_thumbnail_encoded_image_result *result) noexcept {
+        const auto emit = [](void *context, const raw_gcode_thumbnail_encoded_image_result *result) noexcept {
                 Result &copy = *static_cast<Result *>(context);
                 try {
                     copy.block.status = result->status;
@@ -563,7 +562,12 @@ private:
                 } catch (...) {
                     copy.copy_error = std::current_exception();
                 }
-            });
+            };
+        const raw_plugin_execution_status status = m_export_request != nullptr ?
+            m_export_request->encode_thumbnail(m_export_request->thumbnail_context, m_provider, &request,
+                                                raw_image, &output, emit) :
+            orchestrator_encode_gcode_thumbnail(m_host, m_provider, m_print, m_renderer, m_parent, &request,
+                                                raw_image, &output, emit);
         if (status == RAW_PLUGIN_EXECUTION_CANCELLED)
             throw PluginCancelled{};
         if (output.copy_error)
@@ -578,6 +582,7 @@ private:
     const print_handle *m_print;
     const raw_gcode_thumbnail_renderer *m_renderer;
     const plugin_run_context *m_parent;
+    const raw_gcode_export_request *m_export_request;
 };
 
 // Build the standard requests once from config. Provider ids are serialized
@@ -591,13 +596,13 @@ std::vector<GCodeThumbnailRequest> default_gcode_thumbnail_requests(const Config
 std::array<std::string, 3> encode_gcode_thumbnails(
     const OrchestratorView &, const Print &, const Config &config,
     const raw_gcode_thumbnail_renderer *, const std::vector<GCodeThumbnailRequest> &requests,
-    const plugin_run_context *parent = nullptr);
+    const raw_gcode_export_request *export_request = nullptr);
 
 // Render requested thumbnails as compressed images and return owned bytes; unsupported providers and required skipped requests throw.
 std::vector<GCodeThumbnailEncodedImage> encode_gcode_thumbnail_images(
     const OrchestratorView &, const Print &, const Config &config,
     const raw_gcode_thumbnail_renderer *, const std::vector<GCodeThumbnailRequest> &requests,
-    const plugin_run_context *parent = nullptr);
+    const raw_gcode_export_request *export_request = nullptr);
 
 // Return an empty string for raw-image support, otherwise name the incompatible provider.
 std::string gcode_thumbnail_image_incompatibility(const GCodeThumbnailEncoder &, const Config &,
@@ -686,14 +691,14 @@ inline std::vector<GCodeThumbnailRequest> default_gcode_thumbnail_requests(const
 
 inline std::array<std::string, 3> encode_gcode_thumbnails(const OrchestratorView &orchestrator,
     const Print &print, const Config &config, const raw_gcode_thumbnail_renderer *renderer,
-    const std::vector<GCodeThumbnailRequest> &requests, const plugin_run_context *parent)
+    const std::vector<GCodeThumbnailRequest> &requests, const raw_gcode_export_request *export_request)
 {
     std::array<std::string, 3> blocks;
     for (const GCodeThumbnailRequest &request : requests) {
         validate_gcode_thumbnail_render_request(request.render);
         if (int(request.placement) < 0 || int(request.placement) > 2)
             throw std::invalid_argument("Invalid thumbnail placement.");
-        const GCodeThumbnailEncoder encoder(orchestrator, print, config, renderer, request.provider_id, parent);
+        const GCodeThumbnailEncoder encoder(orchestrator, print, config, renderer, request.provider_id, nullptr, export_request);
         const GCodeThumbnailEncodedBlock block = encoder.encode(request.render);
         if (block.status == RAW_GCODE_THUMBNAIL_STATUS_SKIPPED) {
             if (request.required) throw std::runtime_error("A required thumbnail has no renderer.");
@@ -719,7 +724,7 @@ inline std::string gcode_thumbnail_image_incompatibility(
 inline std::vector<GCodeThumbnailEncodedImage> encode_gcode_thumbnail_images(
     const OrchestratorView &orchestrator, const Print &print, const Config &config,
     const raw_gcode_thumbnail_renderer *renderer,
-    const std::vector<GCodeThumbnailRequest> &requests, const plugin_run_context *parent)
+    const std::vector<GCodeThumbnailRequest> &requests, const raw_gcode_export_request *export_request)
 {
     std::vector<GCodeThumbnailEncodedImage> images;
     if (requests.empty())
@@ -729,7 +734,7 @@ inline std::vector<GCodeThumbnailEncodedImage> encode_gcode_thumbnail_images(
     encoders.reserve(requests.size());
     for (const GCodeThumbnailRequest &request : requests) {
         validate_gcode_thumbnail_render_request(request.render);
-        encoders.emplace_back(orchestrator, print, config, renderer, request.provider_id, parent);
+        encoders.emplace_back(orchestrator, print, config, renderer, request.provider_id, nullptr, export_request);
         const std::string incompatibility = gcode_thumbnail_image_incompatibility(encoders.back(), config, request.provider_id);
         if (!incompatibility.empty())
             throw std::runtime_error(incompatibility);

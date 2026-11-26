@@ -89,11 +89,11 @@ void GCodePrivateFile::close()
         throw std::runtime_error("Cannot close private binary G-code file '" + m_path_utf8 + "'.");
 }
 // Copy borrowed input through bounded chunks to borrowed output, checking cancellation and read/write progress; neither stream is closed and any I/O failure throws.
-void copy_private_gcode_file(const plugin_run_context &run_context, FILE *input, std::ostream &output)
+void copy_private_gcode_file(CancellationToken cancellation, FILE *input, std::ostream &output)
 {
     std::array<char, 64 * 1024> buffer;
     while (true) {
-        throw_if_cancelled(&run_context);
+        cancellation.throw_if_cancelled();
         const std::size_t count = std::fread(buffer.data(), 1, buffer.size(), input);
         if (count != 0) {
             output.write(buffer.data(), static_cast<std::streamsize>(count));

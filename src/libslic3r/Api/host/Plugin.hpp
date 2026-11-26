@@ -40,6 +40,7 @@ struct raw_infill_pattern_interface;
 struct raw_seam_placer_interface;
 struct raw_bridge_detector_interface;
 struct raw_gcode_thumbnail_interface;
+struct raw_gcode_export_interface;
 struct raw_gcode_reader_interface;
 struct raw_gcode_firmware_interface;
 struct raw_wipe_tower_wipe_interface;
@@ -92,6 +93,7 @@ protected:
     const raw_seam_placer_interface *m_seam_placer_interface = nullptr;
     const raw_bridge_detector_interface *m_bridge_detector_interface = nullptr;
     const raw_gcode_thumbnail_interface *m_gcode_thumbnail_interface = nullptr;
+    const raw_gcode_export_interface *m_gcode_export_interface = nullptr;
     const raw_gcode_reader_interface *m_gcode_reader_interface = nullptr;
     const raw_gcode_firmware_interface *m_gcode_firmware_interface = nullptr;
     const raw_wipe_tower_wipe_interface *m_wipe_tower_wipe_interface = nullptr;
@@ -113,6 +115,8 @@ protected:
     const char *validate_bridge_detector_interface() noexcept;
     // Cache a complete encoder table or return the reason it cannot be admitted.
     const char *validate_gcode_thumbnail_interface() noexcept;
+    // Require the export table and its matching package declaration.
+    const char *validate_gcode_export_interface() noexcept;
     // Cache a complete Reader table or return the reason admission failed.
     const char *validate_gcode_reader_interface() noexcept;
     // Cache the required firmware operations or report an admission failure.
@@ -223,6 +227,8 @@ public:
     const raw_bridge_detector_interface *bridge_detector_interface() const noexcept { return m_bridge_detector_interface; }
     // Borrow the admitted thumbnail encoder table, or null if it was not admitted.
     const raw_gcode_thumbnail_interface *gcode_thumbnail_interface() const noexcept { return m_gcode_thumbnail_interface; }
+    // Borrow the admitted export table, or return null for another role.
+    const raw_gcode_export_interface *gcode_export_interface() const noexcept { return m_gcode_export_interface; }
     // Borrow the admitted Reader table, or null if it was not admitted.
     const raw_gcode_reader_interface *gcode_reader_interface() const noexcept { return m_gcode_reader_interface; }
     // Borrow the admitted firmware table.

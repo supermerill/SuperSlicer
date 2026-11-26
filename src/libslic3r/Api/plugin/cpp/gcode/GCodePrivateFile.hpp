@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 #include <boost/filesystem/path.hpp>
-#include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 /*
 Some file-format libraries need a seekable FILE so they can fill in earlier
@@ -49,6 +49,6 @@ private:
     FILE *m_file = nullptr;
 };
 // Copy a borrowed private FILE to a borrowed output stream without closing either.
-void copy_private_gcode_file(const plugin_run_context &run_context, FILE *input, std::ostream &output);
+void copy_private_gcode_file(CancellationToken cancellation, FILE *input, std::ostream &output);
 }
 #endif

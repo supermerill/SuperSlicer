@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "libslic3r/Api/plugin/c/slic3r_gcode_thumbnail.h"
-#include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeExportMetadataViews.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeThumbnailViews.hpp"
 
@@ -56,7 +56,7 @@ std::string format_gcode_generated_by();
 std::string format_gcode_notes(const Config &config);
 
 // Write `envelope.header`, the borrowed reference in bounded blocks, then `envelope.trailer` to the borrowed output stream. Throws on reference-open, read, write or cancellation failure; the caller owns and closes the stream.
-void write_gcode_text_file(const plugin_run_context &run_context,
+void write_gcode_text_file(CancellationToken cancellation,
                            std::string_view reference_path_utf8,
                            std::ostream &output,
                            const GCodeTextEnvelope &envelope);
@@ -68,7 +68,7 @@ GCodeTextEnvelope build_gcode_text_envelope(const OrchestratorView &orchestrator
                                              const raw_gcode_thumbnail_renderer *renderer,
                                              const std::vector<GCodeThumbnailRequest> &requests,
                                              const raw_gcode_export_metadata *metadata,
-                                             const plugin_run_context *parent = nullptr);
+                                             const raw_gcode_export_request *export_request = nullptr);
 
 } // namespace slic3r_api
 
