@@ -124,7 +124,7 @@ public:
     // Considering CCW orientation of this polygon
     // (it means that a ccw (contour) is mostly convex, while a cw (hole) is mostly concave),
     // find all convex resp. concave points
-    // with the angle at the vertex between two threshold.
+    // with the angle at the vertex between two threshold, inclusive within EPSILON radians.
     Points convex_points(double min_angle /*=0*/, double max_angle /*=PI*/) const;
     Points concave_points(double min_angle, double max_angle) const;
     std::vector<size_t> concave_points_idx(double min_angle, double max_angle) const;
