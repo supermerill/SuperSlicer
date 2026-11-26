@@ -143,7 +143,8 @@ PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Pri
     : PluginExecution(orchestrator, plugin, &print, step, run_context, ServiceFailurePolicy::Shared)
 {
     m_service_call = false;
-    m_context.first_error = first_error;
+    if (first_error != nullptr)
+        m_context.first_error = first_error;
 }
 
 PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print *print, slicing_step_t step,
@@ -214,7 +215,7 @@ void PluginExecution::report_warning(const char *message) const
 
 void PluginExecution::report_error(const char *message) const
 {
-    if (m_service_failed.load(std::memory_order_relaxed) || (m_parent != nullptr && m_parent->stopped()))
+    if (stopped() || m_service_failed.load(std::memory_order_relaxed) || (m_parent != nullptr && m_parent->stopped()))
         return;
     orchestrator_plugin_report_error(&m_context, message);
     // The enclosing callback may rethrow this error; keep its diagnostic on the provider.

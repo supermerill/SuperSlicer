@@ -422,6 +422,42 @@ TEST_CASE_METHOD(ExecutionFixture, "Call context uses the supplied Print and run
     }
 }
 
+// Race a host stop and a pipeline provider diagnostic, checking that only the winning claim is published.
+TEST_CASE_METHOD(ExecutionFixture, "Host and pipeline errors share their first stop",
+                 "[plugins][plugin-call-context]")
+{
+    host.consume_plugin_messages();
+    PluginExecution execution(host, plugin, print, STEP_SUPPORT, run);
+    Rendezvous start;
+    bool host_won = false;
+    bool host_ready = false;
+    std::thread host_worker([&] {
+        host_ready = start.meet(true);
+        if (host_ready)
+            host_won = run.try_stop_on_host_error();
+    });
+    const bool provider_ready = start.meet(true);
+    if (provider_ready)
+        plugin_call_report_error(execution.handle(), "racing provider diagnostic");
+    host_worker.join();
+    REQUIRE(host_ready);
+    REQUIRE(provider_ready);
+    REQUIRE(execution.stopped());
+    const Orchestrator::PluginStopCause cause = run.plugin_stop_cause();
+    const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+    if (host_won) {
+        CHECK(cause.kind == Orchestrator::PluginStopCause::Kind::Host);
+        CHECK_FALSE(execution.failed());
+        CHECK(messages.empty());
+    } else {
+        CHECK(cause.kind == Orchestrator::PluginStopCause::Kind::Plugin);
+        CHECK(cause.plugin == &plugin);
+        CHECK(execution.failed());
+        REQUIRE(messages.size() == 1);
+        CHECK(messages.front().message == "racing provider diagnostic");
+    }
+}
+
 // Exercise both service failure policies without relying on the ambient run.
 TEST_CASE_METHOD(ExecutionFixture, "Service bindings use explicit run state and provider diagnostics",
                  "[plugins][plugin-call-context]")

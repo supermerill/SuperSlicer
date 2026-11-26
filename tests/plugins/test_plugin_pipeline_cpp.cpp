@@ -499,6 +499,13 @@ TEST_CASE("C++ pipeline confines exceptions and unwinds stopped workers", "[plug
         CHECK_NOTHROW(execute());
     else if (action == Work::PrintCancel)
         CHECK_THROWS_AS(execute(), CanceledException);
+    else if (action == Work::ExternalStop || action == Work::ExternalStopThenThrow ||
+             action == Work::ExternalStopThenSetupThrow || action == Work::ExternalStopThenFinalizeThrow) {
+        const char *phase = action == Work::ExternalStopThenSetupThrow ? "during setup" : "during run";
+        CHECK_THROWS_MATCHES(execute(), Steps::Detail::PluginStopped,
+            Catch::Matchers::Message(std::string("STEP_PRE_PERIMETER stopped ") + phase +
+                                     " of plugin 'test.pipeline.cpp' after a host failure."));
+    }
     else
         CHECK_THROWS_AS(execute(), Steps::Detail::PluginStopped);
     CHECK(checks == (action == Work::Normal ? 1u : 0u));
@@ -509,14 +516,14 @@ TEST_CASE("C++ pipeline confines exceptions and unwinds stopped workers", "[plug
     CHECK(work.workers == (setup_failed ? 0 :
           action == Work::Normal || action == Work::FinalizeError ? 8 : 1));
     CHECK(work.after_loop == (action == Work::Normal || action == Work::FinalizeError));
-    CHECK(work.status == (action == Work::WorkerError || action == Work::ExternalStopThenThrow ? RAW_PIPELINE_RUN_FAILED :
-          action == Work::PrintCancel || action == Work::ExternalStop || action == Work::ExternalStopThenFinalizeThrow
+    CHECK(work.status == (action == Work::WorkerError ? RAW_PIPELINE_RUN_FAILED :
+          action == Work::PrintCancel || action == Work::ExternalStop ||
+          action == Work::ExternalStopThenThrow || action == Work::ExternalStopThenFinalizeThrow
           ? RAW_PIPELINE_CANCELLED : RAW_PIPELINE_SUCCESS));
     const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
-    const char *diagnostic = setup_failed ? "setup probe" :
+    const char *diagnostic = action == Work::SetupError ? "setup probe" :
         action == Work::WorkerError ? "worker probe" :
-        action == Work::ExternalStopThenThrow ? "worker probe after stop" :
-        action == Work::FinalizeError || action == Work::ExternalStopThenFinalizeThrow ? "finalize probe" : nullptr;
+        action == Work::FinalizeError ? "finalize probe" : nullptr;
     REQUIRE(messages.size() == (diagnostic == nullptr ? 0 : 1));
     if (diagnostic != nullptr) {
         CHECK(messages.front().message == diagnostic);

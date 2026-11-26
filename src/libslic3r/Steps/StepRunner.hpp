@@ -321,7 +321,7 @@ inline void run_single_run_plugin(Orchestrator &orchestrator, Print &print, slic
 
 // Borrow this Print's run context, table and payload for one synchronous
 // execution. Release execution storage after finalizing a returned session.
-// When supplied, first_error opts into the same RunContext arbitration as the services.
+// The pipeline shares the RunContext's first stop with the host and services.
 // After setup opens a session, after_setup may prepare host resources; false
 // means a local failure already diagnosed by the host or a called service.
 // On success or a null session without a stop, run the optional host callable
@@ -348,7 +348,7 @@ inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicin
             try {
                 session = table.setup(table.header.ctx, execution.handle(), payload);
             } catch (...) {
-                if (!execution.failed())
+                if (!execution.stopped())
                     plugin_call_report_error(execution.handle(), "Pipeline setup threw an exception.");
             }
         }
@@ -373,10 +373,10 @@ inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicin
                 plugin.note_pipeline_run();
                 execution.set_pipeline_running(true);
                 if (table.run(table.header.ctx, execution.handle(), payload, session) != 0 &&
-                    !execution.failed())
+                    !execution.stopped())
                     plugin_call_report_error(execution.handle(), "Pipeline run failed without a diagnostic.");
             } catch (...) {
-                if (!execution.failed())
+                if (!execution.stopped())
                     plugin_call_report_error(execution.handle(), "Pipeline run threw an exception.");
             }
             execution.set_pipeline_running(false);
@@ -395,7 +395,7 @@ inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicin
             try {
                 table.finalize(table.header.ctx, execution.handle(), payload, session, status);
             } catch (...) {
-                if (!execution.failed())
+                if (!execution.stopped())
                     plugin_call_report_error(execution.handle(), "Pipeline finalize threw an exception.");
             }
             if (!stopped) {

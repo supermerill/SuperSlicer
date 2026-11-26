@@ -42,8 +42,9 @@ SLIC3R_HOST_API void plugin_call_report_warning(const plugin_call_context *ctx, 
    caller chooses the failure policy when binding a service: local failure
    stops only this execution; shared failure also stops the borrowed run.
    Other executions of that run are not marked failed. Ignore NULL. An error
-   from a binding whose parent already stopped, or after this execution already
-   failed, is ignored. */
+   is ignored when this execution or its parent is already stopped, when the
+   borrowed run was already stopped by its host, or after this binding already
+   reported a shared failure. */
 SLIC3R_HOST_API void plugin_call_report_error(const plugin_call_context *ctx, const char *message);
 
 /* Clamp the fraction to [0, 1]. A higher fraction is published with the message;

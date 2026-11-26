@@ -888,7 +888,7 @@ TEST_CASE("Perimeter preparation pipeline finalizes only returned sessions", "[p
         Transition{Mode::InternalCancel, 1, 1, 1, RAW_PIPELINE_CANCELLED, 0, true},
         Transition{Mode::InternalCancelError, 1, 1, 1, RAW_PIPELINE_CANCELLED, 0, true},
         Transition{Mode::ExternalStopThenFinalizeError, 1, 1, 1, RAW_PIPELINE_CANCELLED, 0, true},
-        Transition{Mode::ExternalStopThenRunCode, 1, 1, 1, RAW_PIPELINE_RUN_FAILED, 0, true},
+        Transition{Mode::ExternalStopThenRunCode, 1, 1, 1, RAW_PIPELINE_CANCELLED, 0, true},
         Transition{Mode::RunThrows, 1, 1, 1, RAW_PIPELINE_RUN_FAILED, 0, true},
         Transition{Mode::FinalizeError, 1, 1, 1, RAW_PIPELINE_SUCCESS, 16, true},
         Transition{Mode::FinalizeThrows, 1, 1, 1, RAW_PIPELINE_SUCCESS, 16, true});
@@ -908,9 +908,9 @@ TEST_CASE("Perimeter preparation pipeline finalizes only returned sessions", "[p
     if (transition.mode == Mode::CancelSetup || transition.mode == Mode::CancelRun ||
         transition.mode == Mode::InternalCancel || transition.mode == Mode::InternalCancelError)
         CHECK_THROWS_AS(Steps::StepPrepareForPeriemters::run_step(active.host, print), CanceledException);
-    else if (transition.mode == Mode::ExternalStopThenFinalizeError)
-        CHECK_THROWS_WITH(Steps::StepPrepareForPeriemters::run_step(active.host, print),
-                          Catch::Contains("during run") && Catch::Contains("after a stop was requested"));
+    else if (transition.mode == Mode::ExternalStopThenFinalizeError || transition.mode == Mode::ExternalStopThenRunCode)
+        CHECK_THROWS_MATCHES(Steps::StepPrepareForPeriemters::run_step(active.host, print), Steps::Detail::PluginStopped,
+            Catch::Matchers::Message("STEP_PRE_PERIMETER stopped during run of plugin 'test.pipeline.pre_perimeter' after a stop was requested."));
     else if (transition.stopped)
         CHECK_THROWS_AS(Steps::StepPrepareForPeriemters::run_step(active.host, print), Steps::Detail::PluginStopped);
     else
@@ -928,13 +928,16 @@ TEST_CASE("Perimeter preparation pipeline finalizes only returned sessions", "[p
         CHECK(result.destroyed == 1);
         CHECK(result.finalized_at_destruction);
     }
-    if (transition.mode == Mode::RunCode || transition.mode == Mode::ExternalStopThenRunCode) {
+    if (transition.mode == Mode::RunCode || transition.mode == Mode::ExternalStopThenRunCode ||
+        transition.mode == Mode::ExternalStopThenFinalizeError || transition.mode == Mode::FinalizeError) {
         const std::vector<Orchestrator::PluginMessage> messages = active.host.consume_plugin_messages();
-        const auto found = std::find_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
-            return message.plugin_id == "test.pipeline.pre_perimeter" &&
-                   message.message == "Pipeline run failed without a diagnostic.";
-        });
-        CHECK(found != messages.end());
+        const auto has_message = [&](const char *text) {
+            return std::any_of(messages.begin(), messages.end(), [text](const Orchestrator::PluginMessage &message) {
+                return message.plugin_id == "test.pipeline.pre_perimeter" && message.message == text;
+            });
+        };
+        CHECK(has_message("Pipeline run failed without a diagnostic.") == (transition.mode == Mode::RunCode));
+        CHECK(has_message("probe finalize failure") == (transition.mode == Mode::FinalizeError));
     }
 }
 

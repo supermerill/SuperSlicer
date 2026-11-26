@@ -75,8 +75,9 @@ public:
 
     // Queue a diagnostic without stopping the execution.
     void report_warning(const char *message) const;
-    // Unless the parent is already stopped, mark this execution failed, queue a
-    // diagnostic, and stop the run for shared errors.
+    // Ignore the message if this execution or its parent is already stopped, or a
+    // shared service failure was already recorded. Otherwise mark this execution
+    // failed, queue a diagnostic, and stop the run for shared errors.
     void report_error(const char *message) const;
     // Serialize progress publication and retain the highest fraction reported so far.
     void report_progress(double fraction, const char *message) const;
