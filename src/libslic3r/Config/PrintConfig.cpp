@@ -2065,6 +2065,7 @@ std::unordered_set<std::string> prusa_export_to_remove_keys = {
 "arc_fitting_tolerance",
 "autospeed_min_thin_flow",
 "avoid_crossing_not_first_layer",
+"avoid_crossing_perimeters_inset",
 "avoid_crossing_top",
 "avoid_travel_island",
 "avoid_travel_island_weight",
