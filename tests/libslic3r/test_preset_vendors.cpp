@@ -13,7 +13,8 @@
 #include "libslic3r/Config/PresetBundle.hpp"
 
 /*
-These tests load vendor profiles from an explicit directory without changing data_dir().
+These tests load vendor profiles from an explicit directory. The loader still gives each preset
+a path under data_dir(), so data_dir() points at the temporary directory while a test runs.
 A vendor bundle is an INI file containing that manufacturer's profiles.
 Small files check inherited settings, filename order, duplicate names and bundle errors.
 Unknown text is preserved without reporting a replacement of a known option value.
@@ -39,12 +40,14 @@ using namespace Slic3r;
 namespace {
 
 // Write a vendor bundle with a parent used only for inheritance and a child containing an unknown key.
-// The caller chooses layer_height to distinguish duplicate definitions.
+// The caller chooses layer_height to distinguish duplicate definitions. The printer model makes it
+// a valid system bundle: the loader skips a vendor without one.
 void write_vendor(const std::filesystem::path &file, const char *height);
 
 void write_vendor(const std::filesystem::path &file, const char *height)
 {
     std::ofstream(file) << "[vendor]\nname = Test vendor\nconfig_version = 1.0.0\n\n"
+        "[printer_model:Test]\nname = Test\nvariants = 0.4\n\n"
         "[print:*base*]\nlayer_height = " << height << "\n\n"
         "[print:Test print @TEST]\ninherits = *base*\ntest_future_key = raw\n";
 }
@@ -54,6 +57,7 @@ void write_vendor(const std::filesystem::path &file, const char *height)
 TEST_CASE("GUI system bundle loading preserves future data without dirty presets", "[preset_vendors][preset_gui_path]")
 {
     PresetTest::TemporaryDirectory root;
+    PresetTest::ScopedDataDirectory data(root.path());
     write_vendor(root.path() / "Test.ini", "0.2");
     for (const ForwardCompatibilitySubstitutionRule rule : {ForwardCompatibilitySubstitutionRule::EnableSystemSilent,
              ForwardCompatibilitySubstitutionRule::EnableSilent, ForwardCompatibilitySubstitutionRule::Enable}) {
@@ -75,6 +79,7 @@ TEST_CASE("GUI system bundle loading preserves future data without dirty presets
 TEST_CASE("Vendor directory order determines which duplicate definition wins", "[preset_vendors]")
 {
     PresetTest::TemporaryDirectory root;
+    PresetTest::ScopedDataDirectory data(root.path());
     write_vendor(root.path() / "Z-last.ini", "0.3");
     write_vendor(root.path() / "A-first.ini", "0.2");
     PresetBundle bundle;
@@ -90,6 +95,7 @@ TEST_CASE("Vendor directory order determines which duplicate definition wins", "
 TEST_CASE("Vendor directory loads reset stale presets and identify failed files", "[preset_vendors]")
 {
     PresetTest::TemporaryDirectory root, empty;
+    PresetTest::ScopedDataDirectory data(root.path());
     write_vendor(root.path() / "Test.ini", "0.2");
     std::ofstream(root.path() / "Broken.ini") << "[print:Invalid]\nlayer_height = 0.2\n";
     PresetBundle bundle;

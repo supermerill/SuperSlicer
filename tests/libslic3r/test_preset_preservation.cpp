@@ -163,6 +163,8 @@ TEST_CASE("Project profile metadata remains separate from retained unknown value
 TEST_CASE("Vendor bundles retain future data but report real substitutions", "[Config][preset_preservation]")
 {
     PresetTest::TemporaryDirectory root;
+    // The bundle loader gives each loaded preset a path under data_dir().
+    PresetTest::ScopedDataDirectory data(root.path());
     const std::filesystem::path file = root.path() / "Future.ini";
     std::ofstream(file) << R"ini([vendor]
 name = Future vendor

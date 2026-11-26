@@ -26,7 +26,7 @@ refer to records owned by the copy, even after the source has been destroyed.
 
 Operation notes:
 - write_profiles: create vendor files, templates and multi-level parent chains
-- load_bundle: load vendors before user profiles
+- load_bundle: load vendors before user profiles, with the root as data_dir()
 - select: choose profiles and rebuild filament positions
 - subset / compatible_filament_names: construct or query a reduced catalog
 - Compare with the full copy; check source state and copied vendor ownership
@@ -195,6 +195,8 @@ filament_type = FLEX
 
 void load_bundle(PresetBundle &bundle, const std::filesystem::path &root)
 {
+    // The vendor loader gives each system preset a path under data_dir(), which root stands for.
+    PresetTest::ScopedDataDirectory data(root);
     const std::pair<PresetsConfigSubstitutions, std::string> loaded = bundle.load_system_presets_from(
         (root / "vendor").u8string(), ForwardCompatibilitySubstitutionRule::EnableSilent);
     REQUIRE(loaded.second.empty());

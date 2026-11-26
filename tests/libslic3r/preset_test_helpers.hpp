@@ -11,13 +11,18 @@
 #include <stdexcept>
 #include <string>
 
+#include "libslic3r/Utils.hpp"
+
 /* TemporaryDirectory provides an isolated directory for profile-loading tests.
    It creates a new directory, never reuses an existing one, and removes its tree
    on destruction. A cleanup error does not replace a test failure with an exception.
    References returned by path() remain valid only while the directory object is alive.
+   ScopedDataDirectory points data_dir() at such a directory for loaders that derive
+   preset paths from it, and restores the previous value on destruction.
 
    Typical use:
      PresetTest::TemporaryDirectory directory;
+     PresetTest::ScopedDataDirectory data(directory.path());
      const auto file = directory.path() / "profile.ini";
    Write the test's files under that path before loading profiles. */
 
@@ -48,6 +53,23 @@ public:
 
 private:
     std::filesystem::path path_;
+};
+
+class ScopedDataDirectory
+{
+public:
+    // Use directory as data_dir() until this object is destroyed.
+    explicit ScopedDataDirectory(const std::filesystem::path &directory)
+        : previous_(Slic3r::has_data_dir() ? Slic3r::data_dir() : std::string())
+    {
+        Slic3r::set_data_dir(directory.u8string());
+    }
+    ~ScopedDataDirectory() { Slic3r::set_data_dir(previous_); }
+    ScopedDataDirectory(const ScopedDataDirectory &) = delete;
+    ScopedDataDirectory &operator=(const ScopedDataDirectory &) = delete;
+
+private:
+    std::string previous_;
 };
 
 } // namespace PresetTest
