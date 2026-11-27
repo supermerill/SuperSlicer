@@ -12,7 +12,7 @@
 #include "libslic3r/Api/host/steps/LayerHeightStep.hpp"
 #include "libslic3r/Api/internal/PrintObjectAccess.hpp"
 #include "libslic3r/Api/plugin/cpp/LayerHeightLimits.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
@@ -51,16 +51,38 @@ namespace {
 
 using namespace Slic3r;
 
-// Publish the host's converted enforced profile via the legacy lifecycle.
+// Publish the host's converted enforced profile for each object through the legacy runner.
+// Exercise the per-object profile setter through the published legacy runner.
 class LegacyLayerHeightProbe final : public slic3r_api::PluginBase {
 public:
-    // Keep the test's provider registered for the lifetime of the host.
+    // Borrow the host for the lifetime of this provider.
     explicit LegacyLayerHeightProbe(orchestrator_handle *host) : PluginBase(host) {}
 private:
-    // Identify the provider for explicit activation in the legacy test.
+    // Name the legacy variant in the selector.
     const char *id_impl() const noexcept override { return "test.legacy_layer_height"; }
+    // Use the layer-height selector.
+    slicing_step_t step_impl() const noexcept override { return STEP_LAYER_HEIGHT; }
+    // Run independently of other providers.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Use default execution order.
+    int32_t priority_impl() const noexcept override { return 0; }
+    // Copy the host's converted profile while the object record is borrowed.
+    void run_impl(const plugin_run_context *run) const override
+    {
+        const auto &ctx = *plugin_ctx_as_layer_height_generation(run);
+        ctx.set_layer_height_profile(ctx.object, ctx.enforce_layer_zs, ctx.enforce_layer_zs_size);
+    }
+};
+
+class LayerHeightProbe final : public slic3r_api::PluginPipeline<pipeline_layer_height_payload, slic3r_api::EmptySession> {
+public:
+    // Keep the test's provider registered for the lifetime of the host.
+    explicit LayerHeightProbe(orchestrator_handle *host) : PluginPipeline(host) {}
+private:
+    // Identify the provider for explicit activation in the selection test.
+    const char *id_impl() const noexcept override { return "test.layer_height_profile"; }
     // Supply the name and explanation shown in the layer height selector.
-    const char *name_impl() const noexcept override { return "Legacy layer height probe"; }
+    const char *name_impl() const noexcept override { return "Layer height profile probe"; }
     const char *description_impl() const noexcept override { return "Copies the host's converted profile."; }
     // Join the built-in layer height selector.
     slicing_step_t step_impl() const noexcept override { return STEP_LAYER_HEIGHT; }
@@ -68,11 +90,18 @@ private:
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Match the execution priority of the other layer-height providers.
     int32_t priority_impl() const noexcept override { return 0; }
-    // Copy the enforced profile before the borrowed input expires.
-    void run_impl(const plugin_run_context *run) const override
+    // Open a session without copying the enforced profiles.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, pipeline_layer_height_payload &) const override
     {
-        const run_ctx_layer_height_generation &ctx = *plugin_ctx_as_layer_height_generation(run);
-        ctx.set_layer_height_profile(ctx.object, ctx.enforce_layer_zs, ctx.enforce_layer_zs_size);
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Publish each enforced profile before its borrowed input expires.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_layer_height_payload &payload, slic3r_api::EmptySession &) const override
+    {
+        for (uint32_t index = 0; index < payload.count; ++index) {
+            const run_ctx_layer_height_generation &ctx = payload.objects[index];
+            ctx.set_layer_height_profile(ctx.object, ctx.enforce_layer_zs, ctx.enforce_layer_zs_size);
+        }
     }
 };
 
@@ -479,14 +508,17 @@ TEST_CASE("Layer height pipeline publishes separate object profiles", "[plugins]
     }
 }
 
-// Select only the legacy provider and check its publication and completion.
-TEST_CASE("Layer height still dispatches an exclusive legacy producer", "[plugins][layer-height][legacy]")
+// Select only the test provider and check its publication and completion.
+TEST_CASE("Layer height dispatches an exclusive profile producer", "[plugins][layer-height][pipeline]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
-    const char *id = "test.legacy_layer_height";
-    static LegacyLayerHeightProbe probe(reinterpret_cast<orchestrator_handle *>(&host));
-    REQUIRE(host.register_plugin(probe.c_instance()));
+    const bool legacy = GENERATE(false, true);
+    const char *id = legacy ? "test.legacy_layer_height" : "test.layer_height_profile";
+    static LayerHeightProbe probe(reinterpret_cast<orchestrator_handle *>(&host));
+    static LegacyLayerHeightProbe legacy_probe(host.handle());
+    if (host.get_plugin(id) == nullptr)
+        REQUIRE(host.register_plugin(legacy ? legacy_probe.c_instance() : probe.c_instance()));
     const std::vector<Plugin *> previous(host.active_plugins().begin(), host.active_plugins().end());
     struct RestoreActivation {
         Orchestrator &host;
@@ -504,8 +536,8 @@ TEST_CASE("Layer height still dispatches an exclusive legacy producer", "[plugin
     REQUIRE(host.set_plugin_active(id, true));
     Plugin *plugin = host.get_plugin(id);
     REQUIRE(plugin != nullptr);
-    REQUIRE(plugin->has_legacy_lifecycle());
-    CHECK(plugin->pipeline_interface() == nullptr);
+    REQUIRE(plugin->has_legacy_lifecycle() == legacy);
+    REQUIRE((plugin->pipeline_interface() != nullptr) == !legacy);
 
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     Model model;

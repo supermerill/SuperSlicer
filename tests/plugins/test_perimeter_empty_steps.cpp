@@ -579,29 +579,37 @@ private:
     std::vector<Plugin *> m_previous_active_plugins;
 };
 
-// Record each valid legacy post-slicing object callback before the pipeline editors.
-class LegacyPostSlicingProbe final : public slic3r_api::PluginBase
+// Record each valid post-slicing object before the geometry editors.
+class EarlyPostSlicingProbe final :
+    public slic3r_api::PluginPipeline<pipeline_post_slicing_payload, slic3r_api::EmptySession>
 {
 public:
     // Bind the probe to the host that calls it.
-    explicit LegacyPostSlicingProbe(orchestrator_handle *host) : PluginBase(host) {}
-    static constexpr const char *id = "test.post_slicing.legacy";
-    mutable std::atomic<unsigned> calls{0};
+    explicit EarlyPostSlicingProbe(orchestrator_handle *host) : PluginPipeline(host) {}
+    static constexpr const char *id = "test.post_slicing.early";
+    mutable uint32_t objects = 0;
 private:
     // Identify this provider.
     const char *id_impl() const noexcept override { return id; }
-    // Expect legacy post-slicing geometry.
+    // Receive the post-slicing batch.
     slicing_step_t step_impl() const noexcept override { return STEP_POST_SLICING; }
     // Run without provider dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Run before the native geometry editors.
     int32_t priority_impl() const noexcept override { return -1200; }
-    // Count callbacks that expose one object and its host mutator.
-    void run_impl(const plugin_run_context *context) const override
+    // Open a session without keeping the borrowed object records.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, pipeline_post_slicing_payload &) const override
     {
-        const run_ctx_post_slicing *object = plugin_ctx_as_post_slicing(context);
-        if (object != nullptr && object->object != nullptr && object->layer_recompute_slices_from_islands != nullptr)
-            ++calls;
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Count records that expose a Print object and its host mutator.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_post_slicing_payload &payload, slic3r_api::EmptySession &) const override
+    {
+        for (uint32_t index = 0; index < payload.count; ++index) {
+            const run_ctx_post_slicing &object = payload.objects[index];
+            if (object.object != nullptr && object.layer_recompute_slices_from_islands != nullptr)
+                ++objects;
+        }
     }
 };
 
@@ -1299,15 +1307,15 @@ TEST_CASE("Post-perimeter pipeline completes both objects in its progress total"
     prepared.print.set_status_silent();
 }
 
-// Check the native tables, mixed completion order, and layer totals on two objects.
-TEST_CASE("Post-slicing completes legacy and native editors before attaching regions", "[plugins][post-slicing][steps]")
+// Check the native tables, completion order, and layer totals on two objects.
+TEST_CASE("Post-slicing completes pipeline editors before attaching regions", "[plugins][post-slicing][steps]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
-    static LegacyPostSlicingProbe legacy(host.handle());
-    static const bool registered = host.register_plugin(legacy.c_instance());
+    static EarlyPostSlicingProbe early(host.handle());
+    static const bool registered = host.register_plugin(early.c_instance());
     REQUIRE(registered);
-    legacy.calls = 0;
+    early.objects = 0;
     static PipelinePostSlicingProbe pipeline(host.handle());
     static const bool pipeline_registered = host.register_plugin(pipeline.c_instance());
     REQUIRE(pipeline_registered);
@@ -1319,7 +1327,7 @@ TEST_CASE("Post-slicing completes legacy and native editors before attaching reg
     const char *fill = "overhang_slope_fill";
     const char *trim = "max_overhang_threshold";
     const char *vase = "vase.multi_island_connector";
-    ScopedActivePlugins active({"standard_layer_height_generator", "slice_volume", legacy.id, hole, xy, fill, trim,
+    ScopedActivePlugins active({"standard_layer_height_generator", "slice_volume", early.id, hole, xy, fill, trim,
                                 vase, pipeline.id});
     PreparedPerimeterPrint prepared;
     Test::init_print({make_cube(6., 6., 3.), make_cube(6., 6., 5.)}, prepared.print, prepared.model,
@@ -1333,7 +1341,7 @@ TEST_CASE("Post-slicing completes legacy and native editors before attaching reg
     REQUIRE(total > 2);
 
     const char *ids[] = {hole, xy, fill, trim, vase};
-    std::vector<std::string> plan{legacy.id};
+    std::vector<std::string> plan{early.id};
     std::vector<std::pair<const Plugin *, uint64_t>> runs;
     for (const char *id : ids) {
         Plugin *plugin = host.get_plugin(id);
@@ -1376,7 +1384,7 @@ TEST_CASE("Post-slicing completes legacy and native editors before attaching reg
     });
     Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, prepared.print);
     prepared.print.set_status_silent();
-    CHECK(legacy.calls == 2);
+    CHECK(early.objects == 2);
     CHECK(pipeline.objects == 2);
     for (const auto &[plugin, before] : runs)
         CHECK(plugin->get_run_count() == before + 1);

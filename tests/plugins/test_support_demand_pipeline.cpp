@@ -8,16 +8,16 @@
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/BridgeProperties.hpp"
 
-// Verify that a pipeline provider can publish island demand before a legacy
+// Verify that a pipeline provider can publish island demand before the next
 // provider reads it, and that a write outside the demand window identifies
 // its caller. The test owns the observations; probes borrow them while active.
-//   test -> slice object -> dispatch pipeline, then legacy -> compare observations
+//   test -> slice object -> dispatch writer, then reader -> compare observations
 //        -> attempt mutation under a later step -> check refusal and diagnostic
 
 namespace {
 using namespace Slic3r;
 using slic3r_api::Object;
-using slic3r_api::PluginBase;
+using slic3r_api::EmptySession;
 using slic3r_api::PluginCall;
 using slic3r_api::PluginPipeline;
 
@@ -74,41 +74,49 @@ private:
     }
 };
 
-class LegacyProbe final : public PluginBase {
+class ReaderProbe final : public PluginPipeline<pipeline_support_demand_payload, EmptySession> {
 public:
     // Bind to the host that registers the probe.
-    explicit LegacyProbe(orchestrator_handle *host) : PluginBase(host) {}
+    explicit ReaderProbe(orchestrator_handle *host) : PluginPipeline(host) {}
 
     Observed *result = nullptr;
 
 private:
     // Identify the reader in the support step.
-    const char *id_impl() const noexcept override { return "test.support_demand.legacy"; }
+    const char *id_impl() const noexcept override { return "test.support_demand.reader"; }
     // Dispatch on the same step as the writer.
     slicing_step_t step_impl() const noexcept override { return STEP_SUPPORT_DEMAND; }
     // Declare no dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Run after the writer, once the writer has been finalized.
     int32_t priority_impl() const noexcept override { return 1001; }
-    // Record whether the preceding provider wrote the first island's demand.
-    void run_impl(const plugin_run_context *ctx) const override
+    // Open a session without retaining any of its borrowed object records.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, pipeline_support_demand_payload &) const override
     {
-        const Object object(plugin_ctx_as_support_demand(ctx)->object);
+        return std::make_unique<EmptySession>();
+    }
+    // Record whether the preceding provider wrote the first island's demand.
+    void pipeline_run(PluginCall, pipeline_support_demand_payload &payload, EmptySession &) const override
+    {
+        if (payload.count != 1)
+            throw std::runtime_error("Expected one object");
+        const Object object(payload.objects[0]);
         result->order.push_back(4);
         result->found_demand = !object.layer(0).island(0).support_demand().empty();
     }
 };
 }
 
-TEST_CASE("Support demand dispatches pipeline and legacy providers in order", "[plugins][support-demand][support-demand-pipeline]")
+// Check that the reader sees what the writer published and progress reaches completion.
+TEST_CASE("Support demand dispatches pipeline providers in order", "[plugins][support-demand][support-demand-pipeline]")
 {
     namespace SG = Slic3r::Test::SupportGrid;
     const DynamicPrintConfig config = SG::config();
     Orchestrator &host = Orchestrator::instance();
     static PipelineProbe writer(host.handle());
-    static LegacyProbe reader(host.handle());
+    static ReaderProbe reader(host.handle());
     constexpr const char *writer_id = "test.support_demand.pipeline";
-    constexpr const char *reader_id = "test.support_demand.legacy";
+    constexpr const char *reader_id = "test.support_demand.reader";
     static const bool registered = host.register_plugin(writer.c_instance()) && host.register_plugin(reader.c_instance());
     REQUIRE(registered);
     Observed observed;
@@ -118,7 +126,7 @@ TEST_CASE("Support demand dispatches pipeline and legacy providers in order", "[
         ~Activation()
         {
             host.set_plugin_active("test.support_demand.pipeline", false);
-            host.set_plugin_active("test.support_demand.legacy", false);
+            host.set_plugin_active("test.support_demand.reader", false);
             writer.result = nullptr;
             reader.result = nullptr;
         }

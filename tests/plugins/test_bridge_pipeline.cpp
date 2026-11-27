@@ -66,7 +66,8 @@
 #include "plugin_test_helpers.hpp"
 #include "support_grid_test_helpers.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/BridgeProperties.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
@@ -123,10 +124,10 @@ struct DepthBudget {
 };
 // A foreign ordering provider records lifecycle entry but deliberately publishes
 // nothing. The host must refuse marked strands before entering this provider.
-class OrderingProbe final : public slic3r_api::PluginBase {
+class OrderingProbe final : public slic3r_api::PluginPipeline<run_ctx_extrusion_ordering, slic3r_api::EmptySession> {
 public:
     // Borrow the test host for this process-held probe's lifetime.
-    explicit OrderingProbe(orchestrator_handle *host) : PluginBase(host) {}
+    explicit OrderingProbe(orchestrator_handle *host) : PluginPipeline(host) {}
     mutable size_t setups = 0, runs = 0;
 private:
     // Give the test's deliberately uncertified provider a stable lookup id.
@@ -140,9 +141,17 @@ private:
     // Keep the probe independent of production ordering implementations.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Record setup entry so early rejection can be distinguished from a run failure.
-    void setup_run_impl(const plugin_run_context *) const override { ++setups; }
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(
+        slic3r_api::PluginCall, run_ctx_extrusion_ordering &) const override
+    {
+        ++setups;
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
     // Record run entry without publishing or modifying the printable plan.
-    void run_impl(const plugin_run_context *) const override { ++runs; }
+    void pipeline_run(slic3r_api::PluginCall, run_ctx_extrusion_ordering &, slic3r_api::EmptySession &) const override
+    {
+        ++runs;
+    }
 };
 // Return an owned two-pillar/roof mesh in mm with a genuine unsupported center.
 TriangleMesh bridge_mesh();

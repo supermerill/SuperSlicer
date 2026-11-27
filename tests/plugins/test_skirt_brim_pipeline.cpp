@@ -17,22 +17,21 @@
 
 // Verify that two providers borrow the same Print and run once in priority
 // order. The test owns their observations while the registered probes are active.
-//   test -> slice cube -> run skirt/brim step -> pipeline probe -> legacy probe
+//   test -> slice cube -> run skirt/brim step -> pipeline probe -> observer
 //        -> check phase order, payload and progress completion
 namespace {
 using namespace Slic3r;
 using slic3r_api::EmptySession;
-using slic3r_api::PluginBase;
 using slic3r_api::PluginCall;
 using slic3r_api::PluginPipeline;
 
 constexpr const char *pipeline_id = "test.skirt_brim.pipeline";
-constexpr const char *legacy_id = "test.skirt_brim.legacy";
+constexpr const char *observer_id = "test.skirt_brim.observer";
 
 struct Observed {
     std::vector<int> order;
     print_handle *pipeline_print = nullptr;
-    print_handle *legacy_print = nullptr;
+    print_handle *observer_print = nullptr;
     raw_pipeline_status status = RAW_PIPELINE_CANCELLED;
 };
 
@@ -49,7 +48,7 @@ private:
     slicing_step_t step_impl() const noexcept override { return STEP_SKIRT_BRIM; }
     // Declare no dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
-    // Run after the built-ins but before the legacy probe.
+    // Run after the built-ins but before the observer.
     int32_t priority_impl() const noexcept override { return 1000; }
     // Record setup and allocate an empty session.
     std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_skirt_brim &) const override
@@ -72,40 +71,44 @@ private:
     }
 };
 
-class LegacyProbe final : public PluginBase {
+class Observer final : public PluginPipeline<run_ctx_skirt_brim, EmptySession> {
 public:
     // Bind to the host that registers the probe.
-    explicit LegacyProbe(orchestrator_handle *host) : PluginBase(host) {}
+    explicit Observer(orchestrator_handle *host) : PluginPipeline(host) {}
     Observed *observed = nullptr;
 
 private:
-    // Identify the legacy probe.
-    const char *id_impl() const noexcept override { return legacy_id; }
+    // Identify the observer.
+    const char *id_impl() const noexcept override { return observer_id; }
     // Register for the same step as the pipeline probe.
     slicing_step_t step_impl() const noexcept override { return STEP_SKIRT_BRIM; }
     // Declare no dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Run after pipeline finalization.
     int32_t priority_impl() const noexcept override { return 1001; }
-    // Record the legacy invocation and the Print it borrows.
-    void run_impl(const plugin_run_context *ctx) const override
+    // Open a session without retaining the Print.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_skirt_brim &) const override
+    {
+        return std::make_unique<EmptySession>();
+    }
+    // Record the invocation and the Print it borrows.
+    void pipeline_run(PluginCall, run_ctx_skirt_brim &payload, EmptySession &) const override
     {
         observed->order.push_back(4);
-        if (const run_ctx_skirt_brim *payload = plugin_ctx_as_skirt_brim(ctx))
-            observed->legacy_print = payload->print;
+        observed->observer_print = payload.print;
     }
 };
 }
 
-// Check mixed dispatch, with registration order deliberately opposite to priority order.
-TEST_CASE("Skirt/brim dispatches pipeline and legacy providers in priority order", "[plugins][skirt-brim][skirt-brim-pipeline]")
+// Check dispatch with registration order deliberately opposite to priority order.
+TEST_CASE("Skirt/brim dispatches pipeline providers in priority order", "[plugins][skirt-brim][skirt-brim-pipeline]")
 {
     using namespace Slic3r;
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
-    static LegacyProbe legacy(host.handle());
+    static Observer observer(host.handle());
     static PipelineProbe pipeline(host.handle());
-    static const bool registered = host.register_plugin(legacy.c_instance()) && host.register_plugin(pipeline.c_instance());
+    static const bool registered = host.register_plugin(observer.c_instance()) && host.register_plugin(pipeline.c_instance());
     REQUIRE(registered);
 
     Observed observed;
@@ -114,14 +117,14 @@ TEST_CASE("Skirt/brim dispatches pipeline and legacy providers in priority order
         // Disable the probes before the observations they borrow are destroyed.
         ~Activation()
         {
-            host.set_plugin_active(legacy_id, false);
+            host.set_plugin_active(observer_id, false);
             host.set_plugin_active(pipeline_id, false);
-            legacy.observed = nullptr;
+            observer.observed = nullptr;
             pipeline.observed = nullptr;
         }
     } activation{host};
-    legacy.observed = pipeline.observed = &observed;
-    REQUIRE(host.set_plugin_active(legacy_id, true));
+    observer.observed = pipeline.observed = &observed;
+    REQUIRE(host.set_plugin_active(observer_id, true));
     REQUIRE(host.set_plugin_active(pipeline_id, true));
 
     Model model;
@@ -146,7 +149,7 @@ TEST_CASE("Skirt/brim dispatches pipeline and legacy providers in priority order
     CHECK(observed.order == std::vector<int>{1, 2, 3, 4});
     CHECK(observed.status == RAW_PIPELINE_SUCCESS);
     CHECK(observed.pipeline_print == reinterpret_cast<print_handle *>(&print));
-    CHECK(observed.legacy_print == observed.pipeline_print);
+    CHECK(observed.observer_print == observed.pipeline_print);
     CHECK(saw_progress);
     CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_SKIRT_BRIM));
 }

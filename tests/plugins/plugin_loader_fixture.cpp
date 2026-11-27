@@ -24,8 +24,9 @@
      slic3r_plugin_abi_version
      register_plugin, only after compatibility checks */
 
-#include <stdexcept>
 #include <cstddef>
+#include <cstring>
+#include <stdexcept>
 #include <string>
 
 #ifdef SLIC3R_TEST_PLUGIN_LEGACY_ABI
@@ -268,6 +269,13 @@ extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *host)
         result.exclusive_group_priority = RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY;
         return result;
     }();
+    // Admission needs a complete pipeline table. This provider opens no execution session.
+    static const raw_pipeline_interface pipeline{
+        {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+         SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, nullptr},
+        [](void *, const plugin_call_context *, void *) -> void * { return nullptr; },
+        [](void *, const plugin_call_context *, void *, void *) -> int32_t { return 0; },
+        [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
     static const plugin_vtable table = [] {
         plugin_vtable result{};
         result.struct_size = sizeof(result);
@@ -280,10 +288,9 @@ extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *host)
             return PLUGIN_ERROR_OK;
 #endif
         };
-        result.get_interface = nullptr;
-        result.setup = [](void *, const plugin_run_context *, uint32_t) {};
-        result.setup_run = [](void *, const plugin_run_context *) {};
-        result.run = [](void *, const plugin_run_context *) {};
+        result.get_interface = [](void *, const char *id) -> const raw_interface_header * {
+            return id != nullptr && std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ? &pipeline.header : nullptr;
+        };
         return result;
     }();
     orchestrator_register_plugin(host, plugin_instance{nullptr, &table});

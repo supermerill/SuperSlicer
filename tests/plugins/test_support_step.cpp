@@ -37,12 +37,12 @@ const coord_t probe_height = scale_to_layer_coord(0.1);
 constexpr coord_t probe_delta = 4 * SCALED_LAYER_Z_STEP;
 const object_handle *first_probe_object = nullptr;
 
-class SupportFamilyProbe final : public slic3r_api::PluginBase
+class SupportFamilyProbe final : public slic3r_api::PluginPipeline<pipeline_generate_support_payload, slic3r_api::EmptySession>
 {
 public:
     // Set the provider's stable id and priority for recording callbacks.
     SupportFamilyProbe(orchestrator_handle *orch, const char *id, int32_t priority)
-        : PluginBase(orch), m_id(id), m_priority(priority) {}
+        : PluginPipeline(orch), m_id(id), m_priority(priority) {}
     // Return the stable id used to activate this recording family.
     const char *id() const { return m_id; }
 private:
@@ -54,20 +54,26 @@ private:
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Return the priority recorded by the callback.
     int32_t priority_impl() const noexcept override { return m_priority; }
-    // Record the callback's object under a lock. The alignment test also adds
-    // an empty probe layer at the object's assigned height.
-    void run_impl(const plugin_run_context *context) const override
+    // Open a session without keeping any borrowed object records.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, pipeline_generate_support_payload &) const override
     {
-        const run_ctx_generate_support *payload = plugin_ctx_as_generate_support(context);
-        if (payload == nullptr || payload->print == nullptr || payload->object == nullptr)
-            throw std::runtime_error("Missing support family object payload");
-        if (first_probe_object != nullptr) {
-            const coord_t z = probe_z + (payload->object == first_probe_object ? 0 : probe_delta);
-            if (object_add_auxiliary_layer(payload->object, probe_height, z, z) == nullptr)
-                throw std::runtime_error("Cannot add the legacy probe layer");
-        }
-        const std::lock_guard<std::mutex> lock(call_mutex);
-        calls.push_back({m_priority, payload->object});
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Record each worker's object under a lock and add a close-height auxiliary layer for the alignment test.
+    void pipeline_run(slic3r_api::PluginCall call, pipeline_generate_support_payload &batch, slic3r_api::EmptySession &) const override
+    {
+        call.parallel_for(0, batch.count, [&](slic3r_api::PluginCall, uint32_t index, storage_handle *) {
+            const run_ctx_generate_support &payload = batch.objects[index];
+            if (payload.print == nullptr || payload.object == nullptr)
+                throw std::runtime_error("Missing support family object payload");
+            if (first_probe_object != nullptr) {
+                const coord_t z = probe_z + (payload.object == first_probe_object ? 0 : probe_delta);
+                if (object_add_auxiliary_layer(payload.object, probe_height, z, z) == nullptr)
+                    throw std::runtime_error("Cannot add the early probe layer");
+            }
+            const std::lock_guard<std::mutex> lock(call_mutex);
+            calls.push_back({m_priority, payload.object});
+        });
     }
     const char *m_id;
     int32_t m_priority;
@@ -86,7 +92,7 @@ public:
 private:
     // Expose the stable activation id.
     const char *id_impl() const noexcept override { return k_id; }
-    // Run after the early legacy recorder.
+    // Run after the early recorder.
     int32_t priority_impl() const noexcept override { return 100; }
     // Receive all objects for the support step.
     slicing_step_t step_impl() const noexcept override { return STEP_SUPPORT; }
@@ -109,7 +115,7 @@ private:
             objects[index] = object;
             const layer_handle *layer = object_get_auxiliary_layer(object, 0);
             if (layer == nullptr)
-                throw std::runtime_error("Missing legacy probe layer");
+                throw std::runtime_error("Missing early probe layer");
             before_alignment[index] = reinterpret_cast<const Layer *>(layer)->scaled_print_z();
             if (index == 0 && object_add_auxiliary_layer(object, probe_height, probe_z - probe_delta, probe_z - probe_delta) == nullptr)
                 throw std::runtime_error("Cannot add the pipeline probe layer");
@@ -142,7 +148,7 @@ void register_support_step_test_providers(orchestrator_handle *orchestrator)
 }
 } // namespace Slic3r::Test::Plugins
 
-TEST_CASE("Support completes mixed families before aligning the whole print", "[plugins][support-step]")
+TEST_CASE("Support completes pipeline families before aligning the whole print", "[plugins][support-step]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();

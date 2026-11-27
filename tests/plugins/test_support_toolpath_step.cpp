@@ -83,13 +83,13 @@ std::vector<Record> records_of(const std::vector<Record> &records, const char *i
     return out;
 }
 
-class SupportToolpathProbe final : public slic3r_api::PluginBase
+class SupportToolpathProbe final : public slic3r_api::PluginPipeline<pipeline_support_toolpath_payload, slic3r_api::EmptySession>
 {
 public:
     // Set the provider's id, role group and priority using names that outlive it.
     SupportToolpathProbe(orchestrator_handle *orchestrator, const char *id,
                         const char *group, int32_t priority)
-        : PluginBase(orchestrator), m_id(id), m_group(group), m_priority(priority) {}
+        : PluginPipeline(orchestrator), m_id(id), m_group(group), m_priority(priority) {}
 
     // This provider's plugin id.
     const char *id() const { return m_id; }
@@ -111,11 +111,12 @@ private:
         return std::string_view(m_id) == "test.support_toolpath.alternate" ? 0 : 100;
     }
     // Find sparse support surfaces and record this object's callback.
-    void run_impl(const plugin_run_context *context) const override;
-    // Record the run count and the print's object count that setup() is given.
-    void setup_impl(const plugin_run_context *context, uint32_t run_count) const override;
-    // Record the object index and object that this setup_run() call is given.
-    void setup_run_impl(const plugin_run_context *context) const override;
+    void pipeline_run(slic3r_api::PluginCall, pipeline_support_toolpath_payload &, slic3r_api::EmptySession &) const override;
+    // Record the batch size, total count and selected object records before processing.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+                                                            pipeline_support_toolpath_payload &) const override;
+    // Publish paths for one borrowed object using the worker's scratch storage.
+    void run_object(const run_ctx_support_toolpath &payload, uint32_t object_index, storage_handle *scratch) const;
 
     const char *m_id;
     const char *m_group;
@@ -170,11 +171,18 @@ const std::vector<SupportToolpathProbe *> &probes();
 // Run the dispatcher under its real freeze step; reset that step even if a plugin fails.
 void run_toolpaths(Print &print);
 
-// Add a two-point extrusion for each sparse support surface and record the call; missing payloads or failed publication throw.
-void SupportToolpathProbe::run_impl(const plugin_run_context *context) const
+void SupportToolpathProbe::pipeline_run(slic3r_api::PluginCall call, pipeline_support_toolpath_payload &batch,
+                                        slic3r_api::EmptySession &) const
 {
-    const run_ctx_support_toolpath *payload = plugin_ctx_as_support_toolpath(context);
-    if (payload == nullptr || payload->print == nullptr || payload->object == nullptr)
+    call.parallel_for(0, batch.count, [&](slic3r_api::PluginCall, uint32_t i, storage_handle *scratch) {
+        run_object(batch.objects[i], batch.object_indices[i], scratch);
+    });
+}
+
+void SupportToolpathProbe::run_object(const run_ctx_support_toolpath &record, uint32_t object_index, storage_handle *scratch) const
+{
+    const run_ctx_support_toolpath *payload = &record;
+    if (payload->print == nullptr || payload->object == nullptr)
         throw std::runtime_error("Missing support toolpath object payload");
 
     size_t matched = 0;
@@ -195,7 +203,7 @@ void SupportToolpathProbe::run_impl(const plugin_run_context *context) const
                             (RAW_SURFACE_TYPE_MOD_SUPPORT | RAW_SURFACE_TYPE_DENS_SPARSE))
                             continue;
                         extrusion_entity_handle *root = layer_region_island_get_mutable_extrusion(region, RAW_EXTRUSION_ROLE_SUPPORT);
-                        slic3r_api::StoredExtrusionEntity leaf(context->plugin_storage);
+                        slic3r_api::StoredExtrusionEntity leaf(scratch);
                         const c_point points[] = {{scale_i(1.), scale_i(1.)}, {scale_i(2.), scale_i(1.)}};
                         // Build in scratch storage, then move the content into one
                          // source child. The scratch wrapper then frees the empty temporary.
@@ -208,29 +216,22 @@ void SupportToolpathProbe::run_impl(const plugin_run_context *context) const
             }
         }
     }
-    const plugin_host_context *host_context = static_cast<const plugin_host_context *>(context->host_context);
     const std::lock_guard<std::mutex> lock(call_mutex);
     calls.push_back({m_id, payload->object, matched});
-    run_records.push_back({m_id, host_context->object_idx, payload->object});
+    run_records.push_back({m_id, object_index, payload->object});
 }
 
-// Record the run count and the object count of the host context, which the runner fills before setup().
-void SupportToolpathProbe::setup_impl(const plugin_run_context *context, uint32_t run_count) const
+std::unique_ptr<slic3r_api::EmptySession> SupportToolpathProbe::pipeline_setup(
+    slic3r_api::PluginCall, pipeline_support_toolpath_payload &batch) const
 {
-    const plugin_host_context *host_context = static_cast<const plugin_host_context *>(context->host_context);
     const std::lock_guard<std::mutex> lock(call_mutex);
-    setup_records.push_back({m_id, run_count, host_context->object_count});
-}
-
-// Record the object index of the host context and the object of the payload, as this setup_run() call sees them.
-void SupportToolpathProbe::setup_run_impl(const plugin_run_context *context) const
-{
-    const run_ctx_support_toolpath *payload = plugin_ctx_as_support_toolpath(context);
-    if (payload == nullptr || payload->object == nullptr)
-        throw std::runtime_error("Missing support toolpath object payload");
-    const plugin_host_context *host_context = static_cast<const plugin_host_context *>(context->host_context);
-    const std::lock_guard<std::mutex> lock(call_mutex);
-    setup_run_records.push_back({m_id, host_context->object_idx, payload->object});
+    setup_records.push_back({m_id, batch.count, batch.total_object_count});
+    for (uint32_t i = 0; i < batch.count; ++i) {
+        if (batch.objects[i].object == nullptr)
+            throw std::runtime_error("Missing support toolpath object payload");
+        setup_run_records.push_back({m_id, batch.object_indices[i], batch.objects[i].object});
+    }
+    return std::make_unique<slic3r_api::EmptySession>();
 }
 
 // Create the test providers once and share the same instances across tests.
@@ -331,11 +332,11 @@ std::vector<PatternRecord> pattern_records;
 // When true the pattern probe only runs the failure scenario and fills failure_records.
 bool failure_scenario = false;
 std::vector<FailureRecord> failure_records;
-class SupportPatternProbe final : public slic3r_api::PluginBase
+class SupportPatternProbe final : public slic3r_api::PluginPipeline<pipeline_support_toolpath_payload, slic3r_api::EmptySession>
 {
 public:
     // Create the sparse-role provider that calls INFILL_PATTERN plugins.
-    explicit SupportPatternProbe(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    explicit SupportPatternProbe(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
 
     static constexpr const char *k_id = "test.support_toolpath.patterns";
 
@@ -350,8 +351,15 @@ private:
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Run with the sparse role priority.
     int32_t priority_impl() const noexcept override { return 0; }
-    // Fill the object's support surface with several patterns and record the results.
-    void run_impl(const plugin_run_context *context) const override;
+    // Open an empty session without copying the borrowed records.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, pipeline_support_toolpath_payload &) const override
+    {
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Fill each object's support surface in its worker, then join.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_support_toolpath_payload &, slic3r_api::EmptySession &) const override;
+    // Call the borrowed pattern service callbacks and copy the results for one surface.
+    void run_object(const run_ctx_support_toolpath &record) const;
 };
 
 // The process-lifetime pattern probe shared by registration and activation.
@@ -369,10 +377,18 @@ PatternStats direct_pattern_stats(Print &print, const object_handle *object, con
 // Publish one auxiliary support layer holding a sparse support surface on the object.
 void add_sparse_support_surface(PrintObject &object, PluginStorage &storage, const ExPolygon &area);
 
-void SupportPatternProbe::run_impl(const plugin_run_context *context) const
+void SupportPatternProbe::pipeline_run(slic3r_api::PluginCall call, pipeline_support_toolpath_payload &batch,
+                                       slic3r_api::EmptySession &) const
 {
-    const run_ctx_support_toolpath *payload = plugin_ctx_as_support_toolpath(context);
-    if (payload == nullptr || payload->resolve_pattern_id == nullptr || payload->generate_pattern == nullptr)
+    call.parallel_for(0, batch.count, [&](slic3r_api::PluginCall, uint32_t i, storage_handle *) {
+        run_object(batch.objects[i]);
+    });
+}
+
+void SupportPatternProbe::run_object(const run_ctx_support_toolpath &input) const
+{
+    const run_ctx_support_toolpath *payload = &input;
+    if (payload->resolve_pattern_id == nullptr || payload->generate_pattern == nullptr)
         throw std::runtime_error("Missing support toolpath pattern callbacks");
 
     const SupportSurface support = find_support_surface(payload->object);
@@ -1008,8 +1024,7 @@ TEST_CASE("Support toolpath role selectors are chosen per object", "[plugins][su
     CHECK(calls[5].id == probes()[3]->id());
     CHECK(calls[5].object == second);
 
-    // alternate runs on the second object only: setup() prepares one run and the host reports both objects, and both
-    // per-run phases of alternate see index 1 and the second object.
+    // The alternate sees both objects in the total, but setup and run receive only the second object and its index.
     const char *alternate = probes()[3]->id();
     const std::vector<SetupRecord> alternate_setups = records_of(setup_records, alternate);
     const std::vector<ObjectRecord> alternate_setup_runs = records_of(setup_run_records, alternate);

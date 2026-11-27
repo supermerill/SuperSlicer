@@ -16,10 +16,10 @@ These tests check the host's ordering dispatch and the interfaces published by
 the built-in providers. The probes borrow one print and its plan while active;
 the test owns their observations and deactivates the probes before leaving.
 
-    Mixed dispatch test
-        run_print_step() -> run_step() [borrow the same payload in both lifecycles]
+    Priority test
+        run_print_step() -> run_step() [lend the same plan to both providers]
             pipeline_setup(), pipeline_run(), pipeline_finalize()
-            run_impl() [read the legacy payload after pipeline finalization]
+            Observer::pipeline_run() [read the plan after the first session finalizes]
         Verify priority, payload identity, finalization and completed progress.
     Table test
         Look up each ordering provider and inspect its host-validated table.
@@ -27,17 +27,16 @@ the test owns their observations and deactivates the probes before leaving.
 namespace {
 using namespace Slic3r;
 using slic3r_api::EmptySession;
-using slic3r_api::PluginBase;
 using slic3r_api::PluginCall;
 using slic3r_api::PluginPipeline;
 
 constexpr const char *pipeline_id = "test.ordering.pipeline";
-constexpr const char *legacy_id = "test.ordering.legacy";
+constexpr const char *observer_id = "test.ordering.observer";
 
 struct Observed {
     std::vector<int> order;
     run_ctx_extrusion_ordering pipeline_payload{};
-    run_ctx_extrusion_ordering legacy_payload{};
+    run_ctx_extrusion_ordering observer_payload{};
     raw_pipeline_status outcome = RAW_PIPELINE_CANCELLED;
 };
 
@@ -54,7 +53,7 @@ private:
     slicing_step_t step_impl() const noexcept override { return STEP_ORDERING; }
     // Declare no dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
-    // Run after the built-ins and before the legacy probe.
+    // Run after the built-ins and before the observer.
     int32_t priority_impl() const noexcept override { return 30000; }
     // Record setup and allocate the session.
     std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_ordering &) const override
@@ -77,38 +76,43 @@ private:
     }
 };
 
-class LegacyProbe final : public PluginBase {
+class Observer final : public PluginPipeline<run_ctx_extrusion_ordering, EmptySession> {
 public:
     // Bind to the host that registers the probe.
-    explicit LegacyProbe(orchestrator_handle *host) : PluginBase(host) {}
+    explicit Observer(orchestrator_handle *host) : PluginPipeline(host) {}
     Observed *observed = nullptr;
 
 private:
-    // Identify the legacy probe.
-    const char *id_impl() const noexcept override { return legacy_id; }
+    // Identify the observer.
+    const char *id_impl() const noexcept override { return observer_id; }
     // Register for ordering.
     slicing_step_t step_impl() const noexcept override { return STEP_ORDERING; }
     // Declare no dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Run after pipeline finalization.
     int32_t priority_impl() const noexcept override { return 30001; }
+    // Open a session without retaining the borrowed plan.
+    std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_ordering &) const override
+    {
+        return std::make_unique<EmptySession>();
+    }
     // Record the invocation and the handles it borrows.
-    void run_impl(const plugin_run_context *ctx) const override
+    void pipeline_run(PluginCall, run_ctx_extrusion_ordering &payload, EmptySession &) const override
     {
         observed->order.push_back(4);
-        if (const run_ctx_extrusion_ordering *payload = plugin_ctx_as_extrusion_ordering(ctx))
-            observed->legacy_payload = *payload;
+        observed->observer_payload = payload;
     }
 };
 }
 
-TEST_CASE("Ordering dispatches pipeline and legacy providers in priority order", "[plugins][ordering][ordering-pipeline]")
+// Register in reverse priority order and check that the first session finishes before the observer reads its plan.
+TEST_CASE("Ordering dispatches pipeline providers in priority order", "[plugins][ordering][ordering-pipeline]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
-    static LegacyProbe legacy(host.handle());
+    static Observer observer(host.handle());
     static PipelineProbe pipeline(host.handle());
-    static const bool registered = host.register_plugin(legacy.c_instance()) && host.register_plugin(pipeline.c_instance());
+    static const bool registered = host.register_plugin(observer.c_instance()) && host.register_plugin(pipeline.c_instance());
     REQUIRE(registered);
 
     Observed observed;
@@ -117,14 +121,14 @@ TEST_CASE("Ordering dispatches pipeline and legacy providers in priority order",
         // Disable the probes before the observations they borrow are destroyed.
         ~Activation()
         {
-            host.set_plugin_active(legacy_id, false);
+            host.set_plugin_active(observer_id, false);
             host.set_plugin_active(pipeline_id, false);
-            legacy.observed = nullptr;
+            observer.observed = nullptr;
             pipeline.observed = nullptr;
         }
     } activation{host};
-    legacy.observed = pipeline.observed = &observed;
-    REQUIRE(host.set_plugin_active(legacy_id, true));
+    observer.observed = pipeline.observed = &observed;
+    REQUIRE(host.set_plugin_active(observer_id, true));
     REQUIRE(host.set_plugin_active(pipeline_id, true));
 
     bool saw_progress = false;
@@ -146,8 +150,8 @@ TEST_CASE("Ordering dispatches pipeline and legacy providers in priority order",
     CHECK(observed.outcome == RAW_PIPELINE_SUCCESS);
     CHECK(observed.pipeline_payload.print == reinterpret_cast<const print_handle *>(&print));
     CHECK(observed.pipeline_payload.plan == reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan()));
-    CHECK(observed.legacy_payload.print == observed.pipeline_payload.print);
-    CHECK(observed.legacy_payload.plan == observed.pipeline_payload.plan);
+    CHECK(observed.observer_payload.print == observed.pipeline_payload.print);
+    CHECK(observed.observer_payload.plan == observed.pipeline_payload.plan);
     CHECK(saw_progress);
     CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_ORDERING));
 }
