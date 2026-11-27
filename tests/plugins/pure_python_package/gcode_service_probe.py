@@ -8,10 +8,8 @@ result bytes after the thread exits.
 import weakref
 
 import slic3r_api_generated as raw
-from slic3r_api import PluginBase
-from slic3r_pipeline import Session
-from steps.execution import GCodeContext
-from steps.gcode_firmware import GCodeFirmwarePlugin, GCodeFirmwareView
+from slic3r_pipeline import PluginPipeline, Session
+from steps.gcode_firmware import GCodeFirmwarePlugin
 from steps.gcode_reader import GCodeReaderEvent, GCodeReaderItem, GCodeReaderPlugin, GCodeReaderState
 
 
@@ -250,21 +248,20 @@ class FirmwareProbe(GCodeFirmwarePlugin):
         call.report_warning("Python firmware destroyed")
 
 
-class LegacyFirmwareLoanProbe(PluginBase):
-    """Exercise a live firmware loan from the legacy writer context, which stays unchanged."""
+class FirmwareLoanProbe(PluginPipeline):
+    """Exercise the native writer's firmware loan in a separate typed session."""
 
-    def __init__(self, api):
+    def __init__(self):
         """Observe the native writer without joining its selector."""
-        super().__init__("python.test.legacy_firmware_loan", raw.STEP_GCODE, priority=100001, exclusive_group="")
-        self.api = api
+        super().__init__("python.test.firmware_loan", raw.STEP_GCODE, priority=100001, exclusive_group="")
 
-    def run(self, address):
-        """Borrow the actual firmware table, invoke it and leave ownership with the host."""
-        context = GCodeContext.from_gcode_run_context(self.api, address)
-        assert context is not None
-        firmware = context.gcode_firmware_handle()
-        assert firmware == context.payload.firmware and not hasattr(context, "gcode_firmware")
-        borrowed = GCodeFirmwareView(self.api, firmware)
+    def pipeline_setup(self, execution):
+        """Open a session without claiming the firmware instance."""
+        return Session()
+
+    def pipeline_run(self, execution, session):
+        """Invoke the borrowed firmware, whose lifetime stays with the host."""
+        borrowed = execution.payload.firmware()
         assert borrowed.reader_plugin_id() == READER and not hasattr(borrowed, "close")
         assert borrowed.end_print() == "end print\n"
-        context.report_warning("legacy writer borrowed the installed firmware")
+        execution.call.report_warning("typed writer borrowed the installed firmware")

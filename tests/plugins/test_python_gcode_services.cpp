@@ -443,7 +443,7 @@ TEST_CASE("Native and Python writers export with Python firmware and select its 
     const std::string reader_id = "python.test.gcode_reader";
     const std::string writer_id = "python.test.pipeline.writer";
     const std::string native_writer_id = "gcode.printing_plan_file_writer";
-    const std::string observer_id = "python.test.legacy_firmware_loan";
+    const std::string observer_id = "python.test.firmware_loan";
     struct Restore {
         Orchestrator &host;
         const std::string &firmware;
@@ -467,9 +467,12 @@ TEST_CASE("Native and Python writers export with Python firmware and select its 
     } restore{host, firmware_id, reader_id, writer_id, native_writer_id, observer_id,
         host.is_plugin_active(host.get_plugin(native_writer_id)), host.get_active_plugins_for_step(GCODE_FIRMWARE)};
     bool python_writer = false;
-    SECTION("native writer with legacy firmware observer") {
+    SECTION("native writer with typed firmware observer") {
         REQUIRE(host.set_plugin_active(observer_id, true));
-        REQUIRE(host.get_plugin(observer_id)->has_legacy_lifecycle());
+        const Plugin *observer = host.get_plugin(observer_id);
+        REQUIRE(observer != nullptr);
+        REQUIRE_FALSE(observer->has_legacy_lifecycle());
+        REQUIRE(observer->pipeline_interface() != nullptr);
     }
     SECTION("installed Python writer") {
         python_writer = true;
@@ -512,7 +515,7 @@ TEST_CASE("Native and Python writers export with Python firmware and select its 
             ++destructions;
         if (message.plugin_id == writer_id && message.message == "Python writer published its Reader source")
             ++python_publications;
-        if (message.plugin_id == observer_id && message.message == "legacy writer borrowed the installed firmware")
+        if (message.plugin_id == observer_id && message.message == "typed writer borrowed the installed firmware")
             ++legacy_loans;
     }
     CHECK(readbacks == 1);
@@ -575,7 +578,12 @@ TEST_CASE("Packaged Python thumbnail services expose capability and retain their
     Model model;
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     Test::init_print({make_cube(8., 8., 1.)}, print, model, config);
-    REQUIRE_NOTHROW(print.process());
+    // The public encode entry takes a legacy parent. Obtain it from the
+    // public generic runner without depending on the slicing step's dispatch.
+    const raw_plugin_run_payload client_input{};
+    REQUIRE(orchestrator_execute_plugin(handle, reinterpret_cast<const orchestrator_plugin_handle *>(client),
+                                       reinterpret_cast<const print_handle *>(&print), &client_input, 1) ==
+            RAW_PLUGIN_EXECUTION_SUCCESS);
     const auto client_messages = host.consume_plugin_messages();
     std::vector<std::string> observed;
     for (const auto &message : client_messages) {

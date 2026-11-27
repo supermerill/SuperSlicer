@@ -23,8 +23,11 @@ from steps.perimeter_module import PerimeterModulePlugin
 from steps.post_slicing import PostSlicingBatch
 
 
-class ExternalPackageRootPlugin(PluginBase):
+class ExternalPackageRootPlugin(PluginPipeline):
+    """Provide a typed no-op from this installed package."""
+
     def __init__(self):
+        """Register the stable identity used to confirm package discovery."""
         super().__init__(
             "python.external.package_root",
             STEP_POST_SLICING,
@@ -33,8 +36,9 @@ class ExternalPackageRootPlugin(PluginBase):
             priority=100001,
         )
 
-    def run(self, run_ctx_address):
-        return None
+    def pipeline_setup(self, execution):
+        """Leave the sliced objects unchanged and open no session."""
+        return SKIP
 
 
 class ClearResultPlugin(PluginBase):
@@ -120,28 +124,30 @@ class NoncallableClearPlugin(ClearResultPlugin):
         return PLUGIN_ERROR_OK
 
 
-class FreezeCapabilityPlugin(PluginBase):
+class FreezeCapabilityPlugin(PluginPipeline):
+    """Try an object property edit during the ordering setup phase."""
+
     def __init__(self, api):
+        """Borrow the ordering Print through the loader's API."""
         super().__init__("python.test.freeze.capability", STEP_ORDERING, exclusive_group="")
         self.api = api
 
-    def setup_run(self, run_ctx_address):
-        context = run_context(run_ctx_address)
-        # The native caller keeps this counter buffer alive throughout execute, including run().
-        self.counter = ctypes.cast(context.data, ctypes.POINTER(ctypes.c_uint32))
-        properties = self.api.print(context.print).object(0).mutable_properties()
+    def pipeline_setup(self, execution):
+        """Set a property when writable; when the native freeze refuses, add no second error."""
+        properties = self.api.print(execution.payload.print).object(0).mutable_properties()
         try:
-            properties.get_or_add(LayerSupportProperty)
+            properties.get_or_add(LayerSupportProperty).interface_id = 71
         except RuntimeError:
             if properties.valid():
                 raise
-            self.counter[1] += 1
+        return Session()
 
-    def run(self, run_ctx_address):
-        self.counter[0] += 1
+    def pipeline_run(self, execution, session):
+        """Emit a diagnostic so the caller can observe entry into run."""
+        execution.call.report_warning("python freeze witness entered run")
 
 
-class RegistrationLifetimeProbe(PluginBase):
+class RegistrationLifetimeProbe(PluginPipeline):
     """Expose initialization and execution counts while remaining disabled at registration."""
 
     def __init__(self):
@@ -153,15 +159,16 @@ class RegistrationLifetimeProbe(PluginBase):
         """Count initialization without retaining or changing application storage."""
         self.initializations += 1
 
-    def run(self, run_ctx_address):
-        """Write initialization and execution counts into the caller's two-uint32 array without retaining its address."""
-        context = run_context(run_ctx_address)
-        counts = ctypes.cast(context.data, ctypes.POINTER(ctypes.c_uint32))
-        counts[0] = self.initializations
-        counts[1] += 1
+    def pipeline_setup(self, execution):
+        """Open an empty session without retaining the call or payload."""
+        return Session()
+
+    def pipeline_run(self, execution, session):
+        """Report how often the retained Python object has initialized."""
+        execution.call.report_warning(f"registration initializations: {self.initializations}")
 
 
-class InitializationFailureProbe(PluginBase):
+class InitializationFailureProbe(PluginPipeline):
     """Provide a disabled plugin whose initializer raises an error with a known explanation."""
 
     def __init__(self):
@@ -173,7 +180,7 @@ class InitializationFailureProbe(PluginBase):
         raise RuntimeError("Python initializer deliberate failure")
 
 
-class MetadataProbe(PluginBase):
+class MetadataProbe(PluginPipeline):
     """Expose plugin-description cases without a selection group or enabled execution."""
 
     def __init__(self, case):
@@ -344,7 +351,7 @@ def register_plugin(api):
     from raw_steps_probe import make_raw_providers
     from seam_probe import OrderingSeamProbe, SeamProbe
     from bridge_probe import BridgeClientProbe, BridgeProbe
-    from gcode_service_probe import FirmwareProbe, LegacyFirmwareLoanProbe, ReaderProbe
+    from gcode_service_probe import FirmwareLoanProbe, FirmwareProbe, ReaderProbe
     from thumbnail_probe import ImageThumbnailProbe, TextThumbnailProbe, ThumbnailClientProbe
     from wipe_probe import WipeProbe
     from last_steps_probe import WipeManagerProbe, WriterProbe
@@ -366,6 +373,6 @@ def register_plugin(api):
             StatelessModuleProbe(), *make_providers(api), InfillGeneratorProbe(), InfillGeneratorProbe(True),
             LayerEditProbe(False), LayerEditProbe(True),
             *make_view_providers(), *make_raw_providers(api), SeamProbe(api), OrderingSeamProbe(),
-            BridgeProbe(api), BridgeClientProbe(api), FirmwareProbe(api), ReaderProbe(), LegacyFirmwareLoanProbe(api),
+            BridgeProbe(api), BridgeClientProbe(api), FirmwareProbe(api), ReaderProbe(), FirmwareLoanProbe(),
             ImageThumbnailProbe(api), TextThumbnailProbe(api), ThumbnailClientProbe(api), WipeProbe(),
             WriterProbe(), WipeManagerProbe(), WipeManagerProbe(refuse=True)]

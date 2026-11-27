@@ -1,7 +1,8 @@
 """Exercise thumbnail capability and encode through the installed loader.
 
-The text and image providers expose different tables. A legacy consumer
-uses its real run context for one encode and checks the copied results.
+The text and image providers expose different tables. A consumer invoked
+through the public generic runner uses its run context for one encode and
+checks the copied results.
 """
 
 import ctypes
@@ -75,11 +76,11 @@ class ImageThumbnailProbe(TextThumbnailProbe):
 
 
 class ThumbnailClientProbe(PluginBase):
-    """Drive the dedicated client from a real legacy step context."""
+    """Drive the encode entry point with a parent borrowed from the generic runner."""
 
     def __init__(self, api):
-        """Register a post-slicing probe outside every exclusive group."""
-        super().__init__("python.test.thumbnail.client", raw.STEP_POST_SLICING, exclusive_group="")
+        """Register a probe outside every exclusive group for the standalone job runner."""
+        super().__init__("python.test.thumbnail.client", raw.STEP_CHECK_CONFLICT, exclusive_group="")
         self.api = api
 
     def run(self, address):

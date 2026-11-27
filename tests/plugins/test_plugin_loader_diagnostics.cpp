@@ -29,6 +29,7 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Plugins/PluginLoader.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Utils.hpp"
@@ -210,7 +211,7 @@ TEST_CASE("Shared contracts resolve across native package activation", "[plugins
 
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
 // Enable a Python object only after both C queries confirm registration without activation, then initialize and execute it.
-// The loader owns the retained object. The test restores previous activation after checking its counters.
+// The loader owns the retained object. Check its initialization count and one typed run.
 TEST_CASE("Python providers registered while inactive survive later activation and initialization",
           "[plugins][python][loader][initialization]")
 {
@@ -237,12 +238,16 @@ TEST_CASE("Python providers registered while inactive survive later activation a
     REQUIRE(host.is_plugin_active(plugin));
     CHECK(orchestrator_find_plugin(handle, id) == reinterpret_cast<const orchestrator_plugin_handle *>(plugin));
     host.reset_plugin_cancel();
-    uint32_t counts[2] = {0, 0};
-    raw_plugin_run_payload payload = {counts};
+    host.consume_plugin_messages();
     Slic3r::Print print;
-    CHECK(host.execute_plugin(*plugin, &print, &payload, 1, true) == RAW_PLUGIN_EXECUTION_SUCCESS);
-    CHECK(counts[0] == 1);
-    CHECK(counts[1] == 1);
+    pipeline_post_slicing_payload payload{};
+    const uint64_t runs = plugin->get_run_count();
+    REQUIRE_NOTHROW(Slic3r::Test::Plugins::run_pipeline_plugin(host, print, STEP_POST_SLICING, *plugin, &payload));
+    CHECK(plugin->get_run_count() == runs + 1);
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().plugin_id == id);
+    CHECK(messages.front().message == "registration initializations: 1");
 }
 
 // Initialize only the Python plugin that raises and require one application-owned explanation with the plugin disabled.

@@ -7,6 +7,7 @@
 
 #include "libslic3r/Api/plugin/c/slic3r_data_tree.h"
 #include "libslic3r/Api/plugin/c/slic3r_bridge.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
@@ -41,6 +42,62 @@
 #include <thread>
 #include <boost/filesystem.hpp>
 #include <boost/nowide/fstream.hpp>
+
+#if defined(SLIC3R_TEST_PYTHON_PLUGINS) && defined(SLIC3R_TEST_STRICT_FREEZE)
+// The loaded Python provider attempts the same edit during ordering and while the Print is idle.
+// The freeze must stop the first call in setup without creating a property or invoking run.
+TEST_CASE("Python strict freeze refuses a native capability and stops before run",
+          "[plugins][python][properties][freeze][strict-freeze][native-python-freeze]")
+{
+    using namespace Slic3r;
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin("python.test.freeze.capability");
+    REQUIRE(plugin != nullptr);
+    REQUIRE_FALSE(host.is_plugin_active(plugin));
+    const ScopeGuard cleanup([&] {
+        host.set_plugin_active(plugin, false);
+        host.reset_plugin_cancel();
+        host.consume_plugin_messages();
+    });
+    Test::PerimeterPluginTests::PreparedPerimeterPrint prepared;
+    Test::PerimeterPluginTests::prepare_cube_print(prepared, Test::PerimeterPluginTests::perimeter_config({}));
+    REQUIRE(host.set_plugin_active(plugin, true));
+    REQUIRE(plugin->pipeline_interface() != nullptr);
+    host.reset_plugin_cancel();
+    host.consume_plugin_messages();
+    Print &print = prepared.print;
+    run_ctx_extrusion_ordering payload{reinterpret_cast<const print_handle *>(&print),
+                                      reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan())};
+    const slic3r_api::Object object(reinterpret_cast<const object_handle *>(&print.object(0)));
+    const uint64_t runs_before = plugin->get_run_count();
+    REQUIRE(object.properties().get(slic3r_api::LayerSupportProperty::key) == nullptr);
+    print.set_running_step(STEP_ORDERING);
+    CHECK_THROWS_WITH(Test::Plugins::run_pipeline_plugin(host, print, STEP_ORDERING, *plugin, &payload),
+                      Catch::Contains("during setup"));
+    CHECK(plugin->get_run_count() == runs_before);
+    CHECK(object.properties().get(slic3r_api::LayerSupportProperty::key) == nullptr);
+    const auto messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().plugin_id == "<unknown>");
+    CHECK(messages.front().step == STEP_ORDERING);
+    CHECK(messages.front().diagnostic_id >= PLUGIN_ERROR_FIRST_DYNAMIC);
+    CHECK(messages.front().message.find("object_get_properties_mutable") != std::string::npos);
+
+    print.set_running_step(STEP_NONE);
+    REQUIRE_NOTHROW(Test::Plugins::run_pipeline_plugin(host, print, STEP_ORDERING, *plugin, &payload));
+    CHECK(plugin->get_run_count() == runs_before + 1);
+    const auto *property = object.properties().get(slic3r_api::LayerSupportProperty::key);
+    REQUIRE(property != nullptr);
+    CHECK(property->interface_id == 71);
+    const auto at_rest = host.consume_plugin_messages();
+    REQUIRE(at_rest.size() == 1);
+    CHECK(at_rest.front().plugin_id == plugin->get_id());
+    CHECK(at_rest.front().level == Orchestrator::PluginMessageLevel::Warning);
+    CHECK(at_rest.front().message == "python freeze witness entered run");
+    CHECK_FALSE(host.is_plugin_cancelled());
+}
+#endif
 
 // Version checks reject equal-sized incompatible payloads before storage is read.
 TEST_CASE("Property registry checks versions independently of payload layout", "[plugins][properties][contracts]")
