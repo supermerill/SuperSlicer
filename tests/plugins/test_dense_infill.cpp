@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <initializer_list>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -219,9 +220,9 @@ void collect_infill_recipes(const ExtrusionEntity &entity, std::vector<const Ext
             collect_infill_recipes(entity.child(child_idx), out);
 }
 
-// Test pieces, sliced as one object: a base with a taller part standing on it. The solid surface left at the top of
-// the base is what the dense infill supports. With two top solid layers of 0.2 mm, the dense layer is the third
-// layer below that surface.
+// Test pieces, sliced as one object: a base with a taller part standing on it, or a box with pits. The solid surface
+// left at the top of the lower part, or at the bottom of each pit, is what the dense infill supports. With two top
+// solid layers of 0.2 mm, the dense layer is the third layer below that surface.
 struct PieceVolume
 {
     TriangleMesh mesh;
@@ -249,6 +250,29 @@ std::vector<PieceVolume> corner_piece()
     TriangleMesh top = make_cube(5., 5., k_top_height);
     top.translate(15.f, 15.f, 0.f);
     return {{square_base_mesh()}, {std::move(top)}};
+}
+
+// A box with two square pits near one of its sides. Each pit floor is a separate solid surface to support; their dense
+// patches meet, so one of them is printed after the other and rests on it.
+constexpr double k_pits_box_side = 22.5;
+constexpr double k_pits_box_height = 4.4;
+constexpr double k_pit_side = 2.9;
+constexpr double k_pit_floor_z = 2.16;
+// Print Z of the dense layer under the pit floors, whose top layer ends at 2.2 mm.
+constexpr double k_pits_dense_layer_z = 1.8;
+
+TriangleMesh pit_mesh(double min_x, double min_y)
+{
+    TriangleMesh mesh = make_cube(k_pit_side, k_pit_side, k_pits_box_height);
+    mesh.translate(float(min_x), float(min_y), float(k_pit_floor_z));
+    return mesh;
+}
+
+std::vector<PieceVolume> pits_piece()
+{
+    return {{make_cube(k_pits_box_side, k_pits_box_side, k_pits_box_height)},
+            {pit_mesh(2.0, 16.8), ModelVolumeType::NEGATIVE_VOLUME},
+            {pit_mesh(2.6, 2.0), ModelVolumeType::NEGATIVE_VOLUME}};
 }
 
 // Settings of the test pieces: two perimeters and two top solid layers, as in the reference projects.
@@ -851,6 +875,75 @@ TEST_CASE("Dense infill autoenlarged keeps the smaller of the fitted and the enl
     const double autoenlarged = dense_area("autoenlarged");
     CHECK(enlarged > automatic);
     CHECK(autoenlarged <= std::min(automatic, enlarged) + area_tolerance());
+}
+
+TEST_CASE("Dense infill prints the patch that rests on another one after it",
+          "[plugins][dense-infill][plugin-e2e]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+
+    PreparedPerimeterPrint prepared;
+    process_piece(prepared, pits_piece(), dense_piece_config("automatic"));
+    std::string error;
+    const bool valid_surfaces = Steps::StepSurfaceGeneration::validate_post(prepared.print, &error);
+    INFO(error);
+    CHECK(valid_surfaces);
+
+    const PrintObject &object = prepared.print.object(0);
+    const DenseLayer layer = dense_layer(object, k_pits_dense_layer_z);
+    require_supported(layer);
+
+    // Each patch after the first rests on a patch of the previous priority.
+    REQUIRE(layer.patches.size() >= 2);
+    uint16_t max_priority = 0;
+    for (const DensePatch &patch : layer.patches)
+        max_priority = std::max(max_priority, patch.priority);
+    CHECK(max_priority >= 2);
+    for (const DensePatch &patch : layer.patches) {
+        if (patch.priority <= 1)
+            continue;
+        CAPTURE(patch.priority);
+        const ExPolygons grown = offset_ex(patch.area, float(scale_d(0.01)));
+        bool rests_on_previous = false;
+        for (const DensePatch &support : layer.patches)
+            if (support.priority + 1 == patch.priority && !intersection_ex(grown, ExPolygons{support.area}).empty())
+                rests_on_previous = true;
+        CHECK(rests_on_previous);
+    }
+
+    // In the island, the dense infill is printed first, by priority, then the sparse infill. They share one internal
+    // infill tree, whose order is the printing order.
+    std::map<uint64_t, uint16_t> priority_by_surface;
+    for (const DensePatch &patch : layer.patches)
+        priority_by_surface.emplace(patch.surface_id, patch.priority);
+    const Layer &printed_layer = object.layer(layer_index_at_print_z(object, k_pits_dense_layer_z));
+    REQUIRE(printed_layer.islands().size() == 1);
+    std::vector<uint16_t> dense_printed;
+    size_t sparse_printed = 0;
+    size_t sparse_before_dense = 0;
+    size_t infill_trees = 0;
+    for (const LayerRegionIsland &region_island : printed_layer.islands().front().regions_islands()) {
+        if (!region_island.has_extrusion(ExtrusionRole::InternalInfill))
+            continue;
+        ++infill_trees;
+        std::vector<const ExtrusionPropertyInfill *> recipes;
+        collect_infill_recipes(region_island.extrusion(ExtrusionRole::InternalInfill), recipes);
+        for (const ExtrusionPropertyInfill *recipe : recipes) {
+            if (const auto found = priority_by_surface.find(recipe->source_surface_id);
+                found != priority_by_surface.end()) {
+                dense_printed.push_back(found->second);
+                sparse_before_dense += sparse_printed;
+            } else if (recipe->surface_type == uint16_t(stPosInternal | stDensSparse)) {
+                ++sparse_printed;
+            }
+        }
+    }
+    CHECK(infill_trees == 1);
+    REQUIRE_FALSE(dense_printed.empty());
+    CHECK(std::is_sorted(dense_printed.begin(), dense_printed.end()));
+    CHECK(dense_printed.back() >= 2);
+    CHECK(sparse_printed > 0);
+    CHECK(sparse_before_dense == 0);
 }
 
 TEST_CASE("Dense infill surface marker is a no-op when disabled or too dense already",
