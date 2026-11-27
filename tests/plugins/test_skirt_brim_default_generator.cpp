@@ -20,6 +20,7 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/internal/LayerAccess.hpp"
 #include "libslic3r/Api/internal/PrintAccess.hpp"
 #include "libslic3r/Api/internal/ExtrusionPropertyAccess.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
@@ -115,6 +116,12 @@ centers can lie inside a hole while bead width overlaps its edge.
         |-- check_published_brim_layer() checks geometry and first-layer height/position
         |-- brim_layer_paths() copies centerlines without compatibility-cache reads
         `-- check_brim_instances() checks source handles, ownership and placement
+
+    Skirt accessor test case
+    |-- prepare_brim_copies() and run_prepared_print_until_skirt_brim() publish real skirts
+    |-- copy_skirt_layer() clones a published skirt layer at a chosen print Z
+    |   `-- LayerAccess::set_islands() rebuilds islands for the copied layer
+    `-- Print::skirt() or PrintObject::skirt() returns the lowest-Z paths in layer order
 
     The five brim publication scenarios add their own checks:
     |-- complete-object origin pattern
@@ -2572,6 +2579,73 @@ TEST_CASE("Default skirt generator can publish object-owned skirt", "[plugins][s
     REQUIRE(prepared.print.objects().size() == 1);
     CHECK_FALSE(prepared.print.objects().front().skirt().empty());
     CHECK(hull_area_mm2(prepared.print) > first_layer_slice_area_mm2(prepared.print));
+}
+
+// Verify that Print::skirt() and PrintObject::skirt() return only the normal
+// skirt paths at the lowest print Z in layer-list order, excluding higher layers.
+TEST_CASE("Skirt accessors keep only the lowest normal skirt layers", "[plugins][skirt-brim]")
+{
+    for (const bool per_object : {false, true}) {
+        CAPTURE(per_object);
+        const DynamicPrintConfig config = skirt_test_config(1, 0, per_object);
+        PreparedBrimPrint prepared;
+        prepare_brim_copies(prepared, config, 60.);
+        run_prepared_print_until_skirt_brim(prepared, false);
+        PrintObject &owner = per_object ? prepared.print.object(0) : prepared.print.mutable_auxiliary_object();
+
+        REQUIRE(owner.auxiliary_layers().size() == 1);
+        Layer &source = owner.auxiliary_layers().front();
+        REQUIRE(LayerAdhesionProperty::layer_is_normal_skirt(source));
+        const size_t source_path_count = brim_layer_paths(source).size();
+        REQUIRE(source_path_count > 0);
+
+        // Create a layer at print_z with owned copies of the source perimeters, shifted by shift.
+        // Leave the source layer unchanged.
+        const auto copy_skirt_layer = [&owner, &source](coord_t print_z, const Point &shift) -> Layer & {
+            Layer &copy = owner.add_auxiliary_layer(source.id(), source.scaled_height(), print_z);
+            copy.get_or_add_property<LayerAdhesionProperty>() = *source.get_property<LayerAdhesionProperty>();
+            ApiInternal::LayerAccess::set_islands(copy, ExPolygons(source.lslices()));
+            REQUIRE(copy.islands().size() == source.islands().size());
+            for (size_t index = 0; index < source.islands().size(); ++index)
+                for (const LayerRegionIsland &region : source.island(index).regions_islands())
+                    if (region.has_extrusion(LayerRegionIsland::PERIMETERS)) {
+                        ExtrusionEntity &root = copy.island(index).add_region_island({}, 0)
+                            .mutable_extrusion(LayerRegionIsland::PERIMETERS);
+                        root = region.extrusion(LayerRegionIsland::PERIMETERS);
+                        root.translate(shift);
+                    }
+            return copy;
+        };
+
+        // Create two skirts at the same height, one per object instance, instead of one shared skirt.
+        if (per_object) {
+            source.get_or_add_property<LayerInstanceProperty>().object_instance_idx = 0;
+            copy_skirt_layer(source.scaled_print_z(), Point(scale_i(1.), 0))
+                .get_or_add_property<LayerInstanceProperty>().object_instance_idx = 1;
+        }
+        ArcPolylines expected;
+        for (const Layer &layer : owner.auxiliary_layers())
+            for (const LayerSliceIsland &island : layer.islands())
+                for (const LayerRegionIsland &region : island.regions_islands())
+                    if (region.has_extrusion(LayerRegionIsland::PERIMETERS))
+                        region.extrusion(LayerRegionIsland::PERIMETERS).collect_polylines(expected);
+        REQUIRE(expected.size() == source_path_count * (per_object ? 2 : 1));
+        const size_t expected_children = (per_object ? owner.skirt() : prepared.print.skirt()).child_count();
+
+        // The higher skirt must not appear in the accessor output, even when it comes first.
+        Layer &higher = copy_skirt_layer(source.scaled_print_z() + source.scaled_height(), Point(0, scale_i(1.)));
+        if (per_object)
+            higher.get_or_add_property<LayerInstanceProperty>().object_instance_idx = 0;
+        LayerUPtrs &layers = owner.mutable_auxiliary_layers();
+        std::rotate(layers.begin(), layers.end() - 1, layers.end());
+
+        const ExtrusionEntityCollection &after = per_object ? owner.skirt() : prepared.print.skirt();
+        CHECK(after.child_count() == expected_children);
+        const ArcPolylines actual = after.as_polylines();
+        CHECK(actual.size() == expected.size());
+        for (size_t index = 0; index < std::min(actual.size(), expected.size()); ++index)
+            check_winding_geometry(actual[index], expected[index]);
+    }
 }
 
 TEST_CASE("Default skirt generator publishes skirt-brim as first-layer-only skirt", "[plugins][skirt-brim]")

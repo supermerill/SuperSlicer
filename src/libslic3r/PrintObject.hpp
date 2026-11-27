@@ -182,6 +182,10 @@ public:
     /// skirts if done per copy and not per platter
     [[deprecated("brim/skirt are stored in auxiliary layers; this accessor materializes a compatibility cache.")]]
     const std::optional<ExtrusionEntityCollection>& skirt_first_layer() const;
+    // Rebuild the owned compatibility cache on every call from this object's normal
+    // skirt layers at the lowest print Z, excluding the first-layer-only skirt.
+    // Paths are copied in source order, in object-local coordinates, or empty if none exist.
+    // Each call clears the cache and invalidates references into its contents from earlier calls.
     [[deprecated("brim/skirt are stored in auxiliary layers; this accessor materializes a compatibility cache.")]]
     const ExtrusionEntityCollection& skirt() const;
     [[deprecated("brim/skirt are stored in auxiliary layers; this accessor materializes a compatibility cache.")]]

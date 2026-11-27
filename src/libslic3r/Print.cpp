@@ -55,6 +55,10 @@ that cannot be reversed under the generation contract.
 
 Representative direct calls (branches are not a timeline):
 
+    Print::skirt()
+        `-- collect_lowest_auxiliary_layer_extrusions(): rebuild the owned cache
+            from global layers of the normal skirt at the lowest print Z
+
     Print::process()
         |-- slice()
         |-- this->sort_object_instances_by_model_order()
@@ -957,7 +961,7 @@ const ExtrusionEntityCollection &Print::skirt() const
     m_legacy_skirt_cache.clear();
     const PrintObject *auxiliary_object = this->auxiliary_object();
     if (auxiliary_object != nullptr)
-        collect_auxiliary_layer_extrusions(*auxiliary_object, layer_is_normal_skirt_adhesion, m_legacy_skirt_cache);
+        collect_lowest_auxiliary_layer_extrusions(*auxiliary_object, layer_is_normal_skirt_adhesion, m_legacy_skirt_cache);
     return m_legacy_skirt_cache;
 }
 

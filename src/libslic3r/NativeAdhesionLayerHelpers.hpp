@@ -40,7 +40,8 @@ instance; global auxiliary-object layers are already in plateau coordinates.
 
 The helpers classify, traverse and place adhesion geometry:
 - test an auxiliary layer with a small predicate;
-- append owned copies of matched extrusion content to a destination tree;
+- append owned copies of extrusion roots from all matched layers, or only
+  the matched layers at the lowest print Z;
 - remove matched auxiliary layers;
 - visit matched extrusion roots for post-processing;
 - project the physical layer slice points used by first-layer hull rebuilding.
@@ -101,6 +102,20 @@ template<class MatchesLayer>
 void collect_auxiliary_layer_extrusions(const PrintObject &object,
                                         MatchesLayer matches_layer,
                                         ExtrusionEntity &dst);
+
+/*
+Append owned copies of perimeter-bucket extrusion roots from the matched
+auxiliary layers at the lowest print Z among matches.
+Layers are visited in source order, even when unsorted.
+If no layer matches, dst is unchanged. Source layers are not modified.
+The predicate must only inspect the layer and must not retain references to it.
+It may be called twice per layer.
+If an allocation fails, the exception propagates and earlier appends stay in dst.
+*/
+template<class MatchesLayer>
+void collect_lowest_auxiliary_layer_extrusions(const PrintObject &object,
+                                               MatchesLayer matches_layer,
+                                               ExtrusionEntity &dst);
 
 /*
 Remove every auxiliary layer matched by matches_layer. The predicate can be a
@@ -192,6 +207,25 @@ void collect_auxiliary_layer_extrusions(const PrintObject &object,
 {
     for (const Layer &layer : object.auxiliary_layers())
         if (matches_layer(layer))
+            append_auxiliary_layer_extrusions(layer, dst);
+}
+
+template<class MatchesLayer>
+void collect_lowest_auxiliary_layer_extrusions(const PrintObject &object,
+                                               MatchesLayer matches_layer,
+                                               ExtrusionEntity &dst)
+{
+    bool found = false;
+    coord_t lowest_z = 0;
+    for (const Layer &layer : object.auxiliary_layers())
+        if (matches_layer(layer) && (!found || layer.scaled_print_z() < lowest_z)) {
+            found = true;
+            lowest_z = layer.scaled_print_z();
+        }
+    if (!found)
+        return;
+    for (const Layer &layer : object.auxiliary_layers())
+        if (layer.scaled_print_z() == lowest_z && matches_layer(layer))
             append_auxiliary_layer_extrusions(layer, dst);
 }
 

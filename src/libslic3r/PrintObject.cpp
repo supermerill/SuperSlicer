@@ -59,6 +59,10 @@ slices. Ordering adds each copy's shift to compare its actual edges on the plate
 
 Representative direct calls (branches are not a timeline):
 
+    PrintObject::skirt()
+        `-- collect_lowest_auxiliary_layer_extrusions(): rebuild the owned cache
+            from this object's normal skirt layers at their lowest print Z
+
     PrintObject::update_slicing_parameters()
         |-- SlicingParameters::create_from_config()
         |-- default_region_config()
@@ -184,7 +188,7 @@ ExtrusionEntityCollection PrintObject::brim_in_plateau_coordinates() const
 const ExtrusionEntityCollection &PrintObject::skirt() const
 {
     m_legacy_skirt_cache.clear();
-    collect_auxiliary_layer_extrusions(*this, layer_is_normal_skirt_adhesion, m_legacy_skirt_cache);
+    collect_lowest_auxiliary_layer_extrusions(*this, layer_is_normal_skirt_adhesion, m_legacy_skirt_cache);
     return m_legacy_skirt_cache;
 }
 
