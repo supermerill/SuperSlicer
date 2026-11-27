@@ -943,9 +943,10 @@ void publish_dense_children_by_priority(const run_ctx_post_infill_generation &ct
     destination_root.disable_sort();
 
     // Each priority bucket is a forced sequence. The destination root may sort
-    // unrelated normal infill before this plugin runs, but once dense buckets
-    // are appended their internal order must stay exactly as the surface pass
-    // computed it: lower priority first, then higher priority.
+    // unrelated normal infill before this plugin runs, but the dense buckets are
+    // inserted before it, in the order the surface pass computed: lower priority
+    // first, then higher priority, then the island's other internal infill.
+    uint32_t insert_idx = 0;
     for (const auto &[priority, dense_children] : work.dense_children_by_priority) {
         call.throw_if_cancelled();
         (void)priority;
@@ -956,7 +957,7 @@ void publish_dense_children_by_priority(const run_ctx_post_infill_generation &ct
         }
         group.disable_sort();
         group.disable_reverse();
-        destination_root.append_child_move(group.mutable_view());
+        destination_root.insert_child_move(insert_idx++, group.mutable_view());
     }
 }
 
@@ -1120,7 +1121,7 @@ const char *DenseInfillPostInfillOrder::id_impl() const noexcept { return k_post
 const char *DenseInfillPostInfillOrder::name_impl() const noexcept { return "Dense infill print order"; }
 const char *DenseInfillPostInfillOrder::description_impl() const noexcept
 {
-    return "Groups generated dense infill by priority after normal infill generation.";
+    return "Prints the generated dense infill by priority, before the other internal infill of its island.";
 }
 slicing_step_t DenseInfillPostInfillOrder::step_impl() const noexcept { return STEP_POST_INFILL; }
 const char *const *DenseInfillPostInfillOrder::dependencies_impl() const noexcept { return k_order_dependencies; }

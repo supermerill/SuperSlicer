@@ -963,7 +963,7 @@ TEST_CASE("Dense infill post-process prints dense surface buckets in priority or
     // root and carries the id of the Surface that produced it. The dense
     // post-process must remove the marked dense subtrees from their original
     // roots, merge them into one destination root through the step callback,
-    // and append non-sortable priority groups after normal infill.
+    // and insert non-sortable priority groups before normal infill.
     PreparedPerimeterPrint prepared;
     prepare_cube_print(prepared, dense_infill_config({}));
 
@@ -1026,13 +1026,11 @@ TEST_CASE("Dense infill post-process prints dense surface buckets in priority or
     REQUIRE(rebuilt_root.child_count() == 3);
     CHECK_FALSE(rebuilt_root.can_sort());
 
-    // Normal infill is not part of the dense ordering contract, so it stays as
-    // an ordinary child before the dense groups. The dense groups themselves
-    // are non-sortable collections: one for priority 2, then one for priority 4.
-    CHECK(required_infill_surface_id(rebuilt_root.child(0)) == normal_surface_id);
-
+    // The dense groups are printed first, as non-sortable collections: one for
+    // priority 2, then one for priority 4. Normal infill follows them as an
+    // ordinary child.
     const ExtrusionEntity &low_priority_group =
-        required_group_child(rebuilt_root.child(1));
+        required_group_child(rebuilt_root.child(0));
     REQUIRE(low_priority_group.child_count() == 2);
     CHECK_FALSE(low_priority_group.can_sort());
     CHECK_FALSE(low_priority_group.can_reverse());
@@ -1040,11 +1038,13 @@ TEST_CASE("Dense infill post-process prints dense surface buckets in priority or
     CHECK(required_infill_surface_id(low_priority_group.child(1)) == low_priority_second_id);
 
     const ExtrusionEntity &high_priority_group =
-        required_group_child(rebuilt_root.child(2));
+        required_group_child(rebuilt_root.child(1));
     REQUIRE(high_priority_group.child_count() == 1);
     CHECK_FALSE(high_priority_group.can_sort());
     CHECK_FALSE(high_priority_group.can_reverse());
     CHECK(required_infill_surface_id(high_priority_group.child(0)) == high_priority_id);
+
+    CHECK(required_infill_surface_id(rebuilt_root.child(2)) == normal_surface_id);
 
     // The high-priority dense child started in another LayerRegionIsland. After
     // the callback-based merge, its source bucket no longer owns infill
