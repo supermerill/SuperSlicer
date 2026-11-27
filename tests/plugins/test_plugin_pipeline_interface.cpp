@@ -29,6 +29,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_extrusion_edit.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
@@ -196,6 +197,42 @@ const plugin_vtable probe_vtable {
     {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
     descriptor, initialize, get_interface, nullptr, nullptr, nullptr, nullptr
 };
+
+// A valid typed generator may supply legacy callbacks, but generic execution must not call them.
+TEST_CASE("Generic execution refuses hybrid island generators", "[plugins][pipeline-v2][abi]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    const bool perimeter = GENERATE(true, false);
+    static LegacyProbe perimeter_probe("test.perimeter.hybrid.generic");
+    static LegacyProbe infill_probe("test.infill.hybrid.generic");
+    LegacyProbe &probe = perimeter ? perimeter_probe : infill_probe;
+    probe.data.step = perimeter ? STEP_PERIMETER : STEP_INFILL;
+    const char *id = probe.data.id;
+    const std::vector<PluginApiRequirement> abi{
+        {perimeter ? "steps/slic3r_step_perimeter.h" : "steps/slic3r_step_infill.h",
+         perimeter ? slic3r_major_minor_version{SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR, SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR}
+                   : slic3r_major_minor_version{SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR, SLIC3R_PLUGIN_API_STEP_INFILL_MINOR}}};
+    if (host.get_plugin(id) == nullptr) {
+        const auto registration = host.plugin_registration_scope({}, false, &abi);
+        plugin_vtable hybrid = legacy_table;
+        hybrid.get_interface = legacy_interface;
+        REQUIRE(host.register_plugin({&probe, &hybrid}));
+    }
+    const ScopeGuard deactivate([&] { host.set_plugin_active(id, false); });
+    REQUIRE(host.set_plugin_active(id, true));
+    const Plugin *plugin = host.get_plugin(id);
+    REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->has_legacy_lifecycle());
+    REQUIRE(plugin->pipeline_interface() == &probe.pipeline);
+    const orchestrator_plugin_handle *handle = orchestrator_find_plugin(host.handle(), id);
+    REQUIRE(handle != nullptr);
+    Print print;
+    const raw_plugin_run_payload payload{};
+    CHECK(orchestrator_execute_plugin(host.handle(), handle, reinterpret_cast<const print_handle *>(&print),
+                                    &payload, 1) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
+    CHECK(probe.calls == 0);
+}
 
 // A pipeline generator cannot receive explicit island calls with an older declaration.
 TEST_CASE("STEP_PERIMETER pipeline admission requires the island batch version", "[plugins][perimeter][pipeline-v2]")

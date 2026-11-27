@@ -341,17 +341,17 @@ TEST_CASE("Feature G-code validates and normalizes rich extrusion roles",
             RAW_EXTRUSION_ROLE_PERIMETER | RAW_EXTRUSION_ROLE_INFILL);
         Orchestrator &orchestrator = Orchestrator::instance();
         const Test::Plugins::ScopedPrintRun scope(orchestrator, *print);
-        orchestrator.reset_plugin_cancel();
+        orchestrator.reset_plugin_cancel(print.get());
         (void)orchestrator.consume_plugin_messages();
         Steps::StepExtrusionEdition::clear(*print);
         CHECK_THROWS_AS(Steps::StepExtrusionEdition::run_step(orchestrator, *print), RuntimeError);
-        CHECK(orchestrator.is_plugin_cancelled());
+        CHECK(orchestrator.is_plugin_cancelled(print.get()));
         bool found_role_error = false;
         for (const Orchestrator::PluginMessage &message : orchestrator.consume_plugin_messages())
             found_role_error = found_role_error ||
                                message.message.find("invalid extrusion role") != std::string::npos;
         CHECK(found_role_error);
-        orchestrator.reset_plugin_cancel();
+        orchestrator.reset_plugin_cancel(print.get());
     }
 
 }

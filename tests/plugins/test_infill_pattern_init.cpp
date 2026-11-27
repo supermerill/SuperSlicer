@@ -1449,7 +1449,7 @@ TEST_CASE("STEP_INFILL contains a failing pattern callback", "[plugins][infill][
     }
     CHECK(failure.find("STEP_INFILL stopped during run of plugin 'infill.generator.default' after plugin '" +
                        std::string(probe_pattern_id) + "' reported an error.") != std::string::npos);
-    CHECK(orchestrator.is_plugin_cancelled());
+    CHECK(orchestrator.is_plugin_cancelled(&prepared.print));
     CHECK(std::count_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
         return message.level == Orchestrator::PluginMessageLevel::Error;
     }) == 1);
@@ -1534,7 +1534,7 @@ TEST_CASE("STEP_INFILL publishes ordered recipe edits or stops at the first fail
                                     ++published;
                                 }
         CHECK(published > 0);
-        CHECK_FALSE(orchestrator.is_plugin_cancelled());
+        CHECK_FALSE(orchestrator.is_plugin_cancelled(&prepared.print));
         return;
     }
 
@@ -1548,7 +1548,7 @@ TEST_CASE("STEP_INFILL publishes ordered recipe edits or stops at the first fail
                     CHECK(group.extrusion_buckets().count(LayerRegionIsland::INFILLS) == 0);
     CHECK(failure.find("STEP_INFILL stopped during setup of plugin 'infill.generator.default' after plugin '" +
                        std::string(k_recipe_modifier_b) + "' reported an error.") != std::string::npos);
-    CHECK(orchestrator.is_plugin_cancelled());
+    CHECK(orchestrator.is_plugin_cancelled(&prepared.print));
     CHECK(std::count_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
         return message.level == Orchestrator::PluginMessageLevel::Error &&
                message.plugin_id == k_recipe_modifier_b &&
@@ -1607,7 +1607,7 @@ TEST_CASE("STEP_INFILL diagnoses a recipe modifier returning zero",
     CHECK(recipe_modifier_calls.empty());
     CHECK(failure.find("STEP_INFILL stopped during setup of plugin 'infill.generator.default' after plugin '" +
                        std::string(k_recipe_modifier_zero_return) + "' reported an error.") != std::string::npos);
-    CHECK(orchestrator.is_plugin_cancelled());
+    CHECK(orchestrator.is_plugin_cancelled(&prepared.print));
     CHECK(std::count_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
         return message.level == Orchestrator::PluginMessageLevel::Error &&
                message.plugin_id == k_recipe_modifier_zero_return &&
@@ -1677,7 +1677,7 @@ TEST_CASE("STEP_INFILL recipe modifiers observe a contained pattern failure",
     CHECK(recipe_modifier_pattern_callback_record.resolve_after == INFILL_PATTERN_RUNTIME_ID_INVALID);
     CHECK(failure.find("STEP_INFILL stopped during setup of plugin 'infill.generator.default' after plugin '" +
                        std::string(probe_pattern_id) + "' reported an error.") != std::string::npos);
-    CHECK(orchestrator.is_plugin_cancelled());
+    CHECK(orchestrator.is_plugin_cancelled(&prepared.print));
     // The contained PluginStopped adds no host message: its cause is the probe's own error.
     CHECK(std::count_if(messages.begin(), messages.end(), [&stopped_message](const Orchestrator::PluginMessage &message) {
         return message.message.find(stopped_message) != std::string::npos;
@@ -1736,7 +1736,7 @@ TEST_CASE("STEP_INFILL recipe modifiers leave pattern print cancellation to the 
     {
         const auto scope = orchestrator.enter_run(run, &prepared.print);
         CHECK_THROWS_AS(Steps::StepGenerateInfill::run_step(orchestrator, prepared.print), CanceledException);
-        CHECK_FALSE(orchestrator.is_plugin_cancelled());
+        CHECK_FALSE(orchestrator.is_plugin_cancelled(&prepared.print));
     }
     CHECK_FALSE(orchestrator.is_plugin_cancelled());
     const std::vector<Orchestrator::PluginMessage> messages = orchestrator.consume_plugin_messages();

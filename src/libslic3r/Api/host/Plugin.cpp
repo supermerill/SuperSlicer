@@ -52,9 +52,8 @@ table, not the recipe. Infill patterns publish a table for Print-local
 preparation, surface generation and release. The service owns the lifetime of
 the state returned by preparation.
 All calls still borrow plugin-owned context and code, which must remain alive.
-The host context links a callback to one execution's progress and stop state.
-setup(), setup_run() and run() install this link on their calling thread.
-Nested calls to host services then observe that execution's stop state.
+ The borrowed host context links a callback to one execution's progress and stop state.
+ Calls to host services can use their explicit parent to observe the same stop state.
 
 Operation notes:
 - initialize / setup / setup_run / run
@@ -84,12 +83,10 @@ Representative direct calls (branches are not a timeline):
         `-- table.modify() [count the call, then lend the recipe to its provider]
 
     Plugin::setup()
-        |-- bind_run()
         |-- note_plugin_setup()
         `-- m_c_api.vt->setup()
 
     Plugin::run()
-        |-- bind_run()
         |-- m_run_count.value.fetch_add()
         `-- m_c_api.vt->run()
 */
@@ -665,7 +662,6 @@ void Plugin::setup(const plugin_run_context &context, uint32_t run_count) const
 {
     if (!has_legacy_lifecycle())
         throw std::runtime_error("Plugin '" + m_id + "' does not support the legacy lifecycle.");
-    Orchestrator::RunScope run_scope = Orchestrator::instance().bind_run(context.host_context);
     // Track before calling setup so partially created caches also receive checkpoint cleanup.
     note_plugin_setup(context.host_context, *this, context.step);
     m_c_api.vt->setup(m_c_api.ctx, &context, run_count);
@@ -675,7 +671,6 @@ void Plugin::setup_run(const plugin_run_context &context) const
 {
     if (!has_legacy_lifecycle())
         throw std::runtime_error("Plugin '" + m_id + "' does not support the legacy lifecycle.");
-    Orchestrator::RunScope run_scope = Orchestrator::instance().bind_run(context.host_context);
     m_c_api.vt->setup_run(m_c_api.ctx, &context);
 }
 
@@ -683,7 +678,6 @@ void Plugin::run(const plugin_run_context &context) const
 {
     if (!has_legacy_lifecycle())
         throw std::runtime_error("Plugin '" + m_id + "' does not support the legacy lifecycle.");
-    Orchestrator::RunScope run_scope = Orchestrator::instance().bind_run(context.host_context);
     m_run_count.value.fetch_add(1, std::memory_order_relaxed);
     m_c_api.vt->run(m_c_api.ctx, &context);
 }

@@ -235,7 +235,7 @@ SliceResult Engine::slice(
     Orchestrator::RunContext run_context;
     Print print;
     Orchestrator &orchestrator = Orchestrator::instance();
-    Orchestrator::RunScope run_scope = orchestrator.enter_run(run_context, &print);
+    const Orchestrator::RunRegistration registration = orchestrator.register_run(print, run_context);
     // Detach the control before the print is destroyed, on every exit path.
     struct ControlAttachment {
         SliceControl *control;

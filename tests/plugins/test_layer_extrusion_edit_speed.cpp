@@ -3416,7 +3416,6 @@ TEST_CASE("Fan setup is read only and every tool consumes total layer duration",
         // during preparation remain visible to the checks below.
         Orchestrator::RunContext run;
         PluginExecution execution(host, *plugin, prepared.print, STEP_LAYER_EXTRUSION_EDIT, run);
-        const Orchestrator::RunScope scope = execution.bind_run();
         slic3r_api::LayerExtrusionEdit::LayerEditPayload batch{1, &payload};
         void *session = table->setup(table->header.ctx, execution.handle(), &batch);
         REQUIRE(session != nullptr);

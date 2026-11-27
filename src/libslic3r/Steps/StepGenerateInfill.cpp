@@ -397,7 +397,6 @@ int32_t modify_surface_recipe_callback(const run_ctx_generate_infill *ctx,
         for (const InfillStepHostContext::RecipeModifier &modifier : host.recipe_modifiers) {
             if (step_is_stopping(host))
                 return 0;
-            const Orchestrator::RunScope scope = modifier.execution->bind_run();
             int32_t result = 0;
             try {
                 result = modifier.plugin->modify_infill_recipe(modifier.execution->handle(), payload);
@@ -502,7 +501,6 @@ int32_t run_pipeline_island(const run_ctx_generate_infill *record, const plugin_
         return 0;
 
     try {
-        const Orchestrator::RunScope run = host->generator->bind_run();
         infill_island_emission *emission;
         {
             const std::lock_guard<std::mutex> lock(host->emissions_mutex);

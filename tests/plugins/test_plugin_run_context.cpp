@@ -54,6 +54,7 @@ using namespace Slic3r;
 struct LoopProbe
 {
     Orchestrator::RunContext *expected = nullptr;
+    Print *print = nullptr;
     std::atomic_uint matches { 0 };
     std::atomic_uint failures { 0 };
 };
@@ -111,7 +112,8 @@ private:
     void setup_run_impl(const plugin_run_context *context) const override
     {
         const Payload &payload = *static_cast<Payload *>(context->data);
-        const plugin_host_context binding = Orchestrator::instance().prepare_plugin_host_context(STEP_NONE, nullptr);
+        const plugin_host_context binding = Orchestrator::instance().prepare_plugin_host_context(
+            STEP_NONE, nullptr, context->host_context->print);
         if (payload.progress != &progress() || binding.run_context != context->host_context->run_context)
             throw std::runtime_error("Preparation worker lost its plugin execution binding");
     }
@@ -122,6 +124,7 @@ private:
         payload.progress = &progress();
         progress().increment_by(payload.work);
         payload.nested.expected = static_cast<Orchestrator::RunContext *>(context->host_context->run_context);
+        payload.nested.print = context->host_context->print;
         slic3r_parallel_for_storage(0, 4, &payload.nested, observe_storage_worker);
         if (payload.fail)
             slic3r_api::report_error(context, "execution probe failure");
@@ -153,8 +156,9 @@ void observe_storage_worker(uint32_t, storage_handle *, void *user_data) noexcep
 {
     LoopProbe &probe = *static_cast<LoopProbe *>(user_data);
     try {
-        const plugin_host_context context = Orchestrator::instance().prepare_plugin_host_context(STEP_NONE, nullptr);
-        if (context.run_context == probe.expected)
+        Orchestrator &host = Orchestrator::instance();
+        const plugin_host_context context = host.prepare_plugin_host_context(STEP_NONE, nullptr, probe.print);
+        if (context.run_context == probe.expected && host.find_run_context(nullptr) == nullptr)
             probe.matches.fetch_add(1, std::memory_order_relaxed);
         else
             probe.failures.fetch_add(1, std::memory_order_relaxed);
@@ -323,7 +327,8 @@ TEST_CASE("Unbound hosts retain plugin-local progress and shared storage", "[plu
     CHECK_FALSE(orchestrator.is_plugin_cancelled());
 }
 
-TEST_CASE("Print bindings and copied workers restore nested execution scopes", "[plugins][run_context][workers]")
+// Nest the same pair, reject a conflicting pair and resolve an explicit Print on another thread.
+TEST_CASE("Print registrations isolate nested scopes and worker lookups", "[plugins][run_context][workers]")
 {
     Plugin &plugin = run_probe();
     Orchestrator &orchestrator = Orchestrator::instance();
@@ -331,10 +336,10 @@ TEST_CASE("Print bindings and copied workers restore nested execution scopes", "
     Orchestrator::RunContext outer, inner;
     Print print;
     {
-        Orchestrator::RunScope outer_scope = orchestrator.enter_run(outer, &print);
+        const Orchestrator::RunRegistration outer_scope = orchestrator.register_run(print, outer);
         {
-            Orchestrator::RunScope inner_scope = orchestrator.enter_run(inner);
-            CHECK(orchestrator.prepare_plugin_host_context(STEP_NONE, nullptr).run_context == &inner);
+            CHECK_THROWS_AS(orchestrator.register_run(print, inner), std::invalid_argument);
+            CHECK(orchestrator.prepare_plugin_host_context(STEP_NONE, nullptr).run_context == nullptr);
             // A worker without a thread binding must still resolve the explicitly supplied Print.
             std::future<void *> inherited = std::async(std::launch::async, [&] {
                 const plugin_host_context host = orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, &print);
@@ -345,14 +350,14 @@ TEST_CASE("Print bindings and copied workers restore nested execution scopes", "
             CHECK(outer.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host);
             CHECK_FALSE(inner.plugin_cancel_requested());
             LoopProbe loop;
-            loop.expected = &inner;
+            loop.expected = nullptr;
             slic3r_parallel_for(0, 4, &loop, observe_worker);
             CHECK(loop.matches.load() == 4);
             CHECK(loop.failures.load() == 0);
         }
-        CHECK(orchestrator.prepare_plugin_host_context(STEP_NONE, nullptr).run_context == &outer);
+        CHECK(orchestrator.prepare_plugin_host_context(STEP_NONE, nullptr).run_context == nullptr);
         {
-            Orchestrator::RunScope nested = orchestrator.enter_run(outer, &print);
+            const Orchestrator::RunRegistration nested = orchestrator.register_run(print, outer);
             CHECK(orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, &print).run_context == &outer);
         }
         CHECK(orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, &print).run_context == &outer);

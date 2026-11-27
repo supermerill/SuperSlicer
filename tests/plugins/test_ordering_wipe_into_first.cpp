@@ -150,11 +150,12 @@ void run_wipe_into_first(Print &print)
     payload.print = reinterpret_cast<const print_handle *>(&print);
     payload.plan = reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan());
     // This direct invocation is not part of the earlier slicing progress plan.
+    const Test::Plugins::ScopedPrintRun scope(host, print);
     print.pipeline_progress().initialize({{STEP_ORDERING, {plugin->get_id()}}});
     REQUIRE_NOTHROW(Test::Plugins::run_pipeline_plugin(host, print, STEP_ORDERING, *plugin, &payload));
     print.pipeline_progress().verify_step_complete(STEP_ORDERING);
     print.pipeline_progress().reset();
-    REQUIRE_FALSE(host.is_plugin_cancelled());
+    REQUIRE_FALSE(host.is_plugin_cancelled(&print));
 }
 
 // Slice two cubes once with a two-tool tower configuration, so the hand-built plans below can

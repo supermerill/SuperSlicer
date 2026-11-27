@@ -1457,7 +1457,11 @@ TEST_CASE("STEP_SKIRT_BRIM stops immediately when a plugin reports an error",
                       std::string::npos);
             }
 
-            CHECK(orchestrator.is_plugin_cancelled());
+            REQUIRE(orchestrator.is_plugin_cancelled(&print));
+            const Orchestrator::PluginStopCause cause = orchestrator.plugin_stop_cause(&print);
+            CHECK(cause.kind == Orchestrator::PluginStopCause::Kind::Plugin);
+            CHECK(cause.plugin == orchestrator.get_plugin(FAILING_SKIRT_BRIM_PLUGIN));
+            CHECK_FALSE(orchestrator.is_plugin_cancelled());
         }
     }
 }

@@ -353,7 +353,7 @@ private:
             const run_ctx_surface_generation &record = payload.objects[index];
             const Print *print = reinterpret_cast<const Print *>(record.print);
             Orchestrator &host = Orchestrator::instance();
-            if (host.find_run_context(nullptr) == nullptr || host.find_run_context(nullptr) != host.find_run_context(print))
+            if (host.find_run_context(print) == nullptr || host.find_run_context(nullptr) != nullptr)
                 return;
             const ExPolygon geometry = rectangle_expolygon(-1., -1., 1., 1.);
             const ExPolygons areas{geometry};
@@ -365,13 +365,13 @@ private:
             appended[index] = output.surfaces.size() == 1 && output.surfaces.front().surface_type == source.surface_type;
             if (index != 0)
                 return;
-            Orchestrator::RunContext *outer = host.find_run_context(nullptr);
+            Orchestrator::RunContext *outer = host.find_run_context(print);
             Orchestrator::RunContext failed;
             Print other_print;
             {
-                const Orchestrator::RunScope registration = host.enter_run(failed, &other_print);
+                const Orchestrator::RunRegistration registration = host.register_run(other_print, failed);
                 PluginExecution other(host, *host.get_plugin(id), other_print, STEP_SURFACE_GENERATION, failed);
-                // Stop the other Print, then use both calls while it is the ambient run.
+                // Stop the other Print, then use both calls while both Prints are registered.
                 try {
                     throw std::runtime_error("bound surface stop probe");
                 } catch (...) {
@@ -387,7 +387,7 @@ private:
             }
             failures[index] = failures[index] &&
                 failed.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host &&
-                !outer->plugin_cancel_requested() && host.find_run_context(nullptr) == outer &&
+                !outer->plugin_cancel_requested() && host.find_run_context(print) == outer &&
                 output.surfaces.size() == 2;
         });
         append_uses_bound_context = std::all_of(appended.begin(), appended.end(), [](int ok) { return ok == 1; });

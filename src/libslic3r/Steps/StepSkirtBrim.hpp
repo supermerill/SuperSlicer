@@ -31,8 +31,8 @@ void clear(Print &print);
 void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error = nullptr);
 bool validate_post(const Print &print, std::string *error = nullptr);
-// Run the selected plugins. Keep an Orchestrator::RunScope bound to the Print
-// (see Orchestrator::enter_run) while any pipeline plugin can be selected.
+// Run the selected plugins. Keep the Print registered with Orchestrator::register_run
+// while any pipeline plugin can be selected.
 // Normalize paths and rebuild the first-layer hull only after the whole chain succeeds.
 void run_step(Orchestrator &orchestrator, Print &print);
 

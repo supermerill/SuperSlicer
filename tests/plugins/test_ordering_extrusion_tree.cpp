@@ -293,7 +293,7 @@ void run_tree_ordering(Print &print)
     orchestrator.reset_plugin_cancel();
     const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
     Steps::StepExtrusionOrdering::run_step(orchestrator, print);
-    REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
+    REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
 }
 
 } // namespace

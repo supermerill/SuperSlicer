@@ -23,7 +23,7 @@ A provider is a registered plugin; a selector is a setting that chooses a provid
 A layout fragment describes part of the settings UI.
 Example: const auto &sets = Slic3r::Test::Plugins::plugin_test_startup_sets();
 
-Bind a Print to the calling thread before calling a step directly. For example:
+Register the Print before calling a step directly. For example:
     run_print_step(Steps::StepSupportDemand::run_step, host, print);
 Keep a ScopedPrintRun alive to check orchestrator.is_plugin_cancelled(&print)
 after a step.
@@ -37,14 +37,14 @@ namespace Slic3r::Test::Plugins {
 class ScopedPrintRun
 {
 public:
-    // Bind the calling thread to the Print's RunContext for the scope's lifetime.
+    // Register the Print's RunContext for the scope's lifetime.
     // Reuse the Print's context if one exists; otherwise create one.
     ScopedPrintRun(Orchestrator &host, Print &print);
 
 private:
-    // Declare the owned context first so the scope releases its binding before the context is destroyed.
+    // Declare local storage first so the registration ends before that context is destroyed.
     std::optional<Orchestrator::RunContext> m_local;
-    Orchestrator::RunScope m_scope;
+    Orchestrator::RunRegistration m_scope;
 };
 
 // Call step(Orchestrator &, Print &, Args...) in the Print's context and pass through its result or exception.

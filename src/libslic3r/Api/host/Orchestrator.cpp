@@ -83,10 +83,10 @@ finalize_selector_option() to retain descriptions, create settings and filter
 unavailable choices. The retained description also controls text translation.
 
 RunContext holds progress counters and stop state for one independent print.
-enter_run() associates it with the calling thread and, when supplied, a Print.
-prepare_plugin_host_context() copies the pointer for worker callbacks.
-Plugin::setup/setup_run/run and the C parallel loops install this association
-on each calling thread. The owner keeps RunContext alive until all calls finish.
+register_run() associates it with the Print; worker callbacks carry that
+Print or an explicit call handle rather than a thread association.
+prepare_plugin_host_context() copies the pointer for legacy callbacks. The
+owner keeps RunContext alive until all calls finish.
 
 PluginStorage is still shared by the plugin's executions. Print tracks which
 plugins prepared data so it can ask clear(print, storage) to release that data.
@@ -120,10 +120,10 @@ Operation notes:
 - create_print_config_impl
 - record_plugin_initialization_failure
 - finalize_plugin_option_defs
-- enter_run: associate state with the driving thread and optional Print
-- prepare_plugin_host_context: pass that association to callbacks
+- register_run: associate the state with one Print until all workers join
+- prepare_plugin_host_context: pass that association to legacy callbacks
 - prepare_plugin_run_context: supply progress counters and shared storage
-- Plugin::setup / setup_run / run: install the association while calling the plugin
+- Plugin::setup / setup_run / run: call the plugin with its borrowed context
 - clear_plugin_participants: release Print-specific caches at a later cleanup boundary
 
 Representative direct calls (branches are not a timeline):
@@ -162,11 +162,6 @@ struct Orchestrator::RunContext::State
     PluginStopCause stop_cause;
     std::map<Plugin *, std::unique_ptr<slic3r_api::PluginProgress>> progress_by_plugin;
 };
-
-namespace {
-// RunScope borrows and restores this thread's innermost run binding.
-thread_local Orchestrator::RunContext *g_active_run_context = nullptr;
-}
 
 // Return whether every field of the two selector declarations is equal.
 static bool same_selector_traits(const StepSelectorTraits &lhs, const StepSelectorTraits &rhs);
@@ -1758,45 +1753,40 @@ void Orchestrator::RunContext::reset_plugin_cancel()
     state_->plugin_cancel_requested.store(false, std::memory_order_release);
 }
 
-Orchestrator::RunScope::RunScope(Orchestrator &orchestrator, RunContext *context, Print *print, bool register_print)
-    : orchestrator_(&orchestrator), context_(context), previous_context_(g_active_run_context),
-      print_(print)
-{
-    if (register_print && print_ != nullptr) {
-        std::lock_guard<std::mutex> lock(orchestrator_->m_run_contexts_mutex);
-        const std::pair<std::map<const Print *, RunContext *>::iterator, bool> inserted =
-            orchestrator_->m_run_contexts.emplace(print_, context_);
-        if (!inserted.second && inserted.first->second != context_)
-            throw std::invalid_argument("A Print already belongs to another plugin execution.");
-        owns_registration_ = inserted.second;
-    }
-    g_active_run_context = context_;
-}
-
-Orchestrator::RunScope::~RunScope()
-{
-    if (owns_registration_) {
-        std::lock_guard<std::mutex> lock(orchestrator_->m_run_contexts_mutex);
-        orchestrator_->m_run_contexts.erase(print_);
-    }
-    g_active_run_context = previous_context_;
-}
-
 Orchestrator::RunScope Orchestrator::enter_run(RunContext &context, Print *print)
 {
-    return RunScope(*this, &context, print, true);
+    if (print == nullptr)
+        throw std::invalid_argument("A Print is required to register a plugin run.");
+    return register_run(*print, context);
 }
 
-Orchestrator::RunScope Orchestrator::bind_run(const plugin_host_context *host_context)
+Orchestrator::RunRegistration::RunRegistration(Orchestrator &orchestrator, Print &print, RunContext &run)
+    : m_orchestrator(orchestrator), m_print(print)
 {
-    return RunScope(*this, host_context != nullptr ? static_cast<RunContext *>(host_context->run_context) : nullptr,
-                    host_context != nullptr ? host_context->print : nullptr, false);
+    std::lock_guard<std::mutex> lock(m_orchestrator.m_run_contexts_mutex);
+    const auto [position, inserted] = m_orchestrator.m_run_contexts.emplace(&print, &run);
+    if (!inserted && position->second != &run)
+        throw std::invalid_argument("A Print already belongs to another plugin execution.");
+    m_inserted = inserted;
+}
+
+Orchestrator::RunRegistration::~RunRegistration()
+{
+    if (m_inserted) {
+        std::lock_guard<std::mutex> lock(m_orchestrator.m_run_contexts_mutex);
+        m_orchestrator.m_run_contexts.erase(&m_print);
+    }
+}
+
+Orchestrator::RunRegistration Orchestrator::register_run(Print &print, RunContext &run)
+{
+    return RunRegistration(*this, print, run);
 }
 
 Orchestrator::RunContext *Orchestrator::find_run_context(const Print *print) const
 {
     if (print == nullptr)
-        return g_active_run_context;
+        return nullptr;
     std::lock_guard<std::mutex> lock(m_run_contexts_mutex);
     const std::map<const Print *, RunContext *>::const_iterator found = m_run_contexts.find(print);
     return found != m_run_contexts.end() ? found->second : nullptr;
@@ -2563,7 +2553,7 @@ plugin_run_context Orchestrator::prepare_plugin_run_context(slicing_step_t step,
         std::lock_guard<std::mutex> lock(m_plugin_storage_map_mutex);
         context.plugin_storage = reinterpret_cast<storage_handle *>(&m_plugin_storage[plugin]);
     }
-    RunContext *run = host_context != nullptr ? static_cast<RunContext *>(host_context->run_context) : g_active_run_context;
+    RunContext *run = host_context != nullptr ? static_cast<RunContext *>(host_context->run_context) : nullptr;
     if (run != nullptr) {
         std::lock_guard<std::mutex> lock(run->state_->mutex);
         std::unique_ptr<slic3r_api::PluginProgress> &progress = run->state_->progress_by_plugin[plugin];
@@ -2652,36 +2642,6 @@ bool Orchestrator::clear_plugin_participants(Print &print, const slicing_step_t 
     return all_clear_succeeded;
 }
 
-namespace {
-
-// Per-thread answer of c_api_executions_cancel_on_error(); true outside of any plugin run.
-thread_local bool t_c_api_cancel_on_error = true;
-
-// Scope only the stop-flag policy for nested C API calls on this worker; messages still reach the log and GUI queue.
-class CApiErrorPolicyGuard
-{
-public:
-    // Save the worker's policy and install the supplied value without changing the global stop flag or owning host state.
-    explicit CApiErrorPolicyGuard(bool cancel_on_error) : m_previous(t_c_api_cancel_on_error)
-    {
-        t_c_api_cancel_on_error = cancel_on_error;
-    }
-    // Restore this worker's saved policy without changing the global stop flag; destruction cannot fail.
-    ~CApiErrorPolicyGuard() { t_c_api_cancel_on_error = m_previous; }
-    // Keep restoration tied to the original scope rather than a copy.
-    CApiErrorPolicyGuard(const CApiErrorPolicyGuard &) = delete;
-    // Keep the saved policy unchanged for the lifetime of its scope.
-    CApiErrorPolicyGuard &operator=(const CApiErrorPolicyGuard &) = delete;
-
-private:
-    bool m_previous;
-};
-
-} // namespace
-
-// Read this worker's nested-call stop-flag policy without modifying host state or transferring ownership; cannot fail.
-bool c_api_executions_cancel_on_error() { return t_c_api_cancel_on_error; }
-
 // Run setup, setup_run, and run for caller-owned payloads; return status, write at most one call-local diagnostic, and retain no context or payload ownership.
 raw_plugin_execution_status Orchestrator::execute_plugin(
     Plugin &plugin,
@@ -2694,6 +2654,7 @@ raw_plugin_execution_status Orchestrator::execute_plugin(
     if (reported_error != nullptr)
         reported_error->clear();
     if (!this->owns_plugin(&plugin) || plugin.get_step() == STEP_EXPORT || plugin.get_step() == STEP_FINALIZE_SLICING ||
+        plugin.get_step() == STEP_PERIMETER || plugin.get_step() == STEP_INFILL ||
         (run_count != 0 && payloads == nullptr) ||
         (reported_error != nullptr && run_count > 1) || !plugin.has_legacy_lifecycle())
         return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
@@ -2714,10 +2675,7 @@ raw_plugin_execution_status Orchestrator::execute_plugin(
     plugin_run_context run_context = this->prepare_plugin_run_context(
         plugin.get_step(), &plugin, &host_context);
 
-    {
-        const CApiErrorPolicyGuard error_policy(cancel_on_error);
-        plugin.setup(run_context, run_count);
-    }
+    plugin.setup(run_context, run_count);
     if (execution_error.load(std::memory_order_relaxed))
         return RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
     if (this->is_plugin_cancelled(print) ||
@@ -2734,8 +2692,6 @@ raw_plugin_execution_status Orchestrator::execute_plugin(
                 context_copy.is_cancelled(context_copy.host_context))
                 return;
             context_copy.data = payloads[idx].data;
-            // This is the thread that runs the plugin, which may not be the caller's.
-            const CApiErrorPolicyGuard error_policy(host_context.cancel_on_error);
             plugin.setup_run(context_copy);
         });
 
@@ -2755,7 +2711,6 @@ raw_plugin_execution_status Orchestrator::execute_plugin(
                 context_copy.is_cancelled(context_copy.host_context))
                 return;
             context_copy.data = payloads[idx].data;
-            const CApiErrorPolicyGuard error_policy(host_context.cancel_on_error);
             plugin.run(context_copy);
         });
 

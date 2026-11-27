@@ -87,18 +87,27 @@ class CallProbe final : public slic3r_api::PluginBase
 {
 public:
     // Borrow the host used to register this probe.
-    explicit CallProbe(orchestrator_handle *host) : PluginBase(host) {}
+    explicit CallProbe(orchestrator_handle *host, bool legacy_error = false)
+        : PluginBase(host), m_legacy_error(legacy_error) {}
 private:
+    const bool m_legacy_error;
     // Provide a unique diagnostic identity and a valid slicing step.
-    const char *id_impl() const noexcept override { return "test.plugin_call_context"; }
+    const char *id_impl() const noexcept override
+    { return m_legacy_error ? "test.plugin_call_context.legacy_error" : "test.plugin_call_context"; }
     // Associate diagnostics with support, without registering any work.
     slicing_step_t step_impl() const noexcept override { return STEP_SUPPORT; }
     // Declare no dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Use the default ordering.
     int32_t priority_impl() const noexcept override { return 0; }
-    // Perform no slicing work.
-    void run_impl(const plugin_run_context *) const override {}
+    // The legacy error probe checks its borrowed host context before reporting an error.
+    void run_impl(const plugin_run_context *run) const override
+    {
+        if (m_legacy_error) {
+            *static_cast<bool *>(run->data) = run->print == nullptr && run->host_context->run_context == nullptr;
+            run->report_error(run->host_context, "Independent legacy error");
+        }
+    }
 };
 
 // Observe which Print and storage the host passes to the detector.
@@ -474,7 +483,9 @@ TEST_CASE_METHOD(ExecutionFixture, "Service bindings use explicit run state and 
         SeamServiceBinding failing(host, *provider, nullptr, service_run, ServiceFailurePolicy::Local);
         SeamServiceBinding sibling(host, *provider, nullptr, service_run, ServiceFailurePolicy::Local);
         CHECK(&failing.table() == provider->seam_placer_interface());
-        CHECK_FALSE(failing.execution().uses_ambient_run());
+        CHECK(&failing.execution().run_context() == &service_run);
+        CHECK(host.find_run_context(&print) == &run);
+        CHECK(host.find_run_context(nullptr) == nullptr);
         CHECK(failing.execution().print_or_null() == nullptr);
         CHECK(PluginExecution::from_handle(failing.execution().handle()) == &failing.execution());
         const plugin_call_context copied = *failing.execution().handle();
@@ -872,9 +883,9 @@ TEST_CASE_METHOD(ExecutionFixture, "Loop scratch is released before the next ser
     CHECK(probe.observed);
 }
 
-// On a TBB worker, switch to a second Print's run and stop it without
+// On a TBB worker, stop a second Print's explicitly selected run without
 // stopping the outer execution or changing the global stop flag.
-TEST_CASE("A worker restores the outer run after a nested loop stops its own run", "[plugins][plugin-call-context]")
+TEST_CASE("A nested loop stops only its explicitly selected run off the caller thread", "[plugins][plugin-call-context]")
 {
     if (tbb::this_task_arena::max_concurrency() < 2 ||
         tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) < 2) {
@@ -891,6 +902,8 @@ TEST_CASE("A worker restores the outer run after a nested loop stops its own run
         std::thread::id caller;
         const plugin_call_context *inner_call;
         const Plugin &plugin;
+        const Print &outer_print;
+        const Print &inner_print;
         std::mutex mutex;
         std::condition_variable worker_ready;
         std::atomic_bool worker_claimed {false};
@@ -901,15 +914,15 @@ TEST_CASE("A worker restores the outer run after a nested loop stops its own run
         bool inner_cancelled = false;
         bool outer_cancelled = true;
         int32_t inner_result = -1;
-    } probe {std::this_thread::get_id(), inner.handle(), plugin};
+    } probe {std::this_thread::get_id(), inner.handle(), plugin, outer_print, inner_print};
 
     REQUIRE(host.find_run_context(nullptr) == nullptr);
     const bool global_before = host.is_plugin_cancelled();
     int32_t outer_result;
     Orchestrator::RunContext *caller_after_loop;
     {
-        Orchestrator::RunScope outer_scope = host.enter_run(outer_run, &outer_print);
-        Orchestrator::RunScope inner_scope = host.enter_run(inner_run, &inner_print);
+        const Orchestrator::RunRegistration outer_scope = host.register_run(outer_print, outer_run);
+        const Orchestrator::RunRegistration inner_scope = host.register_run(inner_print, inner_run);
         tbb::task_arena arena(2);
         outer_result = arena.execute([&] {
             return plugin_call_parallel_for(outer.handle(), 0, 2,
@@ -933,17 +946,17 @@ TEST_CASE("A worker restores the outer run after a nested loop stops its own run
                         probe.worker_ready.notify_one();
                     }
                     Orchestrator &host = Orchestrator::instance();
-                    probe.before_inner = host.find_run_context(nullptr);
+                    probe.before_inner = host.find_run_context(&probe.outer_print);
                     probe.inner_result = plugin_call_parallel_for(probe.inner_call, 0, 1,
-                        [](const plugin_call_context *, uint32_t, storage_handle *, void *data) {
+                        [](const plugin_call_context *call, uint32_t, storage_handle *, void *data) {
                             WorkerProbe &probe = *static_cast<WorkerProbe *>(data);
                             Orchestrator &host = Orchestrator::instance();
-                            probe.inside_inner = host.find_run_context(nullptr);
-                            host.request_plugin_cancel(probe.plugin);
-                            probe.inner_cancelled = host.is_plugin_cancelled();
+                            probe.inside_inner = host.find_run_context(&probe.inner_print);
+                            host.request_plugin_cancel(probe.plugin, &probe.inner_print);
+                            probe.inner_cancelled = plugin_call_is_cancelled(call) != 0;
                         }, &probe);
-                    probe.after_inner = host.find_run_context(nullptr);
-                    probe.outer_cancelled = host.is_plugin_cancelled();
+                    probe.after_inner = host.find_run_context(&probe.outer_print);
+                    probe.outer_cancelled = host.is_plugin_cancelled(&probe.outer_print);
                 }, &probe);
         });
         caller_after_loop = host.find_run_context(nullptr);
@@ -955,7 +968,7 @@ TEST_CASE("A worker restores the outer run after a nested loop stops its own run
 
     CHECK(global_after == global_before);
     CHECK(outer_result == 0);
-    CHECK(caller_after_loop == &inner_run);
+    CHECK(caller_after_loop == nullptr);
     if (!probe.worker_claimed.load()) {
         WARN("TBB did not schedule an off-thread callback before the deadline");
         return;
@@ -971,13 +984,13 @@ TEST_CASE("A worker restores the outer run after a nested loop stops its own run
     CHECK(inner_run.plugin_stop_cause().plugin == &plugin);
 }
 
-// Bind one run over another on the caller thread, then verify that the previous run
-// is restored both after return and after PluginCall::parallel_for rethrows a callback exception.
-TEST_CASE_METHOD(ExecutionFixture, "Nested loop callbacks restore the caller's run", "[plugins][plugin-call-context]")
+// Resolve the two registered Prints in nested calls and after the C++ wrapper
+// returns or rethrows the inner callback's exception.
+TEST_CASE_METHOD(ExecutionFixture, "Nested loop callbacks keep their explicit run through unwinding", "[plugins][plugin-call-context]")
 {
     Print inner_print;
     Orchestrator::RunContext inner_run;
-    Orchestrator::RunScope inner_print_scope = host.enter_run(inner_run, &inner_print);
+    const Orchestrator::RunRegistration inner_print_scope = host.register_run(inner_print, inner_run);
     PluginExecution outer(host, plugin, print, STEP_SUPPORT, run);
     PluginExecution inner(host, plugin, inner_print, STEP_SUPPORT, inner_run);
     const bool throw_in_callback = GENERATE(false, true);
@@ -990,27 +1003,60 @@ TEST_CASE_METHOD(ExecutionFixture, "Nested loop callbacks restore the caller's r
     tbb::task_arena arena(1);
     arena.execute([&] {
         slic3r_api::PluginCall(outer.handle()).parallel_for(0, 1, [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
-            in_outer = host.find_run_context(nullptr);
+            in_outer = host.find_run_context(&print);
             try {
                 slic3r_api::PluginCall(inner.handle()).parallel_for(0, 1, [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
-                    in_inner = host.find_run_context(nullptr);
+                    in_inner = host.find_run_context(&inner_print);
                     if (throw_in_callback)
                         throw CallbackError{};
                 });
             } catch (const CallbackError &) {
                 caught = true;
             }
-            after_inner = host.find_run_context(nullptr);
+            after_inner = host.find_run_context(&print);
         });
     });
     CHECK(in_outer == &run);
     CHECK(in_inner == &inner_run);
     CHECK(after_inner == &run);
-    CHECK(host.find_run_context(nullptr) == &inner_run);
+    CHECK(host.find_run_context(nullptr) == nullptr);
     CHECK(caught == throw_in_callback);
 }
 
-// Record dispatch and verify that ambient cancellation cannot omit indices; only this execution's cancellation can.
+// A generic execution without a Print reports failure without stopping its pipeline caller.
+TEST_CASE_METHOD(ExecutionFixture, "A pipeline worker does not lend its run to generic execution",
+                 "[plugins][plugin-call-context]")
+{
+    constexpr const char *id = "test.plugin_call_context.legacy_error";
+    static CallProbe legacy(host.handle(), true);
+    if (host.get_plugin(id) == nullptr)
+        REQUIRE(host.register_plugin(legacy.c_instance()));
+    REQUIRE(host.set_plugin_active(id, true));
+    const ScopeGuard cleanup([&] {
+        host.set_plugin_active(id, false);
+        host.reset_plugin_cancel();
+        host.consume_plugin_messages();
+    });
+    const orchestrator_plugin_handle *provider = orchestrator_find_plugin(host.handle(), id);
+    REQUIRE(provider != nullptr);
+    host.reset_plugin_cancel();
+    bool independent = false;
+    raw_plugin_execution_status status = RAW_PLUGIN_EXECUTION_SUCCESS;
+    PluginExecution execution(host, plugin, print, STEP_SUPPORT, run);
+    execution.set_pipeline_running(true);
+    slic3r_api::PluginCall(execution.handle()).parallel_for(0, 1,
+        [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
+            const raw_plugin_run_payload payload{&independent};
+            status = orchestrator_execute_plugin(host.handle(), provider, nullptr, &payload, 1);
+        });
+    CHECK(independent);
+    CHECK(status == RAW_PLUGIN_EXECUTION_PLUGIN_ERROR);
+    CHECK(host.is_plugin_cancelled());
+    CHECK_FALSE(execution.stopped());
+    CHECK_FALSE(run.plugin_cancel_requested());
+}
+
+// Record dispatch and verify that only this execution's cancellation can omit indices.
 TEST_CASE_METHOD(ExecutionFixture, "Call context loop dispatches an isolated half-open range", "[plugins][plugin-call-context]")
 {
     PluginExecution execution(host, plugin, print, STEP_SUPPORT, run);

@@ -26,7 +26,7 @@ void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error = nullptr);
 bool validate_post(const Print &print, std::string *error = nullptr);
 // Do nothing without a plan; otherwise run the selected plugins on the borrowed plan in
-// priority order. Keep an Orchestrator::RunScope bound to the Print while pipeline plugins
+// priority order. Keep a guard from Orchestrator::register_run alive while pipeline plugins
 // can run. Propagate a failure or stop before calling later plugins.
 void run_step(Orchestrator &orchestrator, Print &print);
 

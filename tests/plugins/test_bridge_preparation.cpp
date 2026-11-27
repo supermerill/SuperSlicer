@@ -1781,7 +1781,7 @@ TEST_CASE("Pipeline finalization only exchanges roots from its object and execut
     const uint64_t stable_id = a.get_id();
     Orchestrator::RunContext run, other_run;
     PluginExecution execution(host, *plugin, print, STEP_FINALIZE_SLICING, run);
-    PluginExecution other(host, *plugin, print, STEP_FINALIZE_SLICING, other_run);
+    PluginExecution other(host, *plugin, foreign.prepared.print, STEP_FINALIZE_SLICING, other_run);
     const auto handle = [](const ExtrusionEntity &entity) {
         return reinterpret_cast<const extrusion_entity_handle *>(&entity);
     };
@@ -1820,12 +1820,13 @@ TEST_CASE("Pipeline finalization only exchanges roots from its object and execut
         CHECK(flow(a) == .01);
         CHECK(donor.readonly().child(0).get(slic3r_api::EPropertyAttributes::key)->mm3_per_mm() == original_a);
     }
-    SECTION("A stop applies to this call even while another run is bound") {
+    SECTION("A stop applies to this call even while another Print is registered") {
+        const Orchestrator::RunRegistration registration = host.register_run(foreign.prepared.print, other_run);
         execution.request_stop();
-        const Orchestrator::RunScope scope = other.bind_run();
         CHECK_FALSE(replace_infill_buckets_v2(execution.handle(), target, &good, 1));
         CHECK_FALSE(other.stopped());
-        CHECK(host.find_run_context(nullptr) == &other_run);
+        CHECK(host.find_run_context(&foreign.prepared.print) == &other_run);
+        CHECK(host.find_run_context(nullptr) == nullptr);
         unchanged();
     }
 }
@@ -1904,7 +1905,6 @@ TEST_CASE("Finalization workers exchange disjoint roots of the same Print", "[pl
     std::array<std::thread, 2> workers;
     for (size_t i = 0; i < workers.size(); ++i)
         workers[i] = std::thread([&, i] {
-            const Orchestrator::RunScope scope = execution.bind_run();
             slic3r_api::StoredExtrusionEntity donor = slic3r_api::ExtrusionEntity(handle(roots[i])).clone(execution.execution_storage());
             donor.mutable_view().child_mutable(0).get_or_add(slic3r_api::EPropertyAttributes::key).mm3_per_mm(.01 * (i + 1));
             // Refusals happen before either valid exchange starts.

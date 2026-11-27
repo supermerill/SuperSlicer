@@ -1529,7 +1529,6 @@ TEST_CASE("Post-slicing keeps the host failure after pipeline finalization", "[p
         REQUIRE(messages.size() == 1);
         CHECK(messages.front().message == "Host mutation requires a registered Print execution.");
         CHECK_FALSE(host.is_plugin_cancelled(&other));
-        const Orchestrator::RunScope unbound = host.bind_run(nullptr);
         CHECK_FALSE(host.is_plugin_cancelled());
     }
     SECTION("the host failure is first even if run returns failure and finalize tries to report")

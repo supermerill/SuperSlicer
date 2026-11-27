@@ -67,7 +67,6 @@ void InfillPatternService::Pattern::close() noexcept
     if (state != nullptr) {
         void *owned = std::exchange(state, nullptr);
         try {
-            const auto scope = execution->bind_run();
             table->finish(table->header.ctx, execution->handle(), owned);
         } catch (...) {
             if (!execution->stopped())
@@ -179,7 +178,6 @@ void InfillPatternService::initialize_pattern(infill_pattern_runtime_id pattern_
     if (pattern.prepared || pattern.table->prepare == nullptr ||
         (m_setup_patterns == SetupPatterns::Refuse && pattern.table->requires_preparation))
         return;
-    const auto scope = pattern.execution->bind_run();
     int32_t result = 0;
     if (!pattern.execution->stopped()) {
         try {
@@ -222,7 +220,6 @@ int32_t InfillPatternService::generate_pattern(infill_pattern_runtime_id pattern
     // The pattern plugin receives the exact surface recipe and an empty output
     // extrusion root. It does not know how it was selected; that remains the
     // responsibility of the calling step and the runtime registry above.
-    const auto scope = pattern->execution->bind_run();
     try {
         int32_t result = 0;
         if (!pattern->execution->stopped()) {

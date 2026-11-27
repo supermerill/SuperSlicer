@@ -65,9 +65,9 @@ application data for those calls only. Package reports and execution diagnostics
 distinguish non-fatal warnings from failures.
 
 For concurrent prints, create one RunContext per execution. It owns the progress
-counters and stop state. Hold the RunScope returned by enter_run(context, &print)
-until the execution's worker threads have finished. Destroying the scope restores
-the previous thread association. It does not free plugin allocations.
+counters and stop state. Hold the guard returned by register_run(print, context)
+until the execution's workers have finished. Destroying the owning guard removes
+the Print's registration. It does not free plugin allocations.
 
 PluginStorage remains shared. Print asks clear(print, storage) to release its
 cached data when replaying from a saved pipeline boundary or during destruction.
@@ -106,12 +106,6 @@ namespace ApiClipper { class ClipperShapes; }
 // the translation unit containing C exports used only by external plugins.
 void link_config_definition_api() noexcept;
 
-// Tell whether a plugin started through the C API by the plugin running on this thread raises the global stop flag
-// when it fails. Orchestrator::execute_plugin() sets the answer to its cancel_on_error argument for the thread that runs
-// the plugin. Only the stop flag is concerned: messages still go to the log and to the GUI message queue. Threads that the
-// plugin starts itself, including parallel helpers, keep the default true.
-bool c_api_executions_cancel_on_error();
-
 } // namespace Slic3r
 
 // Host-side state shared by the callbacks in plugin_run_context and the
@@ -135,7 +129,7 @@ struct plugin_host_context
     // probes set this false so one malformed candidate cannot suppress the
     // remaining candidates.
     bool cancel_on_error = true;
-    // Borrow the Print's RunContext, or the thread's context when no Print is supplied.
+    // Borrow the registered Print's run or the caller's explicitly supplied run.
     // Copies keep the same pointer. Its owner must keep it alive until all callbacks return.
     void *run_context = nullptr;
     // Borrowed invocation-local output for one payload; report_error writes here instead of queueing a GUI message.
@@ -250,7 +244,7 @@ public:
     };
 
     // Own the progress counters, stop flag and first known stop cause for one execution.
-    // Keep this object alive until all RunScopes and callbacks using it have finished.
+    // Keep this object alive until its Print registrations and callbacks have finished.
     class RunContext
     {
     public:
@@ -282,26 +276,25 @@ public:
         friend class Orchestrator;
     };
 
-    // Associate a RunContext with this thread and optionally with a Print.
-    // Destruction restores the previous thread association. Plugin allocations stay alive.
-    class RunScope
+    // Borrow one Print and its run until every worker has joined.
+    class RunRegistration
     {
     public:
-        RunScope(const RunScope &) = delete;
-        RunScope &operator=(const RunScope &) = delete;
-        // Restore the previous thread association when this scope ends.
-        ~RunScope();
+        RunRegistration(const RunRegistration &) = delete;
+        RunRegistration &operator=(const RunRegistration &) = delete;
+        // Remove the association only if this guard inserted it.
+        ~RunRegistration();
 
     private:
         friend class Orchestrator;
-        // Borrow the execution on this thread. Register its Print association only for enter_run.
-        RunScope(Orchestrator &orchestrator, RunContext *context, Print *print, bool register_print);
-        Orchestrator *orchestrator_;
-        RunContext *context_;
-        RunContext *previous_context_;
-        Print *print_;
-        bool owns_registration_ = false;
+        // Register the pair; reusing it is harmless, but a different run is rejected.
+        RunRegistration(Orchestrator &orchestrator, Print &print, RunContext &run);
+        Orchestrator &m_orchestrator;
+        Print &m_print;
+        bool m_inserted;
     };
+    // Compatibility spelling for direct native callers; it has no thread association.
+    using RunScope = RunRegistration;
 
     struct TranslationCatalog
     {
@@ -631,7 +624,7 @@ public:
         const SelectorIdentity &identity, bool auto_enabled);
 
     // Execute setup/setup_run/run for caller-owned payloads; reported_error is call-local and requires at most one payload.
-    // An incomplete legacy trio returns RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT.
+    // Reject typed-only steps or an incomplete legacy trio before invoking setup.
     raw_plugin_execution_status execute_plugin(Plugin &plugin,
                                                Print *print,
                                                const raw_plugin_run_payload *payloads,
@@ -758,16 +751,14 @@ public:
     Orchestrator(Orchestrator&&) = delete;
     Orchestrator& operator=(Orchestrator&&) = delete;
 
-    // Associate context with this thread and the optional Print.
-    // Keep the returned scope alive until all execution workers have finished.
-    RunScope enter_run(RunContext &context, Print *print = nullptr);
+    // Register an existing run for a non-null Print until its workers have joined.
+    RunScope enter_run(RunContext &context, Print *print);
 
-    // Borrow the Print's context, or this thread's context if print is NULL.
-    // Return NULL when no run context is associated with that Print or thread.
+    // Associate a Print with its run without changing any thread-local state.
+    RunRegistration register_run(Print &print, RunContext &run);
+
+    // Borrow the supplied Print's run or return null if the Print is absent or unregistered.
     RunContext *find_run_context(const Print *print) const;
-    // Use host_context's execution on this thread until the returned scope ends.
-    // This does not register a Print or take ownership of the context.
-    RunScope bind_run(const plugin_host_context *host_context);
     // Access storage owned by registered plugins; clearing it invalidates exported handles.
     std::map<Plugin *, PluginStorage> &plugin_storage() { return m_plugin_storage; }
     // Read-only access to plugin-owned storage.
@@ -804,9 +795,8 @@ public:
     // for dynamic ids, generic text for anything unknown. Never fails and never
     // borrows registry storage.
     std::string error_message(int32_t id) const;
-    // Read the stop flag. The stop functions below use the same context selection:
-    // a non-null Print selects its registered execution; no Print selects this thread's execution.
-    // If that lookup finds no context, use the host's shared stop state.
+    // Read the registered Print's stop flag, or the shared legacy flag when no
+    // registration is found. The other stop functions use the same selection.
     bool is_plugin_cancelled(const Print *print = nullptr) const;
     // The three request functions never throw. A locking failure still requests a stop,
     // but may leave its cause unknown. An already recorded cause is preserved.
@@ -865,6 +855,7 @@ public:
     const std::vector<GenericFacetsAnnotationDefinition> &generic_facets_annotations() const { return m_generic_facets_annotations; }
 
 private:
+    // Guard each registered Print's borrowed run until its workers join.
     mutable std::mutex m_run_contexts_mutex;
     std::map<const Print *, RunContext *> m_run_contexts;
     // Protect access to the map of plugin storages during execution. Startup is serialized separately.

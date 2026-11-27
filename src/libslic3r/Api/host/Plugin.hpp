@@ -201,13 +201,13 @@ public:
     int32_t initialize(storage_handle *storage) const {
         return m_c_api.vt->initialize(m_c_api.ctx, storage);
     }
-    // Select the execution on this thread, register Print cleanup, then call
+    // Track legacy cleanup for the supplied Print, then call
     // the plugin's setup(). Throw if the legacy callbacks are incomplete.
     void setup(const plugin_run_context &context, uint32_t run_count) const;
-    // Select the supplied execution on this thread while the plugin prepares one job.
+    // Pass the borrowed execution context while the plugin prepares one job.
     // Throw if the legacy callbacks are incomplete.
     void setup_run(const plugin_run_context &context) const;
-    // Select the supplied execution on this thread while the plugin runs one job.
+    // Pass the borrowed execution context while the plugin runs one job.
     // Count every invocation of the legacy callback, whatever its outcome.
     // Throw if the legacy callbacks are incomplete.
     void run(const plugin_run_context &context) const;

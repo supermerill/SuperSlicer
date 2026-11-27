@@ -13,9 +13,8 @@
 
 /*
 These C helpers run plugin work on the TBB thread pool and manage plugin storage.
-The parallel loops use the calling thread's execution context on each worker.
-They return after their workers finish. The caller keeps user_data and the
-execution context alive until that return.
+The loops join all workers before returning. The caller keeps user_data
+alive through that return and passes any data each callback needs through it.
 slic3r_parallel_for_storage gives each item its own temporary allocation storage.
 Results that must outlive the item must be moved or copied to longer-lived storage.
 
@@ -32,21 +31,16 @@ Continuing after unwinding through the loop's C calling boundary is not supporte
 
 Operation notes:
 - slic3r_parallel_for / slic3r_parallel_for_storage
-- Capture the calling execution
-- parallel_for: install it while calling each item
+- parallel_for: pass the index and borrowed user_data to each item
 - Wait for all items before returning
 
 Representative direct calls (branches are not a timeline):
 
     slic3r_parallel_for()
-        |-- Slic3r::Orchestrator::instance()
-        |-- orchestrator.prepare_plugin_host_context()
         |-- Slic3r::parallel_for()
         `-- terminate_on_callback_exception()
 
     slic3r_parallel_for_storage()
-        |-- Slic3r::Orchestrator::instance()
-        |-- orchestrator.prepare_plugin_host_context()
         |-- Slic3r::parallel_for()
         `-- terminate_on_callback_exception()
 */
@@ -71,10 +65,7 @@ void slic3r_parallel_for(uint32_t begin, uint32_t end, void *user_data, void (*f
         return;
 
     try {
-        Slic3r::Orchestrator &orchestrator = Slic3r::Orchestrator::instance();
-        const plugin_host_context inherited = orchestrator.prepare_plugin_host_context(STEP_NONE, nullptr);
         Slic3r::parallel_for(begin, end, [&](size_t i) {
-            Slic3r::Orchestrator::RunScope scope = orchestrator.bind_run(&inherited);
             fn(uint32_t(i), user_data);
         });
     } catch (...) {
@@ -94,10 +85,7 @@ void slic3r_parallel_for_storage(uint32_t begin,
         return;
 
     try {
-        Slic3r::Orchestrator &orchestrator = Slic3r::Orchestrator::instance();
-        const plugin_host_context inherited = orchestrator.prepare_plugin_host_context(STEP_NONE, nullptr);
         Slic3r::parallel_for(begin, end, [&](size_t i) {
-            Slic3r::Orchestrator::RunScope scope = orchestrator.bind_run(&inherited);
             // A fresh scratch storage per item gives plugin code a simple lifetime:
             // every temporary handle created from scratch_storage dies when this
             // callback returns. Long-lived results must be copied or moved through

@@ -279,25 +279,19 @@ extern "C" int32_t replace_infill_buckets_v2(const plugin_call_context *call, co
         return 0;
     const PrintObject *target = reinterpret_cast<const PrintObject *>(object);
     try {
-        const Orchestrator::RunScope scope = execution.bind_run();
-        try {
-            for (const PrintObject &candidate : execution.print().objects()) {
-                if (&candidate != target)
-                    continue;
-                const PluginStorage &storage = *reinterpret_cast<const PluginStorage *>(execution.execution_storage());
-                std::vector<std::pair<ExtrusionEntity *, ExtrusionEntity *>> swaps;
-                if (!collect_infill_swaps(candidate, storage, entries, count, swaps) || execution.stopped())
-                    return 0;
-                for (const auto &entry : swaps)
-                    entry.first->swap_content(*entry.second);
-                return 1;
-            }
-        } catch (...) {
-            Steps::Detail::contain_callback_failure(Orchestrator::instance(), STEP_FINALIZE_SLICING);
+        for (const PrintObject &candidate : execution.print().objects()) {
+            if (&candidate != target)
+                continue;
+            const PluginStorage &storage = *reinterpret_cast<const PluginStorage *>(execution.execution_storage());
+            std::vector<std::pair<ExtrusionEntity *, ExtrusionEntity *>> swaps;
+            if (!collect_infill_swaps(candidate, storage, entries, count, swaps) || execution.stopped())
+                return 0;
+            for (const auto &entry : swaps)
+                entry.first->swap_content(*entry.second);
+            return 1;
         }
     } catch (...) {
-        // Binding does not allocate; it only installs the existing execution.
-        // Keep the C boundary closed even if acquiring the binding ever fails.
+        Steps::Detail::contain_callback_failure(Orchestrator::instance(), STEP_FINALIZE_SLICING, execution.print_or_null());
     }
     return 0;
 }

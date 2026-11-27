@@ -71,7 +71,7 @@ void run_nozzle_cleaning(Print &print, const uint32_t run_count = 1)
         Steps::StepExtrusionEdition::clear(print);
         const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
         Steps::StepExtrusionEdition::run_step(orchestrator, print);
-        REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
+        REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
     }
 }
 

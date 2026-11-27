@@ -14,14 +14,15 @@ option definitions are finalized, preserving its avoidance-provider default.
 They are then deactivated before FFF/SLA configuration caches are created, so
 unrelated tests can choose editor chains without inserting travel geometry.
 
-Direct plugin tests borrow the Print's current execution context, or own one
-until their synchronous dispatch finishes. ScopedPrintRun restores the previous
-thread binding before destroying any context it owns.
+ScopedPrintRun reuses the Print's registered execution context, or creates a
+local one and registers it with the orchestrator. A nested scope for the same
+Print borrows the outer registration. On destruction, the scope removes only a
+registration it created, before destroying any local context it owns.
 
 Representative direct calls (branches are not a timeline):
 
     run_pipeline_plugin()
-        |-- ScopedPrintRun() [find or create the Print context and bind it]
+        |-- ScopedPrintRun() [find or create the Print context and register it]
         `-- Detail::run_pipeline_plugin() [dispatch through the validated table]
 
     plugin_test_startup_sets()
@@ -185,11 +186,11 @@ Representative direct calls (branches are not a timeline):
 namespace Slic3r::Test::Plugins {
 
 ScopedPrintRun::ScopedPrintRun(Orchestrator &host, Print &print)
-    : m_scope(host.enter_run([&]() -> Orchestrator::RunContext & {
+    : m_scope(host.register_run(print, [&]() -> Orchestrator::RunContext & {
         if (Orchestrator::RunContext *existing = host.find_run_context(&print))
             return *existing;
         return m_local.emplace();
-    }(), &print))
+    }()))
 {}
 
 void run_pipeline_plugin(Orchestrator &host, Print &print, slicing_step_t step, Plugin &plugin, void *payload)

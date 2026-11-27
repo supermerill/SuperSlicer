@@ -527,21 +527,21 @@ The storage provided per context belongs to `Orchestrator::m_plugin_storage` and
 
 Plugin instances are singletons: `plugin_ctx` and this storage designate the plugin, not a particular run or a Print. The `plugin_run_context::print` member identifies the Print for setup/setup_run/run; the optional callback `clear(plugin_ctx, print, plugin_storage)` receives the same key directly. A run-dependent cache must be partitioned by this identity, not by the temporary address of the context.
 
-Participant tracking belongs to the Print. Their presence does not mean their caches are invalid: a separate atomic flag signals cleanups caused by an invalidation or a failure. An unchanged apply does not traverse this tracking and does not cancel a valid worker; tracking reads needed for cleanup happen after the workers have stopped. An apply retry after a failed cleanup is still treated as an invalidation, even if the inputs have already been applied.
+The Print tracks legacy cleanup participants. Their presence does not mean their caches are invalid. The control thread sets a pending invalidation under `state_mutex`; a separate atomic flag marks a legacy cleanup failure for retry. An unchanged apply without either signal does not traverse the list or cancel a valid worker. Cleanup reads the list after workers have stopped. Consuming a pending invalidation or retry can return `APPLY_STATUS_INVALIDATED` even with identical inputs.
 
 ### Independent host executions
 
 For each independent print, the host creates an `Orchestrator::RunContext`.
 It holds the progress counters, stop flag and first known stop cause.
-The host keeps both this context and the scope returned by `enter_run(context, &print)`
+The host keeps both this context and the guard returned by `register_run(print, context)`
 alive until all execution workers have finished.
 
 A `plugin_host_context` carries a borrowed pointer to that context. Copying the
-pointer does not extend its lifetime. Plugin wrappers and C parallel loops associate
-it with each worker thread for the duration of a callback. A check with an explicit
-`Print` selects that Print's registered context. A check without a `Print` selects
-the calling thread's context. If that lookup finds none, it uses the shared stop state.
-Without an execution context, native C++ plugins use their own progress counters.
+pointer does not extend its lifetime. Typed workers receive their call explicitly;
+the C loops do not install a run on the thread. A check with an explicit `Print`
+selects its registered context. A generic 5.1 invocation without a Print uses
+the shared legacy stop state and cannot stop the calling pipeline run.
+Legacy C++ plugins without an execution context use their own progress counters.
 
 `PLUGIN_RUN_CONTEXT` 2.1 keeps the 2.0 prefix and places `progress_context` after it.
 Native `PluginBase` callbacks use these host-owned counters when supplied.
@@ -577,7 +577,7 @@ The GUI cancellation callback may release and then reacquire `state_mutex` while
 
 Invalidation of slicing parameters remains a control operation: the worker path does not invalidate parameters already prepared by apply when it refreshes the milestones. This prevents an unchanged apply from subsequently trying to recompute them during execution.
 
-A request handled by the worker is not left as a pending UI cleanup request: an identical apply must not interrupt the preparation of its export. A physical printer change also respects the barrier, before replacing its configuration. An apply that is only CHANGED without a confirmed stop does not consult the schedule to decide on a cleanup.
+Worker scheduling neither sets nor clears the pending control flag: an identical apply must not interrupt an export merely because the worker prepared it. A physical printer change also respects the barrier before replacing its configuration. An apply that is only CHANGED without a confirmed stop does not consult the schedule to decide on a cleanup.
 
 `StepExtrusionOrdering::clear()` only releases the plan and its Ordering copy; it marks no step. Replay policy belongs to the preceding entry points, not to output destructors.
 
@@ -804,7 +804,7 @@ Sources: `src/libslic3r/Api/host/steps/LayerHeightStep.hpp:20`, `src/libslic3r/S
 | `generate_surface()::output` | Local root initially empty, filled by the pattern | Content published by move; local handle not transferred |
 | `InfillPatternService::m_runtime_ids_by_plugin_id`, `m_patterns` | Local name ↔ ID/plugin registries, built once by the constructor and read-only afterwards | Lifetime of the step call that owns the service (`STEP_INFILL`, `STEP_SUPPORT` or `STEP_SUPPORT_TOOLPATH`), non-persistent IDs |
 | `InfillStepHostContext::recipe_modifier_plugins` | List of borrowed providers | Step context lifetime |
-| `run_ctx_generate_infill::{host_context,resolve_pattern_id,pattern_plugin_id,report_pattern_assignments,modify_surface_recipe,generate_pattern,append_region_island_extrusion}` | Borrowed `InfillStepHostContext` with the pattern service, copied discovery groups and recipe-modifier contexts; no exception crosses these callbacks. `resolve_pattern_id` returns INVALID on a contained failure, while normal inactive-id fallback remains a warning; `pattern_plugin_id` is never NULL and returns "" for an unknown id. `report_pattern_assignments` copies generator-owned arrays during `setup_run()`; a contained failure requests a stop before pattern initialization. `modify_surface_recipe` runs modifiers in priority order against one mutable recipe; the chain stops on failure and preserves earlier edits, so the recipe is not consumed. `generate_pattern` returns 0 and empties caller-owned output on a contained failure or pending stop; ordinary refusals keep their existing result and message. `append_region_island_extrusion` stages moved children before appending to the role bucket; on failure, previously published paths remain unchanged, while the caller-owned source may be partly consumed. That callback has no print handle, so print cancellation is handled by the generator and runner. Other failures add a plugin error message and request cancellation | The context and runtime IDs live only for the current `STEP_INFILL` call. The host retains copied assignments and their borrowed print-geometry handles until the call ends; source arrays need only survive their report callback |
+| `run_ctx_generate_infill` and `infill_island_emission` | The borrowed object record gives access to the host's pattern service, copied discovery groups and recipe modifiers. Pattern lookup reports an invalid ID on failure, and the ID-to-name callback returns an empty string for an unknown ID. During pipeline `setup`, `report_pattern_assignments` copies the input arrays and `modify_surface_recipe` edits the caller's recipe in priority order. During `run`, `run_island` lends an emission permission. `append_region_island_extrusion` rejects a closed permission, a wrong thread or a foreign region before moving anything. It stages source children before publishing; a staging failure leaves the destination unchanged but may consume part of the source. No exception crosses these callbacks | The context, IDs, copied assignments and their borrowed Print handles live until the batch ends. The permission closes when its body returns but stays addressable until the batch ends |
 | `InfillPatternService::Pattern::{host_context,execution_error,run_context}`, `InfillStepHostContext::recipe_modifier_host_contexts` | Owned contexts for the callbacks; pattern contexts and plugin storage entries are created before any call, so calls may run concurrently | Lifetime of the step call |
 | `support_demand_get_island_mutable(run_ctx, island)` or `support_demand_get_island_mutable_v2(call, island)` | Host functions returning the island-owned demand (`LayerSliceIsland::m_support_demand`); edits during a step are refused outside `STEP_SUPPORT_DEMAND`..`STEP_SUPPORT` | The collection lives as long as the island |
 | `run_ctx_support_toolpath::{print,object}` | Borrowed whole-object context at `STEP_SUPPORT_TOOLPATH`, after `STEP_SUPPORT` and before `STEP_SKIRT_BRIM`; selected role algorithms read support surfaces and write auxiliary region-island extrusions through data-tree mutators. A contact provider may replace a region-island's surface collection with `layer_region_island_set_fill_surfaces()` to hand areas back: geometry, order, properties and other flags are preserved, and only contact is cleared | Replacement invalidates all old surface and geometry handles for that collection; only the recreated surfaces remain valid. Auxiliary editing remains allowed through `STEP_FINALIZE_SLICING`; outputs are destroyed with auxiliary layers at a `None`/`Slicing` replay, with no separate dispatcher cleanup |

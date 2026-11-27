@@ -529,7 +529,8 @@ TEST_CASE("Support pattern relay preserves refusal order and contains probe fail
     CHECK(result == 0);
     CHECK(pattern_wrote_before_failure);
     CHECK(output.child_count() == 0);
-    CHECK(host.is_plugin_cancelled());
+    CHECK(host.is_plugin_cancelled(&print));
+    CHECK_FALSE(host.is_plugin_cancelled());
     const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
     CHECK(has_error_message(messages, "probe pattern run failure", probe_pattern_id));
     CHECK(std::count_if(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {

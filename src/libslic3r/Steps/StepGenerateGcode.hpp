@@ -30,8 +30,7 @@ void prepare(Print &print);
 bool validate_pre(const Orchestrator &orchestrator, const Print &print, std::string *error = nullptr);
 bool validate_post(const Print &print, std::string *error = nullptr);
 // Generate the file with the selected plugins and return the Reader plugin ID.
-// Keep an Orchestrator::RunScope bound to the Print (see Orchestrator::enter_run)
-// while any pipeline plugin can be selected.
+// Keep the Print registered with Orchestrator::register_run while any pipeline plugin can be selected.
 std::string run_step(Orchestrator &orchestrator, Print &print, const std::string &path);
 
 } // namespace Steps::StepGenerateGcode

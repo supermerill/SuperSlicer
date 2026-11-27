@@ -169,7 +169,7 @@ void run_pre_sort(Print &print)
     orchestrator.reset_plugin_cancel();
     const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
     Steps::StepExtrusionOrdering::run_step(orchestrator, print);
-    REQUIRE_FALSE(orchestrator.is_plugin_cancelled());
+    REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
 }
 
 /* Read the direct estimate attached to one extrusion root. */

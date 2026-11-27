@@ -176,8 +176,8 @@ inline bool owner_callback_stopped(Orchestrator &orchestrator, slicing_step_t st
     return true;
 }
 
-// Claim the first host failure for this Print or for the execution bound to this thread.
-// A supplied owner without an execution must not stop another run or the global host.
+// Claim the first host failure for the supplied Print or use the shared stop flag without a Print.
+// A supplied Print without a registration must not stop another run or the shared host.
 inline bool claim_first_host_failure(Orchestrator &orchestrator, const Print *print)
 {
     if (print != nullptr && print->canceled())
@@ -195,9 +195,9 @@ inline bool claim_first_host_failure(Orchestrator &orchestrator, const Print *pr
 // PluginStopped keeps the stop requested without adding a message.
 // CanceledException is left for the runner to rethrow at the next phase boundary.
 // Other exceptions request a host-failure stop, then try to log and queue an error message.
-// Infill and layer extrusion editing share first-stop arbitration with their plugins.
+// When given a Print, only the first failure of its run is reported.
 // Failure to build or record that message must not undo the stop request.
-inline void contain_callback_failure(Orchestrator &orchestrator, slicing_step_t step, const Print *print = nullptr) noexcept
+inline void contain_callback_failure(Orchestrator &orchestrator, slicing_step_t step, const Print *print) noexcept
 {
     // Request the cancellation first (the request functions are noexcept); logging and message creation
     // allocate, so their failure is swallowed: it must neither escape nor undo the cancellation request.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Typed parallel callbacks do not install their run on the worker thread.
+  A generic Orchestrator 5.1 call made without a Print uses the shared
+  legacy stop flag, not the pipeline caller's run. The generic runner does
+  not dispatch perimeter or infill generators; use their typed batches.
+
 - Infill generators require ABI 3.0. The host lends the `run_island` body
   an opaque permission that the body must pass to the extrusion append
   callback. `InfillBatch` and `InfillIsland` replace the legacy Python

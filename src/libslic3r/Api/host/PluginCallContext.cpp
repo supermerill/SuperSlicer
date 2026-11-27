@@ -20,24 +20,21 @@
 // forwarding it to the orchestrator. The existing orchestrator callbacks queue diagnostics and
 // publish progress, using the Print and run explicitly supplied by the host.
 // A loop owns its TBB cancellation group and destroys each callback's scratch
-// storage before joining. Older host operations can find their run through a
-// RunScope that restores the worker's previous run on return. Service calls
-// instead observe their explicit run and optional parent without binding
+// storage before joining. Each callback receives the same call handle.
+// Service calls observe their explicit run and optional parent without binding
 // thread state. Local service calls can report an error without stopping the
 // enclosing run; shared service calls stop it. A legacy parent's cancellation
 // callback is polled with its opaque data unchanged.
 // The caller keeps the context and user data alive.
 //
-//   PluginExecution::PluginExecution -> bind the borrowed host state
+//   PluginExecution::PluginExecution -> borrow the host state for this call
 //   plugin_call_is_cancelled -> stopped -> local failure or an external stop
 //   plugin_call_report_warning -> report_warning -> queue diagnostic
 //   plugin_call_report_error -> report_error -> unless the parent stopped, mark failed, queue diagnostic, stop run if shared
 //   plugin_call_report_progress -> report_progress -> clamp, drop non-increasing updates without text, publish
 //   plugin_call_execution_storage -> execution_storage -> borrow owned storage
-//   PluginExecution::legacy_context -> lend the same execution to a per-item generator body
 //   plugin_call_parallel_for -> TBB range dispatch
 //       -> poll cancellation, then call the plugin with local scratch
-//       -> for ambient runs, restore the thread's previous run on return or exception
 //       -> on host failure after a callback, join and report an execution error
 //   PluginExecution destructor -> release owned storage and its allocations
 
@@ -97,12 +94,7 @@ int32_t plugin_call_parallel_for(const plugin_call_context *ctx, uint32_t begin,
                 called.store(true);
                 try {
                     storage_handle *storage = reinterpret_cast<storage_handle *>(&scratch);
-                    if (execution.uses_ambient_run()) {
-                        const Slic3r::Orchestrator::RunScope run_scope = execution.bind_run();
-                        fn(ctx, index, storage, user_data);
-                    } else {
-                        fn(ctx, index, storage, user_data);
-                    }
+                    fn(ctx, index, storage, user_data);
                 } catch (...) {
                     try {
                         BOOST_LOG_TRIVIAL(error) << "Exception escaped a plugin_call_parallel_for callback";
@@ -122,21 +114,6 @@ int32_t plugin_call_parallel_for(const plugin_call_context *ctx, uint32_t begin,
 }
 
 namespace Slic3r {
-
-plugin_run_context PluginExecution::legacy_context(void *data) const noexcept
-{
-    plugin_run_context context = {};
-    context.step = m_context.step;
-    context.print = reinterpret_cast<const print_handle *>(m_context.print);
-    context.plugin_storage = execution_storage();
-    context.data = data;
-    context.host_context = &m_context;
-    context.is_cancelled = orchestrator_plugin_is_cancelled;
-    context.report_warning = orchestrator_plugin_report_warning;
-    context.report_error = orchestrator_plugin_report_error;
-    context.report_progress = orchestrator_plugin_report_progress;
-    return context;
-}
 
 PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print &print, slicing_step_t step,
                                  Orchestrator::RunContext &run_context, std::atomic_bool *first_error)
@@ -175,11 +152,6 @@ const PluginExecution *PluginExecution::from_handle(const plugin_call_context *c
     if (call == nullptr || call->execution == nullptr || call->execution->handle() != call)
         return nullptr;
     return call->execution;
-}
-
-Orchestrator::RunScope PluginExecution::bind_run() const
-{
-    return m_context.orchestrator->bind_run(&m_context);
 }
 
 bool PluginExecution::failed() const noexcept

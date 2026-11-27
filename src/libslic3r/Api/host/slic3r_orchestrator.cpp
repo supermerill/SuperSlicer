@@ -75,7 +75,7 @@ Representative direct calls (branches are not a timeline):
         |-- to_orchestrator()
         |-- host_orchestrator->owns_plugin()
         |-- host_orchestrator->execute_plugin()
-        `-- Slic3r::c_api_executions_cancel_on_error()
+        `-- execute_plugin() [use the shared stop policy]
 */
 
 extern "C" {
@@ -549,7 +549,7 @@ raw_plugin_execution_status orchestrator_execute_plugin(
         Slic3r::Print *host_print = reinterpret_cast<Slic3r::Print *>(
             const_cast<print_handle *>(print));
         return host_orchestrator->execute_plugin(*host_plugin, host_print, payloads, run_count,
-                                                 Slic3r::c_api_executions_cancel_on_error());
+                                                 true);
     } catch (...) {
         return RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
     }
@@ -783,7 +783,7 @@ int orchestrator_plugin_is_cancelled(plugin_host_context *host_context)
         return 0;
 
     // Poll user cancellation on the Print and plugin cancellation on the supplied execution.
-    // If none is supplied, Orchestrator uses this thread's execution or the shared stop flag.
+    // The generic runner can operate without a registered Print; it uses the shared legacy stop flag.
     const bool print_cancelled =
         host_context->print != nullptr && host_context->print->canceled();
     const bool plugin_cancelled = host_context->run_context != nullptr ?

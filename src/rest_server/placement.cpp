@@ -220,7 +220,7 @@ ArrangeOutcome arrange_instances(
     Print print;
     Orchestrator::RunContext run_context;
     Orchestrator &orchestrator = Orchestrator::instance();
-    Orchestrator::RunScope run_scope = orchestrator.enter_run(run_context, &print);
+    const Orchestrator::RunRegistration registration = orchestrator.register_run(print, run_context);
     const ModelObjectPtrs print_objects = print_scene.object_ptrs();
     for (ModelObject *object : print_objects)
         print.auto_assign_extruders(object);

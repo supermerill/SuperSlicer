@@ -588,10 +588,7 @@ TEST_CASE("Shared host containment stops the bound layer height worker and the s
             }), slic3r_api::PluginCancelled);
         CHECK_FALSE(host.is_plugin_cancelled(&other));
     }
-    {
-        const Orchestrator::RunScope unbound = host.bind_run(nullptr);
-        CHECK_FALSE(host.is_plugin_cancelled());
-    }
+    CHECK_FALSE(host.is_plugin_cancelled());
     CHECK(run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Host);
     CHECK(other_run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Unknown);
     CHECK(print.object(0).layer_profile() == before);

@@ -223,7 +223,7 @@ CustomGCodeMode current_custom_gcode_mode(const Model &scene, const DynamicPrint
     Model print_scene(scene);
     Print print;
     Orchestrator::RunContext run_context;
-    Orchestrator::RunScope run_scope = Orchestrator::instance().enter_run(run_context, &print);
+    const Orchestrator::RunRegistration registration = Orchestrator::instance().register_run(print, run_context);
     for (ModelObject *object : print_scene.object_ptrs()) {
         // The mode depends on region configs only: keep every range bound below the largest value
         // scale_to_layer_coord accepts (10000 mm, asserted), dropping ranges that start beyond it.

@@ -100,7 +100,7 @@ Representative direct calls (branches are not a timeline):
         `-- StepPipeline::run_gcode()
 
     StepPipeline::run_slice()
-        |-- find_run_context() / enter_run() [bind the borrowed or local context]
+        |-- find_run_context() / register_run() [associate the borrowed or local context with the Print]
         |-- reset_plugin_cancel() [reset only the bound Print]
         |-- print.prepare_checkpoint_resume()
         |-- run_layer_height_generation()
@@ -109,7 +109,7 @@ Representative direct calls (branches are not a timeline):
         `-- run_remaining_steps()
 
     StepPipeline::run_gcode()
-        |-- find_run_context() / enter_run() [bind the borrowed or local context]
+        |-- find_run_context() / register_run() [associate the borrowed or local context with the Print]
         |-- reset_plugin_cancel() [reset only the bound Print]
         |-- print.prepare_checkpoint_resume()
         |-- initialize_pipeline_progress()
@@ -1380,7 +1380,7 @@ void StepPipeline::run_slice(Orchestrator &orchestrator, Print &print)
     Orchestrator::RunContext *context = orchestrator.find_run_context(&print);
     if (context == nullptr)
         context = &local_context.emplace();
-    Orchestrator::RunScope scope = orchestrator.enter_run(*context, &print);
+    const Orchestrator::RunRegistration registration = orchestrator.register_run(print, *context);
     const std::string path;
     orchestrator.reset_plugin_cancel(&print);
     const Checkpoint checkpoint = print.current_checkpoint();
@@ -1417,7 +1417,7 @@ std::string StepPipeline::run_gcode(Orchestrator &orchestrator, Print &print,
     Orchestrator::RunContext *context = orchestrator.find_run_context(&print);
     if (context == nullptr)
         context = &local_context.emplace();
-    Orchestrator::RunScope scope = orchestrator.enter_run(*context, &print);
+    const Orchestrator::RunRegistration registration = orchestrator.register_run(print, *context);
     orchestrator.reset_plugin_cancel(&print);
     // A direct G-code invocation does not execute the three slice-prefix
     // steps. A continuation after run_slice() keeps the complete plan already

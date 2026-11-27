@@ -875,7 +875,6 @@ void invoke_module(const PerimeterModuleExecution &module, PerimeterRunContext &
     PluginExecution *previous = std::exchange(run.active_module, module.execution.get());
     const plugin_call_context *previous_call = std::exchange(context.call, module.execution->handle());
     try {
-        const Orchestrator::RunScope scope = module.execution->bind_run();
         hook(*module.table, module.execution->handle());
     } catch (...) {
         if (!stopped_before_hook)

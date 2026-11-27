@@ -1,10 +1,19 @@
-// Public-route workflows on a loopback TCP listener. Hooks only hold workers
-// at barriers; all session, configuration and result assertions use HTTP.
+// Public-route workflows on a loopback TCP listener. Hooks hold workers at
+// barriers and correlate E3 sessions with calls in a real pipeline provider.
+// Session state, configuration and results are observed through HTTP.
 #include <catch_main.hpp>
 #include "rest_e2e_client.hpp"
+#include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
+#include "libslic3r/Utils.hpp"
 
+#include <atomic>
 #include <condition_variable>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
 
 using namespace RestServerTest;
 using namespace RestServerTest::E2E;
@@ -54,6 +63,54 @@ private:
 struct Release {
     std::shared_ptr<Gate> gate;
     ~Release() { gate->release(); }
+};
+
+// An ungrouped post-slicing observer leaves the geometry unchanged. Its own
+// progress call reaches the session observer synchronously on this worker.
+class E3Provider final :
+    public slic3r_api::PluginPipeline<pipeline_post_slicing_payload, slic3r_api::EmptySession> {
+public:
+    struct Observation {
+        const E3Provider *provider;
+        const print_handle *print;
+        const plugin_call_context *call;
+        std::atomic_bool stopped{false};
+    };
+    // The test host owns the registration; the provider outlives the REST fixture.
+    explicit E3Provider(orchestrator_handle *host) : PluginPipeline(host) {}
+    static constexpr const char *id = "test.rest.e3.common_provider";
+    inline static thread_local std::shared_ptr<Observation> reporting;
+
+private:
+    // Publish the id used to enable the provider for both sessions.
+    const char *id_impl() const noexcept override { return id; }
+    // Run after the engine has created each Print and sliced its source objects.
+    slicing_step_t step_impl() const noexcept override { return STEP_POST_SLICING; }
+    // Stay independent of selectors and other provider ids.
+    const char *exclusive_group_impl() const noexcept override { return ""; }
+    // Declare no dependency.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Run before the post-slicing editors.
+    int32_t priority_impl() const noexcept override { return -10000; }
+    // Open a session without keeping the payload.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(
+        slic3r_api::PluginCall, pipeline_post_slicing_payload &) const override
+    {
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Lend the observation through one synchronous progress callback, then
+    // record whether this call, not a sibling call, was stopped at the barrier.
+    void pipeline_run(slic3r_api::PluginCall call, pipeline_post_slicing_payload &batch,
+                      slic3r_api::EmptySession &) const override
+    {
+        if (batch.count == 0 || batch.objects[0].print == nullptr)
+            throw std::runtime_error("E3 expected a sliced Print");
+        std::shared_ptr<Observation> observation(new Observation{this, batch.objects[0].print, call.context()});
+        reporting = observation;
+        call.progress(0.5, "E3 provider progress");
+        reporting.reset();
+        observation->stopped.store(call.cancelled(), std::memory_order_release);
+    }
 };
 
 std::string session(const Client &client, const std::string &name = "E2E");
@@ -406,14 +463,31 @@ TEST_CASE("E2 accounts authentication and ownership", "[rest_e2e][E2]")
     }
 }
 
+// Join both calls of the same provider at the barrier and stop only Alice's Print.
 TEST_CASE("E3 simultaneous engines cancel independently", "[rest_e2e][E3]")
 {
     ensure_engine_initialized();
+    Slic3r::Orchestrator &host = Slic3r::Orchestrator::instance();
+    static E3Provider provider(host.handle());
+    if (host.get_plugin(E3Provider::id) == nullptr)
+        REQUIRE(host.register_plugin(provider.c_instance()));
+    const Slic3r::ScopeGuard deactivate([&] { host.set_plugin_active(E3Provider::id, false); });
+    REQUIRE(host.set_plugin_active(E3Provider::id, true));
+    std::mutex observations_mutex;
+    std::map<std::string, std::shared_ptr<E3Provider::Observation>> observations;
     RestServerFixture fixture({}, true, true);
     fixture.stop();
     const std::shared_ptr<Gate> gate = std::make_shared<Gate>(2);
     Release release{gate};
-    fixture.set_progress_observer([gate](const std::string &id) { gate->enter(id); });
+    fixture.set_progress_observer([&](const std::string &id) {
+        if (!E3Provider::reporting)
+            return;
+        {
+            std::lock_guard<std::mutex> lock(observations_mutex);
+            observations.emplace(id, E3Provider::reporting);
+        }
+        gate->enter(id);
+    });
     fixture.start();
     const Client alice{fixture, login(fixture, "Alice")}, bob{fixture, login(fixture, "Bob")};
     const std::string a = session(alice), b = session(bob);
@@ -423,6 +497,23 @@ TEST_CASE("E3 simultaneous engines cancel independently", "[rest_e2e][E3]")
     REQUIRE(alice.post(a + "/slice").result() == http::status::accepted);
     REQUIRE(bob.post(b + "/slice").result() == http::status::accepted);
     REQUIRE(gate->wait());
+    std::shared_ptr<E3Provider::Observation> call_a, call_b;
+    {
+        std::lock_guard<std::mutex> lock(observations_mutex);
+        REQUIRE(observations.size() == 2);
+        const std::string a_id = a.substr(std::string("/session/").size());
+        const std::string b_id = b.substr(std::string("/session/").size());
+        REQUIRE(observations.count(a_id) == 1);
+        REQUIRE(observations.count(b_id) == 1);
+        call_a = observations.at(a_id);
+        call_b = observations.at(b_id);
+    }
+    CHECK(call_a->provider == &provider);
+    CHECK(call_b->provider == &provider);
+    REQUIRE(call_a->call != nullptr);
+    REQUIRE(call_b->call != nullptr);
+    CHECK(call_a->call != call_b->call);
+    CHECK(call_a->print != call_b->print);
     for (const nlohmann::json &state : {json_ok(alice.get(a + "/state")), json_ok(bob.get(b + "/state"))}) {
         CHECK(state.at("etat") == "slicing");
         CHECK((state.at("primary_percentage").get<int>() >= 0 || state.at("secondary_percentage").get<int>() >= 0));
@@ -433,7 +524,11 @@ TEST_CASE("E3 simultaneous engines cancel independently", "[rest_e2e][E3]")
     wait_state(alice, a, "ready");
     wait_state(bob, b, "sliced");
     CHECK_FALSE(gate->timed_out());
-    REQUIRE(bob.get(b + "/get_gcode").result() == http::status::ok);
+    CHECK(call_a->stopped.load(std::memory_order_acquire));
+    CHECK_FALSE(call_b->stopped.load(std::memory_order_acquire));
+    const HttpResponseMessage gcode = bob.get(b + "/get_gcode");
+    REQUIRE(gcode.result() == http::status::ok);
+    CHECK(gcode.body().find("\nG1 ") != std::string::npos);
     require_error(alice.get(a + "/get_gcode"), http::status::conflict, "no_gcode");
     clean(fixture, 1);
     sliced(alice, a);

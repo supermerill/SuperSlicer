@@ -295,6 +295,8 @@ SLIC3R_HOST_API slicing_step_t orchestrator_plugin_step(
 /*
 Execute one active plugin through the legacy lifecycle. The plugin must
 provide setup, setup_run and run, or this returns RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT.
+Typed-only island generators are not dispatched here, even if their table
+includes the legacy callbacks. A null Print does not inherit a pipeline run.
 
 setup() runs once with data == NULL. The host then calls setup_run() once for
 each payload, waits for every setup_run() call, and calls run() once for each

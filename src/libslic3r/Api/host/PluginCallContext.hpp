@@ -51,10 +51,6 @@ public:
     { return m_context.orchestrator == &host && print_or_null() == print; }
     // Borrow the run shared by the caller and its service bindings.
     Orchestrator::RunContext &run_context() const noexcept { return m_run_context; }
-    // Make the borrowed run active on this thread until the returned scope ends.
-    Orchestrator::RunScope bind_run() const;
-    // Tell whether workers must expose an ambient run to older host operations.
-    bool uses_ambient_run() const noexcept { return !m_service_call; }
     // Borrow the Print for a pipeline execution that controls data-tree edits.
     const Print &print() const noexcept { assert(print_or_null() != nullptr); return *print_or_null(); }
     // Borrow the Print if the caller supplied one.
@@ -87,9 +83,6 @@ public:
     { orchestrator_plugin_report_progress(&m_context, fraction, message); }
     // Borrow the storage owned by this execution; it and its allocations live until the execution is destroyed.
     storage_handle *execution_storage() const noexcept;
-    // Return a legacy view borrowing the payload and this execution's storage and host callbacks.
-    // No ownership is transferred. Legacy progress counters are absent.
-    plugin_run_context legacy_context(void *data) const noexcept;
 
 private:
     const plugin_call_context m_handle{this};
