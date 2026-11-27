@@ -453,7 +453,7 @@ TEST_CASE("Pipeline interface has an independent 1.0 ABI", "[plugins][abi][pipel
 }
 
 // Check version negotiation through the static id table and the package manifest.
-TEST_CASE("Perimeter module interface has an independent 1.0 ABI", "[plugins][abi][perimeter]")
+TEST_CASE("Perimeter module interface has an independent 2.0 ABI", "[plugins][abi][perimeter]")
 {
     static_assert(SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE == 64);
     std::vector<slic3r_major_minor_version> table(SLIC3R_PLUGIN_API_COUNT);
@@ -461,8 +461,8 @@ TEST_CASE("Perimeter module interface has an independent 1.0 ABI", "[plugins][ab
         SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR};
     const std::string prefix = "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
         plugin_types_abi + "slic3r_perimeter_generation_module.h=";
-    for (const slic3r_major_minor_version version : {slic3r_major_minor_version{1, 0}, {1, 1}, {2, 0}}) {
-        const bool expected = version.major == 1 && version.minor == 0;
+    for (const slic3r_major_minor_version version : {slic3r_major_minor_version{1, 0}, {1, 1}, {2, 0}, {2, 1}}) {
+        const bool expected = version.major == 2 && version.minor == 0;
         table[SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE] = version;
         CHECK(validate_plugin_api_table(table).compatible() == expected);
         PluginPackageMetadata metadata;
@@ -496,17 +496,17 @@ TEST_CASE("Infill services have independent 1.0 ABIs", "[plugins][abi][infill]")
     }
 }
 
-// Verify that an older perimeter generator remains ABI compatible with the island batch.
-TEST_CASE("Perimeter 1.1 accepts generators built for perimeter 1.0", "[plugins][abi][perimeter]")
+// Verify that changed island callbacks require the same major.
+TEST_CASE("Perimeter 2.0 rejects legacy island callbacks", "[plugins][abi][perimeter]")
 {
     const std::string prefix = "[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
         plugin_types_abi + "steps/slic3r_step_perimeter.h=";
-    for (const char *version : {"1.0", "1.1", "1.2", "2.0"}) {
+    for (const char *version : {"1.0", "1.1", "1.2", "2.0", "2.1"}) {
         CAPTURE(version);
         PluginPackageMetadata metadata;
         std::string error;
         REQUIRE(parse_plugin_package_metadata(prefix + version + "\n", metadata, error));
-        CHECK(metadata.compatibility.compatible() == (std::string_view(version) == "1.0" || std::string_view(version) == "1.1"));
+        CHECK(metadata.compatibility.compatible() == (std::string_view(version) == "2.0"));
     }
 }
 

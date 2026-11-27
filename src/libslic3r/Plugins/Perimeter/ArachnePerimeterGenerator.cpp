@@ -119,7 +119,7 @@ namespace {
 
 // Group the borrowed island's regions and lend state to its host traversal.
 // Return zero on stop or failure and report exceptions without crossing the C ABI.
-int32_t generate_island(void *, const plugin_run_context *run_ctx) noexcept;
+int32_t generate_island(void *, const plugin_call_context *call, const run_ctx_generate_perimeter *ctx) noexcept;
 
 const char *k_arachne_perimeter_generator_id = "perimeter.generator.arachne";
 const char *k_no_dependencies[] = { nullptr };
@@ -172,14 +172,14 @@ void append_arachne_line(Slic3r::ExtrusionEntity &dst,
                          size_t biggest_inset_idx, size_t inset_offset,
                          const Slic3r::PrintConfig &print_config,
                          const Slic3r::Flow &external_flow, const Slic3r::Flow &internal_flow,
-                         const plugin_run_context *run_ctx);
+                         PluginCall run_ctx);
 
 // Build one owned generic tree in Arachne's path order, checking cancellation between lines.
 Slic3r::ExtrusionEntity make_arachne_extrusions(
     const std::vector<Slic3r::Arachne::VariableWidthLines> &perimeters, size_t inset_offset,
     const Slic3r::PrintConfig &print_config,
     const Slic3r::Flow &external_flow, const Slic3r::Flow &internal_flow,
-    const plugin_run_context *run_ctx);
+    PluginCall run_ctx);
 
 const Slic3r::Layer *to_layer(const layer_handle *handle)
 {
@@ -202,7 +202,7 @@ Slic3r::Flow perimeter_flow(const Slic3r::LayerRegion &region, const bool extern
 }
 
 size_t max_inset_idx(const std::vector<Slic3r::Arachne::VariableWidthLines> &perimeters,
-                     const plugin_run_context *run_ctx)
+                     PluginCall run_ctx)
 {
     size_t out = 0;
     for (const Slic3r::Arachne::VariableWidthLines &perimeter : perimeters) {
@@ -234,7 +234,7 @@ Slic3r::ExtrusionPaths variable_width_paths(const Slic3r::Arachne::ExtrusionLine
                                             const Slic3r::ExtrusionRole role,
                                             const Slic3r::Flow &flow,
                                             const Slic3r::PrintConfig &print_config,
-                                            const plugin_run_context *run_ctx)
+                                            PluginCall run_ctx)
 {
     if (line.size() < 2 || line.is_zero_length())
         return {};
@@ -281,7 +281,7 @@ void append_arachne_line(Slic3r::ExtrusionEntity &dst,
                          const Slic3r::PrintConfig &print_config,
                          const Slic3r::Flow &external_flow,
                          const Slic3r::Flow &internal_flow,
-                         const plugin_run_context *run_ctx)
+                         PluginCall run_ctx)
 {
     if (line.size() < 2 || line.is_zero_length())
         return;
@@ -329,7 +329,7 @@ Slic3r::ExtrusionEntity make_arachne_extrusions(
     const Slic3r::PrintConfig &print_config,
     const Slic3r::Flow &external_flow,
     const Slic3r::Flow &internal_flow,
-    const plugin_run_context *run_ctx)
+    PluginCall run_ctx)
 {
     Slic3r::ExtrusionEntity extrusion(Slic3r::ExtrusionEntity::Children(), true, true, false);
     const size_t biggest_inset_idx = max_inset_idx(perimeters, run_ctx);
@@ -379,12 +379,13 @@ int32_t generate_node(void *generator_context,
 {
     const ArachneGeneratorState *state = reinterpret_cast<const ArachneGeneratorState *>(generator_context);
     if (state == nullptr || state->layer == nullptr || state->print == nullptr || state->region == nullptr ||
-        context == nullptr || context->run_ctx == nullptr ||
+        context == nullptr || context->call == nullptr ||
         node == nullptr || node->extrusions == nullptr || inner_areas_out == nullptr ||
         inner_fill_areas_out == nullptr)
         return 0;
 
-    throw_if_cancelled(context->run_ctx);
+    const PluginCall call(context->call);
+    call.throw_if_cancelled();
 
     const Slic3r::ExPolygon *area = node_area(*node);
     if (area == nullptr || area->empty())
@@ -401,7 +402,7 @@ int32_t generate_node(void *generator_context,
     Slic3r::ExPolygons fill_no_overlap = Slic3r::ExPolygons{ *area };
     if (node->perimeter_needed > 0) {
         Slic3r::Polygons outlines = Slic3r::to_polygons(*area);
-        throw_if_cancelled(context->run_ctx);
+        call.throw_if_cancelled();
         Slic3r::Arachne::WallToolPaths wall_tool_paths(outlines,
                                                        outer_flow.scaled_spacing(),
                                                        outer_flow.scaled_width(),
@@ -412,30 +413,30 @@ int32_t generate_node(void *generator_context,
                                                        state->layer->unscaled_height(),
                                                        region_config,
                                                        print_config);
-        throw_if_cancelled(context->run_ctx);
+        call.throw_if_cancelled();
         const std::vector<Slic3r::Arachne::VariableWidthLines> &perimeters =
             wall_tool_paths.getToolPaths();
-        throw_if_cancelled(context->run_ctx);
+        call.throw_if_cancelled();
         Slic3r::ExtrusionEntity extrusion =
             make_arachne_extrusions(perimeters, node->perimeter_idx, print_config, outer_flow, inner_flow,
-                                    context->run_ctx);
-        throw_if_cancelled(context->run_ctx);
+                                    call);
+        call.throw_if_cancelled();
         extrusion_move_from(node->extrusions, reinterpret_cast<extrusion_entity_handle *>(&extrusion));
 
-        throw_if_cancelled(context->run_ctx);
+        call.throw_if_cancelled();
         fill_no_overlap = Slic3r::union_ex(wall_tool_paths.getInnerContour());
-        throw_if_cancelled(context->run_ctx);
+        call.throw_if_cancelled();
         if (fill_no_overlap.empty())
             fill_no_overlap = Slic3r::ExPolygons{ *area };
     }
 
-    throw_if_cancelled(context->run_ctx);
+    call.throw_if_cancelled();
     Slic3r::ExPolygons fill_areas = Slic3r::offset_ex(
         fill_no_overlap, 0.25 * double(inner_flow.scaled_spacing()));
-    throw_if_cancelled(context->run_ctx);
+    call.throw_if_cancelled();
     fill_no_overlap = Slic3r::ensure_valid(std::move(fill_no_overlap));
 
-    throw_if_cancelled(context->run_ctx);
+    call.throw_if_cancelled();
     *to_expolygons(inner_areas_out) = std::move(fill_no_overlap);
     *to_expolygons(inner_fill_areas_out) = std::move(fill_areas);
     return 1;
@@ -491,11 +492,11 @@ void ArachnePerimeterGenerator::pipeline_run(
 }
 
 namespace {
-int32_t generate_island(void *, const plugin_run_context *run_ctx) noexcept
+int32_t generate_island(void *, const plugin_call_context *call_handle, const run_ctx_generate_perimeter *ctx) noexcept
 try
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_generate_perimeter *ctx = plugin_ctx_as_generate_perimeter(run_ctx);
+    const PluginCall call(call_handle);
+    call.throw_if_cancelled();
     if (ctx == nullptr || ctx->island == nullptr || ctx->layer == nullptr || ctx->print == nullptr ||
         ctx->run_region_group == nullptr)
         return 0;
@@ -512,7 +513,7 @@ try
     // WallToolPaths reads the wall settings. Regions that agree on all of them
     // share one tree; an accept-all clip keeps the whole slice when every
     // region agrees.
-    RegionSettings settings(run_ctx->plugin_storage,
+    RegionSettings settings(call.storage(),
                             island,
                             {{ k_perimeters_key,
                                k_perimeter_extruder_key,
@@ -559,7 +560,7 @@ try
 
         StoredExPolygonCollection root_areas = clip.intersections(island.slice());
         for (ExPolygon root_area : root_areas) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             if (ctx->run_region_group(ctx,
                                       handles.data(),
                                       uint32_t(handles.size()),
@@ -567,7 +568,7 @@ try
                                       &state,
                                       &generate_node) == 0)
                 return 0;
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         }
     }
 
@@ -577,11 +578,11 @@ catch (const PluginCancelled &) {
     return 0;
 }
 catch (const std::exception &error) {
-    report_error(run_ctx, error.what());
+    PluginCall(call_handle).error(error.what());
     return 0;
 }
 catch (...) {
-    report_error(run_ctx, "Unknown exception in Arachne perimeter generation");
+    PluginCall(call_handle).error("Unknown exception in Arachne perimeter generation");
     return 0;
 }
 } // namespace

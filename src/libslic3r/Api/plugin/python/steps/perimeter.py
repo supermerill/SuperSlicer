@@ -9,8 +9,7 @@ Python helper for the perimeter generation plugin step.
 Pipeline providers receive a PerimeterBatch. During run, call run_island
 once per assigned island unless stopped, from the execution thread or a
 task bound to it. The body borrows a PerimeterIsland until it returns.
-Legacy providers receive a PerimeterContext for the current island.
-Both paths group compatible layer regions and call
+Group compatible layer regions and call
 run_region_group(). The host owns the perimeter-node tree, calls registered
 perimeter modules before/after each generated ring, and publishes the final
 extrusions and fill areas back into the layer data tree.
@@ -18,7 +17,7 @@ extrusions and fill areas back into the layer data tree.
 Context contents
 ----------------
 
-PerimeterIsland and PerimeterContext expose:
+PerimeterIsland exposes:
 
 * read-only perimeter_print(), perimeter_object(), perimeter_layer(), and
   perimeter_island() views for the island being processed;
@@ -60,10 +59,8 @@ from slic3r_api_generated import (
     PerimeterNode,
     PerimeterNodeSpan,
     PipelinePerimeterPayload,
-    PluginRunContext,
     RAW_EXTRUSION_ROLE_INTERNAL_PERIMETER,
     RunCtxGeneratePerimeter,
-    STEP_PERIMETER,
 )
 from slic3r_datatree_views import Layer, LayerIsland, LayerRegion, LayerRegionIsland, Object, Print
 from slic3r_extrusion_views import ExtrusionEntity, MutableExtrusionEntity
@@ -72,7 +69,6 @@ from slic3r_region_settings_views import RegionSettings
 from slic3r_abi import abi_requires_headers
 from slic3r_run_context import (
     PluginCall,
-    PluginRunContextView,
     _clear_exception_references,
     _exception_snapshot,
     _raise_exception_snapshot,
@@ -219,11 +215,13 @@ class PerimeterGenerationContextView:
         return self._ptr.contents
 
     @property
-    def common(self) -> PluginRunContext:
-        return self.raw.run_ctx.contents
+    def call(self) -> PluginCall:
+        """Borrow the current generator or module call while it edits this tree."""
+        return PluginCall(self.api, _address(self.raw.call))
 
     def perimeter_generation_plugin_storage(self) -> int:
-        return _address(self.common.plugin_storage)
+        """Return the active participant's borrowed storage address."""
+        return self.call.execution_storage()
 
     def perimeter_generation_print(self) -> Print:
         return Print(self.api, self.raw.print)
@@ -364,6 +362,7 @@ class PerimeterIsland:
         if not self.payload.set_region_island_extrusion:
             return False
         return bool(self.payload.set_region_island_extrusion(
+            self._payload_ptr,
             region_island.c_handle(),
             int(role),
             _void_p(_extrusion_handle(extrusion)),
@@ -414,7 +413,7 @@ class PerimeterIsland:
 
         c_callback = PERIMETER_GENERATE_NODE(callback)
         status = int(self.payload.run_region_group(
-            ctypes.cast(self._payload_ptr, ctypes.c_void_p),
+            self._payload_ptr,
             region_array,
             len(region_addresses),
             _void_p(_expolygon_handle(root_area)),
@@ -425,32 +424,6 @@ class PerimeterIsland:
         if deferred is not None:
             _raise_exception_snapshot(deferred)
         return status
-
-
-@abi_requires_headers("steps/slic3r_step_perimeter.h")
-class PerimeterContext(PerimeterIsland, PluginRunContextView):
-    """Add the legacy run context to the borrowed island record."""
-
-    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
-        """Borrow both records without taking ownership."""
-        PluginRunContextView.__init__(self, api, common)
-        PerimeterIsland.__init__(self, api, PluginRunContextView(api, common), payload_ptr)
-
-    @classmethod
-    def from_perimeter_run_context(cls, api, run_ctx_address: int) -> "PerimeterContext | None":
-        """Return the legacy view for a usable island in this step, or None."""
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_PERIMETER or not common.data:
-            return None
-        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxGeneratePerimeter))
-        payload = payload_ptr.contents
-        if not payload.print or not payload.object or not payload.layer or not payload.island:
-            return None
-        if not payload.run_region_group:
-            return None
-        return cls(api, common, payload_ptr)
 
 
 @abi_requires_headers("steps/slic3r_step_perimeter.h", "slic3r_plugin_call_context.h")
@@ -475,16 +448,17 @@ class PerimeterBatch:
         record = self._batch.islands[index]
         call = self._call
 
-        def generate(_user_data, context):
+        def generate(_user_data, call_address, record_ptr):
             """Run the body on the host's bound island and return success or diagnosed failure."""
+            worker_call = PluginCall(self._api, _address(call_address))
             try:
-                payload = ctypes.cast(context.contents.data, ctypes.POINTER(RunCtxGeneratePerimeter))
-                body(call, PerimeterIsland(self._api, call, payload))
-                return 0 if call.is_cancelled() else 1
+                payload = ctypes.cast(record_ptr, ctypes.POINTER(RunCtxGeneratePerimeter))
+                body(worker_call, PerimeterIsland(self._api, worker_call, payload))
+                return 0 if worker_call.is_cancelled() else 1
             except BaseException as exc:
                 try:
-                    if not call.is_cancelled():
-                        call.report_error(f"Python perimeter island failed: {_exception_snapshot(exc)[1]}")
+                    if not worker_call.is_cancelled():
+                        worker_call.report_error(f"Python perimeter island failed: {_exception_snapshot(exc)[1]}")
                 except BaseException:
                     # The host still receives failure and cannot publish this island.
                     pass
@@ -497,4 +471,4 @@ class PerimeterBatch:
             raise RuntimeError("Host did not complete the perimeter island")
 
 
-__all__ = ["PerimeterBatch", "PerimeterContext", "PerimeterGenerationContextView", "PerimeterIsland", "PerimeterNodeView"]
+__all__ = ["PerimeterBatch", "PerimeterGenerationContextView", "PerimeterIsland", "PerimeterNodeView"]

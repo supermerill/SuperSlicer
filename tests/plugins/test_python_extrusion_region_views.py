@@ -555,7 +555,6 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
         generation = self.generated.PerimeterGenerationContext()
         node = self.generated.PerimeterNode()
 
-        @self.generated.PLUGIN_REPORT
         def report_error(_host_context, message):
             errors.append(message.decode("utf-8"))
 
@@ -578,15 +577,11 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
             native_events.append(("callback returned", int(result)))
             return 73
 
-        common = self.generated.PluginRunContext()
-        common.report_error = report_error
         payload = self.generated.RunCtxGeneratePerimeter()
         payload.run_region_group = run_region_group
-        context = self.perimeter.PerimeterContext(
-            types.SimpleNamespace(host=types.SimpleNamespace()),
-            common,
-            ctypes.pointer(payload),
-        )
+        api = types.SimpleNamespace(host=types.SimpleNamespace(
+            plugin_call_is_cancelled=lambda _: False, plugin_call_report_error=report_error))
+        context = self.perimeter.PerimeterIsland(api, self.run_context.PluginCall(api, 1), ctypes.pointer(payload))
 
         state = types.SimpleNamespace()
 
@@ -614,7 +609,6 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
         generation = self.generated.PerimeterGenerationContext()
         node = self.generated.PerimeterNode()
 
-        @self.generated.PLUGIN_IS_CANCELLED
         def is_cancelled(_host_context):
             return int(cancelled)
 
@@ -639,16 +633,10 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
             cancelled = True
             return 0
 
-        common = self.generated.PluginRunContext()
-        common.host_context = ctypes.c_void_p(1)
-        common.is_cancelled = is_cancelled
         payload = self.generated.RunCtxGeneratePerimeter()
         payload.run_region_group = run_region_group
-        context = self.perimeter.PerimeterContext(
-            types.SimpleNamespace(host=types.SimpleNamespace()),
-            common,
-            ctypes.pointer(payload),
-        )
+        api = types.SimpleNamespace(host=types.SimpleNamespace(plugin_call_is_cancelled=is_cancelled))
+        context = self.perimeter.PerimeterIsland(api, self.run_context.PluginCall(api, 1), ctypes.pointer(payload))
 
         class State:
             pass
@@ -696,13 +684,10 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
         """Do not return uninitialized ctypes result data when reporting itself raises."""
         outcomes = []
         records = (self.generated.RunCtxGeneratePerimeter * 1)()
-        common = self.generated.PluginRunContext()
-        common.data = ctypes.addressof(records[0])
-
         @self.generated.PERIMETER_RUN_ISLAND
-        def visit(_record, _call, state, callback):
+        def visit(record, call, state, callback):
             """Observe the callback result before returning the island outcome."""
-            outcomes.append(callback(state, ctypes.pointer(common)))
+            outcomes.append(callback(state, call, record))
             return outcomes[-1]
 
         def fail(_call, _island):
@@ -711,15 +696,17 @@ class PythonExtrusionRegionViewTests(unittest.TestCase):
 
         records[0].run_island = visit
         payload = self.generated.PipelinePerimeterPayload(1, records)
-        call = mock.Mock()
-        call._handle = ctypes.c_void_p(42)
-        call.is_cancelled.return_value = False
-        call.report_error.side_effect = RuntimeError("reporting failure")
-        batch = self.perimeter.PerimeterBatch(types.SimpleNamespace(), call, ctypes.addressof(payload))
+        report = mock.Mock(side_effect=RuntimeError("reporting failure"))
+        api = types.SimpleNamespace(host=types.SimpleNamespace(
+            plugin_call_is_cancelled=lambda _: False, plugin_call_report_error=report))
+        call = self.run_context.PluginCall(api, 42)
+        batch = self.perimeter.PerimeterBatch(api, call, ctypes.addressof(payload))
         with self.assertRaisesRegex(RuntimeError, "Host did not complete the perimeter island"):
             batch.run_island(0, fail)
         self.assertEqual(outcomes, [0])
-        call.report_error.assert_called_once_with("Python perimeter island failed: island failure")
+        self.assertEqual(report.call_count, 1)
+        self.assertEqual(report.call_args.args[0].value, 42)
+        self.assertEqual(report.call_args.args[1], b"Python perimeter island failed: island failure")
 
 
 if __name__ == "__main__":

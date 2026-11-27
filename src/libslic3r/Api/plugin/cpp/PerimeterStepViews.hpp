@@ -4,7 +4,7 @@
 ///|/
 /*
 C++ helpers for perimeter generators and the modules that adjust their trees.
-For a STEP_PERIMETER 1.1 pipeline, reserve progress in pipeline_setup, then
+For a STEP_PERIMETER 2.0 pipeline, reserve progress in pipeline_setup, then
 schedule the same borrowed island batch in pipeline_run. The host binds each
 island before invoking the generator body. The module hooks declared here are a
 separate interface; the host calls them during each island's tree traversal.
@@ -397,8 +397,9 @@ public:
     host-owned temporary nodes. Use it only during the module callback that
     received it.
     */
-    explicit PerimeterGenerationContextView(perimeter_generation_context *context) : m_context(context) {
-        assert(m_context != nullptr);
+    explicit PerimeterGenerationContextView(perimeter_generation_context *context)
+        : m_context(context), m_call(context == nullptr ? nullptr : context->call) {
+        assert(m_context != nullptr && m_call != nullptr);
     }
 
     // Read the same tree as a module, using the module's call for temporary storage.
@@ -407,7 +408,7 @@ public:
         assert(m_context != nullptr && m_call != nullptr);
     }
 
-    // Borrow the module's call for cancellation and diagnostics.
+    // Borrow the current participant's call for cancellation and diagnostics.
     PluginCall call() const { return PluginCall(m_call); }
 
     perimeter_generation_context *mutable_handle() const {
@@ -420,8 +421,6 @@ public:
         return m_context;
     }
 
-    plugin_run_context *run_context() const { return mutable_handle()->run_ctx; }
-
     /*
     Storage associated with the currently running plugin.
 
@@ -430,12 +429,7 @@ public:
     lifetime rules.
     */
     storage_handle *storage() const {
-        if (m_call != nullptr)
-            return call().storage();
-        plugin_run_context *ctx = run_context();
-        assert(ctx != nullptr);
-        assert(ctx->plugin_storage != nullptr);
-        return ctx->plugin_storage;
+        return call().storage();
     }
 
     Print print() const { return Print(handle()->print); }

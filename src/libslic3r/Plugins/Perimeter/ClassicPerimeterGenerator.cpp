@@ -90,7 +90,7 @@ namespace {
 
 // Build groups for the borrowed island and lend their local state to the host.
 // Return zero on stop or failure; report exceptions without crossing the C ABI.
-int32_t generate_island(void *, const plugin_run_context *run_ctx) noexcept;
+int32_t generate_island(void *, const plugin_call_context *call, const run_ctx_generate_perimeter *ctx) noexcept;
 
 // Append a storage-owned loop wrapper around a copied path. The wrapper owns
 // shell flags while the path receives the supplied role and flow; input stays borrowed.
@@ -651,7 +651,7 @@ StoredExPolygonCollection create_island_overhang_area(storage_handle *storage,
                                                       const ExPolygon &root_area,
                                                       const RegionSettingsValue &values,
                                                       const c_flow &reference_flow,
-                                                      const plugin_run_context *run_ctx)
+                                                      CancellationToken run_ctx)
 {
     throw_if_cancelled(run_ctx);
     StoredExPolygonCollection empty(storage);
@@ -702,7 +702,7 @@ ClipperOperand move_overhangs(storage_handle *storage,
                               const ExPolygonCollection &last_overhang,
                               coord_t overhang_spacing,
                               coord_t perimeter_spacing,
-                              const plugin_run_context *run_ctx)
+                              CancellationToken run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (overhang_spacing <= 0 || last_overhang.empty() ||
@@ -732,7 +732,7 @@ void create_gap_fill(std::vector<StoredExtrusionEntity> &gaps_extrusions,
                      StoredExPolygonCollection &&gaps,
                      const RegionSettingsValue &gap_fill_config,
                      const c_flow &perimeter_flow,
-                     const plugin_run_context *run_ctx)
+                     CancellationToken run_ctx)
 {
     throw_if_cancelled(run_ctx);
     if (gaps.empty() || perimeter_flow.width <= 0 || perimeter_flow.spacing <= 0)
@@ -888,7 +888,8 @@ void generate_external_perimeter(const PerimeterGenerationContextView &params,
                                  PerimeterNodeView &node,
                                  expolygon_collection_handle *inner_areas_out,
                                  expolygon_collection_handle *inner_fill_areas_out) {
-    throw_if_cancelled(params.run_context());
+    const CancellationToken cancellation(params.call());
+    throw_if_cancelled(cancellation);
     storage_handle *storage = params.storage();
     ClipperContext clipper(storage);
     ClipperOperand next_onion(storage);
@@ -909,8 +910,8 @@ void generate_external_perimeter(const PerimeterGenerationContextView &params,
     if (classic_params.is_overhangs && classic_params.overhang_spacing > 0) {
         last = move_overhangs(storage, std::move(last), classic_params.overhang_area.readonly(),
                               classic_params.overhang_spacing / 2, external_flow.width / 2,
-                              params.run_context());
-        throw_if_cancelled(params.run_context());
+                              cancellation);
+        throw_if_cancelled(cancellation);
     }
 
     // compute next onion
@@ -926,13 +927,13 @@ void generate_external_perimeter(const PerimeterGenerationContextView &params,
         next_onion = clipper_offset2(last, -(float) (good_spacing + overlap_spacing - 1),
                                      +(float) (overlap_spacing - 1), CLIPPER_JOIN_MITER, 3);
     }
-    throw_if_cancelled(params.run_context());
+    throw_if_cancelled(cancellation);
     if (thin_perimeter < 0.7) {
         // offset2_ex can create artifacts, if too big. see superslicer#2428
         next_onion = clipper_intersection(next_onion,
                                           clipper_offset(last, -(float) (external_flow.width / 2), CLIPPER_JOIN_MITER,
                                                          3));
-        throw_if_cancelled(params.run_context());
+        throw_if_cancelled(cancellation);
     }
 
     RegionSettings thin_wall_settings = params.region_settings(
@@ -950,7 +951,7 @@ void generate_external_perimeter(const PerimeterGenerationContextView &params,
             const coordf_t overlap_spacing = (1 - thin_perimeter) * external_flow.spacing / 2;
             for (size_t idx_variations = 0; next_onion.path_count() > 1 && idx_variations < variations.size();
                  idx_variations++) {
-                throw_if_cancelled(params.run_context());
+                throw_if_cancelled(cancellation);
                 const coordf_t spacing_change = external_flow.spacing * variations[idx_variations];
                 // don't go over 100% overlap
                 if (overlap_spacing + spacing_change < 1) {
@@ -962,7 +963,7 @@ void generate_external_perimeter(const PerimeterGenerationContextView &params,
                                                                       -(float) (good_spacing + overlap_spacing +
                                                                                 spacing_change - 1),
                                                                       +(float) (overlap_spacing + spacing_change) - 1);
-                throw_if_cancelled(params.run_context());
+                throw_if_cancelled(cancellation);
                 if (next_onion.path_count() > next_onion_secondTry.path_count() * 1.2 &&
                     next_onion.path_count() > next_onion_secondTry.path_count() + 2) {
                     next_onion = std::move(next_onion_secondTry);
@@ -974,7 +975,7 @@ void generate_external_perimeter(const PerimeterGenerationContextView &params,
     std::vector<StoredExtrusionEntity> thin_wall_extrusions;
     // look for thin walls
     for (auto const &[thin_walls_config, areas] : thin_wall_settings.get_areas(k_thin_walls_key)) {
-        throw_if_cancelled(params.run_context());
+        throw_if_cancelled(cancellation);
         if (thin_walls_config.get_bool()) {
             StoredExPolygonCollection last_good_areas = areas.intersections(node.area());
 
@@ -1004,7 +1005,7 @@ void generate_external_perimeter(const PerimeterGenerationContextView &params,
             StoredExPolygonCollection thins(storage);
             // compute a bit of overlap to anchor thin walls inside the print.
             for (const ExPolygon &half_thin : half_thins.to_expolygon_collection()) {
-                throw_if_cancelled(params.run_context());
+                throw_if_cancelled(cancellation);
                 // growing back the polygon
                 StoredExPolygonCollection thin = clipper_offset(clipper(half_thin), double(min_width / 2))
                                                      .to_expolygon_collection();
@@ -1050,7 +1051,7 @@ void generate_external_perimeter(const PerimeterGenerationContextView &params,
                                 .endpoint_taper(thin_walls_overlap)
                                 .min_centerline_length(external_flow.width + external_flow.spacing)
                                 .build(storage, thin[0]);
-                        throw_if_cancelled(params.run_context());
+                        throw_if_cancelled(cancellation);
                         if (!thin_wall.empty())
                             thin_wall_extrusions.emplace_back(std::move(thin_wall));
                         break;
@@ -1084,7 +1085,7 @@ void generate_external_perimeter(const PerimeterGenerationContextView &params,
             // next_onion.ensure_valid(std::max<coord_t>(SCALED_EPSILON, external_flow.width / 20));
             // mask
             next_onion = clipper_intersection(next_onion, last);
-            throw_if_cancelled(params.run_context());
+            throw_if_cancelled(cancellation);
         }
     }
 
@@ -1125,7 +1126,7 @@ void generate_external_perimeter(const PerimeterGenerationContextView &params,
     }
 
     // give back the extrusions to the caller.
-    throw_if_cancelled(params.run_context());
+    throw_if_cancelled(cancellation);
     extrusion_move_from(node.mutable_handle()->extrusions, final_extrusion_root.mutable_handle());
 
     // offset again to have the next & fill area
@@ -1136,7 +1137,7 @@ void generate_external_perimeter(const PerimeterGenerationContextView &params,
     // put next onion as children
     StoredExPolygonCollection inner_fill_areas = clipper_offset(next_onion, -0.5 * double(external_flow.spacing))
                                                      .to_expolygon_collection();
-    throw_if_cancelled(params.run_context());
+    throw_if_cancelled(cancellation);
     expolygons_move(inner_areas_out, inner_fill_areas.mutable_handle());
 }
 
@@ -1146,7 +1147,8 @@ void generate_internal_perimeter(const PerimeterGenerationContextView &params,
                                  expolygon_collection_handle *inner_areas_out,
                                  expolygon_collection_handle *inner_fill_areas_out)
 {
-    throw_if_cancelled(params.run_context());
+    const CancellationToken cancellation(params.call());
+    throw_if_cancelled(cancellation);
     storage_handle *storage = params.storage();
     ClipperContext clipper(storage);
     ClipperOperand next_onion(storage);
@@ -1172,8 +1174,8 @@ void generate_internal_perimeter(const PerimeterGenerationContextView &params,
     if (classic_params.is_overhangs && classic_params.overhang_spacing > 0) {
         last = move_overhangs(storage, std::move(last), classic_params.overhang_area.readonly(),
                               classic_params.overhang_spacing / 2, previous_flow.spacing / 2,
-                              params.run_context());
-        throw_if_cancelled(params.run_context());
+                              cancellation);
+        throw_if_cancelled(cancellation);
     }
 
     // FIXME Is this offset correct if the line width of the inner perimeters differs
@@ -1192,7 +1194,7 @@ void generate_internal_perimeter(const PerimeterGenerationContextView &params,
                                      (classic_params.perimeter_round_corners ? CLIPPER_JOIN_ROUND :
                                                                                CLIPPER_JOIN_MITER),
                                                                                (classic_params.perimeter_round_corners ? internal_flow.width / 10 : 3));
-        throw_if_cancelled(params.run_context());
+        throw_if_cancelled(cancellation);
         if (allow_perimeter_anti_hysteresis) {
             // now try with different min spacing if we fear some hysteresis
             // TODO, do that for each polygon from last, instead to do for all of them in one go.
@@ -1209,7 +1211,7 @@ void generate_internal_perimeter(const PerimeterGenerationContextView &params,
                  (next_onion.path_count() > no_thin_onion.path_count() || (new_area != 0 && last_area > new_area * 100)) &&
                  idx_variations < variations.size();
                  idx_variations++) {
-                throw_if_cancelled(params.run_context());
+                throw_if_cancelled(cancellation);
                 const coordf_t spacing_change = half_spacing * variations[idx_variations];
                 // use a sightly bigger spacing to try to drastically improve the split, that can lead to very thick gapfill
                 ClipperOperand next_onion_secondTry =
@@ -1217,7 +1219,7 @@ void generate_internal_perimeter(const PerimeterGenerationContextView &params,
                                     +(float) (overlap_spacing + spacing_change - 1),
                                     (classic_params.perimeter_round_corners ? CLIPPER_JOIN_ROUND : CLIPPER_JOIN_MITER),
                                     (classic_params.perimeter_round_corners ? internal_flow.width / 10 : 3));
-                throw_if_cancelled(params.run_context());
+                throw_if_cancelled(cancellation);
                 if (next_onion.path_count() > next_onion_secondTry.path_count() * 1.2 &&
                     next_onion.path_count() > next_onion_secondTry.path_count() + 2) {
                     // don't get it if it creates too many
@@ -1242,14 +1244,14 @@ void generate_internal_perimeter(const PerimeterGenerationContextView &params,
                                      (classic_params.perimeter_round_corners ? CLIPPER_JOIN_ROUND :
                                                                                CLIPPER_JOIN_MITER),
                                                                                (classic_params.perimeter_round_corners ? internal_flow.width / 10 : 3));
-        throw_if_cancelled(params.run_context());
+        throw_if_cancelled(cancellation);
     }
     // do overhangs_extrusion_width
     if (classic_params.is_overhangs && classic_params.overhang_spacing > 0) {
         next_onion = move_overhangs(storage, std::move(next_onion), classic_params.overhang_area.readonly(),
                               classic_params.overhang_spacing / 2, previous_flow.spacing / 2,
-                              params.run_context());
-        throw_if_cancelled(params.run_context());
+                              cancellation);
+        throw_if_cancelled(cancellation);
     }
 
     // look for gaps
@@ -1273,17 +1275,17 @@ void generate_internal_perimeter(const PerimeterGenerationContextView &params,
                                                         (classic_params.perimeter_round_corners ? CLIPPER_JOIN_ROUND :
                                                                                                   CLIPPER_JOIN_MITER),
                                                                                                   (classic_params.perimeter_round_corners ? internal_flow.width / 10 : 3));
-        throw_if_cancelled(params.run_context());
+        throw_if_cancelled(cancellation);
         StoredExPolygonCollection gapfill =
             clipper_diff(clipper_offset(last, -0.5f * previous_flow.spacing + 30),
                          no_last_gapfill).to_expolygon_collection();
-        throw_if_cancelled(params.run_context());
+        throw_if_cancelled(cancellation);
 
         // RegionSettings gives one clip per compatible config value. A single
         // global config produces an accept-all clip, so this same loop covers
         // the fast path and the modifier/region-split path.
         for (const auto &[gap_fill_config, areas] : gap_fill_settings.get_areas(k_gap_fill_enabled_key)) {
-            throw_if_cancelled(params.run_context());
+            throw_if_cancelled(cancellation);
             if (!gap_fill_config.get_bool(k_gap_fill_enabled_key))
                 continue;
 
@@ -1293,7 +1295,7 @@ void generate_internal_perimeter(const PerimeterGenerationContextView &params,
                 continue;
 
             create_gap_fill(gaps_extrusions, storage, std::move(areas.intersections(gapfill)), gap_fill_config,
-                            internal_flow, params.run_context());
+                            internal_flow, cancellation);
         }
     }
 
@@ -1336,7 +1338,7 @@ void generate_internal_perimeter(const PerimeterGenerationContextView &params,
     }
 
     // give back the extrusions to the caller.
-    throw_if_cancelled(params.run_context());
+    throw_if_cancelled(cancellation);
     extrusion_move_from(node.mutable_handle()->extrusions, final_extrusion_root.mutable_handle());
 
     // offset again to have the next & fill area
@@ -1347,7 +1349,7 @@ void generate_internal_perimeter(const PerimeterGenerationContextView &params,
     // put next onion as children
     StoredExPolygonCollection inner_fill_areas = clipper_offset(next_onion, -0.5 * double(internal_flow.spacing))
                                                      .to_expolygon_collection();
-    throw_if_cancelled(params.run_context());
+    throw_if_cancelled(cancellation);
     expolygons_move(inner_areas_out, inner_fill_areas.mutable_handle());
 }
 
@@ -1357,16 +1359,16 @@ int32_t generate_one_perimeter(void *generator_context,
                                expolygon_collection_handle *inner_areas_out,
                                expolygon_collection_handle *inner_fill_areas_out)
 {
-    if (generator_context == nullptr || context == nullptr || context->run_ctx == nullptr ||
-        context->run_ctx->plugin_storage == nullptr || node == nullptr ||
+    if (generator_context == nullptr || context == nullptr || context->call == nullptr || node == nullptr ||
         inner_areas_out == nullptr || inner_fill_areas_out == nullptr)
         return 0;
 
     const ClassicGeneratorState &state = *reinterpret_cast<const ClassicGeneratorState *>(generator_context);
-    storage_handle *storage = context->run_ctx->plugin_storage;
+    const PluginCall call(context->call);
+    storage_handle *storage = call.storage();
     PerimeterGenerationContextView context_view(context);
     PerimeterNodeView node_view(node);
-    throw_if_cancelled(context->run_ctx);
+    call.throw_if_cancelled();
 
     if (!node_view.needs_more_perimeters()) {
         StoredExPolygonCollection inner_areas(storage, node_view.area());
@@ -1382,7 +1384,7 @@ int32_t generate_one_perimeter(void *generator_context,
     else
         generate_internal_perimeter(context_view, state, node_view, inner_areas_out, inner_fill_areas_out);
 
-    throw_if_cancelled(context->run_ctx);
+    call.throw_if_cancelled();
     return 1;
 }
 
@@ -1479,13 +1481,13 @@ void ClassicPerimeterGenerator::pipeline_run(
 }
 
 namespace {
-int32_t generate_island(void *, const plugin_run_context *run_ctx) noexcept
+int32_t generate_island(void *, const plugin_call_context *call_handle, const run_ctx_generate_perimeter *ctx) noexcept
 try
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_generate_perimeter *ctx = plugin_ctx_as_generate_perimeter(run_ctx);
+    const PluginCall call(call_handle);
+    call.throw_if_cancelled();
     if (ctx == nullptr || ctx->island == nullptr || ctx->run_region_group == nullptr ||
-        run_ctx == nullptr || run_ctx->plugin_storage == nullptr)
+        call.storage() == nullptr)
         return 0;
 
     const LayerIsland island(ctx->island);
@@ -1499,7 +1501,7 @@ try
     // direction settings of the group. RegionSettings cuts the LayerIsland into
     // the largest areas where these values are identical, then each area gets
     // its own root node.
-    RegionSettings settings(run_ctx->plugin_storage,
+    RegionSettings settings(call.storage(),
                             island,
                             {{ k_perimeters_key,
                                k_perimeter_extruder_key,
@@ -1533,7 +1535,7 @@ try
         std::vector<const layer_region_handle *> handles = region_handles(regions);
         StoredExPolygonCollection root_areas = clip.intersections(island.slice());
         for (ExPolygon root_area : root_areas) {
-            ClassicGeneratorState state(run_ctx->plugin_storage);
+            ClassicGeneratorState state(call.storage());
             state.external_flow = external_perimeter_flow(regions);
             state.perimeter_flow = perimeter_flow(regions);
             state.perimeter_round_corners = values.get_bool(k_perimeter_round_corners_key);
@@ -1546,10 +1548,10 @@ try
             state.internal_thin_perimeter =
                 normalized_thin_perimeter(float(values.get_effective_value(1.0, k_thin_perimeters_all_key)));
             state.overhang_area =
-                create_island_overhang_area(run_ctx->plugin_storage, island, root_area, values, state.perimeter_flow,
-                                            run_ctx);
+                create_island_overhang_area(call.storage(), island, root_area, values, state.perimeter_flow,
+                                            CancellationToken(call));
 
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             if (ctx->run_region_group(ctx,
                                       handles.empty() ? nullptr : handles.data(),
                                       uint32_t(handles.size()),
@@ -1557,7 +1559,7 @@ try
                                       &state,
                                       &generate_one_perimeter) == 0)
                 return 0;
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         }
     }
 
@@ -1567,11 +1569,11 @@ catch (const PluginCancelled &) {
     return 0;
 }
 catch (const std::exception &error) {
-    report_error(run_ctx, error.what());
+    PluginCall(call_handle).error(error.what());
     return 0;
 }
 catch (...) {
-    report_error(run_ctx, "Unknown exception in classic perimeter generation");
+    PluginCall(call_handle).error("Unknown exception in classic perimeter generation");
     return 0;
 }
 } // namespace

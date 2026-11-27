@@ -22,6 +22,7 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PerimeterStepViews.hpp"
 #include "libslic3r/Print.hpp"
@@ -109,7 +110,8 @@ private:
         if (std::strcmp(id, SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID) != 0)
             return nullptr;
         static const raw_perimeter_generation_module_interface table = {
-            {sizeof(raw_perimeter_generation_module_interface), 1, 0, ctx},
+            {sizeof(raw_perimeter_generation_module_interface), SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR,
+             SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MINOR, ctx},
             nullptr,
             nullptr,
             &CancelBeforeRemoveGapFill::module_after,
@@ -227,7 +229,8 @@ private:
         if (std::strcmp(id, SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID) != 0)
             return nullptr;
         static const raw_perimeter_generation_module_interface table = {
-            {sizeof(raw_perimeter_generation_module_interface), 1, 0, ctx},
+            {sizeof(raw_perimeter_generation_module_interface), SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR,
+             SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MINOR, ctx},
             &BoundaryExceptionModule::module_start,
             nullptr,
             &BoundaryExceptionModule::module_after,
@@ -689,7 +692,8 @@ private:
         if (std::strcmp(id, SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID) != 0)
             return nullptr;
         static const raw_perimeter_generation_module_interface table = {
-            {sizeof(raw_perimeter_generation_module_interface), 1, 0, ctx},
+            {sizeof(raw_perimeter_generation_module_interface), SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR,
+             SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MINOR, ctx},
             &start, &node<Phase::Before>, &node<Phase::After>, &end
         };
         return &table.header;
@@ -726,11 +730,11 @@ private:
 };
 
 // Run a real host traversal, then report a generator failure while its module state is open.
-class StoppingGenerator final : public slic3r_api::PluginBase
+class StoppingGenerator final : public slic3r_api::PluginPipeline<pipeline_perimeter_payload, slic3r_api::EmptySession>
 {
 public:
-    // Build a provider with the normal legacy generator lifecycle.
-    explicit StoppingGenerator(orchestrator_handle *host) : PluginBase(host) {}
+    // Bind to the host that lends the islands.
+    explicit StoppingGenerator(orchestrator_handle *host) : PluginPipeline(host) {}
     // Also unwind from the node callback when requested by the test.
     bool throw_after_report = false;
 
@@ -742,20 +746,29 @@ private:
     const char *const *dependencies_impl() const noexcept override { return k_failing_module_dependencies; }
     int32_t priority_impl() const noexcept override { return 0; }
 
-    // Request a single region group on a test island and let the host open its modules.
-    void run_impl(const plugin_run_context *run) const override
+    // Open a session without retaining any island records.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, pipeline_perimeter_payload &) const override
     {
-        const run_ctx_generate_perimeter *payload = plugin_ctx_as_generate_perimeter(run);
-        const slic3r_api::LayerIsland island(payload->island);
-        const layer_region_handle *region = island.region(0).handle();
-        payload->run_region_group(payload, &region, 1, nullptr, const_cast<StoppingGenerator *>(this), &generate);
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+    // Open a region group on the first island so its modules enter before the failure.
+    void pipeline_run(slic3r_api::PluginCall call, pipeline_perimeter_payload &batch, slic3r_api::EmptySession &) const override
+    {
+        if (batch.count == 0)
+            throw std::runtime_error("Expected a test island");
+        batch.islands[0].run_island(&batch.islands[0], call.context(), const_cast<StoppingGenerator *>(this),
+            [](void *user, const plugin_call_context *, const run_ctx_generate_perimeter *payload) -> int32_t {
+                const slic3r_api::LayerIsland island(payload->island);
+                const layer_region_handle *region = island.region(0).handle();
+                return payload->run_region_group(payload, &region, 1, nullptr, user, &generate);
+            });
     }
 
     // Fail the generator and optionally unwind before the host checks the stop.
     static int32_t generate(void *user, perimeter_generation_context *context, perimeter_node *,
                             expolygon_collection_handle *, expolygon_collection_handle *)
     {
-        slic3r_api::report_error(context->run_ctx, "generator stopped during node generation");
+        plugin_call_report_error(context->call, "generator stopped during node generation");
         if (static_cast<const StoppingGenerator *>(user)->throw_after_report)
             throw slic3r_api::PluginCancelled{};
         return 1;

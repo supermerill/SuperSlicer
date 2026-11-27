@@ -10,6 +10,8 @@ register_plugin
   `-- GroupProbe: enter each island, emit each region, then try to clear outside.
 """
 
+import ctypes
+
 from slic3r_api import STEP_PERIMETER, unscaled
 from slic3r_api_generated import RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER, RAW_EXTRUSION_ROLE_INTERNAL_PERIMETER
 from slic3r_extrusion_views import EPropertyAttributes, StoredExtrusionEntity
@@ -111,10 +113,11 @@ class GroupProbe(PluginPipeline):
                 targets.extend(group.c_handle().value for group in island.perimeter_island().region_islands())
 
             batch.run_island(index, generate)
-            clear = batch._batch.islands[index].set_region_island_extrusion
+            record = batch._batch.islands[index]
+            clear = record.set_region_island_extrusion
             for address in targets:
                 # Only the host callback is under test here; no view from it is kept.
-                assert not clear(address, RAW_EXTRUSION_ROLE_INTERNAL_PERIMETER, None)
+                assert not clear(ctypes.byref(record), address, RAW_EXTRUSION_ROLE_INTERNAL_PERIMETER, None)
 
     def generate_node(self, flow, generation, node, inner, fill):
         """Transfer a single perimeter path into the borrowed node."""

@@ -153,8 +153,8 @@ _Static_assert(SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MAJOR == 1u &&
                SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER_MINOR == 0u, "Infill recipe modifier ABI");
 _Static_assert(offsetof(raw_infill_surface_recipe_modifier_interface, header) == 0,
                "Infill recipe modifier begins with the interface header");
-_Static_assert(SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR == 1u &&
-               SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR == 1u, "Perimeter island batch ABI");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR == 2u &&
+               SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR == 0u, "Perimeter island batch ABI");
 _Static_assert(SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR == 2u && SLIC3R_PLUGIN_API_STEP_INFILL_MINOR == 1u &&
                offsetof(pipeline_infill_payload, count) == 0 &&
                _Generic(((pipeline_infill_payload *)0)->count, uint32_t: 1, default: 0) &&
@@ -179,7 +179,16 @@ _Static_assert(offsetof(pipeline_perimeter_payload, count) == 0 &&
 _Static_assert(_Generic(((run_ctx_generate_perimeter *)0)->run_island,
                         int32_t (*)(const run_ctx_generate_perimeter *, const plugin_call_context *, void *,
                                     perimeter_generate_island_fn): 1, default: 0), "Island entry signature");
-_Static_assert(SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR == 1u &&
+_Static_assert(_Generic((perimeter_generate_island_fn)0,
+                        int32_t (*)(void *, const plugin_call_context *, const run_ctx_generate_perimeter *): 1,
+                        default: 0), "Island body receives the typed call and original record");
+_Static_assert(_Generic(((run_ctx_generate_perimeter *)0)->set_region_island_extrusion,
+                        int32_t (*)(const run_ctx_generate_perimeter *, layer_region_island_handle *,
+                                    raw_extrusion_role, extrusion_entity_handle *): 1,
+                        default: 0), "Publication identifies its island");
+_Static_assert(_Generic(((perimeter_generation_context *)0)->call,
+                        const plugin_call_context *: 1, default: 0), "Tree identifies the active participant");
+_Static_assert(SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR == 2u &&
                SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MINOR == 0u, "Perimeter module ABI");
 _Static_assert(offsetof(raw_perimeter_generation_module_interface, header) == 0, "Interface header comes first");
 _Static_assert(_Generic(((raw_perimeter_generation_module_interface *)0)->start,

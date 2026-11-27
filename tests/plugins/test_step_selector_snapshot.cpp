@@ -248,7 +248,7 @@ void check_python_admission_probes(Orchestrator &host)
 {
     if (!Test::Plugins::python_plugin_test_runtime_available())
         return;
-    const char *perimeter = "STEP_PERIMETER pipeline requires steps/slic3r_step_perimeter.h 1.1 or later within major 1";
+    const char *perimeter = "STEP_PERIMETER pipeline requires steps/slic3r_step_perimeter.h 2.0";
     const std::map<std::string, const char *> refused{
         {"python.test.perimeter_payload.missing.island", perimeter},
         {"python.test.perimeter_payload.missing.node", perimeter},

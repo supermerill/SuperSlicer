@@ -14,7 +14,7 @@ consumer views; importing them does not itself register or execute a plugin.
 from .layer_height import LayerConfigRange, LayerDescriptor, LayerHeightContext
 from .slicing import SlicingContext, SlicingLayerRange, SlicingVolumeRegion
 from .post_slicing import PostSlicingContext
-from .perimeter import PerimeterContext, PerimeterGenerationContextView, PerimeterNodeView
+from .perimeter import PerimeterGenerationContextView, PerimeterIsland, PerimeterNodeView
 from .gcode_script import (
     GCodeScriptConfig,
     GCodeScriptContext,
@@ -57,7 +57,7 @@ __all__ = [
     "SlicingLayerRange",
     "SlicingVolumeRegion",
     "PostSlicingContext",
-    "PerimeterContext",
+    "PerimeterIsland",
     "PerimeterGenerationContextView",
     "PerimeterNodeView",
     "GCodeScriptConfig",

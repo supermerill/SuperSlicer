@@ -16,9 +16,9 @@
    trees concurrently. Edit a tree, including split_node and rebuild_children,
    only on the thread calling its hook, never from a worker. Keep mutable tree state between start and end, not on
    the shared instance. Use call for storage, cancellation and diagnostics;
-   context->run_ctx belongs to the generator. Borrowed tree data must not
+   context->call is the same call. Borrowed tree data must not
    outlive end. No exception may cross the C ABI. */
-#define SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR 1u
+#define SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR 2u
 #define SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MINOR 0u
 #define SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID "slic3r.perimeter_generation_module"
 

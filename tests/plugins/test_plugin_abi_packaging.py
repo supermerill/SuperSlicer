@@ -181,8 +181,8 @@ class AbiPackagingTests(unittest.TestCase):
         header = "slic3r_perimeter_generation_module.h"
         catalog = json.loads(self.generator.generate_abi_catalog())
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE"], 64)
-        self.assertEqual(catalog["headers"][header]["version"], [1, 0])
-        self.assertIn(header + " = 1.0\n", self.generator.generate_abi_manifest())
+        self.assertEqual(catalog["headers"][header]["version"], [2, 0])
+        self.assertIn(header + " = 2.0\n", self.generator.generate_abi_manifest())
         context = ctypes.POINTER(namespace["PerimeterGenerationContext"])
         node = ctypes.POINTER(namespace["PerimeterNode"])
         expected = {
@@ -232,7 +232,7 @@ class AbiPackagingTests(unittest.TestCase):
                          ["header", "modify"])
 
     def test_perimeter_island_batch(self):
-        """Keep the original island fields before the new callback and include perimeter 1.1 in the manifest."""
+        """Keep the batch layout and include the explicit island call ABI in the manifest."""
         import ctypes
         namespace = {}
         exec(self.generator.generate(), namespace)
@@ -242,7 +242,7 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertEqual([name for name, _ in island._fields_],
                          ["print", "object", "layer", "island", "host_context", "run_region_group",
                           "set_region_island_extrusion", "run_island"])
-        self.assertIn("steps/slic3r_step_perimeter.h = 1.1\n", self.generator.generate_abi_manifest())
+        self.assertIn("steps/slic3r_step_perimeter.h = 2.0\n", self.generator.generate_abi_manifest())
 
     def test_infill_object_batch(self):
         """Check that infill keeps its record prefix and publishes the 2.1 island callback."""

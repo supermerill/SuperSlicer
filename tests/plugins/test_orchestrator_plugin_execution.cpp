@@ -20,6 +20,8 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_gcode_reader.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
 #include "libslic3r/Api/plugin/cpp/OrchestratorViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Config/ConfigDef.hpp"
@@ -923,7 +925,23 @@ TEST_CASE("Whole-step perimeter defaults include providers with distinct exclusi
     const int32_t priorities[] = {0, 20, 10};
     const char *const groups[] = {"finalize.a", "finalize.c", "finalize.b"};
     {
-        Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope({}, false);
+        // The perimeter variant participates in selection and initialization without running any jobs.
+        const std::vector<PluginApiRequirement> abi{{"steps/slic3r_step_perimeter.h",
+            {SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR, SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR}}};
+        const auto scope = host.plugin_registration_scope({}, false, whole_step ? &abi : nullptr);
+        plugin_vtable perimeter_table = *service_vtable();
+        perimeter_table.get_interface = [](void *, const char *id) -> const raw_interface_header * {
+            static const raw_pipeline_interface pipeline{
+                {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+                 SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, nullptr},
+                [](void *, const plugin_call_context *, void *) -> void * { return nullptr; },
+                [](void *, const plugin_call_context *, void *, void *) -> int32_t { return 0; },
+                [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
+            return id != nullptr && std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ? &pipeline.header : nullptr;
+        };
+        perimeter_table.setup = nullptr;
+        perimeter_table.setup_run = nullptr;
+        perimeter_table.run = nullptr;
         for (size_t index = 0; index < 3; ++index) {
             states[index].id = ids[index];
             states[index].step = step;
@@ -932,7 +950,7 @@ TEST_CASE("Whole-step perimeter defaults include providers with distinct exclusi
             states[index].reject_auto_during_initialize = index == 0;
             if (host.get_plugin(ids[index]) == nullptr) {
                 prepare_service_data(states[index]);
-                REQUIRE(host.register_plugin({&states[index], service_vtable()}));
+                REQUIRE(host.register_plugin({&states[index], whole_step ? &perimeter_table : service_vtable()}));
             }
             REQUIRE(host.set_plugin_active(ids[index], false));
         }

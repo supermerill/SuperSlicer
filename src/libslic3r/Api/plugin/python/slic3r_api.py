@@ -1052,10 +1052,6 @@ class Slic3rAPI:
     def post_perimeter_context(self, run_ctx_address: int) -> PostPerimeterContext | None:
         return PostPerimeterContext.from_post_perimeter_run_context(self, run_ctx_address)
 
-    @abi_requires_headers("steps/slic3r_step_perimeter.h")
-    def perimeter_context(self, run_ctx_address: int) -> PerimeterContext | None:
-        return PerimeterContext.from_perimeter_run_context(self, run_ctx_address)
-
     @abi_requires_headers("steps/slic3r_step_pre_perimeter.h")
     def pre_perimeter_context(self, address: int) -> PrePerimeterContext | None:
         return PrePerimeterContext.from_pre_perimeter_run_context(self, address)

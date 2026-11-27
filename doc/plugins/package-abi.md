@@ -276,17 +276,17 @@ version and then stable archive identifier.
 
 ## Perimeter generation modules
 
-`steps/slic3r_step_perimeter.h` 1.1 lets a pipeline generator receive the
-Print's ordered island batch. Each island task calls `run_island` with its
-generator body. The host binds that island and, if generation succeeds and
+`steps/slic3r_step_perimeter.h` 2.0 requires a pipeline generator. It receives
+the Print's ordered island batch. Each island task calls `run_island` with its
+generator body. The body borrows the explicit call and original island
+record. If generation succeeds and
 used `run_region_group` to process a group, publishes its fill areas before the
 task returns. Direct extrusion publication does not compute fill areas. Other
 islands' outputs are not readable during this step. Island work shares
 execution storage, not mutable tree state;
-the first reported failure stops the Print. A pipeline generator must declare
-the 1.1 header or activation refuses it. Legacy 1.0 generators retain the
-same payload prefix and execute one island at a time. On both paths,
-`set_region_island_extrusion` now returns `0` if a generator publishes
+the first reported failure stops the Print. A generator must declare
+the 2.0 header or activation refuses it. Pass the original island record to
+`set_region_island_extrusion`; it returns `0` if a generator publishes
 outside its current island or from another thread. It leaves the source
 and destination unchanged when it refuses the call for either reason.
 
@@ -423,18 +423,20 @@ describe the table, but the Python loader does not yet publish it.
 
 ## Typed perimeter module table
 
-`slic3r_perimeter_generation_module.h` adds ABI slot 64 (`1.0`). For
+`slic3r_perimeter_generation_module.h` uses ABI slot 64 (`2.0`). For
 `PERIMETER_GENERATION_MODULE`, return the constant table header from
 `get_interface("slic3r.perimeter_generation_module")`. The host validates and
 caches the table when activating the module. Hooks borrow the module's
-execution storage and stop state from `plugin_call_context`. The module owns
+execution storage and stop state from `plugin_call_context`, also provided
+as the tree context's `call` field. The module owns
 the table and any per-tree state allocated in `start`; `end` releases that
 state even after a stop.
 
 **Breaking change:** legacy modules that publish hooks from `run()` are
 refused at activation. The old declarations are retained as ABI layouts but
-are not dispatched. Python perimeter modules are unavailable while the Python
-loader cannot publish this interface; Python perimeter generators are unchanged.
+are not dispatched. Rebuild modules and regenerate the Python bindings for
+the changed tree context. Python generators use `PerimeterBatch` and
+`PerimeterIsland` instead of the legacy `PerimeterContext`.
 See the [SDK changelog](changelog.md).
 
 ## Shared contracts between plugins

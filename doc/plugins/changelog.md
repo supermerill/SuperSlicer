@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Perimeter generators and perimeter modules require ABI 2.0. Generators
+  borrow the typed call and island record from `run_island`; pass the record
+  to the direct extrusion publisher. Tree callbacks borrow the current
+  participant's call. Use `PerimeterGenerationContextView::call()` in C++
+  and `PerimeterBatch` / `PerimeterIsland` in Python instead of the legacy
+  run-context accessors. Rebuild native packages and regenerate manifests
+  for both headers.
+
 - Orchestrator 5.1 adds C entry points for thumbnail capability, thumbnail
   encoding and Reader dispatch. The C++ SDK facades compile into the plugin
   and no longer import C++ symbols from the host. Rebuild native facade

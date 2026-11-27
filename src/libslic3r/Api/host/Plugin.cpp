@@ -509,6 +509,8 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_interface_error = "slic3r.pipeline is required for STEP_FINALIZE_SLICING";
     if (m_step == STEP_LAYER_EXTRUSION_EDIT && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for STEP_LAYER_EXTRUSION_EDIT";
+    if (m_step == STEP_PERIMETER && m_validated_vtable.get_interface == nullptr)
+        return m_interface_error = "slic3r.pipeline is required for STEP_PERIMETER";
     if (m_validated_vtable.get_interface == nullptr)
         return m_step == STEP_INFILL ? (m_interface_error = "slic3r.pipeline is required for STEP_INFILL") : nullptr;
     const raw_interface_header *header;
@@ -520,7 +522,7 @@ const char *Plugin::validate_pipeline_interface() noexcept
     if (header == nullptr)
         return m_step != STEP_INFILL && m_step != STEP_LAYER_EXTRUSION_EDIT &&
                m_step != STEP_SURFACE_GENERATION && m_step != STEP_POST_INFILL &&
-               m_step != STEP_FINALIZE_SLICING && has_legacy_lifecycle() ? nullptr :
+               m_step != STEP_FINALIZE_SLICING && m_step != STEP_PERIMETER && has_legacy_lifecycle() ? nullptr :
             (m_interface_error = "slic3r.pipeline is missing");
     if (header->struct_size < sizeof(raw_interface_header))
         return m_interface_error = "slic3r.pipeline has an incomplete header";
@@ -542,8 +544,9 @@ const char *Plugin::validate_pipeline_interface() noexcept
     if (Steps::step_uses_pipeline_runner(m_step)) {
         if (has_clear())
             return m_interface_error = "slic3r.pipeline cannot use a legacy clear callback";
-        if (m_step == STEP_PERIMETER && !declares_payload("steps/slic3r_step_perimeter.h", 1, 1))
-            return m_interface_error = "STEP_PERIMETER pipeline requires steps/slic3r_step_perimeter.h 1.1 or later within major 1";
+        if (m_step == STEP_PERIMETER && !declares_payload("steps/slic3r_step_perimeter.h",
+            SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR, SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR))
+            return m_interface_error = "STEP_PERIMETER pipeline requires steps/slic3r_step_perimeter.h 2.0";
         if (m_step == STEP_LAYER_EXTRUSION_EDIT && !declares_payload("steps/slic3r_step_layer_extrusion_edit.h", 1, 2))
             return m_interface_error = "STEP_LAYER_EXTRUSION_EDIT pipeline requires steps/slic3r_step_layer_extrusion_edit.h 1.2 or later within major 1";
         m_pipeline_interface = table;

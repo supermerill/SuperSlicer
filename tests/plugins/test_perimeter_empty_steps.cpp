@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -94,16 +95,14 @@ struct RecordingPluginState
     bool changed_fill_areas = false;
     bool rejected_perimeter_bucket = false;
     int32_t group_priority = 100;
-    size_t direct_publications = 0;
     raw_plugin_descriptor descriptor = {};
 };
 
 // Exercise replacement and clearing through the generator's public callback on its first island.
-void check_direct_publication(RecordingPluginState &state, const plugin_run_context *run_ctx);
+void check_direct_publication(const run_ctx_generate_perimeter *payload);
 // Record one plugin run and perform the mutable-output checks selected by the test state.
 void recording_run(void *plugin_ctx, const plugin_run_context *run_ctx);
 
-RecordingPluginState g_direct_publisher = {"test.perimeter.direct_publication", STEP_PERIMETER, 0};
 
 RecordingPluginState g_pre_first  = {"test.pre_perimeter.first", STEP_PRE_PERIMETER, -10};
 RecordingPluginState g_pre_second = {"test.pre_perimeter.second", STEP_PRE_PERIMETER, 20};
@@ -501,8 +500,6 @@ void recording_run(void *plugin_ctx, const plugin_run_context *run_ctx)
     record_event(state, std::move(event));
     if (state.mutate_post_perimeter_outputs)
         mutate_post_perimeter_outputs(state, run_ctx);
-    if (state.step == STEP_PERIMETER && state.direct_publications == 0)
-        check_direct_publication(state, run_ctx);
 }
 
 const plugin_vtable *recording_vtable()
@@ -785,9 +782,8 @@ ExtrusionPath straight_test_path(ExtrusionRole role, const double y_mm)
     return path;
 }
 
-void check_direct_publication(RecordingPluginState &state, const plugin_run_context *run_ctx)
+void check_direct_publication(const run_ctx_generate_perimeter *payload)
 {
-    const run_ctx_generate_perimeter *payload = plugin_ctx_as_generate_perimeter(run_ctx);
     REQUIRE(payload != nullptr);
     REQUIRE(payload->set_region_island_extrusion != nullptr);
     layer_region_island_handle *handle = layer_island_get_or_create_region_island(
@@ -808,7 +804,7 @@ void check_direct_publication(RecordingPluginState &state, const plugin_run_cont
         const uint64_t source_id = source.get_id();
         const ExtrusionEntity *first = &source.child(0);
         const ExtrusionEntity *second = &source.child(1);
-        REQUIRE(payload->set_region_island_extrusion(handle, RAW_EXTRUSION_ROLE_PERIMETER,
+        REQUIRE(payload->set_region_island_extrusion(payload, handle, RAW_EXTRUSION_ROLE_PERIMETER,
             reinterpret_cast<extrusion_entity_handle *>(&source)) != 0);
         CHECK(source.empty());
         CHECK_FALSE(source.has_properties());
@@ -832,7 +828,7 @@ void check_direct_publication(RecordingPluginState &state, const plugin_run_cont
     replacement.append_child(straight_test_path(ExtrusionRole::Perimeter, 3.));
     const ExtrusionEntity *first = &replacement.child(0);
     const ExtrusionEntity *second = &replacement.child(1);
-    REQUIRE(payload->set_region_island_extrusion(handle, RAW_EXTRUSION_ROLE_PERIMETER,
+    REQUIRE(payload->set_region_island_extrusion(payload, handle, RAW_EXTRUSION_ROLE_PERIMETER,
         reinterpret_cast<extrusion_entity_handle *>(&replacement)) != 0);
     CHECK(replacement.empty());
     REQUIRE(bucket.child_count() == 2);
@@ -840,29 +836,36 @@ void check_direct_publication(RecordingPluginState &state, const plugin_run_cont
     CHECK(bucket.entities()[1] == second);
 
     // Clearing through the same callback removes the empty bucket rather than leaving a visible shell.
-    REQUIRE(payload->set_region_island_extrusion(handle, RAW_EXTRUSION_ROLE_PERIMETER, nullptr) != 0);
+    REQUIRE(payload->set_region_island_extrusion(payload, handle, RAW_EXTRUSION_ROLE_PERIMETER, nullptr) != 0);
     CHECK_FALSE(island.has_extrusion(LayerRegionIsland::PERIMETERS));
-    ++state.direct_publications;
 }
 
 constexpr char pipeline_publisher_id[] = "test.perimeter.pipeline_publication";
+constexpr char scope_publisher_id[] = "test.perimeter.direct_publication";
 
 class PipelinePerimeterPublisher final :
     public slic3r_api::PluginPipeline<pipeline_perimeter_payload, slic3r_api::EmptySession>
 {
 public:
     // Create the pipeline provider that publishes one path per island.
-    explicit PipelinePerimeterPublisher(orchestrator_handle *host) : PluginPipeline(host) {}
+    explicit PipelinePerimeterPublisher(orchestrator_handle *host, bool check_scope = false)
+        : PluginPipeline(host), check_scope(check_scope) {}
+
+    mutable unsigned publications = 0;
+    mutable unsigned entered = 0;
+    mutable unsigned foreign_checks = 0;
 
 private:
+    const bool check_scope;
     // Identify this selectable generator without depending on other plugins.
-    const char *id_impl() const noexcept override { return pipeline_publisher_id; }
+    const char *id_impl() const noexcept override { return check_scope ? scope_publisher_id : pipeline_publisher_id; }
     slicing_step_t step_impl() const noexcept override { return STEP_PERIMETER; }
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     int32_t priority_impl() const noexcept override { return 0; }
 
     struct IslandCall {
         const plugin_call_context *call;
+        const run_ctx_generate_perimeter *record;
         layer_region_island_handle *group = nullptr;
     };
 
@@ -874,35 +877,113 @@ private:
     void pipeline_run(slic3r_api::PluginCall call, pipeline_perimeter_payload &payload,
                       slic3r_api::EmptySession &) const override
     {
+        if (check_scope) {
+            for (uint32_t i = 0; i < payload.count; ++i) {
+                const run_ctx_generate_perimeter &record = payload.islands[i];
+                unsigned refused = 0;
+                const auto count_rejected_body = [](void *user, const plugin_call_context *,
+                                                    const run_ctx_generate_perimeter *) -> int32_t {
+                    ++*static_cast<unsigned *>(user);
+                    return 1;
+                };
+                const auto copied = record;
+                CHECK(record.run_island(&copied, call.context(), &refused, count_rejected_body) == 0);
+                const PluginExecution &lender = *PluginExecution::from_handle(call.context());
+                Orchestrator &host = Orchestrator::instance();
+                PluginExecution other(host, *host.get_plugin(scope_publisher_id),
+                    const_cast<Print &>(lender.print()), STEP_PERIMETER, lender.run_context());
+                other.set_pipeline_running(true);
+                CHECK(record.run_island(&record, other.handle(), &refused, count_rejected_body) == 0);
+                CHECK(refused == 0);
+                const auto &foreign = *reinterpret_cast<const LayerSliceIsland *>(
+                    payload.islands[(i + 1) % payload.count].island);
+                const auto &local = *reinterpret_cast<const LayerSliceIsland *>(record.island);
+                const LayerRegion *foreign_region = nullptr;
+                for (const LayerRegion *region : foreign.regions())
+                    if (local.regions().count(region) == 0) {
+                        foreign_region = region;
+                        break;
+                    }
+                struct GroupCheck {
+                    const PipelinePerimeterPublisher &probe;
+                    const layer_region_handle *foreign;
+                    unsigned node_calls = 0;
+                };
+                GroupCheck group{*this, reinterpret_cast<const layer_region_handle *>(foreign_region)};
+                CHECK(record.run_island(&record, call.context(), &group,
+                    [](void *data, const plugin_call_context *, const run_ctx_generate_perimeter *record) -> int32_t {
+                        auto &check = *static_cast<GroupCheck *>(data);
+                        const auto reject = [](void *data, perimeter_generation_context *, perimeter_node *,
+                                              expolygon_collection_handle *, expolygon_collection_handle *) -> int32_t {
+                            ++static_cast<GroupCheck *>(data)->node_calls;
+                            return 1;
+                        };
+                        const auto copy = *record;
+                        CHECK(record->run_region_group(&copy, nullptr, 0, nullptr, data, reject) == 0);
+                        if (check.foreign != nullptr) {
+                            CHECK(record->run_region_group(record, &check.foreign, 1, nullptr, data, reject) == 0);
+                            ++check.probe.foreign_checks;
+                        }
+                        CHECK(check.node_calls == 0);
+                        if (++check.probe.entered == 1) {
+                            CHECK(record->run_region_group(record, nullptr, 0, nullptr, nullptr,
+                                [](void *, perimeter_generation_context *ctx, perimeter_node *node,
+                                   expolygon_collection_handle *, expolygon_collection_handle *) -> int32_t {
+                                    const ExPolygons same{*reinterpret_cast<const ExPolygon *>(node->area)};
+                                    const ExPolygons empty;
+                                    const auto *area = reinterpret_cast<const expolygon_collection_handle *>(&same);
+                                    const auto *none = reinterpret_cast<const expolygon_collection_handle *>(&empty);
+                                    ctx->rebuild_children(ctx, node, area, nullptr);
+                                    REQUIRE(node->child_count == 1);
+                                    perimeter_node_span outside{};
+                                    std::thread worker([&] {
+                                        ctx->split_node(ctx, node->children[0], area, &outside);
+                                        ctx->rebuild_children(ctx, node, none, nullptr);
+                                    });
+                                    worker.join();
+                                    CHECK(outside.count == 0);
+                                    REQUIRE(node->child_count == 1);
+                                    perimeter_node_span inside{};
+                                    ctx->split_node(ctx, node->children[0], area, &inside);
+                                    CHECK(inside.count == 1);
+                                    ctx->rebuild_children(ctx, node, none, nullptr);
+                                    return 1;
+                                }) == 1);
+                            check_direct_publication(record);
+                            ++check.probe.publications;
+                        }
+                        return 1;
+                    }) == 1);
+            }
+            return;
+        }
         call.parallel_for(0, payload.count, [&](slic3r_api::PluginCall worker, uint32_t i, storage_handle *) {
             const run_ctx_generate_perimeter &island = payload.islands[i];
-            IslandCall task{worker.context()};
+            IslandCall task{worker.context(), &island};
             if (island.run_island(&island, worker.context(), &task, &publish) != 0 &&
-                island.set_region_island_extrusion(task.group, RAW_EXTRUSION_ROLE_PERIMETER, nullptr) != 0)
+                island.set_region_island_extrusion(&island, task.group, RAW_EXTRUSION_ROLE_PERIMETER, nullptr) != 0)
                 worker.error("Direct publication accepted outside the island scope.");
         });
     }
 
-    // Check the synthetic context, then use the task-bound direct publication callback.
-    static int32_t publish(void *user, const plugin_run_context *context) noexcept
+    // Check the borrowed call and record, then publish only into their island.
+    static int32_t publish(void *user, const plugin_call_context *call, const run_ctx_generate_perimeter *island) noexcept
     {
         try {
             IslandCall &task = *static_cast<IslandCall *>(user);
-            const run_ctx_generate_perimeter *island = plugin_ctx_as_generate_perimeter(context);
-            if (island == nullptr || context->print != island->print || context->progress_context != nullptr ||
-                context->plugin_storage != plugin_call_execution_storage(task.call))
+            if (island != task.record || call != task.call || plugin_call_execution_storage(call) == nullptr)
                 return 0;
             task.group = layer_island_get_or_create_region_island(
                 const_cast<layer_island_handle *>(island->island), nullptr, 0, -1);
             ExtrusionPath source = straight_test_path(ExtrusionRole::Perimeter, 2.);
             LayerSliceIsland other(rectangle_expolygon(-4., -4., 4., 4.));
             LayerRegionIsland &foreign = other.get_or_add_region_island({}, -1);
-            if (island->set_region_island_extrusion(reinterpret_cast<layer_region_island_handle *>(&foreign),
+            if (island->set_region_island_extrusion(island, reinterpret_cast<layer_region_island_handle *>(&foreign),
                     RAW_EXTRUSION_ROLE_PERIMETER, reinterpret_cast<extrusion_entity_handle *>(&source)) != 0 ||
                 foreign.has_extrusion(LayerRegionIsland::PERIMETERS) || !source.has_polyline())
                 return 0;
             return task.group != nullptr && island->set_region_island_extrusion(
-                task.group, RAW_EXTRUSION_ROLE_PERIMETER, reinterpret_cast<extrusion_entity_handle *>(&source)) != 0;
+                island, task.group, RAW_EXTRUSION_ROLE_PERIMETER, reinterpret_cast<extrusion_entity_handle *>(&source)) != 0;
         } catch (...) {
             return 0;
         }
@@ -971,44 +1052,47 @@ TEST_CASE("Perimeter publication replaces whole buckets and preserves source sco
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &orchestrator = Orchestrator::instance();
-    if (orchestrator.get_plugin(g_direct_publisher.id) == nullptr) {
-        // Rank the probe first when the configured Classic provider is not active.
-        g_direct_publisher.descriptor = {sizeof(raw_plugin_descriptor), g_direct_publisher.step,
-            g_direct_publisher.id, g_direct_publisher.id, "", g_direct_publisher.exclusive_group,
-            g_direct_publisher.priority, 0, {}, 0, 0, nullptr, nullptr};
-        plugin_instance instance = {};
-        instance.ctx = &g_direct_publisher;
-        instance.vt = recording_vtable();
-        REQUIRE(orchestrator.register_plugin(instance));
-    }
+    static PipelinePerimeterPublisher probe(orchestrator.handle(), true);
+    if (orchestrator.get_plugin(scope_publisher_id) == nullptr)
+        REQUIRE(orchestrator.register_plugin(probe.c_instance()));
     PreparedPerimeterPrint prepared;
     prepare_cube_print(prepared, perimeter_config({{"step_perimeter_plugin", CLASSIC_PERIMETER_GENERATOR}}));
     PreparedPerimeterPrint pipeline;
     prepare_cube_print(pipeline, perimeter_config({{"step_perimeter_plugin", SIMPLE_PERIMETER_GENERATOR}}));
-    g_direct_publisher.direct_publications = 0;
-    ScopedActivePlugins active({g_direct_publisher.id, SIMPLE_PERIMETER_GENERATOR});
+    probe.publications = 0;
+    probe.entered = 0;
+    probe.foreign_checks = 0;
     const Plugin *simple = orchestrator.get_plugin(SIMPLE_PERIMETER_GENERATOR);
-    const Plugin *legacy = orchestrator.get_plugin(g_direct_publisher.id);
+    const Plugin *publisher = orchestrator.get_plugin(scope_publisher_id);
     REQUIRE(simple != nullptr);
-    REQUIRE(legacy != nullptr);
+    REQUIRE(publisher != nullptr);
     CHECK_FALSE(simple->has_legacy_lifecycle());
-    REQUIRE(simple->pipeline_interface() != nullptr);
-    CHECK(legacy->has_legacy_lifecycle());
-    CHECK(legacy->pipeline_interface() == nullptr);
-    const uint64_t legacy_before = legacy->get_run_count();
+    CHECK_FALSE(publisher->has_legacy_lifecycle());
+    const uint64_t publisher_before = publisher->get_run_count();
     const uint64_t simple_before = simple->get_run_count();
-    uint64_t legacy_islands = 0;
+    size_t islands = 0;
     for (const Layer &layer : prepared.print.object(0).layers())
-        legacy_islands += layer.islands().size();
-    REQUIRE(legacy_islands > 1);
-    Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
-    CHECK(g_direct_publisher.direct_publications == 1);
-    CHECK(legacy->get_run_count() == legacy_before + legacy_islands);
+        islands += layer.islands().size();
+    REQUIRE(islands > 1);
+    {
+        // The test provider was registered after the production selector was built.
+        const ScopedActivePlugins active({scope_publisher_id});
+        REQUIRE(publisher->pipeline_interface() != nullptr);
+        Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
+    }
+    CHECK(probe.publications == 1);
+    CHECK(probe.entered == islands);
+    CHECK(probe.foreign_checks > 0);
+    CHECK(publisher->get_run_count() == publisher_before + 1);
     CHECK(simple->get_run_count() == simple_before);
 
-    Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, pipeline.print);
+    {
+        const ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR});
+        REQUIRE(simple->pipeline_interface() != nullptr);
+        Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, pipeline.print);
+    }
     CHECK(simple->get_run_count() == simple_before + 1);
-    CHECK(legacy->get_run_count() == legacy_before + legacy_islands);
+    CHECK(publisher->get_run_count() == publisher_before + 1);
 }
 
 // Exercise the direct callback inside an island task and check the published output after joining.

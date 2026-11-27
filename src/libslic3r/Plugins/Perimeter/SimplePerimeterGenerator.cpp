@@ -91,14 +91,14 @@ void append_perimeter_loop(StoredExtrusionEntity &dst, const Polygon &polygon, c
 // allocation errors propagate; the borrowed area is not changed.
 StoredExtrusionEntity make_perimeter_extrusion(storage_handle *storage, const ExPolygon &area,
     const c_flow &flow, raw_extrusion_role role, uint16_t perimeter_idx, double line_offset,
-    const plugin_run_context *run_ctx);
+    PluginCall call);
 // Publish one shell using external flow at depth zero and internal flow below it.
 // Return zero for an incomplete context; geometry failures reach the plugin runner.
 int32_t generate_node(void *generator_context, perimeter_generation_context *context, perimeter_node *node,
                      expolygon_collection_handle *inner_areas_out, expolygon_collection_handle *inner_fill_areas_out);
 // Group this borrowed island's compatible regions and generate their shells.
 // The host owns the context and all publication; report errors without leaving the ABI.
-int32_t generate_island(void *unused, const plugin_run_context *run_ctx) noexcept;
+int32_t generate_island(void *unused, const plugin_call_context *call, const run_ctx_generate_perimeter *ctx) noexcept;
 
 const char *k_simple_perimeter_generator_id = "perimeter.generator.simple";
 const char *k_no_dependencies[] = { nullptr };
@@ -138,12 +138,12 @@ constexpr uint16_t k_perimeter_flags_hole = uint16_t(C_EXTRUSION_PERIMETER_FLAG_
 StoredExPolygonCollection offset_area(storage_handle *storage,
                                       const ExPolygon &area,
                                       double delta,
-                                      const plugin_run_context *run_ctx)
+                                      PluginCall call)
 {
     ClipperOperand subject(storage, area);
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     StoredExPolygonCollection out = clipper_offset(subject, delta).to_expolygon_collection();
-    throw_if_cancelled(run_ctx);
+    call.throw_if_cancelled();
     return out;
 }
 
@@ -182,13 +182,13 @@ StoredExtrusionEntity make_perimeter_extrusion(storage_handle *storage,
                                                raw_extrusion_role role,
                                                uint16_t perimeter_idx,
                                                double line_offset,
-                                               const plugin_run_context *run_ctx)
+                                               PluginCall call)
 {
     StoredExtrusionEntity extrusion(storage);
     extrusion.disable_reverse().disable_sort();
 
-    StoredExPolygonCollection loops = offset_area(storage, area, line_offset, run_ctx);
-    throw_if_cancelled(run_ctx);
+    StoredExPolygonCollection loops = offset_area(storage, area, line_offset, call);
+    call.throw_if_cancelled();
     for (ExPolygon loop : loops) {
         append_perimeter_loop(extrusion, loop.contour(), flow, role, perimeter_idx, k_perimeter_flags_loop);
         for (Polygon hole : loop.holes())
@@ -210,15 +210,15 @@ int32_t generate_node(void *generator_context,
                       expolygon_collection_handle *inner_areas_out,
                       expolygon_collection_handle *inner_fill_areas_out)
 {
-    if (generator_context == nullptr || context == nullptr || context->run_ctx == nullptr ||
-        context->run_ctx->plugin_storage == nullptr || node == nullptr ||
+    if (generator_context == nullptr || context == nullptr || context->call == nullptr || node == nullptr ||
         inner_areas_out == nullptr || inner_fill_areas_out == nullptr)
         return 0;
 
     const SimpleGeneratorState &state = *reinterpret_cast<const SimpleGeneratorState *>(generator_context);
-    storage_handle *storage = context->run_ctx->plugin_storage;
+    const PluginCall call(context->call);
+    storage_handle *storage = call.storage();
     PerimeterNodeView node_view(node);
-    throw_if_cancelled(context->run_ctx);
+    call.throw_if_cancelled();
 
     if (state.perimeter_count > 0)
         node_view.set_perimeter_needed(std::max(node_view.perimeter_needed(), state.perimeter_count));
@@ -243,23 +243,23 @@ int32_t generate_node(void *generator_context,
                                                  -0.5 * double(state.internal_flow.spacing);
     const uint16_t perimeter_idx = uint16_t(std::min<uint32_t>(node_view.perimeter_idx(), UINT16_MAX));
     StoredExtrusionEntity extrusion = make_perimeter_extrusion(
-        storage, node_view.area(), loop_flow, loop_role, perimeter_idx, line_offset, context->run_ctx);
-    throw_if_cancelled(context->run_ctx);
+        storage, node_view.area(), loop_flow, loop_role, perimeter_idx, line_offset, call);
+    call.throw_if_cancelled();
     extrusion_move_from(node->extrusions, extrusion.mutable_handle());
 
     const double inner_offset = first_perimeter ? -0.5 * double(state.flow.width + state.internal_flow.spacing) :
                                                   -double(state.internal_flow.spacing);
     StoredExPolygonCollection inner_areas =
-        offset_area(storage, node_view.area(), inner_offset, context->run_ctx);
-    throw_if_cancelled(context->run_ctx);
+        offset_area(storage, node_view.area(), inner_offset, call);
+    call.throw_if_cancelled();
     expolygons_move(inner_areas_out, inner_areas.mutable_handle());
 
     // The fill/anchor area is slightly larger than the next perimeter area,
     // matching the old "perimeter spacing minus 25%" anchoring convention.
     const double fill_offset = inner_offset + 0.25 * double(state.internal_flow.spacing);
     StoredExPolygonCollection inner_fill_areas =
-        offset_area(storage, node_view.area(), fill_offset, context->run_ctx);
-    throw_if_cancelled(context->run_ctx);
+        offset_area(storage, node_view.area(), fill_offset, call);
+    call.throw_if_cancelled();
     expolygons_move(inner_fill_areas_out, inner_fill_areas.mutable_handle());
 
     return 1;
@@ -315,11 +315,11 @@ void SimplePerimeterGenerator::pipeline_run(
 }
 
 namespace {
-int32_t generate_island(void *, const plugin_run_context *run_ctx) noexcept
+int32_t generate_island(void *, const plugin_call_context *call_handle, const run_ctx_generate_perimeter *ctx) noexcept
 try
 {
-    throw_if_cancelled(run_ctx);
-    const run_ctx_generate_perimeter *ctx = plugin_ctx_as_generate_perimeter(run_ctx);
+    const PluginCall call(call_handle);
+    call.throw_if_cancelled();
     if (ctx == nullptr || ctx->island == nullptr || ctx->run_region_group == nullptr)
         return 0;
 
@@ -332,7 +332,7 @@ try
     // direction plugin reads the direction settings of the group. Regions that
     // agree on all of them share one tree; an accept-all clip keeps the whole
     // slice when every region agrees.
-    RegionSettings settings(run_ctx->plugin_storage,
+    RegionSettings settings(call.storage(),
                             island,
                             {{ k_perimeters_key,
                                k_perimeter_extruder_key,
@@ -368,7 +368,7 @@ try
 
         StoredExPolygonCollection root_areas = clip.intersections(island.slice());
         for (ExPolygon root_area : root_areas) {
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
             if (ctx->run_region_group(ctx,
                                   handles.data(),
                                   uint32_t(handles.size()),
@@ -376,7 +376,7 @@ try
                                   &state,
                                   &generate_node) == 0)
                 return 0;
-            throw_if_cancelled(run_ctx);
+            call.throw_if_cancelled();
         }
     }
 
@@ -386,11 +386,11 @@ catch (const PluginCancelled &) {
     return 0;
 }
 catch (const std::exception &error) {
-    report_error(run_ctx, error.what());
+    PluginCall(call_handle).error(error.what());
     return 0;
 }
 catch (...) {
-    report_error(run_ctx, "Unknown exception in simple perimeter generation");
+    PluginCall(call_handle).error("Unknown exception in simple perimeter generation");
     return 0;
 }
 } // namespace

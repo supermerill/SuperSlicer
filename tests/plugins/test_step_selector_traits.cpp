@@ -1,6 +1,7 @@
 #include <catch2/catch.hpp>
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -8,6 +9,8 @@
 #include "plugin_test_helpers.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/OrchestratorViews.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeThumbnailViews.hpp"
@@ -1223,9 +1226,30 @@ TEST_CASE("Named groups on whole-step selectors read the stored choice within th
     static SingletonSelectorProbe first(handle, STEP_PERIMETER, "test.perimeter.selector.named.first",
                                         "test.perimeter.selector.named", 0);
     static SingletonSelectorProbe second(handle, STEP_PERIMETER, "test.perimeter.selector.named.second",
-                                         "test.perimeter.selector.named", 10);
+                                          "test.perimeter.selector.named", 10);
+    const std::vector<PluginApiRequirement> abi{{"steps/slic3r_step_perimeter.h",
+        {SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR, SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR}}};
     for (SingletonSelectorProbe *probe : {&first, &second}) {
-        if (host.get_plugin(probe->id()) == nullptr) REQUIRE(host.register_plugin(probe->c_instance()));
+        if (host.get_plugin(probe->id()) == nullptr) {
+            const auto registration = host.plugin_registration_scope({}, false, &abi);
+            plugin_instance instance = probe->c_instance();
+            plugin_vtable table = *instance.vt;
+            // These providers are selected but never run. Offer a valid table whose setup skips work.
+            table.get_interface = [](void *, const char *id) -> const raw_interface_header * {
+                static const raw_pipeline_interface pipeline{
+                    {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+                     SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, nullptr},
+                    [](void *, const plugin_call_context *, void *) -> void * { return nullptr; },
+                    [](void *, const plugin_call_context *, void *, void *) -> int32_t { return 0; },
+                    [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
+                return id != nullptr && std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ? &pipeline.header : nullptr;
+            };
+            table.setup = nullptr;
+            table.setup_run = nullptr;
+            table.run = nullptr;
+            instance.vt = &table;
+            REQUIRE(host.register_plugin(instance));
+        }
         REQUIRE(host.set_plugin_active(probe->id(), false));
     }
     ThumbnailActivationGuard guard(host, STEP_PERIMETER);

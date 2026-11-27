@@ -157,7 +157,8 @@ struct LegacyProbe {
     bool publishes_module = true;
     bool throws_module_lookup = false;
     raw_perimeter_generation_module_interface module {
-        {sizeof(raw_perimeter_generation_module_interface), 1, 0, this}, nullptr, nullptr, nullptr, nullptr
+        {sizeof(raw_perimeter_generation_module_interface), SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR,
+         SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MINOR, this}, nullptr, nullptr, nullptr, nullptr
     };
     raw_infill_surface_recipe_modifier_interface modifier {
         {sizeof(raw_infill_surface_recipe_modifier_interface), 1, 0, this},
@@ -196,13 +197,14 @@ const plugin_vtable probe_vtable {
     descriptor, initialize, get_interface, nullptr, nullptr, nullptr, nullptr
 };
 
-// A pipeline generator cannot receive the 1.1 batch with only the 1.0 declaration.
+// A pipeline generator cannot receive explicit island calls with an older declaration.
 TEST_CASE("STEP_PERIMETER pipeline admission requires the island batch version", "[plugins][perimeter][pipeline-v2]")
 {
     struct VersionAccess : Plugin {
         // Correct the probe's declared version so it can be reactivated and removed.
         static void repair(Plugin &plugin) {
-            (plugin.*(&VersionAccess::m_declared_abi)).front().version.minor = 1;
+            (plugin.*(&VersionAccess::m_declared_abi)).front().version = {
+                SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR, SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR};
         }
     };
     Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -234,7 +236,7 @@ TEST_CASE("STEP_PERIMETER pipeline admission requires the island batch version",
         host.set_plugin_active(id, false);
     });
     REQUIRE_FALSE(host.set_plugin_active(id, true));
-    CHECK_THAT(host.blocked_plugin_activations().at(id), Catch::Contains("steps/slic3r_step_perimeter.h 1.1"));
+    CHECK_THAT(host.blocked_plugin_activations().at(id), Catch::Contains("steps/slic3r_step_perimeter.h 2.0"));
     CHECK(plugin->pipeline_interface() == nullptr);
     CHECK_FALSE(host.is_plugin_active(plugin));
     VersionAccess::repair(*plugin);
@@ -693,7 +695,7 @@ TEST_CASE("Built-in perimeter modules publish their typed hook tables", "[plugin
         const raw_perimeter_generation_module_interface *table = plugin->perimeter_module_interface();
         REQUIRE(table != nullptr);
         CHECK(table->header.struct_size == sizeof(raw_perimeter_generation_module_interface));
-        CHECK(table->header.major == 1);
+        CHECK(table->header.major == SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE_MAJOR);
         CHECK(table->header.minor == 0);
         CHECK(table->header.ctx != nullptr);
         CHECK((table->start != nullptr) == expected.start);
