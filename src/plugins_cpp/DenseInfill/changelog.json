@@ -2,7 +2,8 @@
   "format_version": 1,
   "versions": {
     "1.0.8": [
-      "Mark the dense surfaces after the infill surface cleanup, which dropped their hints."
+      "Mark the dense surfaces after the infill surface cleanup, which dropped their hints.",
+      "Keep the dense patches inside the surface they split, so that the fill surfaces stay a partition."
     ],
     "1.0.7": [
       "Pass the worker call when borrowing infill roots through the post-infill interface."

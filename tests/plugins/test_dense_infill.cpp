@@ -27,6 +27,7 @@
 #include "plugins_cpp/DenseInfill/DenseInfill.hpp"
 #include "test_data.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <initializer_list>
@@ -216,6 +217,145 @@ void collect_infill_recipes(const ExtrusionEntity &entity, std::vector<const Ext
     if (!entity.is_leaf())
         for (size_t child_idx = 0; child_idx < entity.child_count(); ++child_idx)
             collect_infill_recipes(entity.child(child_idx), out);
+}
+
+// Test pieces, sliced as one object: a base with a taller part standing on it. The solid surface left at the top of
+// the base is what the dense infill supports. With two top solid layers of 0.2 mm, the dense layer is the third
+// layer below that surface.
+struct PieceVolume
+{
+    TriangleMesh mesh;
+    ModelVolumeType type = ModelVolumeType::MODEL_PART;
+};
+
+constexpr double k_base_height = 4.;
+constexpr double k_top_height = 5.;
+// Print Z of the dense layer under the top of the base.
+constexpr double k_base_dense_layer_z = 3.6;
+
+TriangleMesh square_base_mesh() { return make_cube(20., 20., k_base_height); }
+
+// A base whose taller part leaves uncovered a strip of the given width along one side.
+std::vector<PieceVolume> strip_piece(double strip_width)
+{
+    TriangleMesh top = make_cube(20., 20. - strip_width, k_top_height);
+    top.translate(0.f, float(strip_width), 0.f);
+    return {{square_base_mesh()}, {std::move(top)}};
+}
+
+// A base whose taller part is a small block in one corner: about 90% of the base top stays uncovered.
+std::vector<PieceVolume> corner_piece()
+{
+    TriangleMesh top = make_cube(5., 5., k_top_height);
+    top.translate(15.f, 15.f, 0.f);
+    return {{square_base_mesh()}, {std::move(top)}};
+}
+
+// Settings of the test pieces: two perimeters and two top solid layers, as in the reference projects.
+DynamicPrintConfig dense_piece_config(const std::string &algo)
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"infill_dense", "1"},
+                                   {"infill_dense_algo", algo},
+                                   {"fill_density", "15%"},
+                                   {"perimeters", "2"},
+                                   {"top_solid_layers", "2"},
+                                   {"bottom_solid_layers", "2"},
+                                   {"solid_infill_below_area", "0"},
+                                   {"layer_height", "0.2"},
+                                   {"first_layer_height", "0.2"}});
+    return config;
+}
+
+// Slice the piece completely with the default plugins.
+void process_piece(PreparedPerimeterPrint &prepared, const std::vector<PieceVolume> &volumes,
+                   const DynamicPrintConfig &config)
+{
+    ModelObject *object = prepared.model.add_object();
+    object->name = "dense_infill_piece";
+    for (const PieceVolume &volume : volumes)
+        object->add_volume(volume.mesh, volume.type);
+    object->add_instance();
+    prepared.model.center_instances_around_point({100., 100.});
+    object->ensure_on_bed();
+    prepared.print.auto_assign_extruders(object);
+    prepared.print.apply(prepared.model, config);
+    prepared.print.validate();
+    prepared.print.set_status_silent();
+    prepared.print.process();
+}
+
+size_t layer_index_at_print_z(const PrintObject &object, double print_z)
+{
+    for (size_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx)
+        if (std::abs(object.layer(layer_idx).unscaled_print_z() - print_z) < EPSILON)
+            return layer_idx;
+    FAIL("No layer printed at z = " << print_z);
+    std::abort();
+}
+
+struct DensePatch
+{
+    uint64_t surface_id = 0;
+    uint16_t priority = 0;
+    ExPolygon area;
+};
+
+// The fill surfaces of one layer: the dense patches with their hint, and the remaining sparse area.
+struct DenseLayer
+{
+    std::vector<DensePatch> patches;
+    ExPolygons dense;
+    double dense_area = 0.;
+    double sparse_area = 0.;
+    // The solid surfaces of the layer above, inside this layer's fillable area: what the dense infill supports.
+    ExPolygons to_support;
+
+    double coverage() const { return dense_area / (dense_area + sparse_area); }
+};
+
+DenseLayer dense_layer(const PrintObject &object, double print_z)
+{
+    const slic3r_api::PluginPropertyKey<slic3r_api::DenseInfillPlugin::SurfaceDenseInfillHint>
+        hint_property = dense_hint_property_key();
+    const size_t layer_idx = layer_index_at_print_z(object, print_z);
+    REQUIRE(layer_idx + 1 < object.layer_count());
+    DenseLayer out;
+    ExPolygons fillable;
+    for (const LayerSliceIsland &island : object.layer(layer_idx).islands()) {
+        append(fillable, island.infill_areas());
+        for (const LayerRegionIsland &region_island : island.regions_islands())
+            for (const Surface &surface : region_island.fill_surfaces()) {
+                if (surface.surface_type == (stPosInternal | stDensSparse | stModBridge)) {
+                    const slic3r_api::DenseInfillPlugin::SurfaceDenseInfillHint *hint = hint_property.get(
+                        slic3r_api::Surface(reinterpret_cast<const surface_handle *>(&surface)).properties());
+                    REQUIRE(hint != nullptr);
+                    out.patches.push_back({surface.id(), hint->priority, surface.expolygon});
+                    out.dense.push_back(surface.expolygon);
+                    out.dense_area += std::abs(surface.expolygon.area());
+                } else if (surface.surface_type == (stPosInternal | stDensSparse)) {
+                    out.sparse_area += std::abs(surface.expolygon.area());
+                }
+            }
+    }
+    ExPolygons upper_solid;
+    for (const LayerSliceIsland &island : object.layer(layer_idx + 1).islands())
+        for (const LayerRegionIsland &region_island : island.regions_islands())
+            for (const Surface &surface : region_island.fill_surfaces())
+                if (surface.has_fill_solid())
+                    upper_solid.push_back(surface.expolygon);
+    out.to_support = intersection_ex(upper_solid, fillable);
+    return out;
+}
+
+// The dense patches cover the area to support. Only bands thinner than 0.3 mm may stay uncovered: the marker keeps
+// the patches a little inside the overlap of the infill with the perimeters.
+void require_supported(const DenseLayer &layer)
+{
+    REQUIRE_FALSE(layer.to_support.empty());
+    const ExPolygons uncovered = diff_ex(layer.to_support, layer.dense);
+    INFO("uncovered " << area_sum(uncovered) * SCALING_FACTOR * SCALING_FACTOR << " mm2");
+    CHECK(area_sum(opening_ex(uncovered, scale_d(0.15))) <= area_tolerance());
 }
 
 void run_recipe_modifier_on_surface(Surface &surface, raw_infill_pattern_params &params)
@@ -638,6 +778,79 @@ TEST_CASE("Dense infill densifies the sparse infill under the top shell of a sli
                     }
                 }
     CHECK((dense_recipes > 0) == dense);
+}
+
+TEST_CASE("Dense infill algorithms cover the area to support as their setting describes",
+          "[plugins][dense-infill][plugin-e2e]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+
+    // The corner piece leaves about 90% of the dense layer to support, the strip piece 30%, and the narrow strip a
+    // 3 mm strip, small enough for autosmall.
+    enum class Coverage { None, Partial, Full };
+    struct Expectation
+    {
+        const char *piece;
+        const char *algo;
+        Coverage coverage;
+    };
+    const Expectation expectation = GENERATE(values<Expectation>({
+        {"corner", "automatic", Coverage::Full},
+        {"corner", "autonotfull", Coverage::None},
+        {"corner", "autosmall", Coverage::None},
+        {"corner", "autoenlarged", Coverage::Full},
+        {"corner", "enlarged", Coverage::Full},
+        {"strip", "automatic", Coverage::Partial},
+        {"strip", "autonotfull", Coverage::Partial},
+        {"strip", "autosmall", Coverage::None},
+        {"strip", "autoenlarged", Coverage::Partial},
+        {"strip", "enlarged", Coverage::Partial},
+        {"narrow strip", "autosmall", Coverage::Partial}}));
+    CAPTURE(expectation.piece, expectation.algo);
+    const std::string piece = expectation.piece;
+    PreparedPerimeterPrint prepared;
+    process_piece(prepared, piece == "corner" ? corner_piece() : strip_piece(piece == "strip" ? 6. : 3.),
+                  dense_piece_config(expectation.algo));
+
+    // The dense patches and the sparse leftover still partition the fillable area.
+    std::string error;
+    const bool valid_surfaces = Steps::StepSurfaceGeneration::validate_post(prepared.print, &error);
+    INFO(error);
+    CHECK(valid_surfaces);
+
+    const DenseLayer layer = dense_layer(prepared.print.object(0), k_base_dense_layer_z);
+    switch (expectation.coverage) {
+    case Coverage::None:
+        CHECK(layer.patches.empty());
+        break;
+    case Coverage::Partial:
+        REQUIRE_FALSE(layer.patches.empty());
+        CHECK(layer.coverage() < 0.5);
+        require_supported(layer);
+        break;
+    case Coverage::Full:
+        REQUIRE_FALSE(layer.patches.empty());
+        CHECK(layer.sparse_area == 0.);
+        require_supported(layer);
+        break;
+    }
+}
+
+TEST_CASE("Dense infill autoenlarged keeps the smaller of the fitted and the enlarged patches",
+          "[plugins][dense-infill][plugin-e2e]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+
+    const auto dense_area = [](const char *algo) {
+        PreparedPerimeterPrint prepared;
+        process_piece(prepared, strip_piece(6.), dense_piece_config(algo));
+        return dense_layer(prepared.print.object(0), k_base_dense_layer_z).dense_area;
+    };
+    const double automatic = dense_area("automatic");
+    const double enlarged = dense_area("enlarged");
+    const double autoenlarged = dense_area("autoenlarged");
+    CHECK(enlarged > automatic);
+    CHECK(autoenlarged <= std::min(automatic, enlarged) + area_tolerance());
 }
 
 TEST_CASE("Dense infill surface marker is a no-op when disabled or too dense already",

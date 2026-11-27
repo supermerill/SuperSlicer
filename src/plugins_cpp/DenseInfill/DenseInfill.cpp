@@ -545,7 +545,11 @@ void process_surface_marker_surface(storage_handle *storage,
                     //split
                     // Split mode: create dense surfaces for the dense patches,
                     // then put the leftover sparse area back as surfaces like
-                    // the original. This keeps the island coverage intact.
+                    // the original. The fill surfaces must partition the island:
+                    // each enlarged patch stays inside this piece and outside the
+                    // patches already published, and the sparse leftover is what
+                    // they do not cover.
+                    StoredExPolygonCollection published_dense(storage);
                     for (uint32_t idx_dense = 0; idx_dense < dense_polys.size(); ++idx_dense) {
                         if ((idx_dense & 63u) == 0)
                             throw_if_cancelled(run_ctx);
@@ -560,10 +564,16 @@ void process_surface_marker_surface(storage_handle *storage,
                         coord_t overlap = layer_region.flow(RAW_EXTRUSION_ROLE_INTERNAL_INFILL).width / 4;
                         offseted_dense_polys =
                             clipper_offset(clipper(offseted_dense_polys.readonly()), double(overlap)).to_expolygon_collection();
+                        offseted_dense_polys =
+                            clipper_intersection(clipper(offseted_dense_polys.readonly()), clipper(surf_with_overlap)).to_expolygon_collection();
+                        if (!published_dense.empty())
+                            offseted_dense_polys =
+                                clipper_diff(clipper(offseted_dense_polys.readonly()), clipper(published_dense.readonly())).to_expolygon_collection();
                         const coord_t scaled_resolution = print.config().has(k_resolution_key) ?
                             std::max(SCALED_EPSILON, scale_i(print.config().get(k_resolution_key).get_float())) :
                             SCALED_EPSILON;
                         offseted_dense_polys.ensure_valid(scaled_resolution);
+                        published_dense.append_copy_from(offseted_dense_polys.readonly());
                         const uint32_t first_new_idx = surface_output.size();
                         surface_output.append_move(std::move(offseted_dense_polys), k_dense_surface_type);
                         for (uint32_t idx = first_new_idx; idx < surface_output.size(); ++idx) {
@@ -575,7 +585,8 @@ void process_surface_marker_surface(storage_handle *storage,
                             hint.priority = idx_dense < dense_priority.size() ? dense_priority[idx_dense] : 1;
                         }
                     }
-                    sparse_polys = clipper_union(clipper(sparse_polys.readonly())).to_expolygon_collection();
+                    sparse_polys =
+                        clipper_diff(clipper(surf_with_overlap), clipper(published_dense.readonly())).to_expolygon_collection();
                     const coord_t scaled_resolution = print.config().has(k_resolution_key) ?
                         std::max(SCALED_EPSILON, scale_i(print.config().get(k_resolution_key).get_float())) :
                         SCALED_EPSILON;
