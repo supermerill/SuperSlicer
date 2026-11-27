@@ -475,7 +475,8 @@ public:
         // Some of the Print / PrintObject / PrintObjectInstance data was changed,
         // but no result was invalidated (only data influencing not yet calculated results were changed).
         APPLY_STATUS_CHANGED,
-        // Some data was changed, which in turn invalidated already calculated steps.
+        // Previously computed results need replay, even if the inputs match
+        // because a host invalidation or a failed cleanup was already pending.
         APPLY_STATUS_INVALIDATED,
     };
     virtual ApplyStatus     apply(const Model &model, DynamicPrintConfig config) = 0;

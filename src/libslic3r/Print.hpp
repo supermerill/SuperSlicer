@@ -446,9 +446,10 @@ public:
 
     // Control thread only: callers hold state_mutex, which the GUI cancel
     // callback expects before it can stop and wait for the worker. Worker-side
-    // paths must use request_replay_from_worker() instead.
+    // paths must use request_replay_from_worker() instead. A queued host replay
+    // remains pending until apply or checkpoint resume consumes it.
     bool                request_replay_from(Steps::Checkpoint checkpoint);
-    // Worker/idle only: refresh scheduling without self-cancellation.
+    // Worker/idle only: refresh scheduling without self-cancellation or consuming a host request.
     bool                request_replay_from_worker(Steps::Checkpoint checkpoint);
     bool                slices_ready() const;
     // Latest checkpoint whose data is valid: the checkpoint just before the
@@ -622,7 +623,9 @@ private:
     // knows how to consume the plan in its fixed written order.
     std::set<slicing_step_t> m_steps_to_execute;
     std::vector<PluginCleanupParticipant>     m_plugin_cleanup_participants;
-    // Tracked caches may belong to valid in-flight work; their presence alone must not trigger UI cleanup.
+    // The control path has queued outputs for discard. Read and write under state_mutex().
+    bool                                     m_host_invalidation_pending = false;
+    // A legacy cleanup callback failed and must be retried before its owners are discarded.
     std::atomic_bool                         m_plugin_cleanup_pending { false };
     size_t                                    m_next_plugin_setup_order = 0;
 

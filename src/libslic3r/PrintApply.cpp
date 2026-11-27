@@ -36,6 +36,8 @@ This module matches source objects and regions to the copies used for slicing,
 updates their settings and placements, and invalidates results whose inputs
 changed. Reusing unaffected results is separate from rebuilding invalid ones:
 apply prepares the Print for the pipeline rather than running every slicing step.
+A pending host invalidation can require replay even when the inputs match;
+worker scheduling alone does not ask apply to stop the run.
 
 The model supplied by the caller remains the source of editing state. Print
 owns its applied copies and generated results. Matching identities and comparing
@@ -1095,47 +1097,52 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         }
         return false;
     };
-    // Failed cleanup may leave defaults or model timestamps ahead of live object configs.
+    // Failed cleanup can leave effective object settings behind the model.
     const bool plugin_cleanup_pending_at_entry = m_plugin_cleanup_pending.load(std::memory_order_acquire);
-    // Set once plugins released the invalidated outputs; the host destroys them at the end of apply().
+    const bool invalidation_pending_at_entry = m_host_invalidation_pending || plugin_cleanup_pending_at_entry;
+    // Set once it is safe to discard the outputs; the host destroys them at the end of apply().
     bool destroy_invalidated_outputs = false;
-    const auto clear_invalidated_plugin_state = [this, &lock, &apply_status, &destroy_invalidated_outputs, plugin_cleanup_pending_at_entry]()
+    const auto consume_invalidation = [this, &lock, &apply_status, &destroy_invalidated_outputs, invalidation_pending_at_entry]()
     {
-        if (!m_plugin_cleanup_pending.load(std::memory_order_acquire))
+        if (!m_host_invalidation_pending && !m_plugin_cleanup_pending.load(std::memory_order_acquire))
             return;
         // Only an invalidation or a failed cleanup may stop an otherwise valid worker.
         this->call_cancel_callback();
         const Steps::Checkpoint checkpoint = this->current_checkpoint();
+        m_host_invalidation_pending = false;
         const bool has_processing_history = !m_plugin_cleanup_participants.empty() ||
             std::any_of(m_pipeline_state.begin(), m_pipeline_state.end(),
                 [](const std::pair<const slicing_step_t, PipelineStepState> &entry) {
                     return entry.second.timestamp != 0;
                 });
         if (checkpoint != Steps::Checkpoint::GCode) {
-            // Call plugin code outside the state lock and preserve owners if cleanup must be retried.
-            lock.unlock();
-            if (!this->clear_plugin_state(Steps::checkpoint_resume_step(checkpoint)))
-                throw PluginCleanupError("Plugin cleanup failed before applying Print changes.");
-            lock.lock();
+            if (!m_plugin_cleanup_participants.empty()) {
+                // Call the remaining legacy providers outside the state lock.
+                // A failed callback leaves its owners in place for the retry.
+                lock.unlock();
+                if (!this->clear_plugin_state(Steps::checkpoint_resume_step(checkpoint)))
+                    throw PluginCleanupError("Plugin cleanup failed before applying Print changes.");
+                lock.lock();
+            }
             // The plan borrows layers and islands that apply() may replace below: drop it now.
             if (checkpoint <= Steps::Checkpoint::Print)
                 this->reset_printing_plan();
             // Other outputs wait for the end of apply(): objects may lack their regions until then.
             destroy_invalidated_outputs = true;
-            // A successful retry must restart the GUI worker even when the input diff is now empty.
-            if (plugin_cleanup_pending_at_entry && has_processing_history)
+            // Restart the GUI worker after consuming an outstanding invalidation even when the diff is empty.
+            if (invalidation_pending_at_entry && has_processing_history)
                 apply_status = APPLY_STATUS_INVALIDATED;
         }
         m_plugin_cleanup_pending.store(false, std::memory_order_release);
     };
-    auto update_apply_status = [this, &apply_status, &clear_invalidated_plugin_state](bool invalidated)
+    auto update_apply_status = [this, &apply_status, &consume_invalidation](bool invalidated)
     {
         apply_status = std::max<unsigned int>(apply_status, invalidated ? APPLY_STATUS_INVALIDATED : APPLY_STATUS_CHANGED);
         if (invalidated)
             this->m_timestamp_last_change = std::time(0);
-        clear_invalidated_plugin_state();
+        consume_invalidation();
     };
-    clear_invalidated_plugin_state();
+    consume_invalidation();
     if (! (print_diff.empty() && object_diff.empty() && region_diff.empty()))
         update_apply_status(false);
 
@@ -1668,7 +1675,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         object->update_slicing_parameters();
 
     // Invalidations made after the last update_apply_status() still notify plugins here.
-    clear_invalidated_plugin_state();
+    consume_invalidation();
     // Invalidation destroys every host output after the final checkpoint while the worker is stopped.
     // Saved checkpoint data is restored later, when run_slice()/run_gcode() resumes from that checkpoint.
     if (destroy_invalidated_outputs)

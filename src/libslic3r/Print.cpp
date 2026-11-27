@@ -392,6 +392,7 @@ void Print::clear() {
     m_model.clear_objects();
     m_records.clear();
     m_plugin_cleanup_participants.clear();
+    m_host_invalidation_pending = false;
     m_plugin_cleanup_pending.store(false, std::memory_order_release);
     m_next_plugin_setup_order = 0;
     std::lock_guard<std::mutex> registry_lock(m_region_registry_mutex);
@@ -409,6 +410,7 @@ bool Print::request_replay_from(const Steps::Checkpoint checkpoint)
     // The worker does not lock the step set or snapshot pointer; wait for it before touching either.
     this->call_cancel_callback();
     const bool affected = this->request_steps_after(checkpoint);
+    m_host_invalidation_pending = true;
     if (checkpoint == Steps::Checkpoint::None)
         for (PrintObjectUPtr &object : m_objects)
             // apply() publishes new objects before creating their lazy slicing parameters.
@@ -423,10 +425,7 @@ bool Print::request_replay_from_worker(const Steps::Checkpoint checkpoint)
         return false;
     // Protect state readers without invoking the UI callback that would wait for this same worker.
     std::scoped_lock<std::mutex> lock(this->state_mutex());
-    const bool affected = this->request_steps_after(checkpoint);
-    // The worker owns this replay; an unchanged UI apply must not interrupt its preparation.
-    m_plugin_cleanup_pending.store(false, std::memory_order_release);
-    return affected;
+    return this->request_steps_after(checkpoint);
 }
 
 Steps::Checkpoint Print::current_checkpoint() const
@@ -449,16 +448,23 @@ Steps::Checkpoint Print::current_checkpoint() const
 
 void Print::prepare_checkpoint_resume()
 {
-    const Steps::Checkpoint checkpoint = current_checkpoint();
-    if (checkpoint == Steps::Checkpoint::GCode)
-        return;
-    // An interrupted attempt may have finished part of the suffix; all of it must become pending again.
-    this->request_replay_from_worker(checkpoint);
+    Steps::Checkpoint checkpoint;
+    {
+        std::scoped_lock<std::mutex> lock(this->state_mutex());
+        checkpoint = current_checkpoint();
+        if (checkpoint == Steps::Checkpoint::GCode)
+            return;
+        // Claim only the invalidation this resume is taking over. Do not clear a
+        // later control request that arrives while outputs are being rebuilt.
+        this->request_steps_after(checkpoint);
+        m_host_invalidation_pending = false;
+    }
     // apply() already notified plugins and destroyed invalidated outputs. Doing it again here
     // is a no-op in that case, but it also covers a canceled run that produced part of the
     // suffix and invalidations made outside apply().
     // Plugins must drop their borrowed handles before the host destroys or replaces those owners.
-    if (!this->clear_plugin_state(Steps::checkpoint_resume_step(checkpoint)))
+    if (!m_plugin_cleanup_participants.empty() &&
+        !this->clear_plugin_state(Steps::checkpoint_resume_step(checkpoint)))
         throw PluginCleanupError("Plugin cleanup failed before checkpoint resume.");
     Steps::StepPipeline::clear_checkpoint_outputs(*this, checkpoint);
     if (checkpoint == Steps::Checkpoint::None || checkpoint == Steps::Checkpoint::Slicing)
@@ -468,7 +474,6 @@ void Print::prepare_checkpoint_resume()
         assert(restored);
         (void)restored;
     }
-    m_plugin_cleanup_pending.store(false, std::memory_order_release);
 }
 
 void Print::track_plugin_setup(Plugin &plugin, const slicing_step_t step)
@@ -536,15 +541,11 @@ bool Print::mark_step_for_execution_unguarded(slicing_step_t step)
     // PrintStatistics::clear() also lower the availability flag.
     if (step == STEP_GCODE)
         m_print_statistics.statistics_available = false;
-    const bool affected = this->queue_step_unguarded(step);
-    // The step may reuse owners that plugin caches still hold, so the next
-    // apply() or resume must offer a clear callback before running it.
-    m_plugin_cleanup_pending.store(true, std::memory_order_release);
-    return affected;
+    return this->queue_step_unguarded(step);
 }
 
-// Mark the step as not done and add it to the steps to execute. state_mutex() must be held. The plugin cleanup
-// is not armed here. Return whether the step was done or running, that is whether the request changes a result.
+// Queue one step while state_mutex() is held without marking the source of the request.
+// Return whether a done or running step could have supplied the discarded result.
 bool Print::queue_step_unguarded(slicing_step_t step)
 {
     PipelineStepState &state = m_pipeline_state[step];
@@ -691,8 +692,6 @@ void Print::reset_step_execution_plan_all_unguarded()
     for (slicing_step_t step : Steps::execution_order())
         if (step != STEP_EXPORT)
             mark_step_for_execution_unguarded(step);
-    // A full replay can reuse every owner, so plugin caches must be cleared first.
-    m_plugin_cleanup_pending.store(true, std::memory_order_release);
 }
 
 void Print::set_running_step(slicing_step_t step)

@@ -400,6 +400,54 @@ TEST_CASE("Apply status distinguishes fresh pending steps from calculated output
     CHECK(print.apply(model, config) == Print::APPLY_STATUS_UNCHANGED);
 }
 
+// The host and worker replay paths queue the same suffix. A worker request alone
+// must not stop apply, and a worker request after the host must leave the host
+// signal pending. The apply that consumes it keeps the retained slicing outputs.
+TEST_CASE("A host-deposited replay is consumed by an unchanged apply",
+          "[plugins][step-pipeline][invalidation][apply-status]")
+{
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    size_t cancels = 0;
+    LifecyclePrint print;
+    Model model;
+    const DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model, config);
+    print.process();
+    for (const slicing_step_t step : Steps::execution_order())
+        print.mark_step_executed(step);
+    print.mutable_printing_plan().groups.emplace_back();
+    const auto *plan = print.printing_plan();
+    REQUIRE(print.object(0).layer_count() > 0);
+    const Layer *layer = &print.object(0).layer(0);
+    print.set_cancel_callback([&cancels] { ++cancels; });
+
+    const int replay_sources = GENERATE(0, 1, 2, 3);
+    const bool host = replay_sources == 1 || replay_sources == 2;
+    if (host) {
+        std::scoped_lock<std::mutex> lock(print.state_mutex());
+        REQUIRE(print.request_replay_from(Steps::Checkpoint::Slicing));
+    } else if (replay_sources == 0) {
+        REQUIRE(print.request_replay_from_worker(Steps::Checkpoint::Slicing));
+    } else {
+        print.mark_step_and_dependents_for_execution(STEP_SUPPORT_DEMAND);
+    }
+    if (replay_sources == 2)
+        CHECK_FALSE(print.request_replay_from_worker(Steps::Checkpoint::Slicing));
+    REQUIRE(print.current_checkpoint() == Steps::Checkpoint::Slicing);
+    CHECK(print.is_step_done(STEP_SLICING));
+    CHECK(print.should_execute_step(STEP_SUPPORT_DEMAND));
+    REQUIRE(print.printing_plan() == plan);
+    const size_t before = cancels;
+
+    CHECK(print.apply(model, config) == (host ? Print::APPLY_STATUS_INVALIDATED : Print::APPLY_STATUS_UNCHANGED));
+    CHECK(cancels == before + (host ? 1 : 0));
+    CHECK(print.printing_plan() == (host ? nullptr : plan));
+    REQUIRE(print.object(0).layer_count() > 0);
+    CHECK(&print.object(0).layer(0) == layer);
+    CHECK(print.apply(model, config) == Print::APPLY_STATUS_UNCHANGED);
+}
+
 TEST_CASE("Apply retains the affected first running step across stops and deeper replay",
           "[plugins][step-pipeline][invalidation][apply-status]")
 {
@@ -1206,10 +1254,14 @@ TEST_CASE("Unchanged apply keeps plugin state and source owners", "[plugins][cle
     const Slic3r::Printing::PrintingPlan *plan = print.printing_plan();
     LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
 
+    size_t cancellations = 0;
+    print.set_cancel_callback([&] { ++cancellations; });
     CHECK(print.apply(model, config) == Slic3r::Print::APPLY_STATUS_UNCHANGED);
+    CHECK(cancellations == 0);
     CHECK(probe.clears == 0);
     CHECK(print.printing_plan() == plan);
     CHECK(print.plugin_cleanup_participants().size() == 1);
+    print.set_cancel_callback([] {});
 }
 
 TEST_CASE("Unchanged apply does not cancel an active execution with plugin state",
@@ -1225,6 +1277,8 @@ TEST_CASE("Unchanged apply does not cancel an active execution with plugin state
     print.mutable_printing_plan().groups.emplace_back();
     print.request_replay_from_worker(Slic3r::Steps::Checkpoint::Plan);
     print.prepare_checkpoint_resume();
+    const Slic3r::Printing::PrintingPlan *plan = print.printing_plan();
+    REQUIRE(plan != nullptr);
     LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
     Slic3r::Orchestrator &orchestrator = Slic3r::Orchestrator::instance();
     Slic3r::Plugin *plugin = orchestrator.get_plugin("test.lifecycle.clear");
@@ -1234,6 +1288,7 @@ TEST_CASE("Unchanged apply does not cancel an active execution with plugin state
     std::promise<void> finish;
     std::future<void> finished = finish.get_future();
     std::atomic_bool released { false };
+    bool stop_requested = false;
     const auto release_worker = [&]() {
         if (!released.exchange(true))
             finish.set_value();
@@ -1245,23 +1300,29 @@ TEST_CASE("Unchanged apply does not cancel an active execution with plugin state
         print.request_replay_from_worker(Slic3r::Steps::Checkpoint::Plan);
         started.set_value();
         finished.wait();
+        if (!stop_requested)
+            print.mark_step_executed(STEP_GCODE);
     });
     size_t cancellations = 0;
     print.set_cancel_callback([&]() {
         ++cancellations;
+        stop_requested = true;
         release_worker();
         if (worker.joinable())
             worker.join();
     });
     started.get_future().wait();
 
+    CHECK(print.current_checkpoint() == Slic3r::Steps::Checkpoint::Plan);
     CHECK(print.apply(model, config) == Slic3r::Print::APPLY_STATUS_UNCHANGED);
     CHECK(cancellations == 0);
     CHECK(probe.clears == 0);
+    CHECK(print.printing_plan() == plan);
     release_worker();
     if (worker.joinable())
         worker.join();
     print.set_cancel_callback([]() {});
+    CHECK(print.is_step_done(STEP_GCODE));
     CHECK(print.plugin_cleanup_participants().size() == 1);
 }
 
