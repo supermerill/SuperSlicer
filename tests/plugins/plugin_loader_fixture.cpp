@@ -49,8 +49,7 @@ extern "C" SLIC3R_PLUGIN_API uint32_t slic3r_plugin_abi_version(void) { return 5
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #if SLIC3R_TEST_CONTRACT_VERSION == 1
-#undef SLIC3R_PLUGIN_API_STEP_INFILL_MINOR
-#define SLIC3R_PLUGIN_API_STEP_INFILL_MINOR 0u
+#undef SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR
 #endif
 // Set the guard directly to publish this library's selected contract version
 // without including the shared payload header.

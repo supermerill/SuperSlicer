@@ -197,6 +197,9 @@ class PythonExecutionContextTests(unittest.TestCase):
         self.assertTrue(keepalive)
 
     def test_infill_pattern_params_are_copied_but_output_is_borrowed(self):
+        """Keep the typed pattern's recipe copy separate from its borrowed output."""
+        from steps.infill_pattern import InfillPatternSurface
+
         params = self.generated.RawInfillPatternParams()
         params.pattern_id = 42
         payload = self.generated.RunCtxInfillPattern(
@@ -204,16 +207,12 @@ class PythonExecutionContextTests(unittest.TestCase):
             ctypes.c_void_p(5), ctypes.c_void_p(6), ctypes.c_void_p(7), ctypes.c_void_p(8),
             ctypes.pointer(params), ctypes.c_void_p(9),
         )
-        common, keepalive = self.make_common(self.generated.INFILL_PATTERN, payload)
-        context = self.execution.InfillPatternContext.from_infill_pattern_run_context(
-            types.SimpleNamespace(host=types.SimpleNamespace()), ctypes.addressof(common)
-        )
+        context = InfillPatternSurface(types.SimpleNamespace(host=types.SimpleNamespace()), ctypes.addressof(payload))
 
-        copied = context.infill_pattern_params()
+        copied = context.params
         copied.pattern_id = 99
         self.assertEqual(params.pattern_id, 42)
-        self.assertEqual(context.infill_pattern_output().address, 9)
-        self.assertTrue(keepalive)
+        self.assertEqual(context.output.address, 9)
 
     def test_wipe_tower_context_borrows_print_and_mutable_whole_plan(self):
         """Match the whole-plan C payload and reject a missing plan or wrong step."""

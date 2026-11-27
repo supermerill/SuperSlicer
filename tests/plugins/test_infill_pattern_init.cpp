@@ -378,7 +378,8 @@ int32_t record_generate_pattern(const run_ctx_generate_infill *ctx,
     return 0;
 }
 
-int32_t record_append_region_island_extrusion(layer_region_island_handle *, raw_extrusion_role, extrusion_entity_handle *)
+int32_t record_append_region_island_extrusion(const infill_island_emission *, layer_region_island_handle *,
+                                               raw_extrusion_role, extrusion_entity_handle *)
 {
     return 1;
 }
@@ -954,7 +955,7 @@ TEST_CASE("STEP_INFILL discovery groups surfaces and replays them from the cache
     payload.report_pattern_assignments = &record_report;
     payload.run_island = [](const run_ctx_generate_infill *object, const plugin_call_context *,
                             const layer_island_handle *, void *user, infill_generate_island_fn body) {
-        return body(user, object);
+        return body(user, object, nullptr);
     };
     pipeline_infill_payload batch{1, &payload};
     const auto *table = generator->pipeline_interface();
@@ -1012,7 +1013,8 @@ TEST_CASE("STEP_INFILL admission requires a pipeline table", "[plugins][infill][
     struct VersionAccess : Plugin {
         // Repair the package declaration after observing the refusal.
         static void repair(Plugin &plugin) {
-            (plugin.*(&VersionAccess::m_declared_abi)).front().version.minor = 1;
+            (plugin.*(&VersionAccess::m_declared_abi)).front().version = {
+                SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR, SLIC3R_PLUGIN_API_STEP_INFILL_MINOR};
         }
     };
     Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -1041,7 +1043,7 @@ TEST_CASE("STEP_INFILL admission requires a pipeline table", "[plugins][infill][
     CHECK_FALSE(host.is_plugin_active(plugin));
     probe.publishes = true;
     REQUIRE_FALSE(host.set_plugin_active(id, true));
-    CHECK_THAT(host.blocked_plugin_activations().at(id), Catch::Contains("steps/slic3r_step_infill.h 2.1"));
+    CHECK_THAT(host.blocked_plugin_activations().at(id), Catch::Contains("steps/slic3r_step_infill.h 3.0"));
     CHECK(plugin->pipeline_interface() == nullptr);
     CHECK_FALSE(host.is_plugin_active(plugin));
     VersionAccess::repair(*plugin);
@@ -1092,6 +1094,7 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
         const plugin_call_context *call = nullptr;
         const layer_island_handle *foreign_island = nullptr;
         const plugin_call_context *foreign_call = nullptr;
+        const infill_island_emission *closed_emission = nullptr;
     } probe{reinterpret_cast<const layer_island_handle *>(&island),
             reinterpret_cast<layer_region_island_handle *>(&island.regions_island(0)),
             reinterpret_cast<layer_region_island_handle *>(&foreign.regions_island(0))};
@@ -1117,8 +1120,8 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
         CHECK(batch.count == 1);
         const auto &record = batch.objects[0];
         CHECK(record.run_island(&record, call, probe.island, nullptr,
-            [](void *, const run_ctx_generate_infill *) -> int32_t { return 1; }) == 0);
-        CHECK(record.append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
+            [](void *, const run_ctx_generate_infill *, const infill_island_emission *) -> int32_t { return 1; }) == 0);
+        CHECK(record.append_region_island_extrusion(nullptr, probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
             reinterpret_cast<extrusion_entity_handle *>(&probe.source)) == 0);
         CHECK(probe.source.child_count() == 1);
         CHECK(layer_region_island_get_mutable_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL) == nullptr);
@@ -1140,7 +1143,7 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
         assignment.params = &params;
         CHECK(record.report_pattern_assignments(&record, id, &assignment, 1) == 0);
         CHECK(assignment.params == &params);
-        const auto unexpected = [](void *, const run_ctx_generate_infill *) -> int32_t {
+        const auto unexpected = [](void *, const run_ctx_generate_infill *, const infill_island_emission *) -> int32_t {
             FAIL_CHECK("A refused island must not invoke its body");
             return 1;
         };
@@ -1149,15 +1152,16 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
         CHECK(record.run_island(&record, nullptr, probe.island, nullptr, unexpected) == 0);
         CHECK(record.run_island(&record, probe.foreign_call, probe.island, nullptr, unexpected) == 0);
         const int32_t result = record.run_island(&record, call, probe.island, &probe,
-            [](void *user, const run_ctx_generate_infill *record) -> int32_t {
+            [](void *user, const run_ctx_generate_infill *record, const infill_island_emission *emission) -> int32_t {
                 auto &probe = *static_cast<Probe *>(user);
+                probe.closed_emission = emission;
                 probe.ran = true;
                 CHECK(layer_region_island_get_mutable_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL) == nullptr);
                 CHECK(layer_region_island_get_mutable_extrusion(probe.foreign, RAW_EXTRUSION_ROLE_INTERNAL_INFILL) == nullptr);
                 CHECK(layer_island_get_or_create_region_island(const_cast<layer_island_handle *>(probe.island), nullptr, 0, 0) == nullptr);
                 CHECK(layer_island_get_or_create_region_island(
                     const_cast<layer_island_handle *>(probe.foreign_island), nullptr, 0, 0) == nullptr);
-                CHECK(record->append_region_island_extrusion(probe.foreign, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
+                CHECK(record->append_region_island_extrusion(emission, probe.foreign, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
                     reinterpret_cast<extrusion_entity_handle *>(&probe.source)) == 0);
                 CHECK(probe.source.child_count() == 1);
                 extrusion_entity_handle *mutable_on_worker = nullptr;
@@ -1169,7 +1173,7 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
                         const_cast<layer_island_handle *>(probe.island), nullptr, 0, 0) == nullptr);
                     CHECK(layer_island_get_or_create_region_island(
                         const_cast<layer_island_handle *>(probe.foreign_island), nullptr, 0, 0) == nullptr);
-                    appended_on_worker = record->append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
+                    appended_on_worker = record->append_region_island_extrusion(emission, probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
                         reinterpret_cast<extrusion_entity_handle *>(&probe.source));
                 });
                 worker.join();
@@ -1182,7 +1186,7 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
                     auto *child = reinterpret_cast<extrusion_entity_handle *>(probe.source.children().front().get());
                     const c_point points[] = {{0, 0}, {1000000, 0}};
                     CHECK(extrusion_polyline_set_points(child, points, 2) != 0);
-                    probe.before_stop = record->append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL, source);
+                    probe.before_stop = record->append_region_island_extrusion(emission, probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL, source);
                     CHECK(probe.source.child_count() == 0);
                     probe.source.append(std::make_unique<ExtrusionEntityCollection>());
                     if (probe.mode == 4)
@@ -1191,13 +1195,17 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
                         probe.print->cancel();
                     else
                         return 0;
-                    probe.after_stop = record->append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL, source);
+                    probe.after_stop = record->append_region_island_extrusion(emission, probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL, source);
                     CHECK(probe.source.child_count() == 1);
                 }
                 return 1;
             });
         CHECK(result == (probe.mode == 0 ? 1 : 0));
-        CHECK(record.append_region_island_extrusion(probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
+        REQUIRE(probe.closed_emission != nullptr);
+        CHECK(record.append_region_island_extrusion(probe.closed_emission, probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
+            reinterpret_cast<extrusion_entity_handle *>(&probe.source)) == 0);
+        CHECK(probe.source.child_count() == 1);
+        CHECK(record.append_region_island_extrusion(nullptr, probe.region, RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
             reinterpret_cast<extrusion_entity_handle *>(&probe.source)) == 0);
         return 0;
     };
@@ -1207,7 +1215,7 @@ TEST_CASE("STEP_INFILL restricts publication to the active island and discovery 
         probe.status = status;
         const auto &record = static_cast<const pipeline_infill_payload *>(payload)->objects[0];
         CHECK(record.run_island(&record, call, probe.island, nullptr,
-            [](void *, const run_ctx_generate_infill *) -> int32_t { return 1; }) == 0);
+            [](void *, const run_ctx_generate_infill *, const infill_island_emission *) -> int32_t { return 1; }) == 0);
     };
     auto &cached_pattern = TableAccess::pattern(*host.get_plugin(probe_pattern_id));
     const auto *original_pattern = cached_pattern;

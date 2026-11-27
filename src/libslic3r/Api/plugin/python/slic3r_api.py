@@ -1064,20 +1064,6 @@ class Slic3rAPI:
     def infill_grouping_context(self, address: int) -> InfillGroupingContext | None:
         return InfillGroupingContext.from_infill_grouping_run_context(self, address)
 
-    @abi_requires_headers("steps/slic3r_step_infill.h")
-    def infill_context(self, address: int) -> InfillContext | None:
-        return InfillContext.from_infill_run_context(self, address)
-
-    @abi_requires_headers("steps/slic3r_step_infill.h")
-    def infill_pattern_context(self, address: int) -> InfillPatternContext | None:
-        return InfillPatternContext.from_infill_pattern_run_context(self, address)
-
-    @abi_requires_headers("steps/slic3r_step_infill.h")
-    def infill_surface_recipe_modifier_context(
-        self, address: int
-    ) -> InfillSurfaceRecipeModifierContext | None:
-        return InfillSurfaceRecipeModifierContext.from_infill_surface_recipe_modifier_run_context(self, address)
-
     @abi_requires_headers("steps/slic3r_step_support.h")
     def support_context(self, address: int) -> SupportContext | None:
         return SupportContext.from_support_run_context(self, address)

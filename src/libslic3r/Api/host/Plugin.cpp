@@ -531,8 +531,9 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_interface_error = "slic3r.pipeline has an incompatible version";
     if (header->struct_size < offsetof(raw_pipeline_interface, finalize) + sizeof(raw_pipeline_finalize_fn))
         return m_interface_error = "slic3r.pipeline has an incomplete table";
-    if (m_step == STEP_INFILL && !declares_payload("steps/slic3r_step_infill.h", 2, 1))
-        return m_interface_error = "STEP_INFILL pipeline requires steps/slic3r_step_infill.h 2.1 or later within major 2";
+    if (m_step == STEP_INFILL && !declares_payload("steps/slic3r_step_infill.h",
+            SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR, SLIC3R_PLUGIN_API_STEP_INFILL_MINOR))
+        return m_interface_error = "STEP_INFILL pipeline requires steps/slic3r_step_infill.h 3.0";
     if (m_step == STEP_FINALIZE_SLICING &&
         !declares_payload("steps/slic3r_step_finalize_slicing.h", SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR,
                           SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR))

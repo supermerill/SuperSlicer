@@ -29,6 +29,7 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Plugins/PluginLoader.hpp"
 #include "libslic3r/Print.hpp"
@@ -125,8 +126,9 @@ TEST_CASE("Shared contracts resolve across native package activation", "[plugins
         write_package_metadata(package, id);
         {
             boost::nowide::ofstream stream((package / "version.ini").string(), std::ios::app);
-            stream << "steps/slic3r_step_infill.h = 2." << (index == 2 ? 0 : 1)
-                   << "\n[contracts]\nfixture.shared=" << (index == 0 ? 1 : 2) << "\n";
+            if (index != 2)
+                stream << "steps/slic3r_step_infill.h = 3.0\n";
+            stream << "[contracts]\nfixture.shared=" << (index == 0 ? 1 : 2) << "\n";
         }
 #ifdef _WIN32
         const char *filename = "plugin.dll";
@@ -146,14 +148,19 @@ TEST_CASE("Shared contracts resolve across native package activation", "[plugins
     REQUIRE_FALSE(mismatch->issues.empty());
     CHECK(mismatch->issues.front().code == Slic3r::PluginPackageLoadErrorCode::InvalidPackage);
     CHECK(mismatch->issues.front().detail.find("manifest/runtime") != std::string::npos);
-    // Register after the native loader has closed its scopes. Either an old
-    // manifest or an old DLL export must still prevent pipeline activation.
+    // Register after the native loader has closed its scopes. Leaving the
+    // header out of either declaration must still prevent activation.
     struct VersionAccess : Slic3r::Plugin {
         // Repair an isolated probe's ABI before deactivating it.
         static void repair(Slic3r::Plugin &plugin) {
-            for (Slic3r::PluginApiRequirement &requirement : plugin.*(&VersionAccess::m_declared_abi))
-                if (requirement.header == "steps/slic3r_step_infill.h")
-                    requirement.version.minor = 1;
+            auto &requirements = plugin.*(&VersionAccess::m_declared_abi);
+            for (Slic3r::PluginApiRequirement &requirement : requirements)
+                if (requirement.header == "steps/slic3r_step_infill.h") {
+                    requirement.version = {SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR, SLIC3R_PLUGIN_API_STEP_INFILL_MINOR};
+                    return;
+                }
+            requirements.push_back({"steps/slic3r_step_infill.h",
+                {SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR, SLIC3R_PLUGIN_API_STEP_INFILL_MINOR}});
         }
     };
     for (const char *package_id : {"fixture.contract.v1", "fixture.contract.v2", "fixture.contract.vfailed"}) {
@@ -180,7 +187,7 @@ TEST_CASE("Shared contracts resolve across native package activation", "[plugins
         CHECK((plugin->pipeline_interface() != nullptr) == current);
         if (!current) {
             REQUIRE(host.blocked_plugin_activations().count(id) == 1);
-            CHECK_THAT(host.blocked_plugin_activations().at(id), Catch::Contains("steps/slic3r_step_infill.h 2.1"));
+            CHECK_THAT(host.blocked_plugin_activations().at(id), Catch::Contains("steps/slic3r_step_infill.h 3.0"));
             VersionAccess::repair(*plugin);
             REQUIRE(host.set_plugin_active(id, true));
         }

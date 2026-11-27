@@ -5,8 +5,8 @@
 #ifndef slic3r_step_infill_h_
 #define slic3r_step_infill_h_
 
-#define SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR 2u
-#define SLIC3R_PLUGIN_API_STEP_INFILL_MINOR 1u
+#define SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR 3u
+#define SLIC3R_PLUGIN_API_STEP_INFILL_MINOR 0u
 
 #include "slic3r_step_common.h"
 
@@ -235,6 +235,10 @@ typedef int32_t (*infill_modify_surface_recipe_fn)(
     const expolygon_collection_handle *no_overlap_areas,
     raw_infill_pattern_params *params);
 
+/* An island's publication permission stays addressable until the batch ends.
+   Only its open body may use it to publish. */
+typedef struct infill_island_emission infill_island_emission;
+
 /*
 Move generated extrusion into the LayerRegionIsland bucket matching role.
 
@@ -244,12 +248,13 @@ still contain the moved paths. The host stages children before publication; if
 staging fails, the callback returns 0, previously published destination paths
 remain unchanged, and the source may be partly consumed. The failure is
 reported and requests plugin cancellation. The host accepts only a bucket of
-the island opened by run_island on this thread. A wrong phase, wrong target,
+the island identified by the borrowed emission on its opening thread. A wrong phase, wrong target,
 null input or an already observed stop returns 0 without consuming the source.
 There is no rollback of published surfaces.
 */
 // Append the source extrusion's generated children to its role bucket.
 typedef int32_t (*infill_append_region_island_extrusion_fn)(
+    const infill_island_emission *emission,
     layer_region_island_handle *region_island,
     raw_extrusion_role role,
     extrusion_entity_handle *extrusion);
@@ -292,14 +297,6 @@ typedef struct run_ctx_infill_pattern_init {
     uint32_t object_count;
 } run_ctx_infill_pattern_init;
 
-static inline const run_ctx_infill_pattern_init *
-plugin_ctx_as_infill_pattern_init(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != INFILL_PATTERN)
-        return NULL;
-    return (const run_ctx_infill_pattern_init *)ctx->data;
-}
-
 /*
 Report the work groups one STEP_INFILL generator discovered for one pattern
 plugin in one object.
@@ -340,14 +337,16 @@ host_context is an opaque pointer reserved for the host callbacks. Plugins must
 pass the original run_ctx_generate_infill pointer back to callbacks and must not
 inspect or store host_context.
 */
-/* A body borrows the object record and returns nonzero on success. */
-typedef int32_t (*infill_generate_island_fn)(void *user, const struct run_ctx_generate_infill *object);
+/* Borrow the object record and open emission permission. Return nonzero on
+   success. After return the permission is closed; do not keep it past the batch. */
+typedef int32_t (*infill_generate_island_fn)(void *user, const struct run_ctx_generate_infill *object,
+                                           const infill_island_emission *emission);
 
-/* Open one island of this record during emission; the call must belong to the
-   same execution as the record. Call it once per island unless stopped. The
-   body runs synchronously on the caller's thread and must not throw. The host
-   restores the previous island and contains failures. Return zero on refusal,
-   failure or stop. */
+/* Open an island of this record during emission with the same execution's call.
+   Call it once per island unless stopped. The body runs synchronously on the
+   caller's thread and must not throw. The host lends an emission permission for
+   that body, opens it for this island, closes it on return and contains failures.
+   Zero means refusal, failure or stop. */
 typedef int32_t (*infill_run_island_fn)(const struct run_ctx_generate_infill *object,
                                       const struct plugin_call_context *call, const layer_island_handle *island,
                                       void *user, infill_generate_island_fn generate);
@@ -369,7 +368,7 @@ typedef struct run_ctx_generate_infill {
     groups and initializes the used patterns before the first run.
     */
     infill_report_pattern_assignments_fn report_pattern_assignments;
-    /* Added in 2.1. Publish only inside the body for the island being opened. */
+    /* Lend permission to publish only inside the body for this island. */
     infill_run_island_fn run_island;
 } run_ctx_generate_infill;
 
@@ -405,14 +404,6 @@ typedef struct run_ctx_infill_pattern {
     const raw_infill_pattern_params *params;
     extrusion_entity_handle *output;
 } run_ctx_infill_pattern;
-
-static inline const run_ctx_infill_pattern *
-plugin_ctx_as_infill_pattern(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != INFILL_PATTERN)
-        return NULL;
-    return (const run_ctx_infill_pattern *)ctx->data;
-}
 
 /*
 Payload for INFILL_SURFACE_RECIPE_MODIFIER service plugins.
@@ -455,14 +446,6 @@ typedef struct run_ctx_infill_surface_recipe_modifier {
     infill_pattern_plugin_id_fn pattern_plugin_id;
     raw_infill_pattern_params *params;
 } run_ctx_infill_surface_recipe_modifier;
-
-static inline const run_ctx_infill_surface_recipe_modifier *
-plugin_ctx_as_infill_surface_recipe_modifier(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != INFILL_SURFACE_RECIPE_MODIFIER)
-        return NULL;
-    return (const run_ctx_infill_surface_recipe_modifier *)ctx->data;
-}
 
 #ifdef __cplusplus
 }

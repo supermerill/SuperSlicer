@@ -150,6 +150,7 @@ const char *k_no_dependencies[] = { nullptr };
 // Generate one surface and publish its recipe-bearing subtree unless the pattern fails or produces no geometry.
 // Callbacks borrow the local output for each call; cancellation checks may throw.
 void generate_surface_from_recipe(const run_ctx_generate_infill &ctx,
+                                  const infill_island_emission *emission,
                                   const Slic3r::Layer &layer,
                                   const Slic3r::LayerSliceIsland &island,
                                   const Slic3r::LayerRegionIsland &region_island,
@@ -660,6 +661,7 @@ std::string params_key(const raw_infill_pattern_params &params)
 }
 
 void generate_surface_from_recipe(const run_ctx_generate_infill &ctx,
+                                  const infill_island_emission *emission,
                                   const Slic3r::Layer &layer,
                                   const Slic3r::LayerSliceIsland &island,
                                   const Slic3r::LayerRegionIsland &region_island,
@@ -717,6 +719,7 @@ void generate_surface_from_recipe(const run_ctx_generate_infill &ctx,
     // mutates the LayerRegionIsland directly.
     call.throw_if_cancelled();
     ctx.append_region_island_extrusion(
+        emission,
         reinterpret_cast<layer_region_island_handle *>(const_cast<Slic3r::LayerRegionIsland *>(&region_island)),
         params.extrusion_role,
         reinterpret_cast<extrusion_entity_handle *>(&output));
@@ -960,12 +963,13 @@ void DefaultInfillGenerator::pipeline_run(PluginCall call, pipeline_infill_paylo
             worker.throw_if_cancelled();
             const IslandRange &range = islands[index];
             IslandWork work{worker, session.progress, range.begin, range.end};
-            const auto generate = [](void *user, const run_ctx_generate_infill *ctx) noexcept -> int32_t {
+            const auto generate = [](void *user, const run_ctx_generate_infill *ctx,
+                                      const infill_island_emission *emission) noexcept -> int32_t {
                 const IslandWork &work = *static_cast<const IslandWork *>(user);
                 try {
                     for (const DefaultInfillWorkGroup *group = work.begin; group != work.end; ++group)
                         for (const DefaultInfillSurfaceWork &surface : group->surfaces) {
-                            generate_surface_from_recipe(*ctx, *group->layer, *group->island,
+                            generate_surface_from_recipe(*ctx, emission, *group->layer, *group->island,
                                 *group->region_island, *group->region, *surface.surface, group->pattern_id,
                                 group->params, surface.no_overlap_areas, surface.area_to_fill_mm2, work.call);
                             work.progress.increment();

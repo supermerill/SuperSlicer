@@ -245,7 +245,7 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertIn("steps/slic3r_step_perimeter.h = 2.0\n", self.generator.generate_abi_manifest())
 
     def test_infill_object_batch(self):
-        """Check that infill keeps its record prefix and publishes the 2.1 island callback."""
+        """Check that infill keeps its record layout while requiring the new body signature."""
         import ctypes
         namespace = {}
         exec(self.generator.generate(), namespace)
@@ -264,10 +264,14 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertEqual(callback._argtypes_[:4], (ctypes.c_void_p,) * 4)
         body = callback._argtypes_[4]
         self.assertEqual(body._restype_, ctypes.c_int32)
-        self.assertEqual(body._argtypes_, (ctypes.c_void_p, ctypes.c_void_p))
+        self.assertEqual(body._argtypes_, (ctypes.c_void_p,) * 3)
+        append = dict(record._fields_)["append_region_island_extrusion"]
+        self.assertEqual(append._restype_, ctypes.c_int32)
+        self.assertEqual(append._argtypes_, (ctypes.c_void_p, ctypes.c_void_p,
+                                             ctypes.c_int32, ctypes.c_void_p))
         header = "steps/slic3r_step_infill.h"
-        self.assertEqual(json.loads(self.generator.generate_abi_catalog())["headers"][header]["version"], [2, 1])
-        self.assertIn(header + " = 2.1\n", self.generator.generate_abi_manifest())
+        self.assertEqual(json.loads(self.generator.generate_abi_catalog())["headers"][header]["version"], [3, 0])
+        self.assertIn(header + " = 3.0\n", self.generator.generate_abi_manifest())
 
     # Verify the generated batch wraps the unchanged per-group record.
     def test_layer_extrusion_edit_batch(self):
@@ -629,7 +633,6 @@ class AbiPackagingTests(unittest.TestCase):
                 "pre_perimeter_context": "steps/slic3r_step_pre_perimeter.h",
                 "pre_infill_context": "steps/slic3r_step_pre_infill.h",
                 "infill_grouping_context": "steps/slic3r_step_infill_group.h",
-                "infill_context": "steps/slic3r_step_infill.h",
                 "support_demand_context": "steps/slic3r_step_support_demand.h",
                 "support_toolpath_context": "steps/slic3r_step_support_toolpath.h",
                 "skirt_brim_context": "steps/slic3r_step_skirt_brim.h",

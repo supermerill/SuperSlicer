@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Infill generators require ABI 3.0. The host lends the `run_island` body
+  an opaque permission that the body must pass to the extrusion append
+  callback. `InfillBatch` and `InfillIsland` replace the legacy Python
+  `InfillContext`. Pattern and recipe-modifier operation tables are unchanged.
+
 - Perimeter generators and perimeter modules require ABI 2.0. Generators
   borrow the typed call and island record from `run_island`; pass the record
   to the direct extrusion publisher. Tree callbacks borrow the current

@@ -396,16 +396,17 @@ providers. Python views remain available; Python cannot provide this step.
 
 ## Infill
 
-`steps/slic3r_step_infill.h` 2.1 adds a pipeline batch of borrowed object
-records and appends `run_island` to each record. A provider of `STEP_INFILL`
-must publish `slic3r.pipeline`; the host no longer runs legacy generators.
-A pipeline generator must declare 2.1; activation refuses older or missing
-declarations. The general ABI checker still accepts 2.0 requirements, but
-legacy generators fail normal table admission.
+`steps/slic3r_step_infill.h` 3.0 lends a pipeline batch of borrowed object
+records. A provider of `STEP_INFILL` must publish `slic3r.pipeline` and
+declare the 3.0 header; the old callback signatures are incompatible.
+`run_island` lends the body an opaque permission to append to that island
+on the thread that opened it. Pass the permission back to the append
+callback before returning from the body.
 Discovery reports recipes during setup; only emission can publish, one surface
 at a time, via the current island's append callback. The two direct APIs that
 create region islands or lend mutable extrusion buckets refuse Print edits in
-this step. The Python loader does not yet publish the generator table.
+this step. In Python use `InfillBatch` and its island views in place of
+the legacy `InfillContext`.
 
 `slic3r_infill_pattern.h` adds ABI slot 65 (`1.0`). A package that provides
 `INFILL_PATTERN` declares this header and publishes the typed table through

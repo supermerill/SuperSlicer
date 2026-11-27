@@ -11,9 +11,12 @@
 #include <limits>
 #include <cassert>
 #include <iterator>
+#include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -47,7 +50,7 @@ an unregistered Print uses the shared flag.
 Publication stages owned scopes in a generic Children root before appending to
 the current island's bucket. Existing buckets retain their prefixes. A thread
 borrows the island only during the generator's body; that body cannot publish
-to another island or lend its guard to other threads.
+to another island, and the emission permission is refused on another thread.
 This source publication is distinct from canonical acquisition into PrintingPlan.
 
 Operation notes:
@@ -70,12 +73,24 @@ Representative direct calls (branches are not a timeline):
 
     run_pipeline_island()
         |-- validate the execution, record and island
-        `-- generator body [with a thread-local publication guard]
+        `-- generator body [borrow the island's publication permission]
 
     append_region_island_extrusion_callback()
         |-- append_source_extrusions() [prepare owned scopes before touching output]
         `-- append prepared children to the matching bucket
 */
+
+// The batch retains the record after its body closes the publication permission.
+struct infill_island_emission {
+    // Bind this permission to one island and the thread opening it.
+    infill_island_emission(void *owner, const Slic3r::LayerSliceIsland &target)
+        : host(owner), island(target), thread(std::this_thread::get_id()) {}
+
+    void *host;
+    const Slic3r::LayerSliceIsland &island;
+    std::thread::id thread;
+    std::atomic_bool open{true};
+};
 
 namespace Slic3r::Steps::StepGenerateInfill {
 
@@ -105,6 +120,8 @@ namespace {
 // the step run and is reached through run_ctx_generate_infill::host_context.
 struct InfillStepHostContext
 {
+    std::mutex emissions_mutex;
+    std::deque<infill_island_emission> emissions;
     // Build the pattern service before any generator callback can run.
     InfillStepHostContext(Orchestrator &orchestrator, Print &print)
         : orchestrator(&orchestrator), print(&print),
@@ -156,13 +173,6 @@ struct InfillStepHostContext
     std::vector<RecipeModifier> recipe_modifiers;
 };
 
-// Bind the active island only on the thread running its emission body.
-struct IslandEmission {
-    InfillStepHostContext &host;
-    const LayerSliceIsland &island;
-};
-thread_local const IslandEmission *active_emission = nullptr;
-
 // Check whether the plugin runner or the current print has requested a stop.
 bool step_is_stopping(const InfillStepHostContext &host) noexcept;
 // Bind active modifiers to this Print's run in priority order without invoking them.
@@ -204,7 +214,8 @@ int32_t modify_surface_recipe_callback(const run_ctx_generate_infill *ctx,
 // On the active island, move source scopes to the selected bucket; return 1 on success.
 // A scope or phase refusal leaves both trees intact. Staging may consume the source before a stop or failure.
 // The host records failures and requests plugin cancellation; print cancellation is handled by the runner.
-int32_t append_region_island_extrusion_callback(layer_region_island_handle *region_island_handle,
+int32_t append_region_island_extrusion_callback(const infill_island_emission *emission,
+                                                layer_region_island_handle *region_island_handle,
                                                 raw_extrusion_role role,
                                                 extrusion_entity_handle *extrusion_handle) noexcept;
 // Run a body only for a borrowed record and call from the same emitting execution.
@@ -427,15 +438,18 @@ ExtrusionRole bucket_role_from_raw(raw_extrusion_role role)
     return LayerRegionIsland::INFILLS;
 }
 
-int32_t append_region_island_extrusion_callback(layer_region_island_handle *region_island_handle,
+int32_t append_region_island_extrusion_callback(const infill_island_emission *emission,
+                                                layer_region_island_handle *region_island_handle,
                                                 raw_extrusion_role role,
                                                 extrusion_entity_handle *extrusion_handle) noexcept
 {
-    if (active_emission == nullptr || region_island_handle == nullptr || extrusion_handle == nullptr)
+    if (emission == nullptr || !emission->open.load(std::memory_order_relaxed) ||
+        emission->thread != std::this_thread::get_id() ||
+        region_island_handle == nullptr || extrusion_handle == nullptr)
         return 0;
 
-    InfillStepHostContext &host = active_emission->host;
-    const auto &regions = active_emission->island.regions_islands();
+    InfillStepHostContext &host = *static_cast<InfillStepHostContext *>(emission->host);
+    const auto &regions = emission->island.regions_islands();
     LayerRegionIsland *region_island = reinterpret_cast<LayerRegionIsland *>(region_island_handle);
     if (step_is_stopping(host) || std::none_of(regions.begin(), regions.end(),
             [region_island](const LayerRegionIsland &region) { return &region == region_island; }))
@@ -489,10 +503,14 @@ int32_t run_pipeline_island(const run_ctx_generate_infill *record, const plugin_
 
     try {
         const Orchestrator::RunScope run = host->generator->bind_run();
-        const IslandEmission emission{*host, *target};
-        const IslandEmission *previous = std::exchange(active_emission, &emission);
-        const ScopeGuard restore([previous] { active_emission = previous; });
-        const int32_t result = generate(user, record);
+        infill_island_emission *emission;
+        {
+            const std::lock_guard<std::mutex> lock(host->emissions_mutex);
+            // The deque retains stable addresses while other islands open their own permissions.
+            emission = &host->emissions.emplace_back(host, *target);
+        }
+        const ScopeGuard close([emission] { emission->open.store(false, std::memory_order_relaxed); });
+        const int32_t result = generate(user, record, emission);
         if (result == 0 && !step_is_stopping(*host))
             plugin_call_report_error(call, "Infill island failed without a diagnostic.");
         return result != 0 && !step_is_stopping(*host);

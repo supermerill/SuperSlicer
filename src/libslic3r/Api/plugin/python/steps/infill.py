@@ -107,10 +107,12 @@ class InfillObject:
         call = self._call
         call.throw_if_cancelled()
 
-        def generate(_user, _record):
+        def generate(_user, _record, emission):
             """Return a failure to C even if the diagnostic cannot be delivered."""
+            scope = None
             try:
-                body(call, InfillIsland(self._record))
+                scope = InfillIsland(self._record, emission)
+                body(call, scope)
                 return int(not call.is_cancelled())
             except BaseException as exc:
                 try:
@@ -119,6 +121,9 @@ class InfillObject:
                 except BaseException:
                     pass
                 return 0
+            finally:
+                if scope is not None:
+                    scope._emission = None
 
         callback = INFILL_GENERATE_ISLAND(generate)
         result = self._record.run_island(ctypes.byref(self._record), call._handle, island.c_handle(), None, callback)
@@ -130,9 +135,10 @@ class InfillObject:
 class InfillIsland:
     """Borrow the emission dispatchers for the currently open island."""
 
-    def __init__(self, record) -> None:
-        """Lend the original object record while the native island scope is active."""
+    def __init__(self, record, emission) -> None:
+        """Borrow the object record and permission to publish during the island body."""
         self._record = record
+        self._emission = emission
 
     def generate_pattern(self, pattern_id: int, target: InfillSurfaceInput, params: RawInfillPatternParams,
                          output: MutableExtrusionEntity) -> bool:
@@ -143,7 +149,9 @@ class InfillIsland:
     def append_region_island_extrusion(self, region_island: LayerRegionIsland, role: int,
                                        output: MutableExtrusionEntity) -> bool:
         """Transfer output children to the active island's role bucket if accepted."""
-        return bool(self._record.append_region_island_extrusion(region_island.c_handle(), role,
+        if self._emission is None:
+            return False
+        return bool(self._record.append_region_island_extrusion(self._emission, region_island.c_handle(), role,
                                                                output.mutable_c_handle()))
 
 

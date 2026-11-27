@@ -155,11 +155,18 @@ _Static_assert(offsetof(raw_infill_surface_recipe_modifier_interface, header) ==
                "Infill recipe modifier begins with the interface header");
 _Static_assert(SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR == 2u &&
                SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR == 0u, "Perimeter island batch ABI");
-_Static_assert(SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR == 2u && SLIC3R_PLUGIN_API_STEP_INFILL_MINOR == 1u &&
+_Static_assert(SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR == 3u && SLIC3R_PLUGIN_API_STEP_INFILL_MINOR == 0u &&
                offsetof(pipeline_infill_payload, count) == 0 &&
                _Generic(((pipeline_infill_payload *)0)->count, uint32_t: 1, default: 0) &&
                _Generic(((pipeline_infill_payload *)0)->objects, const run_ctx_generate_infill *: 1, default: 0),
-               "Infill pipeline 2.1 object batch");
+               "Infill pipeline 3.0 object batch");
+_Static_assert(_Generic((infill_generate_island_fn)0,
+                        int32_t (*)(void *, const run_ctx_generate_infill *, const infill_island_emission *): 1,
+                        default: 0), "Infill island body borrows publication permission");
+_Static_assert(_Generic((infill_append_region_island_extrusion_fn)0,
+                        int32_t (*)(const infill_island_emission *, layer_region_island_handle *,
+                                    raw_extrusion_role, extrusion_entity_handle *): 1,
+                        default: 0), "Infill append requires publication permission");
 _Static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MAJOR == 1u &&
                SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MINOR == 2u &&
                offsetof(run_ctx_layer_extrusion_edition_batch, count) == 0 &&

@@ -33,8 +33,6 @@ import slic3r_api_generated as _raw
 
 from slic3r_abi import abi_requires_headers
 from slic3r_api_generated import (
-    INFILL_PATTERN,
-    INFILL_SURFACE_RECIPE_MODIFIER,
     PluginRunContext,
     RawInfillPatternParams,
     RawFinalInfillReplacement,
@@ -44,12 +42,9 @@ from slic3r_api_generated import (
     RunCtxExtrusionSimplification,
     RunCtxFinalizeSlicing,
     RunCtxGenerateGcode,
-    RunCtxGenerateInfill,
     RunCtxGenerateSupport,
     RunCtxGenerateWipeTower,
     RunCtxGroupInfillRegions,
-    RunCtxInfillPattern,
-    RunCtxInfillSurfaceRecipeModifier,
     RunCtxLayerExtrusionEdition,
     RunCtxLayerStiching,
     RunCtxPrepareForPerimeters,
@@ -60,7 +55,6 @@ from slic3r_api_generated import (
     STEP_EXTRUSION_EDIT,
     STEP_EXTRUSION_SIMPLIFICATION,
     STEP_GCODE,
-    STEP_INFILL,
     STEP_INFILL_GROUP,
     STEP_LAYER_EXTRUSION_EDIT,
     STEP_LAYER_STICHING,
@@ -677,168 +671,6 @@ class GCodePayload:
             self._call.throw_if_cancelled()
             raise RuntimeError("the host rejected the G-code Reader source path")
 
-@abi_requires_headers("steps/slic3r_step_infill.h")
-class InfillContext(_PrintObjectContext):
-    """High-level dispatcher used by STEP_INFILL generators."""
-
-    @classmethod
-    def from_infill_run_context(cls, api, address: int):
-        callbacks = (
-            "print", "object", "resolve_pattern_id", "pattern_plugin_id",
-            "generate_pattern", "modify_surface_recipe", "append_region_island_extrusion",
-        )
-        return cls._from_run_context(api, address, STEP_INFILL, RunCtxGenerateInfill, callbacks)
-
-    def infill_print(self) -> Print:
-        return self._print()
-
-    def infill_object(self) -> Object:
-        return self._object()
-
-    def infill_resolve_pattern_id(self, plugin_id: str) -> int:
-        """Resolve a configured pattern id for this run, using the host fallback when it is inactive.
-
-        Returns 0 when the step is stopping or a host failure is contained. The
-        failure is reported to the host, which stops STEP_INFILL after the
-        generator returns; a normal inactive id may resolve to a fallback.
-        """
-        return int(self.payload.resolve_pattern_id(self._payload_ptr, plugin_id.encode("utf-8")))
-
-    def infill_pattern_plugin_id(self, pattern_id: int) -> str | None:
-        """Return the stable pattern id.
-
-        The host returns ``""`` (never NULL) for an unknown id or a stopping step;
-        this wrapper maps that value to ``None``.
-        """
-        value = self.payload.pattern_plugin_id(self._payload_ptr, int(pattern_id))
-        return None if not value else value.decode("utf-8")
-
-    def infill_modify_surface_recipe(
-        self, layer, island, region_island, primary_region, surface, no_overlap_areas, params
-    ) -> bool:
-        """Run recipe modifiers in priority order against the same mutable ``params``.
-
-        If a modifier fails, later modifiers do not run and earlier edits remain.
-        The call adds no diagnostic of its own; the failing modifier's error is
-        the plugin message. Plugin cancellation is requested, the call returns
-        ``False`` and the runner stops STEP_INFILL after ``setup_run()``
-        returns. Print cancellation is rethrown by the runner instead of
-        becoming a plugin error.
-        """
-        params_ptr = ctypes.byref(params) if isinstance(params, RawInfillPatternParams) else params
-        return bool(self.payload.modify_surface_recipe(
-            self._payload_ptr, _void_p(layer), _void_p(island), _void_p(region_island),
-            _void_p(primary_region), _void_p(surface), _void_p(no_overlap_areas), params_ptr,
-        ))
-
-    def infill_generate_pattern(
-        self, pattern_id: int, layer, island, region_island, primary_region,
-        surface, no_overlap_areas, params, output: MutableExtrusionEntity,
-    ) -> bool:
-        """Generate one surface into caller-owned ``output`` without transferring it.
-
-        An ordinary refusal returns ``False`` and leaves output unchanged. A
-        contained failure returns ``False``, empties output and asks the runner
-        to stop STEP_INFILL after the generator returns. Print cancellation is
-        left for the runner to rethrow.
-        """
-        params_ptr = ctypes.byref(params) if isinstance(params, RawInfillPatternParams) else params
-        return bool(self.payload.generate_pattern(
-            self._payload_ptr, int(pattern_id), _void_p(layer), _void_p(island),
-            _void_p(region_island), _void_p(primary_region), _void_p(surface),
-            _void_p(no_overlap_areas), params_ptr, _void_p(output),
-        ))
-
-    def infill_append_region_island_extrusion(
-        self, region_island: LayerRegionIsland, role: int, extrusion: MutableExtrusionEntity
-    ) -> bool:
-        """Append extrusion children to the host bucket selected by ``role``.
-
-        On success the host owns the moved paths and ``extrusion`` remains a
-        valid, emptied wrapper. If preparation fails, earlier destination paths
-        stay published, the source may be partly consumed, and the host requests
-        plugin cancellation; print cancellation is handled by the runner.
-        """
-        return bool(self.payload.append_region_island_extrusion(
-            _void_p(region_island), int(role), _void_p(extrusion)
-        ))
-
-
-class _InfillSurfaceContext(_PayloadContext):
-    """Shared borrowed geometry exposed to per-surface infill services."""
-
-    def infill_surface_print(self) -> Print:
-        return Print(self.api, self.payload.print)
-
-    def infill_surface_object(self) -> Object:
-        return Object(self.api, self.payload.object)
-
-    def infill_surface_layer(self) -> Layer:
-        return Layer(self.api, self.payload.layer)
-
-    def infill_surface_island(self) -> LayerIsland:
-        return LayerIsland(self.api, self.payload.island)
-
-    def infill_surface_region_island(self) -> LayerRegionIsland:
-        return LayerRegionIsland(self.api, self.payload.region_island)
-
-    def infill_surface_primary_region(self) -> LayerRegion:
-        return LayerRegion(self.api, self.payload.primary_region)
-
-    def infill_surface(self) -> Surface:
-        return Surface(self.api, self.payload.surface)
-
-    def infill_surface_no_overlap_areas(self) -> ExPolygonCollection:
-        return ExPolygonCollection(self.api, self.payload.no_overlap_areas)
-
-
-@abi_requires_headers("steps/slic3r_step_infill.h")
-class InfillPatternContext(_InfillSurfaceContext):
-    """Per-surface input/output for an INFILL_PATTERN provider."""
-
-    @classmethod
-    def from_infill_pattern_run_context(cls, api, address: int):
-        fields = ("print", "object", "layer", "island", "region_island", "primary_region", "surface", "params", "output")
-        return cls._from_run_context(api, address, INFILL_PATTERN, RunCtxInfillPattern, fields)
-
-    def infill_pattern_params(self) -> RawInfillPatternParams:
-        """Copy read-only recipe values; editing the copy cannot affect the host."""
-        return RawInfillPatternParams.from_buffer_copy(self.payload.params.contents)
-
-    def infill_pattern_output(self) -> MutableExtrusionEntity:
-        """Borrow the empty host output; write it in this call and never free it."""
-        return MutableExtrusionEntity(self.api, self.payload.output)
-
-
-@abi_requires_headers("steps/slic3r_step_infill.h")
-class InfillSurfaceRecipeModifierContext(_InfillSurfaceContext):
-    """Per-surface recipe editor; geometry remains read-only."""
-
-    @classmethod
-    def from_infill_surface_recipe_modifier_run_context(cls, api, address: int):
-        fields = (
-            "print", "object", "layer", "island", "region_island", "primary_region",
-            "surface", "generate_infill_ctx", "resolve_pattern_id", "pattern_plugin_id", "params",
-        )
-        return cls._from_run_context(api, address, INFILL_SURFACE_RECIPE_MODIFIER, RunCtxInfillSurfaceRecipeModifier, fields)
-
-    def infill_recipe_params(self) -> RawInfillPatternParams:
-        """Borrow mutable recipe fields; changes are consumed after this callback."""
-        return self.payload.params.contents
-
-    def infill_recipe_resolve_pattern_id(self, plugin_id: str) -> int:
-        return int(self.payload.resolve_pattern_id(self.payload.generate_infill_ctx, plugin_id.encode("utf-8")))
-
-    def infill_recipe_pattern_plugin_id(self, pattern_id: int) -> str | None:
-        """Return the stable pattern id.
-
-        The host returns ``""`` (never NULL) for an unknown id or a stopping step;
-        this wrapper maps that value to ``None``.
-        """
-        value = self.payload.pattern_plugin_id(self.payload.generate_infill_ctx, int(pattern_id))
-        return None if not value else value.decode("utf-8")
-
-
 @abi_requires_headers("steps/slic3r_step_support_demand.h")
 class SupportDemandContext(_PrintObjectContext):
     """
@@ -867,10 +699,7 @@ __all__ = [
     "ExtrusionSimplificationContext",
     "GCodeContext",
     "GCodePayload",
-    "InfillContext",
     "InfillGroupingContext",
-    "InfillPatternContext",
-    "InfillSurfaceRecipeModifierContext",
     "LayerExtrusionEditContext",
     "LayerStitchingContext",
     "OrderingContext",
