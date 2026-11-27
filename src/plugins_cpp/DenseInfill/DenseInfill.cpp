@@ -1022,7 +1022,9 @@ const char *DenseInfillSurfaceMarker::description_impl() const noexcept
 }
 slicing_step_t DenseInfillSurfaceMarker::step_impl() const noexcept { return STEP_SURFACE_GENERATION; }
 const char *const *DenseInfillSurfaceMarker::dependencies_impl() const noexcept { return k_no_dependencies; }
-int32_t DenseInfillSurfaceMarker::priority_impl() const noexcept { return 30; }
+// After the infill surface cleanup (100), which rebuilds the surfaces it merges without their hints, and before
+// the compatibility splitter (200), which keeps them on every piece.
+int32_t DenseInfillSurfaceMarker::priority_impl() const noexcept { return 110; }
 int32_t DenseInfillSurfaceMarker::used_config_keys(raw_used_config_key *keys) const noexcept
 {
     if (keys != nullptr)

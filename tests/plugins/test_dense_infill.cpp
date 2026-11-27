@@ -25,6 +25,7 @@
 #include "libslic3r/SurfaceCollection.hpp"
 #include "libslic3r/Utils.hpp"
 #include "plugins_cpp/DenseInfill/DenseInfill.hpp"
+#include "test_data.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -182,16 +183,16 @@ size_t dense_hint_count(const PrintObject &object)
     return out;
 }
 
-void run_dense_surface_pipeline(PreparedPerimeterPrint &prepared)
+void run_dense_surface_pipeline(PreparedPerimeterPrint &prepared,
+                                std::initializer_list<const char *> plugin_ids = {
+                                    SIMPLE_PERIMETER_GENERATOR,
+                                    INITIAL_TYPED_SURFACE_BUILDER,
+                                    DENSE_INFILL_SURFACE_MARKER})
 {
     // Dense infill is a surface-generation refinement: the initial builder
     // creates top/bottom/internal surfaces first, then this plugin splits the
     // sparse surfaces that sit immediately below solid material above them.
-    ScopedActivePlugins active({
-        SIMPLE_PERIMETER_GENERATOR,
-        INITIAL_TYPED_SURFACE_BUILDER,
-        DENSE_INFILL_SURFACE_MARKER
-    });
+    ScopedActivePlugins active(plugin_ids);
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepGeneratePerimeter::clear(prepared.print);
     Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
@@ -206,6 +207,16 @@ void run_dense_surface_pipeline(PreparedPerimeterPrint &prepared)
 
 // Invoke the active DenseInfill table on a borrowed surface with Print-local diagnostics.
 void run_recipe_modifier_on_surface(Surface &surface, raw_infill_pattern_params &params);
+
+// Collect the infill recipe of every subtree that carries one, at any depth of the extrusion tree.
+void collect_infill_recipes(const ExtrusionEntity &entity, std::vector<const ExtrusionPropertyInfill *> &out)
+{
+    if (const ExtrusionPropertyInfill *infill = entity.get_property<ExtrusionPropertyInfill>())
+        out.push_back(infill);
+    if (!entity.is_leaf())
+        for (size_t child_idx = 0; child_idx < entity.child_count(); ++child_idx)
+            collect_infill_recipes(entity.child(child_idx), out);
+}
 
 void run_recipe_modifier_on_surface(Surface &surface, raw_infill_pattern_params &params)
 {
@@ -478,10 +489,8 @@ TEST_CASE("Dense infill marks sparse areas under upper solid surfaces",
 }
 
 // Export each declared DenseInfill setting variation with an otherwise fixed profile.
-// Known defect: CleanInfillSurfaces (100) runs after the dense infill marker (30)
-// and rebuilds the surfaces without their properties.
 TEST_CASE("Dense infill settings pass a linear STL export matrix",
-          "[plugins][plugin-e2e][dense-infill][infill-e2e][!shouldfail]")
+          "[plugins][plugin-e2e][dense-infill][infill-e2e]")
 {
     namespace E2E = Slic3r::Test::PluginE2E;
     namespace GC = Slic3r::Test::GCode;
@@ -509,10 +518,12 @@ TEST_CASE("Dense infill settings pass a linear STL export matrix",
         {{"perimeters"}, {{"one perimeter", {{"perimeters", "1"}}}, {"four perimeters", {{"perimeters", "4"}}}}},
         {{"nozzle_diameter"}, {{"wide nozzle", {{"nozzle_diameter", "0.6"}}}}},
         {{"resolution"}, {{"coarse resolution", {{"resolution", "0.1"}}}}},
-        {{"infill_extruder", "solid_infill_extruder", "nozzle_diameter", "min_layer_height", "max_layer_height"}, {
+        {{"infill_extruder", "solid_infill_extruder", "nozzle_diameter", "filament_diameter", "min_layer_height", "max_layer_height"}, {
             {"sparse on tool two", {{"infill_extruder", "2"}, {"nozzle_diameter", "0.4,0.4"},
+                                   {"filament_diameter", "1.75,1.75"},
                                    {"min_layer_height", "5%,5%"}, {"max_layer_height", "75%,75%"}}},
             {"solid on tool two", {{"solid_infill_extruder", "2"}, {"nozzle_diameter", "0.4,0.4"},
+                                  {"filament_diameter", "1.75,1.75"},
                                   {"min_layer_height", "5%,5%"}, {"max_layer_height", "75%,75%"}}}}}
     };
     const std::vector<E2E::Case> cases = E2E::linear_cases(host,
@@ -553,6 +564,80 @@ TEST_CASE("Dense infill settings pass a linear STL export matrix",
             CHECK(message.level != Orchestrator::PluginMessageLevel::Error);
         }
     }
+}
+
+TEST_CASE("Dense infill hints survive the surface plugins that run after the marker",
+          "[plugins][dense-infill]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+
+    // The default surface-generation plugins, except bridge preparation: a cube has no bridge.
+    // The cleanup precedes the marker; the compatibility splitter runs after it.
+    PreparedPerimeterPrint prepared;
+    prepare_cube_print(prepared, dense_infill_config({}));
+
+    run_dense_surface_pipeline(prepared, {
+        SIMPLE_PERIMETER_GENERATOR,
+        INITIAL_TYPED_SURFACE_BUILDER,
+        SOLID_SHELLS,
+        TOP_SURFACE_EXPANSION,
+        DENSE_INFILL_SURFACE_MARKER,
+        CLEAN_INFILL_SURFACES,
+        INFILL_REGION_COMPATIBILITY_SPLITTER
+    });
+
+    const PrintObject &object = prepared.print.object(0);
+    CHECK(dense_hint_count(object) > 0);
+
+    // Every dense surface keeps the hint that the infill recipe and the post-infill order read.
+    const slic3r_api::PluginPropertyKey<slic3r_api::DenseInfillPlugin::SurfaceDenseInfillHint>
+        hint_property = dense_hint_property_key();
+    size_t dense_surfaces = 0;
+    for (const Layer &layer : object.layers())
+        for (const LayerSliceIsland &island : layer.islands())
+            for (const LayerRegionIsland &region_island : island.regions_islands())
+                for (const Surface &surface : region_island.fill_surfaces()) {
+                    if (surface.surface_type != (stPosInternal | stDensSparse | stModBridge))
+                        continue;
+                    ++dense_surfaces;
+                    CHECK(hint_property.get(slic3r_api::Surface(
+                        reinterpret_cast<const surface_handle *>(&surface)).properties()) != nullptr);
+                }
+    CHECK(dense_surfaces > 0);
+}
+
+TEST_CASE("Dense infill densifies the sparse infill under the top shell of a sliced cube",
+          "[plugins][dense-infill][plugin-e2e]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+
+    // The default plugins slice the whole cube. Only the dense surfaces get the denser recipe.
+    const bool dense = GENERATE(false, true);
+    CAPTURE(dense);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"infill_dense", dense ? "1" : "0"},
+                                   {"infill_dense_algo", "automatic"},
+                                   {"fill_density", "15%"}});
+    Print print;
+    Model model;
+    Slic3r::Test::init_print({Slic3r::Test::TestMesh::cube_20x20x20}, print, model, config);
+    print.process();
+
+    size_t dense_recipes = 0;
+    for (const Layer &layer : print.object(0).layers())
+        for (const LayerSliceIsland &island : layer.islands())
+            for (const LayerRegionIsland &region_island : island.regions_islands())
+                for (const auto &[role, extrusions] : region_island.extrusion_buckets()) {
+                    std::vector<const ExtrusionPropertyInfill *> recipes;
+                    collect_infill_recipes(extrusions, recipes);
+                    for (const ExtrusionPropertyInfill *recipe : recipes) {
+                        if (recipe->surface_type != uint16_t(stPosInternal | stDensSparse | stModBridge))
+                            continue;
+                        ++dense_recipes;
+                        CHECK(recipe->density == Approx(0.5f));
+                    }
+                }
+    CHECK((dense_recipes > 0) == dense);
 }
 
 TEST_CASE("Dense infill surface marker is a no-op when disabled or too dense already",
