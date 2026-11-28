@@ -27,6 +27,7 @@ void clear(Print &print);
 void prepare(Print &print);
 bool validate_pre(const Print &print, std::string &error);
 bool validate_post(const Print &print, std::string &error);
+// Run the selected typed provider and validate the layer profiles it publishes.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 } // namespace Steps::StepLayerHeightGeneration

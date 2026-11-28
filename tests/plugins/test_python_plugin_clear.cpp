@@ -66,7 +66,7 @@ TEST_CASE("Python clear results cross the native bridge and retain failed partic
                     RAW_PLUGIN_EXECUTION_SUCCESS);
             REQUIRE(print.plugin_cleanup_participants().size() == 1);
             REQUIRE(orchestrator.consume_plugin_messages().empty());
-            CHECK(orchestrator.clear_plugin_participants(print, STEP_POST_SLICING) == test.success);
+            CHECK(orchestrator.clear_plugin_participants(print, STEP_GCODE) == test.success);
             CHECK_FALSE(orchestrator.is_plugin_cancelled());
             CHECK_FALSE(print.canceled());
 
@@ -77,13 +77,13 @@ TEST_CASE("Python clear results cross the native bridge and retain failed partic
             } else {
                 REQUIRE(messages.size() == 1);
                 CHECK(messages.front().plugin_id == plugin->get_id());
-                CHECK(messages.front().step == STEP_POST_SLICING);
+                CHECK(messages.front().step == STEP_GCODE);
                 CHECK(messages.front().level == Slic3r::Orchestrator::PluginMessageLevel::Error);
                 CHECK(messages.front().message.find(test.message) != std::string::npos);
                 if (test.message == long_utf8)
                     CHECK(messages.front().message == long_utf8);
                 REQUIRE(print.plugin_cleanup_participants().size() == 1);
-                CHECK(orchestrator.clear_plugin_participants(print, STEP_POST_SLICING));
+                CHECK(orchestrator.clear_plugin_participants(print, STEP_GCODE));
                 CHECK(print.plugin_cleanup_participants().empty());
                 CHECK(orchestrator.consume_plugin_messages().empty());
             }

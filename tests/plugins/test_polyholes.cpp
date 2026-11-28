@@ -38,6 +38,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -478,21 +479,24 @@ int32_t duplicate_plugin_initialize(void *plugin_ctx, storage_handle *)
     return PLUGIN_ERROR_OK;
 }
 
-void duplicate_plugin_setup(void *, const plugin_run_context *, uint32_t) {}
-void duplicate_plugin_setup_run(void *, const plugin_run_context *) {}
-void duplicate_plugin_run(void *, const plugin_run_context *) {}
-
 const plugin_vtable *duplicate_option_plugin_vtable()
 {
+    static const raw_pipeline_interface pipeline{
+        {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+         SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, nullptr},
+        // These providers register options and never open a slicing session.
+        [](void *, const plugin_call_context *, void *) -> void * { return nullptr; },
+        [](void *, const plugin_call_context *, void *, void *) -> int32_t { return 0; },
+        [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
     static const plugin_vtable vt = {
         sizeof(plugin_vtable),
         {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         &duplicate_plugin_data,
         &duplicate_plugin_initialize,
-        nullptr,
-        &duplicate_plugin_setup,
-        &duplicate_plugin_setup_run,
-        &duplicate_plugin_run, nullptr
+        [](void *, const char *id) -> const raw_interface_header * {
+            return std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID ? &pipeline.header : nullptr;
+        },
+        nullptr, nullptr, nullptr, nullptr
     };
     return &vt;
 }

@@ -299,7 +299,8 @@ public:
 private:
     const char *id_impl() const noexcept override { return m_id.c_str(); }
     const char *name_impl() const noexcept override { return "Property conflict probe"; }
-    slicing_step_t step_impl() const noexcept override { return STEP_POST_SLICING; }
+    // Register properties without scheduling work in the slicing pipeline.
+    slicing_step_t step_impl() const noexcept override { return STEP_NONE; }
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     int32_t priority_impl() const noexcept override { return 0; }
     void inilialize_impl(storage_handle *) const override {

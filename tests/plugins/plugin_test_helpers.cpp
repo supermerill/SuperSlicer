@@ -84,7 +84,8 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Steps/StepRunner.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Config/FFFPrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Plugins/GCode/FeatureGCode.hpp"
@@ -245,7 +246,8 @@ Two startup providers exercise post-initialization pruning and selector-driven G
 provider metadata is borrowed from static strings; initialization creates only the valid provider's
 own setting, while the lower-priority provider deliberately conflicts with an existing option.
 */
-class ExclusivePruningTestPlugin final : public slic3r_api::PluginBase
+class ExclusivePruningTestPlugin final
+    : public slic3r_api::PluginPipeline<pipeline_post_slicing_payload, slic3r_api::EmptySession>
 {
 public:
     ExclusivePruningTestPlugin(orchestrator_handle *orchestrator,
@@ -254,7 +256,7 @@ public:
                                const char *defined_key,
                                const int32_t priority,
                                const bool fail_initialization) :
-        PluginBase(orchestrator),
+        PluginPipeline(orchestrator),
         m_orchestrator(orchestrator),
         m_id(id),
         m_read_key(read_key),
@@ -331,7 +333,12 @@ private:
         (void)orchestrator_create_option_def(m_orchestrator, &definition);
     }
 
-    void run_impl(const plugin_run_context *) const override {}
+    // This provider registers settings and has no slicing work.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        pipeline_post_slicing_payload &) const override { return nullptr; }
+    // A skipped setup leaves the Print unchanged and does not dispatch this callback.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_post_slicing_payload &,
+        slic3r_api::EmptySession &) const override {}
 
     orchestrator_handle *m_orchestrator;
     const char *m_id;

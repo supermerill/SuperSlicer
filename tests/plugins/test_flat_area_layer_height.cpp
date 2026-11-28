@@ -51,29 +51,7 @@ namespace {
 
 using namespace Slic3r;
 
-// Publish the host's converted enforced profile for each object through the legacy runner.
-// Exercise the per-object profile setter through the published legacy runner.
-class LegacyLayerHeightProbe final : public slic3r_api::PluginBase {
-public:
-    // Borrow the host for the lifetime of this provider.
-    explicit LegacyLayerHeightProbe(orchestrator_handle *host) : PluginBase(host) {}
-private:
-    // Name the legacy variant in the selector.
-    const char *id_impl() const noexcept override { return "test.legacy_layer_height"; }
-    // Use the layer-height selector.
-    slicing_step_t step_impl() const noexcept override { return STEP_LAYER_HEIGHT; }
-    // Run independently of other providers.
-    const char *const *dependencies_impl() const noexcept override { return nullptr; }
-    // Use default execution order.
-    int32_t priority_impl() const noexcept override { return 0; }
-    // Copy the host's converted profile while the object record is borrowed.
-    void run_impl(const plugin_run_context *run) const override
-    {
-        const auto &ctx = *plugin_ctx_as_layer_height_generation(run);
-        ctx.set_layer_height_profile(ctx.object, ctx.enforce_layer_zs, ctx.enforce_layer_zs_size);
-    }
-};
-
+// Publish the host's converted enforced profile for each object in the batch.
 class LayerHeightProbe final : public slic3r_api::PluginPipeline<pipeline_layer_height_payload, slic3r_api::EmptySession> {
 public:
     // Keep the test's provider registered for the lifetime of the host.
@@ -513,12 +491,10 @@ TEST_CASE("Layer height dispatches an exclusive profile producer", "[plugins][la
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
-    const bool legacy = GENERATE(false, true);
-    const char *id = legacy ? "test.legacy_layer_height" : "test.layer_height_profile";
+    const char *id = "test.layer_height_profile";
     static LayerHeightProbe probe(reinterpret_cast<orchestrator_handle *>(&host));
-    static LegacyLayerHeightProbe legacy_probe(host.handle());
     if (host.get_plugin(id) == nullptr)
-        REQUIRE(host.register_plugin(legacy ? legacy_probe.c_instance() : probe.c_instance()));
+        REQUIRE(host.register_plugin(probe.c_instance()));
     const std::vector<Plugin *> previous(host.active_plugins().begin(), host.active_plugins().end());
     struct RestoreActivation {
         Orchestrator &host;
@@ -536,8 +512,8 @@ TEST_CASE("Layer height dispatches an exclusive profile producer", "[plugins][la
     REQUIRE(host.set_plugin_active(id, true));
     Plugin *plugin = host.get_plugin(id);
     REQUIRE(plugin != nullptr);
-    REQUIRE(plugin->has_legacy_lifecycle() == legacy);
-    REQUIRE((plugin->pipeline_interface() != nullptr) == !legacy);
+    REQUIRE_FALSE(plugin->has_legacy_lifecycle());
+    REQUIRE(plugin->pipeline_interface() != nullptr);
 
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     Model model;

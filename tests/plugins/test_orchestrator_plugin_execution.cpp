@@ -24,6 +24,8 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
 #include "libslic3r/Api/plugin/cpp/OrchestratorViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Config/ConfigDef.hpp"
 #include "libslic3r_version.h"
 #include "libslic3r/Print.hpp"
@@ -278,7 +280,7 @@ class ClearTrackingPlugin final : public slic3r_api::PluginBase
 public:
     explicit ClearTrackingPlugin(orchestrator_handle *orchestrator,
                                  const char *id = "slic3r.test.clear_tracking",
-                                 slicing_step_t step = STEP_POST_SLICING)
+                                 slicing_step_t step = STEP_GCODE)
         : PluginBase(orchestrator), m_id(id), m_step(step) {}
 
     void reset()
@@ -379,13 +381,14 @@ void ensure_service_plugins_registered()
     register_service_plugin(orchestrator, g_private_numeric_alt);
 }
 
-class InitializerExceptionProbe final : public slic3r_api::PluginBase
+class InitializerExceptionProbe final
+    : public slic3r_api::PluginPipeline<pipeline_post_slicing_payload, slic3r_api::EmptySession>
 {
 public:
     enum class Failure { Standard, Unknown, RejectedChoice };
     // Borrow the application and permanent id, and retain the failure mode without registering or taking ownership.
     InitializerExceptionProbe(orchestrator_handle *host, const char *id, Failure failure)
-        : PluginBase(host), m_host(host), m_id(id), m_failure(failure) {}
+        : PluginPipeline(host), m_host(host), m_id(id), m_failure(failure) {}
     // Borrow the permanent id without state changes, allocation or failure.
     const char *id() const noexcept { return m_id; }
 private:
@@ -409,8 +412,12 @@ private:
         if (m_failure == Failure::Unknown) throw 42;
         throw std::runtime_error("Unexpected initializer exception");
     }
-    // Ignore the borrowed run context without changing Print data or failing.
-    void run_impl(const plugin_run_context *) const override {}
+    // This provider tests initialization and opens no slicing session.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        pipeline_post_slicing_payload &) const override { return nullptr; }
+    // A skipped setup leaves Print data unchanged and does not dispatch this callback.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_post_slicing_payload &,
+        slic3r_api::EmptySession &) const override {}
     orchestrator_handle *m_host;
     const char *m_id;
     Failure m_failure;
@@ -1492,6 +1499,32 @@ TEST_CASE("Generic plugin execution preserves its two-phase barrier",
     CHECK(g_service_low.expected_run_count == 0);
 }
 
+// The hosts for the three slicing steps must not admit a provider with only legacy callbacks.
+TEST_CASE("Slicing steps reject legacy callbacks at activation", "[plugins][orchestrator][abi][slicing-admission]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static ServicePluginState providers[3];
+    const unsigned index = GENERATE(0u, 1u, 2u);
+    const slicing_step_t steps[] = {STEP_LAYER_HEIGHT, STEP_SLICING, STEP_POST_SLICING};
+    const char *const ids[] = {"test.old_height", "test.old_slicing", "test.old_post_slicing"};
+    ServicePluginState &state = providers[index];
+    state.id = ids[index];
+    state.step = steps[index];
+    state.exclusive_group = "";
+    prepare_service_data(state);
+    REQUIRE(host.register_plugin({&state, service_vtable()}));
+    Plugin *plugin = host.get_plugin(state.id);
+    REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->has_legacy_lifecycle());
+    const ScopeGuard deactivate([&] { host.set_plugin_active(plugin, false); });
+    CHECK_FALSE(host.set_plugin_active(plugin, true));
+    CHECK_FALSE(host.is_plugin_active(plugin));
+    CHECK(plugin->pipeline_interface() == nullptr);
+    CHECK(host.execute_plugin(*plugin, nullptr, nullptr, 0, true) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
+    CHECK(state.storage == nullptr);
+}
+
 TEST_CASE("Clear callbacks track Print state and checkpoint boundaries",
           "[plugins][orchestrator][clear][checkpoint]")
 {
@@ -1520,11 +1553,11 @@ TEST_CASE("Clear callbacks track Print state and checkpoint boundaries",
     CHECK(probe.clear_count() == 0);
 
     // A later invalid step leaves the plugin's earlier state reusable.
-    orchestrator.clear_plugin_participants(print, STEP_PRE_PERIMETER);
+    orchestrator.clear_plugin_participants(print, STEP_EXPORT);
     CHECK(probe.clear_count() == 0);
     CHECK(print.plugin_cleanup_participants().size() == 1);
 
-    orchestrator.clear_plugin_participants(print, STEP_POST_SLICING);
+    orchestrator.clear_plugin_participants(print, STEP_GCODE);
     CHECK(probe.clear_count() == 1);
     CHECK(probe.clear_print() == reinterpret_cast<const print_handle *>(&print));
     CHECK(probe.storage_was_valid());
@@ -1556,7 +1589,7 @@ TEST_CASE("Clear failures retain their ledger entry and do not stop remaining ca
     failing.fail_next_clear();
     orchestrator.consume_plugin_messages();
 
-    CHECK_FALSE(orchestrator.clear_plugin_participants(print, STEP_POST_SLICING));
+    CHECK_FALSE(orchestrator.clear_plugin_participants(print, STEP_GCODE));
     CHECK(failing.clear_count() == 1);
     CHECK(remaining.clear_count() == 1);
     CHECK(failing.clear_print() == reinterpret_cast<const print_handle *>(&print));
@@ -1568,10 +1601,10 @@ TEST_CASE("Clear failures retain their ledger entry and do not stop remaining ca
     REQUIRE(messages.size() == 1);
     CHECK(messages.front().level == Orchestrator::PluginMessageLevel::Error);
     CHECK(messages.front().plugin_id == "slic3r.test.clear_tracking");
-    CHECK(messages.front().step == STEP_POST_SLICING);
+    CHECK(messages.front().step == STEP_GCODE);
     CHECK(messages.front().message == "intentional clear failure");
 
-    CHECK(orchestrator.clear_plugin_participants(print, STEP_POST_SLICING));
+    CHECK(orchestrator.clear_plugin_participants(print, STEP_GCODE));
     CHECK(failing.clear_count() == 2);
     CHECK(remaining.clear_count() == 1);
     CHECK(print.plugin_cleanup_participants().empty());
@@ -1649,7 +1682,7 @@ TEST_CASE("Host cleanup resolves native clear codes and keeps failed entries",
     probe.set_clear_code(clear_code);
     orchestrator.consume_plugin_messages();
     const bool succeeded = clear_code == PLUGIN_ERROR_OK;
-    CHECK(orchestrator.clear_plugin_participants(print, STEP_POST_SLICING) == succeeded);
+    CHECK(orchestrator.clear_plugin_participants(print, STEP_GCODE) == succeeded);
     CHECK_FALSE(orchestrator.is_plugin_cancelled());
     CHECK_FALSE(print.canceled());
     const std::vector<Orchestrator::PluginMessage> messages = orchestrator.consume_plugin_messages();
@@ -1659,11 +1692,11 @@ TEST_CASE("Host cleanup resolves native clear codes and keeps failed entries",
     } else {
         REQUIRE(messages.size() == 1);
         CHECK(messages.front().plugin_id == plugin->get_id());
-        CHECK(messages.front().step == STEP_POST_SLICING);
+        CHECK(messages.front().step == STEP_GCODE);
         CHECK(messages.front().message == expected);
         CHECK(print.plugin_cleanup_participants().size() == 1);
         probe.set_clear_code(PLUGIN_ERROR_OK);
-        CHECK(orchestrator.clear_plugin_participants(print, STEP_POST_SLICING));
+        CHECK(orchestrator.clear_plugin_participants(print, STEP_GCODE));
         CHECK(print.plugin_cleanup_participants().empty());
     }
 }
@@ -1700,24 +1733,24 @@ TEST_CASE("Missing clear storage retains its participant until storage is restor
             orchestrator.plugin_storage().insert(std::move(storage));
     });
     REQUIRE_FALSE(storage.empty());
-    CHECK_FALSE(orchestrator.clear_plugin_participants(print, STEP_POST_SLICING));
+    CHECK_FALSE(orchestrator.clear_plugin_participants(print, STEP_GCODE));
     CHECK(orchestrator.plugin_storage().count(plugin) == 0);
     CHECK(probe.clear_count() == 0);
     CHECK(remaining.clear_count() == 1);
     REQUIRE(print.plugin_cleanup_participants().size() == 1);
     CHECK(print.plugin_cleanup_participants().front().plugin == plugin);
-    CHECK(print.plugin_cleanup_participants().front().step == STEP_POST_SLICING);
+    CHECK(print.plugin_cleanup_participants().front().step == STEP_GCODE);
     const std::vector<Orchestrator::PluginMessage> messages = orchestrator.consume_plugin_messages();
     REQUIRE(messages.size() == 1);
     CHECK(messages.front().level == Orchestrator::PluginMessageLevel::Error);
     CHECK(messages.front().plugin_id == "slic3r.test.clear_tracking");
-    CHECK(messages.front().step == STEP_POST_SLICING);
+    CHECK(messages.front().step == STEP_GCODE);
     CHECK(messages.front().message == "Cannot clear Print state: plugin storage is missing.");
     CHECK_FALSE(orchestrator.is_plugin_cancelled());
     CHECK_FALSE(print.canceled());
 
     orchestrator.plugin_storage().insert(std::move(storage));
-    CHECK(orchestrator.clear_plugin_participants(print, STEP_POST_SLICING));
+    CHECK(orchestrator.clear_plugin_participants(print, STEP_GCODE));
     CHECK(probe.clear_count() == 1);
     CHECK(probe.storage_was_valid());
     CHECK(remaining.clear_count() == 1);

@@ -126,6 +126,7 @@ TEST_CASE("Shared contracts resolve across native package activation", "[plugins
         write_package_metadata(package, id);
         {
             boost::nowide::ofstream stream((package / "version.ini").string(), std::ios::app);
+            stream << "steps/slic3r_step_post_slicing.h = 2.0\n";
             if (index != 2)
                 stream << "steps/slic3r_step_infill.h = 3.0\n";
             stream << "[contracts]\nfixture.shared=" << (index == 0 ? 1 : 2) << "\n";
@@ -450,7 +451,8 @@ TEST_CASE("Missing package libraries retain requested contract maxima", "[plugin
         write_package_metadata(low, "fixture.contract.v1");
         {
             boost::nowide::ofstream manifest((low / "version.ini").string(), std::ios::app);
-            manifest << "\n[contracts]\nfixture.shared=1\n";
+            manifest << "steps/slic3r_step_post_slicing.h = 2.0\n"
+                        "\n[contracts]\nfixture.shared=1\n";
         }
         boost::filesystem::copy_file(SLIC3R_TEST_CONTRACT_V1_DLL, low / plugin_library_filename());
     }
@@ -534,6 +536,11 @@ TEST_CASE("Native packages retain valid PluginBase metadata after a rejected pro
 #endif
     const boost::filesystem::path package = repository / package_id;
     write_package_metadata(package, package_id);
+    {
+        boost::nowide::ofstream version((package / "version.ini").string(), std::ios::app);
+        version << "steps/slic3r_step_post_slicing.h = 2.0\n"
+                   "slic3r_pipeline_interface.h = 1.0\n";
+    }
     const boost::filesystem::path binary = package / plugin_library_filename();
     boost::filesystem::copy_file(SLIC3R_TEST_PLUGIN_METADATA_DLL, binary);
 #ifdef _WIN32

@@ -9,7 +9,7 @@ The host is the slicer application. Its Python loader calls register_plugin(api)
 in each script with a Slic3rAPI object. A package is an installed directory of
 code and resources. Import PluginBase from this shared runtime module, construct
 your objects and return one object, a list/tuple or None. For example:
-    return PluginBase("example.noop", STEP_POST_SLICING)
+    return PluginBase("example.noop", STEP_NONE)
 
 PluginBase stores identity, dependencies (other required plugin ids) and methods.
 Override initialize(), setup(), setup_run() and run() as needed. The application
@@ -234,14 +234,6 @@ def run_context(run_ctx_address: int) -> Optional[PluginRunContext]:
     if not run_ctx_address:
         return None
     return ctypes.cast(ctypes.c_void_p(run_ctx_address), ctypes.POINTER(PluginRunContext)).contents
-
-
-@abi_requires_headers("steps/slic3r_step_post_slicing.h")
-def raw_post_slicing_context(run_ctx_address: int) -> Optional[RunCtxPostSlicing]:
-    ctx = run_context(run_ctx_address)
-    if ctx is None or ctx.step != STEP_POST_SLICING or not ctx.data:
-        return None
-    return ctypes.cast(ctx.data, ctypes.POINTER(RunCtxPostSlicing)).contents
 
 
 @abi_requires_headers("slic3r_plugin_run_context.h")
@@ -1035,18 +1027,6 @@ class Slic3rAPI:
 
     def triangle_mesh(self, handle: int) -> TriangleMesh:
         return TriangleMesh(self, handle)
-
-    @abi_requires_headers("steps/slic3r_step_layer_height.h")
-    def layer_height_context(self, run_ctx_address: int) -> LayerHeightContext | None:
-        return LayerHeightContext.from_layer_height_run_context(self, run_ctx_address)
-
-    @abi_requires_headers("steps/slic3r_step_slicing.h")
-    def slicing_context(self, run_ctx_address: int) -> SlicingContext | None:
-        return SlicingContext.from_slicing_run_context(self, run_ctx_address)
-
-    @abi_requires_headers("steps/slic3r_step_post_slicing.h")
-    def post_slicing_context(self, run_ctx_address: int) -> PostSlicingContext | None:
-        return PostSlicingContext.from_post_slicing_run_context(self, run_ctx_address)
 
     @abi_requires_headers("steps/slic3r_step_post_perimeter.h")
     def post_perimeter_context(self, run_ctx_address: int) -> PostPerimeterContext | None:

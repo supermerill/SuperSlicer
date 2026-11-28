@@ -251,35 +251,6 @@ private:
     }
 };
 
-// Publish one raw square per prepared layer through the legacy record.
-class LegacySlicingProbe final : public slic3r_api::PluginBase {
-public:
-    // Borrow the host for the lifetime of this provider.
-    explicit LegacySlicingProbe(orchestrator_handle *host) : PluginBase(host) {}
-private:
-    // Name the legacy provider in the selector.
-    const char *id_impl() const noexcept override { return "test.legacy_slicing"; }
-    // Use the slicing selector.
-    slicing_step_t step_impl() const noexcept override { return STEP_SLICING; }
-    // Use default execution order.
-    int32_t priority_impl() const noexcept override { return 0; }
-    // Run independently of other providers.
-    const char *const *dependencies_impl() const noexcept override { return nullptr; }
-    // Write each layer's raw region; leave island reconstruction to the host.
-    void run_impl(const plugin_run_context *run) const override
-    {
-        const run_ctx_slicing &ctx = *plugin_ctx_as_slicing(run);
-        const auto &object = *reinterpret_cast<const PrintObject *>(ctx.object);
-        for (const Layer &layer : object.layers()) {
-            const LayerRegion &region = layer.regions().front();
-            auto *out = reinterpret_cast<ExPolygons *>(ctx.layer_region_borrow_mutable_slices(
-                reinterpret_cast<const layer_region_handle *>(&region)));
-            const coord_t unit = scale_i(1.);
-            out->emplace_back(Polygon(Points{{0, 0}, {unit, 0}, {unit, unit}, {0, unit}}));
-        }
-    }
-};
-
 // One object to slice for the baseline dump: the mesh, the settings to override and the transformation to apply.
 struct SlicingDumpCase {
     const char *name;
@@ -584,46 +555,7 @@ TEST_CASE("Slicing accepts an exclusive square producer", "[plugins][slice-volum
     }
 }
 
-// Slices the baseline objects and records every raw slice; checks that two runs give the same text, then writes and/or compares it.
-// Verify selection, publication and completion through the retained per-object runner.
-TEST_CASE("Slicing still accepts an exclusive legacy producer", "[plugins][slice-volume][legacy]")
-{
-    Test::Plugins::ensure_plugin_test_runtime_initialized();
-    Orchestrator &host = Orchestrator::instance();
-    constexpr const char *id = "test.legacy_slicing";
-    static LegacySlicingProbe probe(host.handle());
-    if (host.get_plugin(id) == nullptr)
-        REQUIRE(host.register_plugin(probe.c_instance()));
-    Print print;
-    Model model;
-    Test::init_print({make_cube(8., 8., 4.)}, print, model);
-    Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
-    const std::vector<Plugin *> previous = host.get_active_plugins_for_step(STEP_SLICING);
-    const ScopeGuard restore([&] {
-        host.set_plugin_active(id, false);
-        for (Plugin *plugin : previous)
-            host.set_plugin_active(plugin, true);
-    });
-    for (Plugin *plugin : previous)
-        REQUIRE(host.set_plugin_active(plugin, false));
-    REQUIRE(host.set_plugin_active(id, true));
-    const Plugin *plugin = host.get_plugin(id);
-    REQUIRE(plugin != nullptr);
-    REQUIRE(plugin->has_legacy_lifecycle());
-    CHECK(plugin->pipeline_interface() == nullptr);
-    const uint64_t before = plugin->get_run_count();
-    print.pipeline_progress().initialize({{STEP_SLICING, {id}}});
-    print.pipeline_progress().begin_step(STEP_SLICING, "Slicing");
-    REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, print));
-    CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_SLICING));
-    CHECK(plugin->get_run_count() == before + 1);
-    REQUIRE(print.object(0).layer_count() != 0);
-    for (const Layer &layer : print.object(0).layers()) {
-        CHECK(layer.regions().front().get_raw_slices().size() == 1);
-        CHECK(layer.islands().size() == 1);
-    }
-}
-
+// Compare the raw slices of the baseline objects across repeated runs.
 TEST_CASE("Object slicing baseline dump", "[.][plugins][slicing-dump][slow]")
 {
     const char *out_env = std::getenv("SLIC3R_SLICING_DUMP");

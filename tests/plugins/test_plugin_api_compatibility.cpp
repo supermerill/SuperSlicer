@@ -20,16 +20,16 @@ static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MAJOR == 2u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MINOR == 0u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MAJOR == 1u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MINOR == 1u);
-static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR == 1u);
-static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR == 2u);
+static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR == 0u);
 static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MAJOR == 2u);
 static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MINOR == 0u);
 static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MAJOR == 3u);
 static_assert(SLIC3R_PLUGIN_API_STEP_FINALIZE_SLICING_MINOR == 0u);
-static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR == 1u);
-static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR == 1u);
-static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR == 1u);
-static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MINOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR == 2u);
+static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR == 0u);
+static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR == 2u);
+static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MINOR == 0u);
 static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MAJOR == 2u);
 static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR == 1u);
 
@@ -198,15 +198,15 @@ TEST_CASE("Package ABI uses literal header names and ignores the build version",
     }
 }
 
-// Accept both post-slicing modes without accepting a pipeline ABI newer than the host.
-TEST_CASE("Post-slicing accepts legacy and current package requirements", "[plugins][abi][repository]")
+// Require the typed post-slicing major without accepting a future minor.
+TEST_CASE("Post-slicing requires the typed package ABI", "[plugins][abi][repository]")
 {
-    const std::string version = GENERATE(std::string("1.0"), std::string("1.1"), std::string("1.2"));
+    const std::string version = GENERATE(std::string("1.0"), std::string("1.1"), std::string("2.0"), std::string("2.1"));
     PluginPackageMetadata metadata;
     std::string error;
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
         plugin_types_abi + "steps/slic3r_step_post_slicing.h=" + version + "\n", metadata, error));
-    CHECK(metadata.compatibility.compatible() == (version != "1.2"));
+    CHECK(metadata.compatibility.compatible() == (version == "2.0"));
 }
 
 // Check that the package manifest selects the version with the explicit call.
@@ -232,15 +232,15 @@ TEST_CASE("Finalize slicing accepts only current package requirements", "[plugin
     CHECK(metadata.compatibility.compatible() == (version == "3.0"));
 }
 
-// Accept the unchanged legacy layer-height record and the added object array.
-TEST_CASE("Layer height accepts legacy and current package requirements", "[plugins][abi][repository]")
+// Require the typed layer-height major without accepting a future minor.
+TEST_CASE("Layer height requires the typed package ABI", "[plugins][abi][repository]")
 {
-    const std::string version = GENERATE(std::string("1.0"), std::string("1.1"), std::string("1.2"));
+    const std::string version = GENERATE(std::string("1.0"), std::string("1.1"), std::string("2.0"), std::string("2.1"));
     PluginPackageMetadata metadata;
     std::string error;
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
         plugin_types_abi + "steps/slic3r_step_layer_height.h=" + version + "\n", metadata, error));
-    CHECK(metadata.compatibility.compatible() == (version != "1.2"));
+    CHECK(metadata.compatibility.compatible() == (version == "2.0"));
 }
 
 // Parse test-owned package descriptions against the compiled header-version table without loading plugin code.
@@ -348,15 +348,15 @@ TEST_CASE("Volume API 2.1 rejects 1.x packages and keeps 2.0 packages compatible
     }
 }
 
-// Accept the old slicing record and the new array, but not a future minor.
-TEST_CASE("Slicing accepts legacy and current package requirements", "[plugins][abi][repository]")
+// Require the typed slicing major without accepting a future minor.
+TEST_CASE("Slicing requires the typed package ABI", "[plugins][abi][repository]")
 {
-    const std::string version = GENERATE(std::string("1.0"), std::string("1.1"), std::string("1.2"));
+    const std::string version = GENERATE(std::string("1.0"), std::string("1.1"), std::string("2.0"), std::string("2.1"));
     PluginPackageMetadata metadata;
     std::string error;
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
         plugin_types_abi + "steps/slic3r_step_slicing.h=" + version + "\n", metadata, error));
-    CHECK(metadata.compatibility.compatible() == (version != "1.2"));
+    CHECK(metadata.compatibility.compatible() == (version == "2.0"));
 }
 
 // Accept the legacy support record and the batch, but not a future minor.

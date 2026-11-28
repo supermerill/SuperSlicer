@@ -5,9 +5,8 @@
 
 """
 Pipeline providers borrow LayerHeightBatch from Execution.payload and
-visit LayerHeightObject with object_at(). Legacy providers obtain
-LayerHeightContext from their run context. Both borrow the profile inputs
-and setter only until the callback returns; pipeline code uses
+visit LayerHeightObject with object_at(). The profile inputs and setter
+are borrowed for the pipeline session; pipeline code uses
 Execution.call for cancellation and diagnostics.
 Python helper for STEP_LAYER_HEIGHT plugins.
 
@@ -22,7 +21,7 @@ the top Z lets a plugin intentionally leave a vertical gap before a layer.
 Context contents
 ----------------
 
-LayerHeightContext exposes:
+LayerHeightObject exposes:
 
 * read-only layer_height_print() and layer_height_object() views for the object
   being sliced;
@@ -31,16 +30,12 @@ LayerHeightContext exposes:
 * enforced_layer_descriptors(), the host-provided fixed boundaries that a
   plugin should preserve unless it intentionally overrides the layer plan;
 * layer_config_ranges(), the object-local Z ranges with their effective config;
-* set_layer_descriptors(), the only publishing callback for this step;
-* plugin_storage(), cancellation, progress, warning, and error helpers.
+* set_layer_descriptors(), the only publishing callback for this step.
 
 Typical use
 -----------
 
-    ctx = api.layer_height_context(run_ctx_address)
-    if ctx is None:
-        return
-
+    ctx = execution.payload.object_at(index)
     descriptors = []
     z = scale_i(0.2)
     while z <= ctx.layer_height_max_z():
@@ -48,8 +43,7 @@ Typical use
         z += scale_i(0.2)
     ctx.set_layer_descriptors(descriptors)
 
-All handles returned by this module are borrowed and valid only during the
-current PluginBase.run() call.
+Publish only for the assigned object from the pipeline callback or its joined worker.
 """
 
 from __future__ import annotations
@@ -60,13 +54,10 @@ from typing import Iterable, Iterator
 
 from slic3r_api_generated import (
     CLayerConfigRange,
-    PluginRunContext,
     RunCtxLayerHeightGeneration, PipelineLayerHeightPayload,
-    STEP_LAYER_HEIGHT,
 )
 from slic3r_datatree_views import Config, Object, Print
 from slic3r_abi import abi_requires_headers
-from slic3r_run_context import PluginRunContextView
 
 
 def _address(handle) -> int:
@@ -202,29 +193,6 @@ class LayerHeightObject:
 
 
 @abi_requires_headers("steps/slic3r_step_layer_height.h")
-class LayerHeightContext(LayerHeightObject, PluginRunContextView):
-    """Lend the legacy run context alongside one profile view."""
-
-    def __init__(self, api, common: PluginRunContext, payload: RunCtxLayerHeightGeneration) -> None:
-        """Borrow both legacy records without owning either."""
-        PluginRunContextView.__init__(self, api, common)
-        LayerHeightObject.__init__(self, api, payload)
-
-    @classmethod
-    def from_layer_height_run_context(cls, api, run_ctx_address: int) -> "LayerHeightContext | None":
-        """Check the legacy step and required handles before borrowing its profile."""
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_LAYER_HEIGHT or not common.data:
-            return None
-        payload = ctypes.cast(common.data, ctypes.POINTER(RunCtxLayerHeightGeneration)).contents
-        if not payload.print or not payload.object or not payload.set_layer_height_profile:
-            return None
-        return cls(api, common, payload)
-
-
-@abi_requires_headers("steps/slic3r_step_layer_height.h")
 class LayerHeightBatch:
     """Borrow the profiles assigned to one pipeline callback."""
 
@@ -249,5 +217,4 @@ __all__ = [
     "LayerHeightObject",
     "LayerConfigRange",
     "LayerDescriptor",
-    "LayerHeightContext",
 ]

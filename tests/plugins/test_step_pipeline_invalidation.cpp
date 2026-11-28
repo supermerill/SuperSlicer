@@ -22,6 +22,8 @@ Representative direct calls (branches are not a timeline):
 #include <algorithm>
 #include <future>
 #include <thread>
+#include <type_traits>
+
 #include <boost/filesystem.hpp>
 #include <tbb/global_control.h>
 
@@ -34,6 +36,9 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/internal/LayerIslandAccess.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_skirt_brim.h"
 #include "libslic3r/Api/plugin/cpp/PluginPropertyKey.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Exception.hpp"
@@ -216,11 +221,15 @@ int metadata_property(const Slic3r::PrintObject &object)
     return payload == nullptr ? -1 : payload->value;
 }
 
-class MetadataPlugin final : public slic3r_api::PluginBase
+// Record the Print state seen before the assigned stage completes.
+template<class Payload>
+class MetadataPlugin final : public slic3r_api::PluginPipeline<Payload, slic3r_api::EmptySession>
 {
 public:
+    // Register a property whose lifetime is tracked separately for each stage.
     MetadataPlugin(orchestrator_handle *orchestrator, const char *id, slicing_step_t step, int value)
-        : PluginBase(orchestrator), m_id(id), m_step(step), m_value(value)
+        : slic3r_api::PluginPipeline<Payload, slic3r_api::EmptySession>(orchestrator),
+          m_id(id), m_step(step), m_value(value)
     {
         phase_property_type = slic3r_api::PluginPropertyKey<MetadataPayload>::register_dynamic(orchestrator, id, 1).type();
     }
@@ -238,10 +247,19 @@ private:
     slicing_step_t step_impl() const noexcept override { return m_step; }
     int32_t priority_impl() const noexcept override { return 10000; }
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
-    void run_impl(const plugin_run_context *) const override {}
-    void setup_impl(const plugin_run_context *context, uint32_t) const override
+    // A skipped setup leaves Print data unchanged and does not dispatch this callback.
+    void pipeline_run(slic3r_api::PluginCall, Payload &, slic3r_api::EmptySession &) const override {}
+    // Update the borrowed Print's records and properties before testing cancellation and failure.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, Payload &payload) const override
     {
-        Slic3r::Print &print = *const_cast<Slic3r::Print *>(reinterpret_cast<const Slic3r::Print *>(context->print));
+        const print_handle *handle;
+        if constexpr (std::is_same_v<Payload, pipeline_post_slicing_payload>) {
+            REQUIRE(payload.count != 0);
+            handle = payload.objects[0].print;
+        } else {
+            handle = payload.print;
+        }
+        Slic3r::Print &print = *const_cast<Slic3r::Print *>(reinterpret_cast<const Slic3r::Print *>(handle));
         observed_slices_ready = print.slices_ready();
         Slic3r::DynamicConfig &record = print.records().get_or_add("test.metadata");
         const Slic3r::ConfigOptionInt *previous = record.option<Slic3r::ConfigOptionInt>("value");
@@ -260,6 +278,7 @@ private:
             print.cancel_internal();
         if (fail_setup)
             throw std::runtime_error("Intentional metadata setup failure");
+        return nullptr;
     }
     const char *m_id;
     slicing_step_t m_step;
@@ -269,35 +288,43 @@ private:
 class ScopedMetadataPlugins
 {
 public:
+    // Register and activate both stage probes for the test.
     ScopedMetadataPlugins()
     {
         Slic3r::Orchestrator &orchestrator = Slic3r::Orchestrator::instance();
-        for (MetadataPlugin *plugin : {&post(), &skirt()}) {
-            if (orchestrator.get_plugin(plugin->id()) == nullptr) {
-                REQUIRE(orchestrator.register_plugin(plugin->c_instance()));
-                REQUIRE(orchestrator.set_plugin_active(plugin->id(), false));
+        const auto activate = [&](auto &plugin) {
+            if (orchestrator.get_plugin(plugin.id()) == nullptr) {
+                REQUIRE(orchestrator.register_plugin(plugin.c_instance()));
+                REQUIRE(orchestrator.set_plugin_active(plugin.id(), false));
             }
-            REQUIRE(orchestrator.set_plugin_active(plugin->id(), true));
-        }
+            REQUIRE(orchestrator.set_plugin_active(plugin.id(), true));
+        };
+        activate(post());
+        activate(skirt());
     }
+    // Deactivate both probes and reset their failure controls.
     ~ScopedMetadataPlugins()
     {
-        for (MetadataPlugin *plugin : {&post(), &skirt()}) {
-            Slic3r::Orchestrator::instance().set_plugin_active(plugin->id(), false);
-            plugin->cancel_setup = false;
-            plugin->fail_setup = false;
-        }
+        const auto deactivate = [](auto &plugin) {
+            Slic3r::Orchestrator::instance().set_plugin_active(plugin.id(), false);
+            plugin.cancel_setup = false;
+            plugin.fail_setup = false;
+        };
+        deactivate(post());
+        deactivate(skirt());
         Slic3r::Orchestrator::instance().reset_plugin_cancel();
     }
-    static MetadataPlugin &post()
+    // Borrow the permanent post-slicing probe.
+    static MetadataPlugin<pipeline_post_slicing_payload> &post()
     {
-        static MetadataPlugin plugin(reinterpret_cast<orchestrator_handle *>(&Slic3r::Orchestrator::instance()),
+        static MetadataPlugin<pipeline_post_slicing_payload> plugin(Slic3r::Orchestrator::instance().handle(),
                                      "test.metadata.post", STEP_POST_SLICING, 20);
         return plugin;
     }
-    static MetadataPlugin &skirt()
+    // Borrow the permanent skirt and brim probe.
+    static MetadataPlugin<run_ctx_skirt_brim> &skirt()
     {
-        static MetadataPlugin plugin(reinterpret_cast<orchestrator_handle *>(&Slic3r::Orchestrator::instance()),
+        static MetadataPlugin<run_ctx_skirt_brim> plugin(Slic3r::Orchestrator::instance().handle(),
                                      "test.metadata.skirt", STEP_SKIRT_BRIM, 30);
         return plugin;
     }

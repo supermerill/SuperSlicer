@@ -35,7 +35,6 @@
        validate_pre
        selected_or_active_plugin_for_step
        |-- run_pipeline_plugin -> validate_post -> complete_plugin
-       `-- legacy: Plugin::setup -> Plugin::setup_run -> Plugin::run -> validate_post -> complete_plugin
    Plugins read model profiles and print settings and write generated layer descriptors.
    The host owns each object's input arrays through the joined workers and pipeline finalization.
    clear() removes generated descriptors but preserves model profiles. */
@@ -163,57 +162,19 @@ void run_step(Orchestrator &orchestrator, Print &print) {
         return;
 
     const size_t run_count = print.objects().size();
-    if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
-        std::vector<std::unique_ptr<ApiHost::Steps::LayerHeightRunContext>> layer_contexts;
-        std::vector<run_ctx_layer_height_generation> objects;
-        layer_contexts.reserve(run_count);
-        objects.reserve(run_count);
-        for (size_t idx = 0; idx < run_count; ++idx) {
-            layer_contexts.push_back(ApiHost::Steps::make_layer_height_run_context(print, idx));
-            objects.push_back(layer_contexts.back()->context_step);
-        }
-        pipeline_layer_height_payload payload{uint32_t(objects.size()), objects.data()};
-        Detail::run_pipeline_plugin(orchestrator, print, STEP_LAYER_HEIGHT, *plugin, *table, &payload, [&] {
-            Detail::validate_or_report(validate_post, print, "Layer-height post-plugin validation");
-        });
-        return;
-    }
-
-    std::atomic_bool execution_error { false };
-    plugin_host_context host_context =
-        Detail::prepare_guarded_plugin_host_context(orchestrator, STEP_LAYER_HEIGHT, *plugin, print, execution_error);
-    plugin_run_context run_context = orchestrator.prepare_plugin_run_context(STEP_LAYER_HEIGHT, plugin,
-                                                                               &host_context);
-    plugin->setup(run_context, uint32_t(run_count));
-    Detail::throw_if_plugin_stopped(orchestrator, print, STEP_LAYER_HEIGHT, *plugin, execution_error, "setup");
-
+    const raw_pipeline_interface &table = *plugin->pipeline_interface();
     std::vector<std::unique_ptr<ApiHost::Steps::LayerHeightRunContext>> layer_contexts;
+    std::vector<run_ctx_layer_height_generation> objects;
     layer_contexts.reserve(run_count);
-    for (size_t object_idx = 0; object_idx < run_count; ++object_idx)
-        layer_contexts.push_back(ApiHost::Steps::make_layer_height_run_context(print, object_idx));
-
-    parallel_for(size_t(0), run_count, [plugin, &run_context, &layer_contexts](const size_t object_idx) {
-        plugin_run_context context_copy = run_context;
-        if (context_copy.is_cancelled != nullptr && context_copy.is_cancelled(context_copy.host_context))
-            return;
-
-        context_copy.data = &layer_contexts[object_idx]->context_step;
-        plugin->setup_run(context_copy);
+    objects.reserve(run_count);
+    for (size_t idx = 0; idx < run_count; ++idx) {
+        layer_contexts.push_back(ApiHost::Steps::make_layer_height_run_context(print, idx));
+        objects.push_back(layer_contexts.back()->context_step);
+    }
+    pipeline_layer_height_payload payload{uint32_t(objects.size()), objects.data()};
+    Detail::run_pipeline_plugin(orchestrator, print, STEP_LAYER_HEIGHT, *plugin, table, &payload, [&] {
+        Detail::validate_or_report(validate_post, print, "Layer-height post-plugin validation");
     });
-    Detail::throw_if_plugin_stopped(orchestrator, print, STEP_LAYER_HEIGHT, *plugin, execution_error, "setup_run");
-
-    parallel_for(size_t(0), run_count, [plugin, &run_context, &layer_contexts](const size_t object_idx) {
-        plugin_run_context context_copy = run_context;
-        if (context_copy.is_cancelled != nullptr && context_copy.is_cancelled(context_copy.host_context))
-            return;
-
-        context_copy.data = &layer_contexts[object_idx]->context_step;
-        plugin->run(context_copy);
-    });
-    Detail::throw_if_plugin_stopped(orchestrator, print, STEP_LAYER_HEIGHT, *plugin, execution_error, "run");
-
-    Detail::validate_or_report(validate_post, print, "Layer-height post-plugin validation");
-    print.pipeline_progress().complete_plugin(STEP_LAYER_HEIGHT, plugin->get_id());
 }
 
 } // namespace Slic3r::Steps::StepLayerHeightGeneration

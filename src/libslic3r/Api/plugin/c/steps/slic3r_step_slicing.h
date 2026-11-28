@@ -5,8 +5,8 @@
 #ifndef slic3r_step_slicing_h_
 #define slic3r_step_slicing_h_
 
-#define SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_SLICING_MINOR 1u
+#define SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR 2u
+#define SLIC3R_PLUGIN_API_STEP_SLICING_MINOR 0u
 
 #include "../slic3r_volume.h"
 #include "slic3r_step_common.h"
@@ -18,7 +18,6 @@ extern "C" {
 /*
 Payload for STEP_SLICING.
 
-Legacy callbacks borrow one object record through plugin_ctx_as_slicing().
 Pipeline callbacks borrow an array through pipeline_slicing_payload.
 Plugins create or edit raw LayerRegion slices for one object. The layer range
 and volume-region callbacks expose the object slicing assignment without
@@ -74,14 +73,6 @@ typedef struct pipeline_slicing_payload {
     uint32_t count;
     const run_ctx_slicing *objects;
 } pipeline_slicing_payload;
-
-static inline const run_ctx_slicing *
-plugin_ctx_as_slicing(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_SLICING)
-        return NULL;
-    return (const run_ctx_slicing *)ctx->data;
-}
 
 #ifdef __cplusplus
 }

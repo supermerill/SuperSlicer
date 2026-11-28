@@ -86,11 +86,6 @@ declares the 2.0 requirement for its ordering pass.
 per-object records. ExtraPerimeterOverhangWave 1.0.2 requires this payload and
 the runner for `STEP_POST_PERIMETER`.
 
-`STEP_POST_SLICING` 1.1 adds a count and borrowed array of its unchanged
-per-object records. Polyholes 1.0.2 uses that array in the pipeline runner.
-Legacy providers, including Python Polyholes, still receive one object per
-callback.
-
 `STEP_SURFACE_GENERATION` 2.0 requires the borrowed pipeline call when
 `append_surface_like` copies metadata to a temporary surface collection.
 A stopped call leaves the destination unchanged. The per-object records
@@ -104,13 +99,14 @@ object records. To exchange roots, use `replace_infill_buckets_v2` with the
 explicit call and donors from its execution storage. The per-object legacy
 callback and its plugin storage are no longer available.
 
-`STEP_LAYER_HEIGHT` 1.1 adds a borrowed array of the unchanged object records.
-The host keeps the converted profiles and range arrays alive through
-finalization. FlatAreaLayerHeight 2.7.63.2 uses the pipeline interface.
+`STEP_LAYER_HEIGHT`, `STEP_SLICING` and `STEP_POST_SLICING` 2.0 require
+`slic3r.pipeline`. Plugins borrow arrays of unchanged object records. The host
+keeps the converted profiles and range arrays alive through finalization.
+Packages that require a 1.x header or supply only the legacy callbacks are
+not admitted.
 
-`STEP_SLICING` 1.1 adds a borrowed array of the unchanged slicing records.
-The volume ABI stays at 2.1. The C++ mesh slicing helper adapts the pipeline
-call to the existing volume cancellation callback.
+The volume 2.1 slicing helper adapts the pipeline call to the volume
+cancellation callback.
 
 `STEP_SUPPORT` 1.4 adds `pipeline_generate_support_payload`, an array of the
 unchanged object records in Print order. The records share one host-owned

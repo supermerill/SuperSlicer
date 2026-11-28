@@ -226,15 +226,15 @@ _Static_assert(offsetof(pipeline_support_toolpath_payload, count) == 0 &&
 _Static_assert(_Generic(((pipeline_support_toolpath_payload *)0)->objects, const run_ctx_support_toolpath *: 1, default: 0) &&
                _Generic(((pipeline_support_toolpath_payload *)0)->object_indices, const uint32_t *: 1, default: 0),
                "Support toolpath batches borrow object records and matched Print indices");
-_Static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR == 1u && SLIC3R_PLUGIN_API_STEP_SLICING_MINOR == 1u,
-               "Slicing 1.1 adds a batch of object records");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR == 2u && SLIC3R_PLUGIN_API_STEP_SLICING_MINOR == 0u,
+               "Slicing 2.0 requires a typed batch");
 _Static_assert(offsetof(pipeline_slicing_payload, count) == 0 &&
                sizeof(((pipeline_slicing_payload *)0)->count) == sizeof(uint32_t),
                "Slicing count is a 32-bit field");
 _Static_assert(_Generic(((pipeline_slicing_payload *)0)->objects, const run_ctx_slicing *: 1, default: 0),
-               "Slicing borrows the legacy object records");
-_Static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR == 1u && SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR == 1u,
-               "Layer height 1.1 adds an object array");
+               "Slicing borrows the object records");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR == 2u && SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR == 0u,
+               "Layer height 2.0 requires a typed batch");
 _Static_assert(offsetof(pipeline_layer_height_payload, count) == 0 &&
                sizeof(((pipeline_layer_height_payload *)0)->count) == sizeof(uint32_t),
                "Layer height payload starts with a 32-bit count");
@@ -267,8 +267,8 @@ _Static_assert(offsetof(pipeline_surface_generation_payload, count) == 0 &&
 _Static_assert(_Generic(((pipeline_surface_generation_payload *)0)->objects,
                         const run_ctx_surface_generation *: 1, default: 0),
                "Surface generation payload borrows the legacy object records");
-_Static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR == 1u && SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR == 1u,
-               "Post-slicing 1.1 adds a batched pipeline payload");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR == 2u && SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR == 0u,
+               "Post-slicing 2.0 requires a typed batch");
 _Static_assert(offsetof(pipeline_post_slicing_payload, count) == 0 &&
                sizeof(((pipeline_post_slicing_payload *)0)->count) == sizeof(uint32_t),
                "Post-slicing payload starts with a 32-bit count");

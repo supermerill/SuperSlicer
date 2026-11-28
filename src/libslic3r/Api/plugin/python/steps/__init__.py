@@ -11,9 +11,8 @@ its callbacks permit. Service modules additionally provide session providers and
 consumer views; importing them does not itself register or execute a plugin.
 """
 
-from .layer_height import LayerConfigRange, LayerDescriptor, LayerHeightContext
-from .slicing import SlicingContext, SlicingLayerRange, SlicingVolumeRegion
-from .post_slicing import PostSlicingContext
+from .layer_height import LayerConfigRange, LayerDescriptor
+from .slicing import SlicingLayerRange, SlicingVolumeRegion
 from .perimeter import PerimeterGenerationContextView, PerimeterIsland, PerimeterNodeView
 from .gcode_script import (
     GCodeScriptConfig,
@@ -49,11 +48,8 @@ from .execution import (
 __all__ = [
     "LayerConfigRange",
     "LayerDescriptor",
-    "LayerHeightContext",
-    "SlicingContext",
     "SlicingLayerRange",
     "SlicingVolumeRegion",
-    "PostSlicingContext",
     "PerimeterIsland",
     "PerimeterGenerationContextView",
     "PerimeterNodeView",

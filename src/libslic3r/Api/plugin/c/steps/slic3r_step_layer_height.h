@@ -5,8 +5,8 @@
 #ifndef slic3r_step_layer_height_h_
 #define slic3r_step_layer_height_h_
 
-#define SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR 1u
+#define SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR 2u
+#define SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR 0u
 
 #include "slic3r_step_common.h"
 
@@ -17,7 +17,6 @@ extern "C" {
 /*
 Payload for STEP_LAYER_HEIGHT.
 
-Legacy callbacks borrow one object record via plugin_ctx_as_layer_height_generation().
 Pipeline callbacks borrow an array of records via pipeline_layer_height_payload.
 The plugin returns explicit object-local layer
 descriptors through set_layer_height_profile(). The descriptor array is encoded
@@ -31,8 +30,7 @@ raft/support layers.
 Borrowed view over one Object layer config range entry.
 
 z_min and z_max are scaled object-local Z coordinates. config is a borrowed
-read-only view of the range settings. In legacy mode these fields are borrowed
-for the callback; in pipeline mode they are borrowed until the session ends.
+read-only view of the range settings. The inputs are borrowed through session end.
 */
 typedef struct c_layer_config_range {
     coord_t z_min;
@@ -74,14 +72,6 @@ typedef struct pipeline_layer_height_payload {
     uint32_t count;
     const run_ctx_layer_height_generation *objects;
 } pipeline_layer_height_payload;
-
-static inline const run_ctx_layer_height_generation *
-plugin_ctx_as_layer_height_generation(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_LAYER_HEIGHT)
-        return NULL;
-    return (const run_ctx_layer_height_generation *)ctx->data;
-}
 
 #ifdef __cplusplus
 }

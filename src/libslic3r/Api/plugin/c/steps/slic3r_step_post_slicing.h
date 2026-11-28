@@ -5,8 +5,8 @@
 #ifndef slic3r_step_post_slicing_h_
 #define slic3r_step_post_slicing_h_
 
-#define SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR 1u
+#define SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR 2u
+#define SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR 0u
 
 #include "slic3r_step_common.h"
 
@@ -22,10 +22,9 @@ layer slices, island slices, and LayerRegion slices. LayerRegion slices are
 mutable directly. Layer slices and island slices require the callbacks below so
 the host can keep its caches consistent.
 
-In a legacy callback, use plugin_ctx_as_post_slicing() to access the record
-for the current object. In a pipeline callback, use pipeline_post_slicing_payload
-to visit all objects. After editing an object's geometry, keep its slices
-consistent before returning: the host validates them after each plugin.
+In a pipeline callback, use pipeline_post_slicing_payload
+to visit all objects. After editing geometry, keep its slices consistent before
+returning: the host validates them after each plugin.
 */
 // get mutable layer from const object to be able to do stuff in this step
 // idx must be below the object's layer count; it is not checked by the host.
@@ -76,16 +75,6 @@ typedef struct pipeline_post_slicing_payload {
     uint32_t count;
     const run_ctx_post_slicing *objects;
 } pipeline_post_slicing_payload;
-
-// Borrow the legacy object record, or return NULL for another step.
-static inline const run_ctx_post_slicing *
-plugin_ctx_as_post_slicing(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_POST_SLICING)
-        return NULL;
-
-    return (const run_ctx_post_slicing *)ctx->data;
-}
 
 #ifdef __cplusplus
 }

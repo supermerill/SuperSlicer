@@ -15,6 +15,9 @@
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_export.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_slicing.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_pattern.h"
@@ -498,6 +501,10 @@ const char *Plugin::validate_pipeline_interface() noexcept
 {
     m_pipeline_interface = nullptr;
     m_interface_error = nullptr;
+    const bool requires_slice_pipeline =
+        m_step == STEP_LAYER_HEIGHT || m_step == STEP_SLICING || m_step == STEP_POST_SLICING;
+    if (requires_slice_pipeline && m_validated_vtable.get_interface == nullptr)
+        return m_interface_error = "slic3r.pipeline is required for layer height, slicing and post-slicing";
     if (m_step == STEP_SURFACE_GENERATION && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for STEP_SURFACE_GENERATION";
     if (m_step == STEP_POST_INFILL && m_validated_vtable.get_interface == nullptr)
@@ -519,7 +526,8 @@ const char *Plugin::validate_pipeline_interface() noexcept
     if (header == nullptr)
         return m_step != STEP_INFILL && m_step != STEP_LAYER_EXTRUSION_EDIT &&
                m_step != STEP_SURFACE_GENERATION && m_step != STEP_POST_INFILL &&
-               m_step != STEP_FINALIZE_SLICING && m_step != STEP_PERIMETER && has_legacy_lifecycle() ? nullptr :
+               m_step != STEP_FINALIZE_SLICING && m_step != STEP_PERIMETER &&
+               !requires_slice_pipeline && has_legacy_lifecycle() ? nullptr :
             (m_interface_error = "slic3r.pipeline is missing");
     if (header->struct_size < sizeof(raw_interface_header))
         return m_interface_error = "slic3r.pipeline has an incomplete header";
@@ -528,6 +536,15 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_interface_error = "slic3r.pipeline has an incompatible version";
     if (header->struct_size < offsetof(raw_pipeline_interface, finalize) + sizeof(raw_pipeline_finalize_fn))
         return m_interface_error = "slic3r.pipeline has an incomplete table";
+    if (m_step == STEP_LAYER_HEIGHT && !declares_payload("steps/slic3r_step_layer_height.h",
+            SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR, SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR))
+        return m_interface_error = "STEP_LAYER_HEIGHT pipeline requires steps/slic3r_step_layer_height.h 2.0";
+    if (m_step == STEP_SLICING && !declares_payload("steps/slic3r_step_slicing.h",
+            SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR, SLIC3R_PLUGIN_API_STEP_SLICING_MINOR))
+        return m_interface_error = "STEP_SLICING pipeline requires steps/slic3r_step_slicing.h 2.0";
+    if (m_step == STEP_POST_SLICING && !declares_payload("steps/slic3r_step_post_slicing.h",
+            SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR, SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR))
+        return m_interface_error = "STEP_POST_SLICING pipeline requires steps/slic3r_step_post_slicing.h 2.0";
     if (m_step == STEP_INFILL && !declares_payload("steps/slic3r_step_infill.h",
             SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR, SLIC3R_PLUGIN_API_STEP_INFILL_MINOR))
         return m_interface_error = "STEP_INFILL pipeline requires steps/slic3r_step_infill.h 3.0";

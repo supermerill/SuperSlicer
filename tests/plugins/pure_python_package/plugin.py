@@ -13,6 +13,7 @@ from slic3r_api import (
     PluginBase,
     PLUGIN_ERROR_GENERAL,
     PLUGIN_ERROR_OK,
+    STEP_GCODE,
     STEP_POST_SLICING,
     STEP_ORDERING,
     run_context,
@@ -45,7 +46,7 @@ class ClearResultPlugin(PluginBase):
     def __init__(self, case):
         super().__init__(
             "python.test.clear." + case,
-            STEP_POST_SLICING,
+            STEP_GCODE,
             exclusive_group="",
         )
         self.case = case

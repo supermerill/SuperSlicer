@@ -48,6 +48,7 @@ extern "C" SLIC3R_PLUGIN_API uint32_t slic3r_plugin_abi_version(void) { return 5
 #ifdef SLIC3R_TEST_CONTRACT_VERSION
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_infill.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #if SLIC3R_TEST_CONTRACT_VERSION == 1
 #undef SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR
 #endif
@@ -57,7 +58,8 @@ extern "C" SLIC3R_PLUGIN_API uint32_t slic3r_plugin_abi_version(void) { return 5
 #define SLIC3R_PLUGIN_PACKAGE_CONTRACT_ENTRIES "tests/plugins/plugin_loader_contract_entries.inc"
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_METADATA
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #endif
 static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES == 0, "Vtable version must be first.");
 
@@ -162,10 +164,11 @@ extern "C" SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(
 #ifdef SLIC3R_TEST_PLUGIN_METADATA
 namespace {
 // Publish fixed metadata while leaving print data unchanged.
-class MetadataProbe final : public slic3r_api::PluginBase {
+class MetadataProbe final
+    : public slic3r_api::PluginPipeline<pipeline_post_slicing_payload, slic3r_api::EmptySession> {
 public:
     // Keep the host reference for registration and diagnostics.
-    explicit MetadataProbe(orchestrator_handle *host, bool invalid = false) : PluginBase(host), m_invalid(invalid) {}
+    explicit MetadataProbe(orchestrator_handle *host, bool invalid = false) : PluginPipeline(host), m_invalid(invalid) {}
 private:
     // Return the provider id.
     const char *id_impl() const noexcept override
@@ -206,8 +209,12 @@ private:
         if (keys != nullptr) keys[0] = "test_loader_metadata_option";
         return 1;
     }
-    // Leave the borrowed job unchanged.
-    void run_impl(const plugin_run_context *) const override {}
+    // This provider tests metadata and opens no slicing session.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        pipeline_post_slicing_payload &) const override { return nullptr; }
+    // A skipped setup leaves the Print unchanged and does not dispatch this callback.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_post_slicing_payload &,
+        slic3r_api::EmptySession &) const override {}
     bool m_invalid;
 };
 }

@@ -26,14 +26,13 @@
 
 /*
 Run the selected geometry editors before attaching regions to each island and
-connecting overlapping islands on adjacent layers. A pipeline editor borrows one
-array of object records for its session. Legacy editors receive one record per
-worker callback. Both paths validate the geometry before completing a plugin.
+connecting overlapping islands on adjacent layers. Each editor borrows one
+array of object records for its session. The host validates the geometry before
+completing each plugin.
 
 run_step()
     |-- validate_pre()
     |-- run_pipeline_plugin() -> validate_post() -> complete_plugin()
-    |-- legacy setup / parallel setup_run / parallel run -> validate_post() -> complete_plugin()
     `-- attach_regions_to_islands() -> rebuild_island_overlap_graph()
 */
 
@@ -224,54 +223,15 @@ void run_step(Orchestrator &orchestrator, Print &print)
 
     for (Plugin *plugin : plugins) {
         const size_t run_count = print.objects().size();
-        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
-            std::vector<run_ctx_post_slicing> objects;
-            objects.reserve(run_count);
-            for (size_t idx = 0; idx < run_count; ++idx)
-                objects.push_back(ApiHost::Steps::make_post_slicing_run_context(print, idx));
-            pipeline_post_slicing_payload payload{uint32_t(objects.size()), objects.data()};
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_POST_SLICING, *plugin, *table, &payload, [&] {
-                Detail::validate_or_report(validate_post, print, "Post-slicing post-plugin validation");
-            });
-            continue;
-        }
-
-        std::atomic_bool execution_error { false };
-        plugin_host_context host_context =
-            Detail::prepare_guarded_plugin_host_context(
-                orchestrator, STEP_POST_SLICING, *plugin, print, execution_error);
-        plugin_run_context run_context = orchestrator.prepare_plugin_run_context(STEP_POST_SLICING,
-                                                                                plugin,
-                                                                                &host_context);
-        plugin->setup(run_context, uint32_t(run_count));
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_POST_SLICING, *plugin, execution_error, "setup");
-
-        // Each worker gets its own plugin_run_context copy and step payload. The
-        // shared run_context only carries stable host/plugin callbacks.
-        parallel_for(size_t(0), run_count, [&print, plugin, &run_context](const size_t idx) {
-            plugin_run_context context_copy = run_context;
-            if (context_copy.is_cancelled != nullptr && context_copy.is_cancelled(context_copy.host_context))
-                return;
-
-            run_ctx_post_slicing context_step = ApiHost::Steps::make_post_slicing_run_context(print, idx);
-            context_copy.data = &context_step;
-            plugin->setup_run(context_copy);
+        const raw_pipeline_interface &table = *plugin->pipeline_interface();
+        std::vector<run_ctx_post_slicing> objects;
+        objects.reserve(run_count);
+        for (size_t idx = 0; idx < run_count; ++idx)
+            objects.push_back(ApiHost::Steps::make_post_slicing_run_context(print, idx));
+        pipeline_post_slicing_payload payload{uint32_t(objects.size()), objects.data()};
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_POST_SLICING, *plugin, table, &payload, [&] {
+            Detail::validate_or_report(validate_post, print, "Post-slicing post-plugin validation");
         });
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_POST_SLICING, *plugin, execution_error, "setup_run");
-
-        parallel_for(size_t(0), run_count, [&print, plugin, &run_context](const size_t idx) {
-            plugin_run_context context_copy = run_context;
-            if (context_copy.is_cancelled != nullptr && context_copy.is_cancelled(context_copy.host_context))
-                return;
-
-            run_ctx_post_slicing context_step = ApiHost::Steps::make_post_slicing_run_context(print, idx);
-            context_copy.data = &context_step;
-            plugin->run(context_copy);
-        });
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_POST_SLICING, *plugin, execution_error, "run");
-
-        Detail::validate_or_report(validate_post, print, "Post-slicing post-plugin validation");
-        print.pipeline_progress().complete_plugin(STEP_POST_SLICING, plugin->get_id());
     }
 
     attach_regions_to_islands(print);

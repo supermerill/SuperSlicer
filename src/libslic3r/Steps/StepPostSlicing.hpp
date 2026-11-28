@@ -70,7 +70,7 @@ Run all plugins registered for STEP_POST_SLICING.
 
 This method owns the step-specific orchestration:
 - validate the input tree before plugins run;
-- build one object record per legacy callback or one array per pipeline session;
+- build one borrowed array of object records per pipeline session;
 - expose only the callbacks that are legal during this step;
 - validate the tree after each plugin, then attach regions and rebuild island
   overlap links once all plugins complete.

@@ -8,13 +8,12 @@ Python helper for the post-slicing plugin step.
 
 The post-slicing step receives the current print and object, plus callbacks for
 editing layer-region slices. Pipeline hooks borrow a PostSlicingBatch and take
-one PostSlicingObject per assigned index. Legacy hooks obtain PostSlicingContext
-from the run context address. Use either view rather than casting the payload.
+one PostSlicingObject per assigned index.
 
 Context contents
 ----------------
 
-PostSlicingContext exposes:
+PostSlicingObject exposes:
 
 * mutable post_slicing_print() and post_slicing_object() views because this
   step is allowed to edit the freshly produced layer slices;
@@ -24,17 +23,12 @@ PostSlicingContext exposes:
   storage-owned ExPolygon collection;
 * recompute_slices_from_islands() and
   recompute_slices_and_islands_from_layer_region(), the host callbacks that
-  rebuild derived caches after polygon edits;
-* plugin_storage(), temporary storage cleanup, cancellation, progress, warning,
-  and error helpers.
+  rebuild derived caches after polygon edits.
 
 Typical use
 -----------
 
-    ctx = api.post_slicing_context(run_ctx_address)
-    if ctx is None:
-        return
-
+    ctx = execution.payload.object_at(index)
     obj = ctx.post_slicing_object()
     for layer_idx in range(obj.layer_count()):
         layer = obj.layer_mutable(layer_idx)
@@ -56,14 +50,11 @@ from typing import Iterator
 
 from slic3r_api_generated import (
     PipelinePostSlicingPayload,
-    PluginRunContext,
     RunCtxPostSlicing,
-    STEP_POST_SLICING,
 )
 from slic3r_datatree_views import MutableLayer, MutableLayerIsland, MutableLayerRegion, MutableObject, MutablePrint
 from slic3r_geometry_views import ExPolygonCollection, MutableExPolygonCollection, MutableExPolygon
 from slic3r_abi import abi_requires_headers
-from slic3r_run_context import PluginRunContextView
 
 
 def _address(handle) -> int:
@@ -136,29 +127,6 @@ class PostSlicingObject:
 
 
 @abi_requires_headers("steps/slic3r_step_post_slicing.h")
-class PostSlicingContext(PostSlicingObject, PluginRunContextView):
-    """Add the legacy run context to the borrowed object record."""
-
-    def __init__(self, api, common: PluginRunContext, payload: RunCtxPostSlicing) -> None:
-        """Borrow both records; neither is released by this view."""
-        PostSlicingObject.__init__(self, api, payload)
-        PluginRunContextView.__init__(self, api, common)
-
-    @classmethod
-    def from_post_slicing_run_context(cls, api, run_ctx_address: int) -> "PostSlicingContext | None":
-        """Return the legacy view for this step and a valid object, or None."""
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_POST_SLICING or not common.data:
-            return None
-        payload = ctypes.cast(common.data, ctypes.POINTER(RunCtxPostSlicing)).contents
-        if not payload.print or not payload.object:
-            return None
-        return cls(api, common, payload)
-
-
-@abi_requires_headers("steps/slic3r_step_post_slicing.h")
 class PostSlicingBatch:
     """Borrow the objects assigned to this post-slicing execution, in host order."""
 
@@ -183,4 +151,4 @@ class PostSlicingBatch:
             yield self.object_at(index)
 
 
-__all__ = ["PostSlicingBatch", "PostSlicingContext", "PostSlicingObject"]
+__all__ = ["PostSlicingBatch", "PostSlicingObject"]
