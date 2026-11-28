@@ -12,7 +12,7 @@
      register_selector_traits
        Orchestrator::register_builtin_step_selector
      run_step
-       Detail::run_pipeline_plugin or Detail::run_object_step_plugin followed by completion
+       Detail::run_pipeline_plugin [join and complete each provider]
    Plugins read print settings and edit island extrusion roots and infill areas through the callbacks described above. */
 #include "StepPostPerimeterGeneration.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
@@ -189,14 +189,8 @@ void run_step(Orchestrator &orchestrator, Print &print)
     for (Plugin *plugin : selected_or_active_plugins_for_step(orchestrator, STEP_POST_PERIMETER, &print.full_print_config())) {
         if (plugin == nullptr)
             continue;
-        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
-            pipeline_post_perimeter_payload payload{uint32_t(objects.size()), objects.data()};
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_POST_PERIMETER, *plugin, *table, &payload);
-        } else {
-            Detail::run_object_step_plugin(orchestrator, print, STEP_POST_PERIMETER, *plugin, objects.size(),
-                [&objects](size_t index) { return objects[index]; });
-            print.pipeline_progress().complete_plugin(STEP_POST_PERIMETER, plugin->get_id());
-        }
+        pipeline_post_perimeter_payload payload{uint32_t(objects.size()), objects.data()};
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_POST_PERIMETER, *plugin, *plugin->pipeline_interface(), &payload);
     }
 }
 

@@ -15,8 +15,7 @@ Context contents
 ----------------
 
 Pipeline providers borrow a PostPerimeterBatch and visit its assigned
-PostPerimeterObject records inside bound tasks. Legacy providers obtain a
-PostPerimeterContext from their run context address. Both object views expose:
+PostPerimeterObject records inside bound tasks. The object views expose:
 
 * read-only post_perimeter_print() and post_perimeter_object() views; topology
   is not edited directly here;
@@ -28,13 +27,12 @@ PostPerimeterContext from their run context address. Both object views expose:
   into one polygon collection per object layer;
 * temporary geometry for painting, allocated in the callback's available storage.
 
-Use Execution.call for pipeline cancellation, progress and diagnostics.
-The legacy context supplies those operations directly.
+Use Execution.call for cancellation, progress and diagnostics.
 
 Typical use
 -----------
 
-    ctx = api.post_perimeter_context(run_ctx_address)
+    ctx = execution.payload.object_at(index)
     for layer in ctx.post_perimeter_object().layers():
         for island in layer.islands():
             for region_island in island.region_islands():
@@ -43,7 +41,7 @@ Typical use
                     root.disable_sort()
 
 Handles returned by this module are borrowed from the host and are valid only
-for the current pipeline callback or legacy PluginBase.run() call.
+through the pipeline session.
 """
 
 from __future__ import annotations
@@ -55,8 +53,6 @@ from slic3r_api_generated import (
     PipelinePostPerimeterPayload,
     RAW_FACET_PAINTING_ENFORCER,
     RunCtxPostPerimeterGeneration,
-    PluginRunContext,
-    STEP_POST_PERIMETER,
 )
 from slic3r_datatree_views import (
     LayerIsland,
@@ -68,7 +64,6 @@ from slic3r_datatree_views import (
 from slic3r_extrusion_views import MutableExtrusionEntity
 from slic3r_geometry_views import StoredExPolygonCollection, StoredPolygonCollection
 from slic3r_abi import abi_requires_headers
-from slic3r_run_context import PluginRunContextView
 
 
 def _address(handle) -> int:
@@ -152,30 +147,6 @@ class PostPerimeterObject:
 
 
 @abi_requires_headers("steps/slic3r_step_post_perimeter.h")
-class PostPerimeterContext(PostPerimeterObject, PluginRunContextView):
-    """Borrow the legacy run context together with its object record."""
-
-    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
-        """Use the legacy storage for paint projection without taking ownership."""
-        PluginRunContextView.__init__(self, api, common)
-        PostPerimeterObject.__init__(self, api, payload_ptr.contents, self.plugin_storage())
-
-    @classmethod
-    def from_post_perimeter_run_context(cls, api, run_ctx_address: int) -> "PostPerimeterContext | None":
-        """Return the legacy view for this step and a valid object, or None."""
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != STEP_POST_PERIMETER or not common.data:
-            return None
-        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(RunCtxPostPerimeterGeneration))
-        payload = payload_ptr.contents
-        if not payload.print or not payload.object:
-            return None
-        return cls(api, common, payload_ptr)
-
-
-@abi_requires_headers("steps/slic3r_step_post_perimeter.h")
 class PostPerimeterBatch:
     """Borrow the assigned post-perimeter object records in host order."""
 
@@ -201,4 +172,4 @@ class PostPerimeterBatch:
             yield self.object_at(index)
 
 
-__all__ = ["PostPerimeterBatch", "PostPerimeterContext", "PostPerimeterObject"]
+__all__ = ["PostPerimeterBatch", "PostPerimeterObject"]

@@ -275,14 +275,14 @@ _Static_assert(offsetof(pipeline_post_slicing_payload, count) == 0 &&
 _Static_assert(_Generic(((pipeline_post_slicing_payload *)0)->objects,
                         const run_ctx_post_slicing *: 1, default: 0),
                "Post-slicing payload borrows the legacy object records");
-_Static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MAJOR == 1u && SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MINOR == 1u,
-               "Post-perimeter 1.1 adds a batched pipeline payload");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MAJOR == 2u && SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MINOR == 0u,
+               "Post-perimeter 2.0 requires a typed batch");
 _Static_assert(offsetof(pipeline_post_perimeter_payload, count) == 0 &&
                sizeof(((pipeline_post_perimeter_payload *)0)->count) == sizeof(uint32_t),
                "Post-perimeter payload starts with a 32-bit count");
 _Static_assert(_Generic(((pipeline_post_perimeter_payload *)0)->objects,
                         const run_ctx_post_perimeter_generation *: 1, default: 0),
-               "Post-perimeter payload borrows the legacy object records");
+               "Post-perimeter payload borrows the object records");
 _Static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MAJOR == 2u && SLIC3R_PLUGIN_API_STEP_POST_INFILL_MINOR == 0u,
                "Post-infill 2.0 borrows extrusion roots with an explicit call");
 _Static_assert(_Generic(((run_ctx_post_infill_generation *)0)->get_region_island_mutable_extrusion,

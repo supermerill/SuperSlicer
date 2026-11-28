@@ -1028,14 +1028,6 @@ class Slic3rAPI:
     def triangle_mesh(self, handle: int) -> TriangleMesh:
         return TriangleMesh(self, handle)
 
-    @abi_requires_headers("steps/slic3r_step_post_perimeter.h")
-    def post_perimeter_context(self, run_ctx_address: int) -> PostPerimeterContext | None:
-        return PostPerimeterContext.from_post_perimeter_run_context(self, run_ctx_address)
-
-    @abi_requires_headers("steps/slic3r_step_pre_perimeter.h")
-    def pre_perimeter_context(self, address: int) -> PrePerimeterContext | None:
-        return PrePerimeterContext.from_pre_perimeter_run_context(self, address)
-
     @abi_requires_headers("steps/slic3r_step_pre_infill.h")
     def pre_infill_context(self, address: int) -> PreInfillContext | None:
         return PreInfillContext.from_pre_infill_run_context(self, address)

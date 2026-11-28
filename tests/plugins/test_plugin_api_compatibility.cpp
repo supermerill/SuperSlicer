@@ -18,8 +18,8 @@ using namespace Slic3r;
 extern "C" int test_plugin_api_headers_c(void);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MAJOR == 2u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_INFILL_MINOR == 0u);
-static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MAJOR == 1u);
-static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MINOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MAJOR == 2u);
+static_assert(SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MINOR == 0u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR == 2u);
 static_assert(SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR == 0u);
 static_assert(SLIC3R_PLUGIN_API_STEP_SURFACE_GENERATION_MAJOR == 2u);
@@ -190,12 +190,24 @@ TEST_CASE("Package ABI uses literal header names and ignores the build version",
         PluginPackageMetadata metadata;
         std::string error;
         REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=" + slicer +
-            "\n" + plugin_types_abi + "steps/slic3r_step_post_perimeter.h=1.0\nfuture.h=0.0\n", metadata, error));
+            "\n" + plugin_types_abi + "steps/slic3r_step_post_perimeter.h=2.0\nfuture.h=0.0\n", metadata, error));
         CHECK(metadata.compatibility.compatible());
         REQUIRE(metadata.abi.size() == 3);
         CHECK(metadata.abi[1].header == "steps/slic3r_step_post_perimeter.h");
         CHECK(metadata.slicer_version == slicer);
     }
+}
+
+// Reject the old major and a newer minor for either perimeter boundary.
+TEST_CASE("Perimeter boundaries require the typed package ABI", "[plugins][abi][repository]")
+{
+    const std::string header = GENERATE(std::string("pre_perimeter"), std::string("post_perimeter"));
+    const std::string version = GENERATE(std::string("1.0"), std::string("1.1"), std::string("2.0"), std::string("2.1"));
+    PluginPackageMetadata metadata;
+    std::string error;
+    REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
+        plugin_types_abi + "steps/slic3r_step_" + header + ".h=" + version + "\n", metadata, error));
+    CHECK(metadata.compatibility.compatible() == (version == "2.0"));
 }
 
 // Require the typed post-slicing major without accepting a future minor.

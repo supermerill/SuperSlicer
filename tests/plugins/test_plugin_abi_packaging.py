@@ -630,7 +630,6 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertIn("slic3r_bridge_detector.h", bindings.methods["create_bridge_detector"])
 
             execution_methods = {
-                "pre_perimeter_context": "steps/slic3r_step_pre_perimeter.h",
                 "pre_infill_context": "steps/slic3r_step_pre_infill.h",
                 "infill_grouping_context": "steps/slic3r_step_infill_group.h",
                 "support_demand_context": "steps/slic3r_step_support_demand.h",
@@ -1217,7 +1216,7 @@ class AbiPackagingTests(unittest.TestCase):
         """Generate a manifest from the named raw record, not a hand-written manifest."""
         runtime = ROOT / "src/libslic3r/Api/plugin/python"
         cases = (
-            ("PipelinePrePerimeterPayload", "pre_perimeter", (1, 0)),
+            ("PipelinePrePerimeterPayload", "pre_perimeter", (2, 0)),
             ("PipelineSupportDemandPayload", "support_demand", (2, 1)),
             ("RunCtxSkirtBrim", "skirt_brim", (1, 0)),
             ("RunCtxExtrusionEdition", "extrusion_edit", (1, 0)),

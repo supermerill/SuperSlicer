@@ -23,7 +23,9 @@
 #include "libslic3r/Api/internal/PrintAccess.hpp"
 #include "libslic3r/Api/internal/ExtrusionPropertyAccess.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -209,11 +211,12 @@ void register_failing_skirt_brim_plugin()
 // registered only after the test runtime finalized the option definitions, so
 // it would move the setting's invalidation step only if plugin initialization
 // still edited definitions.
-class BrimSeparationReader final : public slic3r_api::PluginBase
+class BrimSeparationReader final
+    : public slic3r_api::PluginPipeline<pipeline_post_perimeter_payload, slic3r_api::EmptySession>
 {
 public:
     explicit BrimSeparationReader(orchestrator_handle *orchestrator)
-        : PluginBase(orchestrator)
+        : PluginPipeline(orchestrator)
     {}
 
 private:
@@ -234,7 +237,12 @@ private:
         return 1;
     }
 
-    void run_impl(const plugin_run_context *) const override {}
+    // This probe declares a setting without opening an editing session.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        pipeline_post_perimeter_payload &) const override { return nullptr; }
+    // Skipped setup leaves the borrowed Print unchanged.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_post_perimeter_payload &,
+        slic3r_api::EmptySession &) const override {}
 };
 
 class ScopedActivePlugins

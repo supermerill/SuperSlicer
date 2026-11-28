@@ -13,7 +13,7 @@ slic3r_orchestrator.h = 5.1
 slic3r_slicing_step.h = 2.4
 slic3r_config_def.h = 1.7
 slic3r_extrusion_entity.h = 1.0
-steps/slic3r_step_post_perimeter.h = 1.0
+steps/slic3r_step_post_perimeter.h = 2.0
 steps/slic3r_step_gcode_export.h = 5.0
 slic3r_gcode_thumbnail.h = 3.0
 
@@ -82,9 +82,10 @@ empty region list does not prevent borrowing. Build native providers and
 repackage Python providers against the new callback signature; DenseInfill
 declares the 2.0 requirement for its ordering pass.
 
-`STEP_POST_PERIMETER` 1.1 adds a count and borrowed array of its unchanged
-per-object records. ExtraPerimeterOverhangWave 1.0.2 requires this payload and
-the runner for `STEP_POST_PERIMETER`.
+`STEP_PRE_PERIMETER` and `STEP_POST_PERIMETER` 2.0 require
+`slic3r.pipeline`. Their batches borrow the unchanged per-object records.
+Packages that still declare a 1.x header or only implement legacy callbacks
+are not admitted.
 
 `STEP_SURFACE_GENERATION` 2.0 requires the borrowed pipeline call when
 `append_surface_like` copies metadata to a temporary surface collection.

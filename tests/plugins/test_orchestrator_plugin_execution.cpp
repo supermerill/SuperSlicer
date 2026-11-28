@@ -1499,15 +1499,17 @@ TEST_CASE("Generic plugin execution preserves its two-phase barrier",
     CHECK(g_service_low.expected_run_count == 0);
 }
 
-// The hosts for the three slicing steps must not admit a provider with only legacy callbacks.
-TEST_CASE("Slicing steps reject legacy callbacks at activation", "[plugins][orchestrator][abi][slicing-admission]")
+// Typed slicing and perimeter boundaries must not admit a provider with only legacy callbacks.
+TEST_CASE("Typed slicing and perimeter boundaries reject legacy callbacks at activation", "[plugins][orchestrator][abi][slicing-admission]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
-    static ServicePluginState providers[3];
-    const unsigned index = GENERATE(0u, 1u, 2u);
-    const slicing_step_t steps[] = {STEP_LAYER_HEIGHT, STEP_SLICING, STEP_POST_SLICING};
-    const char *const ids[] = {"test.old_height", "test.old_slicing", "test.old_post_slicing"};
+    static ServicePluginState providers[5];
+    const unsigned index = GENERATE(0u, 1u, 2u, 3u, 4u);
+    const slicing_step_t steps[] = {STEP_LAYER_HEIGHT, STEP_SLICING, STEP_POST_SLICING,
+                                   STEP_PRE_PERIMETER, STEP_POST_PERIMETER};
+    const char *const ids[] = {"test.old_height", "test.old_slicing", "test.old_post_slicing",
+                              "test.old_pre_perimeter", "test.old_post_perimeter"};
     ServicePluginState &state = providers[index];
     state.id = ids[index];
     state.step = steps[index];

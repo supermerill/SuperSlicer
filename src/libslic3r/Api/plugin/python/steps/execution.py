@@ -65,7 +65,6 @@ from slic3r_api_generated import (
     STEP_LAYER_STICHING,
     STEP_ORDERING,
     STEP_PRE_INFILL,
-    STEP_PRE_PERIMETER,
     STEP_SKIRT_BRIM,
     STEP_SUPPORT_DEMAND,
     STEP_SUPPORT_SPOT,
@@ -149,18 +148,23 @@ class _PrintObjectContext(_PayloadContext):
 
 
 @abi_requires_headers("steps/slic3r_step_pre_perimeter.h")
-class PrePerimeterContext(_PrintObjectContext):
-    """Read-only object context used immediately before perimeter generation."""
+class PrePerimeterObject:
+    """Borrow a record from PipelinePrePerimeterPayload.objects immediately before perimeter generation."""
 
-    @classmethod
-    def from_pre_perimeter_run_context(cls, api, address: int):
-        return cls._from_run_context(api, address, STEP_PRE_PERIMETER, RunCtxPrepareForPerimeters, ("print", "object"))
+    def __init__(self, api, payload: RunCtxPrepareForPerimeters) -> None:
+        """Require the host's Print and object handles; retain neither owner."""
+        if not payload.print or not payload.object:
+            raise ValueError("Incomplete pre-perimeter object record")
+        self._api = api
+        self.payload = payload
 
     def pre_perimeter_print(self) -> Print:
-        return self._print()
+        """Borrow the Print for the lifetime of the pipeline execution."""
+        return Print(self._api, self.payload.print)
 
     def pre_perimeter_object(self) -> Object:
-        return self._object()
+        """Borrow the assigned object for the lifetime of the pipeline execution."""
+        return Object(self._api, self.payload.object)
 
 
 @abi_requires_headers("steps/slic3r_step_pre_infill.h")
@@ -764,7 +768,7 @@ __all__ = [
     "OrderingContext",
     "FinalizeSlicingContext",
     "PreInfillContext",
-    "PrePerimeterContext",
+    "PrePerimeterObject",
     "SkirtBrimContext",
     "SupportBatch",
     "SupportObject",

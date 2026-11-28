@@ -25,7 +25,6 @@ from .gcode_thumbnail_data import (
     GCodeThumbnailRendererView,
     GCodeThumbnailRequest,
 )
-from .post_perimeter import PostPerimeterContext
 from .execution import (
     ExtrusionEditContext,
     ExtrusionSimplificationContext,
@@ -36,7 +35,7 @@ from .execution import (
     OrderingContext,
     FinalizeSlicingContext,
     PreInfillContext,
-    PrePerimeterContext,
+    PrePerimeterObject,
     SkirtBrimContext,
     SupportBatch,
     SupportObject,
@@ -62,7 +61,6 @@ __all__ = [
     "GCodeThumbnailImage",
     "GCodeThumbnailRendererView",
     "GCodeThumbnailRequest",
-    "PostPerimeterContext",
     "ExtrusionEditContext",
     "ExtrusionSimplificationContext",
     "GCodeContext",
@@ -72,7 +70,7 @@ __all__ = [
     "OrderingContext",
     "FinalizeSlicingContext",
     "PreInfillContext",
-    "PrePerimeterContext",
+    "PrePerimeterObject",
     "SkirtBrimContext",
     "SupportBatch",
     "SupportObject",

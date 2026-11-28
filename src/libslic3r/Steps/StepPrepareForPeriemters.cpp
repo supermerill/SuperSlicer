@@ -16,7 +16,6 @@
        PrintObject::clear_auxiliary_layers
        Print::reset_auxiliary_object
      run_step
-       Detail::run_object_step_plugin [legacy object callbacks]
        Detail::run_pipeline_plugin [one session per plugin execution]
          setup / run / finalize [confine plugin exceptions]
          complete_plugin / throw_if_plugin_stopped [publish the outcome]
@@ -70,18 +69,13 @@ void run_step(Orchestrator &orchestrator, Print &print)
                                                               &print.full_print_config())) {
         if (plugin == nullptr)
             continue;
-        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
-            assert(count <= UINT32_MAX);
-            std::vector<run_ctx_prepare_for_perimeters> objects;
-            objects.reserve(count);
-            for (size_t index = 0; index < count; ++index)
-                objects.push_back(payload_for(index));
-            pipeline_pre_perimeter_payload payload {uint32_t(count), objects.data()};
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_PRE_PERIMETER, *plugin, *table, &payload);
-        } else {
-            Detail::run_object_step_plugin(orchestrator, print, STEP_PRE_PERIMETER, *plugin, count, payload_for);
-            print.pipeline_progress().complete_plugin(STEP_PRE_PERIMETER, plugin->get_id());
-        }
+        assert(count <= UINT32_MAX);
+        std::vector<run_ctx_prepare_for_perimeters> objects;
+        objects.reserve(count);
+        for (size_t index = 0; index < count; ++index)
+            objects.push_back(payload_for(index));
+        pipeline_pre_perimeter_payload payload {uint32_t(count), objects.data()};
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_PRE_PERIMETER, *plugin, *plugin->pipeline_interface(), &payload);
     }
 }
 

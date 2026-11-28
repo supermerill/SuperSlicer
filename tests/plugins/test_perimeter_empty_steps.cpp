@@ -7,9 +7,11 @@
 
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -96,12 +98,14 @@ struct RecordingPluginState
     bool rejected_perimeter_bucket = false;
     int32_t group_priority = 100;
     raw_plugin_descriptor descriptor = {};
+    raw_pipeline_interface pipeline = {};
 };
 
 // Exercise replacement and clearing through the generator's public callback on its first island.
 void check_direct_publication(const run_ctx_generate_perimeter *payload);
-// Record one plugin run and perform the mutable-output checks selected by the test state.
-void recording_run(void *plugin_ctx, const plugin_run_context *run_ctx);
+// Record the joined object runs and perform edits selected by the test state.
+template<class Batch>
+int32_t recording_run(void *plugin_ctx, const plugin_call_context *call, void *payload, void *);
 
 
 RecordingPluginState g_pre_first  = {"test.pre_perimeter.first", STEP_PRE_PERIMETER, -10};
@@ -331,31 +335,15 @@ const raw_plugin_descriptor *recording_data(void *plugin_ctx)
 
 int32_t recording_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
 
-void fill_payload_event(const plugin_run_context *run_ctx, RecordedEvent &event)
+// Record the original borrowed handles and object position within the selected batch.
+template<class Batch>
+void fill_payload_event(const RecordingPluginState &state, const Batch &batch, uint32_t index, RecordedEvent &event)
 {
-    if (run_ctx == nullptr)
-        return;
-
-    event.context_step = run_ctx->step;
-    const plugin_host_context *host_context = static_cast<const plugin_host_context *>(run_ctx->host_context);
-    if (host_context != nullptr) {
-        event.object_idx = host_context->object_idx;
-        event.object_count = host_context->object_count;
-    }
-
-    if (run_ctx->step == STEP_PRE_PERIMETER) {
-        const run_ctx_prepare_for_perimeters *payload = plugin_ctx_as_prepare_for_perimeters(run_ctx);
-        if (payload != nullptr) {
-            event.print = payload->print;
-            event.object = payload->object;
-        }
-    } else if (run_ctx->step == STEP_POST_PERIMETER) {
-        const run_ctx_post_perimeter_generation *payload = plugin_ctx_as_post_perimeter_generation(run_ctx);
-        if (payload != nullptr) {
-            event.print = payload->print;
-            event.object = payload->object;
-        }
-    }
+    event.context_step = state.step;
+    event.object_idx = index;
+    event.object_count = batch.count;
+    event.print = batch.objects[index].print;
+    event.object = batch.objects[index].object;
 }
 
 void record_event(RecordingPluginState &state, RecordedEvent event)
@@ -368,9 +356,9 @@ void record_event(RecordingPluginState &state, RecordedEvent event)
     state.events->push_back(std::move(event));
 }
 
-void mutate_post_perimeter_outputs(RecordingPluginState &state, const plugin_run_context *run_ctx)
+// Exercise the borrowed post-perimeter mutators and record whether they accepted the edits.
+void mutate_post_perimeter_outputs(RecordingPluginState &state, const run_ctx_post_perimeter_generation *payload)
 {
-    const run_ctx_post_perimeter_generation *payload = plugin_ctx_as_post_perimeter_generation(run_ctx);
     if (payload == nullptr || payload->object == nullptr ||
         payload->get_region_island_mutable_extrusion == nullptr ||
         payload->set_island_fill_areas == nullptr ||
@@ -472,34 +460,41 @@ void mutate_post_infill_outputs(RecordingPluginState &state, const run_ctx_post_
     }
 }
 
-void recording_setup(void *plugin_ctx, const plugin_run_context *run_ctx, uint32_t run_count)
+// Record the batch count and the inputs visible at setup; lend the permanent recorder as a session marker.
+template<class Batch>
+void *recording_setup(void *plugin_ctx, const plugin_call_context *, void *payload)
 {
     RecordingPluginState &state = *static_cast<RecordingPluginState *>(plugin_ctx);
+    const Batch &batch = *static_cast<const Batch *>(payload);
     RecordedEvent event;
     event.callback = "setup";
-    event.run_count = run_count;
-    fill_payload_event(run_ctx, event);
+    event.run_count = batch.count;
     record_event(state, std::move(event));
+    for (uint32_t index = 0; index != batch.count; ++index) {
+        RecordedEvent object_event;
+        object_event.callback = "setup_record";
+        fill_payload_event(state, batch, index, object_event);
+        record_event(state, std::move(object_event));
+    }
+    return plugin_ctx;
 }
 
-void recording_setup_run(void *plugin_ctx, const plugin_run_context *run_ctx)
+template<class Batch>
+int32_t recording_run(void *plugin_ctx, const plugin_call_context *call, void *payload, void *)
 {
     RecordingPluginState &state = *static_cast<RecordingPluginState *>(plugin_ctx);
-    RecordedEvent event;
-    event.callback = "setup_run";
-    fill_payload_event(run_ctx, event);
-    record_event(state, std::move(event));
-}
-
-void recording_run(void *plugin_ctx, const plugin_run_context *run_ctx)
-{
-    RecordingPluginState &state = *static_cast<RecordingPluginState *>(plugin_ctx);
-    RecordedEvent event;
-    event.callback = "run";
-    fill_payload_event(run_ctx, event);
-    record_event(state, std::move(event));
-    if (state.mutate_post_perimeter_outputs)
-        mutate_post_perimeter_outputs(state, run_ctx);
+    const Batch &batch = *static_cast<const Batch *>(payload);
+    const slic3r_api::PluginCall typed_call(call);
+    typed_call.parallel_for(0, batch.count, [&](slic3r_api::PluginCall, uint32_t index, storage_handle *) {
+        RecordedEvent event;
+        event.callback = "run";
+        fill_payload_event(state, batch, index, event);
+        record_event(state, std::move(event));
+        if constexpr (std::is_same_v<Batch, pipeline_post_perimeter_payload>)
+            if (state.mutate_post_perimeter_outputs)
+                mutate_post_perimeter_outputs(state, &batch.objects[index]);
+    });
+    return 0;
 }
 
 const plugin_vtable *recording_vtable()
@@ -509,10 +504,15 @@ const plugin_vtable *recording_vtable()
         {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         &recording_data,
         &recording_initialize,
+        [](void *ctx, const char *id) -> const raw_interface_header * {
+            // Select the table for this recorder's payload; no session owns the recorder.
+            if (std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) != 0)
+                return nullptr;
+            return &static_cast<RecordingPluginState *>(ctx)->pipeline.header;
+        },
         nullptr,
-        &recording_setup,
-        &recording_setup_run,
-        &recording_run,
+        nullptr,
+        nullptr,
         nullptr
     };
     return &vt;
@@ -532,6 +532,13 @@ void register_recording_plugins()
 
         state->descriptor = {sizeof(raw_plugin_descriptor), state->step, state->id, state->id, "",
             state->exclusive_group, state->priority, state->group_priority, {}, 0, 0, nullptr, nullptr};
+        const bool pre = state->step == STEP_PRE_PERIMETER;
+        // A raw table receives its own context, not the provider's vtable context.
+        state->pipeline = {{sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+            SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, state},
+            pre ? &recording_setup<pipeline_pre_perimeter_payload> : &recording_setup<pipeline_post_perimeter_payload>,
+            pre ? &recording_run<pipeline_pre_perimeter_payload> : &recording_run<pipeline_post_perimeter_payload>,
+            [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
         plugin_instance instance = {};
         instance.ctx = state;
         instance.vt = recording_vtable();
@@ -716,7 +723,7 @@ void require_object_payloads(const std::vector<RecordedEvent> &events,
     std::array<size_t, 2> run_seen = {{0, 0}};
 
     for (const RecordedEvent &event : events) {
-        if (event.callback != "setup_run" && event.callback != "run")
+        if (event.callback != "setup_record" && event.callback != "run")
             continue;
 
         CHECK(event.context_step == step);
@@ -732,7 +739,7 @@ void require_object_payloads(const std::vector<RecordedEvent> &events,
         REQUIRE(object_idx < 2);
         CHECK(event.object_idx == object_idx);
 
-        if (event.callback == "setup_run")
+        if (event.callback == "setup_record")
             ++setup_run_seen[object_idx];
         else
             ++run_seen[object_idx];
@@ -1028,7 +1035,7 @@ void run_and_check_object_step(slicing_step_t step,
     CHECK(setup_ids[0] == first_plugin_id);
     CHECK(setup_ids[1] == second_plugin_id);
 
-    const std::vector<std::string> setup_run_ids = plugin_ids_for_callback(events, "setup_run");
+    const std::vector<std::string> setup_run_ids = plugin_ids_for_callback(events, "setup_record");
     REQUIRE(setup_run_ids.size() == 4);
     CHECK(setup_run_ids[0] == first_plugin_id);
     CHECK(setup_run_ids[1] == first_plugin_id);
@@ -1124,7 +1131,7 @@ TEST_CASE("A pipeline perimeter task can publish an extrusion only within its is
 //
 // This test therefore uses tiny recording plugins instead of real perimeter
 // algorithms. It proves the step runner filters inactive plugins, sorts active
-// plugins by priority, calls setup/setup_run/run at the expected granularity,
+// plugins by priority, sees the complete batch at setup, runs each assigned object,
 // and passes print/object handles plus object indexes that match the Print.
 // Geometry regressions are covered by the generator/module tests, not here.
 TEST_CASE("Empty perimeter boundary steps run object plugins", "[plugins][perimeter][steps]")
@@ -1840,7 +1847,7 @@ TEST_CASE("Explicit exclusive groups select one object-step plugin", "[plugins][
     // No selector option is injected into this synthetic test config, so the
     // runtime falls back to the first plugin in the exclusive group. The normal
     // additive plugin still runs alongside it.
-    Steps::StepPrepareForPeriemters::run_step(Orchestrator::instance(), prepared.print);
+    Test::Plugins::run_print_step(Steps::StepPrepareForPeriemters::run_step, Orchestrator::instance(), prepared.print);
 
     require_no_event_for_plugin(events, g_pre_group_second.id);
     require_setup_counts(events, 2);

@@ -18,6 +18,8 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_height.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_pre_perimeter.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
@@ -510,6 +512,9 @@ const char *Plugin::validate_pipeline_interface() noexcept
     const bool requires_support_pipeline = m_step == STEP_SUPPORT || m_step == STEP_SUPPORT_TOOLPATH;
     if (requires_support_pipeline && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for support and support toolpaths";
+    const bool requires_perimeter_edit_pipeline = m_step == STEP_PRE_PERIMETER || m_step == STEP_POST_PERIMETER;
+    if (requires_perimeter_edit_pipeline && m_validated_vtable.get_interface == nullptr)
+        return m_interface_error = "slic3r.pipeline is required for perimeter preparation and editing";
     if (m_step == STEP_SURFACE_GENERATION && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for STEP_SURFACE_GENERATION";
     if (m_step == STEP_POST_INFILL && m_validated_vtable.get_interface == nullptr)
@@ -532,7 +537,8 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_step != STEP_INFILL && m_step != STEP_LAYER_EXTRUSION_EDIT &&
                m_step != STEP_SURFACE_GENERATION && m_step != STEP_POST_INFILL &&
                m_step != STEP_FINALIZE_SLICING && m_step != STEP_PERIMETER &&
-               !requires_slice_pipeline && !requires_support_pipeline && has_legacy_lifecycle() ? nullptr :
+               !requires_slice_pipeline && !requires_support_pipeline && !requires_perimeter_edit_pipeline &&
+               has_legacy_lifecycle() ? nullptr :
             (m_interface_error = "slic3r.pipeline is missing");
     if (header->struct_size < sizeof(raw_interface_header))
         return m_interface_error = "slic3r.pipeline has an incomplete header";
@@ -556,6 +562,12 @@ const char *Plugin::validate_pipeline_interface() noexcept
     if (m_step == STEP_SUPPORT_TOOLPATH && !declares_payload("steps/slic3r_step_support_toolpath.h",
             SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MAJOR, SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR))
         return m_interface_error = "STEP_SUPPORT_TOOLPATH pipeline requires steps/slic3r_step_support_toolpath.h 3.0";
+    if (m_step == STEP_PRE_PERIMETER && !declares_payload("steps/slic3r_step_pre_perimeter.h",
+            SLIC3R_PLUGIN_API_STEP_PRE_PERIMETER_MAJOR, SLIC3R_PLUGIN_API_STEP_PRE_PERIMETER_MINOR))
+        return m_interface_error = "STEP_PRE_PERIMETER pipeline requires steps/slic3r_step_pre_perimeter.h 2.0";
+    if (m_step == STEP_POST_PERIMETER && !declares_payload("steps/slic3r_step_post_perimeter.h",
+            SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MAJOR, SLIC3R_PLUGIN_API_STEP_POST_PERIMETER_MINOR))
+        return m_interface_error = "STEP_POST_PERIMETER pipeline requires steps/slic3r_step_post_perimeter.h 2.0";
     if (m_step == STEP_INFILL && !declares_payload("steps/slic3r_step_infill.h",
             SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR, SLIC3R_PLUGIN_API_STEP_INFILL_MINOR))
         return m_interface_error = "STEP_INFILL pipeline requires steps/slic3r_step_infill.h 3.0";

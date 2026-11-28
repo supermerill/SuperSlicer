@@ -5,7 +5,7 @@
 #ifndef slic3r_step_pre_perimeter_h_
 #define slic3r_step_pre_perimeter_h_
 
-#define SLIC3R_PLUGIN_API_STEP_PRE_PERIMETER_MAJOR 1u
+#define SLIC3R_PLUGIN_API_STEP_PRE_PERIMETER_MAJOR 2u
 #define SLIC3R_PLUGIN_API_STEP_PRE_PERIMETER_MINOR 0u
 
 #include "slic3r_step_common.h"
@@ -32,14 +32,6 @@ typedef struct pipeline_pre_perimeter_payload {
     uint32_t count;
     const run_ctx_prepare_for_perimeters *objects;
 } pipeline_pre_perimeter_payload;
-
-static inline const run_ctx_prepare_for_perimeters *
-plugin_ctx_as_prepare_for_perimeters(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_PRE_PERIMETER)
-        return NULL;
-    return (const run_ctx_prepare_for_perimeters *)ctx->data;
-}
 
 #ifdef __cplusplus
 }

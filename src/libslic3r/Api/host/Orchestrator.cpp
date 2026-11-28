@@ -2658,6 +2658,7 @@ raw_plugin_execution_status Orchestrator::execute_plugin(
         plugin.get_step() == STEP_LAYER_HEIGHT || plugin.get_step() == STEP_SLICING ||
         plugin.get_step() == STEP_POST_SLICING ||
         plugin.get_step() == STEP_SUPPORT || plugin.get_step() == STEP_SUPPORT_TOOLPATH ||
+        plugin.get_step() == STEP_PRE_PERIMETER || plugin.get_step() == STEP_POST_PERIMETER ||
         (run_count != 0 && payloads == nullptr) ||
         (reported_error != nullptr && run_count > 1) || !plugin.has_legacy_lifecycle())
         return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;

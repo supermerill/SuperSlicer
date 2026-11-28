@@ -147,22 +147,18 @@ class PythonExecutionContextTests(unittest.TestCase):
         plugin = self.api_module.PluginBase("test.no_clear", 1)
         self.assertFalse(hasattr(plugin, "clear"))
 
-    def test_simple_context_validates_step_and_wraps_borrowed_handles(self):
+    def test_pre_perimeter_record_wraps_borrowed_handles(self):
+        """Read the original Print and object through the record lent by the batch."""
         payload = self.generated.RunCtxPrepareForPerimeters(ctypes.c_void_p(11), ctypes.c_void_p(12))
-        common, keepalive = self.make_common(self.generated.STEP_PRE_PERIMETER, payload)
+        batch = self.generated.PipelinePrePerimeterPayload(1, ctypes.pointer(payload))
         api = types.SimpleNamespace(host=types.SimpleNamespace())
 
-        context = self.execution.PrePerimeterContext.from_pre_perimeter_run_context(
-            api, ctypes.addressof(common)
-        )
-        self.assertIsNotNone(context)
+        context = self.execution.PrePerimeterObject(api, batch.objects[0])
         self.assertEqual(context.pre_perimeter_print().address, 11)
         self.assertEqual(context.pre_perimeter_object().address, 12)
-        common.step = self.generated.STEP_PRE_INFILL
-        self.assertIsNone(self.execution.PrePerimeterContext.from_pre_perimeter_run_context(
-            api, ctypes.addressof(common)
-        ))
-        self.assertTrue(keepalive)
+        payload.object = None
+        with self.assertRaises(ValueError):
+            self.execution.PrePerimeterObject(api, batch.objects[0])
 
     def test_plan_and_gcode_contexts_copy_only_the_output_path(self):
         """Borrow the plan and opaque firmware address while copying the output path."""

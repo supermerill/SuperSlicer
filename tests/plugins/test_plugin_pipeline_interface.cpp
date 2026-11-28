@@ -176,7 +176,7 @@ struct LegacyProbe {
     LegacyProbe(const char *id, const char *const *dependencies = nullptr)
     {
         data.struct_size = sizeof(data);
-        data.step = STEP_PRE_PERIMETER;
+        data.step = STEP_SUPPORT_DEMAND;
         data.id = id;
         data.exclusive_group = "";
         if (dependencies != nullptr) {
@@ -794,7 +794,7 @@ TEST_CASE("Activation rejects malformed pipeline tables before checking dependan
     const auto has_selector_candidates = [&host, &provider] {
         const std::vector<Steps::StepExclusivePluginGroup> groups = Steps::active_exclusive_plugin_groups(host);
         return std::any_of(groups.begin(), groups.end(), [&provider](const Steps::StepExclusivePluginGroup &group) {
-            return group.group.step == STEP_PRE_PERIMETER && group.group.group_id == provider.data.exclusive_group;
+            return group.group.step == provider.data.step && group.group.group_id == provider.data.exclusive_group;
         });
     };
     REQUIRE_FALSE(host.set_plugin_active(provider.data.id, true));
@@ -891,11 +891,12 @@ TEST_CASE("A rejected interface cannot supply group metadata for a surviving pro
     static const char *group = "test.pipeline.metadata";
     static const bool registered = [&host] {
         Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope({}, false);
+        declarer.data.step = survivor.data.step = STEP_PRE_PERIMETER;
         declarer.data.exclusive_group = survivor.data.exclusive_group = group;
         declarer.pipeline.finalize = nullptr;
         plugin_vtable table = legacy_table;
         table.get_interface = legacy_interface;
-        if (!host.register_plugin({&declarer, &table}) || !host.register_plugin({&survivor, &legacy_table}))
+        if (!host.register_plugin({&declarer, &table}) || !host.register_plugin({&survivor, &table}))
             return false;
         raw_exclusive_group_def definition = raw_exclusive_group_def_init();
         definition.exclusive_group = group;
