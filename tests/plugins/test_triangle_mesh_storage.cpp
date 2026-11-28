@@ -195,8 +195,8 @@ TEST_CASE("PluginCall mesh slicing preserves the legacy loops and holes", "[plug
     });
 }
 
-// Stop the explicit execution at numbered native checkpoints in a serial arena.
-TEST_CASE("Native mesh slicing polls the PluginCall before, during and after slicing", "[plugins][triangle-mesh][volume]")
+// A stopped host call clears previously published raw slices without releasing their storage.
+TEST_CASE("Mesh slicing honours a stopped PluginCall", "[plugins][triangle-mesh][volume]")
 {
     Slic3r::Orchestrator &host = Slic3r::Orchestrator::instance();
     Slic3r::Print print;
@@ -213,31 +213,9 @@ TEST_CASE("Native mesh slicing polls the PluginCall before, during and after sli
     REQUIRE_FALSE(outputs[1].empty());
     std::array<polygon_collection_handle *, 2> handles {outputs[0].mutable_handle(), outputs[1].mutable_handle()};
 
-    // On a small cube, polls occur: (1) before slicing, (2) at face 0, (3) between
-    // lines and loops, (4) at layer 0, and (5) after native work, before publishing.
-    const unsigned stop_at_poll = GENERATE(1u, 2u, 5u);
-    CAPTURE(stop_at_poll);
-    struct PollProbe {
-        Slic3r::PluginExecution &execution;
-        plugin_run_context adapted;
-        unsigned stop_at;
-        std::atomic_uint polls {0};
-    } probe{execution, slic3r_api::detail::mesh_slice_cancellation(call), stop_at_poll};
-    plugin_run_context observed{};
-    observed.host_context = reinterpret_cast<plugin_host_context *>(&probe);
-    observed.is_cancelled = [](plugin_host_context *opaque) noexcept -> int {
-        PollProbe &probe = *reinterpret_cast<PollProbe *>(opaque);
-        if (++probe.polls == probe.stop_at)
-            probe.execution.request_stop();
-        return probe.adapted.is_cancelled(probe.adapted.host_context);
-    };
-
-    tbb::task_arena arena(1);
-    CHECK(arena.execute([&] {
-        return triangle_mesh_slice_to_polygons(mesh.handle(), &params, zs.data(), handles.data(),
-                                               uint32_t(zs.size()), &observed);
-    }) == RAW_MESH_SLICE_STATUS_CANCELLED);
-    CHECK(probe.polls.load() == stop_at_poll);
+    execution.request_stop();
+    CHECK(triangle_mesh_slice_to_polygons(mesh.handle(), &params, zs.data(), handles.data(),
+                                          uint32_t(zs.size()), call.context()) == RAW_MESH_SLICE_STATUS_CANCELLED);
     CHECK(run.plugin_cancel_requested());
     CHECK(outputs[0].empty());
     CHECK(outputs[1].empty());
@@ -301,6 +279,18 @@ TEST_CASE("PluginCall finishing releases storage and only follows the call's sto
         execution.request_stop();
         CHECK_THROWS_AS(slic3r_api::detail::finish_mesh_slices(storage, params, std::move(rings), call),
                         slic3r_api::PluginCancelled);
+    }
+    SECTION("A local token stops on the second layer after the first finishes") {
+        unsigned polls = 0;
+        const slic3r_api::CancellationToken token(&polls, [](const void *context) {
+            return ++*const_cast<unsigned *>(static_cast<const unsigned *>(context)) == 2;
+        });
+        tbb::task_arena arena(1);
+        arena.execute([&] {
+            CHECK_THROWS_AS(slic3r_api::detail::finish_mesh_slices(storage, params, std::move(rings), token),
+                            slic3r_api::PluginCancelled);
+        });
+        CHECK(polls == 2);
     }
     SECTION("An active call finishes every layer inside a cancelled group") {
         std::vector<slic3r_api::StoredExPolygonCollection> finished;

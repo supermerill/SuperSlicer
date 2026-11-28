@@ -8,9 +8,9 @@ Pipeline providers get SlicingBatch from Execution.payload and borrow
 SlicingObject through object_at().
 Object inputs and mutable destinations remain borrowed through the end of the
 pipeline execution, including the joined workers and finalization.
-For pipeline mesh slicing, the temporary cancellation callback only polls
-Execution.call. Native mesh workers can invoke it until synchronous
-slicing returns, and Python polls it while processing the resulting layers.
+For pipeline mesh slicing, the call itself is lent to native workers until
+synchronous slicing returns, and Python polls it while processing the
+resulting layers.
 Python helper for STEP_SLICING plugins.
 
 Slicing plugins create or edit raw LayerRegion slices for one object. The
@@ -58,8 +58,6 @@ from typing import Iterable, Iterator
 from slic3r_api_generated import (
     CMeshSlicingParams,
     PipelineSlicingPayload,
-    PLUGIN_IS_CANCELLED,
-    PluginRunContext,
     RunCtxSlicing,
 )
 from slic3r_datatree_views import Config, MutableLayerRegion, Object, Print, Volume
@@ -213,18 +211,8 @@ class SlicingObject:
         call = self._call
         call.throw_if_cancelled()
 
-        def is_cancelled(_user):
-            """Let native mesh workers poll only the borrowed pipeline call."""
-            try:
-                return int(call.is_cancelled())
-            except BaseException:
-                return 1
-
-        callback = PLUGIN_IS_CANCELLED(is_cancelled)
-        cancellation = PluginRunContext()
-        cancellation.is_cancelled = callback
         return volume.mesh().slice_to_expolygons(
-            call.execution_storage(), volume.matrix(), z_mm_by_layer, params, cancellation
+            call.execution_storage(), volume.matrix(), z_mm_by_layer, params, call
         )
 
 

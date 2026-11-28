@@ -75,7 +75,7 @@ class VolumeHost:
 
     def triangle_mesh_slice_to_polygons(self, mesh, params, z_values, output, count, context):
         self._record_slice("polygons", mesh, params, z_values, output, count)
-        self.slice_calls[-1]["context"] = ctypes.addressof(context._obj) if context is not None else None
+        self.slice_calls[-1]["context"] = address(context) if context is not None else None
         return self.slice_status
 
     def volume_get_type(self, volume):
@@ -327,10 +327,10 @@ class PythonVolumeViewTests(unittest.TestCase):
         api = self.make_api()
         mesh = self.views.TriangleMesh(api, 12)
         transform = self.generated.CMatrix4d()
-        context = self.generated.PluginRunContext()
-        address_of_context = ctypes.addressof(context)
+        address_of_context = 91
+        context = self.run_context_module.PluginCall(api, address_of_context)
 
-        mesh.slice_to_polygons(7, transform, [0.2], None, address_of_context)[0].free_from_storage()
+        mesh.slice_to_polygons(7, transform, [0.2], None, context)[0].free_from_storage()
         mesh.slice_to_polygons(7, transform, [0.2])[0].free_from_storage()
         self.assertEqual([call["context"] for call in api.host.slice_calls], [address_of_context, None])
 
@@ -339,21 +339,17 @@ class PythonVolumeViewTests(unittest.TestCase):
             api.host.slice_status = status
             api.host.freed.clear()
             with self.subTest(status=status), self.assertRaises(error):
-                mesh.slice_to_polygons(7, transform, [0.2, 0.4], None, address_of_context)
+                mesh.slice_to_polygons(7, transform, [0.2, 0.4], None, context)
             # The two collections allocated for the call are released before the exception leaves.
             self.assertEqual(len(api.host.freed), 2)
             self.assertEqual(api.host.live_polygons, set())
 
-        # The three forms of context reach the host as the same structure; no layer still asks the host.
-        api.host.slice_status = 1
-        api.host.slice_calls.clear()
-        for form in (address_of_context, self.run_context_module.PluginRunContextView(api, context), context):
-            mesh.slice_to_polygons(7, transform, [0.2], None, form)[0].free_from_storage()
-        self.assertEqual({call["context"] for call in api.host.slice_calls}, {address_of_context})
+        # Even an empty request lends the same call to the host.
         api.host.slice_status = 0
         for slicer in (mesh.slice_to_polygons, mesh.slice_to_expolygons):
             with self.subTest(slicer=slicer.__name__), self.assertRaises(self.api_module.PluginCancelled):
-                slicer(7, transform, [], None, address_of_context)
+                slicer(7, transform, [], None, context)
+            self.assertEqual(api.host.slice_calls[-1]["context"], address_of_context)
 
     def test_mesh_slicing_with_a_bad_argument_leaves_nothing_in_the_storage(self):
         api = self.make_pipeline_api()
@@ -380,15 +376,15 @@ class PythonVolumeViewTests(unittest.TestCase):
         # The host is a fake: only the checks of the Python post-processing reach this callback.
         for cancel_after in range(0, 4):
             checks.clear()
-            context = self.generated.PluginRunContext()
-            callback = self.generated.PLUGIN_IS_CANCELLED(
-                lambda _host: checks.append(None) or (1 if len(checks) > cancel_after else 0)
+            context = self.run_context_module.PluginCall(api, 91)
+            api.host.plugin_call_is_cancelled = (
+                lambda handle: checks.append(address(handle)) or len(checks) > cancel_after
             )
-            context.is_cancelled = callback
             with self.subTest(cancel_after=cancel_after), self.assertRaises(self.api_module.PluginCancelled):
                 mesh.slice_to_expolygons(7, transform, [0.1, 0.2, 0.3], None, context)
             # It stops at the first check that answers yes: no more work after it.
             self.assertEqual(len(checks), cancel_after + 1)
+            self.assertEqual(set(checks), {91})
             self.assertEqual(api.host.live_polygons, set())
 
     def test_mesh_slicing_rejects_invalid_height_order_and_values(self):
@@ -565,7 +561,7 @@ class PythonVolumeViewTests(unittest.TestCase):
         self.assertTrue(result[0].free_from_storage())
 
     def test_pipeline_slice_cancels_between_layers_and_frees_collections(self):
-        """Poll the scoped C callback from another thread, then stop the Python layer loop."""
+        """Pass the live call to the host worker, then stop the Python layer loop."""
         api = self.make_pipeline_api()
         host = api.host
         host.raw_layers = [[], []]
@@ -575,10 +571,10 @@ class PythonVolumeViewTests(unittest.TestCase):
         finish = host.clipper_union_ex
 
         def slice_with_poll(mesh, params, z_values, output, count, context):
-            """Let a worker call the borrowed callback before raw slicing returns."""
+            """Poll the same call from a worker before raw slicing returns."""
             self.assertIsNotNone(context)
             with ThreadPoolExecutor(max_workers=1) as workers:
-                result = workers.submit(context._obj.is_cancelled, None).result(timeout=5)
+                result = workers.submit(host.plugin_call_is_cancelled, context).result(timeout=5)
             self.assertEqual(result, 0)
             return raw_slice(mesh, params, z_values, output, count, context)
 

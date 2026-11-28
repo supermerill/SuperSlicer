@@ -106,8 +106,10 @@ keeps the converted profiles and range arrays alive through finalization.
 Packages that require a 1.x header or supply only the legacy callbacks are
 not admitted.
 
-The volume 2.1 slicing helper adapts the pipeline call to the volume
-cancellation callback.
+The volume 3.0 slicing helper borrows the optional `plugin_call_context`
+directly. The host checks it and the enclosing task group even when no
+layers are requested. The change requires rebuilding volume 1.x/2.x
+providers against the new header.
 
 `STEP_SUPPORT` 2.0 requires `pipeline_generate_support_payload`, an array of the
 unchanged object records in Print order. The records share one host-owned
@@ -184,8 +186,8 @@ a mesh that asks for dense interface support inside it. Projects write `SupportC
 `NoSupportZone` and `SupportInterfaceColumn`. The C++ and Python volume views add
 `is_support_column()`, `is_no_support_zone()`, `is_support_interface_column()` and
 `is_support_geometry_modifier()`; `is_support_modifier()` still means only the
-support-demand enforcer and blocker. Volume 2.0 packages remain compatible, but
-a package that switches over volume types must accept values it does not know.
+support-demand enforcer and blocker. A package that switches over volume types
+must accept values it does not know.
 
 Extrusion property 4.0 removes `fan_speed_percent` from the Speed payload and
 adds a separate Fan request pair (`percent`, exclusive runtime `mode`). This

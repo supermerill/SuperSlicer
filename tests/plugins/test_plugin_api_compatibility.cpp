@@ -332,17 +332,16 @@ TEST_CASE("Clipper 2.2 rejects 1.x packages and accepts earlier 2.x minors", "[p
     }
 }
 
-TEST_CASE("Volume API 2.1 rejects 1.x packages and keeps 2.0 packages compatible", "[plugins][abi][volume]")
+TEST_CASE("Volume API requires the typed-call major", "[plugins][abi][volume]")
 {
-    // The host exposes slic3r_volume.h 2.1: the 2.0 slicing function plus the two support-geometry volume types.
     const std::vector<PluginApiRequirement> &host = host_plugin_api_contracts();
     const std::vector<PluginApiRequirement>::const_iterator volume = std::find_if(host.begin(), host.end(),
         [](const PluginApiRequirement &contract) { return contract.header == "slic3r_volume.h"; });
     REQUIRE(volume != host.end());
-    CHECK(volume->version.major == 2);
-    CHECK(volume->version.minor == 1);
+    CHECK(volume->version.major == 3);
+    CHECK(volume->version.minor == 0);
 
-    for (const char *version : {"1.0", "1.2", "1.65535"}) {
+    for (const char *version : {"1.0", "1.2", "1.65535", "2.0", "2.1", "2.2"}) {
         PluginPackageMetadata metadata;
         std::string error;
         parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
@@ -350,13 +349,13 @@ TEST_CASE("Volume API 2.1 rejects 1.x packages and keeps 2.0 packages compatible
         CHECK(metadata.compatibility.status == PluginApiCompatibilityStatus::Incompatible);
         CHECK(metadata.compatibility.message().find("slic3r_volume.h") != std::string::npos);
     }
-    // A 2.0 package and a package requiring the new types are accepted; a later minor is not.
-    for (const char *version : {"2.0", "2.1", "2.2"}) {
+    // Admit the published major and minor, not a future minor.
+    for (const char *version : {"3.0", "3.1"}) {
         PluginPackageMetadata current;
         std::string error;
         REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=1.0.0\n" +
             plugin_types_abi + "slic3r_volume.h=" + version + "\n", current, error));
-        CHECK(current.compatibility.compatible() == (std::string(version) != "2.2"));
+        CHECK(current.compatibility.compatible() == (std::string_view(version) == "3.0"));
     }
 }
 

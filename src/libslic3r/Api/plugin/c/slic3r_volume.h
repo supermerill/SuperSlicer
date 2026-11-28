@@ -5,14 +5,14 @@
 #ifndef slic3r_volume_h_
 #define slic3r_volume_h_
 
-#define SLIC3R_PLUGIN_API_VOLUME_MAJOR 2u
-#define SLIC3R_PLUGIN_API_VOLUME_MINOR 1u
+#define SLIC3R_PLUGIN_API_VOLUME_MAJOR 3u
+#define SLIC3R_PLUGIN_API_VOLUME_MINOR 0u
 
 #include <stdint.h>
 
 #include "slic3r_data_tree.h"
 #include "slic3r_geometry.h"
-#include "slic3r_plugin_run_context.h"
+#include "slic3r_plugin_call_context.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -280,18 +280,17 @@ cleared and replaced by the polygons generated at the matching Z; a NULL entry i
 ignored. Outputs are published only when the result is
 RAW_MESH_SLICE_STATUS_DONE.
 
-context may be NULL, and so may its is_cancelled callback: both mean "never
-cancelled". The host calls is_cancelled() during the work, from several threads
-at the same time: it must support concurrent calls and must never throw. The
-real granularity of the checks is coarse. The host checks:
+context is an optional borrowed plugin call. Keep it alive until the function
+returns. The host reads its stop state from native slicer workers as well as
+from the calling thread. The checks are coarse. The host checks:
   - before starting;
   - at face 0 and at every 65,536th face while building the segments;
   - once between building and joining the segments;
   - at layer 0 and at every 65,536th layer while joining the segments into loops;
   - once before publishing the result.
 A small mesh with few layers is therefore checked only a handful of times, and a
-cancellation that arrives after the last check is still detected before the result
-is published. Cancellation is also reported (also before starting, and also when
+cancellation that arrives after the last native check can still be detected before
+publication. Cancellation is also reported (before starting and when
 layer_count is 0) when the call runs inside a parallel group that was cancelled,
 for example one cancelled by a failing sibling job, even when context is NULL.
 
@@ -314,7 +313,7 @@ SLIC3R_HOST_API int32_t triangle_mesh_slice_to_polygons(const triangle_mesh_hand
                                                         const float *z_mm_by_layer,
                                                         polygon_collection_handle **slices_by_layer,
                                                         uint32_t layer_count,
-                                                        const plugin_run_context *context);
+                                                        const plugin_call_context *context);
 
 #ifdef __cplusplus
 } /* extern "C" */

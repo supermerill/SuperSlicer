@@ -7,8 +7,15 @@
 
    Each C function of the ABI is a thin wrapper (in the extern "C" block at the end) over a function of namespace
    Slic3r, which holds the logic and the native types. triangle_mesh_slice_to_polygons() is the one that does real work
-   at the boundary: it validates its arguments, polls the plugin context from the native slicer, and turns every
-   exception into a status, so that nothing is thrown through C frames. */#include <atomic>
+   at the boundary: it validates its arguments, polls the borrowed plugin call from the native slicer, and turns
+   exceptions into status codes instead of unwinding through C frames.
+
+       triangle_mesh_slice_to_polygons() [validate and borrow existing output collections]
+           |-- plugin_call_is_cancelled() [read the call before slicing, during native work and before publication]
+           |-- slice_mesh() [join native workers before returning the raw loops]
+           `-- clear_slice_outputs() [empty caller-owned collections on error or stop]
+*/
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -34,13 +41,15 @@
 namespace Slic3r {
 
 // Forward declarations of the slicing entry point and its helpers, in call order.
-// Slices the mesh into raw loops; returns a raw_mesh_slice_status and never throws.
+// Validate borrowed inputs, slice with joined workers and publish only on success.
+// An optional call and the enclosing TBB group can stop the slice, even when there are no Z values.
+// Return a status without throwing. On failure, empty the outputs without releasing them.
 int32_t triangle_mesh_slice_to_polygons(const triangle_mesh_handle *mesh,
                                         const c_mesh_slicing_params *params,
                                         const float *z_mm_by_layer,
                                         polygon_collection_handle **slices_by_layer,
                                         uint32_t layer_count,
-                                        const plugin_run_context *context);
+                                        const plugin_call_context *context);
 
 namespace {
 // True if the arguments are valid (see slic3r_volume.h): finite Z in non-decreasing order, finite params and transform.
@@ -49,8 +58,6 @@ bool slice_arguments_are_valid(const triangle_mesh_handle *mesh,
                                const float *z_mm_by_layer,
                                polygon_collection_handle **slices_by_layer,
                                uint32_t layer_count);
-// True if the plugin context asks to stop. A NULL context or callback means "never cancelled".
-bool context_is_cancelled(const plugin_run_context *context);
 // Empties every non-NULL output collection (they stay owned by the caller's storage).
 void clear_slice_outputs(polygon_collection_handle **slices_by_layer, uint32_t layer_count);
 } // namespace
@@ -511,11 +518,6 @@ namespace {
 // Thrown by the native slicer callback to unwind a cancelled slice; never leaves triangle_mesh_slice_to_polygons().
 struct MeshSliceCancelled {};
 
-bool context_is_cancelled(const plugin_run_context *context)
-{
-    return context != nullptr && context->is_cancelled != nullptr && context->is_cancelled(context->host_context) != 0;
-}
-
 void clear_slice_outputs(polygon_collection_handle **slices_by_layer, uint32_t layer_count)
 {
     if (slices_by_layer == nullptr)
@@ -550,35 +552,29 @@ bool slice_arguments_are_valid(const triangle_mesh_handle *mesh,
 
 } // namespace
 
-// Slice with the native slicer (see slic3r_volume.h for the contract).
-// 1. Invalid arguments give -1; every non-NULL output collection is cleared (emptied, never freed) on -1, 0 and -2.
-// 2. The context and the enclosing TBB task group are checked before any work, also when layer_count is 0.
-// 3. The native callback runs on several TBB threads: it raises a flag and throws a private sentinel, which TBB
-//    carries back to this thread. A cancellation that the callback did not see (late request, or a cancelled
-//    enclosing task group that made TBB skip the work) is detected after the call, before publishing.
-// 4. The sentinel becomes 0 and any other exception becomes -2, so nothing crosses the C boundary.
 int32_t triangle_mesh_slice_to_polygons(const triangle_mesh_handle *mesh,
                                         const c_mesh_slicing_params *params,
                                         const float *z_mm_by_layer,
                                         polygon_collection_handle **slices_by_layer,
                                         uint32_t layer_count,
-                                        const plugin_run_context *context)
+                                        const plugin_call_context *context)
 {
     if (!slice_arguments_are_valid(mesh, params, z_mm_by_layer, slices_by_layer, layer_count)) {
         clear_slice_outputs(slices_by_layer, layer_count);
         return RAW_MESH_SLICE_STATUS_INVALID_ARGUMENT;
     }
     try {
-        if (context_is_cancelled(context) || tbb::is_current_task_group_canceling()) {
+        if (plugin_call_is_cancelled(context) || tbb::is_current_task_group_canceling()) {
             clear_slice_outputs(slices_by_layer, layer_count);
             return RAW_MESH_SLICE_STATUS_CANCELLED;
         }
         if (layer_count == 0)
             return RAW_MESH_SLICE_STATUS_DONE;
 
+        // Workers unwinding a stop share the stop flag so no partial loops can be published.
         std::atomic<bool> cancelled_flag{false};
         const std::function<void()> throw_on_cancel = [&cancelled_flag, context] {
-            if (cancelled_flag.load() || context_is_cancelled(context)) {
+            if (cancelled_flag.load() || plugin_call_is_cancelled(context)) {
                 cancelled_flag.store(true);
                 throw MeshSliceCancelled();
             }
@@ -591,7 +587,7 @@ int32_t triangle_mesh_slice_to_polygons(const triangle_mesh_handle *mesh,
             its_flip_triangles(its);
         std::vector<Polygons> sliced = slice_mesh(its, zs, native_params, throw_on_cancel);
 
-        if (cancelled_flag.load() || context_is_cancelled(context) || tbb::is_current_task_group_canceling()) {
+        if (cancelled_flag.load() || plugin_call_is_cancelled(context) || tbb::is_current_task_group_canceling()) {
             clear_slice_outputs(slices_by_layer, layer_count);
             return RAW_MESH_SLICE_STATUS_CANCELLED;
         }
@@ -779,7 +775,7 @@ int32_t triangle_mesh_slice_to_polygons(const triangle_mesh_handle *mesh,
                                         const float *z_mm_by_layer,
                                         polygon_collection_handle **slices_by_layer,
                                         uint32_t layer_count,
-                                        const plugin_run_context *context)
+                                        const plugin_call_context *context)
 {
     return Slic3r::triangle_mesh_slice_to_polygons(mesh, params, z_mm_by_layer, slices_by_layer, layer_count, context);
 }

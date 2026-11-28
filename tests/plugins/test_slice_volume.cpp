@@ -68,6 +68,7 @@
 #include <tbb/task_group.h>
 
 #include "plugin_test_helpers.hpp"
+#include "support_tree_test_helpers.hpp"
 #include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
@@ -693,7 +694,8 @@ std::vector<float> helper_slice_zs(const TriangleMesh &mesh, const c_mesh_slicin
 }
 
 // The old host path: native slice_mesh_ex() on the mesh (triangles flipped for a negative determinant), then the host ensure_valid().
-std::vector<ExPolygons> native_slices(const TriangleMesh &mesh, const c_mesh_slicing_params &params, const std::vector<float> &zs)
+std::vector<ExPolygons> native_slices(const TriangleMesh &mesh, const c_mesh_slicing_params &params,
+                                     const std::vector<float> &zs, const std::function<void()> &poll = [] {})
 {
     MeshSlicingParamsEx native;
     native.mode = MeshSlicingParams::SlicingMode(int(params.mode));
@@ -709,7 +711,7 @@ std::vector<ExPolygons> native_slices(const TriangleMesh &mesh, const c_mesh_sli
     indexed_triangle_set its = mesh.its;
     if (native.trafo.rotation().determinant() < 0.)
         its_flip_triangles(its);
-    std::vector<ExPolygons> sliced = slice_mesh_ex(its, zs, native);
+    std::vector<ExPolygons> sliced = slice_mesh_ex(its, zs, native, poll);
     for (ExPolygons &layer : sliced)
         ensure_valid(layer, scale_i(native.resolution));
     return sliced;
@@ -749,37 +751,28 @@ std::string compare_helper_slices(const std::vector<ExPolygons> &native,
     return {};
 }
 
-// A cancellation probe: counts the calls of is_cancelled and answers by the call number.
+// Count native cancellation checks and throw on the selected check.
 struct CancelProbe {
     std::atomic<int> calls{0};
-    int cancel_after = -1; // is_cancelled is true from the call after this number (-1: never)
-    int throw_after = -1;  // is_cancelled throws from the call after this number (-1: never)
+    int cancel_after = -1; // Stop after permitting this many checks (-1: never).
+    int throw_after = -1;  // Fail after permitting this many checks (-1: never).
+
+    // Unwind the native slicer with the chosen stop or error; safe to call from its workers.
+    void poll()
+    {
+        const int call = ++calls;
+        if (throw_after >= 0 && call > throw_after)
+            throw std::runtime_error("probe");
+        if (cancel_after >= 0 && call > cancel_after)
+            throw slic3r_api::PluginCancelled();
+    }
 };
-
-int probe_is_cancelled(plugin_host_context *host)
-{
-    CancelProbe &probe = *reinterpret_cast<CancelProbe *>(host);
-    const int call = ++probe.calls;
-    if (probe.throw_after >= 0 && call > probe.throw_after)
-        throw std::runtime_error("probe");
-    return probe.cancel_after >= 0 && call > probe.cancel_after ? 1 : 0;
-}
-
-plugin_run_context probe_context(CancelProbe &probe)
-{
-    plugin_run_context context = {};
-    context.host_context = reinterpret_cast<plugin_host_context *>(&probe);
-    context.is_cancelled = &probe_is_cancelled;
-    return context;
-}
 
 // The cube-like mesh and parameters of the cancellation cases.
 constexpr size_t cancel_layer_count = 12;
 
-// is_cancelled calls of triangle_mesh_slice_to_polygons() on a small mesh: the check before the work, the one of
-// slice_make_lines (face 0), the one between the lines and the loops, the one of make_loops (layer 0), and the one before
-// publishing.
-constexpr int raw_slice_checks = 5;
+// Native raw slicing checks face 0, the transition from lines to loops, and layer 0.
+constexpr int raw_slice_checks = 3;
 
 void check_helper_slicing(const char *name, bool mirror)
 {
@@ -882,42 +875,16 @@ TEST_CASE("slice_to_expolygons helper stops on cancellation", "[plugins][slice-v
     storage_handle *handle = reinterpret_cast<storage_handle *>(&storage);
     // A cancelled call must leave nothing behind in the storage of the caller.
     const size_t objects_before = storage.size();
+    const Test::SupportTree::SupportTestExecution execution;
 
-    SECTION("a context that never cancels gives the slices") {
-        CancelProbe probe;
-        const plugin_run_context context = probe_context(probe);
-        const std::vector<slic3r_api::StoredExPolygonCollection> out = view.slice_to_expolygons(handle, params, zs, &context);
+    SECTION("an active call gives the slices") {
+        const std::vector<slic3r_api::StoredExPolygonCollection> out = view.slice_to_expolygons(handle, params, zs, execution.call());
         CHECK(out.size() == zs.size());
-        // The checks of the raw slicing, one per layer, one at the end.
-        CHECK(probe.calls.load() == raw_slice_checks + int(zs.size()) + 1);
     }
-    SECTION("a context cancelled before the call") {
-        CancelProbe probe;
-        probe.cancel_after = 0;
-        const plugin_run_context context = probe_context(probe);
-        CHECK_THROWS_AS(view.slice_to_expolygons(handle, params, zs, &context), slic3r_api::PluginCancelled);
-        CHECK(storage.size() == objects_before);
-    }
-    SECTION("a context cancelled while the layers are finished") {
-        CancelProbe probe;
-        probe.cancel_after = raw_slice_checks + int(zs.size()) / 2;
-        const plugin_run_context context = probe_context(probe);
-        CHECK_THROWS_AS(view.slice_to_expolygons(handle, params, zs, &context), slic3r_api::PluginCancelled);
-        CHECK(storage.size() == objects_before);
-    }
-    SECTION("a context cancelled after the last layer") {
-        CancelProbe probe;
-        probe.cancel_after = raw_slice_checks + int(zs.size());
-        const plugin_run_context context = probe_context(probe);
-        CHECK_THROWS_AS(view.slice_to_expolygons(handle, params, zs, &context), slic3r_api::PluginCancelled);
-        CHECK(storage.size() == objects_before);
-    }
-    SECTION("an exception of the first layer job is rethrown after the loop, not through the host frames") {
-        CancelProbe probe;
-        probe.throw_after = raw_slice_checks;
-        const plugin_run_context context = probe_context(probe);
-        // The exception of the probe itself, not the message of the host for an internal error.
-        CHECK_THROWS_WITH(view.slice_to_expolygons(handle, params, zs, &context), "probe");
+    SECTION("a call stopped before slicing frees all raw and finished collections") {
+        Test::SupportTree::SupportTestExecution stopped;
+        stopped.stop();
+        CHECK_THROWS_AS(view.slice_to_expolygons(handle, params, zs, stopped.call()), slic3r_api::PluginCancelled);
         CHECK(storage.size() == objects_before);
     }
     SECTION("a call inside a parallel group that is already cancelled") {
@@ -933,6 +900,33 @@ TEST_CASE("slice_to_expolygons helper stops on cancellation", "[plugins][slice-v
         }, group);
         CHECK(cancelled);
         CHECK(storage.size() == objects_before);
+    }
+}
+
+TEST_CASE("Native mesh finishing checks every layer and propagates its callback failure",
+          "[plugins][slice-volume][slicing-helper][cancel]")
+{
+    const TriangleMesh mesh = slicing_dump_mesh("extruder_idler");
+    const c_mesh_slicing_params params = helper_slicing_params(helper_param_cases()[1], false);
+    const std::vector<float> zs = helper_slice_zs(mesh, params, cancel_layer_count);
+    const tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
+    CancelProbe probe;
+    const auto poll = [&probe] { probe.poll(); };
+
+    SECTION("A live callback is consulted for each layer") {
+        CHECK(native_slices(mesh, params, zs, poll).size() == zs.size());
+        CHECK(probe.calls.load() == raw_slice_checks + int(zs.size()));
+    }
+    SECTION("A stop at the first, middle or final layer prevents the result from returning") {
+        const int layer = GENERATE(0, int(cancel_layer_count) / 2, int(cancel_layer_count) - 1);
+        probe.cancel_after = raw_slice_checks + layer;
+        CHECK_THROWS_AS(native_slices(mesh, params, zs, poll), slic3r_api::PluginCancelled);
+        CHECK(probe.calls.load() == probe.cancel_after + 1);
+    }
+    SECTION("The native slicer propagates the first layer's exception") {
+        probe.throw_after = raw_slice_checks;
+        CHECK_THROWS_WITH(native_slices(mesh, params, zs, poll), "probe");
+        CHECK(probe.calls.load() == probe.throw_after + 1);
     }
 }
 
@@ -962,7 +956,7 @@ struct RawSliceFixture {
 
     const triangle_mesh_handle *mesh_handle() const { return reinterpret_cast<const triangle_mesh_handle *>(&mesh); }
 
-    int32_t call(const plugin_run_context *context)
+    int32_t call(const plugin_call_context *context)
     {
         return triangle_mesh_slice_to_polygons(mesh_handle(), &params, zs.data(), handles.data(), uint32_t(zs.size()), context);
     }
@@ -984,84 +978,70 @@ struct RawSliceFixture {
 
 } // namespace
 
-TEST_CASE("triangle_mesh_slice_to_polygons reports done, cancelled and internal error",
+TEST_CASE("triangle_mesh_slice_to_polygons reports done and clears outputs on cancellation",
           "[plugins][slice-volume][slicing-helper][cancel]")
 {
     RawSliceFixture fixture;
     const size_t objects_before = fixture.storage.size();
+    const Test::SupportTree::SupportTestExecution live;
+    const tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
 
-    SECTION("a context that never cancels, a NULL context and a NULL callback give the slices") {
-        CancelProbe probe;
-        const plugin_run_context context = probe_context(probe);
-        CHECK(fixture.call(&context) == RAW_MESH_SLICE_STATUS_DONE);
-        CHECK(probe.calls.load() == raw_slice_checks);
+    SECTION("an active call or no call gives the slices") {
+        CHECK(fixture.call(live.call().context()) == RAW_MESH_SLICE_STATUS_DONE);
         CHECK_FALSE(fixture.all_empty());
+        std::vector<Polygons> expected;
+        for (const slic3r_api::StoredPolygonCollection &layer : fixture.out)
+            expected.push_back(*reinterpret_cast<const Polygons *>(layer.handle()));
         CHECK(fixture.call(nullptr) == RAW_MESH_SLICE_STATUS_DONE);
-        const plugin_run_context no_callback = {};
-        CHECK(fixture.call(&no_callback) == RAW_MESH_SLICE_STATUS_DONE);
-        CHECK_FALSE(fixture.all_empty());
+        for (size_t i = 0; i < fixture.out.size(); ++i)
+            CHECK(*reinterpret_cast<const Polygons *>(fixture.out[i].handle()) == expected[i]);
     }
-    SECTION("a context cancelled before the call is checked before any work") {
+    SECTION("a call stopped before slicing clears all layers") {
         fixture.fill();
-        CancelProbe probe;
-        probe.cancel_after = 0;
-        const plugin_run_context context = probe_context(probe);
-        CHECK(fixture.call(&context) == RAW_MESH_SLICE_STATUS_CANCELLED);
-        CHECK(probe.calls.load() == 1);
+        Test::SupportTree::SupportTestExecution stopped;
+        stopped.stop();
+        CHECK(fixture.call(stopped.call().context()) == RAW_MESH_SLICE_STATUS_CANCELLED);
         CHECK(fixture.all_empty());
     }
-    SECTION("a context cancelled by the first check of the slicer") {
-        fixture.fill();
-        CancelProbe probe;
-        probe.cancel_after = 1;
-        const plugin_run_context context = probe_context(probe);
-        CHECK(fixture.call(&context) == RAW_MESH_SLICE_STATUS_CANCELLED);
-        // The sentinel stops the work: no check after the one that answered yes.
-        CHECK(probe.calls.load() == probe.cancel_after + 1);
-        CHECK(fixture.all_empty());
-    }
-    SECTION("a context cancelled between the lines and the loops, then at the first loop") {
-        for (const int cancel_after : {2, 3}) {
-            fixture.fill();
-            CancelProbe probe;
-            probe.cancel_after = cancel_after;
-            const plugin_run_context context = probe_context(probe);
-            CHECK(fixture.call(&context) == RAW_MESH_SLICE_STATUS_CANCELLED);
-            CHECK(probe.calls.load() == cancel_after + 1);
-            CHECK(fixture.all_empty());
-        }
-    }
-    SECTION("a cancellation after the last check of the slicer is seen before publishing") {
-        fixture.fill();
-        CancelProbe probe;
-        probe.cancel_after = raw_slice_checks - 1;
-        const plugin_run_context context = probe_context(probe);
-        CHECK(fixture.call(&context) == RAW_MESH_SLICE_STATUS_CANCELLED);
-        // The slicer finished normally: only the check before publishing saw the request.
-        CHECK(probe.calls.load() == raw_slice_checks);
-        CHECK(fixture.all_empty());
-    }
-    SECTION("a call inside a parallel group that is already cancelled gives cancelled, also without a context") {
+    SECTION("a cancelled group clears the layers without stopping an active call") {
+        const bool with_call = GENERATE(false, true);
         fixture.fill();
         tbb::task_group_context group;
         std::atomic<int32_t> status{RAW_MESH_SLICE_STATUS_DONE};
         tbb::parallel_for(0, 1, [&](int) {
             group.cancel_group_execution();
-            status = fixture.call(nullptr);
+            status = fixture.call(with_call ? live.call().context() : nullptr);
         }, group);
         CHECK(status.load() == RAW_MESH_SLICE_STATUS_CANCELLED);
         CHECK(fixture.all_empty());
-    }
-    SECTION("an exception of the callback becomes an internal error") {
-        fixture.fill();
-        CancelProbe probe;
-        probe.throw_after = 1;
-        const plugin_run_context context = probe_context(probe);
-        CHECK(fixture.call(&context) == RAW_MESH_SLICE_STATUS_INTERNAL_ERROR);
-        CHECK(probe.calls.load() == probe.throw_after + 1);
-        CHECK(fixture.all_empty());
+        CHECK_FALSE(live.call().cancelled());
     }
     CHECK(fixture.storage.size() == objects_before);
+}
+
+TEST_CASE("Native raw mesh slicing stops at each numbered check and propagates callback errors",
+          "[plugins][slice-volume][slicing-helper][cancel]")
+{
+    RawSliceFixture fixture;
+    const MeshSlicingParams params;
+    const tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
+    CancelProbe probe;
+    const auto run = [&] { return slice_mesh(fixture.mesh.its, fixture.zs, params, [&probe] { probe.poll(); }); };
+
+    SECTION("An active callback is consulted through the last native check") {
+        CHECK_FALSE(run().empty());
+        CHECK(probe.calls.load() == raw_slice_checks);
+    }
+    SECTION("A stop prevents returning any result at each boundary, including the last check") {
+        probe.cancel_after = GENERATE(0, 1, raw_slice_checks - 1);
+        CHECK_THROWS_AS(run(), slic3r_api::PluginCancelled);
+        CHECK(probe.calls.load() == probe.cancel_after + 1);
+    }
+    SECTION("A callback error during native slicing unwinds without returning a result") {
+        probe.throw_after = 0;
+        CHECK_THROWS_WITH(run(), "probe");
+        CHECK(probe.calls.load() == probe.throw_after + 1);
+    }
 }
 
 // A closed double-sided wall of zero thickness: its slice is a loop of two coincident segments, a loop without area.
@@ -1197,30 +1177,35 @@ TEST_CASE("triangle_mesh_slice_to_polygons rejects invalid arguments and clears 
         }
     }
     SECTION("an invalid argument wins over a cancelled context") {
-        CancelProbe probe;
-        probe.cancel_after = 0;
-        const plugin_run_context context = probe_context(probe);
-        CHECK(triangle_mesh_slice_to_polygons(nullptr, &fixture.params, fixture.zs.data(), fixture.handles.data(), count, &context) ==
+        fixture.fill();
+        Test::SupportTree::SupportTestExecution stopped;
+        stopped.stop();
+        CHECK(triangle_mesh_slice_to_polygons(nullptr, &fixture.params, fixture.zs.data(), fixture.handles.data(), count,
+                                             stopped.call().context()) ==
               RAW_MESH_SLICE_STATUS_INVALID_ARGUMENT);
-        CHECK(probe.calls.load() == 0);
+        CHECK(fixture.all_empty());
     }
     SECTION("no layer is valid with NULL arrays, and a NULL entry of the outputs is ignored") {
         CHECK(triangle_mesh_slice_to_polygons(fixture.mesh_handle(), &fixture.params, nullptr, nullptr, 0, nullptr) ==
               RAW_MESH_SLICE_STATUS_DONE);
-        CancelProbe probe;
-        probe.cancel_after = 0;
-        const plugin_run_context context = probe_context(probe);
-        CHECK(triangle_mesh_slice_to_polygons(fixture.mesh_handle(), &fixture.params, nullptr, nullptr, 0, &context) ==
+        const Test::SupportTree::SupportTestExecution live;
+        Test::SupportTree::SupportTestExecution stopped;
+        stopped.stop();
+        CHECK(triangle_mesh_slice_to_polygons(fixture.mesh_handle(), &fixture.params, nullptr, nullptr, 0, live.call().context()) ==
+              RAW_MESH_SLICE_STATUS_DONE);
+        CHECK(triangle_mesh_slice_to_polygons(fixture.mesh_handle(), &fixture.params, nullptr, nullptr, 0, stopped.call().context()) ==
               RAW_MESH_SLICE_STATUS_CANCELLED);
 
         // A cancelled enclosing parallel group is reported even when there is nothing to slice.
-        tbb::task_group_context group;
-        std::atomic<int32_t> group_status{RAW_MESH_SLICE_STATUS_DONE};
-        tbb::parallel_for(0, 1, [&](int) {
-            group.cancel_group_execution();
-            group_status = triangle_mesh_slice_to_polygons(fixture.mesh_handle(), &fixture.params, nullptr, nullptr, 0, nullptr);
-        }, group);
-        CHECK(group_status.load() == RAW_MESH_SLICE_STATUS_CANCELLED);
+        for (const plugin_call_context *context : {static_cast<const plugin_call_context *>(nullptr), live.call().context()}) {
+            tbb::task_group_context group;
+            std::atomic<int32_t> group_status{RAW_MESH_SLICE_STATUS_DONE};
+            tbb::parallel_for(0, 1, [&](int) {
+                group.cancel_group_execution();
+                group_status = triangle_mesh_slice_to_polygons(fixture.mesh_handle(), &fixture.params, nullptr, nullptr, 0, context);
+            }, group);
+            CHECK(group_status.load() == RAW_MESH_SLICE_STATUS_CANCELLED);
+        }
 
         fixture.handles[1] = nullptr;
         CHECK(fixture.call(nullptr) == RAW_MESH_SLICE_STATUS_DONE);
@@ -1242,15 +1227,14 @@ TEST_CASE("The slice_to_polygons wrapper translates the status into exceptions",
     CHECK(view.slice_to_polygons(handle, fixture.params, fixture.zs, nullptr).size() == fixture.zs.size());
     CHECK(fixture.storage.size() == objects_before);
 
-    CancelProbe cancelled;
-    cancelled.cancel_after = 0;
-    const plugin_run_context cancelled_context = probe_context(cancelled);
-    CHECK_THROWS_AS(view.slice_to_polygons(handle, fixture.params, fixture.zs, &cancelled_context), slic3r_api::PluginCancelled);
+    Test::SupportTree::SupportTestExecution stopped;
+    stopped.stop();
+    CHECK_THROWS_AS(view.slice_to_polygons(handle, fixture.params, fixture.zs, stopped.call()), slic3r_api::PluginCancelled);
 
     // No layer: the cancellation is still reported, by the context and by the enclosing group.
     CHECK(view.slice_to_polygons(handle, fixture.params, {}, nullptr).empty());
-    CHECK_THROWS_AS(view.slice_to_polygons(handle, fixture.params, {}, &cancelled_context), slic3r_api::PluginCancelled);
-    CHECK_THROWS_AS(view.slice_to_expolygons(handle, fixture.params, {}, &cancelled_context), slic3r_api::PluginCancelled);
+    CHECK_THROWS_AS(view.slice_to_polygons(handle, fixture.params, {}, stopped.call()), slic3r_api::PluginCancelled);
+    CHECK_THROWS_AS(view.slice_to_expolygons(handle, fixture.params, {}, stopped.call()), slic3r_api::PluginCancelled);
     bool empty_group_cancelled = false;
     tbb::task_group_context empty_group;
     tbb::parallel_for(0, 1, [&](int) {
@@ -1262,11 +1246,6 @@ TEST_CASE("The slice_to_polygons wrapper translates the status into exceptions",
         }
     }, empty_group);
     CHECK(empty_group_cancelled);
-
-    CancelProbe failing;
-    failing.throw_after = 1;
-    const plugin_run_context failing_context = probe_context(failing);
-    CHECK_THROWS_AS(view.slice_to_polygons(handle, fixture.params, fixture.zs, &failing_context), std::runtime_error);
 
     c_mesh_slicing_params negative_radius = fixture.params;
     negative_radius.closing_radius = -0.1f;
@@ -1531,7 +1510,7 @@ const char *const python_status_script = R"PY(
 import slic3r_api
 import slic3r_api_generated as generated
 import slic3r_datatree_views as views
-from slic3r_run_context import PluginCancelled
+from slic3r_run_context import PluginCall, PluginCancelled
 
 api = slic3r_api._registered_apis[0]
 mesh = views.TriangleMesh(api, PARAMS["mesh"])
@@ -1541,9 +1520,11 @@ for index in range(0, 16, 5):
 zs = PARAMS["zs"]
 storage = PARAMS["storage"]
 slicers = (mesh.slice_to_polygons, mesh.slice_to_expolygons)
+call = PluginCall(api, PARAMS["context"])
+stopped = PluginCall(api, PARAMS["cancelled_context"])
 
 for slicer in slicers:
-    layers = slicer(storage, params.transform, zs, params, PARAMS["context"])
+    layers = slicer(storage, params.transform, zs, params, call)
     assert len(layers) == len(zs)
     assert any(layer.size() > 0 for layer in layers)
     for layer in layers:
@@ -1551,7 +1532,7 @@ for slicer in slicers:
 
 for slicer in slicers:
     try:
-        slicer(storage, params.transform, zs, params, PARAMS["cancelled_context"])
+        slicer(storage, params.transform, zs, params, stopped)
     except PluginCancelled:
         pass
     else:
@@ -1560,7 +1541,7 @@ for slicer in slicers:
 params.closing_radius = -1.0
 for slicer in slicers:
     try:
-        slicer(storage, params.transform, zs, params, PARAMS["context"])
+        slicer(storage, params.transform, zs, params, call)
     except ValueError:
         pass
     else:
@@ -1644,17 +1625,15 @@ TEST_CASE("The Python slicing maps the status of the real host to its exceptions
     const std::vector<float> zs = helper_slice_zs(mesh, params, 10);
     PluginStorage storage;
     storage_handle *handle = reinterpret_cast<storage_handle *>(&storage);
-    CancelProbe never;
-    const plugin_run_context context = probe_context(never);
-    CancelProbe always;
-    always.cancel_after = 0;
-    const plugin_run_context cancelled_context = probe_context(always);
+    const Test::SupportTree::SupportTestExecution live;
+    Test::SupportTree::SupportTestExecution stopped;
+    stopped.stop();
 
     std::ostringstream text;
     text.precision(17);
     text << "PARAMS = {\"mesh\": " << reinterpret_cast<uintptr_t>(&mesh) << ", \"storage\": " << reinterpret_cast<uintptr_t>(handle)
-         << ", \"context\": " << reinterpret_cast<uintptr_t>(&context)
-         << ", \"cancelled_context\": " << reinterpret_cast<uintptr_t>(&cancelled_context) << ", \"zs\": [";
+         << ", \"context\": " << reinterpret_cast<uintptr_t>(live.call().context())
+         << ", \"cancelled_context\": " << reinterpret_cast<uintptr_t>(stopped.call().context()) << ", \"zs\": [";
     for (size_t idx = 0; idx < zs.size(); ++idx)
         text << (idx ? ", " : "") << double(zs[idx]);
     text << "]}\n" << python_status_script;
@@ -1666,8 +1645,8 @@ TEST_CASE("The Python slicing maps the status of the real host to its exceptions
     CHECK(run_python_script(python, script));
     // The Python run freed what it allocated, also on its failing calls.
     CHECK(storage.size() == objects_before);
-    CHECK(never.calls.load() > 0);
-    CHECK(always.calls.load() > 0);
+    CHECK_FALSE(live.call().cancelled());
+    CHECK(stopped.call().cancelled());
 }
 TEST_CASE("The Python remove_collinear gives the points of the native Polygon::remove_collinear",
           "[plugins][slice-volume][remove-collinear][python-real-host]")

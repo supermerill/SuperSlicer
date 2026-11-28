@@ -603,7 +603,7 @@ int test_plugin_api_headers_c(void)
         const float *, uint32_t) = clipper_variable_offset_inner_ex;
     polygon_collection_handle *(*expand_fn)(storage_handle *, const polygon_collection_handle *, double) = clipper_expand;
     int32_t (*slice_fn)(const triangle_mesh_handle *, const c_mesh_slicing_params *, const float *,
-                        polygon_collection_handle **, uint32_t, const plugin_run_context *) =
+                        polygon_collection_handle **, uint32_t, const plugin_call_context *) =
         triangle_mesh_slice_to_polygons;
     int32_t slice_statuses[4] = {RAW_MESH_SLICE_STATUS_DONE, RAW_MESH_SLICE_STATUS_CANCELLED,
                                  RAW_MESH_SLICE_STATUS_INVALID_ARGUMENT, RAW_MESH_SLICE_STATUS_INTERNAL_ERROR};

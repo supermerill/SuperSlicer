@@ -146,7 +146,7 @@ from slic3r_surface_views import (
     srf_type,
 )
 from slic3r_abi import abi_requires_headers
-from slic3r_run_context import PluginCancelled, _context_view, throw_if_cancelled
+from slic3r_run_context import PluginCall, PluginCancelled
 from slic3r_property_data_views import ConstPropertyRef, PropertyRef, _plugin_property_data_functions
 from slic3r_property_key import PluginPropertyKey
 
@@ -1288,29 +1288,30 @@ def _slice_mesh_to_expolygons(
     storage_address: int,
     params: CMeshSlicingParams,
     z_values: list[float],
-    context,
+    context: PluginCall | None,
 ) -> list[StoredExPolygonCollection]:
     """
     Slice a mesh to one ExPolygonCollection per Z with the result of the native object slicing.
-    The host gives the raw loops, cancellable through the run context (``PositiveLargestContour``
+    The host gives the raw loops, cancellable through the plugin call (``PositiveLargestContour``
     replaced by ``Positive``, as the native slicer does) and the rest of the post-processing runs
     here, layer by layer, through the API. The context is checked before each layer and after the
     last one.
     """
-    view = _context_view(context)
     raw_params = CMeshSlicingParams.from_buffer_copy(params)
     if raw_params.mode == RAW_MESH_SLICING_MODE_POSITIVE_LARGEST_CONTOUR:
         raw_params.mode = RAW_MESH_SLICING_MODE_POSITIVE
     if raw_params.mode_below == RAW_MESH_SLICING_MODE_POSITIVE_LARGEST_CONTOUR:
         raw_params.mode_below = RAW_MESH_SLICING_MODE_POSITIVE
-    raw = mesh.slice_to_polygons(storage_address, params.transform, z_values, raw_params, view)
+    raw = mesh.slice_to_polygons(storage_address, params.transform, z_values, raw_params, context)
     out: list[StoredExPolygonCollection] = []
     try:
         for layer, rings in enumerate(raw):
-            throw_if_cancelled(view)
+            if context is not None:
+                context.throw_if_cancelled()
             out.append(_finish_sliced_layer(mesh.api, storage_address, params, layer, rings))
             rings.free_from_storage()
-        throw_if_cancelled(view)
+        if context is not None:
+            context.throw_if_cancelled()
     except BaseException:
         for collection in (*raw, *out):
             collection.free_from_storage()
@@ -1368,7 +1369,7 @@ class TriangleMesh(DataTreeView):
         transform: CMatrix4d,
         z_mm_by_layer: Iterable[float],
         params: CMeshSlicingParams | None = None,
-        context=None,
+        context: PluginCall | None = None,
     ) -> list[StoredPolygonCollection]:
         """
         Slice this mesh into one flat PolygonCollection per requested Z.
@@ -1388,9 +1389,7 @@ class TriangleMesh(DataTreeView):
         when that collection is freed or modified. The method reads the mesh
         only and never changes host model data.
 
-        ``context`` is the run context of the running step: the address of its
-        ``PluginRunContext``, a ``PluginRunContextView`` or a ``PluginRunContext``
-        structure, or ``None``. The host polls its cancellation callback during
+        ``context`` is the borrowed ``PluginCall`` or ``None``. The host polls its stop state during
         the slicing, at a coarse granularity and also when there is no layer: a
         cancelled context raises ``PluginCancelled``, an invalid argument (for example a negative
         ``closing_radius`` or a non-finite transform) raises ``ValueError`` and an
@@ -1403,8 +1402,9 @@ class TriangleMesh(DataTreeView):
             params = CMeshSlicingParams()
             params.transform = transform
         params_pointer = ctypes.byref(params)
-        view = _context_view(context)
-        context_pointer = None if view is None else ctypes.byref(view.common)
+        if context is not None and not isinstance(context, PluginCall):
+            raise TypeError("mesh slicing context must be a PluginCall or None")
+        context_pointer = None if context is None else context.c_handle()
         z_array = (ctypes.c_float * len(z_values))(*z_values)
 
         output: list[StoredPolygonCollection] = []
@@ -1439,7 +1439,7 @@ class TriangleMesh(DataTreeView):
         transform: CMatrix4d,
         z_mm_by_layer: Iterable[float],
         params: CMeshSlicingParams | None = None,
-        context=None,
+        context: PluginCall | None = None,
     ) -> list[StoredExPolygonCollection]:
         """
         Slice this mesh into topology-aware ExPolygonCollections.
@@ -2401,7 +2401,7 @@ def _auxiliary_slice_volume_mask(
         return empty
 
     params = _auxiliary_mask_slicing_params(print_view, obj)
-    # No run context here: the helper slices one Z of one volume, so it has nothing worth cancelling.
+    # This helper slices one Z without borrowing a plugin call.
     slices = volume.mesh().slice_to_expolygons(
         storage_address,
         params.transform,

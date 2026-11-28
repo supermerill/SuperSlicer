@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstddef>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
@@ -19,25 +20,11 @@
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/PolygonOps.hpp"
 
 namespace slic3r_api {
 
 namespace detail {
-
-// Borrow call until the synchronous triangle_mesh_slice_to_polygons() returns.
-// Only pass the adapter to that entry point. The native slicer passes the opaque
-// pointer back to the adapter's callback without dereferencing it, so native workers can poll call.
-inline plugin_run_context mesh_slice_cancellation(PluginCall &call) noexcept
-{
-    plugin_run_context context{};
-    context.host_context = reinterpret_cast<plugin_host_context *>(&call);
-    context.is_cancelled = [](plugin_host_context *opaque) noexcept -> int {
-        return reinterpret_cast<const PluginCall *>(opaque)->cancelled() ? 1 : 0;
-    };
-    return context;
-}
 
 // Settings of the post-processing of the raw slices (see TriangleMesh::slice_to_expolygons), converted once:
 // the distances are scaled units truncated like the native scale_i(), and every branch tests these integers.
@@ -57,7 +44,7 @@ struct SliceFinishJobs {
     SliceFinishSettings settings;
     std::vector<StoredPolygonCollection> *rings = nullptr;
     std::vector<StoredExPolygonCollection> *out = nullptr;
-    const plugin_run_context *context = nullptr;
+    CancellationToken stop;
     std::atomic<uint32_t> finished{0};
     std::atomic<bool> failed{false};
     std::mutex error_mutex;
@@ -140,8 +127,9 @@ inline void slice_finish_job(uint32_t layer, storage_handle *scratch, void *user
 {
     SliceFinishJobs &jobs = *static_cast<SliceFinishJobs *>(user_data);
     try {
-        if (jobs.failed.load() || is_cancelled(jobs.context))
+        if (jobs.failed.load())
             return;
+        jobs.stop.throw_if_cancelled();
         finish_slice_layer(jobs.settings, (*jobs.rings)[layer], (*jobs.out)[layer], layer, scratch);
         jobs.finished.fetch_add(1);
     } catch (...) {
@@ -189,13 +177,14 @@ std::vector<StoredExPolygonCollection> finish_mesh_slices(storage_handle *storag
         jobs.settings = settings;
         jobs.rings = &rings;
         jobs.out = &out;
-        jobs.context = context;
+        if constexpr (std::is_same_v<Context, CancellationToken>)
+            jobs.stop = context;
         slic3r_parallel_for_storage(0, count, &jobs, &slice_finish_job);
 
         // A layer omitted by cancellation leaves the count short.
         if (jobs.error)
             std::rethrow_exception(jobs.error);
-        if (jobs.finished.load() != count || is_cancelled(context))
+        if (jobs.finished.load() != count)
             throw PluginCancelled();
     }
     return out;
@@ -219,11 +208,10 @@ Typical use:
         TriangleMesh mesh = volume.mesh();
         ...
     }
-In a pipeline, pass its PluginCall to slice_to_polygons() for raw loops or
-slice_to_expolygons() for finished contours and holes. Both poll the call
-during native slicing. slice_to_expolygons() then finishes each layer in a
-joined worker with callback-local scratch storage. Legacy callers pass their
-plugin_run_context.
+    In a pipeline, pass its PluginCall to slice_to_polygons() for raw loops or
+    slice_to_expolygons() for finished contours and holes. Both poll the call
+    during native slicing; the second finishes each layer with a joined worker
+    and its own scratch storage. Outside a plugin execution pass nullptr.
 */
 
 class TriangleMesh : public ConstDataTreeHandleView<triangle_mesh_handle>
@@ -246,16 +234,15 @@ public:
     }
 
     // Slice the same raw loops and poll the supplied pipeline execution.
-    // Ownership and argument errors match the legacy overload. An interrupted
+    // Ownership and argument errors match the raw-handle overload. An interrupted
     // task group raises std::runtime_error unless the call itself has stopped.
     std::vector<StoredPolygonCollection> slice_to_polygons(storage_handle *storage,
                                                            const c_mesh_slicing_params &params,
                                                            const std::vector<float> &slice_zs,
                                                            PluginCall call) const
     {
-        const plugin_run_context cancellation = detail::mesh_slice_cancellation(call);
         try {
-            return slice_to_polygons(storage, params, slice_zs, &cancellation);
+            return slice_to_polygons(storage, params, slice_zs, call.context());
         } catch (const PluginCancelled &) {
             if (!call.cancelled())
                 throw std::runtime_error("Mesh slicing was interrupted by an enclosing task group.");
@@ -290,7 +277,7 @@ public:
     std::vector<StoredPolygonCollection> slice_to_polygons(storage_handle *storage,
                                                            const c_mesh_slicing_params &params,
                                                            const std::vector<float> &slice_zs,
-                                                           const plugin_run_context *context) const
+                                                           const plugin_call_context *context) const
     {
         std::vector<StoredPolygonCollection> out;
         out.reserve(slice_zs.size());
@@ -333,15 +320,15 @@ public:
     closing_radius, extra_offset, model_resolution and resolution are millimeters, truncated to scaled units like
     scale_i(). transform must be set, as for slice_to_polygons(). The result is one collection per Z, in the
     storage, which must outlive it.
-    A cancelled context, or a cancellation of the surrounding parallel group, throws PluginCancelled and returns
-    nothing; an error of a layer is rethrown. context may be null (never cancelled).
+    With no plugin call, cancellation by the surrounding parallel group throws PluginCancelled and returns
+    nothing. An error of a layer is rethrown.
     */
     std::vector<StoredExPolygonCollection> slice_to_expolygons(storage_handle *storage,
                                                                const c_mesh_slicing_params &params,
                                                                const std::vector<float> &slice_zs,
-                                                                const plugin_run_context *context) const
+                                                               std::nullptr_t) const
     {
-        return slice_to_expolygons_impl(storage, params, slice_zs, context);
+        return slice_to_expolygons_impl(storage, params, slice_zs, nullptr);
     }
 
     // Slice and finish the same contours and holes using the pipeline call.
