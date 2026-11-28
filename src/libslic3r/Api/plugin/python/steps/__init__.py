@@ -26,11 +26,7 @@ from .gcode_thumbnail_data import (
     GCodeThumbnailRequest,
 )
 from .execution import (
-    ExtrusionEditContext,
-    ExtrusionSimplificationContext,
     GCodeContext,
-    LayerExtrusionEditContext,
-    LayerStitchingContext,
     FinalizeSlicingContext,
     PrePerimeterObject,
     SupportBatch,
@@ -55,11 +51,7 @@ __all__ = [
     "GCodeThumbnailImage",
     "GCodeThumbnailRendererView",
     "GCodeThumbnailRequest",
-    "ExtrusionEditContext",
-    "ExtrusionSimplificationContext",
     "GCodeContext",
-    "LayerExtrusionEditContext",
-    "LayerStitchingContext",
     "FinalizeSlicingContext",
     "PrePerimeterObject",
     "SupportBatch",

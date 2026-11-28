@@ -37,6 +37,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Api/internal/LayerIslandAccess.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_extrusion_edit.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_skirt_brim.h"
 #include "libslic3r/Api/plugin/cpp/PluginPropertyKey.hpp"
@@ -56,11 +57,12 @@ Representative direct calls (branches are not a timeline):
 namespace {
 
 // This provider declares a bookkeeping reader without defining or changing its catalogue entry.
-class BookkeepingReader final : public slic3r_api::PluginBase
+class BookkeepingReader final
+    : public slic3r_api::PluginPipeline<run_ctx_extrusion_edition, slic3r_api::EmptySession>
 {
 public:
     // Bind this process-lifetime provider to the borrowed orchestrator.
-    explicit BookkeepingReader(orchestrator_handle *host) : PluginBase(host) {}
+    explicit BookkeepingReader(orchestrator_handle *host) : PluginPipeline(host) {}
 private:
     // Supply a stable registration identity without allocating storage.
     const char *id_impl() const noexcept override { return "test.bookkeeping.reader"; }
@@ -72,8 +74,11 @@ private:
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Use the default execution priority.
     int32_t priority_impl() const noexcept override { return 0; }
-    // Leave Print state unchanged; the declaration alone determines invalidation.
-    void run_impl(const plugin_run_context *) const override {}
+    // Skip execution; the declaration alone determines invalidation.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        run_ctx_extrusion_edition &) const override { return nullptr; }
+    // The skipped setup does not call run or change Print state.
+    void pipeline_run(slic3r_api::PluginCall, run_ctx_extrusion_edition &, slic3r_api::EmptySession &) const override {}
     // Fill the caller's optional single slot with borrowed key metadata; count queries return one and cannot fail.
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override
     {
@@ -137,7 +142,8 @@ public:
 private:
     const char *id_impl() const noexcept override { return "test.lifecycle.clear"; }
     const char *name_impl() const noexcept override { return "Lifecycle clear"; }
-    slicing_step_t step_impl() const noexcept override { return STEP_EXTRUSION_EDIT; }
+    // Register at a step that still admits legacy cleanup; tests pass the boundary to setup.
+    slicing_step_t step_impl() const noexcept override { return STEP_GCODE; }
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     int32_t priority_impl() const noexcept override { return 0; }
     bool clear_enabled_impl() const noexcept override { return true; }

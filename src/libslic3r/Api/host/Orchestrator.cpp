@@ -2661,6 +2661,8 @@ raw_plugin_execution_status Orchestrator::execute_plugin(
         plugin.get_step() == STEP_SUPPORT_TOOLPATH ||
         plugin.get_step() == STEP_PRE_PERIMETER || plugin.get_step() == STEP_POST_PERIMETER ||
         plugin.get_step() == STEP_ORDERING || plugin.get_step() == STEP_SKIRT_BRIM ||
+        plugin.get_step() == STEP_EXTRUSION_EDIT || plugin.get_step() == STEP_LAYER_EXTRUSION_EDIT ||
+        plugin.get_step() == STEP_EXTRUSION_SIMPLIFICATION || plugin.get_step() == STEP_LAYER_STICHING ||
         plugin.get_step() == STEP_PRE_INFILL || plugin.get_step() == STEP_INFILL_GROUP ||
         plugin.get_step() == STEP_SUPPORT_SPOT ||
         (run_count != 0 && payloads == nullptr) ||

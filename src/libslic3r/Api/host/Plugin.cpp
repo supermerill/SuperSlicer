@@ -22,6 +22,8 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_skirt_brim.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_extrusion_edit.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_layer_extrusion_edit.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
@@ -312,7 +314,8 @@ const char *Plugin::validate_execution_interface() noexcept
         (!declares_payload("steps/slic3r_step_gcode.h", SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR, 0) ||
          !declares_payload("slic3r_gcode_firmware.h", SLIC3R_PLUGIN_API_GCODE_FIRMWARE_MAJOR, 0)))
         return m_interface_error = "STEP_GCODE requires the v7 writer and firmware declarations";
-    if (m_step == STEP_PRE_INFILL || m_step == STEP_INFILL_GROUP || m_step == STEP_SUPPORT_SPOT)
+    if (m_step == STEP_PRE_INFILL || m_step == STEP_INFILL_GROUP || m_step == STEP_SUPPORT_SPOT ||
+        m_step == STEP_LAYER_STICHING || m_step == STEP_EXTRUSION_SIMPLIFICATION)
         return m_interface_error = "This slicing step has no plugin execution interface";
     return validate_pipeline_interface();
 }
@@ -532,6 +535,8 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_interface_error = "slic3r.pipeline is required for STEP_FINALIZE_SLICING";
     if (m_step == STEP_LAYER_EXTRUSION_EDIT && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for STEP_LAYER_EXTRUSION_EDIT";
+    if (m_step == STEP_EXTRUSION_EDIT && m_validated_vtable.get_interface == nullptr)
+        return m_interface_error = "slic3r.pipeline is required for STEP_EXTRUSION_EDIT";
     if (m_step == STEP_PERIMETER && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for STEP_PERIMETER";
     if (m_validated_vtable.get_interface == nullptr)
@@ -543,7 +548,7 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_interface_error = "get_interface threw an exception";
     }
     if (header == nullptr)
-        return m_step != STEP_INFILL && m_step != STEP_LAYER_EXTRUSION_EDIT &&
+        return m_step != STEP_INFILL && m_step != STEP_LAYER_EXTRUSION_EDIT && m_step != STEP_EXTRUSION_EDIT &&
                m_step != STEP_SURFACE_GENERATION && m_step != STEP_POST_INFILL &&
                m_step != STEP_FINALIZE_SLICING && m_step != STEP_PERIMETER &&
                !requires_slice_pipeline && !requires_support_pipeline && !requires_perimeter_edit_pipeline &&
@@ -603,8 +608,12 @@ const char *Plugin::validate_pipeline_interface() noexcept
         if (m_step == STEP_PERIMETER && !declares_payload("steps/slic3r_step_perimeter.h",
             SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR, SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR))
             return m_interface_error = "STEP_PERIMETER pipeline requires steps/slic3r_step_perimeter.h 2.0";
-        if (m_step == STEP_LAYER_EXTRUSION_EDIT && !declares_payload("steps/slic3r_step_layer_extrusion_edit.h", 1, 2))
-            return m_interface_error = "STEP_LAYER_EXTRUSION_EDIT pipeline requires steps/slic3r_step_layer_extrusion_edit.h 1.2 or later within major 1";
+        if (m_step == STEP_LAYER_EXTRUSION_EDIT && !declares_payload("steps/slic3r_step_layer_extrusion_edit.h",
+                SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MAJOR, SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MINOR))
+            return m_interface_error = "STEP_LAYER_EXTRUSION_EDIT pipeline requires steps/slic3r_step_layer_extrusion_edit.h 2.0";
+        if (m_step == STEP_EXTRUSION_EDIT && !declares_payload("steps/slic3r_step_extrusion_edit.h",
+                SLIC3R_PLUGIN_API_STEP_EXTRUSION_EDIT_MAJOR, SLIC3R_PLUGIN_API_STEP_EXTRUSION_EDIT_MINOR))
+            return m_interface_error = "STEP_EXTRUSION_EDIT pipeline requires steps/slic3r_step_extrusion_edit.h 2.0";
         m_pipeline_interface = table;
     }
     return nullptr;

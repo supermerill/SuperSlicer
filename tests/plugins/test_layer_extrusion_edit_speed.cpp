@@ -2608,15 +2608,15 @@ TEST_CASE("Layer edit table admission requires the batch ABI",
     Orchestrator &host = Orchestrator::instance();
     RecordingEditor editor(host, "test.layer_edit.admission", 0, false);
     const std::string header = "steps/slic3r_step_layer_extrusion_edit.h";
-    const unsigned minor = GENERATE(0u, 1u, 2u);
+    const unsigned version = GENERATE(0u, 11u, 12u, 20u);
     std::vector<PluginApiRequirement> requirements;
-    if (minor != 0)
-        requirements.push_back({header, {1, uint16_t(minor)}});
+    if (version != 0)
+        requirements.push_back({header, {uint16_t(version / 10), uint16_t(version % 10)}});
     Plugin package(editor.c_instance(), "", "test-package", requirements);
     const char *error = package.validate_pipeline_interface();
-    if (minor < 2) {
+    if (version != 20) {
         REQUIRE(error != nullptr);
-        CHECK(std::string(error).find(header + " 1.2") != std::string::npos);
+        CHECK(std::string(error).find(header + " 2.0") != std::string::npos);
         CHECK(package.pipeline_interface() == nullptr);
     } else {
         CHECK(error == nullptr);

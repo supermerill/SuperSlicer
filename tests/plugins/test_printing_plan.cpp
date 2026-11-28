@@ -355,6 +355,7 @@ struct PlanEventEditorState
     std::atomic_uint32_t run_count{0};
     std::atomic_bool payload_valid{true};
     raw_plugin_descriptor descriptor = {};
+    raw_pipeline_interface pipeline = {};
 };
 
 PlanEventEditorState g_first_plan_event_editor{"test.extrusion_edit.events.first", -10, 0};
@@ -362,7 +363,7 @@ PlanEventEditorState g_second_plan_event_editor{"test.extrusion_edit.events.seco
 PlanEventEditorState g_ordering_boundary_probe{"test.ordering.boundary.probe", 20000, 0};
 bool g_ordering_boundary_fail = false;
 
-// Publish one event before the legacy editor checks the plan's event count.
+// Publish one event before the next editor checks the plan's event count.
 class PipelineEventEditor final : public slic3r_api::PluginPipeline<run_ctx_extrusion_edition, slic3r_api::EmptySession>
 {
 public:
@@ -378,7 +379,7 @@ private:
     slicing_step_t step_impl() const noexcept override { return STEP_EXTRUSION_EDIT; }
     // Declare no dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
-    // Run before the legacy editor that expects an event.
+    // Run before the editor that expects an event.
     int32_t priority_impl() const noexcept override { return -10; }
     // Start a session without retaining the borrowed handles.
     std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, run_ctx_extrusion_edition &) const override
@@ -416,31 +417,25 @@ void prepare_plan_event_editor_data(PlanEventEditorState &state, slicing_step_t 
 }
 int32_t plan_event_editor_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
 
-void plan_event_editor_setup(void *ctx, const plugin_run_context *run_ctx, uint32_t run_count)
+// Record the single whole-plan payload and lend the test recorder as a session.
+void *plan_event_editor_setup(void *ctx, const plugin_call_context *, void *work)
 {
     PlanEventEditorState &state = *static_cast<PlanEventEditorState *>(ctx);
-    const run_ctx_extrusion_edition *payload = plugin_ctx_as_extrusion_edition(run_ctx);
-    state.payload_valid = payload != nullptr && payload->print != nullptr && payload->plan != nullptr &&
-                          run_count == 1;
+    const auto *payload = static_cast<const run_ctx_extrusion_edition *>(work);
+    state.payload_valid = payload != nullptr && payload->print != nullptr && payload->plan != nullptr;
     ++state.setup_count;
+    return ctx;
 }
 
-void plan_event_editor_setup_run(void *ctx, const plugin_run_context *run_ctx)
+// Verify the plan in run, observe earlier events and append one more.
+int32_t plan_event_editor_run(void *ctx, const plugin_call_context *, void *work, void *)
 {
     PlanEventEditorState &state = *static_cast<PlanEventEditorState *>(ctx);
-    const run_ctx_extrusion_edition *payload = plugin_ctx_as_extrusion_edition(run_ctx);
-    if (payload == nullptr || payload->plan == nullptr)
-        state.payload_valid = false;
+    const auto *payload = static_cast<const run_ctx_extrusion_edition *>(work);
     ++state.setup_run_count;
-}
-
-void plan_event_editor_run(void *ctx, const plugin_run_context *run_ctx)
-{
-    PlanEventEditorState &state = *static_cast<PlanEventEditorState *>(ctx);
-    const run_ctx_extrusion_edition *payload = plugin_ctx_as_extrusion_edition(run_ctx);
     if (payload == nullptr || payload->plan == nullptr) {
         state.payload_valid = false;
-        return;
+        return 0;
     }
 
     printing_scope_events_handle *events = printing_plan_get_events_mutable(payload->plan);
@@ -455,6 +450,7 @@ void plan_event_editor_run(void *ctx, const plugin_run_context *run_ctx)
             events, reinterpret_cast<const extrusion_entity_handle *>(&event)) == nullptr)
         state.payload_valid = false;
     ++state.run_count;
+    return 0;
 }
 
 const plugin_vtable *plan_event_editor_vtable()
@@ -464,10 +460,11 @@ const plugin_vtable *plan_event_editor_vtable()
         {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         &plan_event_editor_data,
         &plan_event_editor_initialize,
-        nullptr,
-        &plan_event_editor_setup,
-        &plan_event_editor_setup_run,
-        &plan_event_editor_run, nullptr
+        [](void *ctx, const char *id) -> const raw_interface_header * {
+            return std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID
+                ? &static_cast<PlanEventEditorState *>(ctx)->pipeline.header : nullptr;
+        },
+        nullptr, nullptr, nullptr, nullptr
     };
     return &table;
 }
@@ -480,6 +477,9 @@ void register_plan_event_editors()
         if (orchestrator.get_plugin(state->id) != nullptr)
             continue;
         prepare_plan_event_editor_data(*state, STEP_EXTRUSION_EDIT);
+        state->pipeline = {{sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+            SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, state}, &plan_event_editor_setup, &plan_event_editor_run,
+            [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
         plugin_instance instance = {state, plan_event_editor_vtable()};
         REQUIRE(orchestrator.register_plugin(instance));
     }
@@ -1959,9 +1959,9 @@ TEST_CASE("STEP_EXTRUSION_EDIT rebuilds scope events in plugin priority order",
     CHECK_FALSE(plan.events.after().can_rotate());
 }
 
-// Dispatch pipeline and legacy editors on the same plan and verify the legacy
-// editor sees the earlier pipeline event.
-TEST_CASE("STEP_EXTRUSION_EDIT mixes pipeline and legacy plan editors", "[plugins][extrusion-edit-pipeline]")
+// Dispatch C++ and raw-table editors on the same plan and verify the later
+// editor sees the earlier event.
+TEST_CASE("STEP_EXTRUSION_EDIT shares one plan across typed editors", "[plugins][extrusion-edit-pipeline]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     register_plan_event_editors();

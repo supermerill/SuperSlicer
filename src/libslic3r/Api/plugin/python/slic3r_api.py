@@ -1042,22 +1042,6 @@ class Slic3rAPI:
     def gcode_context(self, address: int) -> GCodeContext | None:
         return GCodeContext.from_gcode_run_context(self, address)
 
-    @abi_requires_headers("steps/slic3r_step_extrusion_edit.h")
-    def extrusion_edit_context(self, address: int) -> ExtrusionEditContext | None:
-        return ExtrusionEditContext.from_extrusion_edit_run_context(self, address)
-
-    @abi_requires_headers("steps/slic3r_step_layer_extrusion_edit.h")
-    def layer_extrusion_edit_context(self, address: int) -> LayerExtrusionEditContext | None:
-        return LayerExtrusionEditContext.from_layer_extrusion_edit_run_context(self, address)
-
-    @abi_requires_headers("steps/slic3r_step_extrusion_simplification.h")
-    def extrusion_simplification_context(self, address: int) -> ExtrusionSimplificationContext | None:
-        return ExtrusionSimplificationContext.from_extrusion_simplification_run_context(self, address)
-
-    @abi_requires_headers("steps/slic3r_step_layer_stiching.h")
-    def layer_stitching_context(self, address: int) -> LayerStitchingContext | None:
-        return LayerStitchingContext.from_layer_stitching_run_context(self, address)
-
     def storage_clear(self, storage_address: int) -> None:
         self.host.storage_clear(ctypes.c_void_p(storage_address))
 

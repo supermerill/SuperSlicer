@@ -5,7 +5,7 @@
 #ifndef slic3r_step_layer_stiching_h_
 #define slic3r_step_layer_stiching_h_
 
-#define SLIC3R_PLUGIN_API_STEP_LAYER_STICHING_MAJOR 1u
+#define SLIC3R_PLUGIN_API_STEP_LAYER_STICHING_MAJOR 2u
 #define SLIC3R_PLUGIN_API_STEP_LAYER_STICHING_MINOR 0u
 
 #include "slic3r_step_common.h"
@@ -24,14 +24,6 @@ typedef struct run_ctx_layer_stiching {
     const print_handle *print;
     const object_handle *object;
 } run_ctx_layer_stiching;
-
-static inline const run_ctx_layer_stiching *
-plugin_ctx_as_layer_stiching(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_LAYER_STICHING)
-        return NULL;
-    return (const run_ctx_layer_stiching *)ctx->data;
-}
 
 #ifdef __cplusplus
 }

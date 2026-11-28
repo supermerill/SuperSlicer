@@ -390,16 +390,21 @@ the session. The host binding retains storage through destruction.
 ### `STEP_LAYER_EXTRUSION_EDIT`
 
 A `STEP_LAYER_EXTRUSION_EDIT` provider publishes `slic3r.pipeline` and
-declares `steps/slic3r_step_layer_extrusion_edit.h = 1.2` in `[abi]`.
-The 1.2 batch lends `{count, groups}` from setup through finalization.
-The 1.1 record layout is unchanged, but a 1.1 declaration does not admit
-a provider. The host no longer dispatches legacy callbacks for this step.
+declares `steps/slic3r_step_layer_extrusion_edit.h = 2.0` in `[abi]`.
+The batch lends `{count, groups}` from setup through finalization.
+The object record layout is unchanged, but a 1.x declaration does not
+admit a provider. The host does not dispatch legacy callbacks for this step.
+
+Whole-plan extrusion editors also require a typed pipeline and the 2.0
+`steps/slic3r_step_extrusion_edit.h` header. Layer stitching and extrusion
+simplification keep their records in their 2.0 headers, but do not admit
+execution providers.
 
 C++ providers can derive from `LayerExtrusionEditPlugin<Session>`. Keep the
 plan hierarchy fixed, read stable fields or joined results, and edit only
 the current layer group. The built-in tool-change provider alone resolves
 tool IDs across groups in serial preparation. Empty plans do not invoke
-providers. Python views remain available; Python cannot provide this step.
+providers. Python providers receive the layer records through `LayerEditBatch`.
 
 ## Infill
 

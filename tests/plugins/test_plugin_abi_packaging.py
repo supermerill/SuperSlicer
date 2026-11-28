@@ -286,8 +286,8 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertEqual([name for name, _ in record._fields_],
                          ["print", "plan", "group", "layer_group", "group_idx", "layer_group_idx"])
         header = "steps/slic3r_step_layer_extrusion_edit.h"
-        self.assertEqual(json.loads(self.generator.generate_abi_catalog())["headers"][header]["version"], [1, 2])
-        self.assertIn(header + " = 1.2\n", self.generator.generate_abi_manifest())
+        self.assertEqual(json.loads(self.generator.generate_abi_catalog())["headers"][header]["version"], [2, 0])
+        self.assertIn(header + " = 2.0\n", self.generator.generate_abi_manifest())
 
     def test_minimal_layer_editor_generates_its_pipeline_requirements(self):
         """Package a subclass that does not directly import the general pipeline base."""
@@ -309,7 +309,7 @@ class AbiPackagingTests(unittest.TestCase):
             abi = manifest.read_ini_abi(output)
             self.assertEqual(abi["slic3r_pipeline_interface.h"], (1, 0))
             self.assertEqual(abi["slic3r_plugin_call_context.h"], (1, 0))
-            self.assertEqual(abi["steps/slic3r_step_layer_extrusion_edit.h"], (1, 2))
+            self.assertEqual(abi["steps/slic3r_step_layer_extrusion_edit.h"], (2, 0))
 
     def test_union_and_failed_generation_never_publish_partial_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -631,7 +631,6 @@ class AbiPackagingTests(unittest.TestCase):
 
             execution_methods = {
                 "gcode_context": "steps/slic3r_step_gcode.h",
-                "layer_extrusion_edit_context": "steps/slic3r_step_layer_extrusion_edit.h",
             }
             for method, header in execution_methods.items():
                 with self.subTest(execution_method=method):
@@ -1226,7 +1225,7 @@ class AbiPackagingTests(unittest.TestCase):
             ("PipelinePrePerimeterPayload", "pre_perimeter", (2, 0)),
             ("PipelineSupportDemandPayload", "support_demand", (3, 0)),
             ("RunCtxSkirtBrim", "skirt_brim", (2, 0)),
-            ("RunCtxExtrusionEdition", "extrusion_edit", (1, 0)),
+            ("RunCtxExtrusionEdition", "extrusion_edit", (2, 0)),
             ("RunCtxExtrusionOrdering", "ordering", (2, 0)),
             ("PipelineFinalizeSlicingPayload", "finalize_slicing", (3, 0)),
             ("PipelineSupportToolpathPayload", "support_toolpath", (3, 0)),

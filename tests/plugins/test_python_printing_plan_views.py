@@ -344,7 +344,7 @@ class PythonPrintingPlanViewTests(unittest.TestCase):
         sys.path.insert(0, cls.generated_directory.name)
         cls.generated = importlib.import_module("slic3r_api_generated")
         cls.views = importlib.import_module("slic3r_printing_plan_views")
-        cls.execution = importlib.import_module("steps.execution")
+        cls.layer_edit = importlib.import_module("steps.layer_extrusion_edit")
 
     @classmethod
     def tearDownClass(cls):
@@ -632,7 +632,6 @@ class PythonPrintingPlanViewTests(unittest.TestCase):
     def test_step_contexts_expose_const_correct_plan_views(self):
         """Borrow a writable ordering plan and a restricted layer-editing view."""
         api, _host = self.make_api()
-        common = self.generated.PluginRunContext()
         ordering_payload = self.generated.RunCtxExtrusionOrdering(
             ctypes.c_void_p(1), ctypes.c_void_p(10)
         )
@@ -648,25 +647,17 @@ class PythonPrintingPlanViewTests(unittest.TestCase):
             2,
             3,
         )
-        common.step = self.generated.STEP_LAYER_EXTRUSION_EDIT
-        common.data = ctypes.addressof(layer_payload)
-        layer = self.execution.LayerExtrusionEditContext.from_layer_extrusion_edit_run_context(
-            api, ctypes.addressof(common)
-        )
-        self.assertEqual(layer.layer_extrusion_edit_group_index(), 2)
-        self.assertEqual(layer.layer_extrusion_edit_layer_group_index(), 3)
-        self.assertIsInstance(layer.layer_extrusion_edit_plan(), self.views.PrintingPlan)
+        batch = self.generated.RunCtxLayerExtrusionEditionBatch(1, ctypes.pointer(layer_payload))
+        layer = self.layer_edit.LayerEditBatch(api, None, ctypes.addressof(batch)).group_at(0)
+        self.assertEqual(layer.group_idx, 2)
+        self.assertEqual(layer.layer_group_idx, 3)
+        self.assertIsInstance(layer.plan, self.views.PrintingPlan)
         self.assertNotIsInstance(
-            layer.layer_extrusion_edit_plan(), self.views.MutablePrintingPlan
+            layer.plan, self.views.MutablePrintingPlan
         )
-        self.assertIsInstance(
-            layer.layer_extrusion_edit_group(), self.views.PrintingGroup
-        )
-        self.assertIsInstance(
-            layer.layer_extrusion_edit_layer_group(),
-            self.views.LayerExtrusionEditPrintingLayerGroup,
-        )
-        restricted_layer_group = layer.layer_extrusion_edit_layer_group()
+        self.assertIsInstance(layer.group, self.views.PrintingGroup)
+        self.assertIsInstance(layer.layer, self.views.LayerExtrusionEditPrintingLayerGroup)
+        restricted_layer_group = layer.layer
         restricted_tool_group = restricted_layer_group.tool_group(0)
         restricted_extrusion = restricted_tool_group.extrusion(0)
         self.assertEqual(restricted_extrusion.mutable_root().address, 120)
@@ -684,10 +675,11 @@ class PythonPrintingPlanViewTests(unittest.TestCase):
         _host.plugin_property_data_size = lambda *_args: ctypes.sizeof(Payload)
         _host.plugin_property_data = lambda *_args: ctypes.addressof(native_payload)
         _host.plugin_property_data_mutable = lambda *_args: ctypes.addressof(native_payload)
+        read_only_layer = self.views.LayerExtrusionEditPrintingLayerGroup(api, layer.layer.c_handle())
         for view in (
-            layer.layer_extrusion_edit_plan(),
-            layer.layer_extrusion_edit_group(),
-            restricted_layer_group,
+            layer.plan,
+            layer.group,
+            read_only_layer,
             restricted_tool_group,
         ):
             properties = view.properties()
@@ -698,6 +690,10 @@ class PythonPrintingPlanViewTests(unittest.TestCase):
             snapshot.value = 99
             self.assertEqual(native_payload.value, 42)
 
+        # Only the assigned layer adds writable properties to the restricted view.
+        local = layer.layer.properties().get_mutable(Payload)
+        local.value = 51
+        self.assertEqual(native_payload.value, 51)
         # Full-plan editing retains the writable metadata interface.
         writable = ordering.properties().get_mutable(Payload)
         writable.value = 73

@@ -26,7 +26,6 @@ parallel because plan, group, layer, and tool boundaries share one hierarchy.
   run_step() [do nothing without a plan]
     Select plugins from the Print configuration.
     run_pipeline_plugin() [lend the Print and plan through session finalization]
-    run_single_run_plugin() [lend the same payload to a plugin without a pipeline table]
 */
 
 namespace Slic3r::Steps::StepExtrusionEdition {
@@ -92,10 +91,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
         if (plugin == nullptr)
             continue;
 
-        if (const raw_pipeline_interface *table = plugin->pipeline_interface())
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_EXTRUSION_EDIT, *plugin, *table, &payload);
-        else
-            Detail::run_single_run_plugin(orchestrator, print, STEP_EXTRUSION_EDIT, *plugin, &payload);
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_EXTRUSION_EDIT, *plugin, *plugin->pipeline_interface(), &payload);
     }
 }
 

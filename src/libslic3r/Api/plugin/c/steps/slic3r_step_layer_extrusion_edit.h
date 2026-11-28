@@ -5,8 +5,8 @@
 #ifndef slic3r_step_layer_extrusion_edit_h_
 #define slic3r_step_layer_extrusion_edit_h_
 
-#define SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MINOR 2u
+#define SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MAJOR 2u
+#define SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MINOR 0u
 
 #include "slic3r_step_common.h"
 #include "../slic3r_printing_plan.h"
@@ -40,23 +40,14 @@ typedef struct run_ctx_layer_extrusion_edition {
     uint32_t layer_group_idx;
 } run_ctx_layer_extrusion_edition;
 
-/* Pipeline payload since 1.2. The host lends a nonempty array in plan order
-   from setup through finalize. Records identify locations by group_idx and
-   layer_group_idx, not by Z. Finish all tasks before returning from run; do
-   not retain views beyond finalize. Empty plans do not invoke the provider. */
+/* Pipeline payload. The host lends a nonempty array in plan order
+   from setup through finalize. Records identify locations by both indices,
+   not by Z. Finish all tasks before returning from run; do not retain views
+   beyond finalize. Empty plans do not invoke the provider. */
 typedef struct run_ctx_layer_extrusion_edition_batch {
     uint32_t count;
     const run_ctx_layer_extrusion_edition *groups;
 } run_ctx_layer_extrusion_edition_batch;
-
-/* View a historical 1.1 callback record; the pipeline takes the batch above. */
-static inline const run_ctx_layer_extrusion_edition *
-plugin_ctx_as_layer_extrusion_edition(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_LAYER_EXTRUSION_EDIT)
-        return NULL;
-    return (const run_ctx_layer_extrusion_edition *)ctx->data;
-}
 
 #ifdef __cplusplus
 }

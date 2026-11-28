@@ -856,7 +856,8 @@ TEST_CASE("Direct activation rejects invalid runner tables and valid tables with
     REQUIRE(host.set_plugin_active(provider.data.id, false));
 }
 
-TEST_CASE("An unwired step keeps legacy execution and clear with a valid pipeline table", "[plugins][pipeline-v2]")
+// A table cannot turn an unwired stage into a pipeline or generic job.
+TEST_CASE("An unwired step refuses a hybrid provider with clear", "[plugins][pipeline-v2]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
@@ -869,7 +870,7 @@ TEST_CASE("An unwired step keeps legacy execution and clear with a valid pipelin
         return host.register_plugin({&provider, &table});
     }();
     REQUIRE(registered);
-    REQUIRE(host.set_plugin_active(provider.data.id, true));
+    CHECK_FALSE(host.set_plugin_active(provider.data.id, true));
     Plugin *plugin = host.get_plugin(provider.data.id);
     REQUIRE(plugin != nullptr);
     CHECK(plugin->has_clear());
@@ -877,8 +878,8 @@ TEST_CASE("An unwired step keeps legacy execution and clear with a valid pipelin
     Print print;
     raw_plugin_run_payload payload {};
     provider.calls = 0;
-    CHECK(host.execute_plugin(*plugin, &print, &payload, 1) == RAW_PLUGIN_EXECUTION_SUCCESS);
-    CHECK(provider.calls == 1);
+    CHECK(host.execute_plugin(*plugin, &print, &payload, 1) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
+    CHECK(provider.calls == 0);
     REQUIRE(host.set_plugin_active(provider.data.id, false));
 }
 

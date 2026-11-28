@@ -446,38 +446,6 @@ class FinalizeSlicingContext:
         ))
 
 
-@abi_requires_headers("steps/slic3r_step_extrusion_simplification.h")
-class ExtrusionSimplificationContext(_PrintObjectContext):
-    """Object context for simplifying the object's extrusion trees in place."""
-
-    @classmethod
-    def from_extrusion_simplification_run_context(cls, api, address: int):
-        return cls._from_run_context(
-            api, address, STEP_EXTRUSION_SIMPLIFICATION, RunCtxExtrusionSimplification, ("print", "object")
-        )
-
-    def extrusion_simplification_print(self) -> Print:
-        return self._print()
-
-    def extrusion_simplification_object(self) -> Object:
-        return self._object()
-
-
-@abi_requires_headers("steps/slic3r_step_layer_stiching.h")
-class LayerStitchingContext(_PrintObjectContext):
-    """Object context for joining compatible paths after per-layer editing."""
-
-    @classmethod
-    def from_layer_stitching_run_context(cls, api, address: int):
-        return cls._from_run_context(api, address, STEP_LAYER_STICHING, RunCtxLayerStiching, ("print", "object"))
-
-    def layer_stitching_print(self) -> Print:
-        return self._print()
-
-    def layer_stitching_object(self) -> Object:
-        return self._object()
-
-
 class _PrintingPlanContext(_PayloadContext):
     """Common read-only Print plus a host-owned printing-plan work copy."""
 
@@ -489,73 +457,6 @@ class _PrintingPlanContext(_PayloadContext):
 
     def _plan(self) -> MutablePrintingPlan:
         return MutablePrintingPlan(self.api, self.payload.plan)
-
-
-@abi_requires_headers("steps/slic3r_step_extrusion_edit.h")
-class ExtrusionEditContext(_PrintingPlanContext):
-    """Whole-plan extrusion-edit context."""
-
-    @classmethod
-    def from_extrusion_edit_run_context(cls, api, address: int):
-        return cls._from_run_context(api, address, STEP_EXTRUSION_EDIT, RunCtxExtrusionEdition, ("print", "plan"))
-
-    def extrusion_edit_print(self) -> Print:
-        return self._print()
-
-    def extrusion_edit_plan_handle(self) -> int:
-        """Return the low-level borrowed plan address for legacy plugin code."""
-        return self._plan_handle()
-
-    def extrusion_edit_plan(self) -> MutablePrintingPlan:
-        """Borrow the mutable whole-plan work copy for this callback."""
-        return self._plan()
-
-
-@abi_requires_headers("steps/slic3r_step_layer_extrusion_edit.h")
-class LayerExtrusionEditContext(_PrintingPlanContext):
-    """Per-layer plan context whose layer-group extrusion roots may be edited."""
-
-    @classmethod
-    def from_layer_extrusion_edit_run_context(cls, api, address: int):
-        return cls._from_run_context(
-            api,
-            address,
-            STEP_LAYER_EXTRUSION_EDIT,
-            RunCtxLayerExtrusionEdition,
-            ("print", "plan", "group", "layer_group"),
-        )
-
-    def layer_extrusion_edit_print(self) -> Print:
-        return self._print()
-
-    def layer_extrusion_edit_plan_handle(self) -> int:
-        return self._plan_handle()
-
-    def layer_extrusion_edit_plan(self) -> PrintingPlan:
-        """Borrow read-only structural context shared by parallel layer jobs."""
-        return PrintingPlan(self.api, self.payload.plan)
-
-    def layer_extrusion_edit_group_handle(self) -> int:
-        """Return the borrowed read-only PrintingGroup containing this job."""
-        return _address(self.payload.group)
-
-    def layer_extrusion_edit_group(self) -> PrintingGroup:
-        """Borrow the containing group without granting structural mutation."""
-        return PrintingGroup(self.api, self.payload.group)
-
-    def layer_extrusion_edit_layer_group_handle(self) -> int:
-        """Return the borrowed mutable PrintingLayerGroup owned by this job."""
-        return _address(self.payload.layer_group)
-
-    def layer_extrusion_edit_layer_group(self) -> LayerExtrusionEditPrintingLayerGroup:
-        """Borrow a restricted view exposing mutation only on cloned roots."""
-        return LayerExtrusionEditPrintingLayerGroup(self.api, self.payload.layer_group)
-
-    def layer_extrusion_edit_group_index(self) -> int:
-        return int(self.payload.group_idx)
-
-    def layer_extrusion_edit_layer_group_index(self) -> int:
-        return int(self.payload.layer_group_idx)
 
 
 @abi_requires_headers("steps/slic3r_step_gcode.h")
@@ -645,12 +546,8 @@ class GCodePayload:
             raise RuntimeError("the host rejected the G-code Reader source path")
 
 __all__ = [
-    "ExtrusionEditContext",
-    "ExtrusionSimplificationContext",
     "GCodeContext",
     "GCodePayload",
-    "LayerExtrusionEditContext",
-    "LayerStitchingContext",
     "FinalizeSlicingContext",
     "PrePerimeterObject",
     "SupportBatch",

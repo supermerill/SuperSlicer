@@ -1095,6 +1095,7 @@ struct ExtrusionEditProbeState : StepProbeState
 
     std::atomic_bool fail_next{false};
     std::atomic_uint32_t run_count{0};
+    raw_pipeline_interface pipeline{};
 };
 
 StepGcodeModifierState g_step_gcode_modifier;
@@ -1171,7 +1172,7 @@ void probe_setup_run(void *ctx, const plugin_run_context *run_ctx);
 void step_gcode_modifier_run(void *ctx, const plugin_run_context *run_ctx);
 
 // Count the run and report one error when fail_next was set, which it then clears.
-void extrusion_edit_probe_run(void *ctx, const plugin_run_context *run_ctx);
+int32_t extrusion_edit_probe_run(void *ctx, const plugin_call_context *call, void *, void *);
 
 // Build the vtable of a test plugin whose run callback is the given one.
 plugin_vtable make_probe_vtable(ProbeRunFn run);
@@ -1220,13 +1221,14 @@ void step_gcode_modifier_run(void *ctx, const plugin_run_context *run_ctx)
         Orchestrator::instance().request_plugin_cancel();
 }
 
-void extrusion_edit_probe_run(void *ctx, const plugin_run_context *run_ctx)
+int32_t extrusion_edit_probe_run(void *ctx, const plugin_call_context *call, void *, void *)
 {
     ExtrusionEditProbeState &state =
         *static_cast<ExtrusionEditProbeState *>(static_cast<StepProbeState *>(ctx));
     ++state.run_count;
     if (state.fail_next.exchange(false))
-        run_ctx->report_error(run_ctx->host_context, "test probe failure");
+        plugin_call_report_error(call, "test probe failure");
+    return 0;
 }
 
 plugin_vtable make_probe_vtable(ProbeRunFn run)
@@ -1266,9 +1268,22 @@ void register_step_gcode_modifier()
 
 void register_extrusion_edit_probes()
 {
-    static const plugin_vtable table = make_probe_vtable(&extrusion_edit_probe_run);
-    register_probe_plugin(g_extrusion_edit_probe_first, &table);
-    register_probe_plugin(g_extrusion_edit_probe_second, &table);
+    static const plugin_vtable table{
+        sizeof(plugin_vtable), {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        &probe_data, &probe_initialize,
+        [](void *ctx, const char *id) -> const raw_interface_header * {
+            return std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID
+                ? &static_cast<ExtrusionEditProbeState *>(static_cast<StepProbeState *>(ctx))->pipeline.header : nullptr;
+        },
+        nullptr, nullptr, nullptr, nullptr};
+    for (ExtrusionEditProbeState *probe : {&g_extrusion_edit_probe_first, &g_extrusion_edit_probe_second}) {
+        if (Orchestrator::instance().get_plugin(probe->id) == nullptr)
+            probe->pipeline = {{sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+                SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, static_cast<StepProbeState *>(probe)},
+                [](void *ctx, const plugin_call_context *, void *) -> void * { return ctx; },
+                &extrusion_edit_probe_run, [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
+        register_probe_plugin(*probe, &table);
+    }
 }
 
 void prepare_step_gcode_print(Print &print)
