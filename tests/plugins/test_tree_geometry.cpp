@@ -1365,12 +1365,14 @@ TEST_CASE("move_inside_if_outside keeps the first ring on an exact tie", "[plugi
 // The scratch storage lives for the work only: a result leaves it by being moved to another storage, an exception leaves the work.
 TEST_CASE("tree geometry with_scratch_storage runs the work once and lets a moved result leave", "[plugins][tree-geometry]")
 {
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const ST::SupportTestExecution execution;
     PluginStorage run_storage;
     slic3r_api::StoredPolygonCollection kept(SG::handle(run_storage));
     int runs = 0;
     const coord_t side = scale_i(5.);
     const Polygon native_square({ Point(0, 0), Point(side, 0), Point(side, side), Point(0, side) });
-    TF::with_scratch_storage([&](storage_handle *scratch) {
+    TF::with_scratch_storage(execution.call(), [&](storage_handle *scratch) {
         ++runs;
         slic3r_api::StoredPolygon ring(scratch);
         for (const Point &point : native_square.points)
@@ -1384,5 +1386,6 @@ TEST_CASE("tree geometry with_scratch_storage runs the work once and lets a move
     REQUIRE(kept.size() == 1);
     CHECK(TF::polygons_area(kept) == native_square.area());
 
-    CHECK_THROWS_AS(TF::with_scratch_storage([](storage_handle *) { throw std::runtime_error("work failed"); }), std::runtime_error);
+    CHECK_THROWS_AS(TF::with_scratch_storage(execution.call(),
+        [](storage_handle *) { throw std::runtime_error("work failed"); }), std::runtime_error);
 }

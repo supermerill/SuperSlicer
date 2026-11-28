@@ -27,7 +27,7 @@ from slic3r_api_generated import (
     STEP_PERIMETER, STEP_POST_PERIMETER, STEP_POST_SLICING, STEP_SURFACE_GENERATION,
 )
 from slic3r_run_context import Execution, PayloadT, PluginCall, PluginCancelled, _exception_snapshot
-from steps.execution import GCodePayload, WipeTowerPayload
+from steps.execution import GCodePayload, SupportBatch, SupportToolpathBatch, WipeTowerPayload
 from steps.perimeter import PerimeterBatch
 from steps.layer_height import LayerHeightBatch
 from steps.post_infill import PostInfillBatch
@@ -70,6 +70,8 @@ _PAYLOADS = {
     _raw.STEP_POST_INFILL: PostInfillBatch,
     _raw.STEP_GCODE: GCodePayload,
     _raw.STEP_WIPETOWER: WipeTowerPayload,
+    _raw.STEP_SUPPORT: SupportBatch,
+    _raw.STEP_SUPPORT_TOOLPATH: SupportToolpathBatch,
 }
 _RAW_PAYLOADS = {
     _raw.STEP_PRE_PERIMETER: _raw.PipelinePrePerimeterPayload,
@@ -78,8 +80,6 @@ _RAW_PAYLOADS = {
     _raw.STEP_EXTRUSION_EDIT: _raw.RunCtxExtrusionEdition,
     _raw.STEP_ORDERING: _raw.RunCtxExtrusionOrdering,
     _raw.STEP_FINALIZE_SLICING: _raw.PipelineFinalizeSlicingPayload,
-    _raw.STEP_SUPPORT_TOOLPATH: _raw.PipelineSupportToolpathPayload,
-    _raw.STEP_SUPPORT: _raw.PipelineGenerateSupportPayload,
 }
 _STEP_NAMES = {value: name for name, value in vars(_raw).items()
                if name.startswith("STEP_") and isinstance(value, int)}

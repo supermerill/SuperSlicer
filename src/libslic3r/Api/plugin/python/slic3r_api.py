@@ -1044,18 +1044,9 @@ class Slic3rAPI:
     def infill_grouping_context(self, address: int) -> InfillGroupingContext | None:
         return InfillGroupingContext.from_infill_grouping_run_context(self, address)
 
-    @abi_requires_headers("steps/slic3r_step_support.h")
-    def support_context(self, address: int) -> SupportContext | None:
-        return SupportContext.from_support_run_context(self, address)
-
     @abi_requires_headers("steps/slic3r_step_support_demand.h")
     def support_demand_context(self, address: int) -> SupportDemandContext | None:
         return SupportDemandContext.from_support_demand_run_context(self, address)
-
-    @abi_requires_headers("steps/slic3r_step_support_toolpath.h")
-    def support_toolpath_context(self, address: int) -> SupportToolpathContext | None:
-        """Support toolpath context, or None when the step or payload does not match."""
-        return SupportToolpathContext.from_support_toolpath_run_context(self, address)
 
     @abi_requires_headers("steps/slic3r_step_support_spot.h")
     def support_spot_context(self, address: int) -> SupportSpotContext | None:

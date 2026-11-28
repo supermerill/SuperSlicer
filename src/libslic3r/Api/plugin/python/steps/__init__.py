@@ -38,10 +38,12 @@ from .execution import (
     PreInfillContext,
     PrePerimeterContext,
     SkirtBrimContext,
-    SupportContext,
+    SupportBatch,
+    SupportObject,
     SupportDemandContext,
     SupportSpotContext,
-    SupportToolpathContext,
+    SupportToolpathBatch,
+    SupportToolpathObject,
     WipeTowerContext,
 )
 
@@ -72,9 +74,11 @@ __all__ = [
     "PreInfillContext",
     "PrePerimeterContext",
     "SkirtBrimContext",
-    "SupportContext",
+    "SupportBatch",
+    "SupportObject",
     "SupportDemandContext",
     "SupportSpotContext",
-    "SupportToolpathContext",
+    "SupportToolpathBatch",
+    "SupportToolpathObject",
     "WipeTowerContext",
 ]

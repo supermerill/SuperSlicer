@@ -369,20 +369,13 @@ slic3r_api::StoredPolygonCollection diff_clipped(storage_handle *storage, const 
 // Runs work once, with a scratch storage that is destroyed when work returns, so that the temporary collections of a computation
 // do not stay in the run storage. Everything allocated from that storage must be destroyed, or moved to another storage
 // (StoredPolygonCollection::move_from), before work returns. An exception thrown by work propagates to the caller.
-void with_scratch_storage(const std::function<void(storage_handle *)> &work);
-// Run one synchronous job with worker-owned scratch. A null call supplies
-// standalone scratch outside an execution. A worker failure propagates after joining.
+// The call supplies a worker and joins it before any failure propagates.
 void with_scratch_storage(slic3r_api::PluginCall call, const std::function<void(storage_handle *)> &work);
 
-// Join independent tree jobs with worker scratch. Standalone geometry callers
-// without an execution still need temporary storage and exception containment.
+// Join independent tree jobs using scratch owned by each worker.
 template<class Work>
 void tree_parallel_for(slic3r_api::PluginCall call, uint32_t begin, uint32_t end, Work &&work)
 {
-    if (call.context() == nullptr) {
-        slic3r_api::parallel_for_storage_with_progress(begin, end, nullptr, nullptr, std::forward<Work>(work));
-        return;
-    }
     call.parallel_for(begin, end, [&](slic3r_api::PluginCall, uint32_t index, storage_handle *scratch) {
         work(index, scratch);
     });

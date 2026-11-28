@@ -210,15 +210,15 @@ _Static_assert(_Generic(((raw_perimeter_generation_module_interface *)0)->before
 _Static_assert(_Generic(((raw_perimeter_generation_module_interface *)0)->end,
                         void (*)(void *, void *, const plugin_call_context *, perimeter_generation_context *): 1,
                         default: 0), "End releases state with the same call and tree");
-_Static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_MAJOR == 1u &&
-               SLIC3R_PLUGIN_API_STEP_SUPPORT_MINOR == 4u, "Support batch ABI");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_MAJOR == 2u &&
+               SLIC3R_PLUGIN_API_STEP_SUPPORT_MINOR == 0u, "Support batch ABI");
 _Static_assert(offsetof(pipeline_generate_support_payload, count) == 0 &&
                _Generic(((pipeline_generate_support_payload *)0)->count, uint32_t: 1, default: 0),
                "Support batch starts with a 32-bit count");
 _Static_assert(_Generic(((pipeline_generate_support_payload *)0)->objects, const run_ctx_generate_support *: 1, default: 0),
                "Support batch borrows the existing object records");
-_Static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MAJOR == 2u &&
-               SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR == 1u, "Support toolpath batch ABI");
+_Static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MAJOR == 3u &&
+               SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR == 0u, "Support toolpath batch ABI");
 _Static_assert(offsetof(pipeline_support_toolpath_payload, count) == 0 &&
                sizeof(((pipeline_support_toolpath_payload *)0)->count) == sizeof(uint32_t) &&
                sizeof(((pipeline_support_toolpath_payload *)0)->total_object_count) == sizeof(uint32_t),

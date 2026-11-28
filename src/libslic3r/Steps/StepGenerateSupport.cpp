@@ -36,7 +36,7 @@
 Build support surfaces on separate layers so path generators can later turn
 them into printed support material. STEP_SUPPORT runs the active support
 families in priority order. Each pipeline session borrows all objects and
-joins their jobs; a legacy family still receives one callback per object.
+joins their jobs before completing the family.
 A family groups plugins that implement one kind of support generation.
 Families publish support data through the data tree. Their callbacks may sample
 filling patterns through InfillPatternService, an object that prepares and runs patterns.
@@ -91,7 +91,7 @@ The runner stops after the family returns; user cancellation is rethrown there.
    Selected direct calls:
 
        run_step()
-           |-- run_pipeline_plugin() or run_object_step_plugin() [join and complete each family]
+           |-- run_pipeline_plugin() [join and complete each family]
            `-- align_support_z() [after every family has published]
                |-- Detail::close_z_mapping()
                |-- ApiInternal::LayerAccess::set_z()
@@ -301,8 +301,8 @@ bool validate_post(const Print &, std::string *)
     return true;
 }
 
-// Call each active support family in priority order, with one pipeline batch or
-// a legacy callback per object. Families publish auxiliary surfaces; runner errors stop the step.
+// Call each active support family in priority order with one batch of object records.
+// Families publish auxiliary surfaces; runner errors stop the step.
 // Then align_support_z() keeps the support z apart from the other z of the print: per object when the print is printed object by object,
 // otherwise once for all objects.
 // Borrows the run inputs, owns the lazy pattern service until joined object runs finish, and propagates runner/cancellation/allocation failures; families publish surfaces, which the islands of the object's auxiliary layers own after publication.
@@ -324,18 +324,13 @@ void run_step(Orchestrator &orchestrator, Print &print)
         return context;
     };
     for (Plugin *plugin : selected_or_active_plugins_for_step(orchestrator, STEP_SUPPORT, &print.full_print_config())) {
-        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
-            std::vector<run_ctx_generate_support> records;
-            records.reserve(print.objects().size());
-            for (size_t idx = 0; idx < print.objects().size(); ++idx)
-                records.push_back(make_record(idx));
-            pipeline_generate_support_payload payload{uint32_t(records.size()), records.data()};
-            Steps::Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT, *plugin, *table, &payload, {}, &first_error);
-        } else {
-            Steps::Detail::run_object_step_plugin(orchestrator, print, STEP_SUPPORT, *plugin, print.objects().size(),
-                                                 make_record, &first_error);
-            print.pipeline_progress().complete_plugin(STEP_SUPPORT, plugin->get_id());
-        }
+        std::vector<run_ctx_generate_support> records;
+        records.reserve(print.objects().size());
+        for (size_t idx = 0; idx < print.objects().size(); ++idx)
+            records.push_back(make_record(idx));
+        pipeline_generate_support_payload payload{uint32_t(records.size()), records.data()};
+        Steps::Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT, *plugin, *plugin->pipeline_interface(),
+                                           &payload, {}, &first_error);
     }
     patterns.finish();
     print.throw_if_canceled();

@@ -518,7 +518,7 @@ PolygonList branch_sections(const std::vector<Segment> &segments, const std::vec
 {
     PolygonList sections;
     if (organic) {
-        sections = slice_branch_meshes(scratch, trees, zs, context);
+        sections = slice_branch_meshes(scratch, trees, zs, context, slic3r_api::CancellationToken(context));
     } else {
         sections.reserve(zs.size());
         for (size_t idx = 0; idx < zs.size(); ++idx)

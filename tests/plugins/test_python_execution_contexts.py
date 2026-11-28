@@ -354,8 +354,8 @@ class PythonExecutionContextTests(unittest.TestCase):
         self.assertEqual(calls, [(ctypes.addressof(common), 41)])
         self.assertTrue(keepalive is not None)
 
-    def test_support_context_exposes_the_pattern_callbacks(self):
-        """The support context validates its pattern callbacks and passes missing handles as NULL."""
+    def test_support_batch_exposes_the_pattern_callbacks(self):
+        """The support batch validates its pattern callbacks and passes missing handles as NULL."""
         generated = self.generated
         calls = []
 
@@ -375,11 +375,11 @@ class PythonExecutionContextTests(unittest.TestCase):
         payload = generated.RunCtxGenerateSupport(
             ctypes.c_void_p(31), ctypes.c_void_p(32), ctypes.c_void_p(33), resolve_cb, generate_cb
         )
-        common, keepalive = self.make_common(generated.STEP_SUPPORT, payload)
-        keepalive.extend((resolve_cb, generate_cb))
+        raw_batch = generated.PipelineGenerateSupportPayload(1, ctypes.pointer(payload))
         api = types.SimpleNamespace(host=types.SimpleNamespace())
-        factory = self.execution.SupportContext.from_support_run_context
-        context = factory(api, ctypes.addressof(common))
+        batch = self.execution.SupportBatch(api, None, ctypes.addressof(raw_batch))
+        self.assertEqual(batch.object_count(), 1)
+        context = batch.object_at(0)
         self.assertIsNotNone(context)
         self.assertEqual(context.support_print().address, 31)
         self.assertEqual(context.support_object().address, 32)
@@ -395,14 +395,15 @@ class PythonExecutionContextTests(unittest.TestCase):
         ])
 
         payload.generate_pattern = generated.SUPPORT_GENERATE_PATTERN()
-        self.assertIsNone(factory(api, ctypes.addressof(common)))
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
         payload.generate_pattern = generate_cb
         payload.resolve_pattern_id = generated.SUPPORT_RESOLVE_PATTERN_ID()
-        self.assertIsNone(factory(api, ctypes.addressof(common)))
-        self.assertTrue(keepalive is not None)
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
 
-    def test_support_toolpath_context_borrows_and_validates_handles(self):
-        """The toolpath context rejects wrong steps, missing handles and missing pattern callbacks."""
+    def test_support_toolpath_batch_borrows_and_validates_handles(self):
+        """The indexed batch rejects invalid indices, missing handles and missing callbacks."""
         generated = self.generated
         calls = []
 
@@ -422,16 +423,18 @@ class PythonExecutionContextTests(unittest.TestCase):
         payload = generated.RunCtxSupportToolpath(
             ctypes.c_void_p(31), ctypes.c_void_p(32), ctypes.c_void_p(33), resolve_cb, generate_cb
         )
-        common, keepalive = self.make_common(generated.STEP_SUPPORT_TOOLPATH, payload)
-        keepalive.extend((resolve_cb, generate_cb))
+        indices = (ctypes.c_uint32 * 1)(2)
+        raw_batch = generated.PipelineSupportToolpathPayload(1, ctypes.pointer(payload), indices, 4)
         api = types.SimpleNamespace(host=types.SimpleNamespace())
-        factory = self.execution.SupportToolpathContext.from_support_toolpath_run_context
-        context = factory(api, ctypes.addressof(common))
+        batch = self.execution.SupportToolpathBatch(api, None, ctypes.addressof(raw_batch))
+        self.assertEqual(batch.object_count(), 1)
+        self.assertEqual(batch.total_object_count(), 4)
+        self.assertEqual(batch.object_index_at(0), 2)
+        context = batch.object_at(0)
         self.assertIsNotNone(context)
         self.assertEqual(context.support_toolpath_print().address, 31)
         self.assertEqual(context.support_toolpath_object().address, 32)
-        self.assertIsInstance(self.api_module.Slic3rAPI.support_toolpath_context(api, ctypes.addressof(common)),
-                              self.execution.SupportToolpathContext)
+        self.assertIsInstance(context, self.execution.SupportToolpathObject)
 
         # Both callbacks receive the payload itself as their context.
         self.assertEqual(context.support_toolpath_resolve_pattern_id("supportbase"), 7)
@@ -443,24 +446,23 @@ class PythonExecutionContextTests(unittest.TestCase):
             ("generate", ctypes.addressof(payload), 7, 41, 42, 43, 44, 45, 46, 0.5, 47),
         ])
 
-        common.step = generated.STEP_SUPPORT
-        self.assertIsNone(factory(api, ctypes.addressof(common)))
-        common.step = generated.STEP_SUPPORT_TOOLPATH
+        with self.assertRaises(IndexError):
+            batch.object_at(1)
         payload.object = None
-        self.assertIsNone(factory(api, ctypes.addressof(common)))
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
         payload.object = ctypes.c_void_p(32)
         payload.print = None
-        self.assertIsNone(factory(api, ctypes.addressof(common)))
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
         payload.print = ctypes.c_void_p(31)
         payload.generate_pattern = generated.SUPPORT_TOOLPATH_GENERATE_PATTERN()
-        self.assertIsNone(factory(api, ctypes.addressof(common)))
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
         payload.generate_pattern = generate_cb
         payload.resolve_pattern_id = generated.SUPPORT_TOOLPATH_RESOLVE_PATTERN_ID()
-        self.assertIsNone(factory(api, ctypes.addressof(common)))
-        common.data = None
-        self.assertIsNone(factory(api, ctypes.addressof(common)))
-        self.assertIsNone(factory(api, 0))
-        self.assertTrue(keepalive)
+        with self.assertRaises(ValueError):
+            batch.object_at(0)
 
     def test_progress_reports_visible_phase_and_finishes_after_all_runs(self):
         reports = []

@@ -59,8 +59,7 @@ Representative direct calls (branches are not a timeline):
         |-- Detail::validate_or_report()
         |-- orchestrator.get_active_plugins_for_step()
         |-- selected_plugins_per_object()
-        |-- pipeline: Detail::run_pipeline_plugin() [dispatch one selected subset and complete progress]
-        |-- legacy: Detail::run_object_step_plugin() -> complete_plugin()
+        |-- Detail::run_pipeline_plugin() [dispatch one selected subset and complete progress]
         `-- record provided role groups for the selected objects
 
 The providers call PatternCallbacks through payload function pointers, not
@@ -172,7 +171,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
                             surface.has_pos_bottom() ? (contact ? k_bottom_contact_role : k_bottom_interface_role) : k_sparse_role);
                     }
     for (const ObjectStepPlugin &entry : selected) {
-        // Both runners borrow records for valid Print indices and join before they return.
+        // The runner borrows records for valid Print indices and joins before returning.
         const auto make_record = [&print, &host_context](const size_t object_idx) {
             run_ctx_support_toolpath context = {};
             context.print = reinterpret_cast<const print_handle *>(&print);
@@ -182,24 +181,18 @@ void run_step(Orchestrator &orchestrator, Print &print)
             context.generate_pattern = &PatternCallbacks::generate;
             return context;
         };
-        if (const raw_pipeline_interface *table = entry.plugin->pipeline_interface()) {
-            std::vector<run_ctx_support_toolpath> objects;
-            std::vector<uint32_t> object_indices;
-            objects.reserve(entry.object_indices.size());
-            object_indices.reserve(entry.object_indices.size());
-            for (size_t idx : entry.object_indices) {
-                objects.push_back(make_record(idx));
-                object_indices.push_back(uint32_t(idx));
-            }
-            pipeline_support_toolpath_payload payload{uint32_t(objects.size()), objects.data(), object_indices.data(),
-                                                       uint32_t(print.objects().size())};
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT_TOOLPATH, *entry.plugin, *table, &payload,
-                                        {}, &first_error);
-        } else {
-            Detail::run_object_step_plugin(orchestrator, print, STEP_SUPPORT_TOOLPATH, *entry.plugin,
-                                           entry.object_indices, print.objects().size(), make_record, &first_error);
-            print.pipeline_progress().complete_plugin(STEP_SUPPORT_TOOLPATH, entry.plugin->get_id());
+        std::vector<run_ctx_support_toolpath> objects;
+        std::vector<uint32_t> object_indices;
+        objects.reserve(entry.object_indices.size());
+        object_indices.reserve(entry.object_indices.size());
+        for (size_t idx : entry.object_indices) {
+            objects.push_back(make_record(idx));
+            object_indices.push_back(uint32_t(idx));
         }
+        pipeline_support_toolpath_payload payload{uint32_t(objects.size()), objects.data(), object_indices.data(),
+                                                   uint32_t(print.objects().size())};
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT_TOOLPATH, *entry.plugin,
+                                    *entry.plugin->pipeline_interface(), &payload, {}, &first_error);
         // Only a joined, successful provider contributes its exclusive role group.
         for (const size_t idx : entry.object_indices)
             provided[idx].insert(entry.plugin->get_exclusive_group());

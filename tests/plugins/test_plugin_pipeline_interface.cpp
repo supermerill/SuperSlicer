@@ -1237,11 +1237,23 @@ TEST_CASE("Packaged Python reads the generated payload at each minimal step",
     finalize.object = const_object;
     pipeline_finalize_slicing_payload finalize_batch{1, &finalize};
     run_ctx_support_toolpath toolpath{};
+    toolpath.print = const_print;
     toolpath.object = const_object;
+    toolpath.resolve_pattern_id = [](const run_ctx_support_toolpath *, const char *) -> infill_pattern_runtime_id { return 0; };
+    toolpath.generate_pattern = [](const run_ctx_support_toolpath *, infill_pattern_runtime_id,
+        const layer_handle *, const layer_island_handle *, const layer_region_island_handle *,
+        const layer_region_handle *, const surface_handle *, const expolygon_collection_handle *,
+        const raw_infill_pattern_params *, extrusion_entity_handle *) -> int32_t { return 0; };
     const uint32_t index = 0;
     pipeline_support_toolpath_payload toolpath_batch{1, &toolpath, &index, 1};
     run_ctx_generate_support support{};
+    support.print = const_print;
     support.object = const_object;
+    support.resolve_pattern_id = [](const run_ctx_generate_support *, const char *) -> infill_pattern_runtime_id { return 0; };
+    support.generate_pattern = [](const run_ctx_generate_support *, infill_pattern_runtime_id,
+        const layer_handle *, const layer_island_handle *, const layer_region_island_handle *,
+        const layer_region_handle *, const surface_handle *, const expolygon_collection_handle *,
+        const raw_infill_pattern_params *, extrusion_entity_handle *) -> int32_t { return 0; };
     pipeline_generate_support_payload support_batch{1, &support};
     for (const Case &test : {Case{"pre_perimeter", STEP_PRE_PERIMETER, &pre_batch},
                             Case{"support_demand", STEP_SUPPORT_DEMAND, &demand},

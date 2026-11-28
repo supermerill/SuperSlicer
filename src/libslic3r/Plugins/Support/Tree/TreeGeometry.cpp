@@ -195,11 +195,6 @@ slic3r_api::StoredPolygonCollection diff_clipped(storage_handle *storage, const 
     return slic3r_api::clipper_diff(clipper(subject), trimmed_clip).to_polygon_collection();
 }
 
-void with_scratch_storage(const std::function<void(storage_handle *)> &work)
-{
-    with_scratch_storage(slic3r_api::PluginCall(nullptr), work);
-}
-
 void with_scratch_storage(slic3r_api::PluginCall call, const std::function<void(storage_handle *)> &work)
 {
     tree_parallel_for(call, 0, 1, [&](uint32_t, storage_handle *scratch) { work(scratch); });

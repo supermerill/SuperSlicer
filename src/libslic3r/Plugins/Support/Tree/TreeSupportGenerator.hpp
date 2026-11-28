@@ -47,15 +47,6 @@ void generate_tree_slabs(slic3r_api::PluginCall context, const slic3r_api::Print
                          std::vector<RoutedTree> &trees, bool organic, slic3r_api::Support::Common::GeneratedSupport &out,
                          const std::vector<RestingPart> &resting);
 
-// Draw routed trees outside an execution for standalone geometry checks.
-inline void generate_tree_slabs(std::nullptr_t, const slic3r_api::Print &print, const slic3r_api::Object &object,
-                                const slic3r_api::Support::Common::SupportParams &params, const TreeSettings &settings,
-                                std::vector<RoutedTree> &trees, bool organic, slic3r_api::Support::Common::GeneratedSupport &out,
-                                const std::vector<RestingPart> &resting)
-{
-    generate_tree_slabs(slic3r_api::PluginCall(nullptr), print, object, params, settings, trees, organic, out, resting);
-}
-
 // Snaps the bounds of the slabs onto the object print Z values within the tolerance of them, merges the support
 // bounds that lie within the tolerance of each other, and merges the slabs that collapse; the rules are explained at the
 // definition. object_zs is sorted and holds no duplicates. The tolerance is at least the 0.5 um that the tool ordering requires

@@ -30,8 +30,8 @@ static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MAJOR == 2u);
 static_assert(SLIC3R_PLUGIN_API_STEP_LAYER_HEIGHT_MINOR == 0u);
 static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MAJOR == 2u);
 static_assert(SLIC3R_PLUGIN_API_STEP_SLICING_MINOR == 0u);
-static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MAJOR == 2u);
-static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR == 1u);
+static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MAJOR == 3u);
+static_assert(SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR == 0u);
 
 namespace {
 const std::string plugin_types_abi = "[abi]\nslic3r_plugin_types.h=" +
@@ -359,26 +359,26 @@ TEST_CASE("Slicing requires the typed package ABI", "[plugins][abi][repository]"
     CHECK(metadata.compatibility.compatible() == (version == "2.0"));
 }
 
-// Accept the legacy support record and the batch, but not a future minor.
-TEST_CASE("Support accepts legacy and current package requirements", "[plugins][abi][repository]")
+// Accept only the supported major and minor for the support batch.
+TEST_CASE("Support requires the typed package ABI", "[plugins][abi][repository]")
 {
-    const std::string version = GENERATE(std::string("1.3"), std::string("1.4"), std::string("1.5"));
+    const std::string version = GENERATE(std::string("1.3"), std::string("1.4"), std::string("2.0"), std::string("2.1"));
     PluginPackageMetadata metadata;
     std::string error;
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
         plugin_types_abi + "steps/slic3r_step_support.h=" + version + "\n", metadata, error));
-    CHECK(metadata.compatibility.compatible() == (version != "1.5"));
+    CHECK(metadata.compatibility.compatible() == (version == "2.0"));
 }
 
-// Accept the unchanged object record and the new indexed batch.
-TEST_CASE("Support toolpath accepts legacy and current package requirements", "[plugins][abi][repository]")
+// Accept only the supported major and minor for the indexed toolpath batch.
+TEST_CASE("Support toolpath requires the typed package ABI", "[plugins][abi][repository]")
 {
-    const std::string version = GENERATE(std::string("2.0"), std::string("2.1"), std::string("2.2"));
+    const std::string version = GENERATE(std::string("2.0"), std::string("2.1"), std::string("3.0"), std::string("3.1"));
     PluginPackageMetadata metadata;
     std::string error;
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
         plugin_types_abi + "steps/slic3r_step_support_toolpath.h=" + version + "\n", metadata, error));
-    CHECK(metadata.compatibility.compatible() == (version != "2.2"));
+    CHECK(metadata.compatibility.compatible() == (version == "3.0"));
 }
 
 TEST_CASE("DLL and package validators share the same contract registry", "[plugins][abi][loader]")

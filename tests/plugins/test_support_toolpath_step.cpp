@@ -18,6 +18,7 @@
 #include "libslic3r/Api/plugin/cpp/AuxiliaryLayerHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/BridgeProperties.hpp"
@@ -133,7 +134,7 @@ public:
     mutable std::vector<uint32_t> indices;
     mutable std::vector<raw_pipeline_status> statuses;
 private:
-    // Share the sparse role and priority with the legacy provider.
+    // Share the sparse role and priority with the other toolpath provider.
     const char *id_impl() const noexcept override { return k_id; }
     slicing_step_t step_impl() const noexcept override { return STEP_SUPPORT_TOOLPATH; }
     const char *exclusive_group_impl() const noexcept override { return "support_toolpath_sparse"; }
@@ -657,10 +658,11 @@ struct SupportedPrint {
     }
 };
 // A support family whose first preference conflicts, so later declarations must not run.
-class RejectedSupportFamily final : public slic3r_api::PluginBase {
+class RejectedSupportFamily final
+    : public slic3r_api::PluginPipeline<pipeline_generate_support_payload, slic3r_api::EmptySession> {
 public:
     // Borrow the host for the lifetime of this process-local provider.
-    explicit RejectedSupportFamily(orchestrator_handle *host) : PluginBase(host) {}
+    explicit RejectedSupportFamily(orchestrator_handle *host) : PluginPipeline(host) {}
 private:
     // Return the stable test family id.
     const char *id_impl() const noexcept override { return "test.support.family.rejected"; }
@@ -677,8 +679,12 @@ private:
         Common::declare_toolpath_preferences(m_orchestrator, {"test.rejected.family"},
             Common::legacy_toolpath_preferences(Common::k_legacy_sparse_id));
     }
-    // Leave the borrowed context and all geometry unchanged.
-    void run_impl(const plugin_run_context *) const override {}
+    // This provider tests initialization and opens no support session.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        pipeline_generate_support_payload &) const override { return nullptr; }
+    // A skipped setup leaves geometry unchanged and does not dispatch this callback.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_generate_support_payload &,
+        slic3r_api::EmptySession &) const override {}
 };
 } // namespace
 
@@ -1072,8 +1078,8 @@ TEST_CASE("Per-object support toolpath selectors complete the pipeline progress 
     CHECK(count_calls(probes()[3]->id(), second) == 1);
 }
 
-// A pipeline subset and a legacy subset each complete one progress unit.
-TEST_CASE("Mixed toolpath dispatch completes progress before marking support material", "[plugins][support-toolpath]")
+// Two providers with disjoint object subsets each complete one progress unit.
+TEST_CASE("Indexed toolpath batches complete progress before marking support material", "[plugins][support-toolpath]")
 {
     const ScopedToolpathProbes activation;
     Orchestrator &host = Orchestrator::instance();

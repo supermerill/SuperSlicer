@@ -134,22 +134,6 @@ void fill_with_perimeter(storage_handle *storage, const Surface &surface, const 
 // the pattern service. A stopping run exits through silent PluginCancelled: the cause already has its message, the
 // step error names it, or the runner rethrows the print cancellation. An ordinary refusal throws std::runtime_error
 // without changing its diagnostic.
-InnerFill pattern_service_fill(const plugin_run_context *context, const run_ctx_support_toolpath &payload, infill_pattern_runtime_id pattern_id,
-                               const raw_infill_pattern_params &params, const layer_handle *layer,
-                               const layer_island_handle *island, const layer_region_island_handle *region_island,
-                               const layer_region_handle *primary_region)
-{
-    return [context, &payload, pattern_id, &params, layer, island, region_island, primary_region](const surface_handle *surface,
-                                                                                         MutableExtrusionEntity output) {
-        if (payload.generate_pattern == nullptr ||
-            payload.generate_pattern(&payload, pattern_id, layer, island, region_island, primary_region, surface, nullptr,
-                                     &params, output.mutable_handle()) == 0) {
-            throw_if_cancelled(context);
-            throw std::runtime_error("The support pattern service could not fill a perimeter-wrapped area.");
-        }
-    };
-}
-
 InnerFill pattern_service_fill(PluginCall call, const run_ctx_support_toolpath &payload, infill_pattern_runtime_id pattern_id,
                                const raw_infill_pattern_params &params, const layer_handle *layer,
                                const layer_island_handle *island, const layer_region_island_handle *region_island,

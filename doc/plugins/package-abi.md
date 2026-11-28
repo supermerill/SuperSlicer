@@ -108,14 +108,14 @@ not admitted.
 The volume 2.1 slicing helper adapts the pipeline call to the volume
 cancellation callback.
 
-`STEP_SUPPORT` 1.4 adds `pipeline_generate_support_payload`, an array of the
+`STEP_SUPPORT` 2.0 requires `pipeline_generate_support_payload`, an array of the
 unchanged object records in Print order. The records share one host-owned
-pattern service and remain valid through finalization. Legacy callbacks keep
-receiving one object record at a time.
+pattern service and remain valid through finalization.
 
-`STEP_SUPPORT_TOOLPATH` 2.1 adds a borrowed batch of the unchanged object
+`STEP_SUPPORT_TOOLPATH` 3.0 requires a borrowed batch of the unchanged object
 records, their indices in the Print and the total number of objects.
 The batch includes only objects that selected the receiving provider.
+Neither step admits a provider that supplies only the legacy callbacks.
 
 The initialization callback returns an error identifier: zero
 means success; nonzero results disable the instance with a diagnostic. The

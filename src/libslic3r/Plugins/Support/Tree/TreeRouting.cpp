@@ -329,7 +329,7 @@ std::vector<RoutedTree> route_trees(const slic3r_api::Print &print, const slic3r
     for (const TipSource &source : sources)
         max_layer = std::max(max_layer, source.layer);
     const Common::PatternService patterns(&record);
-    TreeVolumes volumes(object, print, settings, support.storage, context);
+    TreeVolumes volumes(object, print, settings, support.storage, context, slic3r_api::CancellationToken(context));
     volumes.precalculate(max_layer);
     std::vector<SupportElements> move_bounds(object.layer_count());
     generate_initial_areas(volumes, settings, params, patterns, sources, move_bounds, support.storage, context);

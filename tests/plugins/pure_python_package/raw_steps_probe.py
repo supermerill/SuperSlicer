@@ -1,4 +1,4 @@
-"""Verify the generated record lent by each minimal pipeline step.
+"""Verify the record or view lent by each minimal pipeline step.
 
 The native test supplies one record of the real C type per step and runs
 the loaded provider. The provider reads the first object or Print and
@@ -7,6 +7,7 @@ plan handles, then reports the role before returning.
 
 import slic3r_api_generated as raw
 from slic3r_pipeline import PluginPipeline, Session
+from steps.execution import SupportBatch, SupportToolpathBatch
 
 
 _RECORDS = {
@@ -16,13 +17,13 @@ _RECORDS = {
     raw.STEP_EXTRUSION_EDIT: ("extrusion_edit", raw.RunCtxExtrusionEdition),
     raw.STEP_ORDERING: ("ordering", raw.RunCtxExtrusionOrdering),
     raw.STEP_FINALIZE_SLICING: ("finalize_slicing", raw.PipelineFinalizeSlicingPayload),
-    raw.STEP_SUPPORT_TOOLPATH: ("support_toolpath", raw.PipelineSupportToolpathPayload),
-    raw.STEP_SUPPORT: ("support", raw.PipelineGenerateSupportPayload),
+    raw.STEP_SUPPORT_TOOLPATH: ("support_toolpath", SupportToolpathBatch),
+    raw.STEP_SUPPORT: ("support", SupportBatch),
 }
 
 
 class RawStepProbe(PluginPipeline):
-    """Read a native payload without constructing an additional SDK view."""
+    """Read the payload supplied by the SDK for the assigned step."""
 
     def __init__(self, api, step):
         """Bind the host API, known record class and report name to the step."""
@@ -38,7 +39,14 @@ class RawStepProbe(PluginPipeline):
     def pipeline_run(self, execution, session):
         """Read the correctly typed record and verify the borrowed input is present."""
         record = execution.payload
-        if hasattr(record, "objects"):
+        if isinstance(record, SupportBatch):
+            assert record.object_count() == 1
+            assert record.object_at(0).support_object().address
+        elif isinstance(record, SupportToolpathBatch):
+            assert record.object_count() == 1
+            assert record.object_at(0).support_toolpath_object().address
+            assert record.object_index_at(0) < record.total_object_count()
+        elif hasattr(record, "objects"):
             assert record.count == 1
             first = record.objects[0]
             assert first if self.role == "support_demand" else first.object

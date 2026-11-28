@@ -726,7 +726,8 @@ double slot_root_radius(const char *xy_spacing, const double room_mm, size_t &tr
     foot_step = routed.settings.foot_cache_step;
     // The steps of the cache radii, with the same settings as the routing.
     PluginStorage storage;
-    const TF::TreeVolumes volumes(SG::object_view(print.object(0)), SG::print_view(print), routed.settings, SG::handle(storage), nullptr);
+    const Slic3r::Test::SupportTree::SupportTestExecution execution(&print);
+    const TF::TreeVolumes volumes(SG::object_view(print.object(0)), SG::print_view(print), routed.settings, SG::handle(storage), execution.call(), execution.token());
     table_limit = 0;
     for (coord_t radius = 1, limit; (limit = volumes.ceilRadius(radius)) <= scale_i(room_mm); radius = limit + 1)
         table_limit = limit;

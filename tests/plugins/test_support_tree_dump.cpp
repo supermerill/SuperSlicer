@@ -170,7 +170,7 @@ void dump_one(Dump &dump, const DumpCase &current, Print &print)
     dump_routing(dump, prefix + "/routing", routed.trees);
     dump_slabs(dump, prefix + "/routed_contacts", routed.support);
     const bool organic = std::string(current.style) == "organic";
-    TF::generate_tree_slabs(nullptr, SG::print_view(print), SG::object_view(object), routed.params, routed.settings, routed.trees, organic, routed.support, routed.resting);
+    TF::generate_tree_slabs(ST::SupportTestExecution(&print).call(), SG::print_view(print), SG::object_view(object), routed.params, routed.settings, routed.trees, organic, routed.support, routed.resting);
     dump_routing(dump, prefix + "/routing_smoothed", routed.trees);
     dump_slabs(dump, prefix, routed.support);
 }
@@ -239,7 +239,8 @@ void dump_volumes(Dump &dump, const std::string &prefix, const Print &print, con
     const TF::LayerIndex layers = TF::LayerIndex(object.layer_count());
     // The storage owns the areas of the volumes, so it is declared first and destroyed last.
     PluginStorage storage;
-    Volumes volumes(SG::object_view(object), SG::print_view(print), settings, reinterpret_cast<storage_handle *>(&storage), nullptr);
+    const ST::SupportTestExecution execution;
+    Volumes volumes(SG::object_view(object), SG::print_view(print), settings, reinterpret_cast<storage_handle *>(&storage), execution.call(), execution.token());
     volumes.precalculate(layers - 1);
     const std::set<coord_t> radii{settings.min_radius, settings.branch_radius, settings.bp_radius};
     const std::vector<std::pair<Volumes::AvoidanceType, const char *>> types{

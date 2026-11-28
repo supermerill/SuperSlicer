@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The C++ SDK adds `CancellationToken(context, is_cancelled)` to combine
+  host cancellation with a plugin-owned stop source. This does not change
+  the C ABI.
+
 - Typed parallel callbacks do not install their run on the worker thread.
   A generic Orchestrator 5.1 call made without a Print uses the shared
   legacy stop flag, not the pipeline caller's run. The generic runner does

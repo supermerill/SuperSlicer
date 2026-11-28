@@ -52,17 +52,13 @@ struct TreeSlicing {
     // Float Z and output slot, sorted once before parallel readers; equal float heights use output-slot order.
     std::vector<std::pair<float, uint32_t>> cuts;
     slic3r_api::PluginCall context;
-    const plugin_run_context *standalone_context;
+    slic3r_api::CancellationToken stop;
     std::vector<std::vector<TreeSection>> sections;
 };
 
-// Join one mesh job per tree, then move its kept sections into the output storage
-// in tree order. The caller keeps the borrowed heights, trees and context alive
-// through the join. Slicing and cancellation failures leave by exception.
-std::vector<slic3r_api::StoredPolygonCollection> slice_meshes(storage_handle *out_storage, const std::vector<RoutedTree> &trees,
-    const std::vector<coord_t> &slice_z, slic3r_api::PluginCall context, const plugin_run_context *standalone_context);
 
-// The job of one tree: slices each of its paths (the cancellation is checked before each path) and keeps the sections of the tree.
+// Check the borrowed stop source on entry and before each path, then retain
+// only that tree's sections in the output storage. Cancellation unwinds the job.
 void slice_tree(uint32_t tree_idx, storage_handle *scratch, TreeSlicing *slicing);
 // Extrudes one path into a mesh, slices it at the Z values it crosses in one call, and appends its non-empty sections to the tree's.
 void slice_path(storage_handle *scratch, const TreeSlicing &slicing, const RoutedTree &tree, const std::vector<size_t> &path,
@@ -96,36 +92,20 @@ int next_in_ring(int i, int ibegin, int iend);
 } // namespace
 
 // Indexes borrowed slice heights as sorted float/output-slot pairs before parallel tree jobs, then slices inclusive mesh spans;
-// slice counts must fit uint32_t; trees and context outlive synchronous jobs, out_storage owns returned sections,
+// slice counts must fit uint32_t; trees, call and stop source outlive synchronous jobs, out_storage owns returned sections,
 // and slicing/cancellation/allocation failures propagate.
 std::vector<slic3r_api::StoredPolygonCollection> slice_branch_meshes(storage_handle *out_storage, const std::vector<RoutedTree> &trees,
-                                                                     const std::vector<coord_t> &slice_z, slic3r_api::PluginCall context)
-{
-    return slice_meshes(out_storage, trees, slice_z, context, nullptr);
-}
-
-std::vector<slic3r_api::StoredPolygonCollection> slice_branch_meshes(storage_handle *out_storage, const std::vector<RoutedTree> &trees,
-                                                                     const std::vector<coord_t> &slice_z, const plugin_run_context *context)
-{
-    return slice_meshes(out_storage, trees, slice_z, slic3r_api::PluginCall(nullptr), context);
-}
-
-namespace {
-std::vector<slic3r_api::StoredPolygonCollection> slice_meshes(storage_handle *out_storage, const std::vector<RoutedTree> &trees,
-    const std::vector<coord_t> &slice_z, slic3r_api::PluginCall context, const plugin_run_context *standalone_context)
+    const std::vector<coord_t> &slice_z, slic3r_api::PluginCall context, slic3r_api::CancellationToken stop)
 {
     assert(slice_z.size() <= std::numeric_limits<uint32_t>::max());
-    TreeSlicing slicing{ out_storage, trees, {}, context, standalone_context, std::vector<std::vector<TreeSection>>(trees.size()) };
+    TreeSlicing slicing{ out_storage, trees, {}, context, stop, std::vector<std::vector<TreeSection>>(trees.size()) };
     slicing.cuts.reserve(slice_z.size());
     for (size_t idx = 0; idx < slice_z.size(); ++idx)
         slicing.cuts.emplace_back(float(unscaled(slice_z[idx])), uint32_t(idx));
     std::sort(slicing.cuts.begin(), slicing.cuts.end());
     // Each tree is a separate job that draws its branch paths.
-    if (context.context() != nullptr)
-        tree_parallel_for(context, 0, uint32_t(trees.size()),
-            [&](uint32_t index, storage_handle *scratch) { slice_tree(index, scratch, &slicing); });
-    else
-        slic3r_api::parallel_for_storage_with_progress(0, uint32_t(trees.size()), standalone_context, nullptr, &slice_tree, &slicing);
+    tree_parallel_for(context, 0, uint32_t(trees.size()),
+        [&](uint32_t index, storage_handle *scratch) { slice_tree(index, scratch, &slicing); });
 
     // Joins the sections in tree order, then in path order: the same order as a serial loop over the trees.
     std::vector<slic3r_api::StoredPolygonCollection> sections;
@@ -138,12 +118,13 @@ std::vector<slic3r_api::StoredPolygonCollection> slice_meshes(storage_handle *ou
     return sections;
 }
 
+namespace {
 void slice_tree(uint32_t tree_idx, storage_handle *scratch, TreeSlicing *slicing)
 {
     const RoutedTree &tree = slicing->trees[tree_idx];
+    slicing->stop.throw_if_cancelled();
     for (const std::vector<size_t> &path : node_paths(tree)) {
-        slic3r_api::throw_if_cancelled(slicing->context);
-        slic3r_api::throw_if_cancelled(slicing->standalone_context);
+        slicing->stop.throw_if_cancelled();
         slice_path(scratch, *slicing, tree, path, slicing->sections[tree_idx]);
     }
 }
@@ -179,9 +160,7 @@ void slice_path(storage_handle *scratch, const TreeSlicing &slicing, const Route
     // base MeshSlicingParams and gives the raw loops, as the legacy slice_mesh() did.
     slic3r_api::Support::Common::Counters::add(slic3r_api::Support::Common::Counters::totals.slicing_calls);
     slic3r_api::Support::Common::Counters::add(slic3r_api::Support::Common::Counters::totals.z_slices, zs.size());
-    std::vector<slic3r_api::StoredPolygonCollection> cut_sections = slicing.context.context() != nullptr
-        ? stored_mesh.slice_to_polygons(scratch, params, zs, slicing.context)
-        : stored_mesh.slice_to_polygons(scratch, params, zs, slicing.standalone_context);
+    std::vector<slic3r_api::StoredPolygonCollection> cut_sections = stored_mesh.slice_to_polygons(scratch, params, zs, slicing.context);
     for (size_t cut = 0; cut < cuts.size(); ++cut) {
         if (cut_sections[cut].empty())
             continue;

@@ -23,12 +23,12 @@ Sampling the INFILL_PATTERN plugins from STEP_SUPPORT
 =====================================================
 
 A support family that wants the lines of a fill pattern, for example to place the
-tips of a tree, calls the pattern callbacks of run_ctx_generate_support (ABI 1.2).
+tips of a tree, calls the pattern callbacks of its borrowed run_ctx_generate_support record.
 The raw callbacks need a recipe (raw_infill_pattern_params), a surface, an output
 entity and the flattening of the result. Common::fill_recipe (include SupportPaths.hpp directly) builds the recipe;
 PatternService resolves its pattern and fills a temporary surface, returning flattened lines:
 
-    const slic3r_api::Support::Common::PatternService patterns(plugin_ctx_as_generate_support(context));
+    const slic3r_api::Support::Common::PatternService patterns(&batch.objects[index]);
     const infill_pattern_runtime_id id = patterns.resolve("rectilinear");
     const raw_infill_pattern_params recipe = fill_recipe(id, RAW_EXTRUSION_ROLE_SUPPORT_MATERIAL,
         params.base_flow, params.base_flow_mm.spacing, 0.25f, params.base_angle);
@@ -52,9 +52,7 @@ worker threads of a family. The payload must outlive the instance.
 class PatternService
 {
 public:
-    // The payload received by the family. Throws std::runtime_error when it is null (plugin_ctx_as_generate_support returns NULL in
-    // the context of another step) or has no pattern callback. A plugin that requires slic3r_step_support.h 1.2 is not loaded by an
-    // older host, whose payload has no such fields, so the callback checks reject a payload built by hand (the tests).
+    // Borrow the assigned object record. Throw std::runtime_error if it or either pattern callback is missing.
     explicit PatternService(const run_ctx_generate_support *payload) : m_payload(payload)
     {
         if (payload == nullptr || payload->resolve_pattern_id == nullptr || payload->generate_pattern == nullptr)

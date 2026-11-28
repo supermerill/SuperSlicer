@@ -1525,6 +1525,30 @@ TEST_CASE("Slicing steps reject legacy callbacks at activation", "[plugins][orch
     CHECK(state.storage == nullptr);
 }
 
+// Refuse a support provider that implements only the old callbacks, even through the generic runner.
+TEST_CASE("Support steps reject legacy callbacks at activation", "[plugins][orchestrator][abi][support-admission]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static ServicePluginState providers[2];
+    const unsigned index = GENERATE(0u, 1u);
+    ServicePluginState &state = providers[index];
+    state.id = index == 0 ? "test.old_support" : "test.old_support_toolpath";
+    state.step = index == 0 ? STEP_SUPPORT : STEP_SUPPORT_TOOLPATH;
+    state.exclusive_group = "";
+    prepare_service_data(state);
+    REQUIRE(host.register_plugin({&state, service_vtable()}));
+    Plugin *plugin = host.get_plugin(state.id);
+    REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->has_legacy_lifecycle());
+    const ScopeGuard deactivate([&] { host.set_plugin_active(plugin, false); });
+    CHECK_FALSE(host.set_plugin_active(plugin, true));
+    CHECK_FALSE(host.is_plugin_active(plugin));
+    CHECK(plugin->pipeline_interface() == nullptr);
+    CHECK(host.execute_plugin(*plugin, nullptr, nullptr, 0, true) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
+    CHECK(state.storage == nullptr);
+}
+
 TEST_CASE("Clear callbacks track Print state and checkpoint boundaries",
           "[plugins][orchestrator][clear][checkpoint]")
 {

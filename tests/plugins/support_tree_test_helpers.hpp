@@ -21,8 +21,8 @@
    ambiguous reference must stop the comparison, not be compared partially.
 
    The routing and the tip sampler need a STEP_SUPPORT context with the pattern callbacks: SupportPatternContext
-   (support_pattern_test_context.hpp) builds one from a test-owned service, and Routed owns one. The generators of the slabs
-   (generate_tree_slabs) still run with a null context, as the other tree tests do.
+   (support_pattern_test_context.hpp) builds one from a test-owned service, and Routed owns one. SupportTestExecution
+   supplies the host call for geometry checks that need worker scratch but do not sample patterns.
 
    canonical_ring() below is not the one of clipper_offset_test_helpers.hpp: that one starts the ring at its first smallest point
    only, while this one breaks ties between equal points by the points that follow, so that the form is unique for any ring. */
@@ -50,6 +50,40 @@
 
 namespace Slic3r::Test::SupportTree {
 namespace TF = Slic3r::TreeFamily;
+
+class SupportTestExecution
+{
+public:
+    // Own a support call for joined geometry work. A supplied Print must outlive this scope.
+    explicit SupportTestExecution(Print *print = nullptr)
+        : m_execution(Orchestrator::instance(), provider(),
+                      print, STEP_SUPPORT, m_run, ServiceFailurePolicy::Local) {}
+
+    // Borrow the call until this execution ends.
+    slic3r_api::PluginCall call() const { return slic3r_api::PluginCall(m_execution.handle()); }
+
+    // Poll the same execution that supplies worker scratch.
+    slic3r_api::CancellationToken token() const { return slic3r_api::CancellationToken(call()); }
+
+    // Request a stop on these jobs only.
+    void stop() { m_execution.request_stop(); }
+
+    // Clear the stop after all jobs have returned so a test can retry the same operation.
+    void reset_stop() { m_run.reset_plugin_cancel(); }
+
+private:
+    // Ensure the registered tree provider exists before binding the call.
+    static Plugin &provider()
+    {
+        ::Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+        Plugin *plugin = Orchestrator::instance().get_plugin("support.family.tree");
+        REQUIRE(plugin != nullptr);
+        return *plugin;
+    }
+
+    Orchestrator::RunContext m_run;
+    PluginExecution m_execution;
+};
 
 // The positions of the routed nodes are API points; the checks that compare them with native geometry convert them.
 inline Point to_point(c_point point) { return Point(point.x, point.y); }

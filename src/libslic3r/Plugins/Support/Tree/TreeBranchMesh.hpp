@@ -6,7 +6,8 @@
    Slicing the tube at the middle of a slab gives the section of the branch in that slab. Tree branches are drawn as
    circles instead (TreeSupportGenerator.cpp).
 
-       const std::vector<slic3r_api::StoredPolygonCollection> sections = slice_branch_meshes(out_storage, trees, slice_z, context); */
+       const std::vector<slic3r_api::StoredPolygonCollection> sections =
+           slice_branch_meshes(out_storage, trees, slice_z, call, slic3r_api::CancellationToken(call)); */
 #ifndef plugins_support_tree_branch_mesh_hpp_
 #define plugins_support_tree_branch_mesh_hpp_
 
@@ -27,10 +28,7 @@ namespace Slic3r::TreeFamily {
 // The cancellation of the context is checked before each job and before each branch path; the slicing of one path checks it too, at the
 // coarse granularity of the native slicer (see triangle_mesh_slice_to_polygons() in slic3r_volume.h). An invalid mesh (the host refuses it) throws std::invalid_argument.
 std::vector<slic3r_api::StoredPolygonCollection> slice_branch_meshes(storage_handle *out_storage, const std::vector<RoutedTree> &trees,
-                                                                     const std::vector<coord_t> &slice_z, slic3r_api::PluginCall context);
-// Slice outside a pipeline execution with the standalone cancellation callback.
-std::vector<slic3r_api::StoredPolygonCollection> slice_branch_meshes(storage_handle *out_storage, const std::vector<RoutedTree> &trees,
-                                                                     const std::vector<coord_t> &slice_z, const plugin_run_context *context);
+    const std::vector<coord_t> &slice_z, slic3r_api::PluginCall call, slic3r_api::CancellationToken stop);
 
 } // namespace Slic3r::TreeFamily
 

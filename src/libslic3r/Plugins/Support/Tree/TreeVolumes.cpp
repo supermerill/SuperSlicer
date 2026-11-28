@@ -146,19 +146,9 @@ std::vector<coord_t> build_radius_steps(const coord_t min_radius, const coord_t 
 // Copies settings and caches simplified real-layer rings in run_storage, reserving empty per-layer union collections for lazy initialization; views are borrowed during construction. Cancellation
 // and allocation failures propagate; the supplied storage and the context, when non-null, must outlive the resulting volumes.
 TreeVolumes::TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings, storage_handle *run_storage,
-                         const plugin_run_context *context)
-    : TreeVolumes(object, print, settings, run_storage, slic3r_api::PluginCall(nullptr), context)
-{}
-
-TreeVolumes::TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings, storage_handle *run_storage,
-                         slic3r_api::PluginCall call)
-    : TreeVolumes(object, print, settings, run_storage, call, nullptr)
-{}
-
-TreeVolumes::TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings, storage_handle *run_storage,
-                         slic3r_api::PluginCall call, const plugin_run_context *legacy_context) :
+                         slic3r_api::PluginCall call, slic3r_api::CancellationToken stop) :
     m_call(call),
-    m_stop(call.context() != nullptr ? slic3r_api::CancellationToken(call) : slic3r_api::CancellationToken(legacy_context)),
+    m_stop(stop),
     m_run_storage(run_storage),
     m_min_resolution(settings.resolution),
     m_support_rests_on_model(settings.support_rests_on_model),
@@ -184,9 +174,7 @@ TreeVolumes::TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Pri
     // obstacles of the branches.
     // The helper checks the context before and after slicing each volume and between its cleaned layers; the slicing of one mesh
     // checks it too, at the coarse granularity of the native slicer.
-    m_anti_overhang = call.context() != nullptr
-        ? Common::slice_support_volumes(print, object, RAW_VOLUME_TYPE_NO_SUPPORT_ZONE, run_storage, call)
-        : Common::slice_support_volumes(print, object, RAW_VOLUME_TYPE_NO_SUPPORT_ZONE, run_storage, legacy_context);
+    m_anti_overhang = Common::slice_support_volumes(print, object, RAW_VOLUME_TYPE_NO_SUPPORT_ZONE, run_storage, call);
     const uint32_t layer_count = object.layer_count();
     m_layer_outlines.reserve(layer_count);
     m_layer_outline_regions.reserve(layer_count);

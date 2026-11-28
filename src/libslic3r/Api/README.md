@@ -27,6 +27,11 @@ Developer guides:
 
 Useful C++ entry points:
 
+- `plugin/cpp/PluginCall.hpp` provides `CancellationToken(call)` to poll
+  host cancellation. Use `CancellationToken(context, is_cancelled)` to
+  combine it with a plugin-owned source. The token only borrows `context`;
+  keep it alive until every polling worker has joined. The callback must be
+  safe to call concurrently and must not throw. A default token never stops.
 - `plugin/cpp/OrchestratorViews.hpp` registers runtime service steps, selects
   providers and executes their `setup` / `setup_run` / `run` lifecycle.
 - `plugin/cpp/GuiRuleHelpers.hpp` builds and registers GUI activation rules

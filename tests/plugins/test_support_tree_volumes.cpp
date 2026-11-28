@@ -113,7 +113,8 @@ void check_physical_gap_ledge(bool variable, double band_z, const char *uniform_
     const TF::TreeSettings settings = ST::tree_settings(print, object, params);
     REQUIRE(settings.support_rests_on_model);
     PluginStorage storage;
-    Volumes volumes(SG::object_view(object), SG::print_view(print), settings, SG::handle(storage), nullptr);
+    const Test::SupportTree::SupportTestExecution execution;
+    Volumes volumes(SG::object_view(object), SG::print_view(print), settings, SG::handle(storage), execution.call(), execution.token());
     size_t above_hits = 0, below_hits = 0, placeable_hits = 0;
     for (size_t layer = 0; layer < object.layer_count(); ++layer) {
         CAPTURE(variable, band_z, j, layer);
@@ -222,7 +223,8 @@ void check_collision_ramp(bool virtual_top)
     const coord_t extra = virtual_top ? 7 * xy / 12 : 5 * xy / 8;
     const Point probe(bounds.max.x() + radius + extra, (bounds.min.y() + bounds.max.y()) / 2);
     PluginStorage storage;
-    Volumes volumes(SG::object_view(object), SG::print_view(print), settings, SG::handle(storage), nullptr);
+    const Test::SupportTree::SupportTestExecution execution;
+    Volumes volumes(SG::object_view(object), SG::print_view(print), settings, SG::handle(storage), execution.call(), execution.token());
     bool correct_contains = false;
     for (const Polygon &polygon : SG::native(volumes.getCollision(radius, layer)))
         if (polygon.contains(probe))
@@ -230,7 +232,7 @@ void check_collision_ramp(bool virtual_top)
     CHECK(correct_contains);
     TF::TreeSettings truncated = settings;
     truncated.z_distance_top_layers[layer] = 1;
-    Volumes one_layer(SG::object_view(object), SG::print_view(print), truncated, SG::handle(storage), nullptr);
+    Volumes one_layer(SG::object_view(object), SG::print_view(print), truncated, SG::handle(storage), execution.call(), execution.token());
     bool truncated_contains = false;
     for (const Polygon &polygon : SG::native(one_layer.getCollision(radius, layer)))
         if (polygon.contains(probe))
@@ -285,6 +287,7 @@ struct Scene {
     Print            print;
     Model            model;
     TF::TreeSettings settings;
+    Test::SupportTree::SupportTestExecution execution{&print};
 
     explicit Scene(bool build_plate_only = false, const char *xy_spacing = "3")
     {
@@ -297,8 +300,12 @@ struct Scene {
         settings = Slic3r::Test::SupportTree::tree_settings(print, print.object(0), SG::params(print, print.object(0)));
     }
     const PrintObject &object() const { return print.object(0); }
-    // New volumes over the first object, owning their areas in the storage of the scene; the context (nullptr never cancels) is the one they check.
-    Volumes volumes(const plugin_run_context *context = nullptr) { return Volumes(SG::object_view(object()), SG::print_view(print), settings, SG::handle(storage), context); }
+    // Build volumes over the first object, keeping the call and area storage in the scene.
+    Volumes volumes() { return volumes(execution.token()); }
+
+    // Keep the same worker execution while borrowing a combined stop source.
+    Volumes volumes(slic3r_api::CancellationToken stop)
+    { return Volumes(SG::object_view(object()), SG::print_view(print), settings, SG::handle(storage), execution.call(), stop); }
 };
 
 // One area that TreeVolumes can give: its kind and the arguments of the getter.
@@ -448,26 +455,20 @@ TEST_CASE("Support volume overloads share geometry and honour the explicit call'
 
     tbb::task_arena arena(1);
     arena.execute([&] {
-        const auto single_legacy = Common::slice_support_modifier_volume(zones[0], zs, params, storage, nullptr);
         const auto single_call = Common::slice_support_modifier_volume(zones[0], zs, params, storage, call);
-        const auto union_legacy = Common::slice_support_volumes(print_view, object, type, zs, storage, nullptr);
         const auto union_call = Common::slice_support_volumes(print_view, object, type, zs, storage, call);
-        const auto object_legacy = Common::slice_support_volumes(print_view, object, type, storage, nullptr);
         const auto object_call = Common::slice_support_volumes(print_view, object, type, storage, call);
-        REQUIRE(single_legacy.size() == zs.size());
+        const std::vector<ExPolygons> native = print.object(0).slice_support_volumes(ModelVolumeType::NO_SUPPORT_ZONE);
+        REQUIRE(native.size() == zs.size());
         REQUIRE(single_call.size() == zs.size());
-        REQUIRE(union_legacy.size() == zs.size());
         REQUIRE(union_call.size() == zs.size());
-        REQUIRE(object_legacy.size() == zs.size());
         REQUIRE(object_call.size() == zs.size());
         unsigned sliced_layers = 0;
         for (size_t layer = 0; layer < zs.size(); ++layer) {
             CAPTURE(layer);
             const auto &single = *reinterpret_cast<const ExPolygons *>(single_call[layer].handle());
             const auto &united = *reinterpret_cast<const ExPolygons *>(union_call[layer].handle());
-            CHECK(single == *reinterpret_cast<const ExPolygons *>(single_legacy[layer].handle()));
-            CHECK(united == *reinterpret_cast<const ExPolygons *>(union_legacy[layer].handle()));
-            CHECK(united == *reinterpret_cast<const ExPolygons *>(object_legacy[layer].handle()));
+            CHECK(PM::sym_diff_mm2(to_polygons(united), to_polygons(native[layer])) <= 1e-3);
             CHECK(united == *reinterpret_cast<const ExPolygons *>(object_call[layer].handle()));
             if (!united.empty()) {
                 ++sliced_layers;
@@ -497,13 +498,14 @@ size_t compare_zone_slices(const Print &print, storage_handle *run_storage, bool
     const std::vector<ExPolygons> native = print.object(0).slice_support_volumes(ModelVolumeType::NO_SUPPORT_ZONE);
     const std::vector<float> zs = slic3r_api::Support::Common::layer_slice_zs(object);
     const c_mesh_slicing_params params = slic3r_api::Support::Common::support_modifier_slicing_params(SG::print_view(print), object);
+    const ST::SupportTestExecution execution;
     const double resolution = scale_d(params.resolution);
     std::vector<Polygons> api(native.size());
     for (uint32_t idx = 0; idx < object.volume_count(); ++ idx) {
         if (object.volume(idx).type() != RAW_VOLUME_TYPE_NO_SUPPORT_ZONE)
             continue;
         const std::vector<slic3r_api::StoredExPolygonCollection> slices =
-            slic3r_api::Support::Common::slice_support_modifier_volume(object.volume(idx), zs, params, run_storage, nullptr);
+            slic3r_api::Support::Common::slice_support_modifier_volume(object.volume(idx), zs, params, run_storage, execution.call());
         REQUIRE(slices.size() == native.size());
         for (size_t layer_idx = 0; layer_idx < slices.size(); ++ layer_idx) {
             const slic3r_api::StoredPolygonCollection rings = TF::to_polygons(run_storage, slices[layer_idx]);
@@ -536,7 +538,8 @@ slic3r_api::StoredPolygonCollection zone_collision(storage_handle *run_storage, 
     Model model;
     make_zone_print(print, model, zones, type);
     const TF::TreeSettings settings = ST::tree_settings(print, print.object(0), SG::params(print, print.object(0)));
-    Volumes volumes(SG::object_view(print.object(0)), SG::print_view(print), settings, run_storage, nullptr);
+    const Test::SupportTree::SupportTestExecution execution(&print);
+    Volumes volumes(SG::object_view(print.object(0)), SG::print_view(print), settings, run_storage, execution.call(), execution.token());
     slic3r_api::StoredPolygonCollection copy(run_storage);
     copy.copy_from(volumes.getCollision(0, layer));
     return copy;
@@ -722,7 +725,8 @@ TEST_CASE("Soluble tree and organic masks allow support within 0.1 mm at zero XY
         Point(bounds.max.x() + scale_i(0.08), y + scale_i(0.1)),
         Point(bounds.max.x() + scale_i(0.02), y + scale_i(0.1))}};
     PluginStorage storage;
-    Volumes volumes(SG::object_view(object), SG::print_view(print), settings, SG::handle(storage), nullptr);
+    const Test::SupportTree::SupportTestExecution execution;
+    Volumes volumes(SG::object_view(object), SG::print_view(print), settings, SG::handle(storage), execution.call(), execution.token());
     const Polygons collision = SG::native(volumes.getCollision(0, layer));
     CHECK(intersection(probe, collision).empty());
     const Polygons printable = diff(probe, collision);
@@ -780,7 +784,8 @@ TEST_CASE("Precalculation without holefree collision keys completes", "[plugins]
     REQUIRE(settings.min_radius == settings.branch_radius);
 
     PluginStorage storage;
-    Volumes volumes(SG::object_view(print.object(0)), SG::print_view(print), settings, SG::handle(storage), nullptr);
+    const Test::SupportTree::SupportTestExecution execution(&print);
+    Volumes volumes(SG::object_view(print.object(0)), SG::print_view(print), settings, SG::handle(storage), execution.call(), execution.token());
     volumes.precalculate(reference_layers);
     CHECK(volumes.getCollision(settings.branch_radius, 1).size() > 0);
 }
@@ -824,32 +829,32 @@ TEST_CASE("Areas computed on demand equal the precalculated areas", "[plugins][s
     }
 }
 
-// The cancellation state of a fake host: it counts the is_cancelled calls and reports a cancellation from the call number cancel_from
-// (0: never) on, or at once when forced. The counter is atomic as the computations run on several threads. When group is set, the
-// call number group_from also cancels that TBB group (as a failing sibling task would); the call then reports a host cancellation
-// only when group_reports_cancel is set.
+// Count polls across workers. Stop the actual execution at the chosen poll,
+// or cancel its enclosing TBB group with or without also requesting a host stop.
 struct CancelHost {
-    std::atomic<int>  calls{ 0 };
+    Test::SupportTree::SupportTestExecution &execution;
+    mutable std::atomic<int> calls{ 0 };
     std::atomic<int>  cancel_from{ 0 };
-    std::atomic<bool> forced{ false };
     tbb::task_group_context *group = nullptr;
     int               group_from = 0;
     bool              group_reports_cancel = false;
 
-    plugin_run_context context()
+    // Borrow this counter and its execution until every worker returns.
+    slic3r_api::CancellationToken token() const
     {
-        plugin_run_context out = {};
-        out.host_context = reinterpret_cast<plugin_host_context *>(this);
-        out.is_cancelled = [](plugin_host_context *host_context) {
-            CancelHost &host = *reinterpret_cast<CancelHost *>(host_context);
+        return slic3r_api::CancellationToken(this, [](const void *context) {
+            const CancelHost &host = *static_cast<const CancelHost *>(context);
             const int call = ++ host.calls;
+            const int cancel_from = host.cancel_from.load();
             if (host.group != nullptr && call >= host.group_from) {
                 host.group->cancel_group_execution();
-                return host.group_reports_cancel ? 1 : 0;
+                if (host.group_reports_cancel)
+                    host.execution.stop();
+            } else if (cancel_from > 0 && call >= cancel_from) {
+                host.execution.stop();
             }
-            return (host.forced || (host.cancel_from > 0 && call >= host.cancel_from)) ? 1 : 0;
-        };
-        return out;
+            return host.execution.call().cancelled();
+        });
     }
 };
 
@@ -898,15 +903,15 @@ TEST_CASE("Interrupted per-layer union initialization remains retryable", "[plug
         const Request request{kind, scene.settings.branch_radius, 1};
         Volumes serial = scene.volumes();
         const Rings expected = rings(fetch(serial, request));
-        CancelHost host;
-        const plugin_run_context context = host.context();
-        Volumes volumes = scene.volumes(&context);
+        CancelHost host{scene.execution};
+        Volumes volumes = scene.volumes(host.token());
         if (kind == Kind::Placeable)
             volumes.getPlaceableAreas(0, 1);
         host.calls = 0;
         host.cancel_from = kind == Kind::Collision ? 2 : 1;
         REQUIRE_THROWS_AS(fetch(volumes, request), slic3r_api::PluginCancelled);
         host.cancel_from = 0;
+        scene.execution.reset_stop();
         CHECK(rings(fetch(volumes, request)) == expected);
     }
 }
@@ -945,10 +950,9 @@ TEST_CASE("A cancelled context interrupts the lazy computation of an area", "[pl
         const Rings expected = rings(fetch(reference, request));
 
         // Without cancellation, the request makes some number of checks.
-        CancelHost counter;
-        const plugin_run_context counting_context = counter.context();
+        CancelHost counter{scene.execution};
         {
-            Volumes volumes = scene.volumes(&counting_context);
+            Volumes volumes = scene.volumes(counter.token());
             volumes.precalculate(precalculated_layers);
             counter.calls = 0;
             CHECK(rings(fetch(volumes, request)) == expected);
@@ -961,9 +965,8 @@ TEST_CASE("A cancelled context interrupts the lazy computation of an area", "[pl
         // by the time it ended (calls >= cancel_from). Either way no partial area is kept.
         for (const int from : { 1, 2, total / 4, total / 2, total - 1, total }) {
             CAPTURE(from, total);
-            CancelHost host;
-            const plugin_run_context context = host.context();
-            Volumes volumes = scene.volumes(&context);
+            CancelHost host{scene.execution};
+            Volumes volumes = scene.volumes(host.token());
             volumes.precalculate(precalculated_layers);
             host.calls = 0;
             host.cancel_from = std::max(from, 1);
@@ -977,6 +980,7 @@ TEST_CASE("A cancelled context interrupts the lazy computation of an area", "[pl
                 CHECK(cancelled);
             CHECK(cancelled == (host.calls.load() >= host.cancel_from.load()));
             host.cancel_from = 0;
+            scene.execution.reset_stop();
             CHECK(rings(fetch(volumes, request)) == expected);
         }
     }
@@ -1014,20 +1018,19 @@ TEST_CASE("A TBB group that is cancelled interrupts the lazy computation of an a
 
     for (const bool host_cancelled : { true, false }) {
         CAPTURE(host_cancelled);
-        CancelHost host;
-        const plugin_run_context context = host.context();
-        Volumes volumes = scene.volumes(&context);
+        Volumes volumes = scene.volumes();
         volumes.precalculate(precalculated_layers);
 
         std::vector<Outcome> outcomes(requests.size(), Outcome::Returned);
         tbb::task_group_context group;
         tbb::parallel_for(0, 1, [&](int) {
             group.cancel_group_execution();
-            host.forced = host_cancelled;
+            if (host_cancelled)
+                scene.execution.stop();
             for (size_t idx = 0; idx < requests.size(); ++ idx)
                 outcomes[idx] = outcome_of([&] { fetch(volumes, requests[idx]); });
         }, group);
-        host.forced = false;
+        scene.execution.reset_stop();
 
         for (size_t idx = 0; idx < requests.size(); ++ idx) {
             CAPTURE(describe(requests[idx]));
@@ -1057,10 +1060,9 @@ TEST_CASE("A TBB group that is cancelled during a lazy computation leaves no par
         const Rings expected = rings(fetch(reference, request));
 
         // Without cancellation, the request makes some number of checks.
-        CancelHost counter;
-        const plugin_run_context counting_context = counter.context();
+        CancelHost counter{scene.execution};
         {
-            Volumes volumes = scene.volumes(&counting_context);
+            Volumes volumes = scene.volumes(counter.token());
             volumes.precalculate(precalculated_layers);
             counter.calls = 0;
             CHECK(rings(fetch(volumes, request)) == expected);
@@ -1072,9 +1074,8 @@ TEST_CASE("A TBB group that is cancelled during a lazy computation leaves no par
             for (const int from : { 1, 2, total / 4, total / 2, total - 1, total }) {
                 CAPTURE(host_reports, from, total);
                 tbb::task_group_context group;
-                CancelHost host;
-                const plugin_run_context context = host.context();
-                Volumes volumes = scene.volumes(&context);
+                CancelHost host{scene.execution};
+                Volumes volumes = scene.volumes(host.token());
                 volumes.precalculate(precalculated_layers);
                 host.calls = 0;
                 host.group = &group;
@@ -1090,6 +1091,7 @@ TEST_CASE("A TBB group that is cancelled during a lazy computation leaves no par
                 if (! host_reports)
                     CHECK(outcome != Outcome::PluginCancelled);
                 host.group = nullptr;
+                scene.execution.reset_stop();
                 CHECK(rings(fetch(volumes, request)) == expected);
             }
     }
@@ -1230,7 +1232,7 @@ TEST_CASE("Tree cache radii end the band at the foot radius and have no band wit
     const std::vector<coord_t> scale{ scale_i(0.4), scale_i(1.5), scale_i(2.6), scale_i(3.9), scale_i(5.85), scale_i(8.775) };
     SECTION("unaligned upper bound") {
         const coord_t foot = scale_i(3.65);
-        const Volumes volumes(SG::object_view(scene.object()), SG::print_view(scene.print), with_bp_radius(scene.settings, foot), SG::handle(scene.storage), nullptr);
+        const Volumes volumes(SG::object_view(scene.object()), SG::print_view(scene.print), with_bp_radius(scene.settings, foot), SG::handle(scene.storage), scene.execution.call(), scene.execution.token());
         // The end of the band is the foot radius: ... 3.5, then 3.65, then the scale steps above it.
         CHECK(volumes.ceilRadius(scale_i(3.5)) == scale_i(3.5));
         CHECK(volumes.ceilRadius(scale_i(3.5) + 1) == foot);
@@ -1251,12 +1253,12 @@ TEST_CASE("Tree cache radii end the band at the foot radius and have no band wit
     SECTION("no band") {
         // The foot radius not above the branch radius, or the start of the band not below its end: the scale.
         for (const coord_t foot : { start, branch, branch / 2 }) {
-            const Volumes volumes(SG::object_view(scene.object()), SG::print_view(scene.print), with_bp_radius(scene.settings, foot), SG::handle(scene.storage), nullptr);
+            const Volumes volumes(SG::object_view(scene.object()), SG::print_view(scene.print), with_bp_radius(scene.settings, foot), SG::handle(scene.storage), scene.execution.call(), scene.execution.token());
             CAPTURE(foot);
             CHECK(cache_steps(volumes, scale_i(9.)) == scale);
         }
         // One nanometre more of foot gives a band of one step.
-        const Volumes opened(SG::object_view(scene.object()), SG::print_view(scene.print), with_bp_radius(scene.settings, start + 1), SG::handle(scene.storage), nullptr);
+        const Volumes opened(SG::object_view(scene.object()), SG::print_view(scene.print), with_bp_radius(scene.settings, start + 1), SG::handle(scene.storage), scene.execution.call(), scene.execution.token());
         CHECK(opened.ceilRadius(start) == start);
         CHECK(opened.ceilRadius(start + 1) == start + 1);
     }
@@ -1268,13 +1270,13 @@ TEST_CASE("Tree cache radii follow the step of the foot band", "[plugins][suppor
     Scene scene(false, "0");
     TF::TreeSettings wide = scene.settings;
     wide.foot_cache_step = scale_i(0.4);
-    const Volumes wide_volumes(SG::object_view(scene.object()), SG::print_view(scene.print), wide, SG::handle(scene.storage), nullptr);
+    const Volumes wide_volumes(SG::object_view(scene.object()), SG::print_view(scene.print), wide, SG::handle(scene.storage), scene.execution.call(), scene.execution.token());
     const std::vector<coord_t> expected{ scale_i(0.4), scale_i(1.5), scale_i(1.9), scale_i(2.3), scale_i(2.7), scale_i(3.1), scale_i(3.5),
         scale_i(3.75), scale_i(3.9), scale_i(5.85), scale_i(8.775) };
     CHECK(cache_steps(wide_volumes, scale_i(9.)) == expected);
     TF::TreeSettings none = scene.settings;
     none.foot_cache_step = 0;
-    const Volumes plain(SG::object_view(scene.object()), SG::print_view(scene.print), none, SG::handle(scene.storage), nullptr);
+    const Volumes plain(SG::object_view(scene.object()), SG::print_view(scene.print), none, SG::handle(scene.storage), scene.execution.call(), scene.execution.token());
     CHECK(cache_steps(plain, scale_i(9.)) == std::vector<coord_t>{ scale_i(0.4), scale_i(1.5), scale_i(2.6), scale_i(3.9), scale_i(5.85), scale_i(8.775) });
 }
 

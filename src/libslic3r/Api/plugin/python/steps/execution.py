@@ -5,9 +5,12 @@
 
 """High-level Python views for the remaining execution-step payloads.
 
-Each legacy context validates both the step id and the payload before exposing
-borrowed host objects; the pipeline payloads are selected by the pipeline step
-that supplied their record. Data-tree and printing-plan handles are wrapped in their normal
+Address-based legacy views validate the step before exposing borrowed host
+objects; the pipeline payloads are selected by the pipeline step that supplied
+their record. Support and support-toolpath providers use Execution.payload to
+borrow their batch, then object_at() for each assigned record. Those records
+keep their original address when passed back to the pattern callbacks.
+Data-tree and printing-plan handles are wrapped in their normal
 Python views. The legacy G-code context returns the opaque firmware
 address; the pipeline writer borrows a typed view of that instance.
 
@@ -43,6 +46,7 @@ from slic3r_api_generated import (
     RunCtxFinalizeSlicing,
     RunCtxGenerateGcode,
     RunCtxGenerateSupport,
+    PipelineGenerateSupportPayload,
     RunCtxGenerateWipeTower,
     RunCtxGroupInfillRegions,
     RunCtxLayerExtrusionEdition,
@@ -52,6 +56,7 @@ from slic3r_api_generated import (
     RunCtxSkirtBrim,
     RunCtxSupportDemand,
     RunCtxSupportToolpath,
+    PipelineSupportToolpathPayload,
     STEP_EXTRUSION_EDIT,
     STEP_EXTRUSION_SIMPLIFICATION,
     STEP_GCODE,
@@ -62,10 +67,8 @@ from slic3r_api_generated import (
     STEP_PRE_INFILL,
     STEP_PRE_PERIMETER,
     STEP_SKIRT_BRIM,
-    STEP_SUPPORT,
     STEP_SUPPORT_DEMAND,
     STEP_SUPPORT_SPOT,
-    STEP_SUPPORT_TOOLPATH,
     STEP_WIPETOWER,
 )
 from slic3r_datatree_views import (
@@ -191,20 +194,24 @@ class InfillGroupingContext(_PrintObjectContext):
 
 
 @abi_requires_headers("steps/slic3r_step_support.h")
-class SupportContext(_PrintObjectContext):
-    """Read-only object context for the support-generation step."""
+class SupportObject:
+    """Borrow one support-generation record and its pattern callbacks."""
 
-    @classmethod
-    def from_support_run_context(cls, api, address: int):
-        """Validate the step, handles and pattern callbacks, returning None on mismatch."""
-        fields = ("print", "object", "resolve_pattern_id", "generate_pattern")
-        return cls._from_run_context(api, address, STEP_SUPPORT, RunCtxGenerateSupport, fields)
+    def __init__(self, api, payload: RunCtxGenerateSupport) -> None:
+        """Validate the required handles and keep the original record address for callbacks."""
+        if not all((payload.print, payload.object, payload.resolve_pattern_id, payload.generate_pattern)):
+            raise ValueError("Incomplete support object record")
+        self._api = api
+        self.payload = payload
+        self._payload_ptr = ctypes.pointer(payload)
 
     def support_print(self) -> Print:
-        return self._print()
+        """Borrow the Print until the session ends."""
+        return Print(self._api, self.payload.print)
 
     def support_object(self) -> Object:
-        return self._object()
+        """Borrow the assigned object until the session ends."""
+        return Object(self._api, self.payload.object)
 
     def support_resolve_pattern_id(self, plugin_id: str) -> int:
         """Runtime id of an INFILL_PATTERN plugin, valid only during this step run."""
@@ -236,22 +243,24 @@ class SupportContext(_PrintObjectContext):
 
 
 @abi_requires_headers("steps/slic3r_step_support_toolpath.h")
-class SupportToolpathContext(_PrintObjectContext):
-    """One object's support auxiliary surfaces, ready for toolpath algorithms."""
+class SupportToolpathObject:
+    """Borrow one object's support auxiliary surfaces and pattern callbacks."""
 
-    @classmethod
-    def from_support_toolpath_run_context(cls, api, address: int):
-        """Validate the step, handles and pattern callbacks, returning None on mismatch."""
-        fields = ("print", "object", "resolve_pattern_id", "generate_pattern")
-        return cls._from_run_context(api, address, STEP_SUPPORT_TOOLPATH, RunCtxSupportToolpath, fields)
+    def __init__(self, api, payload: RunCtxSupportToolpath) -> None:
+        """Validate the required handles and keep the original record address for callbacks."""
+        if not all((payload.print, payload.object, payload.resolve_pattern_id, payload.generate_pattern)):
+            raise ValueError("Incomplete support toolpath object record")
+        self._api = api
+        self.payload = payload
+        self._payload_ptr = ctypes.pointer(payload)
 
     def support_toolpath_print(self) -> Print:
         """The print being processed; use it only during this callback."""
-        return self._print()
+        return Print(self._api, self.payload.print)
 
     def support_toolpath_object(self) -> Object:
         """The object whose support auxiliary layers the algorithm processes."""
-        return self._object()
+        return Object(self._api, self.payload.object)
 
     def support_toolpath_resolve_pattern_id(self, plugin_id: str) -> int:
         """Runtime id of an INFILL_PATTERN plugin, valid only during this step run."""
@@ -273,6 +282,56 @@ class SupportToolpathContext(_PrintObjectContext):
             _void_p(region_island), _void_p(primary_region), _void_p(surface),
             _void_p(no_overlap_areas), params_ptr, _void_p(output),
         ))
+
+
+@abi_requires_headers("steps/slic3r_step_support.h")
+class SupportBatch:
+    """Borrow support-generation records in Print order."""
+
+    def __init__(self, api, _call, address: int) -> None:
+        """Borrow the batch at the address supplied by the loader."""
+        self._api = api
+        self._batch = PipelineGenerateSupportPayload.from_address(address)
+
+    def object_count(self) -> int:
+        """Return the number of assigned records."""
+        return self._batch.count
+
+    def object_at(self, index: int) -> SupportObject:
+        """Borrow the assigned object or raise IndexError for an invalid index."""
+        if not 0 <= index < self.object_count():
+            raise IndexError(index)
+        return SupportObject(self._api, self._batch.objects[index])
+
+
+@abi_requires_headers("steps/slic3r_step_support_toolpath.h")
+class SupportToolpathBatch:
+    """Borrow support toolpath records and their corresponding Print indices."""
+
+    def __init__(self, api, _call, address: int) -> None:
+        """Borrow the indexed batch at the address supplied by the loader."""
+        self._api = api
+        self._batch = PipelineSupportToolpathPayload.from_address(address)
+
+    def object_count(self) -> int:
+        """Return the number of assigned records."""
+        return self._batch.count
+
+    def total_object_count(self) -> int:
+        """Return the Print's object count, including unassigned objects."""
+        return self._batch.total_object_count
+
+    def object_index_at(self, index: int) -> int:
+        """Return the Print index of an assigned record or raise IndexError."""
+        if not 0 <= index < self.object_count():
+            raise IndexError(index)
+        return self._batch.object_indices[index]
+
+    def object_at(self, index: int) -> SupportToolpathObject:
+        """Borrow the assigned object or raise IndexError for an invalid index."""
+        if not 0 <= index < self.object_count():
+            raise IndexError(index)
+        return SupportToolpathObject(self._api, self._batch.objects[index])
 
 
 @abi_requires_headers("steps/slic3r_step_support_spot.h")
@@ -707,10 +766,12 @@ __all__ = [
     "PreInfillContext",
     "PrePerimeterContext",
     "SkirtBrimContext",
-    "SupportContext",
+    "SupportBatch",
+    "SupportObject",
     "SupportDemandContext",
     "SupportSpotContext",
-    "SupportToolpathContext",
+    "SupportToolpathBatch",
+    "SupportToolpathObject",
     "WipeTowerContext",
     "WipeTowerPayload",
 ]

@@ -5,8 +5,8 @@
 #ifndef slic3r_step_support_h_
 #define slic3r_step_support_h_
 
-#define SLIC3R_PLUGIN_API_STEP_SUPPORT_MAJOR 1u
-#define SLIC3R_PLUGIN_API_STEP_SUPPORT_MINOR 4u
+#define SLIC3R_PLUGIN_API_STEP_SUPPORT_MAJOR 2u
+#define SLIC3R_PLUGIN_API_STEP_SUPPORT_MINOR 0u
 
 #include "slic3r_step_common.h"
 #include "slic3r_step_infill.h"
@@ -90,9 +90,9 @@ typedef int32_t (*support_generate_pattern_fn)(
     extrusion_entity_handle *output);
 
 /*
-Payload for STEP_SUPPORT, called once per object after STEP_SUPPORT_DEMAND and
-the infill steps, and before STEP_SUPPORT_TOOLPATH. All active plugins run in
-priority order; there is no host selector for this step.
+Object record for STEP_SUPPORT, after STEP_SUPPORT_DEMAND and the infill steps
+and before STEP_SUPPORT_TOOLPATH. Active providers run in priority order
+and borrow one array of records per session. There is no host selector.
 
 A support family handles only objects with support enabled and a
 support_material_style that it implements. It leaves all other objects intact.
@@ -161,7 +161,7 @@ typedef struct run_ctx_generate_support {
     const print_handle *print;
     const object_handle *object;
 
-    /* Fields below were added in minor version 2. */
+    /* These pattern-service fields are part of the typed payload required by STEP_SUPPORT 2.0. */
 
     /*
     Opaque host state behind the callbacks. Pass the original
@@ -174,7 +174,7 @@ typedef struct run_ctx_generate_support {
 } run_ctx_generate_support;
 
 /*
-Pipeline payload for STEP_SUPPORT, added in 1.4. The objects array has count
+Pipeline payload for STEP_SUPPORT. The objects array has count
 records in print order and remains valid through finalize. Do not retain the
 array, records or callbacks after the session. All records borrow the same host
 pattern service. Joined jobs may publish to different objects in parallel.
@@ -183,14 +183,6 @@ typedef struct pipeline_generate_support_payload {
     uint32_t count;
     const run_ctx_generate_support *objects;
 } pipeline_generate_support_payload;
-
-static inline const run_ctx_generate_support *
-plugin_ctx_as_generate_support(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_SUPPORT)
-        return NULL;
-    return (const run_ctx_generate_support *)ctx->data;
-}
 
 #ifdef __cplusplus
 }

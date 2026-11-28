@@ -23,7 +23,7 @@
    exception of the group). Nothing partial is published when the host cancels (PluginCancelled); when the group is cancelled by another
    error, the step fails and these volumes are not reused. The context must outlive the TreeVolumes.
 
-       TreeVolumes volumes(object, print, settings, run_storage, context);
+       TreeVolumes volumes(object, print, settings, run_storage, call, slic3r_api::CancellationToken(call));
        volumes.precalculate(max_layer);
        const StoredPolygonCollection &free = volumes.getAvoidance(radius, layer, TreeVolumes::AvoidanceType::Fast, false);
 
@@ -83,15 +83,12 @@ class TreeVolumes
 {
 public:
     // Reads the object once, in run_storage: it slices no-support zones and simplifies outlines; ordered unions are initialized lazily per layer.
-    // Radius-dependent areas are computed on demand. The areas are owned by run_storage, which must outlive this object. The context, which must
-    // outlive it too, is checked before and after the slicing of each zone volume and between its cleaned layers
+    // Radius-dependent areas are computed on demand. The areas are owned by run_storage, which must outlive this object. The call and
+    // the token's source must outlive it too. The call is checked before and after the slicing of each zone volume and between its cleaned layers
     // (the slicing of one mesh checks it too, at the coarse granularity of the native slicer)
-    // and by every later computation.
+    // and the token is checked during later computations.
     TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings, storage_handle *run_storage,
-                const plugin_run_context *context);
-    // Build caches for a pipeline object and borrow its call until destruction.
-    TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings, storage_handle *run_storage,
-                slic3r_api::PluginCall call);
+                slic3r_api::PluginCall call, slic3r_api::CancellationToken stop);
     TreeVolumes(TreeVolumes&&) = delete;
     TreeVolumes& operator=(TreeVolumes&&) = delete;
     TreeVolumes(const TreeVolumes&) = delete;
@@ -317,11 +314,9 @@ private:
         return const_cast<TreeVolumes*>(this)->avoidance_cache(type, to_model);
     }
 
-    // The context of the step, checked by every computation; not owned, nullptr never cancels.
-    // Share cache initialization between the pipeline and the standalone cancellation probes.
-    TreeVolumes(const slic3r_api::Object &object, const slic3r_api::Print &print, const TreeSettings &settings,
-                storage_handle *run_storage, slic3r_api::PluginCall call, const plugin_run_context *legacy_context);
+    // The borrowed execution used for joined workers; not owned.
     slic3r_api::PluginCall m_call;
+    // The borrowed stop source, checked along with m_call by every computation; not owned.
     slic3r_api::CancellationToken m_stop;
     // Borrowed storage for immutable outline and radius-zero surface unions; outlives these volumes.
     storage_handle *m_run_storage;

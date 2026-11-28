@@ -353,9 +353,9 @@ class AbiPackagingTests(unittest.TestCase):
             first = self.generator.generate_abi_catalog()
             self.assertEqual(first, self.generator.generate_abi_catalog())
             catalog = json.loads(first)
-            self.assertEqual(catalog["headers"]["steps/slic3r_step_support.h"]["version"], [1, 4])
+            self.assertEqual(catalog["headers"]["steps/slic3r_step_support.h"]["version"], [2, 0])
             self.assertIn("steps/slic3r_step_support.h", catalog["python_symbols"]["PipelineGenerateSupportPayload"])
-            self.assertEqual(catalog["headers"]["steps/slic3r_step_support_toolpath.h"]["version"], [2, 1])
+            self.assertEqual(catalog["headers"]["steps/slic3r_step_support_toolpath.h"]["version"], [3, 0])
             self.assertIn("steps/slic3r_step_support_toolpath.h", catalog["python_symbols"]["RunCtxSupportToolpath"])
             self.assertIn("slic3r_extrusion_entity.h", catalog["c_functions"]["extrusion_is_loop"])
             self.assertIn("slic3r_geometry.h", catalog["python_symbols"]["CPoint"])
@@ -634,7 +634,6 @@ class AbiPackagingTests(unittest.TestCase):
                 "pre_infill_context": "steps/slic3r_step_pre_infill.h",
                 "infill_grouping_context": "steps/slic3r_step_infill_group.h",
                 "support_demand_context": "steps/slic3r_step_support_demand.h",
-                "support_toolpath_context": "steps/slic3r_step_support_toolpath.h",
                 "skirt_brim_context": "steps/slic3r_step_skirt_brim.h",
                 "ordering_context": "steps/slic3r_step_ordering.h",
                 "gcode_context": "steps/slic3r_step_gcode.h",
@@ -643,7 +642,10 @@ class AbiPackagingTests(unittest.TestCase):
             for method, header in execution_methods.items():
                 with self.subTest(execution_method=method):
                     self.assertIn(header, bindings.methods[method])
-            self.assertIn("steps/slic3r_step_support_toolpath.h", bindings.symbols["SupportToolpathContext"])
+            for name in ("SupportBatch", "SupportObject"):
+                self.assertIn("steps/slic3r_step_support.h", bindings.symbols[name])
+            for name in ("SupportToolpathBatch", "SupportToolpathObject"):
+                self.assertIn("steps/slic3r_step_support_toolpath.h", bindings.symbols[name])
 
             self.assertIn(
                 "slic3r_plugin_run_context.h",
@@ -1221,8 +1223,8 @@ class AbiPackagingTests(unittest.TestCase):
             ("RunCtxExtrusionEdition", "extrusion_edit", (1, 0)),
             ("RunCtxExtrusionOrdering", "ordering", (1, 0)),
             ("PipelineFinalizeSlicingPayload", "finalize_slicing", (3, 0)),
-            ("PipelineSupportToolpathPayload", "support_toolpath", (2, 1)),
-            ("PipelineGenerateSupportPayload", "support", (1, 4)),
+            ("PipelineSupportToolpathPayload", "support_toolpath", (3, 0)),
+            ("PipelineGenerateSupportPayload", "support", (2, 0)),
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

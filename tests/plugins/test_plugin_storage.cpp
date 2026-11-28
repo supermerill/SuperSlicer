@@ -30,12 +30,15 @@
 
 #include "plugin_test_helpers.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/Views.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
 #include "libslic3r/Api/host/ApiHostUtils.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/Print.hpp"
 #include "libslic3r/SurfaceCollection.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
@@ -43,11 +46,11 @@ namespace {
 using namespace Slic3r;
 std::atomic_uint completed_objects {0};
 
-class StorageProbe final : public slic3r_api::PluginBase
+class StorageProbe final : public slic3r_api::PluginPipeline<pipeline_generate_support_payload, slic3r_api::EmptySession>
 {
 public:
     // Connect the recording provider to the test orchestrator.
-    explicit StorageProbe(orchestrator_handle *orch) : PluginBase(orch) {}
+    explicit StorageProbe(orchestrator_handle *orch) : PluginPipeline(orch) {}
 private:
     // Identify the provider for activation in this test only.
     const char *id_impl() const noexcept override { return "test.plugin_storage.support"; }
@@ -57,15 +60,25 @@ private:
     int32_t priority_impl() const noexcept override { return 0; }
     // No other plugin is needed for the allocation probe.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
-    // Check one object's payload and repeatedly clip temporary polygons in the shared storage; failures use the plugin error channel.
-    void run_impl(const plugin_run_context *run_ctx) const override
+    // Open the execution without retaining the object records.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        pipeline_generate_support_payload &) const override { return std::make_unique<slic3r_api::EmptySession>(); }
+    // Join the assigned objects after clipping with storage shared by this execution.
+    void pipeline_run(slic3r_api::PluginCall call, pipeline_generate_support_payload &batch,
+                      slic3r_api::EmptySession &) const override
     {
-        const run_ctx_generate_support *payload = plugin_ctx_as_generate_support(run_ctx);
-        if (payload == nullptr || payload->object == nullptr)
+        call.parallel_for(0, batch.count, [&](slic3r_api::PluginCall worker, uint32_t index, storage_handle *) {
+            clip_object(batch.objects[index], worker.storage());
+        });
+    }
+    // Check one object's identity and repeatedly clip temporary polygons; failures propagate after the join.
+    static void clip_object(const run_ctx_generate_support &payload, storage_handle *storage)
+    {
+        if (payload.object == nullptr)
             throw std::runtime_error("Missing support object for storage probe");
         const ExPolygons areas {ExPolygon(Polygon({Point(0, 0), Point(scale_i(4.), 0),
                                                    Point(scale_i(4.), scale_i(4.)), Point(0, scale_i(4.))}))};
-        const slic3r_api::ClipperContext clipper(run_ctx->plugin_storage);
+        const slic3r_api::ClipperContext clipper(storage);
         for (size_t idx = 0; idx < 256; ++idx) {
             const slic3r_api::StoredExPolygonCollection clipped = slic3r_api::clipper_offset(
                 clipper(slic3r_api::ExPolygonCollection(reinterpret_cast<const expolygon_collection_handle *>(&areas))),
@@ -171,19 +184,27 @@ TEST_CASE("Four parallel plugin runs share storage without retaining clipping te
     completed_objects = 0;
     Plugin *plugin = orchestrator.get_plugin("test.plugin_storage.support");
     REQUIRE(plugin != nullptr);
-    PluginStorage &storage = orchestrator.plugin_storage()[plugin];
+    Print print;
+    Orchestrator::RunContext run;
+    PluginExecution execution(orchestrator, *plugin, print, STEP_SUPPORT, run);
+    const PluginStorage &storage = *reinterpret_cast<const PluginStorage *>(execution.execution_storage());
     const size_t initial_count = storage.size();
     constexpr size_t run_count = 4;
     std::array<run_ctx_generate_support, run_count> support_payloads {};
-    std::array<raw_plugin_run_payload, run_count> run_payloads {};
     for (size_t idx = 0; idx < run_count; ++idx) {
         // The storage probe only needs a distinct, non-null object identity;
-        // the host runner carries the payload address to each parallel call.
+        // the typed batch carries the record to each parallel call.
         support_payloads[idx].object = reinterpret_cast<const object_handle *>(&support_payloads[idx]);
-        run_payloads[idx].data = &support_payloads[idx];
     }
-    REQUIRE(orchestrator.execute_plugin(*plugin, nullptr, run_payloads.data(), run_count) ==
-            RAW_PLUGIN_EXECUTION_SUCCESS);
+    pipeline_generate_support_payload batch{uint32_t(run_count), support_payloads.data()};
+    REQUIRE(plugin->pipeline_interface() != nullptr);
+    const raw_pipeline_interface &table = *plugin->pipeline_interface();
+    void *session = table.setup(table.header.ctx, execution.handle(), &batch);
+    REQUIRE(session != nullptr);
+    const int32_t result = table.run(table.header.ctx, execution.handle(), &batch, session);
+    table.finalize(table.header.ctx, execution.handle(), &batch, session,
+                   result == 0 ? RAW_PIPELINE_SUCCESS : RAW_PIPELINE_RUN_FAILED);
+    REQUIRE(result == 0);
     CHECK(completed_objects.load() == 4);
     CHECK(storage.size() == initial_count);
 }

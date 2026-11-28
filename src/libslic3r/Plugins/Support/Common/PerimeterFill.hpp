@@ -37,8 +37,6 @@
                            pattern_service_fill(call, record, rectilinear_id, recipe, layer, island, region, primary),
                            output);
 
-   Use the plugin_run_context overload only in legacy code.
-
    The native class also applies the "fill exactly" flow correction and the
    recipe flow_mult; the legacy support uses neither (dont_adjust, flow_mult 1),
    so they are not reproduced. */
@@ -93,17 +91,12 @@ and region_island describe where the surface is printed and are passed to the
 pattern as context. primary_region supplies the print settings the pattern
 reads: smooth and ensuring return nothing when it is null. The payload and
 params and context must outlive the returned callback, which must run before the plugin callback returns.
-context is the calling plugin's borrowed run context, used only after a host callback failure to exit through
-PluginCancelled when the run is stopping. nullptr is accepted and disables this check.
+The borrowed call is checked after a host callback failure to exit through
+PluginCancelled when the run is stopping.
 A stopping run exits through silent PluginCancelled (the cause already has its message, the step error names it,
 or the runner rethrows the print cancellation).
 An ordinary refusal (unknown id, pattern needing STEP_INFILL initialization) throws std::runtime_error.
 */
-InnerFill pattern_service_fill(const plugin_run_context *context, const run_ctx_support_toolpath &payload, infill_pattern_runtime_id pattern_id,
-                               const raw_infill_pattern_params &params, const layer_handle *layer,
-                               const layer_island_handle *island, const layer_region_island_handle *region_island,
-                               const layer_region_handle *primary_region);
-// Build the same borrowed fill callback using the pipeline call for stop checks.
 InnerFill pattern_service_fill(PluginCall call, const run_ctx_support_toolpath &payload, infill_pattern_runtime_id pattern_id,
                                const raw_infill_pattern_params &params, const layer_handle *layer,
                                const layer_island_handle *island, const layer_region_island_handle *region_island,

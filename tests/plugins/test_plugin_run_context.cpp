@@ -87,7 +87,7 @@ private:
     // Keep the test plugin's ID separate from production plugin IDs.
     const char *id_impl() const noexcept override { return "test.plugin_run_context"; }
     // Use a pipeline step that supports checkpoint cleanup.
-    slicing_step_t step_impl() const noexcept override { return STEP_SUPPORT; }
+    slicing_step_t step_impl() const noexcept override { return STEP_SUPPORT_DEMAND; }
     // The test plugin needs no other plugin.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Use the default execution priority.
@@ -206,10 +206,10 @@ TEST_CASE("Concurrent plugin executions isolate progress and the first stop caus
     {
         Orchestrator::RunScope first_scope = orchestrator.enter_run(first_run, &first_print);
         Orchestrator::RunScope second_scope = orchestrator.enter_run(second_run, &second_print);
-        plugin_host_context first_host = orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, &first_print);
-        plugin_host_context second_host = orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, &second_print);
-        plugin_run_context first_context = orchestrator.prepare_plugin_run_context(STEP_SUPPORT, &plugin, &first_host);
-        plugin_run_context second_context = orchestrator.prepare_plugin_run_context(STEP_SUPPORT, &plugin, &second_host);
+        plugin_host_context first_host = orchestrator.prepare_plugin_host_context(plugin.get_step(), &plugin, &first_print);
+        plugin_host_context second_host = orchestrator.prepare_plugin_host_context(plugin.get_step(), &plugin, &second_print);
+        plugin_run_context first_context = orchestrator.prepare_plugin_run_context(plugin.get_step(), &plugin, &first_host);
+        plugin_run_context second_context = orchestrator.prepare_plugin_run_context(plugin.get_step(), &plugin, &second_host);
         first_context.data = &first;
         second_context.data = &second;
         REQUIRE(first_context.plugin_storage == second_context.plugin_storage);
@@ -255,9 +255,9 @@ TEST_CASE("Concurrent plugin executions isolate progress and the first stop caus
         CHECK_FALSE(orchestrator.is_plugin_cancelled(&second_print));
         const std::atomic_bool no_own_error { false };
         CHECK_THROWS_WITH(Steps::Detail::throw_if_plugin_stopped(orchestrator, first_print,
-            STEP_SUPPORT, plugin, no_own_error, "run"), Catch::Matchers::Contains("after plugin 'test.plugin_run_context' reported an error"));
+            plugin.get_step(), plugin, no_own_error, "run"), Catch::Matchers::Contains("after plugin 'test.plugin_run_context' reported an error"));
         CHECK_NOTHROW(Steps::Detail::throw_if_plugin_stopped(orchestrator, second_print,
-            STEP_SUPPORT, plugin, no_own_error, "run"));
+            plugin.get_step(), plugin, no_own_error, "run"));
         first_run.request_plugin_cancel_after_host_failure();
         CHECK(first_run.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Plugin);
         second_run.request_plugin_cancel_after_host_failure();
@@ -281,20 +281,20 @@ TEST_CASE("Print cleanup retains shared plugin storage after execution scopes en
     storage_handle *storage = nullptr;
     {
         Orchestrator::RunScope scope = orchestrator.enter_run(run, print.get());
-        plugin_host_context host = orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, print.get());
-        plugin_run_context context = orchestrator.prepare_plugin_run_context(STEP_SUPPORT, &plugin, &host);
+        plugin_host_context host = orchestrator.prepare_plugin_host_context(plugin.get_step(), &plugin, print.get());
+        plugin_run_context context = orchestrator.prepare_plugin_run_context(plugin.get_step(), &plugin, &host);
         context.data = &payload;
         storage = context.plugin_storage;
         plugin.setup(context, 1);
         REQUIRE(is_local_storage(storage, payload.allocation) == 1);
     }
     CHECK(is_local_storage(storage, payload.allocation) == 1);
-    REQUIRE(orchestrator.clear_plugin_participants(*print, STEP_SUPPORT));
+    REQUIRE(orchestrator.clear_plugin_participants(*print, plugin.get_step()));
     CHECK(is_local_storage(storage, payload.allocation) == 0);
     {
         Orchestrator::RunScope scope = orchestrator.enter_run(run, print.get());
-        plugin_host_context host = orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, print.get());
-        plugin_run_context context = orchestrator.prepare_plugin_run_context(STEP_SUPPORT, &plugin, &host);
+        plugin_host_context host = orchestrator.prepare_plugin_host_context(plugin.get_step(), &plugin, print.get());
+        plugin_run_context context = orchestrator.prepare_plugin_run_context(plugin.get_step(), &plugin, &host);
         context.data = &payload;
         plugin.setup(context, 1);
         CHECK(context.plugin_storage == storage);
@@ -311,8 +311,8 @@ TEST_CASE("Unbound hosts retain plugin-local progress and shared storage", "[plu
     orchestrator.reset_plugin_cancel();
     Print print;
     Payload payload;
-    plugin_host_context host = orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, &print);
-    plugin_run_context context = orchestrator.prepare_plugin_run_context(STEP_SUPPORT, &plugin, &host);
+    plugin_host_context host = orchestrator.prepare_plugin_host_context(plugin.get_step(), &plugin, &print);
+    plugin_run_context context = orchestrator.prepare_plugin_run_context(plugin.get_step(), &plugin, &host);
     context.data = &payload;
     CHECK(host.run_context == nullptr);
     CHECK(context.progress_context == nullptr);
@@ -342,7 +342,7 @@ TEST_CASE("Print registrations isolate nested scopes and worker lookups", "[plug
             CHECK(orchestrator.prepare_plugin_host_context(STEP_NONE, nullptr).run_context == nullptr);
             // A worker without a thread binding must still resolve the explicitly supplied Print.
             std::future<void *> inherited = std::async(std::launch::async, [&] {
-                const plugin_host_context host = orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, &print);
+                const plugin_host_context host = orchestrator.prepare_plugin_host_context(plugin.get_step(), &plugin, &print);
                 orchestrator.request_plugin_cancel_after_host_failure(&print);
                 return host.run_context;
             });
@@ -358,11 +358,11 @@ TEST_CASE("Print registrations isolate nested scopes and worker lookups", "[plug
         CHECK(orchestrator.prepare_plugin_host_context(STEP_NONE, nullptr).run_context == nullptr);
         {
             const Orchestrator::RunRegistration nested = orchestrator.register_run(print, outer);
-            CHECK(orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, &print).run_context == &outer);
+            CHECK(orchestrator.prepare_plugin_host_context(plugin.get_step(), &plugin, &print).run_context == &outer);
         }
-        CHECK(orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, &print).run_context == &outer);
+        CHECK(orchestrator.prepare_plugin_host_context(plugin.get_step(), &plugin, &print).run_context == &outer);
     }
-    CHECK(orchestrator.prepare_plugin_host_context(STEP_SUPPORT, &plugin, &print).run_context == nullptr);
+    CHECK(orchestrator.prepare_plugin_host_context(plugin.get_step(), &plugin, &print).run_context == nullptr);
     CHECK(orchestrator.prepare_plugin_host_context(STEP_NONE, nullptr).run_context == nullptr);
     CHECK_FALSE(orchestrator.is_plugin_cancelled());
 }

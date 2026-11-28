@@ -24,11 +24,11 @@ namespace Slic3r::TreeFamily {
 // layer indexed by print_z (the shared millimeter Z table), keep_out must hold one grown outline per layer, and the links of a
 // tree must index nodes of that same tree. The stop token is checked after every iteration and after the final pass.
 // Cancellation throws PluginCancelled before any positions are written back.
-// Pass the execution as call to join pipeline workers; the default uses
-// standalone workers with no pipeline execution.
+// Borrow the call for joined workers and keep the token's source alive until
+// the final poll.
 size_t smooth_organic_branches(const std::vector<double> &print_z, const std::vector<slic3r_api::StoredPolygonCollection> &keep_out,
                                std::vector<RoutedTree> &trees, slic3r_api::CancellationToken stop,
-                               slic3r_api::PluginCall call = slic3r_api::PluginCall(nullptr));
+                               slic3r_api::PluginCall call);
 
 // Pushes a sphere that reaches only its own layer and returns its new center; the inputs are not changed.
 // Positions and radius in mm, print_z the Z of each layer in mm, keep_out the outline of each in scaled units, layer must index both.

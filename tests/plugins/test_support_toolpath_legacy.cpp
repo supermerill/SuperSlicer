@@ -3,6 +3,7 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
 #include "libslic3r/Api/plugin/cpp/AuxiliaryLayerHelpers.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
@@ -60,11 +61,12 @@ private:
 };
 
 // Metadata-only alternatives exercise contact selector elections without changing any print data.
-class ContactGroupProbe final : public slic3r_api::PluginBase {
+class ContactGroupProbe final
+    : public slic3r_api::PluginPipeline<pipeline_support_toolpath_payload, slic3r_api::EmptySession> {
 public:
     // Borrow process-lifetime strings and select the native side's execution priority.
     ContactGroupProbe(orchestrator_handle *host, const char *id, const char *group, int32_t priority)
-        : PluginBase(host), m_id(id), m_group(group), m_priority(priority) {}
+        : PluginPipeline(host), m_id(id), m_group(group), m_priority(priority) {}
     // Read the static probe identity for activation and selection checks.
     const char *get_id() const noexcept { return m_id; }
     // Read the role being replaced without querying mutable host state.
@@ -82,8 +84,12 @@ private:
     int32_t exclusive_group_priority_impl() const noexcept override { return 0; }
     // Require no other providers and transfer no ownership.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
-    // This metadata probe publishes no paths or surfaces and cannot fail.
-    void run_impl(const plugin_run_context *) const override {}
+    // This provider tests selection and opens no toolpath session.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        pipeline_support_toolpath_payload &) const override { return nullptr; }
+    // A skipped setup does not dispatch this callback or publish toolpaths.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_support_toolpath_payload &,
+        slic3r_api::EmptySession &) const override {}
     const char *m_id;
     const char *m_group;
     int32_t m_priority;

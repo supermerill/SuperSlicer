@@ -94,8 +94,9 @@ private:
     // Provide a unique diagnostic identity and a valid slicing step.
     const char *id_impl() const noexcept override
     { return m_legacy_error ? "test.plugin_call_context.legacy_error" : "test.plugin_call_context"; }
-    // Associate diagnostics with support, without registering any work.
-    slicing_step_t step_impl() const noexcept override { return STEP_SUPPORT; }
+    // Use a remaining generic step for the standalone error probe.
+    // The typed probes pass their own support step to PluginExecution.
+    slicing_step_t step_impl() const noexcept override { return m_legacy_error ? STEP_SUPPORT_DEMAND : STEP_SUPPORT; }
     // Declare no dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Use the default ordering.
@@ -384,6 +385,22 @@ TEST_CASE("Two bridge bindings own separate live storage", "[plugins][plugin-cal
 }
 
 // Verify cancellation and diagnostics are bound to the supplied execution.
+// Poll the supplied context without owning it; a default token does not stop.
+TEST_CASE("Cancellation tokens borrow a plugin-defined stop source", "[plugins][plugin-call-context]")
+{
+    struct Source { mutable const void *observed = nullptr; bool cancelled = false; } source;
+    const slic3r_api::CancellationToken token(&source, [](const void *context) {
+        const Source &source = *static_cast<const Source *>(context);
+        source.observed = context;
+        return source.cancelled;
+    });
+    CHECK_NOTHROW(slic3r_api::CancellationToken{}.throw_if_cancelled());
+    CHECK_NOTHROW(token.throw_if_cancelled());
+    CHECK(source.observed == &source);
+    source.cancelled = true;
+    CHECK_THROWS_AS(token.throw_if_cancelled(), slic3r_api::PluginCancelled);
+}
+
 TEST_CASE_METHOD(ExecutionFixture, "Call context uses the supplied Print and run", "[plugins][plugin-call-context]")
 {
     PluginExecution execution(host, plugin, print, STEP_SUPPORT, run);

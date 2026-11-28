@@ -118,6 +118,12 @@ public:
     // Make a token for work without a host context.
     CancellationToken() noexcept = default;
 
+    // Borrow a plugin-defined cancellation source, for example one that combines local
+    // cancellation with PluginCall::cancelled(). Keep context alive through every poll.
+    // The callback may run concurrently and must not throw. A null callback never cancels.
+    CancellationToken(const void *context, bool (*is_cancelled)(const void *)) noexcept
+        : m_context(context), m_cancelled(is_cancelled) {}
+
     // Borrow the legacy callback context. A null context never cancels.
     explicit CancellationToken(const plugin_run_context *context) noexcept
         : m_context(context), m_cancelled(check_legacy) {}

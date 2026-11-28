@@ -5,8 +5,8 @@
 #ifndef slic3r_step_support_toolpath_h_
 #define slic3r_step_support_toolpath_h_
 
-#define SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MAJOR 2u
-#define SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR 1u
+#define SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MAJOR 3u
+#define SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH_MINOR 0u
 
 #include "slic3r_step_common.h"
 #include "slic3r_step_infill.h"
@@ -200,15 +200,6 @@ typedef struct pipeline_support_toolpath_payload {
     const uint32_t *object_indices;
     uint32_t total_object_count;
 } pipeline_support_toolpath_payload;
-
-/* Support toolpath payload, or NULL for a null context, wrong step, or null data. */
-static inline const run_ctx_support_toolpath *
-plugin_ctx_as_support_toolpath(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_SUPPORT_TOOLPATH)
-        return NULL;
-    return (const run_ctx_support_toolpath *)ctx->data;
-}
 
 #ifdef __cplusplus
 }
