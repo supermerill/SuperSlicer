@@ -1028,18 +1028,6 @@ class Slic3rAPI:
     def triangle_mesh(self, handle: int) -> TriangleMesh:
         return TriangleMesh(self, handle)
 
-    @abi_requires_headers("steps/slic3r_step_pre_infill.h")
-    def pre_infill_context(self, address: int) -> PreInfillContext | None:
-        return PreInfillContext.from_pre_infill_run_context(self, address)
-
-    @abi_requires_headers("steps/slic3r_step_infill_group.h")
-    def infill_grouping_context(self, address: int) -> InfillGroupingContext | None:
-        return InfillGroupingContext.from_infill_grouping_run_context(self, address)
-
-    @abi_requires_headers("steps/slic3r_step_support_spot.h")
-    def support_spot_context(self, address: int) -> SupportSpotContext | None:
-        return SupportSpotContext.from_support_spot_run_context(self, address)
-
     @abi_requires_headers("steps/slic3r_step_wipetower.h")
     def wipe_tower_context(self, address: int) -> WipeTowerContext | None:
         """Borrow the wipe manager's read-only Print and mutable whole plan."""

@@ -87,6 +87,10 @@ declares the 2.0 requirement for its ordering pass.
 Packages that still declare a 1.x header or only implement legacy callbacks
 are not admitted.
 
+`STEP_PRE_INFILL`, `STEP_INFILL_GROUP` and `STEP_SUPPORT_SPOT` still mark
+boundaries in the slicing pipeline but do not admit executable providers.
+Their 2.0 headers retain the record layouts without a run-context accessor.
+
 `STEP_ORDERING` and `STEP_SKIRT_BRIM` 2.0 require `slic3r.pipeline`.
 Ordering edits the borrowed printing plan. Skirt and brim providers borrow
 the Print and publish their paths on auxiliary layers.

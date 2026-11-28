@@ -312,6 +312,8 @@ const char *Plugin::validate_execution_interface() noexcept
         (!declares_payload("steps/slic3r_step_gcode.h", SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR, 0) ||
          !declares_payload("slic3r_gcode_firmware.h", SLIC3R_PLUGIN_API_GCODE_FIRMWARE_MAJOR, 0)))
         return m_interface_error = "STEP_GCODE requires the v7 writer and firmware declarations";
+    if (m_step == STEP_PRE_INFILL || m_step == STEP_INFILL_GROUP || m_step == STEP_SUPPORT_SPOT)
+        return m_interface_error = "This slicing step has no plugin execution interface";
     return validate_pipeline_interface();
 }
 

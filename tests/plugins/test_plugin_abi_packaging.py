@@ -630,14 +630,22 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertIn("slic3r_bridge_detector.h", bindings.methods["create_bridge_detector"])
 
             execution_methods = {
-                "pre_infill_context": "steps/slic3r_step_pre_infill.h",
-                "infill_grouping_context": "steps/slic3r_step_infill_group.h",
                 "gcode_context": "steps/slic3r_step_gcode.h",
                 "layer_extrusion_edit_context": "steps/slic3r_step_layer_extrusion_edit.h",
             }
             for method, header in execution_methods.items():
                 with self.subTest(execution_method=method):
                     self.assertIn(header, bindings.methods[method])
+            for role, record, accessor in (
+                ("pre_infill", "RunCtxPrepareInfill", "pre_infill_context"),
+                ("infill_group", "RunCtxGroupInfillRegions", "infill_grouping_context"),
+                ("support_spot", "RunCtxDetectSupportSpots", "support_spot_context"),
+            ):
+                with self.subTest(unwired_step=role):
+                    header = f"steps/slic3r_step_{role}.h"
+                    self.assertEqual(catalog.headers[header]["version"], [2, 0])
+                    self.assertIn(header, catalog.python_symbols[record])
+                    self.assertNotIn(accessor, bindings.methods)
             for name in ("SupportBatch", "SupportObject"):
                 self.assertIn("steps/slic3r_step_support.h", bindings.symbols[name])
             for name in ("SupportToolpathBatch", "SupportToolpathObject"):

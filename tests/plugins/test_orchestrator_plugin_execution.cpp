@@ -1551,6 +1551,29 @@ TEST_CASE("Support steps reject legacy callbacks at activation", "[plugins][orch
     CHECK(state.storage == nullptr);
 }
 
+// Reserved stages admit neither a generic runner nor a pipeline provider.
+TEST_CASE("Unwired stages reject legacy execution", "[plugins][orchestrator][abi][unwired-stages]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static ServicePluginState providers[3];
+    const unsigned index = GENERATE(0u, 1u, 2u);
+    const slicing_step_t steps[] = {STEP_PRE_INFILL, STEP_INFILL_GROUP, STEP_SUPPORT_SPOT};
+    const char *const ids[] = {"test.old_pre_infill", "test.old_infill_group", "test.old_support_spot"};
+    ServicePluginState &state = providers[index];
+    state.id = ids[index];
+    state.step = steps[index];
+    state.exclusive_group = "";
+    prepare_service_data(state);
+    REQUIRE(host.register_plugin({&state, service_vtable()}));
+    Plugin *plugin = host.get_plugin(state.id);
+    REQUIRE(plugin != nullptr);
+    CHECK_FALSE(host.set_plugin_active(plugin, true));
+    CHECK_FALSE(host.is_plugin_active(plugin));
+    CHECK(host.execute_plugin(*plugin, nullptr, nullptr, 0, true) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
+    CHECK(state.storage == nullptr);
+}
+
 TEST_CASE("Clear callbacks track Print state and checkpoint boundaries",
           "[plugins][orchestrator][clear][checkpoint]")
 {

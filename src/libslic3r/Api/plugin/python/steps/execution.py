@@ -39,7 +39,6 @@ from slic3r_api_generated import (
     PluginRunContext,
     RawInfillPatternParams,
     RawFinalInfillReplacement,
-    RunCtxDetectSupportSpots,
     RunCtxExtrusionEdition,
     RunCtxExtrusionSimplification,
     RunCtxFinalizeSlicing,
@@ -47,21 +46,16 @@ from slic3r_api_generated import (
     RunCtxGenerateSupport,
     PipelineGenerateSupportPayload,
     RunCtxGenerateWipeTower,
-    RunCtxGroupInfillRegions,
     RunCtxLayerExtrusionEdition,
     RunCtxLayerStiching,
     RunCtxPrepareForPerimeters,
-    RunCtxPrepareInfill,
     RunCtxSupportToolpath,
     PipelineSupportToolpathPayload,
     STEP_EXTRUSION_EDIT,
     STEP_EXTRUSION_SIMPLIFICATION,
     STEP_GCODE,
-    STEP_INFILL_GROUP,
     STEP_LAYER_EXTRUSION_EDIT,
     STEP_LAYER_STICHING,
-    STEP_PRE_INFILL,
-    STEP_SUPPORT_SPOT,
     STEP_WIPETOWER,
 )
 from slic3r_datatree_views import (
@@ -159,36 +153,6 @@ class PrePerimeterObject:
     def pre_perimeter_object(self) -> Object:
         """Borrow the assigned object for the lifetime of the pipeline execution."""
         return Object(self._api, self.payload.object)
-
-
-@abi_requires_headers("steps/slic3r_step_pre_infill.h")
-class PreInfillContext(_PrintObjectContext):
-    """Read-only object context used to prepare surfaces before infill grouping."""
-
-    @classmethod
-    def from_pre_infill_run_context(cls, api, address: int):
-        return cls._from_run_context(api, address, STEP_PRE_INFILL, RunCtxPrepareInfill, ("print", "object"))
-
-    def pre_infill_print(self) -> Print:
-        return self._print()
-
-    def pre_infill_object(self) -> Object:
-        return self._object()
-
-
-@abi_requires_headers("steps/slic3r_step_infill_group.h")
-class InfillGroupingContext(_PrintObjectContext):
-    """Read-only object context for plugins grouping compatible infill regions."""
-
-    @classmethod
-    def from_infill_grouping_run_context(cls, api, address: int):
-        return cls._from_run_context(api, address, STEP_INFILL_GROUP, RunCtxGroupInfillRegions, ("print", "object"))
-
-    def infill_grouping_print(self) -> Print:
-        return self._print()
-
-    def infill_grouping_object(self) -> Object:
-        return self._object()
 
 
 @abi_requires_headers("steps/slic3r_step_support.h")
@@ -330,21 +294,6 @@ class SupportToolpathBatch:
         if not 0 <= index < self.object_count():
             raise IndexError(index)
         return SupportToolpathObject(self._api, self._batch.objects[index])
-
-
-@abi_requires_headers("steps/slic3r_step_support_spot.h")
-class SupportSpotContext(_PrintObjectContext):
-    """Read-only object context for detecting local support spots."""
-
-    @classmethod
-    def from_support_spot_run_context(cls, api, address: int):
-        return cls._from_run_context(api, address, STEP_SUPPORT_SPOT, RunCtxDetectSupportSpots, ("print", "object"))
-
-    def support_spot_print(self) -> Print:
-        return self._print()
-
-    def support_spot_object(self) -> Object:
-        return self._object()
 
 
 @abi_requires_headers("steps/slic3r_step_wipetower.h")
@@ -700,15 +649,12 @@ __all__ = [
     "ExtrusionSimplificationContext",
     "GCodeContext",
     "GCodePayload",
-    "InfillGroupingContext",
     "LayerExtrusionEditContext",
     "LayerStitchingContext",
     "FinalizeSlicingContext",
-    "PreInfillContext",
     "PrePerimeterObject",
     "SupportBatch",
     "SupportObject",
-    "SupportSpotContext",
     "SupportToolpathBatch",
     "SupportToolpathObject",
     "WipeTowerContext",
