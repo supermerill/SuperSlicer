@@ -20,15 +20,11 @@
 OrchestratorViews.hpp
 =====================
 
-This header lets one plugin use another plugin as a service without exposing
-the host's internal Plugin class. A consumer first registers the service step,
-then asks OrchestratorView for either a provider with an exact id or the active
-provider selected from an exclusive group. The returned PluginView is borrowed
-and can be executed only through the same orchestrator.
-
-The orchestrator owns the execution lifecycle and parallel barrier. Service
-payloads remain private contracts between their caller and provider; this
-generic layer transports their addresses but never interprets their contents.
+OrchestratorView registers settings and extension steps, and looks up a
+provider by id or selects the active provider from an exclusive group.
+PluginView borrows that provider's identity; lookup and selection do not
+execute it. Use the dedicated typed service operation, such as read_gcode(),
+for services the host can run.
 */
 
 namespace slic3r_api {

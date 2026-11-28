@@ -1302,8 +1302,8 @@ std::string DefaultGCodeFirmwareSession::write_with_retraction(const std::string
 
     // Repay the temporary retraction alone: park the extras, unretract, schedule them back.
     // If the unretraction throws the extras are not restored; that is intended: the
-    // exception aborts the whole export and the session is dropped (every export creates
-    // a new session, see run_impl in BuiltinGCodeFirmwares.cpp), so no state is reused.
+    // exception aborts the export and drops the session. Each export opens
+    // its own session and cannot reuse that state.
     const double restart_extra = axis.restart_extra();
     const double restart_extra_toolchange = axis.restart_extra_toolchange();
     axis.schedule_restart_extra(0.0, false);

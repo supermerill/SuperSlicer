@@ -12,8 +12,8 @@ destroy. Image data returned by the renderer is copied. The native host destroys
 the session before publishing a copied success or skipped result.
 
 Clients call the dedicated orchestrator capability or encode function;
-they do not acquire the encoder session. The optional parent is an
-existing legacy run context.
+they do not acquire the encoder session. The optional parent is a live
+PluginCall for the same host and Print.
 """
 
 import ctypes

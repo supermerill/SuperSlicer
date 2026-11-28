@@ -25,7 +25,7 @@ Prerequisites
 Mutations and guarantees
 ------------------------
 
-During setup_run(), each worker applies one ramp across all outgoing Wipe leaves
+During prepare_group(), each worker applies one ramp across all outgoing Wipe leaves
 owned by its layer, including motion without retraction. The ramp covers the last
 wipe_lift_length of the total wipe, capped to that length. When both settings are
 positive, the first point keeps its path Z and every following Z is the maximum

@@ -99,7 +99,7 @@ protected:
     virtual void input_definitions(const Config &config, std::vector<raw_config_option_def> &definitions) const;
 
 private:
-    // Expose the dedicated interface and disable the unused legacy lifecycle.
+    // Publish the lookup that the host uses to query and run this exporter.
     plugin_get_interface_fn get_interface_impl() const noexcept final { return &get_export_table; }
 
     // Report STEP_EXPORT as this provider's step.

@@ -8,7 +8,7 @@ Wipe roots are plan-owned synthetic geometry with fixed execution order.
 
     run_step()
         |-- Detail::run_pipeline_plugin() [finalize the session before propagating a stop]
-        |   Both paths lend edit_wipe(), collect_wipe() and generate_wipe():
+        |   The manager borrows edit_wipe(), collect_wipe() and generate_wipe():
         |       `-- dispatch_wipe() [bind the indexed service and run one phase]
         `-- validate_post() [check origin and ordering after manager completion]
 */

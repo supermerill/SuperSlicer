@@ -30,9 +30,8 @@ void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error = nullptr);
 // Reject wipe roots without valid synthetic provenance or fixed execution order.
 bool validate_post(const Print &print, std::string *error = nullptr);
-// Run the selected manager once using its pipeline table or legacy callbacks, then validate the plan.
-// Keep the Print registered with Orchestrator::register_run until this call returns
-// whenever a pipeline manager can be selected.
+// Run the selected manager once through its pipeline table, then validate the plan.
+// Keep the Print registered with Orchestrator::register_run until this call returns.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 } // namespace Steps::StepGenerateWipeTower

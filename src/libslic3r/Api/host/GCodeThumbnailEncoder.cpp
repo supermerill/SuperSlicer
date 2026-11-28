@@ -13,8 +13,8 @@
 
 /*
 The host validates a thumbnail provider selected by a plugin. Capability
-queries read its immutable table. Encoding polls the parent export's
-cancellation callback and borrows the Print's run when present. A provider
+queries read its immutable table. Encoding observes the optional typed
+parent's stop and borrows its run; an unparented encode has its own run. A provider
 error affects only that operation.
 
     orchestrator_gcode_thumbnail_supports_images -> inspect the table without opening a session

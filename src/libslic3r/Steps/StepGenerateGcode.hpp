@@ -15,7 +15,7 @@
    Register the settings metadata defined by StepSelectorTraits.hpp with register_selector_traits()
    at host startup. For a print, use prepare(), validate_pre(), run_step() and validate_post();
    run_step() writes to the supplied path and returns the selected Reader's plugin ID.
-   Both runners receive run_ctx_generate_gcode (see slic3r_step_gcode.h). */
+   Each pipeline table receives run_ctx_generate_gcode (see slic3r_step_gcode.h). */
 namespace Slic3r {
 class Orchestrator;
 class Print;

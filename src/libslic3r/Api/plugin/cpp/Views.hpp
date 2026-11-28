@@ -73,7 +73,7 @@ namespace slic3r_api {
 
 // Read-only C++ view over one c_layer_config_range entry.
 // The underlying data is borrowed from run_ctx_layer_height_generation and is
-// only valid during the current setup_run()/run() call.
+// only valid while the typed layer-height payload remains borrowed.
 class LayerConfigRange
 {
 public:

@@ -19,7 +19,7 @@ namespace Steps::StepExtrusionEdition {
 // StepPipeline calls prepare then run_step. Callers can use clear to remove
 // prior events. validate_pre checks only that a plan is present;
 // validate_post always returns true.
-// Both plugin paths receive run_ctx_extrusion_edition from slic3r_step_extrusion_edit.h.
+// Pipeline providers receive run_ctx_extrusion_edition from slic3r_step_extrusion_edit.h.
 
 void clear(Print &print);
 void prepare(Print &print);

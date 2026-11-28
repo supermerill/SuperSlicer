@@ -47,10 +47,9 @@ built-in writer (priority 0) creates and publishes that file; plugins of higher
 priority may then modify it before the host Reader consumes it.
 
 The first plugin error or cancellation aborts the step, which is not marked as
-done; the next attempt rebuilds the file. Both runners complete each plugin's
+done; the next attempt rebuilds the file. The runner completes each plugin's
 progress unit immediately after its successful execution, before the host
-publishes the plan facts. This keeps progress in execution order even when
-plugins with and without pipeline tables are interleaved. The pipeline driver
+publishes the plan facts. This keeps progress in execution order. The pipeline driver
 (run_step_if_requested) resets the whole progress table if the step fails.
 The driver also completes the final Reader unit (k_gcode_read_progress_unit)
 after reading the file, or without reading if no Reader result was requested.

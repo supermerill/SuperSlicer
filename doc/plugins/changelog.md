@@ -2,21 +2,35 @@
 
 ## Unreleased
 
+- Plugin types 7.0 and Orchestrator 6.0 require typed execution interfaces.
+  The plugin vtable ends at `get_interface`; initialization no longer receives
+  storage. Use C++ `initialize_impl()` or Python `initialize(self)` to register
+  settings. Rebuild native packages and regenerate native and Python manifests.
+- Typed calls own execution storage and lend scratch storage to each joined
+  worker. Release session-owned resources in finalization or the service
+  destructor. There is no generic runner or per-Print plugin `clear` hook.
+- Volume 3.0 uses an optional `plugin_call_context` for mesh slicing. Support
+  demand 3.0 uses `support_demand_get_island_mutable_v2` with the live call.
+  Thumbnail encoding also accepts an optional typed parent through Orchestrator.
+- Ordering and skirt/brim require 2.0, perimeter and infill require 2.0 and 3.0,
+  whole-plan and layer extrusion edit require 2.0, and G-code writers and wipe
+  tower managers require 8.0 and 4.0. Reserved stages without a runner remain
+  non-executable.
+
 - The C++ SDK adds `CancellationToken(context, is_cancelled)` to combine
   host cancellation with a plugin-owned stop source. This does not change
   the C ABI.
 
 - Typed parallel callbacks do not install their run on the worker thread.
-  A generic Orchestrator 5.1 call made without a Print uses the shared
-  legacy stop flag, not the pipeline caller's run. The generic runner does
-  not dispatch perimeter or infill generators; use their typed batches.
+  A service invoked without a Print or typed parent does not inherit an
+  enclosing pipeline run.
 
-- Infill generators require ABI 3.0. The host lends the `run_island` body
+- The host lends the infill `run_island` body
   an opaque permission that the body must pass to the extrusion append
   callback. `InfillBatch` and `InfillIsland` replace the legacy Python
   `InfillContext`. Pattern and recipe-modifier operation tables are unchanged.
 
-- Perimeter generators and perimeter modules require ABI 2.0. Generators
+- Perimeter generators and perimeter modules have separate ABI versions. Generators
   borrow the typed call and island record from `run_island`; pass the record
   to the direct extrusion publisher. Tree callbacks borrow the current
   participant's call. Use `PerimeterGenerationContextView::call()` in C++

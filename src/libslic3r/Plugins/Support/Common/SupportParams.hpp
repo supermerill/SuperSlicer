@@ -22,8 +22,8 @@
    each toolpath execution builds its own. Never rebuild it per layer. Construction costs a few
    config reads and host flow calls. A plugin using it declares
    support_geometry_keys() and, for the path fields, support_path_keys().
-   For support volume slicing, pass the legacy run context or the pipeline's
-   PluginCall. Both return collections owned in the supplied storage. */
+   For support volume slicing, pass the pipeline's PluginCall. The supplied
+   storage owns the returned collections. */
 #ifndef plugins_support_common_params_hpp_
 #define plugins_support_common_params_hpp_
 

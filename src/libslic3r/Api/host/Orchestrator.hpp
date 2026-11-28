@@ -59,18 +59,15 @@ finalize_selector_option() filters choices without replacing their text.
 exclusive_group_definition_or_default() reads the retained description;
 its untranslated flag requires verbatim display without catalogue lookup.
 
-initialize_plugins() reads initialization result codes before execute_plugin()
-prepares and runs callable jobs. Contexts passed to plugin functions borrow
-application data for those calls only. Package reports and execution diagnostics
-distinguish non-fatal warnings from failures.
+initialize_plugins() reads result codes before the host uses the providers'
+typed tables. A plugin call borrows application data and owns its execution
+storage until the call and all its workers finish. Package reports and
+execution diagnostics distinguish warnings from failures.
 
-For concurrent prints, create one RunContext per execution. It owns the progress
-counters and stop state. Hold the guard returned by register_run(print, context)
-until the execution's workers have finished. Destroying the owning guard removes
-the Print's registration. It does not free plugin allocations.
-
-PluginStorage remains shared. Print asks clear(print, storage) to release its
-cached data when replaying from a saved pipeline boundary or during destruction.
+A RunContext records the stop flag and first known stop cause for a Print's
+run. Hold the guard returned by register_run(print, context) until all workers
+have joined. Destroying the owning guard removes that Print's registration.
+Calls without a Print do not inherit a registered context from the thread.
 
 For file export, the host first asks the selected exporter whether it accepts
 the configuration and firmware. That QUERY returns compatibility information
@@ -215,14 +212,13 @@ public:
         const Plugin *plugin = nullptr;
     };
 
-    // Own the progress counters, stop flag and first known stop cause for one execution.
-    // Keep this object alive until its Print registrations and callbacks have finished.
+    // Own the stop flag and first known cause. Keep it alive through its Print registration and joined calls.
     class RunContext
     {
     public:
-        // Create an initially healthy execution with no progress counters allocated.
+        // Create a run with no stop or recorded cause.
         RunContext();
-        // Release progress counters after every callback using them has returned.
+        // Release the stop state after the registration and callbacks end.
         ~RunContext();
         RunContext(const RunContext &) = delete;
         RunContext &operator=(const RunContext &) = delete;
@@ -734,7 +730,7 @@ public:
     // for dynamic ids, generic text for anything unknown. Never fails and never
     // borrows registry storage.
     std::string error_message(int32_t id) const;
-    // Read the registered Print's stop flag, or the shared legacy flag when no
+    // Read the registered Print's stop flag, or the unbound host flag when no
     // registration is found. The other stop functions use the same selection.
     bool is_plugin_cancelled(const Print *print = nullptr) const;
     // The three request functions never throw. A locking failure still requests a stop,

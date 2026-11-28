@@ -12,8 +12,8 @@ prepared once per plan; the regional direction is read during each request.
 
 The execution path is:
 
-    register_fixed_direction_seam_placer_plugin()
-    `-- FixedDirectionSeamPlacer::run_impl()
+    typed creation callback
+    `-- FixedDirectionSeamPlacer::make_session() [own the constraints for placement]
         `-- FixedDirectionSession::initialize()
             `-- SeamPlacementConstraints::initialize()
 

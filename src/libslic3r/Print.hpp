@@ -387,8 +387,8 @@ public:
     // without destination. The request is owned by the caller until request_export().
     ExportRequest make_export_request(ThumbnailsGeneratorCallback thumbnails) const;
     // Queue STEP_EXPORT with this request. Takes state_mutex() (the caller must not hold it), replaces
-    // any previous unconsumed request and discards the previous result. It never arms the plugin
-    // cleanup, so a later apply() does not stop the worker because of it. The request lives until
+    // any previous unconsumed request and discards the previous result. It does not set the host
+    // invalidation bit, so a later apply() does not stop the worker for this request. The request lives until
     // take_export_request() or clear().
     void request_export(ExportRequest request);
     // Move the pending request out of the Print under state_mutex(); empty when none was deposited
@@ -510,7 +510,7 @@ private:
     bool                request_steps_after(Steps::Checkpoint checkpoint);
     // Control paths already own the non-recursive state mutex.
     bool                mark_step_for_execution_unguarded(slicing_step_t step);
-    // Queue one step without arming the plugin cleanup; state_mutex() must be held.
+    // Queue one step without setting the host invalidation bit; state_mutex() must be held.
     bool                queue_step_unguarded(slicing_step_t step);
     bool                mark_step_and_dependents_for_execution_unguarded(slicing_step_t step);
     void                reset_step_execution_plan_all_unguarded();

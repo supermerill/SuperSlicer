@@ -55,7 +55,7 @@ Returning empty text from that encoder does **not** suppress the accounting rese
 ## Reader
 
 The SDK's `GCodeReaderService` is compiled with the plugin. It calls the host
-through `orchestrator_read_gcode` (orchestrator 5.1); it does not import a
+through `orchestrator_read_gcode` (orchestrator 6.0); it does not import a
 host C++ method. A Reader may be selected explicitly and used with no Print.
 Dialect detection still belongs to the host's import path.
 
@@ -87,8 +87,9 @@ reconciliation without forwarding events through another reader.
 
 `GCodeThumbnailEncoder` selects an active provider using either a configured
 choice or an explicit id. `supports_images()` checks capability without
-opening an encoder or requesting pixels. Encoding uses the orchestrator 5.1
-C entry point; the SDK copies the result into plugin-owned text or image
+opening an encoder or requesting pixels. Encoding uses the orchestrator 6.0
+C entry point. Pass a live typed parent call from the same host and Print to
+lend its run, or omit the parent for a separate run. The SDK copies the result into plugin-owned text or image
 bytes during the result callback. Do not retain the callback's pointers.
 
 ## Isolated link and runtime test

@@ -1,13 +1,13 @@
 
 # libslic3r api
-These header files contains the object to extends to create a new plugin.
-currently work_in_progress
+This directory contains the public SDK and the host implementation used to
+load plugins and run their typed interfaces.
 
 ## directory layout
 
 `Api/plugin/c` contains the C ABI that plugins may include directly.
-`Api/plugin/cpp` contains C++ helper views and base classes built on top of
-the C ABI. `Api/plugin/python` is reserved for future Python bindings.
+`Api/plugin/cpp` contains C++ views and base classes built on that ABI.
+`Api/plugin/python` contains the binding generator and Python SDK.
 
 `Api/host` contains host-side implementation details compiled into the main
 program. `Api/internal` contains lower-level accessors to native slic3r data
@@ -32,8 +32,12 @@ Useful C++ entry points:
   combine it with a plugin-owned source. The token only borrows `context`;
   keep it alive until every polling worker has joined. The callback must be
   safe to call concurrently and must not throw. A default token never stops.
-- `plugin/cpp/OrchestratorViews.hpp` registers runtime service steps, selects
-  providers and executes their `setup` / `setup_run` / `run` lifecycle.
+- `plugin/cpp/OrchestratorViews.hpp` registers metadata and selects providers.
+  Use a typed service facade to execute a service. Pipeline providers publish
+  their callbacks through `PluginPipeline.hpp`.
+- `plugin/cpp/PluginBase.hpp` publishes the descriptor and initialization
+  callback. Register settings with `initialize_impl()`; borrow allocations
+  through `PluginCall` during execution, not initialization.
 - `plugin/cpp/GuiRuleHelpers.hpp` builds and registers GUI activation rules
   with `GuiCondition`, `GuiRule`, `any_of` and `all_of`.
 - `plugin/cpp/StringHelpers.hpp` formats numbers without trailing zeros and

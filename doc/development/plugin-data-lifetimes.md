@@ -4,7 +4,7 @@ This reference describes the native storage behind the plugin C API and its C++ 
 
 Member names are those of the native storage, not necessarily those of the API getters. Fields with the same owner and the same lifetime may be grouped on one line, but are named explicitly. Internal caches and associations needed to interpret a view are flagged as such; a line does not mean that a public getter exists for each field.
 
-**This document separates the target contract from the current state of its implementation.** Host cleanup per checkpoint, the plugin `clear` notification, the optional deep `Ordering` clone and the snapshots of records and main-object properties at `None`/`Slicing` exist. `custom_gcode_per_print_z` is published by `STEP_ORDERING`. The `DATA_TREE` 4 API enforces the edit gates of properties, slices, configurations and source extrusions according to the freeze mode; surfaces use scratch capabilities. No general snapshot of properties or source geometry is planned. The required steps 5.1–5.6 are implemented, with the conservative routing and the limits below; only the surface amendment of 5.7 is included.
+**This document separates implemented behavior from planned extensions.** The host destroys invalidated checkpoint outputs and can retain a deep `Ordering` clone and snapshots of records and main-object properties at `None`/`Slicing`. Plugin sessions release their own resources before the host replaces borrowed data. `custom_gcode_per_print_z` is published by `STEP_ORDERING`. The `DATA_TREE` 4 API enforces the edit gates of properties, slices, configurations and source extrusions according to the freeze mode; surfaces use scratch capabilities. No general snapshot of properties or source geometry is planned.
 
 ## Contents
 
@@ -161,7 +161,16 @@ The pipeline-state timestamps use the shared `PrintStateBase` clock and never re
 
 The host active-warning facade publishes into the running pipeline step through the private `add_step_warning()` helper, including its timestamp and Print warning notification; delivery occurs after the state mutex is released. Outside execution (`STEP_NONE`), host warnings are transient orchestrator messages, not current checkpoint warnings: non-critical messages have Warning level, critical messages Error level, without implicitly requesting cancellation. A null plugin at `STEP_NONE` is attributed to `<host>`; a null plugin at a real step stays `<unknown>`, including strict freeze diagnostics, and named plugins keep their identity even during initialization. FFF legacy state setters, invalidators and pipeline mirrors are removed; `PrintObject` derives from `PrintObjectBase` without per-object execution state. Native tool-ordering/wipe-tower preparation in `Print::process()` retains its calculations without publishing `STEP_WIPETOWER` completion; that checkpoint becomes done only in the export pipeline. FFF task bounds do not filter objects or disable steps: `set_task()` only stops the worker under the state mutex, and `finalize()` has no state to re-enable.
 
-FFF model/configuration invalidation uses checkpoint replay; its return value reports an affected completed or running step, not merely the presence of a configured route. `apply()` captures the entry running-step enum under its state mutex before any stop, then includes that step only when an actual requested replay suffix contains it. This preserves affected-running status across explicit pre-stops and earlier, shallower replay requests without retaining owner pointers or treating an already-pending prefix as newly invalidated. Changes affecting only pending steps report `APPLY_STATUS_CHANGED`, while affected calculated or running outputs report `APPLY_STATUS_INVALIDATED`. Instance shifts replay from the checkpoint before adhesion, with an additional wipe-tower request for count changes; initial instance construction has no published instances to invalidate. Plugin cleanup still runs outside the state mutex before owner destruction, and failed cleanup retains owners for retry. Successful cleanup of a pending-at-entry invalidation with processing history reports `APPLY_STATUS_INVALIDATED` even without a new input diff, so the worker restarts; fresh pending state alone does not force that status. Metadata and Ordering restoration remain deferred until pipeline resume.
+FFF model/configuration invalidation uses checkpoint replay. `apply()` captures
+the running step under the state mutex before any stop. Changes affecting only
+pending steps return `APPLY_STATUS_CHANGED`; an affected completed or running
+step returns `APPLY_STATUS_INVALIDATED`. Instance shifts replay before adhesion;
+a count change adds a wipe-tower request. Initial construction has no published
+instances to invalidate. When a host invalidation is already pending, apply
+joins the worker before discarding outputs. It reports `APPLY_STATUS_INVALIDATED`
+even with no new input diff if the Print has processing history. Worker replay
+on its own does not set this host invalidation bit. Restoration of metadata
+and the saved Ordering plan waits for pipeline resume.
 
 `Print` does not have the `PluginPropertyContainer` of layers/objects; do not invent a `Print::properties`.
 
@@ -307,7 +316,7 @@ Owner: `Layer::m_islands`. **Freezing `m_slice` does not freeze `m_extrusions`.*
 | `m_infill_free_areas` | ExPolygons without overlap, const getters | Same production | Same freeze; empty may mean no restriction |
 | `m_infill_areas_bboxes` | Native cache recomputed with the areas | Host setter of the areas | Not directly exposed; the C infill bbox getter computes the first area |
 | `m_perimeter_slices` | Borrowed read-only collection through `layer_island_get_perimeter_slices()` | Filled by perimeter processing on main layers; empty otherwise | Derived source output, global `Print` freeze |
-| `m_support_demand` | ExPolygons asking for support; const getter `layer_island_get_support_demand()` | `STEP_SUPPORT_DEMAND` builds it; any plugin from `STEP_SUPPORT_DEMAND` through `STEP_SUPPORT` may refine it (bridge removal in `STEP_POST_PERIMETER`, bridged infill removal in `STEP_POST_INFILL`) with `support_demand_get_island_mutable(run_ctx, island)` or `support_demand_get_island_mutable_v2(call, island)`, both of which check the running step | Emptied by the `STEP_SUPPORT_DEMAND` cleanup at a `Slicing` replay; read by support generation |
+| `m_support_demand` | ExPolygons asking for support; const getter `layer_island_get_support_demand()` | `STEP_SUPPORT_DEMAND` builds it. Providers through `STEP_SUPPORT` can refine it with `support_demand_get_island_mutable_v2(call, island)`, which checks the edit window | Emptied by the `STEP_SUPPORT_DEMAND` cleanup at a `Slicing` replay; read by support generation |
 | `overlaps_above` | Vector of links borrowing the upper islands | Final post-slicing rebuild | Main topology fixed from `Slicing` |
 | `overlaps_below` | Links to the layer below | Same phase | Same rule |
 | `Link::to` | Pointer to another island, exposed | Graph construction | Invalid if the target is rebuilt |
@@ -523,44 +532,28 @@ Sources: `src/libslic3r/Api/plugin/c/slic3r_extrusion_property.h:237`, `src/libs
 
 ### `PluginStorage`
 
-The storage provided per context belongs to `Orchestrator::m_plugin_storage` and survives callbacks. Parallel calls of the same plugin share it. A central mutex protects allocation registration, individual release, membership/count queries and clearing. Object addresses remain stable across registry growth; accessing an existing object through its handle does not take the storage lock. Plugins must coordinate edits of the same object and finish reading a handle before freeing it. Do not call `storage_clear()` during `setup_run()` or `run()`, or assert that the shared storage is empty: other callbacks may still have live allocations. Temporary owners release their allocations individually. A worker storage provided by `slic3r_parallel_for_storage`, by contrast, is local to the job and destroyed when it returns.
-
-Plugin instances are singletons: `plugin_ctx` and this storage designate the plugin, not a particular run or a Print. The `plugin_run_context::print` member identifies the Print for setup/setup_run/run; the optional callback `clear(plugin_ctx, print, plugin_storage)` receives the same key directly. A run-dependent cache must be partitioned by this identity, not by the temporary address of the context.
-
-The Print tracks legacy cleanup participants. Their presence does not mean their caches are invalid. The control thread sets a pending invalidation under `state_mutex`; a separate atomic flag marks a legacy cleanup failure for retry. An unchanged apply without either signal does not traverse the list or cancel a valid worker. Cleanup reads the list after workers have stopped. Consuming a pending invalidation or retry can return `APPLY_STATUS_INVALIDATED` even with identical inputs.
+`plugin_call_execution_storage()` lends storage owned by one execution.
+It persists from setup through finalization, or through the destruction of
+a service instance. Separate calls to the same plugin have separate storage.
+The allocation registry protects its entries, not concurrent access to their
+contents. Join other readers before freeing or modifying a borrowed object.
+The scratch supplied by `plugin_call_parallel_for()` and
+`slic3r_parallel_for_storage()` belongs to one worker callback and expires when
+it returns. Move content into an appropriate owner before that point.
 
 ### Independent host executions
 
 For each independent print, the host creates an `Orchestrator::RunContext`.
-It holds the progress counters, stop flag and first known stop cause.
+It holds the stop flag and first known stop cause.
 The host keeps both this context and the guard returned by `register_run(print, context)`
 alive until all execution workers have finished.
 
-A `plugin_host_context` carries a borrowed pointer to that context. Copying the
-pointer does not extend its lifetime. Typed workers receive their call explicitly;
-the C loops do not install a run on the thread. A check with an explicit `Print`
-selects its registered context. A generic 5.1 invocation without a Print uses
-the shared legacy stop state and cannot stop the calling pipeline run.
-Legacy C++ plugins without an execution context use their own progress counters.
-
-`PLUGIN_RUN_CONTEXT` 2.1 keeps the 2.0 prefix and places `progress_context` after it.
-Native `PluginBase` callbacks use these host-owned counters when supplied.
-Returning from a nested callback restores the previous counter selection.
-On the callback thread, obtain `PluginProgress &counters = progress()` before starting
-other threads. Pass that reference to them and wait for them before returning.
-
-Older native plugin binaries and Python's `PluginProgress` helper do not use these
-C++ counters. This mechanism does not make concurrent calls to those helpers safe.
-
-Ending an execution scope does not replace or clear `plugin_storage`.
-Its allocations remain available to `clear(print, storage)` afterwards.
-Print calls this cleanup when replaying from a saved pipeline boundary, called a
-checkpoint, or during destruction. Plugins must still separate caches by Print
-and protect access to shared mutable data. RunScope does not protect those caches.
-
-### Planned rework
-
-Replace the central storage lock with private storage per executed element (object, layer location or sub-plugin call), shared by that element's `setup_run()` and `run()`. Keep persistent storage for `setup()`/`clear()` and print-wide calls: G-code firmware sessions retain a config allocated during their factory `run()` and use it later while writing the print. A future per-object pipeline must prevent object steps from writing print-wide data (`print_records_*` or the print's auxiliary object). The current `setup_run()` discovery barrier across objects must also be reviewed before changing that scheduling.
+Typed workers receive their call explicitly; C loops do not install a run on
+the thread. A service with no Print and no parent cannot inherit the caller's
+run. A live typed parent supplies the run and must outlive all service work.
+`PluginCallProgress` counts and publishes completion for one execution.
+Neither a borrowed call nor its outputs may be retained past finalization,
+except through an API that explicitly transfers or copies the data.
 
 ### Scheduling ownership and invalidation barriers
 
@@ -581,9 +574,10 @@ Worker scheduling neither sets nor clears the pending control flag: an identical
 
 `StepExtrusionOrdering::clear()` only releases the plan and its Ordering copy; it marks no step. Replay policy belongs to the preceding entry points, not to output destructors.
 
-Invalidation keeps the plan alive until plugins are notified; object replacements by apply and full clear also notify before destroying the owners. Callbacks run outside the state lock. A failure keeps the participant for retry and blocks normal resume with `PluginCleanupError`, displayed as a validation error by the GUI. By contrast, a full clear attempts all notifications, reports failures and then drops their tracking to allow a reset; the host does not claim to release the opaque private caches of a failing plugin itself. A new setup must rebuild its state rather than reuse borrows from the previous project.
-
-A participant's missing storage is an explicit error, not a successful cleanup; the participant remains tracked for a normal resume. This is not a hot-reload mechanism: Print instances must stay within the lifetime of the orchestrator and of the registered plugins.
+After the worker's sessions have finalized, invalidation drops the live plan
+before replacing any source object or layer that it borrows. `Print::clear()`
+uses that same ownership order. An unchanged apply does not stop a valid
+worker unless it must consume a pending host invalidation.
 
 ### Error diagnostic registry
 
@@ -598,25 +592,6 @@ Plugin callbacks return an integer diagnostic id defined by `slic3r_plugin_types
 | Negative | Invalid | Treated as `PLUGIN_ERROR_GENERAL` |
 
 The Python generator exposes the `PLUGIN_ERROR_OK` / `PLUGIN_ERROR_GENERAL` constants and binds `orchestrator_set_error_message` for `store_error_message()`.
-
-### Explicit result of the clear callback
-
-The `slic3r_plugin_types.h` 3.0 contract replaces the void return with an integer diagnostic id, without a returned structure or a thread-local context:
-
-```c
-typedef int32_t (*plugin_clear_fn)(
-    void *plugin_ctx,
-    const print_handle *print,
-    storage_handle *plugin_storage);
-```
-
-`PLUGIN_ERROR_OK` removes the participant from tracking; any other positive value is a diagnostic resolved through the registry described above, and a negative code is treated as `PLUGIN_ERROR_GENERAL`.
-
-The C++ hook `clear_impl()` returns this integer; its wrapper registers the exception text (`what()`) before the exception is destroyed and returns the obtained id, or `PLUGIN_ERROR_GENERAL` if registration fails. The Python hook `clear(print, plugin_storage)` returns a signed 32-bit integer (`None` means success, bool is excluded) and calls `store_error_message()` to attach a diagnostic. Any other type, a negative or out-of-range integer, and Python exceptions produce a diagnostic registered by the bridge before references and the GIL are released.
-
-Failed participants remain tracked and the other callbacks continue. No call to `orchestrator_plugin_report_error(nullptr, ...)` implicitly marks clear as failed: without an explicit context this function only logs an unattributed error. The rules for ordinary setup/run callbacks with a context remain unchanged.
-
-This return change breaks the ABI: native plugins must be recompiled and manifests regenerated; 2.x versions of the contract are rejected.
 
 | Member | Owned allocations | Write / lifetime |
 |---|---|---|
@@ -703,7 +678,17 @@ Sources: `src/libslic3r/PluginProperty.hpp:94`, `src/libslic3r/PropertyStorage.h
 
 Source: `src/libslic3r/PrintRecords.hpp:22`, `src/libslic3r/Api/host/slic3r_data_tree.cpp:959`.
 
-Implemented snapshots: a `CheckpointMetadataSnapshot` owned by `Print` for each of `None` and `Slicing` holds a copy of the `DynamicConfig` of every channel and a copy of the `PluginPropertyContainer` of each main object, indexed by object. `None` is captured on entry to `STEP_LAYER_HEIGHT`, before `prepare()` and the plugins; `Slicing` is captured at the successful, non-cancelled end of `STEP_POST_SLICING`. Restoration happens in `prepare_checkpoint_resume()` after the `clear` notification and host cleanup, without consuming the copy; missing snapshot: nothing to restore; object without a copy: properties cleared. A cleanup failure prevents host cleanup and restoration, and keeps the snapshot of the resumed checkpoint for retry. For a channel that still exists, the value is restored in the same object to preserve its `config_handle`; removed channels are recreated and added channels removed, without rewinding `m_next_id`. Option/payload handles must be reacquired. A `None` replay releases the `Slicing` snapshot; replacing/removing an object releases its copy before the object; `Print::clear()` releases both snapshots.
+`Print` owns a `CheckpointMetadataSnapshot` for each of `None` and `Slicing`.
+It copies every channel's `DynamicConfig` and the `PluginPropertyContainer`
+of each main object. `None` is captured on entry to `STEP_LAYER_HEIGHT`;
+`Slicing` is captured after successful, non-cancelled post-slicing.
+`prepare_checkpoint_resume()` restores after host output cleanup without
+consuming the copy. There is nothing to restore without a snapshot.
+Objects with no copy have their properties cleared. Existing channels keep
+their `config_handle`, but callers must reacquire option and payload handles.
+Removed channels are recreated and added channels removed without rewinding
+`m_next_id`. A `None` replay releases the `Slicing` snapshot. Removing an
+object releases its copy first. `Print::clear()` releases both snapshots.
 
 The `None` baseline is a snapshot of records and main-object properties before LayerHeight, not a live mirror of metadata written outside the pipeline. Writes after capture do not update this baseline and are rolled back at the next `None` resume, before the next LayerHeight capture. Current model and configuration inputs are never rolled back by these metadata snapshots. Future host input records must therefore be published by their first consumer step, rather than by `apply()` in the expectation that post-capture writes will survive restoration. Invalidation alone does not restore the metadata baseline; restoration waits until the next run (§11).
 
@@ -765,9 +750,10 @@ Sources: `src/libslic3r/Config/ConfigDef.hpp:153`, `src/libslic3r/Api/host/slic3
 
 ## 9. Step contexts and temporary outputs
 
-A `plugin_run_context` is a callback borrow. Its members `step`, `print`, `plugin_storage`, `data`, `host_context` and callbacks do not own the pointed-to objects. Copying the context does not extend any lifetime; the opaque host_context must not be inspected or retained. Step wrappers may live during setup_run/run, but the public contract may limit the borrow to the current call.
-
-`plugin_storage` still designates the plugin's shared persistent storage, not a private storage created by the context copy. Its allocation registry is locked as described in section 7; a callback must not clear it while parallel callbacks may use it. Use `slic3r_parallel_for_storage` when each task needs an independent temporary lifetime.
+Step tables lend an opaque `plugin_call_context` and a separate typed payload.
+The payload defines which records are borrowed and which can be edited.
+Copy data that must outlive the session or use a publishing operation that
+transfers ownership to the Print. The call and its storage remain borrowed.
 
 ### Layer-height and perimeters
 
@@ -805,8 +791,8 @@ Sources: `src/libslic3r/Api/host/steps/LayerHeightStep.hpp:20`, `src/libslic3r/S
 | `InfillPatternService::m_runtime_ids_by_plugin_id`, `m_patterns` | Local name ↔ ID/plugin registries, built once by the constructor and read-only afterwards | Lifetime of the step call that owns the service (`STEP_INFILL`, `STEP_SUPPORT` or `STEP_SUPPORT_TOOLPATH`), non-persistent IDs |
 | `InfillStepHostContext::recipe_modifier_plugins` | List of borrowed providers | Step context lifetime |
 | `run_ctx_generate_infill` and `infill_island_emission` | The borrowed object record gives access to the host's pattern service, copied discovery groups and recipe modifiers. Pattern lookup reports an invalid ID on failure, and the ID-to-name callback returns an empty string for an unknown ID. During pipeline `setup`, `report_pattern_assignments` copies the input arrays and `modify_surface_recipe` edits the caller's recipe in priority order. During `run`, `run_island` lends an emission permission. `append_region_island_extrusion` rejects a closed permission, a wrong thread or a foreign region before moving anything. It stages source children before publishing; a staging failure leaves the destination unchanged but may consume part of the source. No exception crosses these callbacks | The context, IDs, copied assignments and their borrowed Print handles live until the batch ends. The permission closes when its body returns but stays addressable until the batch ends |
-| `InfillPatternService::Pattern::{host_context,execution_error,run_context}`, `InfillStepHostContext::recipe_modifier_host_contexts` | Owned contexts for the callbacks; pattern contexts and plugin storage entries are created before any call, so calls may run concurrently | Lifetime of the step call |
-| `support_demand_get_island_mutable(run_ctx, island)` or `support_demand_get_island_mutable_v2(call, island)` | Host functions returning the island-owned demand (`LayerSliceIsland::m_support_demand`); edits during a step are refused outside `STEP_SUPPORT_DEMAND`..`STEP_SUPPORT` | The collection lives as long as the island |
+| `InfillPatternService::Pattern::execution`, `InfillStepHostContext::RecipeModifier::execution` | Each owns a typed call with its provider's diagnostics and storage. Both borrow the Print's run so that a shared failure stops the step | Lifetime of the pattern or recipe modifier within the step |
+| `support_demand_get_island_mutable_v2(call, island)` | Borrows the island-owned demand (`LayerSliceIsland::m_support_demand`) from a live typed execution. Edits during a step are refused outside `STEP_SUPPORT_DEMAND`..`STEP_SUPPORT` | The collection lives as long as the island |
 | `run_ctx_support_toolpath::{print,object}` | Borrowed whole-object context at `STEP_SUPPORT_TOOLPATH`, after `STEP_SUPPORT` and before `STEP_SKIRT_BRIM`; selected role algorithms read support surfaces and write auxiliary region-island extrusions through data-tree mutators. A contact provider may replace a region-island's surface collection with `layer_region_island_set_fill_surfaces()` to hand areas back: geometry, order, properties and other flags are preserved, and only contact is cleared | Replacement invalidates all old surface and geometry handles for that collection; only the recreated surfaces remain valid. Auxiliary editing remains allowed through `STEP_FINALIZE_SLICING`; outputs are destroyed with auxiliary layers at a `None`/`Slicing` replay, with no separate dispatcher cleanup |
 | `run_ctx_generate_support::{host_context,resolve_pattern_id,generate_pattern}` (ABI 1.2) | Borrowed holder of an `InfillPatternService`, built the first time a callback is used (`std::call_once`) and shared by all objects of `STEP_SUPPORT`; `layer`, `island`, `region_island`, `primary_region` and `no_overlap_areas` may be NULL (rectilinear, supportbase and honeycomb do not read them), and `output` is never published (the caller only reads it). No exception crosses the callbacks: an error or failed service construction makes `generate_pattern` return 0 (`resolve_pattern_id` returns the invalid id), empties `output` (children and a path written directly on it), records a plugin error and requests plugin cancellation. A print cancellation returns the failure value for the runner to rethrow; a requested stop returns immediately without a new message. The run count advertised to patterns is the object count | Valid during the family callback; runtime IDs are valid only for this step run |
 | `run_ctx_support_toolpath::{host_context,resolve_pattern_id,generate_pattern}` | Borrowed `InfillPatternService` shared by all objects of the step; the caller builds the whole `raw_infill_pattern_params` and owns `output`, which the pattern only fills; no recipe modifier; lightning, adaptive cubic and support cubic are refused. No exception crosses either callback; a contained generation failure or pending stop returns 0 with empty output, while ordinary refusals keep the service's message and let the step continue. A print cancellation is left for the runner to rethrow | Valid during the algorithm callback; runtime IDs are valid only for this step run |
@@ -954,9 +940,21 @@ Static findings, not runtime test results. References: `src/libslic3r/Print.cpp:
 
 ### Storage decisions that can be inferred
 
-Destruction happens at invalidation, restoration at the next run. `Print::apply()` stops the worker, calls the plugin `clear` callbacks and drops the live plan as soon as a step is invalidated; at the end of `apply()`, once every object has its regions again, `StepPipeline::clear_checkpoint_outputs()` destroys the host outputs after the final checkpoint (from `Ordering`, only the live plan; the copy is kept). Saved data (records and main-object properties at `None`/`Slicing`, the `Ordering` clone) is restored only by `run_slice()`/`run_gcode()`, because several invalidations may accumulate and only the run knows the final checkpoint. A failed plugin `clear` destroys nothing. The empty `PrintBase::cleanup()` hook and its FFF/SLA overrides are removed; invalidation and resume own this lifecycle.
+Destruction happens at invalidation, restoration at the next run.
+`Print::apply()` stops the worker before dropping the live plan, so its
+sessions are finalized before borrowed outputs can be destroyed. At the
+end of `apply()`, once every object has its regions again,
+`StepPipeline::clear_checkpoint_outputs()` destroys host outputs after the
+final checkpoint. From `Ordering`, only the live plan is discarded; the
+copy is kept. `run_slice()` and `run_gcode()` restore saved records,
+main-object properties and the `Ordering` clone from the final checkpoint.
 
-`Print::prepare_checkpoint_resume()` repeats notification and host destruction as a safety net (no-op after `apply()`; needed after a canceled run or an invalidation made outside `apply()`), then restores. From `None`, the auxiliaries are destroyed before the main layers and the profile; from `Slicing`, the region-islands and the fill caches of the retained regions are cleared. The hash of these caches no longer uses a variable shift likely to exceed the integer width; it remains address-based and requires explicit invalidation after in-place editing.
+`Print::prepare_checkpoint_resume()` also destroys partial outputs after a
+cancelled run or an invalidation made outside `apply()`, then restores.
+From `None`, the auxiliaries are destroyed before the main layers and the
+profile. From `Slicing`, the region-islands and the fill caches of the
+retained regions are cleared. The address-based cache hash requires
+explicit invalidation after in-place editing.
 
 A direct call to `run_gcode()` at the `None` checkpoint is rejected before any destruction: the caller must run `run_slice()` to produce the missing prefix. Cleanup must never erase the layers and then skip their reconstruction.
 

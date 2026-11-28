@@ -29,8 +29,8 @@ Parallel behavior
 -----------------
 
 Each layer worker reads its local scope owners directly. Only the first and
-last scalar boundary facts are copied during setup_run so adjacent non-empty
-layers can make the same decision after the host barrier. A worker mutates only
+last scalar boundary facts are copied during prepare_groups() so adjacent
+non-empty layers make the same decision after the scans join. A worker mutates only
 the scopes owned by its PrintingLayerGroup.
 
 Output contract

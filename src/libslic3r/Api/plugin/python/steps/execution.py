@@ -5,17 +5,15 @@
 
 """High-level Python views for the remaining execution-step payloads.
 
-Address-based legacy views validate the step before exposing borrowed host
-objects; the pipeline payloads are selected by the pipeline step that supplied
-their record. Support and support-toolpath providers use Execution.payload to
+Support and support-toolpath providers use Execution.payload to
 borrow their batch, then object_at() for each assigned record. Those records
-keep their original address when passed back to the pattern callbacks.
-Data-tree and printing-plan handles are wrapped in their normal
-Python views. The pipeline writer borrows a typed view of its firmware
-instance.
+keep their original address when passed back to the pattern callbacks. The
+pipeline step that supplies a record selects its payload type.
+Data-tree and printing-plan handles use their Python views. A G-code
+writer borrows a typed firmware session.
 
 All returned handles are borrowed and valid only during the current
-legacy or pipeline callback. Collection setters
+pipeline callback. Collection setters
 document the few operations that move plugin-owned content into the host.
 Nothing in this module frees a payload or a host-owned data-tree object.
 
@@ -38,41 +36,26 @@ from slic3r_abi import abi_requires_headers
 from slic3r_api_generated import (
     RawInfillPatternParams,
     RawFinalInfillReplacement,
-    RunCtxExtrusionEdition,
-    RunCtxExtrusionSimplification,
     RunCtxFinalizeSlicing,
     RunCtxGenerateGcode,
     RunCtxGenerateSupport,
     PipelineGenerateSupportPayload,
     RunCtxGenerateWipeTower,
-    RunCtxLayerExtrusionEdition,
-    RunCtxLayerStiching,
     RunCtxPrepareForPerimeters,
     RunCtxSupportToolpath,
     PipelineSupportToolpathPayload,
-    STEP_EXTRUSION_EDIT,
-    STEP_EXTRUSION_SIMPLIFICATION,
-    STEP_LAYER_EXTRUSION_EDIT,
-    STEP_LAYER_STICHING,
 )
 from slic3r_datatree_views import (
-    Layer,
     LayerIsland,
-    LayerRegion,
-    LayerRegionIsland,
-    MutablePrint,
     Object,
     Print,
 )
 from slic3r_extrusion_views import MutableExtrusionEntity
-from slic3r_geometry_views import ExPolygonCollection, MutableExPolygonCollection
+from slic3r_geometry_views import ExPolygonCollection
 from slic3r_printing_plan_views import (
-    LayerExtrusionEditPrintingLayerGroup,
     MutablePrintingPlan,
-    PrintingGroup,
     PrintingPlan,
 )
-from slic3r_surface_views import Surface
 from slic3r_run_context import PluginCall, _exception_snapshot, _raise_exception_snapshot
 
 if TYPE_CHECKING:

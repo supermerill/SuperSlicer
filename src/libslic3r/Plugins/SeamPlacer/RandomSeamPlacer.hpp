@@ -28,8 +28,8 @@ only read the cache and never alter the host's extrusion tree.
 
 The normal execution path is:
 
-    register_random_seam_placer_plugin()
-    `-- RandomProvider::run_impl()
+    typed creation callback
+    `-- RandomProvider::make_session() [build and own the selected coordinates]
         `-- make_random_seam_session()
             `-- RandomSession::initialize()
                 |-- collect_loops()

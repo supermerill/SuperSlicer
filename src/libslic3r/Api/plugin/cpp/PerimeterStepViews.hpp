@@ -125,7 +125,7 @@ private:
     }
 };
 
-// Derive from this base with Hooks::table(void *) to publish a typed table without a legacy lifecycle.
+// Derive from this base with Hooks::table(void *) to publish perimeter module operations.
 // Keep the registered instance alive at a stable address until the host unloads it.
 template<class Hooks>
 class PerimeterModulePlugin : public PluginBase
@@ -140,7 +140,7 @@ protected:
     PerimeterModulePlugin &operator=(const PerimeterModulePlugin &) = delete;
 
 private:
-    // Advertise only the typed module lookup, never the legacy lifecycle.
+    // Publish the lookup for the module's typed operation table.
     plugin_get_interface_fn get_interface_impl() const noexcept final { return &lookup; }
 
     // Borrow this instance's table for the recognized id; return NULL for other ids.

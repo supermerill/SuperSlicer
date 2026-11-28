@@ -8,8 +8,8 @@ package_version = 1.0.0
 slicer_version = 2.7.63.0-alpha+UNKNOWN
 
 [abi]
-slic3r_plugin_types.h = 6.0
-slic3r_orchestrator.h = 5.1
+slic3r_plugin_types.h = 7.0
+slic3r_orchestrator.h = 6.0
 slic3r_slicing_step.h = 2.4
 slic3r_config_def.h = 1.7
 slic3r_extrusion_entity.h = 1.0
@@ -32,6 +32,26 @@ must match the host; required minor versions must not exceed it. `0.0` denotes
 an unused contract. Unknown nonzero requirements, duplicate keys, invalid
 versions and missing ABI declarations are incompatible.
 
+Plugin types 7.0 ends the required table at `get_interface`. The fields are
+`struct_size`, `api_version`, `get_plugin_data`, `initialize` and
+`get_interface`, at offsets `0`, `4`, `8`, `8+P` and `8+2P` for function
+pointer size `P`. The table is `8+3P` bytes. `STEP_NONE` and extension
+steps are metadata-only: they may set `get_interface` to null and may
+register settings, but are never dispatched. This covers dynamic steps
+returned by `orchestrator_register_step` (`0x8000`–`0xfffe`) and private
+numeric IDs that are neither built-in stages nor reserved values.
+The retired ID `10500` remains reserved. Executable providers must
+publish the interface for their step.
+
+Orchestrator 6.0 removes generic dispatch and the four old context
+callbacks. Declare requirements for the typed payload and interface headers
+your plugin actually uses. Initialize with `initialize(ctx)`, C++
+`initialize_impl()`, or Python `initialize(self)`; setting registration
+needs no execution storage. Borrow storage from the typed call and release
+session-owned resources in finalization or a service destructor.
+Packages that declare the old plugin-types or orchestrator major are
+rejected before their callbacks can run.
+
 Plugin-types 5.0 replaces individual metadata callbacks with `get_plugin_data()`.
 Its return value is a plugin-owned descriptor that remains valid while the plugin
 is registered. The host checks its size, then copies its strings and arrays.
@@ -46,10 +66,9 @@ published `sizeof` and may be read only if it fits within `struct_size`.
 Plugin-types includes contract ID 62 for `slic3r_plugin_call_context.h` 1.0.
 Packages using the explicit execution context must declare that header requirement.
 
-Plugin-types 6.0 inserts the optional `get_interface` callback before the
-legacy job callbacks. The field must fit even when NULL. Packages requiring
-5.x must be rebuilt: the host rejects their package or exported versions
-before calling into a plugin instance.
+The historical plugin-types 6.0 layout placed `get_interface` before
+the job callbacks that 7.0 removed. The host rejects 6.x and older package
+or exported versions before calling into a plugin instance.
 
 Native plugins using `slic3r.pipeline` declare `slic3r_pipeline_interface.h`
 1.0 (ID 63). The plugin supplies a constant table that the host borrows
@@ -58,23 +77,21 @@ major and supported minor before reading callbacks. A future minor may add
 optional fields after the published table size. Python bindings do not
 expose the pipeline table.
 
-A plugin for a step that uses the pipeline interface can register with
-`get_interface` and no legacy callbacks. The host checks the published table
+A plugin for an executable pipeline step must supply `get_interface` and
+publish `slic3r.pipeline`. The host checks the published table
 when preparing the active set, not at registration. An invalid table leaves
-the plugin registered but prevents it and its dependants from activating,
-even if the plugin also supplied the legacy callbacks.
+the plugin registered but prevents it and its dependants from activating.
 
 A package that migrates a plugin to the pipeline runner requires a host that
 uses that runner for the plugin's step. The manifest cannot declare which
 steps the host runs this way. A host that does not use the runner for that
-step rejects a pipeline-only plugin at registration. A host that does use
-the runner for that step rejects activation if the published table is
-invalid. Document the host
+step rejects an executable provider at registration. A host that does use
+it rejects activation if the published table is invalid. Document the host
 requirement in the package changelog.
 
-`STEP_WIPETOWER` 4.0 requires `slic3r.pipeline` with the 4.0
-`run_ctx_generate_wipe_tower` payload. Legacy managers are rejected.
-See `WIPE_TOWER_WIPE` below for the provider requirements.
+`STEP_WIPETOWER` requires `slic3r.pipeline` and the 4.0
+`run_ctx_generate_wipe_tower` payload. Legacy managers are rejected. See
+`WIPE_TOWER_WIPE` below for the service provider requirements.
 
 `STEP_POST_INFILL` 2.0 keeps the borrowed array of per-object records and
 requires the worker's call when borrowing a mutable extrusion root. An
@@ -84,8 +101,7 @@ declares the 2.0 requirement for its ordering pass.
 
 `STEP_PRE_PERIMETER` and `STEP_POST_PERIMETER` 2.0 require
 `slic3r.pipeline`. Their batches borrow the unchanged per-object records.
-Packages that still declare a 1.x header or only implement legacy callbacks
-are not admitted.
+Packages that declare a 1.x header are incompatible.
 
 `STEP_PRE_INFILL`, `STEP_INFILL_GROUP` and `STEP_SUPPORT_SPOT` still mark
 boundaries in the slicing pipeline but do not admit executable providers.
@@ -105,40 +121,37 @@ and repackage Python consumers such as InitialTypedSurfaceBuilder with the
 
 `STEP_FINALIZE_SLICING` 3.0 requires `slic3r.pipeline` and lends an array of
 object records. To exchange roots, use `replace_infill_buckets_v2` with the
-explicit call and donors from its execution storage. The per-object legacy
-callback and its plugin storage are no longer available.
+explicit call and donors from its execution storage.
 
 `STEP_LAYER_HEIGHT`, `STEP_SLICING` and `STEP_POST_SLICING` 2.0 require
 `slic3r.pipeline`. Plugins borrow arrays of unchanged object records. The host
 keeps the converted profiles and range arrays alive through finalization.
-Packages that require a 1.x header or supply only the legacy callbacks are
-not admitted.
+Packages that require a 1.x header are incompatible.
 
 The volume 3.0 slicing helper borrows the optional `plugin_call_context`
 directly. The host checks it and the enclosing task group even when no
 layers are requested. The change requires rebuilding volume 1.x/2.x
 providers against the new header.
 
-`STEP_SUPPORT` 2.0 requires `pipeline_generate_support_payload`, an array of the
+`STEP_SUPPORT` 2.0 requires `slic3r.pipeline` and `pipeline_generate_support_payload`, an array of the
 unchanged object records in Print order. The records share one host-owned
 pattern service and remain valid through finalization.
 
-`STEP_SUPPORT_TOOLPATH` 3.0 requires a borrowed batch of the unchanged object
+`STEP_SUPPORT_TOOLPATH` 3.0 requires `slic3r.pipeline` and a borrowed batch of the unchanged object
 records, their indices in the Print and the total number of objects.
 The batch includes only objects that selected the receiving provider.
-Neither step admits a provider that supplies only the legacy callbacks.
 
 The initialization callback returns an error identifier: zero means success;
 nonzero results disable the instance with a diagnostic. A `STEP_NONE`
 provider can register settings or rules at initialization without supplying
-execution callbacks. The host does not dispatch it. The initializer still
-receives the application storage handle.
+an execution interface. The host does not dispatch it. The initializer
+borrows only the provider's context pointer.
 
 The orchestrator interface supplies versioned property registration and
 `orchestrator_property_version()`, activation-independent registration lookup
 and application-side logging. Its registration signature requires a positive
-contract version. Orchestrator 5.0 changes bridge detector creation;
-packages requiring an earlier orchestrator major must be rebuilt.
+contract version. Bridge detector creation takes an optional typed parent.
+Packages requiring an earlier orchestrator major must be rebuilt.
 Plugin-entry 1.1 (`slic3r_plugin.h`) declares the optional
 `slic3r_plugin_contract_versions()` export and its borrowed-name entries.
 Def 1.6 (`slic3r_def.h`) supplies `SLIC3R_CONTRACT_NAME(suffix)` and
@@ -333,10 +346,9 @@ can parse without a Print. Firmware passes its provider call as parent when
 rereading scripts; a parent stop is observed without propagating Reader errors
 back to the parent. Python retains data views without callable service tables.
 
-Native clients of the SDK Reader facade declare `slic3r_orchestrator.h = 5.1`
+Native clients of the SDK Reader facade declare `slic3r_orchestrator.h = 6.0`
 for `orchestrator_read_gcode`. The host lends the input record and invokes its
-callbacks synchronously; there is no C++ host import. Packages declaring
-orchestrator 5.0 that do not use the new entry points remain compatible.
+callbacks synchronously; there is no C++ host import.
 
 ### `GCODE_THUMBNAIL`
 
@@ -349,27 +361,29 @@ storage still valid. Encoders borrow the renderer and Print; consumers
 copy bytes before the operation ends. Errors remain local to the encode
 instead of cancelling its parent or Print.
 
-The `STEP_EXPORT` 4.2 payload and renderer signatures are unchanged. Its header
+The `STEP_EXPORT` 5.0 header
 includes `slic3r_gcode_thumbnail.h`, so native exporters must still rebuild and
 declare thumbnail 3.0 as a transitive dependency, even if they never encode an
 image. Exporters that invoke the encoder also declare
 `steps/slic3r_step_gcode_thumbnail.h = 2.0`. QUERY reads capabilities without
-opening a session or rendering. Python exposes the data and renderer views,
-not the encoder service.
+opening a session or rendering. Python consumers can call the encoder through
+`OrchestratorView`; Python providers publish `slic3r.gcode_thumbnail` through
+`GCodeThumbnailPlugin`, not through the consumer operation.
 
-The native thumbnail facade also declares `slic3r_orchestrator.h = 5.1`.
+The native thumbnail facade also declares `slic3r_orchestrator.h = 6.0`.
 `orchestrator_gcode_thumbnail_supports_images` only inspects the table.
-`orchestrator_encode_gcode_thumbnail` runs one encode and lends copied data
-to the client's callback after destroying the session. The client keeps only
-its own copy. Rebuild native clients that imported the former C++ symbols.
+`orchestrator_encode_gcode_thumbnail` accepts an optional live typed parent.
+The parent must belong to the same host and Print and lends its run. Without
+a parent, the encoder uses its own run. The client copies borrowed result
+data after the encoder session has been destroyed.
 
 ### `BRIDGE_DETECTOR`
 
 Providers declare `slic3r_bridge_detector.h = 2.0` and
 `steps/slic3r_step_bridge_detector.h = 2.0` and publish the complete
-`slic3r.bridge_detector` table. The host does not call the legacy lifecycle.
+`slic3r.bridge_detector` table.
 Consumers using `orchestrator_create_bridge_detector` declare
-`slic3r_orchestrator.h = 5.0` and `slic3r_bridge_detector.h = 2.0`.
+`slic3r_orchestrator.h = 6.0` and `slic3r_bridge_detector.h = 2.0`.
 Pass the enclosing call from a slicing step; its run stops if the detector
 reports an error. A standalone detector uses a private run, without a Print.
 Create, query and destroy borrow one provider call. Its storage remains valid
@@ -381,8 +395,8 @@ call ends. Python exposes the geometry data, not the service operations.
 
 A `SEAM_PLACER` provider declares `steps/slic3r_step_seam_placer.h = 4.0`
 and publishes `slic3r.seam_placer` through `get_interface`. The host validates
-the header and all four operations at activation. There is no fallback to
-the legacy cycle. Every callback receives the provider's call context. Join
+the header and all four operations at activation. Every callback receives
+the provider's call context. Join
 all placement workers before destroying the session. A package declaring
 the 3.0 seam header is incompatible and must be adapted and rebuilt; the
 global plugin ABI stays unchanged. Native C++ providers implementing
@@ -397,7 +411,7 @@ A `STEP_LAYER_EXTRUSION_EDIT` provider publishes `slic3r.pipeline` and
 declares `steps/slic3r_step_layer_extrusion_edit.h = 2.0` in `[abi]`.
 The batch lends `{count, groups}` from setup through finalization.
 The object record layout is unchanged, but a 1.x declaration does not
-admit a provider. The host does not dispatch legacy callbacks for this step.
+admit a provider.
 
 Whole-plan extrusion editors also require a typed pipeline and the 2.0
 `steps/slic3r_step_extrusion_edit.h` header. Layer stitching and extrusion
@@ -414,28 +428,25 @@ providers. Python providers receive the layer records through `LayerEditBatch`.
 
 `steps/slic3r_step_infill.h` 3.0 lends a pipeline batch of borrowed object
 records. A provider of `STEP_INFILL` must publish `slic3r.pipeline` and
-declare the 3.0 header; the old callback signatures are incompatible.
+declare the 3.0 header.
 `run_island` lends the body an opaque permission to append to that island
 on the thread that opened it. Pass the permission back to the append
 callback before returning from the body.
 Discovery reports recipes during setup; only emission can publish, one surface
 at a time, via the current island's append callback. The two direct APIs that
 create region islands or lend mutable extrusion buckets refuse Print edits in
-this step. In Python use `InfillBatch` and its island views in place of
-the legacy `InfillContext`.
+this step. In Python use `InfillBatch` and its island views.
 
 `slic3r_infill_pattern.h` adds ABI slot 65 (`1.0`). A package that provides
 `INFILL_PATTERN` declares this header and publishes the typed table through
-`get_interface`. The host will not dispatch legacy pattern callbacks.
+`get_interface`.
 Optional state belongs to a Print and is released after generation joins.
 This does not change `PLUGIN_TYPES`. Python providers cannot publish this
 table yet.
 
 `slic3r_infill_recipe_modifier.h` adds ABI slot 66 (`1.0`).
 Packages providing `INFILL_SURFACE_RECIPE_MODIFIER` must declare that header
-and publish its typed table through `get_interface`. The host no longer runs
-legacy callbacks for these modifiers. This does not bump `PLUGIN_TYPES` or
-affect packages that do not provide a recipe modifier. Python bindings can
+and publish its typed table through `get_interface`. Python bindings can
 describe the table, but the Python loader does not yet publish it.
 
 ## Typed perimeter module table
@@ -449,11 +460,8 @@ as the tree context's `call` field. The module owns
 the table and any per-tree state allocated in `start`; `end` releases that
 state even after a stop.
 
-**Breaking change:** legacy modules that publish hooks from `run()` are
-refused at activation. The old declarations are retained as ABI layouts but
-are not dispatched. Rebuild modules and regenerate the Python bindings for
-the changed tree context. Python generators use `PerimeterBatch` and
-`PerimeterIsland` instead of the legacy `PerimeterContext`.
+Rebuild modules and regenerate the Python bindings for the 2.0 tree
+context. Python generators use `PerimeterBatch` and `PerimeterIsland`.
 See the [SDK changelog](changelog.md).
 
 ## Shared contracts between plugins

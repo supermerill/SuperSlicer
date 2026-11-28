@@ -60,7 +60,7 @@ struct SetupRecord {
     size_t object_count;
 };
 
-// The object index and object that one setup_run() or run() call of a provider was given.
+// The object index and handle borrowed from one provider's typed batch.
 struct ObjectRecord {
     std::string id;
     size_t object_idx;

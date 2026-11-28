@@ -49,7 +49,8 @@ void register_selector_traits(Orchestrator &orchestrator);
 // borrowed print's objects; host failures propagate without ownership transfer.
 void clear(Print &print);
 // Run each selected provider against the borrowed objects in order. Publish
-// completion only after successful dispatch and validation; failures propagate.
+// each provider's progress after it completes; validate the combined output
+// before marking the Print's support-demand output complete. Failures propagate.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 void register_selector_traits(Orchestrator &orchestrator)

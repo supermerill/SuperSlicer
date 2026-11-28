@@ -124,7 +124,7 @@ protected:
     int m_priority;
     // Preference among alternatives, copied from the required descriptor field; the smallest wins.
     int32_t m_exclusive_group_priority;
-    // Number of legacy, pipeline and recipe-modifier callback invocations since registration.
+    // Count typed runs and service calls recorded since registration.
     // Copy construction starts at zero, copy assignment keeps the target's value; both keep Plugin copyable.
     // The increment happens before the plugin callback, so a failing run is counted too.
     struct RunCounter

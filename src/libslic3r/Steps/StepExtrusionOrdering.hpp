@@ -29,8 +29,8 @@ void clear(Print &print);
 void prepare(Print &print);
 bool validate_pre(const Print &print, std::string *error = nullptr);
 bool validate_post(const Print &print, std::string *error = nullptr);
-// Order the borrowed Print's plan with pipeline and legacy providers, then lock its
-// trees and validate the result. Reject incompatible providers before running them;
+// Order the borrowed Print's plan with typed pipeline providers, then lock
+// and check its trees. Reject incompatible providers before running them;
 // propagate a stop before locking.
 void run_step(Orchestrator &orchestrator, Print &print);
 

@@ -471,8 +471,7 @@ bool Print::running_step_may_edit(const slicing_step_t last_editor_step) const
 bool Print::request_steps_after(const Steps::Checkpoint checkpoint)
 {
     assert(checkpoint != Steps::Checkpoint::GCode);
-    // Release only the stored Ordering copy: the live plan still owns data that
-    // plugins may hold handles to, until their cleanup callbacks have run.
+    // Drop the saved Ordering copy, but keep the live plan and its borrowed data until replay.
     if (checkpoint <= Steps::Checkpoint::Print)
         this->clear_ordering_checkpoint();
     if (checkpoint == Steps::Checkpoint::None)
@@ -530,14 +529,14 @@ Print::ExportRequest Print::make_export_request(ThumbnailsGeneratorCallback thum
 
 // Store the request (replacing an unconsumed one), forget the result of the previous export and queue STEP_EXPORT, all under
 // state_mutex(), which this function locks itself. Only queue_step_unguarded() is used, never the generic marking: the
-// plugin cleanup stays unarmed, because the export only reads the reference and a later apply() must not stop the worker
+// host invalidation stays unarmed, because the export only reads the reference and a later apply() must not stop the worker
 // for it. The Print owns the request until take_export_request() or clear().
 void Print::request_export(ExportRequest request)
 {
     std::scoped_lock<std::mutex> lock(this->state_mutex());
     m_export_request = std::move(request);
     m_export_result = ExportResult();
-    // The export only reads the reference: queuing it must not stop the worker through a pending cleanup.
+    // Queueing an export does not invalidate slicing output.
     this->queue_step_unguarded(STEP_EXPORT);
 }
 

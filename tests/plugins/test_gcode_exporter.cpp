@@ -1249,7 +1249,7 @@ private:
     }
 };
 
-// Raw exporter that asks for one input in its setup_run and does not stop when the host says so: the host must not run it.
+// Publish raw input requests and count any publication the host allows after a refusal.
 class RawInputsExporter final : public slic3r_api::PluginBase
 {
 public:

@@ -23,7 +23,7 @@ A producer replaces both points atomically whenever it improves the estimate.
 An absent property means that no usable geometric entry or exit is known.
 
 STEP_LAYER_EXTRUSION_EDIT consumers may copy neighbouring values during their
-setup_run() pass. All setup_run() calls finish before any parallel run() starts,
+prepare_groups() pass. The scans join before any group is edited,
 so those copies remain stable even when each worker later updates properties on
 the roots owned by its own PrintingLayerGroup.
 */

@@ -299,7 +299,8 @@ typedef void (*orchestrator_emit_gcode_thumbnail_fn)(
 
 /* Perform one synchronous text (raw_image == 0) or raw image encode. The
    optional Print, renderer and typed parent, and the required request and
-   emitter, are borrowed through return. Destroy the encoder before publishing
+   emitter, are borrowed through return. A non-null parent must stay live
+   and belong to the same host and Print. Destroy the encoder before publishing
    SUCCESS or SKIPPED. Emit an ERROR result with a borrowed diagnostic for
    provider failures when available. A cancelled call publishes no result.
    An encoder error does not stop the enclosing export. */

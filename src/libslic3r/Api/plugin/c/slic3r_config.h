@@ -27,7 +27,7 @@ the same lifetime and threading rules as temporary geometry: release it with
 storage_free(), or let storage_clear() release it with the other temporaries.
 PluginStorage synchronizes allocation and release bookkeeping. Callers must
 coordinate concurrent edits of the same config and finish using it before it
-is freed. Do not clear shared plugin storage during setup_run() or run().
+is freed. Do not clear a call's storage while another worker can use it.
 */
 
 /* Return all keys as a borrowed array of borrowed null-terminated strings. */

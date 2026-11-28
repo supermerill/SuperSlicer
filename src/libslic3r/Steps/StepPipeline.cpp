@@ -83,9 +83,9 @@ Output reading is separate from slicing. Requested preview reads also fill
 Print statistics measured from generated commands. Command-line output reading
 occurs only when explicitly requested.
 
-run_slice() and run_gcode() borrow the supplied Print's RunContext, or create
-a local context for the operation if none is associated. Both plugin
-lifecycles use that same stop state from reset through exception propagation.
+run_slice() and run_gcode() borrow the supplied Print's RunContext, or own
+a local context for the operation if none is associated. Typed plugin calls
+share that stop state from reset through exception propagation.
 
 Operation notes:
 - run_step_if_requested

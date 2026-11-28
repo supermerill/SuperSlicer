@@ -37,10 +37,9 @@
            `-- StepFinalizeSlicing::run_step() [dispatch selected plugins]
 
    The publication case installs a scoped test action on FinalProbe. The host
-   dispatcher reaches the override through PluginBase; it is not a direct call
-   from StepFinalizeSlicing::run_step() to FinalProbe::run_impl(). In that probe:
+   dispatcher reaches the override through the provider's pipeline table:
 
-       FinalProbe::run_impl() [dispatched plugin override]
+       FinalProbe::pipeline_run() [dispatched plugin override]
            `-- action() [test callback]
                `-- replace_infill_buckets() [host publication callback]
 

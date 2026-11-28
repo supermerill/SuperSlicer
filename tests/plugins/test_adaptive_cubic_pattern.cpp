@@ -85,8 +85,8 @@ The main test flows are separate:
     Direct cache-lifecycle cases
     |-- prepare_surfaces() or prepare_mixed_cubic_surfaces()
     |-- snapshot the source surfaces and build pattern initialization assignments
-    |-- pattern.setup() prepares generation-owned object caches
-    |-- pattern.setup_run(), then pattern.run() into temporary output
+    |-- pattern preparation builds generation-owned object caches
+    |-- pattern generation writes into temporary output
     |-- collect_paths() walks leaves for output comparisons
     `-- check repeated/rebuilt output, cache separation, cancellation and source snapshots
 */

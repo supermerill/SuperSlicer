@@ -40,9 +40,8 @@
            |   `-- lock_ordering_tree() [disable permissions without changing content]
            `-- validate_post()
 
-   Both lifecycles start only after the atomic-strand compatibility check.
-   A pipeline session runs setup, run and finalize; a legacy provider runs
-   setup, setup_run and run. Each provider finishes before the next starts. */
+   The atomic-strand check runs before setup. Each provider's session
+   finishes before the next provider starts. */
 #include "StepExtrusionOrdering.hpp"
 
 #include <algorithm>
