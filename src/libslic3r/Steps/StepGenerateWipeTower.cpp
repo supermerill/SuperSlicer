@@ -1,14 +1,13 @@
 /*
 This step lets the selected manager add wipe roots to the whole printing plan.
 The host lends a priority-ordered service snapshot through the manager's
-pipeline session or legacy callbacks. Each phase gets a fresh provider context
+pipeline session. Each phase gets a fresh provider context
 and storage, bound to this Print. The host retains service failures
 until control returns from the manager, without throwing across the callback.
 Wipe roots are plan-owned synthetic geometry with fixed execution order.
 
     run_step()
         |-- Detail::run_pipeline_plugin() [finalize the session before propagating a stop]
-        |-- Plugin::setup(), setup_run(), run() [legacy manager, with null setup data]
         |   Both paths lend edit_wipe(), collect_wipe() and generate_wipe():
         |       `-- dispatch_wipe() [bind the indexed service and run one phase]
         `-- validate_post() [check origin and ordering after manager completion]
@@ -59,7 +58,7 @@ bool validate_pre(const Print &print, std::string *error);
 // Check synthetic provenance and execution flags, reporting the first path on failure.
 bool validate_post(const Print &print, std::string *error);
 // Lend the Print and a service snapshot to the selected manager until its
-// pipeline session or legacy callbacks finish. The Print owns the output;
+// pipeline session finishes. The Print owns the output;
 // cancellation, plugin failures and malformed output throw.
 void run_step(Orchestrator &orchestrator, Print &print);
 
@@ -69,7 +68,6 @@ struct WipeStepHostContext {
     Orchestrator &orchestrator;
     Print &print;
     Orchestrator::RunContext &run;
-    bool pipeline_manager;
     std::vector<Plugin *> services;
     std::exception_ptr failure;
 };
@@ -111,9 +109,8 @@ int32_t dispatch_wipe(const run_ctx_generate_wipe_tower *ctx, const plugin_call_
     if (index >= host.services.size() || host.failure != nullptr)
         return 0;
     const PluginExecution *parent = PluginExecution::from_handle(parent_handle);
-    if ((!host.pipeline_manager && parent_handle != nullptr) || (host.pipeline_manager &&
-        (parent == nullptr || !parent->belongs_to(host.orchestrator, &host.print) ||
-         &parent->run_context() != &host.run || parent->step() != STEP_WIPETOWER)))
+    if (parent == nullptr || !parent->belongs_to(host.orchestrator, &host.print) ||
+        &parent->run_context() != &host.run || parent->step() != STEP_WIPETOWER)
         return 0;
     Plugin &service = *host.services[index];
     try {
@@ -132,7 +129,7 @@ int32_t dispatch_wipe(const run_ctx_generate_wipe_tower *ctx, const plugin_call_
         host.failure = std::current_exception();
         // A host exception can occur before any service reports an error.
         // Stop the runner before it can finalize successfully or complete progress.
-        if (host.pipeline_manager && !host.print.canceled() && !host.run.plugin_cancel_requested())
+        if (!host.print.canceled() && !host.run.plugin_cancel_requested())
             host.run.request_plugin_cancel_after_host_failure();
         return 0;
     }
@@ -231,7 +228,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
             continue;
         last_plugin_id = manager->get_id();
         const raw_pipeline_interface *table = manager->pipeline_interface();
-        WipeStepHostContext host { orchestrator, print, *run_context, table != nullptr,
+        WipeStepHostContext host { orchestrator, print, *run_context,
                                    orchestrator.get_active_plugins_for_step(WIPE_TOWER_WIPE), nullptr };
         run_ctx_generate_wipe_tower payload = {};
         payload.print = reinterpret_cast<const print_handle *>(&print);
@@ -242,36 +239,17 @@ void run_step(Orchestrator &orchestrator, Print &print)
         payload.collect_wipe = &collect_wipe;
         payload.generate_wipe = &generate_wipe;
 
-        if (table != nullptr) {
-            try {
-                Detail::run_pipeline_plugin(orchestrator, print, STEP_WIPETOWER, *manager, *table, &payload);
-            } catch (const Detail::PluginStopped &) {
-                // The session is finalized. Prefer the retained service cause, but not over Print cancellation.
-                print.throw_if_canceled();
-                if (host.failure != nullptr)
-                    std::rethrow_exception(host.failure);
-                throw;
-            }
+        try {
+            Detail::run_pipeline_plugin(orchestrator, print, STEP_WIPETOWER, *manager, *table, &payload);
+        } catch (const Detail::PluginStopped &) {
+            // The session is finalized. Prefer the retained service cause, but not over Print cancellation.
+            print.throw_if_canceled();
             if (host.failure != nullptr)
                 std::rethrow_exception(host.failure);
-            continue;
+            throw;
         }
-
-        std::atomic_bool execution_error { false };
-        plugin_host_context manager_host = Detail::prepare_guarded_plugin_host_context(
-            orchestrator, STEP_WIPETOWER, *manager, print, execution_error);
-        plugin_run_context run = orchestrator.prepare_plugin_run_context(STEP_WIPETOWER, manager, &manager_host);
-        run.data = nullptr;
-        manager->setup(run, 1);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_WIPETOWER, *manager, execution_error, "setup");
-        run.data = &payload;
-        manager->setup_run(run);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_WIPETOWER, *manager, execution_error, "setup_run");
-        manager->run(run);
         if (host.failure != nullptr)
             std::rethrow_exception(host.failure);
-        Detail::throw_if_plugin_stopped(orchestrator, print, STEP_WIPETOWER, *manager, execution_error, "run");
-        print.pipeline_progress().complete_plugin(STEP_WIPETOWER, manager->get_id());
     }
     std::string error;
     if (!validate_post(print, &error))

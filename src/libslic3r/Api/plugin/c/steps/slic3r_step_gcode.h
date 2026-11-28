@@ -5,7 +5,7 @@
 #ifndef slic3r_step_gcode_h_
 #define slic3r_step_gcode_h_
 
-#define SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR 7u
+#define SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR 8u
 #define SLIC3R_PLUGIN_API_STEP_GCODE_MINOR 0u
 
 #include "slic3r_step_common.h"
@@ -18,8 +18,7 @@ extern "C" {
 
 /*
 Payload for STEP_GCODE. The host passes run_ctx_generate_gcode to pipeline
-setup and run. For plugins without a pipeline table it is borrowed through
-plugin_run_context::data instead. All borrowed fields remain valid through
+setup and run. All borrowed fields remain valid through
 finalization of the pipeline session.
 
 The selected STEP_GCODE plugins (one per exclusive group) run one after the
@@ -64,14 +63,6 @@ typedef struct run_ctx_generate_gcode {
     void *reader_source_context;
     gcode_publish_reader_source_path_fn publish_reader_source_path;
 } run_ctx_generate_gcode;
-
-static inline const run_ctx_generate_gcode *
-plugin_ctx_as_generate_gcode(const plugin_run_context *ctx)
-{
-    if (!ctx || ctx->step != STEP_GCODE)
-        return NULL;
-    return (const run_ctx_generate_gcode *)ctx->data;
-}
 
 #ifdef __cplusplus
 }

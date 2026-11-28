@@ -50,6 +50,7 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
         cls.extrusion = importlib.import_module("slic3r_extrusion_views")
         cls.plan = importlib.import_module("slic3r_printing_plan_views")
         cls.execution = importlib.import_module("steps.execution")
+        cls.call_context = importlib.import_module("slic3r_run_context")
 
     @classmethod
     def tearDownClass(cls):
@@ -490,8 +491,8 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
     def setUp(self):
         self.api = types.SimpleNamespace(host=types.SimpleNamespace())
 
-    def test_gcode_context_rejects_incomplete_firmware_operation_table(self):
-        """The legacy handle must not let a truncated table reach an operation."""
+    def test_writer_payload_rejects_incomplete_firmware_operation_table(self):
+        """A borrowed writer payload rejects a truncated firmware table before any operation."""
         ops = self.generated.RawGcodeFirmwareVtable()
         ops.struct_size = ctypes.sizeof(ops) - 1
         instance = self.generated.RawGcodeFirmwareInstance(0, 17, ctypes.pointer(ops), 19)
@@ -508,14 +509,11 @@ class PythonGCodeFirmwareTests(unittest.TestCase):
             return 1
 
         payload.publish_reader_source_path = publish_reader_source
-        common = self.generated.PluginRunContext()
-        common.step = self.generated.STEP_GCODE
-        common.data = ctypes.addressof(payload)
-        context = self.execution.GCodeContext.from_gcode_run_context(self.api, ctypes.addressof(common))
-        self.assertEqual(context.gcode_firmware_handle(), ctypes.addressof(instance))
-        self.assertFalse(hasattr(context, "gcode_firmware"))
+        call = self.call_context.PluginCall(self.api, 21)
+        context = self.execution.GCodePayload(self.api, call, ctypes.addressof(payload))
+        self.assertEqual(payload.firmware, ctypes.addressof(instance))
         with self.assertRaisesRegex(ValueError, "operation table is incomplete"):
-            self.firmware.GCodeFirmwareView(self.api, context.gcode_firmware_handle())
+            context.firmware()
 
     def test_script_processor_copies_text_and_invalidates_old_context(self):
         output = ctypes.create_string_buffer(b"script\0result")

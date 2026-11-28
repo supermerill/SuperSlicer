@@ -7,7 +7,7 @@
 Wipe manager tests lend a typed test service to the host. The service reports
 real changes between consecutive concrete tool visits and writes one local
 straight line per band. Constructed plans isolate insertion and ownership;
-an exclusive selector test drives the service through a legacy probe and the
+an exclusive selector test drives the service through a recording manager and the
 built-in pipeline manager, then checks progress and post-validation;
 another test sends a raw service exception through each manager lifecycle.
 the sliced-print test exercises the export-side ordering and downstream path.
@@ -163,20 +163,21 @@ public:
     bool production_wipe_active = false;
 };
 
-class LegacyWipeManager final : public slic3r_api::PluginBase {
+class RecordingWipeManager final
+    : public slic3r_api::PluginPipeline<run_ctx_generate_wipe_tower, slic3r_api::EmptySession> {
 public:
     // Borrow the host for this process-lifetime test plugin.
-    explicit LegacyWipeManager(orchestrator_handle *host) : PluginBase(host) {}
-    static constexpr const char *id = "test.wipe.manager.legacy";
-    enum class Phase { Setup, SetupRun, Run };
+    explicit RecordingWipeManager(orchestrator_handle *host) : PluginPipeline(host) {}
+    static constexpr const char *id = "test.wipe.manager.recording";
+    enum class Phase { Setup, Run, Finalize };
     mutable std::vector<Phase> phases;
-    bool dispatch_in_setup_run = false;
+    bool dispatch_in_setup = false;
     mutable int32_t dispatch_result = -1;
 private:
     // Return the test selector value.
     const char *id_impl() const noexcept override { return id; }
     // Return static display metadata.
-    const char *name_impl() const noexcept override { return "Legacy wipe manager probe"; }
+    const char *name_impl() const noexcept override { return "Recording wipe manager probe"; }
     // Participate in whole-plan wipe generation.
     slicing_step_t step_impl() const noexcept override { return STEP_WIPETOWER; }
     // Declare no plugin dependencies.
@@ -185,12 +186,14 @@ private:
     const char *exclusive_group_impl() const noexcept override { return "step_wipetower_plugin"; }
     // Selection is by id; the probe uses the normal priority.
     int32_t priority_impl() const noexcept override { return 0; }
-    // Record setup after checking for null data and one whole-plan execution.
-    void setup_impl(const plugin_run_context *run, uint32_t count) const override;
-    // Record setup_run and optionally dispatch EDIT with the borrowed payload.
-    void setup_run_impl(const plugin_run_context *run) const override;
-    // Record run and dispatch EDIT if setup_run did not; throw on dispatch failure in run.
-    void run_impl(const plugin_run_context *run) const override;
+    // Record setup, validate the whole-plan record and optionally dispatch EDIT.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(
+        slic3r_api::PluginCall, run_ctx_generate_wipe_tower &) const override;
+    // Record run and dispatch EDIT if setup did not; throw if the dispatch fails.
+    void pipeline_run(slic3r_api::PluginCall, run_ctx_generate_wipe_tower &, slic3r_api::EmptySession &) const override;
+    // Record finalization after a successful or stopped session.
+    void pipeline_finalize(slic3r_api::PluginCall, run_ctx_generate_wipe_tower &, slic3r_api::EmptySession &,
+                           raw_pipeline_status) const override { phases.push_back(Phase::Finalize); }
 };
 
 struct WipeDispatchSentinel {};
@@ -248,8 +251,8 @@ const raw_interface_header *raw_wipe_interface(void *, const char *);
 // through an external C module.
 void raw_wipe_edit(void *, const plugin_call_context *, const print_handle *, printing_plan_handle *);
 
-// Return the shared legacy probe; the registered instance must outlive both tests.
-LegacyWipeManager &legacy_wipe_probe(Orchestrator &host);
+// Return the shared recording manager; the registered instance outlives both tests.
+RecordingWipeManager &recording_wipe_probe(Orchestrator &host);
 // Register a process-lifetime raw service whose run throws without reporting an error.
 void register_throwing_wipe(Orchestrator &host);
 
@@ -274,38 +277,30 @@ void build_instance_plan(Print &print, Model &model, bool separate_groups, bool 
 // Attach a Print-owned source layer with an explicit height to a compact plan group.
 void attach_source_layer(Print &print, slic3r_api::PrintingLayerGroup group, double height);
 
-void LegacyWipeManager::setup_impl(const plugin_run_context *run, uint32_t count) const
+std::unique_ptr<slic3r_api::EmptySession> RecordingWipeManager::pipeline_setup(
+    slic3r_api::PluginCall call, run_ctx_generate_wipe_tower &payload) const
 {
-    if (run->data != nullptr || count != 1)
-        throw std::runtime_error("Legacy manager setup requires null data and one run.");
+    if (payload.plan == nullptr || payload.print == nullptr)
+        throw std::runtime_error("Manager setup requires one whole-plan record.");
     phases.push_back(Phase::Setup);
+    if (dispatch_in_setup)
+        dispatch_result = payload.edit_wipe(&payload, call.context(), 0);
+    return std::make_unique<slic3r_api::EmptySession>();
 }
 
-void LegacyWipeManager::setup_run_impl(const plugin_run_context *run) const
+void RecordingWipeManager::pipeline_run(
+    slic3r_api::PluginCall call, run_ctx_generate_wipe_tower &payload, slic3r_api::EmptySession &) const
 {
-    const run_ctx_generate_wipe_tower *payload = plugin_ctx_as_generate_wipe_tower(run);
-    if (payload == nullptr)
-        throw std::runtime_error("Legacy manager setup_run requires the plan payload.");
-    phases.push_back(Phase::SetupRun);
-    if (dispatch_in_setup_run)
-        dispatch_result = payload->edit_wipe(payload, nullptr, 0);
-}
-
-void LegacyWipeManager::run_impl(const plugin_run_context *run) const
-{
-    const run_ctx_generate_wipe_tower *payload = plugin_ctx_as_generate_wipe_tower(run);
     phases.push_back(Phase::Run);
-    if (dispatch_in_setup_run)
-        return;
-    if (payload == nullptr || payload->wipe_plugin_count != 1 ||
-        !payload->edit_wipe(payload, nullptr, 0))
-        throw std::runtime_error("Legacy manager could not call its wipe service.");
+    if (!dispatch_in_setup && (payload.wipe_plugin_count != 1 ||
+        !payload.edit_wipe(&payload, call.context(), 0)))
+        throw std::runtime_error("Manager could not call its wipe service.");
 }
 
-LegacyWipeManager &legacy_wipe_probe(Orchestrator &host)
+RecordingWipeManager &recording_wipe_probe(Orchestrator &host)
 {
-    static LegacyWipeManager probe(host.handle());
-    if (host.get_plugin(LegacyWipeManager::id) == nullptr)
+    static RecordingWipeManager probe(host.handle());
+    if (host.get_plugin(RecordingWipeManager::id) == nullptr)
         REQUIRE(host.register_plugin(probe.c_instance()));
     return probe;
 }
@@ -728,12 +723,12 @@ void attach_source_layer(Print &print, slic3r_api::PrintingLayerGroup group, con
 
 } // namespace
 
-// Check that both host versions admit v3 manifests while rejecting older manager and service signatures.
+// Require a v4 manager and v3 service, and refuse their earlier signatures.
 TEST_CASE("Wipe manager ABI versions advertise the typed dispatchers and service", "[plugins][wipe-tower][abi]")
 {
     const std::vector<PluginApiRequirement> &versions = host_plugin_api_contracts();
     REQUIRE(versions.size() > SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE);
-    CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPETOWER].version.major == 3);
+    CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPETOWER].version.major == 4);
     CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPETOWER].version.minor == 0);
     CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE].version.major == 3);
     CHECK(versions[SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE].version.minor == 0);
@@ -742,6 +737,8 @@ TEST_CASE("Wipe manager ABI versions advertise the typed dispatchers and service
         {"steps/slic3r_step_wipetower.h", {1, 0}}}).compatible());
     CHECK_FALSE(validate_plugin_api_requirements({versions.front(),
         {"steps/slic3r_step_wipetower.h", {2, 0}}}).compatible());
+    CHECK_FALSE(validate_plugin_api_requirements({versions.front(),
+        {"steps/slic3r_step_wipetower.h", {3, 0}}}).compatible());
     CHECK_FALSE(validate_plugin_api_requirements({versions.front(),
         {"steps/slic3r_step_wipe_tower_wipe.h", {2, 0}}}).compatible());
     CHECK(validate_plugin_api_requirements({versions.front(), versions[SLIC3R_PLUGIN_API_STEP_WIPETOWER],
@@ -777,7 +774,7 @@ TEST_CASE("Bambu plate metadata reads generated tower geometry", "[plugins][wipe
 
 // Select one manager at a time. Both must call the wipe service and complete
 // progress before post-validation accepts or rejects the constructed plan.
-TEST_CASE("STEP_WIPETOWER runs the selected legacy or pipeline manager", "[plugins][wipe-tower]")
+TEST_CASE("STEP_WIPETOWER runs the selected typed manager", "[plugins][wipe-tower]")
 {
     const bool malformed = GENERATE(false, true);
     WipeActivation active;
@@ -786,16 +783,16 @@ TEST_CASE("STEP_WIPETOWER runs the selected legacy or pipeline manager", "[plugi
     build_plan(print);
     const char *id = "wipe_tower.manager.default";
     std::vector<c_wipe_tower_phase> phases{C_WIPE_TOWER_EDIT};
-    LegacyWipeManager *legacy = nullptr;
+    RecordingWipeManager *recording = nullptr;
     const ScopeGuard deactivate([&]() {
-        if (legacy != nullptr)
-            host.set_plugin_active(LegacyWipeManager::id, false);
+        if (recording != nullptr)
+            host.set_plugin_active(RecordingWipeManager::id, false);
     });
 
-    SECTION("legacy manager") {
-        legacy = &legacy_wipe_probe(host);
-        legacy->phases.clear();
-        id = LegacyWipeManager::id;
+    SECTION("recording manager") {
+        recording = &recording_wipe_probe(host);
+        recording->phases.clear();
+        id = RecordingWipeManager::id;
         REQUIRE(host.set_plugin_active(id, true));
         const_cast<DynamicPrintConfig &>(print.full_print_config())
             .set_key_value("step_wipetower_plugin", new ConfigOptionString(id));
@@ -817,10 +814,10 @@ TEST_CASE("STEP_WIPETOWER runs the selected legacy or pipeline manager", "[plugi
     else
         REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, host, print));
     CHECK(active.first->phases == phases);
-    if (legacy != nullptr) {
-        const std::vector<LegacyWipeManager::Phase> expected{
-            LegacyWipeManager::Phase::Setup, LegacyWipeManager::Phase::SetupRun, LegacyWipeManager::Phase::Run};
-        CHECK(legacy->phases == expected);
+    if (recording != nullptr) {
+        const std::vector<RecordingWipeManager::Phase> expected{
+            RecordingWipeManager::Phase::Setup, RecordingWipeManager::Phase::Run, RecordingWipeManager::Phase::Finalize};
+        CHECK(recording->phases == expected);
     }
     CHECK_NOTHROW(print.pipeline_progress().verify_step_complete(STEP_WIPETOWER));
 }
@@ -836,19 +833,19 @@ TEST_CASE("Wipe manager preserves a raw service dispatch exception", "[plugins][
     REQUIRE(host.set_plugin_active(raw_wipe_id, true));
 
     const bool pipeline = GENERATE(false, true);
-    LegacyWipeManager &legacy = legacy_wipe_probe(host);
+    RecordingWipeManager &recording = recording_wipe_probe(host);
     static PipelineWipeProbe probe(host.handle());
-    const char *id = pipeline ? PipelineWipeProbe::id : LegacyWipeManager::id;
+    const char *id = pipeline ? PipelineWipeProbe::id : RecordingWipeManager::id;
     const ScopeGuard deactivate_manager([&]() {
-        legacy.dispatch_in_setup_run = false;
+        recording.dispatch_in_setup = false;
         host.set_plugin_active(id, false);
     });
     if (pipeline && host.get_plugin(id) == nullptr)
         REQUIRE(host.register_plugin(probe.c_instance()));
     REQUIRE(host.set_plugin_active(id, true));
-    legacy.dispatch_in_setup_run = true;
-    legacy.dispatch_result = probe.dispatch_result = -1;
-    legacy.phases.clear();
+    recording.dispatch_in_setup = true;
+    recording.dispatch_result = probe.dispatch_result = -1;
+    recording.phases.clear();
     probe.outcomes.clear();
 
     Print print;
@@ -867,10 +864,10 @@ TEST_CASE("Wipe manager preserves a raw service dispatch exception", "[plugins][
         const std::vector<raw_pipeline_status> expected{RAW_PIPELINE_CANCELLED};
         CHECK(probe.outcomes == expected);
     } else {
-        CHECK(legacy.dispatch_result == 0);
-        const std::vector<LegacyWipeManager::Phase> expected{
-            LegacyWipeManager::Phase::Setup, LegacyWipeManager::Phase::SetupRun, LegacyWipeManager::Phase::Run};
-        CHECK(legacy.phases == expected);
+        CHECK(recording.dispatch_result == 0);
+        const std::vector<RecordingWipeManager::Phase> expected{
+            RecordingWipeManager::Phase::Setup, RecordingWipeManager::Phase::Finalize};
+        CHECK(recording.phases == expected);
     }
 }
 

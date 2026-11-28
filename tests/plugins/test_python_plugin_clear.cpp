@@ -56,14 +56,14 @@ TEST_CASE("Python clear results cross the native bridge and retain failed partic
             REQUIRE(plugin != nullptr);
             REQUIRE(plugin->has_clear());
             REQUIRE_FALSE(orchestrator.is_plugin_active(plugin));
-            const Slic3r::ScopeGuard deactivate([&]() { orchestrator.set_plugin_active(plugin, false); });
-            REQUIRE(orchestrator.set_plugin_active(plugin, true));
             orchestrator.reset_plugin_cancel();
             orchestrator.consume_plugin_messages();
 
             Slic3r::Print print;
-            REQUIRE(orchestrator.execute_plugin(*plugin, &print, nullptr, 0, true) ==
-                    RAW_PLUGIN_EXECUTION_SUCCESS);
+            // Track a cleanup-only participant without activating it as a writer.
+            plugin_host_context call_host = orchestrator.prepare_plugin_host_context(STEP_GCODE, plugin, &print);
+            const plugin_run_context call = orchestrator.prepare_plugin_run_context(STEP_GCODE, plugin, &call_host);
+            REQUIRE_NOTHROW(plugin->setup(call, 0));
             REQUIRE(print.plugin_cleanup_participants().size() == 1);
             REQUIRE(orchestrator.consume_plugin_messages().empty());
             CHECK(orchestrator.clear_plugin_participants(print, STEP_GCODE) == test.success);

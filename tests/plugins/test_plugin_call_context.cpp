@@ -96,7 +96,7 @@ private:
     { return m_legacy_error ? "test.plugin_call_context.legacy_error" : "test.plugin_call_context"; }
     // Use a remaining generic step for the standalone error probe.
     // The typed probes pass their own support step to PluginExecution.
-    slicing_step_t step_impl() const noexcept override { return m_legacy_error ? STEP_GCODE : STEP_SUPPORT; }
+    slicing_step_t step_impl() const noexcept override { return m_legacy_error ? STEP_CHECK_CONFLICT : STEP_SUPPORT; }
     // Declare no dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Use the default ordering.

@@ -1117,7 +1117,7 @@ struct FirmwareDestroyProbe {
 // Register a process-lifetime wrapper whose operation table still uses the native implementation.
 FirmwareDestroyProbe &register_firmware_destroy_probe(Orchestrator &host);
 
-// Observe a successful pipeline session after the legacy modifier has run.
+// Observe a successful pipeline session after the modifier has run.
 class PipelineGcodeProbe final :
     public slic3r_api::PluginPipeline<run_ctx_generate_gcode, slic3r_api::EmptySession>
 {
@@ -1159,23 +1159,20 @@ private:
 ExtrusionEditProbeState g_extrusion_edit_probe_first("test.step_gcode.edit_probe.first", 1000);
 ExtrusionEditProbeState g_extrusion_edit_probe_second("test.step_gcode.edit_probe.second", 1001);
 
-using ProbeRunFn = void (*)(void *, const plugin_run_context *);
 
 // Callbacks of the test plugins' C vtable. Each one answers from the StepProbeState behind the context.
 // Borrow the metadata prepared for the probe without changing it.
 const raw_plugin_descriptor *probe_data(void *ctx);
 int32_t probe_initialize(void *ctx, storage_handle *storage);
-void probe_setup(void *ctx, const plugin_run_context *run_ctx, uint32_t run_count);
-void probe_setup_run(void *ctx, const plugin_run_context *run_ctx);
 
 // Append the movement to the file already published at output_path, then fail as the mode requests.
-void step_gcode_modifier_run(void *ctx, const plugin_run_context *run_ctx);
+// Modify the output file from the borrowed writer record, then request a stop on the selected path.
+int32_t step_gcode_modifier_run(void *ctx, const plugin_call_context *call, void *work, void *);
 
 // Count the run and report one error when fail_next was set, which it then clears.
 int32_t extrusion_edit_probe_run(void *ctx, const plugin_call_context *call, void *, void *);
 
 // Build the vtable of a test plugin whose run callback is the given one.
-plugin_vtable make_probe_vtable(ProbeRunFn run);
 
 // Register a test plugin once per process; it stays inactive until a test activates it.
 void register_probe_plugin(StepProbeState &state, const plugin_vtable *vtable);
@@ -1194,31 +1191,29 @@ std::string export_gcode_error(Print &print, const boost::filesystem::path &path
 
 const raw_plugin_descriptor *probe_data(void *ctx) { return &static_cast<StepProbeState *>(ctx)->descriptor; }
 int32_t probe_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
-void probe_setup(void *, const plugin_run_context *, uint32_t) {}
-void probe_setup_run(void *, const plugin_run_context *) {}
-
-void step_gcode_modifier_run(void *ctx, const plugin_run_context *run_ctx)
+int32_t step_gcode_modifier_run(void *ctx, const plugin_call_context *call, void *work, void *)
 {
     StepGcodeModifierState &state =
         *static_cast<StepGcodeModifierState *>(static_cast<StepProbeState *>(ctx));
-    const run_ctx_generate_gcode *payload = plugin_ctx_as_generate_gcode(run_ctx);
+    const auto *payload = static_cast<const run_ctx_generate_gcode *>(work);
     ++state.run_count;
     if (payload == nullptr || payload->output_path == nullptr)
-        return;
+        return 0;
 
     state.file_existed = boost::filesystem::exists(payload->output_path);
     if (state.mode == StepGcodeModifierMode::RemoveFile) {
         boost::filesystem::remove(payload->output_path);
-        return;
+        return 0;
     }
     {
         std::ofstream stream(payload->output_path, std::ios::out | std::ios::binary | std::ios::app);
         stream << k_step_gcode_modifier_line;
     }
     if (state.mode == StepGcodeModifierMode::AppendThenError)
-        run_ctx->report_error(run_ctx->host_context, "test modifier failure");
+        plugin_call_report_error(call, "test modifier failure");
     else if (state.mode == StepGcodeModifierMode::AppendThenCancel)
-        Orchestrator::instance().request_plugin_cancel();
+        Orchestrator::instance().request_plugin_cancel(reinterpret_cast<const Print *>(payload->print));
+    return 0;
 }
 
 int32_t extrusion_edit_probe_run(void *ctx, const plugin_call_context *call, void *, void *)
@@ -1229,20 +1224,6 @@ int32_t extrusion_edit_probe_run(void *ctx, const plugin_call_context *call, voi
     if (state.fail_next.exchange(false))
         plugin_call_report_error(call, "test probe failure");
     return 0;
-}
-
-plugin_vtable make_probe_vtable(ProbeRunFn run)
-{
-    return plugin_vtable {
-        sizeof(plugin_vtable),
-        {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
-        &probe_data,
-        &probe_initialize,
-        nullptr,
-        &probe_setup,
-        &probe_setup_run,
-        run, nullptr
-    };
 }
 
 void register_probe_plugin(StepProbeState &state, const plugin_vtable *vtable)
@@ -1262,7 +1243,18 @@ void register_probe_plugin(StepProbeState &state, const plugin_vtable *vtable)
 
 void register_step_gcode_modifier()
 {
-    static const plugin_vtable table = make_probe_vtable(&step_gcode_modifier_run);
+    static const plugin_vtable table{
+        sizeof(plugin_vtable), {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        &probe_data, &probe_initialize,
+        [](void *, const char *id) -> const raw_interface_header * {
+            static const raw_pipeline_interface pipeline{
+                {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+                 SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, static_cast<StepProbeState *>(&g_step_gcode_modifier)},
+                [](void *ctx, const plugin_call_context *, void *) -> void * { return ctx; },
+                &step_gcode_modifier_run, [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
+            return std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID ? &pipeline.header : nullptr;
+        },
+        nullptr, nullptr, nullptr, nullptr};
     register_probe_plugin(g_step_gcode_modifier, &table);
 }
 

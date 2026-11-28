@@ -1848,7 +1848,8 @@ TEST_CASE("G-code exporter header is part of the plugin ABI registry", "[plugins
     CHECK_FALSE(manifest_is_compatible("slic3r_gcode_firmware.h=6.1\n"));
     CHECK(manifest_is_compatible("slic3r_gcode_firmware.h=7.0\n"));
     CHECK_FALSE(manifest_is_compatible("steps/slic3r_step_gcode.h=6.1\n"));
-    CHECK(manifest_is_compatible("steps/slic3r_step_gcode.h=7.0\n"));
+    CHECK_FALSE(manifest_is_compatible("steps/slic3r_step_gcode.h=7.0\n"));
+    CHECK(manifest_is_compatible("steps/slic3r_step_gcode.h=8.0\n"));
     CHECK_FALSE(manifest_is_compatible("slic3r_gcode_reader.h=2.3\n"));
     CHECK(manifest_is_compatible("slic3r_gcode_reader.h=3.0\n"));
     CHECK_FALSE(manifest_is_compatible("steps/slic3r_step_gcode_reader.h=3.0\n"));

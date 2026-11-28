@@ -121,7 +121,7 @@ _Static_assert(_Generic(((raw_gcode_thumbnail_interface *)0)->create,
     void (*)(const plugin_call_context *, void *): 1, default: 0), "All encoder operations carry the provider call");
 _Static_assert(SLIC3R_PLUGIN_API_GCODE_FIRMWARE_MAJOR == 7 &&
                SLIC3R_PLUGIN_API_STEP_GCODE_FIRMWARE_MAJOR == 7 &&
-               SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR == 7 &&
+               SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR == 8 &&
                SLIC3R_PLUGIN_API_GCODE_READER_MAJOR == 3 &&
                SLIC3R_PLUGIN_API_STEP_GCODE_READER_MAJOR == 4 &&
                offsetof(raw_gcode_firmware_interface, header) == 0 &&
@@ -523,7 +523,7 @@ static int32_t c_wipe_generate(const run_ctx_generate_wipe_tower *ctx, const plu
     return 1;
 }
 
-_Static_assert(SLIC3R_PLUGIN_API_STEP_WIPETOWER_MAJOR == 3 &&
+_Static_assert(SLIC3R_PLUGIN_API_STEP_WIPETOWER_MAJOR == 4 &&
                SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MAJOR == 3 &&
                offsetof(raw_wipe_tower_wipe_interface, header) == 0 &&
     _Generic(((raw_wipe_tower_wipe_interface *)0)->edit,

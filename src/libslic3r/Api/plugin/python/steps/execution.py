@@ -11,8 +11,8 @@ their record. Support and support-toolpath providers use Execution.payload to
 borrow their batch, then object_at() for each assigned record. Those records
 keep their original address when passed back to the pattern callbacks.
 Data-tree and printing-plan handles are wrapped in their normal
-Python views. The legacy G-code context returns the opaque firmware
-address; the pipeline writer borrows a typed view of that instance.
+Python views. The pipeline writer borrows a typed view of its firmware
+instance.
 
 All returned handles are borrowed and valid only during the current
 legacy or pipeline callback. Collection setters
@@ -53,10 +53,8 @@ from slic3r_api_generated import (
     PipelineSupportToolpathPayload,
     STEP_EXTRUSION_EDIT,
     STEP_EXTRUSION_SIMPLIFICATION,
-    STEP_GCODE,
     STEP_LAYER_EXTRUSION_EDIT,
     STEP_LAYER_STICHING,
-    STEP_WIPETOWER,
 )
 from slic3r_datatree_views import (
     Layer,
@@ -296,23 +294,6 @@ class SupportToolpathBatch:
         return SupportToolpathObject(self._api, self._batch.objects[index])
 
 
-@abi_requires_headers("steps/slic3r_step_wipetower.h")
-class WipeTowerContext(_PayloadContext):
-    """Borrow the Print and mutable whole plan without callable wipe services."""
-
-    @classmethod
-    def from_wipe_tower_run_context(cls, api, address: int):
-        return cls._from_run_context(api, address, STEP_WIPETOWER, RunCtxGenerateWipeTower, ("print", "plan"))
-
-    def wipe_tower_print(self) -> Print:
-        """Borrow the read-only source print for this callback."""
-        return Print(self.api, self.payload.print)
-
-    def wipe_tower_plan(self) -> MutablePrintingPlan:
-        """Borrow the working plan for whole-plan edits during this callback."""
-        return MutablePrintingPlan(self.api, self.payload.plan)
-
-
 @abi_requires_headers("steps/slic3r_step_wipetower.h", "slic3r_printing_plan.h", "slic3r_plugin_call_context.h")
 class WipeTowerPayload:
     """Borrow the whole plan and its dispatchers for the active manager."""
@@ -446,68 +427,6 @@ class FinalizeSlicingContext:
         ))
 
 
-class _PrintingPlanContext(_PayloadContext):
-    """Common read-only Print plus a host-owned printing-plan work copy."""
-
-    def _print(self) -> Print:
-        return Print(self.api, self.payload.print)
-
-    def _plan_handle(self) -> int:
-        return _address(self.payload.plan)
-
-    def _plan(self) -> MutablePrintingPlan:
-        return MutablePrintingPlan(self.api, self.payload.plan)
-
-
-@abi_requires_headers("steps/slic3r_step_gcode.h")
-class GCodeContext(_PrintingPlanContext):
-    """Final output data with a borrowed opaque firmware handle."""
-
-    @classmethod
-    def from_gcode_run_context(cls, api, address: int):
-        return cls._from_run_context(
-            api,
-            address,
-            STEP_GCODE,
-            RunCtxGenerateGcode,
-            ("print", "plan", "output_path", "publish_reader_source_path"),
-        )
-
-    def gcode_print(self) -> Print:
-        return self._print()
-
-    def gcode_plan_handle(self) -> int:
-        return self._plan_handle()
-
-    def gcode_plan(self) -> PrintingPlan:
-        """Borrow the finalized read-only plan owned by this G-code run."""
-        return PrintingPlan(self.api, self.payload.plan)
-
-    def gcode_firmware_handle(self) -> int:
-        """Return the borrowed, non-callable firmware handle."""
-        return _address(self.payload.firmware)
-
-
-    def gcode_output_path(self) -> str:
-        """Copy the borrowed UTF-8 output path into an independently owned Python string."""
-        return self.payload.output_path.decode("utf-8")
-
-    def publish_gcode_reader_source_path(self, path: str) -> None:
-        """Publish the completed text file that the host Reader may consume.
-
-        The host copies ``path`` during this call but does not own the file.
-        The writer must keep it available while the resulting preview is used,
-        and may publish at most one path during the current run.
-        """
-        if not isinstance(path, str) or not path:
-            raise ValueError("the G-code Reader source path must be a non-empty string")
-        encoded = path.encode("utf-8")
-        if not self.payload.publish_reader_source_path(
-            self.payload.reader_source_context, encoded
-        ):
-            raise RuntimeError("the host rejected the G-code Reader source path")
-
-
 @abi_requires_headers("steps/slic3r_step_gcode.h", "slic3r_gcode_firmware.h", "slic3r_plugin_call_context.h")
 class GCodePayload:
     """Borrow the final plan, firmware instance and destination for a writer."""
@@ -546,7 +465,6 @@ class GCodePayload:
             raise RuntimeError("the host rejected the G-code Reader source path")
 
 __all__ = [
-    "GCodeContext",
     "GCodePayload",
     "FinalizeSlicingContext",
     "PrePerimeterObject",
@@ -554,6 +472,5 @@ __all__ = [
     "SupportObject",
     "SupportToolpathBatch",
     "SupportToolpathObject",
-    "WipeTowerContext",
     "WipeTowerPayload",
 ]

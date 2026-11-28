@@ -26,14 +26,12 @@ from .gcode_thumbnail_data import (
     GCodeThumbnailRequest,
 )
 from .execution import (
-    GCodeContext,
     FinalizeSlicingContext,
     PrePerimeterObject,
     SupportBatch,
     SupportObject,
     SupportToolpathBatch,
     SupportToolpathObject,
-    WipeTowerContext,
 )
 
 __all__ = [
@@ -51,12 +49,10 @@ __all__ = [
     "GCodeThumbnailImage",
     "GCodeThumbnailRendererView",
     "GCodeThumbnailRequest",
-    "GCodeContext",
     "FinalizeSlicingContext",
     "PrePerimeterObject",
     "SupportBatch",
     "SupportObject",
     "SupportToolpathBatch",
     "SupportToolpathObject",
-    "WipeTowerContext",
 ]

@@ -309,11 +309,11 @@ const char *Plugin::validate_execution_interface() noexcept
     if (m_step == STEP_WIPETOWER &&
         (!declares_payload("steps/slic3r_step_wipetower.h", SLIC3R_PLUGIN_API_STEP_WIPETOWER_MAJOR, 0) ||
          !declares_payload("steps/slic3r_step_wipe_tower_wipe.h", SLIC3R_PLUGIN_API_STEP_WIPE_TOWER_WIPE_MAJOR, 0)))
-        return m_interface_error = "STEP_WIPETOWER requires the v3 manager and wipe service declarations";
+        return m_interface_error = "STEP_WIPETOWER requires the v4 manager and wipe service declarations";
     if (m_step == STEP_GCODE &&
         (!declares_payload("steps/slic3r_step_gcode.h", SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR, 0) ||
          !declares_payload("slic3r_gcode_firmware.h", SLIC3R_PLUGIN_API_GCODE_FIRMWARE_MAJOR, 0)))
-        return m_interface_error = "STEP_GCODE requires the v7 writer and firmware declarations";
+        return m_interface_error = "STEP_GCODE requires the v8 writer and firmware declarations";
     if (m_step == STEP_PRE_INFILL || m_step == STEP_INFILL_GROUP || m_step == STEP_SUPPORT_SPOT ||
         m_step == STEP_LAYER_STICHING || m_step == STEP_EXTRUSION_SIMPLIFICATION)
         return m_interface_error = "This slicing step has no plugin execution interface";
@@ -527,6 +527,9 @@ const char *Plugin::validate_pipeline_interface() noexcept
     const bool requires_ordering_pipeline = m_step == STEP_ORDERING || m_step == STEP_SKIRT_BRIM;
     if (requires_ordering_pipeline && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for ordering and first-layer adhesion";
+    const bool requires_gcode_pipeline = m_step == STEP_GCODE || m_step == STEP_WIPETOWER;
+    if (requires_gcode_pipeline && m_validated_vtable.get_interface == nullptr)
+        return m_interface_error = "slic3r.pipeline is required for G-code writers and wipe tower managers";
     if (m_step == STEP_SURFACE_GENERATION && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for STEP_SURFACE_GENERATION";
     if (m_step == STEP_POST_INFILL && m_validated_vtable.get_interface == nullptr)
@@ -552,7 +555,7 @@ const char *Plugin::validate_pipeline_interface() noexcept
                m_step != STEP_SURFACE_GENERATION && m_step != STEP_POST_INFILL &&
                m_step != STEP_FINALIZE_SLICING && m_step != STEP_PERIMETER &&
                !requires_slice_pipeline && !requires_support_pipeline && !requires_perimeter_edit_pipeline &&
-               !requires_ordering_pipeline && has_legacy_lifecycle() ? nullptr :
+               !requires_ordering_pipeline && !requires_gcode_pipeline && has_legacy_lifecycle() ? nullptr :
             (m_interface_error = "slic3r.pipeline is missing");
     if (header->struct_size < sizeof(raw_interface_header))
         return m_interface_error = "slic3r.pipeline has an incomplete header";

@@ -1028,19 +1028,10 @@ class Slic3rAPI:
     def triangle_mesh(self, handle: int) -> TriangleMesh:
         return TriangleMesh(self, handle)
 
-    @abi_requires_headers("steps/slic3r_step_wipetower.h")
-    def wipe_tower_context(self, address: int) -> WipeTowerContext | None:
-        """Borrow the wipe manager's read-only Print and mutable whole plan."""
-        return WipeTowerContext.from_wipe_tower_run_context(self, address)
-
     @abi_requires_headers("steps/slic3r_step_finalize_slicing.h", "slic3r_plugin_call_context.h")
     def finalize_slicing_context(self, call: PluginCall, record) -> FinalizeSlicingContext:
         """Borrow one object record of the finalization pipeline batch."""
         return FinalizeSlicingContext(self, call, record)
-
-    @abi_requires_headers("steps/slic3r_step_gcode.h")
-    def gcode_context(self, address: int) -> GCodeContext | None:
-        return GCodeContext.from_gcode_run_context(self, address)
 
     def storage_clear(self, storage_address: int) -> None:
         self.host.storage_clear(ctypes.c_void_p(storage_address))

@@ -78,7 +78,6 @@ Representative direct calls (branches are not a timeline):
         |-- create_firmware_session() [bind the selected firmware and open its session]
         |-- GCodeReaderService::validated_reader_id() [check the firmware's Reader choice]
         |-- Detail::run_pipeline_plugin() [run and finalize one session, then complete its unit]
-        |-- Detail::run_single_run_plugin() [call setup, setup_run and run, then complete the unit]
         |-- FirmwareInstanceOwner::close() [destroy with the call live, then check its status]
         `-- publish_plan_facts() [populate Print statistics from the plan after success]
 */
@@ -1240,10 +1239,7 @@ std::string run_step(Orchestrator &orchestrator, Print &print, const std::string
     for (Plugin *plugin : plugins) {
         if (plugin == nullptr)
             continue;
-        if (const raw_pipeline_interface *table = plugin->pipeline_interface())
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_GCODE, *plugin, *table, &payload);
-        else
-            Detail::run_single_run_plugin(orchestrator, print, STEP_GCODE, *plugin, &payload);
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_GCODE, *plugin, *plugin->pipeline_interface(), &payload);
     }
     firmware.close();
     const PluginExecution &execution = firmware.binding->execution();

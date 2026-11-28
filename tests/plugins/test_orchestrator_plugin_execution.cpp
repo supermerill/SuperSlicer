@@ -343,6 +343,14 @@ private:
     mutable std::atomic<bool> m_storage_was_valid { false };
 };
 
+// Track setup at the G-code checkpoint without activating an execution provider.
+void prepare_clear_probe(Orchestrator &host, Plugin &plugin, Print &print)
+{
+    plugin_host_context call_host = host.prepare_plugin_host_context(STEP_GCODE, &plugin, &print);
+    const plugin_run_context call = host.prepare_plugin_run_context(STEP_GCODE, &plugin, &call_host);
+    plugin.setup(call, 0);
+}
+
 ClearTrackingPlugin &clear_tracking_plugin(Orchestrator &orchestrator)
 {
     static ClearTrackingPlugin plugin(reinterpret_cast<orchestrator_handle *>(&orchestrator));
@@ -1580,15 +1588,14 @@ TEST_CASE("Clear callbacks track Print state and checkpoint boundaries",
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &orchestrator = Orchestrator::instance();
     ClearTrackingPlugin &probe = clear_tracking_plugin(orchestrator);
-    ActivePluginGuard active(orchestrator, {"slic3r.test.clear_tracking"});
     Plugin *plugin = orchestrator.get_plugin("slic3r.test.clear_tracking");
     REQUIRE(plugin != nullptr);
     probe.reset();
 
     Print print;
     Print other_print;
-    CHECK(orchestrator.execute_plugin(*plugin, &print, nullptr, 0, true) ==
-          RAW_PLUGIN_EXECUTION_SUCCESS);
+    CHECK_FALSE(orchestrator.set_plugin_active(plugin, true));
+    REQUIRE_NOTHROW(prepare_clear_probe(orchestrator, *plugin, print));
     CHECK(probe.setup_count() == 1);
     CHECK(probe.setup_print() == reinterpret_cast<const print_handle *>(&print));
     CHECK(print.plugin_cleanup_participants().size() == 1);
@@ -1622,7 +1629,6 @@ TEST_CASE("Clear failures retain their ledger entry and do not stop remaining ca
     static ClearTrackingPlugin remaining(orchestrator.handle(), "slic3r.test.clear_remaining");
     if (orchestrator.get_plugin("slic3r.test.clear_remaining") == nullptr)
         REQUIRE(orchestrator.register_plugin(remaining.c_instance()));
-    ActivePluginGuard active(orchestrator, {"slic3r.test.clear_tracking", "slic3r.test.clear_remaining"});
     orchestrator.reset_plugin_cancel();
     failing.reset();
     remaining.reset();
@@ -1631,10 +1637,8 @@ TEST_CASE("Clear failures retain their ledger entry and do not stop remaining ca
     REQUIRE(failed_plugin != nullptr);
     REQUIRE(remaining_plugin != nullptr);
     Print print;
-    REQUIRE(orchestrator.execute_plugin(*remaining_plugin, &print, nullptr, 0, true) ==
-            RAW_PLUGIN_EXECUTION_SUCCESS);
-    REQUIRE(orchestrator.execute_plugin(*failed_plugin, &print, nullptr, 0, true) ==
-            RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(prepare_clear_probe(orchestrator, *remaining_plugin, print));
+    REQUIRE_NOTHROW(prepare_clear_probe(orchestrator, *failed_plugin, print));
     failing.fail_next_clear();
     orchestrator.consume_plugin_messages();
 
@@ -1702,12 +1706,11 @@ TEST_CASE("Host cleanup resolves native clear codes and keeps failed entries",
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &orchestrator = Orchestrator::instance();
     ClearTrackingPlugin &probe = clear_tracking_plugin(orchestrator);
-    ActivePluginGuard active(orchestrator, {"slic3r.test.clear_tracking"});
     Plugin *plugin = orchestrator.get_plugin("slic3r.test.clear_tracking");
     REQUIRE(plugin != nullptr);
     probe.reset();
     Print print;
-    REQUIRE(orchestrator.execute_plugin(*plugin, &print, nullptr, 0, true) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(prepare_clear_probe(orchestrator, *plugin, print));
     const int32_t registered_id = orchestrator.store_error_message("returned clear failure");
     REQUIRE(registered_id >= PLUGIN_ERROR_FIRST_DYNAMIC);
     int32_t clear_code = registered_id;
@@ -1759,7 +1762,6 @@ TEST_CASE("Missing clear storage retains its participant until storage is restor
     static ClearTrackingPlugin remaining(orchestrator.handle(), "slic3r.test.clear_missing_storage_remaining");
     if (orchestrator.get_plugin("slic3r.test.clear_missing_storage_remaining") == nullptr)
         REQUIRE(orchestrator.register_plugin(remaining.c_instance()));
-    ActivePluginGuard active(orchestrator, {"slic3r.test.clear_tracking", "slic3r.test.clear_missing_storage_remaining"});
     orchestrator.reset_plugin_cancel();
     probe.reset();
     remaining.reset();
@@ -1768,10 +1770,8 @@ TEST_CASE("Missing clear storage retains its participant until storage is restor
     REQUIRE(plugin != nullptr);
     REQUIRE(remaining_plugin != nullptr);
     Print print;
-    REQUIRE(orchestrator.execute_plugin(*remaining_plugin, &print, nullptr, 0, true) ==
-            RAW_PLUGIN_EXECUTION_SUCCESS);
-    REQUIRE(orchestrator.execute_plugin(*plugin, &print, nullptr, 0, true) ==
-            RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE_NOTHROW(prepare_clear_probe(orchestrator, *remaining_plugin, print));
+    REQUIRE_NOTHROW(prepare_clear_probe(orchestrator, *plugin, print));
     REQUIRE(probe.setup_count() == 1);
     orchestrator.consume_plugin_messages();
 

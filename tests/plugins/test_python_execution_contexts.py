@@ -160,9 +160,13 @@ class PythonExecutionContextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.execution.PrePerimeterObject(api, batch.objects[0])
 
-    def test_plan_and_gcode_contexts_copy_only_the_output_path(self):
-        """Borrow the plan and opaque firmware address while copying the output path."""
-        firmware = ctypes.c_byte()
+    def test_writer_payload_borrows_plan_and_firmware_and_copies_path(self):
+        """Use the provider call for firmware and the writer call for publication."""
+        raw = self.generated
+        ops = raw.RawGcodeFirmwareVtable()
+        ops.struct_size = ctypes.sizeof(ops)
+        firmware = raw.RawGcodeFirmwareInstance(0, 17, ctypes.pointer(ops), 19)
+        firmware.struct_size = ctypes.sizeof(firmware)
         published = []
 
         @self.generated.GCODE_PUBLISH_READER_SOURCE_PATH
@@ -174,23 +178,24 @@ class PythonExecutionContextTests(unittest.TestCase):
             ctypes.c_void_p(21), ctypes.c_void_p(22), ctypes.addressof(firmware),
             b"out/test.gcode", ctypes.c_void_p(23), publish,
         )
-        common, keepalive = self.make_common(self.generated.STEP_GCODE, payload)
-        api = types.SimpleNamespace(host=types.SimpleNamespace())
-        context = self.execution.GCodeContext.from_gcode_run_context(api, ctypes.addressof(common))
+        api = types.SimpleNamespace(host=types.SimpleNamespace(plugin_call_is_cancelled=lambda _: False))
+        call = self.run_context.PluginCall(api, 91)
+        context = self.execution.GCodePayload(api, call, ctypes.addressof(payload))
 
-        self.assertEqual(context.gcode_print().address, 21)
-        self.assertEqual(context.gcode_plan_handle(), 22)
-        plan = context.gcode_plan()
+        self.assertEqual(context.print().address, 21)
+        plan = context.plan()
         self.assertEqual(plan.address, 22)
         self.assertIsInstance(plan, self.execution.PrintingPlan)
         self.assertNotIsInstance(plan, self.execution.MutablePrintingPlan)
         self.assertEqual(
-            context.gcode_firmware_handle(), ctypes.addressof(firmware)
+            ctypes.addressof(context.firmware()._instance), ctypes.addressof(firmware)
         )
-        self.assertEqual(context.gcode_output_path(), "out/test.gcode")
-        context.publish_gcode_reader_source_path("viewer/temp.gcode")
+        self.assertEqual(context.firmware()._instance.call, 19)
+        copied_path = context.output_path()
+        payload.output_path = b"out/next.gcode"
+        self.assertEqual(copied_path, "out/test.gcode")
+        context.publish_reader_source_path("viewer/temp.gcode")
         self.assertEqual(published, ["viewer/temp.gcode"])
-        self.assertTrue(keepalive)
 
     def test_infill_pattern_params_are_copied_but_output_is_borrowed(self):
         """Keep the typed pattern's recipe copy separate from its borrowed output."""
@@ -210,8 +215,8 @@ class PythonExecutionContextTests(unittest.TestCase):
         self.assertEqual(params.pattern_id, 42)
         self.assertEqual(context.output.address, 9)
 
-    def test_wipe_tower_context_borrows_print_and_mutable_whole_plan(self):
-        """Match the whole-plan C payload and reject a missing plan or wrong step."""
+    def test_wipe_tower_payload_borrows_print_and_mutable_whole_plan(self):
+        """Match the typed C record and keep its whole-plan view mutable."""
         payload = self.generated.RunCtxGenerateWipeTower()
         fields = dict(payload._fields_)
         for name in ("edit_wipe", "collect_wipe", "generate_wipe"):
@@ -219,24 +224,14 @@ class PythonExecutionContextTests(unittest.TestCase):
         self.assertFalse(hasattr(self.generated, "RawWipeTowerWipeInterface"))
         payload.print = ctypes.c_void_p(71)
         payload.plan = ctypes.c_void_p(72)
-        common, keepalive = self.make_common(self.generated.STEP_WIPETOWER, payload)
         api = types.SimpleNamespace(host=types.SimpleNamespace())
-        context = self.execution.WipeTowerContext.from_wipe_tower_run_context(
-            api, ctypes.addressof(common)
-        )
-        self.assertEqual(context.wipe_tower_print().address, 71)
-        self.assertEqual(context.wipe_tower_plan().address, 72)
-        self.assertIsInstance(context.wipe_tower_plan(), self.execution.MutablePrintingPlan)
-        payload.plan = None
-        self.assertIsNone(self.execution.WipeTowerContext.from_wipe_tower_run_context(
-            api, ctypes.addressof(common)
-        ))
-        payload.plan = ctypes.c_void_p(72)
-        common.step = self.generated.STEP_ORDERING
-        self.assertIsNone(self.execution.WipeTowerContext.from_wipe_tower_run_context(
-            api, ctypes.addressof(common)
-        ))
-        self.assertTrue(keepalive)
+        call = self.run_context.PluginCall(api, 91)
+        context = self.execution.WipeTowerPayload(api, call, ctypes.addressof(payload))
+        self.assertEqual(context.print().address, 71)
+        self.assertEqual(context.plan().address, 72)
+        self.assertIsInstance(context.plan(), self.execution.MutablePrintingPlan)
+        self.assertIs(self.pipeline._PAYLOADS[self.generated.STEP_WIPETOWER], self.execution.WipeTowerPayload)
+        self.assertIs(self.pipeline._RAW_PAYLOADS[self.generated.STEP_ORDERING], self.generated.RunCtxExtrusionOrdering)
 
     def test_pipeline_steps_match_native_runner_exactly(self):
         """Compare each named native runner predicate with the Python dispatch keys."""

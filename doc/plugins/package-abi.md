@@ -72,9 +72,9 @@ the runner for that step rejects activation if the published table is
 invalid. Document the host
 requirement in the package changelog.
 
-`STEP_WIPETOWER` can use the pipeline runner with the 3.0
-`run_ctx_generate_wipe_tower` payload; legacy managers can also use the
-3.0 dispatchers. See `WIPE_TOWER_WIPE` below for the provider requirements.
+`STEP_WIPETOWER` 4.0 requires `slic3r.pipeline` with the 4.0
+`run_ctx_generate_wipe_tower` payload. Legacy managers are rejected.
+See `WIPE_TOWER_WIPE` below for the provider requirements.
 
 `STEP_POST_INFILL` 2.0 keeps the borrowed array of per-object records and
 requires the worker's call when borrowing a mutable extrusion root. An
@@ -303,19 +303,19 @@ and destination unchanged when it refuses the call for either reason.
 
 Wipe services declare `steps/slic3r_step_wipe_tower_wipe.h = 3.0` and
 publish `slic3r.wipe_tower_wipe` with EDIT, COLLECT and GENERATE. Tower
-managers declare `steps/slic3r_step_wipetower.h = 3.0` and the wipe service
-header. Each dispatcher lends a fresh provider call and storage for that
+managers publish `slic3r.pipeline` and declare `steps/slic3r_step_wipetower.h = 4.0`
+and the wipe service header. Each dispatcher requires the live manager call
+and lends a fresh provider call and storage for that
 operation. Only EDIT receives a mutable plan; COLLECT reports requests by
 value and GENERATE fills manager-owned band roots. A stopped call prevents
-later phases. The Python SDK exposes data views but does not bind the
-dispatcher or the provider table.
+later phases. A Python manager dispatches through its borrowed `WipeTowerPayload`.
 
 ### `GCODE_FIRMWARE` and `GCODE_READER`
 
 Firmware providers declare `slic3r_gcode_firmware.h = 7.0` and
 `steps/slic3r_step_gcode_firmware.h = 7.0`, and publish
-`slic3r.gcode_firmware`. A writer declares the firmware header and
-`steps/slic3r_step_gcode.h = 7.0`. Its borrowed firmware instance carries
+`slic3r.gcode_firmware`. A writer publishes `slic3r.pipeline` and declares the
+firmware header and `steps/slic3r_step_gcode.h = 8.0`. Its borrowed firmware instance carries
 the provider call. The host retains that call and storage through session
 destruction. A writer consumes borrowed text before the next callback.
 

@@ -86,8 +86,8 @@ public:
 private:
     // Keep the test plugin's ID separate from production plugin IDs.
     const char *id_impl() const noexcept override { return "test.plugin_run_context"; }
-    // Use a pipeline step that supports checkpoint cleanup.
-    slicing_step_t step_impl() const noexcept override { return STEP_GCODE; }
+    // Give direct cleanup calls a scheduled checkpoint without activating this provider.
+    slicing_step_t step_impl() const noexcept override { return STEP_FINALIZE_SLICING; }
     // The test plugin needs no other plugin.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Use the default execution priority.

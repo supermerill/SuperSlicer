@@ -176,7 +176,7 @@ struct LegacyProbe {
     LegacyProbe(const char *id, const char *const *dependencies = nullptr)
     {
         data.struct_size = sizeof(data);
-        data.step = STEP_GCODE;
+        data.step = STEP_CHECK_CONFLICT;
         data.id = id;
         data.exclusive_group = "";
         if (dependencies != nullptr) {
@@ -755,6 +755,7 @@ TEST_CASE("Activation rejects malformed pipeline tables before checking dependan
     static LegacyProbe pipeline_consumer("test.pipeline.pipeline_dependant", pipeline_dependencies);
     // Register invalid tables first to show that registration does not validate them.
     static const bool registered = [&host] {
+        legacy_provider.data.step = pipeline_provider.data.step = STEP_PRE_PERIMETER;
         legacy_provider.data.exclusive_group = legacy_consumer.data.exclusive_group = "test.pipeline.legacy_selector";
         pipeline_provider.data.exclusive_group = pipeline_consumer.data.exclusive_group = "test.pipeline.native_selector";
         legacy_provider.pipeline.finalize = nullptr;
@@ -831,6 +832,7 @@ TEST_CASE("Direct activation rejects invalid runner tables and valid tables with
     static LegacyProbe incomplete("test.pipeline.incomplete");
     static LegacyProbe cleanup("test.pipeline.clear");
     static const bool registered = [&host] {
+        incomplete.data.step = cleanup.data.step = STEP_PRE_PERIMETER;
         incomplete.pipeline.finalize = nullptr;
         plugin_vtable table = legacy_table;
         table.get_interface = legacy_interface;
@@ -847,13 +849,15 @@ TEST_CASE("Direct activation rejects invalid runner tables and valid tables with
     CHECK(host.blocked_plugin_activations().at(provider.data.id).find(
         with_clear ? "legacy clear" : "missing callbacks") != std::string::npos);
     CHECK_FALSE(host.is_plugin_active(provider.data.id));
-    // Restore a valid interface before clearing the activation diagnostic.
-    if (with_clear)
+    // The table can be repaired, but hiding it no longer admits a clear provider.
+    if (with_clear) {
         provider.publishes_pipeline = false;
-    else
+        CHECK_FALSE(host.set_plugin_active(provider.data.id, true));
+    } else {
         provider.pipeline.finalize = finalize;
-    REQUIRE(host.set_plugin_active(provider.data.id, true));
-    REQUIRE(host.set_plugin_active(provider.data.id, false));
+        REQUIRE(host.set_plugin_active(provider.data.id, true));
+        REQUIRE(host.set_plugin_active(provider.data.id, false));
+    }
 }
 
 // A table cannot turn an unwired stage into a pipeline or generic job.

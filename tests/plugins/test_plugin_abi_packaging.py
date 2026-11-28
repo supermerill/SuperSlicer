@@ -385,11 +385,11 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertNotIn("RawGcodeThumbnailEncoderInstance", catalog["python_symbols"])
             self.assertEqual(catalog["headers"]["slic3r_gcode_firmware.h"]["version"], [7, 0])
             self.assertEqual(catalog["headers"]["slic3r_gcode_reader.h"]["version"], [3, 0])
-            self.assertEqual(catalog["headers"]["steps/slic3r_step_gcode.h"]["version"], [7, 0])
+            self.assertEqual(catalog["headers"]["steps/slic3r_step_gcode.h"]["version"], [8, 0])
             self.assertEqual(catalog["headers"]["steps/slic3r_step_gcode_firmware.h"]["version"], [7, 0])
             self.assertNotIn("RawGcodeReaderInterface", catalog["python_symbols"])
-            for header in ("steps/slic3r_step_wipetower.h", "steps/slic3r_step_wipe_tower_wipe.h"):
-                self.assertEqual(catalog["headers"][header]["version"], [3, 0])
+            self.assertEqual(catalog["headers"]["steps/slic3r_step_wipetower.h"]["version"], [4, 0])
+            self.assertEqual(catalog["headers"]["steps/slic3r_step_wipe_tower_wipe.h"]["version"], [3, 0])
             self.assertIn("steps/slic3r_step_wipe_tower_wipe.h",
                           catalog["headers"]["steps/slic3r_step_wipetower.h"]["dependencies"])
             self.assertIn("CWipeTowerRequest", catalog["python_symbols"])
@@ -630,7 +630,6 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertIn("slic3r_bridge_detector.h", bindings.methods["create_bridge_detector"])
 
             execution_methods = {
-                "gcode_context": "steps/slic3r_step_gcode.h",
             }
             for method, header in execution_methods.items():
                 with self.subTest(execution_method=method):
@@ -1354,7 +1353,7 @@ class AbiPackagingTests(unittest.TestCase):
     def test_writer_and_wipe_steps_generate_borrowed_payload_requirements(self):
         """Declare the data used by each pipeline payload without publishing a provider table."""
         runtime = ROOT / "src/libslic3r/Api/plugin/python"
-        cases = (("GCodePayload", "gcode", (7, 0)), ("WipeTowerPayload", "wipetower", (3, 0)))
+        cases = (("GCodePayload", "gcode", (8, 0)), ("WipeTowerPayload", "wipetower", (4, 0)))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             _catalog, catalog = self._write_catalog(root)
