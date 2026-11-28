@@ -51,8 +51,8 @@ Ownership rules:
 
 Typical step flow:
 
-    const run_ctx_extrusion_ordering *ctx = plugin_ctx_as_extrusion_ordering(run_ctx);
-    PrintingPlan plan(ctx->plan);
+    // payload is the run_ctx_extrusion_ordering record lent by the runner.
+    PrintingPlan plan(payload.plan);
     plan.clear();                                // builder plugin
     PrintingGroup group = plan.append_group();
     // append layer/tool/extrusion groups with the helpers below

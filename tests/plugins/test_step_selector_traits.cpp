@@ -10,8 +10,10 @@
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_perimeter.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/OrchestratorViews.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeThumbnailViews.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
@@ -25,7 +27,9 @@ StepSelectorTraits.hpp defines these declarations. A declaration for an entire s
 to named groups; a declaration for an exact group replaces every field.
 Description checks read the plugin manager without registering settings. Selection checks
 initialize the shared runtime and restore activation flags afterward. Test providers that do no work
-register after startup and remain inactive outside their selection checks. The generated-selector snapshot
+register after startup and remain inactive outside their selection checks. The ordering member publishes
+a typed table whose setup skips work, so it can be activated without modifying the plan.
+The generated-selector snapshot
 checks the serialized definitions and layout strings separately.
 
 Operation notes:
@@ -124,6 +128,35 @@ private:
     const char *m_group;
     int32_t m_group_priority;
     int32_t m_execution_priority;
+};
+
+class OrderingSelectorProbe final
+    : public slic3r_api::PluginPipeline<run_ctx_extrusion_ordering, slic3r_api::EmptySession>
+{
+public:
+    // Borrow the host for this process-lifetime ordering group member.
+    explicit OrderingSelectorProbe(orchestrator_handle *host) : PluginPipeline(host) {}
+    // Return the stable identity used for group declarations.
+    const char *id() const noexcept { return "slic3r.test.protected_group.member"; }
+private:
+    // Publish the declared group member's identity.
+    const char *id_impl() const noexcept override { return id(); }
+    // Join the built-in ordering group without changing its text or rules.
+    slicing_step_t step_impl() const noexcept override { return STEP_ORDERING; }
+    // Return the existing ordering group id.
+    const char *exclusive_group_impl() const noexcept override { return "ordering.extrusion_tree"; }
+    // Declare no dependencies.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Match the ordering group's execution priority.
+    int32_t priority_impl() const noexcept override { return 1050; }
+    // Prefer this member when electing a contributor for the group description.
+    int32_t exclusive_group_priority_impl() const noexcept override { return -100; }
+    // Skip execution without changing the borrowed plan.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        run_ctx_extrusion_ordering &) const override { return nullptr; }
+    // No session reaches this callback.
+    void pipeline_run(slic3r_api::PluginCall, run_ctx_extrusion_ordering &,
+        slic3r_api::EmptySession &) const override {}
 };
 
 class SelectorTraitsProbe final : public slic3r_api::PluginBase
@@ -402,7 +435,7 @@ TEST_CASE("Undeclared group text is exact and protected host group text wins",
     CHECK(absent.tooltip.empty());
     CHECK(absent.plugin_id.empty());
     CHECK(absent.traits.category == RAW_OPTION_CATEGORY_INFILL);
-    static SingletonSelectorProbe member(handle, STEP_ORDERING, "slic3r.test.protected_group.member", "ordering.extrusion_tree", -100, 1050);
+    static OrderingSelectorProbe member(handle);
     const Orchestrator::ExclusiveGroupDefinition before = host.exclusive_group_definition_or_default(STEP_ORDERING, "ordering.extrusion_tree");
     {
         Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope({}, false);

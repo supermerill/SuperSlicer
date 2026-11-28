@@ -1040,18 +1040,10 @@ class Slic3rAPI:
     def support_spot_context(self, address: int) -> SupportSpotContext | None:
         return SupportSpotContext.from_support_spot_run_context(self, address)
 
-    @abi_requires_headers("steps/slic3r_step_skirt_brim.h")
-    def skirt_brim_context(self, address: int) -> SkirtBrimContext | None:
-        return SkirtBrimContext.from_skirt_brim_run_context(self, address)
-
     @abi_requires_headers("steps/slic3r_step_wipetower.h")
     def wipe_tower_context(self, address: int) -> WipeTowerContext | None:
         """Borrow the wipe manager's read-only Print and mutable whole plan."""
         return WipeTowerContext.from_wipe_tower_run_context(self, address)
-
-    @abi_requires_headers("steps/slic3r_step_ordering.h")
-    def ordering_context(self, address: int) -> OrderingContext | None:
-        return OrderingContext.from_ordering_run_context(self, address)
 
     @abi_requires_headers("steps/slic3r_step_finalize_slicing.h", "slic3r_plugin_call_context.h")
     def finalize_slicing_context(self, call: PluginCall, record) -> FinalizeSlicingContext:

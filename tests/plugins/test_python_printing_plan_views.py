@@ -630,18 +630,15 @@ class PythonPrintingPlanViewTests(unittest.TestCase):
         self.assertEqual(len(host.calls), call_count)
 
     def test_step_contexts_expose_const_correct_plan_views(self):
+        """Borrow a writable ordering plan and a restricted layer-editing view."""
         api, _host = self.make_api()
         common = self.generated.PluginRunContext()
         ordering_payload = self.generated.RunCtxExtrusionOrdering(
             ctypes.c_void_p(1), ctypes.c_void_p(10)
         )
-        common.step = self.generated.STEP_ORDERING
-        common.data = ctypes.addressof(ordering_payload)
-        ordering = self.execution.OrderingContext.from_ordering_run_context(
-            api, ctypes.addressof(common)
-        )
-        self.assertIsInstance(ordering.ordering_plan(), self.views.MutablePrintingPlan)
-        self.assertEqual(ordering.ordering_plan_handle(), 10)
+        ordering = self.views.MutablePrintingPlan(api, ordering_payload.plan)
+        self.assertIsInstance(ordering, self.views.MutablePrintingPlan)
+        self.assertEqual(ordering.address, 10)
 
         layer_payload = self.generated.RunCtxLayerExtrusionEdition(
             ctypes.c_void_p(1),
@@ -702,7 +699,7 @@ class PythonPrintingPlanViewTests(unittest.TestCase):
             self.assertEqual(native_payload.value, 42)
 
         # Full-plan editing retains the writable metadata interface.
-        writable = ordering.ordering_plan().properties().get_mutable(Payload)
+        writable = ordering.properties().get_mutable(Payload)
         writable.value = 73
         self.assertEqual(native_payload.value, 73)
 

@@ -24,6 +24,7 @@
 #include "libslic3r/Api/internal/ExtrusionPropertyAccess.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_skirt_brim.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
@@ -63,6 +64,8 @@ entry points, arc/Z data, command phases and independent ordering permissions.
 - The default brim/skirt plugins write global, per-object, and first-layer-only
   extrusion through tagged auxiliary layers.
 - The host rebuilds the first-layer convex hull from auxiliary adhesion output.
+- The error cases register the failing Print and check that its stop prevents
+  the next provider's setup without changing the host-wide stop flag.
 
 The final-plan placement cases also run the slicing/ordering pipeline.
 They identify brim by its source auxiliary layer, measure deposited-width
@@ -138,26 +141,22 @@ const char *const DEFAULT_BRIM_GENERATOR = "skirt_brim.brim.default";
 const char *const DEFAULT_SKIRT_GENERATOR = "skirt_brim.skirt.default";
 const char *const DEFAULT_BRIM_SKIRT_TRIM = "skirt_brim.brim_skirt_trim.default";
 const char *const FAILING_SKIRT_BRIM_PLUGIN = "skirt_brim.test.report_error";
+const char *const FOLLOWING_SKIRT_BRIM_PLUGIN = "skirt_brim.test.after_error";
 const char *const BRIM_SEPARATION_READER = "skirt_brim.test.brim_separation_reader";
 
 enum class FailingPluginPhase
 {
     Setup,
-    SetupRun,
+    Worker,
     Run
 };
 
-void report_test_error(const plugin_run_context *run_context)
-{
-    if (run_context != nullptr && run_context->report_error != nullptr)
-        run_context->report_error(run_context->host_context, "intentional step plugin error");
-}
-
-class FailingSkirtBrimPlugin final : public slic3r_api::PluginBase
+class FailingSkirtBrimPlugin final
+    : public slic3r_api::PluginPipeline<run_ctx_skirt_brim, slic3r_api::EmptySession>
 {
 public:
     explicit FailingSkirtBrimPlugin(orchestrator_handle *orchestrator)
-        : PluginBase(orchestrator)
+        : PluginPipeline(orchestrator)
     {}
 
     void set_phase(FailingPluginPhase phase) { m_phase = phase; }
@@ -172,25 +171,54 @@ private:
     }
     int32_t priority_impl() const noexcept override { return 0; }
 
-    void setup_impl(const plugin_run_context *run_context, uint32_t) const override
+    // Report a setup error before any run, or open a session for the two run cases.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall call,
+        run_ctx_skirt_brim &) const override
     {
         if (m_phase == FailingPluginPhase::Setup)
-            report_test_error(run_context);
+            call.error("intentional step plugin error");
+        return std::make_unique<slic3r_api::EmptySession>();
     }
 
-    void setup_run_impl(const plugin_run_context *run_context) const override
+    // Report the error directly or from a joined worker without publishing geometry.
+    void pipeline_run(slic3r_api::PluginCall call, run_ctx_skirt_brim &, slic3r_api::EmptySession &) const override
     {
-        if (m_phase == FailingPluginPhase::SetupRun)
-            report_test_error(run_context);
-    }
-
-    void run_impl(const plugin_run_context *run_context) const override
-    {
-        if (m_phase == FailingPluginPhase::Run)
-            report_test_error(run_context);
+        if (m_phase == FailingPluginPhase::Worker)
+            call.parallel_for(0, 1, [](slic3r_api::PluginCall worker, uint32_t, storage_handle *) {
+                worker.error("intentional step plugin error");
+            });
+        else
+            call.error("intentional step plugin error");
     }
 
     FailingPluginPhase m_phase = FailingPluginPhase::Setup;
+};
+
+class FollowingSkirtBrimPlugin final
+    : public slic3r_api::PluginPipeline<run_ctx_skirt_brim, slic3r_api::EmptySession>
+{
+public:
+    // Bind this counter to the host without taking ownership of it.
+    explicit FollowingSkirtBrimPlugin(orchestrator_handle *host) : PluginPipeline(host) {}
+    mutable unsigned setups = 0;
+
+private:
+    // Identify the provider that must not be reached after an error.
+    const char *id_impl() const noexcept override { return FOLLOWING_SKIRT_BRIM_PLUGIN; }
+    // Join the same step as the failing provider.
+    slicing_step_t step_impl() const noexcept override { return STEP_SKIRT_BRIM; }
+    // Allow activation alongside the failing provider without dependencies.
+    const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Place this provider after the failing provider, which has priority zero.
+    int32_t priority_impl() const noexcept override { return 1; }
+    // Record entry and skip work; keep no borrowed call or Print data.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall, run_ctx_skirt_brim &) const override
+    {
+        ++setups;
+        return nullptr;
+    }
+    // Do not change the Print; setup never opens a session.
+    void pipeline_run(slic3r_api::PluginCall, run_ctx_skirt_brim &, slic3r_api::EmptySession &) const override {}
 };
 
 FailingSkirtBrimPlugin &failing_skirt_brim_plugin()
@@ -1428,11 +1456,20 @@ TEST_CASE("Local skirt many copy timing", "[.][skirt-local-cost]")
     }
 }
 
+// Require each error to stop the registered Print before a later provider's setup.
 TEST_CASE("STEP_SKIRT_BRIM stops immediately when a plugin reports an error",
           "[plugins][steps][errors]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     register_failing_skirt_brim_plugin();
+    Orchestrator &orchestrator = Orchestrator::instance();
+    static FollowingSkirtBrimPlugin following(orchestrator.handle());
+    if (orchestrator.get_plugin(FOLLOWING_SKIRT_BRIM_PLUGIN) == nullptr)
+        REQUIRE(orchestrator.register_plugin(following.c_instance()));
+    Plugin *failed = orchestrator.get_plugin(FAILING_SKIRT_BRIM_PLUGIN);
+    Plugin *next = orchestrator.get_plugin(FOLLOWING_SKIRT_BRIM_PLUGIN);
+    REQUIRE(failed != nullptr);
+    REQUIRE(next != nullptr);
 
     struct Case {
         FailingPluginPhase phase;
@@ -1441,18 +1478,22 @@ TEST_CASE("STEP_SKIRT_BRIM stops immediately when a plugin reports an error",
 
     const Case cases[] = {
         {FailingPluginPhase::Setup, "setup"},
-        {FailingPluginPhase::SetupRun, "setup_run"},
+        {FailingPluginPhase::Worker, "run"},
         {FailingPluginPhase::Run, "run"}
     };
 
     for (const Case &test_case : cases) {
-        DYNAMIC_SECTION("report_error during " << test_case.phase_name) {
-            Orchestrator &orchestrator = Orchestrator::instance();
+        DYNAMIC_SECTION("report_error during " << test_case.phase_name << " phase " << static_cast<int>(test_case.phase)) {
             orchestrator.reset_plugin_cancel();
+            const bool global_stop = orchestrator.is_plugin_cancelled();
             failing_skirt_brim_plugin().set_phase(test_case.phase);
-            ScopedActivePlugins active({FAILING_SKIRT_BRIM_PLUGIN});
+            ScopedActivePlugins active({FAILING_SKIRT_BRIM_PLUGIN, FOLLOWING_SKIRT_BRIM_PLUGIN});
             Print print;
             const Test::Plugins::ScopedPrintRun scope(orchestrator, print);
+            REQUIRE_FALSE(orchestrator.is_plugin_cancelled(&print));
+            REQUIRE((Steps::selected_or_active_plugins_for_step(orchestrator, STEP_SKIRT_BRIM, &print.full_print_config()) ==
+                     std::vector<Plugin *>{failed, next}));
+            const unsigned setups_before = following.setups;
 
             try {
                 Steps::StepSkirtBrim::run_step(orchestrator, print);
@@ -1465,11 +1506,12 @@ TEST_CASE("STEP_SKIRT_BRIM stops immediately when a plugin reports an error",
                       std::string::npos);
             }
 
+            CHECK(following.setups == setups_before);
             REQUIRE(orchestrator.is_plugin_cancelled(&print));
             const Orchestrator::PluginStopCause cause = orchestrator.plugin_stop_cause(&print);
             CHECK(cause.kind == Orchestrator::PluginStopCause::Kind::Plugin);
-            CHECK(cause.plugin == orchestrator.get_plugin(FAILING_SKIRT_BRIM_PLUGIN));
-            CHECK_FALSE(orchestrator.is_plugin_cancelled());
+            CHECK(cause.plugin == failed);
+            CHECK(orchestrator.is_plugin_cancelled() == global_stop);
         }
     }
 }

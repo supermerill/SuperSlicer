@@ -1685,17 +1685,17 @@ TEST_CASE("Event roots remain fixed across repeated clear append and cloned scop
 
 // The last plugin observes live permissions and may append more event content.
 // A reported error must escape without consuming those permissions.
-void ordering_boundary_probe_run(void *ctx, const plugin_run_context *run_ctx);
+int32_t ordering_boundary_probe_run(void *ctx, const plugin_call_context *call, void *work, void *);
 // Register the late ordering probe once, preserving its state for controlled runs.
 void register_ordering_boundary_probe();
 
-void ordering_boundary_probe_run(void *ctx, const plugin_run_context *run_ctx)
+int32_t ordering_boundary_probe_run(void *ctx, const plugin_call_context *call, void *work, void *)
 {
     PlanEventEditorState &state = *static_cast<PlanEventEditorState *>(ctx);
-    const run_ctx_extrusion_ordering *payload = plugin_ctx_as_extrusion_ordering(run_ctx);
+    const auto *payload = static_cast<const run_ctx_extrusion_ordering *>(work);
     if (payload == nullptr || payload->plan == nullptr) {
         state.payload_valid = false;
-        return;
+        return 0;
     }
     PrintingPlan &plan = *reinterpret_cast<PrintingPlan *>(payload->plan);
     state.payload_valid = plan.events.before().child_count() == 1 &&
@@ -1705,7 +1705,8 @@ void ordering_boundary_probe_run(void *ctx, const plugin_run_context *run_ctx)
     plan.events.append_after(std::move(appended));
     ++state.run_count;
     if (g_ordering_boundary_fail)
-        run_ctx->report_error(run_ctx->host_context, "Intentional ordering boundary failure");
+        plugin_call_report_error(call, "Intentional ordering boundary failure");
+    return 0;
 }
 
 void register_ordering_boundary_probe()
@@ -1715,9 +1716,18 @@ void register_ordering_boundary_probe()
         return;
     static const plugin_vtable table = [] {
         plugin_vtable value = *plan_event_editor_vtable();
-        value.setup = [](void *, const plugin_run_context *, uint32_t) {};
-        value.setup_run = [](void *, const plugin_run_context *) {};
-        value.run = &ordering_boundary_probe_run;
+        value.get_interface = [](void *, const char *id) -> const raw_interface_header * {
+            static const raw_pipeline_interface ordering{
+                {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+                 SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, &g_ordering_boundary_probe},
+                [](void *ctx, const plugin_call_context *, void *) -> void * { return ctx; },
+                &ordering_boundary_probe_run,
+                [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
+            return std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID ? &ordering.header : nullptr;
+        };
+        value.setup = nullptr;
+        value.setup_run = nullptr;
+        value.run = nullptr;
         return value;
     }();
     prepare_plan_event_editor_data(g_ordering_boundary_probe, STEP_ORDERING);

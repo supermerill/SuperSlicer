@@ -35,7 +35,6 @@
            |       `-- validate_perimeter_entity()
            |-- selected_or_active_plugins_for_step()
            |-- run_pipeline_plugin() [borrow the payload through session finalization]
-           |-- run_single_run_plugin() [pass the same payload to legacy providers]
            |-- finalize_ordering_plan()
            |   |-- lock_ordering_events() [every plan/group/layer/tool scope]
            |   `-- lock_ordering_tree() [disable permissions without changing content]
@@ -572,10 +571,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
             continue;
         last_plugin_id = plugin->get_id();
 
-        if (const raw_pipeline_interface *table = plugin->pipeline_interface())
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_ORDERING, *plugin, *table, &payload);
-        else
-            Detail::run_single_run_plugin(orchestrator, print, STEP_ORDERING, *plugin, &payload);
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_ORDERING, *plugin, *plugin->pipeline_interface(), &payload);
     }
 
     finalize_ordering_plan(plan, print);

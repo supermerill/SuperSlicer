@@ -632,8 +632,6 @@ class AbiPackagingTests(unittest.TestCase):
             execution_methods = {
                 "pre_infill_context": "steps/slic3r_step_pre_infill.h",
                 "infill_grouping_context": "steps/slic3r_step_infill_group.h",
-                "skirt_brim_context": "steps/slic3r_step_skirt_brim.h",
-                "ordering_context": "steps/slic3r_step_ordering.h",
                 "gcode_context": "steps/slic3r_step_gcode.h",
                 "layer_extrusion_edit_context": "steps/slic3r_step_layer_extrusion_edit.h",
             }
@@ -1219,9 +1217,9 @@ class AbiPackagingTests(unittest.TestCase):
         cases = (
             ("PipelinePrePerimeterPayload", "pre_perimeter", (2, 0)),
             ("PipelineSupportDemandPayload", "support_demand", (3, 0)),
-            ("RunCtxSkirtBrim", "skirt_brim", (1, 0)),
+            ("RunCtxSkirtBrim", "skirt_brim", (2, 0)),
             ("RunCtxExtrusionEdition", "extrusion_edit", (1, 0)),
-            ("RunCtxExtrusionOrdering", "ordering", (1, 0)),
+            ("RunCtxExtrusionOrdering", "ordering", (2, 0)),
             ("PipelineFinalizeSlicingPayload", "finalize_slicing", (3, 0)),
             ("PipelineSupportToolpathPayload", "support_toolpath", (3, 0)),
             ("PipelineGenerateSupportPayload", "support", (2, 0)),

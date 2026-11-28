@@ -8,6 +8,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_data_tree.h"
 #include "libslic3r/Api/plugin/c/slic3r_bridge.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/SurfaceViews.hpp"
@@ -234,10 +235,12 @@ public:
     }
 };
 
-void require_freeze_diagnostic(slicing_step_t step, const char *operation)
+// Require a stop on the supplied Print's registered run, or on the unbound
+// host when no Print is supplied. Consume the attributed diagnostic and reset that stop.
+void require_freeze_diagnostic(slicing_step_t step, const char *operation, const Print *print = nullptr)
 {
     Orchestrator &orchestrator = Orchestrator::instance();
-    CHECK(orchestrator.is_plugin_cancelled());
+    CHECK(orchestrator.is_plugin_cancelled(print));
     const std::vector<Orchestrator::PluginMessage> messages = orchestrator.consume_plugin_messages();
     REQUIRE(messages.size() == 1);
     CHECK(messages.front().level == Orchestrator::PluginMessageLevel::Error);
@@ -246,7 +249,7 @@ void require_freeze_diagnostic(slicing_step_t step, const char *operation)
     CHECK(messages.front().diagnostic_id >= PLUGIN_ERROR_FIRST_DYNAMIC);
     CHECK(orchestrator.error_message(messages.front().diagnostic_id) == messages.front().message);
     CHECK(messages.front().message.find(operation) != std::string::npos);
-    orchestrator.reset_plugin_cancel();
+    orchestrator.reset_plugin_cancel(print);
 }
 
 class DetachedPrintObject : public PrintObject
@@ -262,12 +265,14 @@ public:
     void detach() { m_print = nullptr; }
 };
 
-class FreezeBarrierProbe : public slic3r_api::PluginBase
+class FreezeBarrierProbe
+    : public slic3r_api::PluginPipeline<run_ctx_extrusion_ordering, slic3r_api::EmptySession>
 {
 public:
-    explicit FreezeBarrierProbe(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
+    explicit FreezeBarrierProbe(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
     mutable bool refused = false;
     mutable size_t runs = 0;
+    mutable raw_pipeline_status outcome = RAW_PIPELINE_SUCCESS;
 
 private:
     const char *id_impl() const noexcept override { return "test.freeze.barrier"; }
@@ -275,12 +280,19 @@ private:
     slicing_step_t step_impl() const noexcept override { return STEP_ORDERING; }
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     int32_t priority_impl() const noexcept override { return 0; }
-    void setup_impl(const plugin_run_context *context, uint32_t) const override
+    // Attempt an object-property write before the runner admits work.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        run_ctx_extrusion_ordering &payload) const override
     {
-        Print &print = *const_cast<Print *>(reinterpret_cast<const Print *>(context->print));
+        Print &print = *const_cast<Print *>(reinterpret_cast<const Print *>(payload.print));
         refused = object_get_properties_mutable(reinterpret_cast<object_handle *>(&print.object(0))) == nullptr;
+        return std::make_unique<slic3r_api::EmptySession>();
     }
-    void run_impl(const plugin_run_context *) const override { ++runs; }
+    // Count only executions admitted past setup.
+    void pipeline_run(slic3r_api::PluginCall, run_ctx_extrusion_ordering &, slic3r_api::EmptySession &) const override { ++runs; }
+    // Record whether the runner stopped the session before it released it.
+    void pipeline_finalize(slic3r_api::PluginCall, run_ctx_extrusion_ordering &, slic3r_api::EmptySession &,
+                           raw_pipeline_status status) const override { outcome = status; }
 };
 #endif
 
@@ -823,15 +835,22 @@ TEST_CASE("Strict freeze cancellation stops the plugin lifecycle at the setup ba
     REQUIRE(orchestrator.set_plugin_active("test.freeze.barrier", true));
     Plugin *plugin = orchestrator.get_plugin("test.freeze.barrier");
     REQUIRE(plugin != nullptr);
-    const raw_plugin_run_payload payload{};
+    run_ctx_extrusion_ordering payload{reinterpret_cast<const print_handle *>(&prepared.print),
+        reinterpret_cast<printing_plan_handle *>(&prepared.print.mutable_printing_plan())};
     probe.runs = 0;
     prepared.print.set_running_step(STEP_ORDERING);
-    CHECK(orchestrator.execute_plugin(*plugin, &prepared.print, &payload, 1) == RAW_PLUGIN_EXECUTION_CANCELLED);
-    CHECK(probe.refused);
-    CHECK(probe.runs == 0);
-    require_freeze_diagnostic(STEP_ORDERING, "object_get_properties_mutable");
+    {
+        const Test::Plugins::ScopedPrintRun scope(orchestrator, prepared.print);
+        CHECK_THROWS(Test::Plugins::run_pipeline_plugin(orchestrator, prepared.print, STEP_ORDERING, *plugin, &payload));
+        CHECK(probe.outcome == RAW_PIPELINE_CANCELLED);
+        CHECK(probe.refused);
+        CHECK(probe.runs == 0);
+        CHECK_FALSE(orchestrator.is_plugin_cancelled());
+        require_freeze_diagnostic(STEP_ORDERING, "object_get_properties_mutable", &prepared.print);
+    }
     prepared.print.set_running_step(STEP_NONE);
-    CHECK(orchestrator.execute_plugin(*plugin, &prepared.print, &payload, 1) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    CHECK_NOTHROW(Test::Plugins::run_pipeline_plugin(orchestrator, prepared.print, STEP_ORDERING, *plugin, &payload));
+    CHECK(probe.outcome == RAW_PIPELINE_SUCCESS);
     CHECK_FALSE(probe.refused);
     CHECK(probe.runs == 1);
 }

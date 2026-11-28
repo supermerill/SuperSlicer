@@ -41,7 +41,6 @@ from slic3r_api_generated import (
     RawFinalInfillReplacement,
     RunCtxDetectSupportSpots,
     RunCtxExtrusionEdition,
-    RunCtxExtrusionOrdering,
     RunCtxExtrusionSimplification,
     RunCtxFinalizeSlicing,
     RunCtxGenerateGcode,
@@ -53,7 +52,6 @@ from slic3r_api_generated import (
     RunCtxLayerStiching,
     RunCtxPrepareForPerimeters,
     RunCtxPrepareInfill,
-    RunCtxSkirtBrim,
     RunCtxSupportToolpath,
     PipelineSupportToolpathPayload,
     STEP_EXTRUSION_EDIT,
@@ -62,9 +60,7 @@ from slic3r_api_generated import (
     STEP_INFILL_GROUP,
     STEP_LAYER_EXTRUSION_EDIT,
     STEP_LAYER_STICHING,
-    STEP_ORDERING,
     STEP_PRE_INFILL,
-    STEP_SKIRT_BRIM,
     STEP_SUPPORT_SPOT,
     STEP_WIPETOWER,
 )
@@ -533,19 +529,6 @@ class LayerStitchingContext(_PrintObjectContext):
         return self._object()
 
 
-@abi_requires_headers("steps/slic3r_step_skirt_brim.h")
-class SkirtBrimContext(_PayloadContext):
-    """Expose the host-owned mutable Print used to publish skirt/brim layers."""
-
-    @classmethod
-    def from_skirt_brim_run_context(cls, api, address: int):
-        return cls._from_run_context(api, address, STEP_SKIRT_BRIM, RunCtxSkirtBrim, ("print",))
-
-    def skirt_brim_mutable_print(self) -> MutablePrint:
-        """Borrow the mutable Print; never free or retain it after the callback."""
-        return MutablePrint(self.api, self.payload.print)
-
-
 class _PrintingPlanContext(_PayloadContext):
     """Common read-only Print plus a host-owned printing-plan work copy."""
 
@@ -557,26 +540,6 @@ class _PrintingPlanContext(_PayloadContext):
 
     def _plan(self) -> MutablePrintingPlan:
         return MutablePrintingPlan(self.api, self.payload.plan)
-
-
-@abi_requires_headers("steps/slic3r_step_ordering.h")
-class OrderingContext(_PrintingPlanContext):
-    """Context for ordering structures within a mutable host printing plan."""
-
-    @classmethod
-    def from_ordering_run_context(cls, api, address: int):
-        return cls._from_run_context(api, address, STEP_ORDERING, RunCtxExtrusionOrdering, ("print", "plan"))
-
-    def ordering_print(self) -> Print:
-        return self._print()
-
-    def ordering_plan_handle(self) -> int:
-        """Return the low-level borrowed plan address for legacy plugin code."""
-        return self._plan_handle()
-
-    def ordering_plan(self) -> MutablePrintingPlan:
-        """Borrow the mutable ordering plan; never free or retain it after the callback."""
-        return self._plan()
 
 
 @abi_requires_headers("steps/slic3r_step_extrusion_edit.h")
@@ -740,11 +703,9 @@ __all__ = [
     "InfillGroupingContext",
     "LayerExtrusionEditContext",
     "LayerStitchingContext",
-    "OrderingContext",
     "FinalizeSlicingContext",
     "PreInfillContext",
     "PrePerimeterObject",
-    "SkirtBrimContext",
     "SupportBatch",
     "SupportObject",
     "SupportSpotContext",

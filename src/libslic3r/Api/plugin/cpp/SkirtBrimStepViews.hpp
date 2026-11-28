@@ -25,8 +25,6 @@ class SkirtBrimStep
 {
 public:
     explicit SkirtBrimStep(const run_ctx_skirt_brim *ctx) : m_ctx(ctx) { assert(m_ctx != nullptr); }
-    explicit SkirtBrimStep(const plugin_run_context *run_ctx)
-        : SkirtBrimStep(plugin_ctx_as_skirt_brim(run_ctx)) {}
 
     Print print() const
     {

@@ -30,11 +30,16 @@ normalizes path direction and updates the first-layer convex hull.
   run_step()
     Select plugins from the Print configuration in priority order.
     run_pipeline_plugin() [lend the Print payload to one session through finalization]
-    run_single_run_plugin() [lend the same payload to a plugin without a pipeline table]
     normalize_skirt_brim_direction() [align the completed paths]
     rebuild_first_layer_convex_hull_after_skirt_brim() [include the new paths]
 */
 namespace Slic3r::Steps::StepSkirtBrim {
+
+// Run each selected plugin once on the borrowed Print through its required pipeline
+// table. Normalize paths and rebuild the first-layer hull only if all
+// plugins finish without a failure or stop.
+void run_step(Orchestrator &orchestrator, Print &print);
+
 namespace {
 
 // Build the shared payload without taking ownership of the Print.
@@ -87,10 +92,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
         needs per-object behavior can iterate print.objects() itself; this
         keeps global-vs-object brim decisions inside the generator.
         */
-        if (const raw_pipeline_interface *table = plugin->pipeline_interface())
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_SKIRT_BRIM, *plugin, *table, &payload);
-        else
-            Detail::run_single_run_plugin(orchestrator, print, STEP_SKIRT_BRIM, *plugin, &payload);
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_SKIRT_BRIM, *plugin, *plugin->pipeline_interface(), &payload);
     }
 
     ApiInternal::PrintAccess::normalize_skirt_brim_direction(print);

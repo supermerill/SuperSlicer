@@ -87,6 +87,10 @@ declares the 2.0 requirement for its ordering pass.
 Packages that still declare a 1.x header or only implement legacy callbacks
 are not admitted.
 
+`STEP_ORDERING` and `STEP_SKIRT_BRIM` 2.0 require `slic3r.pipeline`.
+Ordering edits the borrowed printing plan. Skirt and brim providers borrow
+the Print and publish their paths on auxiliary layers.
+
 `STEP_SURFACE_GENERATION` 2.0 requires the borrowed pipeline call when
 `append_surface_like` copies metadata to a temporary surface collection.
 A stopped call leaves the destination unchanged. The per-object records
