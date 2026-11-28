@@ -176,7 +176,7 @@ struct LegacyProbe {
     LegacyProbe(const char *id, const char *const *dependencies = nullptr)
     {
         data.struct_size = sizeof(data);
-        data.step = STEP_SUPPORT_DEMAND;
+        data.step = STEP_GCODE;
         data.id = id;
         data.exclusive_group = "";
         if (dependencies != nullptr) {
@@ -1127,17 +1127,30 @@ TEST_CASE("Perimeter preparation pipeline exports a small STL without an injecte
 {
     namespace E2E = Slic3r::Test::PluginE2E;
     const Activation active(Mode::Success);
-    static LegacyProbe legacy("test.pipeline.legacy");
-    static const bool registered = active.host.register_plugin({&legacy, &legacy_table});
+    static LegacyProbe demand("test.pipeline.support_demand_counter");
+    static const raw_pipeline_interface table{
+        {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+         SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, &demand},
+        [](void *ctx, const plugin_call_context *, void *) -> void * { return ctx; },
+        [](void *ctx, const plugin_call_context *, void *, void *) -> int32_t {
+            ++static_cast<LegacyProbe *>(ctx)->calls;
+            return 0;
+        },
+        [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
+    static const plugin_vtable vtable{
+        sizeof(plugin_vtable), {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
+        legacy_descriptor, initialize,
+        [](void *, const char *id) -> const raw_interface_header * {
+            return std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ? &table.header : nullptr;
+        }, nullptr, nullptr, nullptr, nullptr};
+    static const bool registered = [&] {
+        demand.data.step = STEP_SUPPORT_DEMAND;
+        return active.host.register_plugin({&demand, &vtable});
+    }();
     REQUIRE(registered);
-    // Restore the active set even when exporting or a test assertion throws.
-    struct LegacyActivation {
-        Orchestrator &host;
-        // Remove the temporary legacy provider without changing its registration.
-        ~LegacyActivation() { host.set_plugin_active(legacy.data.id, false); }
-    } legacy_active {active.host};
-    REQUIRE(active.host.set_plugin_active(legacy.data.id, true));
-    legacy.calls = 0;
+    const ScopeGuard deactivate([&] { active.host.set_plugin_active(demand.data.id, false); });
+    REQUIRE(active.host.set_plugin_active(demand.data.id, true));
+    demand.calls = 0;
     DynamicPrintConfig baseline = DynamicPrintConfig::full_print_config();
     baseline.set_deserialize_strict({{"step_gcode_plugin", "gcode.printing_plan_file_writer"},
                                     {"gcode_firmware_plugin", "gcode.firmware.marlin2"}});
@@ -1149,7 +1162,7 @@ TEST_CASE("Perimeter preparation pipeline exports a small STL without an injecte
     print.process();
     REQUIRE(active.probe.observation.finalizations == 1);
     REQUIRE(active.probe.observation.status == RAW_PIPELINE_SUCCESS);
-    CHECK(legacy.calls == 1);
+    CHECK(demand.calls == 1);
     const boost::filesystem::path path = Slic3r::Test::GCode::temporary_gcode_path();
     std::string code;
     try {

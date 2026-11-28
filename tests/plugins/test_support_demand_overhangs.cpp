@@ -1,6 +1,7 @@
 #include <catch2/catch.hpp>
 
 #include "plugin_test_helpers.hpp"
+#include "support_tree_test_helpers.hpp"
 #include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
@@ -287,33 +288,30 @@ TEST_CASE("Support demand edits are allowed from STEP_SUPPORT_DEMAND through STE
     const LayerSliceIsland &first_island = *print.object(0).layer(1).islands().begin();
     const layer_island_handle *island = reinterpret_cast<const layer_island_handle *>(&first_island);
 
-    // A minimal run context: the host only needs the Print (for its running
-    // step) and the error callback.
-    struct Errors { int count = 0; } errors;
-    plugin_host_context host_context;
-    host_context.print = &print;
-    plugin_run_context run_ctx = {};
-    run_ctx.host_context = &host_context;
-    static Errors *s_errors = nullptr;
-    s_errors = &errors;
-    run_ctx.report_error = [](plugin_host_context *, const char *) { ++s_errors->count; };
+    Orchestrator &host = Orchestrator::instance();
+    host.consume_plugin_messages();
+    const Test::SupportTree::SupportTestExecution allowed(&print);
 
     // Outside a pipeline run there is no restriction, like other data-tree edits.
-    CHECK(support_demand_get_island_mutable(&run_ctx, island) != nullptr);
-    // Before the demand is built, or after support generation, it is refused.
-    print.set_running_step(STEP_POST_SLICING);
-    CHECK(support_demand_get_island_mutable(&run_ctx, island) == nullptr);
-    print.set_running_step(STEP_SKIRT_BRIM);
-    CHECK(support_demand_get_island_mutable(&run_ctx, island) == nullptr);
-    CHECK(errors.count == 2);
+    CHECK(support_demand_get_island_mutable_v2(allowed.call().context(), island) != nullptr);
+    // Give each refusal its own call so the first error cannot mask the second.
+    for (const slicing_step_t step : {STEP_POST_SLICING, STEP_SKIRT_BRIM}) {
+        print.set_running_step(step);
+        const Test::SupportTree::SupportTestExecution refused(&print);
+        CHECK(support_demand_get_island_mutable_v2(refused.call().context(), island) == nullptr);
+        CHECK(refused.call().cancelled());
+    }
 
     // Every step of the window may edit it: the demand step, a step after the
     // perimeters, and support generation itself.
     for (const slicing_step_t step : {STEP_SUPPORT_DEMAND, STEP_POST_PERIMETER, STEP_INFILL, STEP_SUPPORT}) {
         print.set_running_step(step);
-        expolygon_collection_handle *demand = support_demand_get_island_mutable(&run_ctx, island);
+        expolygon_collection_handle *demand = support_demand_get_island_mutable_v2(allowed.call().context(), island);
         CHECK(reinterpret_cast<const ExPolygons *>(demand) == &first_island.support_demand());
     }
     print.set_running_step(STEP_NONE);
-    CHECK(errors.count == 2);
+    const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+    REQUIRE(messages.size() == 2);
+    for (const Orchestrator::PluginMessage &message : messages)
+        CHECK(message.level == Orchestrator::PluginMessageLevel::Error);
 }

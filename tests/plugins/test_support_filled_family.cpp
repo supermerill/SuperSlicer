@@ -2,6 +2,7 @@
 
 #include "polygon_metrics_test_helpers.hpp"
 #include "support_grid_test_helpers.hpp"
+#include "support_tree_test_helpers.hpp"
 #include "gcode_test_helpers.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
 #include "libslic3r/Plugins/Support/Filled/FilledSupportGenerator.hpp"
@@ -224,13 +225,7 @@ TEST_CASE("Filled support does not restart below an intermediate obstacle", "[pl
     Test::init_print({mesh}, print, model, filled_config());
     SG::prefix(print);
     PrintObject &object = print.object(0);
-    PluginStorage storage;
-    run_ctx_support_demand payload{reinterpret_cast<const print_handle *>(&print),
-                                   reinterpret_cast<const object_handle *>(&object)};
-    plugin_run_context context = {};
-    context.step = STEP_SUPPORT_DEMAND;
-    context.data = &payload;
-    context.plugin_storage = SG::handle(storage);
+    const Test::SupportTree::SupportTestExecution execution(&print);
     ExPolygons roof_demand;
     const ExPolygons empty;
     size_t roof_layers = 0;
@@ -241,7 +236,7 @@ TEST_CASE("Filled support does not restart below an intermediate obstacle", "[pl
                 append(roof_demand, island.support_demand());
                 ++roof_layers;
             } else
-                expolygons_copy(support_demand_get_island_mutable(&context,
+                expolygons_copy(support_demand_get_island_mutable_v2(execution.call().context(),
                     reinterpret_cast<const layer_island_handle *>(&island)),
                     reinterpret_cast<const expolygon_collection_handle *>(&empty));
         }
@@ -616,15 +611,9 @@ TEST_CASE("Filled support ignores empty and single-layer demand", "[plugins][sup
     if (single_layer) {
         REQUIRE(object.layer_count() == 1);
         REQUIRE(object.layer(0).islands().size() == 1);
-        PluginStorage storage;
-        run_ctx_support_demand payload{reinterpret_cast<const print_handle *>(&print),
-                                       reinterpret_cast<const object_handle *>(&object)};
-        plugin_run_context context = {};
-        context.step = STEP_SUPPORT_DEMAND;
-        context.data = &payload;
-        context.plugin_storage = SG::handle(storage);
+        const Test::SupportTree::SupportTestExecution execution(&print);
         const ExPolygons demand = object.layer(0).lslices();
-        expolygons_copy(support_demand_get_island_mutable(&context,
+        expolygons_copy(support_demand_get_island_mutable_v2(execution.call().context(),
             reinterpret_cast<const layer_island_handle *>(&object.layer(0).island(0))),
             reinterpret_cast<const expolygon_collection_handle *>(&demand));
     }

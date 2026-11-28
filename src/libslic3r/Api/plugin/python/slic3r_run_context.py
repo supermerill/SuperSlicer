@@ -98,24 +98,6 @@ class PluginRunContextView:
                 self.common.host_context, float(progress), _optional_bytes(message)
             )
 
-    @abi_requires_headers("steps/slic3r_step_support_demand.h")
-    def support_demand_get_island_mutable(self, island):
-        """
-        Borrow one island's support demand for in-place edits.
-
-        During a pipeline run it is allowed from STEP_SUPPORT_DEMAND through
-        STEP_SUPPORT; in another step the host reports an error and None is
-        returned. The collection is owned by the
-        island: never free it.
-        """
-        from slic3r_geometry_views import MutableExPolygonCollection
-
-        handle = self.api.host.support_demand_get_island_mutable(
-            ctypes.c_void_p(ctypes.addressof(self.common)), ctypes.c_void_p(_address(island))
-        )
-        return None if not handle else MutableExPolygonCollection(self.api, handle)
-
-
 class PluginCancelled(Exception):
     """
     Cooperative cancellation signal consumed by the Python plugin bridge.
@@ -139,6 +121,16 @@ class PluginCall:
     def c_handle(self) -> ctypes.c_void_p:
         """Borrow the call handle for synchronous typed host operations."""
         return self._handle
+
+    @abi_requires_headers("steps/slic3r_step_support_demand.h")
+    def support_demand_get_island_mutable(self, island):
+        """Borrow the island's editable demand or return None when the host refuses."""
+        from slic3r_geometry_views import MutableExPolygonCollection
+
+        handle = self._api.host.support_demand_get_island_mutable_v2(
+            self._handle, ctypes.c_void_p(_address(island))
+        )
+        return None if not handle else MutableExPolygonCollection(self._api, handle)
 
     def is_cancelled(self) -> bool:
         """Return whether the Print or this execution has stopped."""

@@ -561,3 +561,13 @@ repository fallback. An unread remote ZIP is not downloaded solely for notes.
 The GUI displays both sources in the same changelog column, with provenance
 in its tooltip. A malformed local file produces a path-specific diagnostic
 and permits fallback; it does not prevent installation or change ABI status.
+### `STEP_SUPPORT_DEMAND`
+
+Providers publish `slic3r.pipeline` and declare
+`steps/slic3r_step_support_demand.h = 3.0`. The object batch is borrowed
+through finalization. To edit an island's support demand, pass the active
+call to `support_demand_get_island_mutable_v2()`; Python providers use
+`PluginCall.support_demand_get_island_mutable()`. The collection belongs
+to the island and may be edited only through that function while the host
+edit window runs from STEP_SUPPORT_DEMAND through STEP_SUPPORT inclusive;
+edits outside any running step are also allowed.

@@ -329,26 +329,24 @@ class PythonExecutionContextTests(unittest.TestCase):
                                  for phase in ("edit", "collect", "collect", "collect", "collect",
                                                "generate", "generate")])
 
-    def test_support_demand_edit_goes_through_the_run_context(self):
-        generated = self.generated
+    def test_support_demand_edit_goes_through_the_call(self):
+        """Pass the typed call and island unchanged; borrow the result or propagate refusal."""
         calls = []
+        result = 51
 
-        def get_mutable(run_ctx, island):
-            calls.append((int(run_ctx.value or 0), int(island.value or 0)))
-            return 51
+        def get_mutable(call, island):
+            """Record the borrowed handles and return the current host result."""
+            calls.append((int(call.value or 0), int(island.value or 0)))
+            return result
 
-        payload = generated.RunCtxSupportDemand(ctypes.c_void_p(1), ctypes.c_void_p(2))
-        common, keepalive = self.make_common(generated.STEP_SUPPORT_DEMAND, payload)
-        api = types.SimpleNamespace(host=types.SimpleNamespace(support_demand_get_island_mutable=get_mutable))
-        context = self.execution.SupportDemandContext.from_support_demand_run_context(
-            api, ctypes.addressof(common)
-        )
-
+        api = types.SimpleNamespace(host=types.SimpleNamespace(support_demand_get_island_mutable_v2=get_mutable))
+        call = self.run_context.PluginCall(api, 91)
         island = types.SimpleNamespace(c_handle=lambda: ctypes.c_void_p(41))
-        demand = context.support_demand_get_island_mutable(island)
+        demand = call.support_demand_get_island_mutable(island)
         self.assertEqual(demand.address, 51)
-        self.assertEqual(calls, [(ctypes.addressof(common), 41)])
-        self.assertTrue(keepalive is not None)
+        self.assertEqual(calls, [(91, 41)])
+        result = 0
+        self.assertIsNone(call.support_demand_get_island_mutable(island))
 
     def test_support_batch_exposes_the_pattern_callbacks(self):
         """The support batch validates its pattern callbacks and passes missing handles as NULL."""

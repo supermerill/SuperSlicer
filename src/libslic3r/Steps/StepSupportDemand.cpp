@@ -34,12 +34,11 @@
 
        run_step()
            |-- Detail::validate_or_report() [before and after dispatch]
-           |-- Detail::run_pipeline_plugin() [one session across the selected objects]
-           `-- Detail::run_object_step_plugin() [legacy lifecycle and joined object runs]
+           `-- Detail::run_pipeline_plugin() [one session across the selected objects]
 
-   Legacy setup/setup_run/run and pipeline setup/run/finalize belong to the Detail runners, not
-   directly to run_step(). Providers run in sequence; one provider's object work
-   may run in parallel. Print/object handles in its payload are borrowed.
+   Providers run in sequence; one provider's object work may run in parallel.
+   The pipeline setup/run/finalize hooks belong to Detail::run_pipeline_plugin(),
+   not directly to run_step(). Object handles in its payload are borrowed until finalization.
 */
 
 namespace Slic3r::Steps::StepSupportDemand {
@@ -49,6 +48,9 @@ void register_selector_traits(Orchestrator &orchestrator);
 // Empty layer-island requests and remove all support completion flags from the
 // borrowed print's objects; host failures propagate without ownership transfer.
 void clear(Print &print);
+// Run each selected provider against the borrowed objects in order. Publish
+// completion only after successful dispatch and validation; failures propagate.
+void run_step(Orchestrator &orchestrator, Print &print);
 
 void register_selector_traits(Orchestrator &orchestrator)
 {
@@ -87,28 +89,17 @@ void run_step(Orchestrator &orchestrator, Print &print)
     // Each plugin starts from the demand left by the previous ones; the first one
     // starts from empty islands (clear() or freshly sliced layers).
     const size_t count = print.objects().size();
-    const auto payload_for = [&print](const size_t object_idx) {
-        run_ctx_support_demand context = {};
-        context.print = reinterpret_cast<const print_handle *>(&print);
-        context.object = reinterpret_cast<const object_handle *>(&print.object(object_idx));
-        return context;
-    };
+    assert(count <= UINT32_MAX);
+    std::vector<const object_handle *> objects;
+    objects.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+        objects.push_back(reinterpret_cast<const object_handle *>(&print.object(i)));
     for (Plugin *plugin : selected_or_active_plugins_for_step(orchestrator, STEP_SUPPORT_DEMAND,
                                                               &print.full_print_config())) {
         if (plugin == nullptr)
             continue;
-        if (const raw_pipeline_interface *table = plugin->pipeline_interface()) {
-            assert(count <= UINT32_MAX);
-            std::vector<const object_handle *> objects;
-            objects.reserve(count);
-            for (size_t i = 0; i < count; ++i)
-                objects.push_back(payload_for(i).object);
-            pipeline_support_demand_payload payload{uint32_t(count), objects.data()};
-            Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT_DEMAND, *plugin, *table, &payload);
-        } else {
-            Detail::run_object_step_plugin(orchestrator, print, STEP_SUPPORT_DEMAND, *plugin, count, payload_for);
-            print.pipeline_progress().complete_plugin(STEP_SUPPORT_DEMAND, plugin->get_id());
-        }
+        pipeline_support_demand_payload payload{uint32_t(count), objects.data()};
+        Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT_DEMAND, *plugin, *plugin->pipeline_interface(), &payload);
     }
     Detail::validate_or_report(validate_post, print, "Support-demand post-step validation");
     // A completed empty demand differs from a pass that has not run.

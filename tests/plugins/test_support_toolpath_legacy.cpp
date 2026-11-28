@@ -1,4 +1,5 @@
 #include "support_grid_test_helpers.hpp"
+#include "support_tree_test_helpers.hpp"
 #include "probe_pattern_plugin.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
@@ -581,14 +582,10 @@ TEST_CASE("Default contacts are handed back to the interface role", "[plugins][s
         layer_region_island_handle *region = publish_test_surfaces(print, storage, areas,
             {raw_surface_type(side | (contact ? RAW_SURFACE_TYPE_MOD_CONTACT : 0)), side});
         // Supply demand at the matching object layer so retained top contacts actually print loops, not just keep their marking.
-        run_ctx_support_demand payload{SG::print_view(print).handle(), SG::object_view(print.object(0)).handle()};
-        plugin_run_context context = {};
-        context.step = STEP_SUPPORT_DEMAND;
-        context.data = &payload;
-        context.plugin_storage = SG::handle(storage);
+        const Test::SupportTree::SupportTestExecution execution(&print);
         for (const Layer &object_layer : print.object(0).layers())
             for (const LayerSliceIsland &island : object_layer.islands()) {
-                expolygon_collection_handle *demand = support_demand_get_island_mutable(&context,
+                expolygon_collection_handle *demand = support_demand_get_island_mutable_v2(execution.call().context(),
                     reinterpret_cast<const layer_island_handle *>(&island));
                 REQUIRE(demand != nullptr);
                 expolygons_copy(demand, reinterpret_cast<const expolygon_collection_handle *>(&areas));

@@ -54,7 +54,6 @@ from slic3r_api_generated import (
     RunCtxPrepareForPerimeters,
     RunCtxPrepareInfill,
     RunCtxSkirtBrim,
-    RunCtxSupportDemand,
     RunCtxSupportToolpath,
     PipelineSupportToolpathPayload,
     STEP_EXTRUSION_EDIT,
@@ -66,7 +65,6 @@ from slic3r_api_generated import (
     STEP_ORDERING,
     STEP_PRE_INFILL,
     STEP_SKIRT_BRIM,
-    STEP_SUPPORT_DEMAND,
     STEP_SUPPORT_SPOT,
     STEP_WIPETOWER,
 )
@@ -734,29 +732,6 @@ class GCodePayload:
             self._call.throw_if_cancelled()
             raise RuntimeError("the host rejected the G-code Reader source path")
 
-@abi_requires_headers("steps/slic3r_step_support_demand.h")
-class SupportDemandContext(_PrintObjectContext):
-    """
-    STEP_SUPPORT_DEMAND payload: the print and the object whose islands get a
-    support demand.
-
-    Read an island's demand with LayerIsland.support_demand(); edit it in place
-    through support_demand_get_island_mutable(), available on every run context
-    from STEP_SUPPORT_DEMAND through STEP_SUPPORT.
-    """
-
-    @classmethod
-    def from_support_demand_run_context(cls, api, address: int):
-        fields = ("print", "object")
-        return cls._from_run_context(api, address, STEP_SUPPORT_DEMAND, RunCtxSupportDemand, fields)
-
-    def support_demand_print(self) -> Print:
-        return self._print()
-
-    def support_demand_object(self) -> Object:
-        return self._object()
-
-
 __all__ = [
     "ExtrusionEditContext",
     "ExtrusionSimplificationContext",
@@ -772,7 +747,6 @@ __all__ = [
     "SkirtBrimContext",
     "SupportBatch",
     "SupportObject",
-    "SupportDemandContext",
     "SupportSpotContext",
     "SupportToolpathBatch",
     "SupportToolpathObject",

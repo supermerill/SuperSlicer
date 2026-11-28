@@ -11,8 +11,7 @@ Host side of the support demand.
 The support demand of a layer island is stored in the island itself
 (LayerSliceIsland::support_demand()). STEP_SUPPORT_DEMAND builds it; plugins of
 the steps up to STEP_SUPPORT refine it with the C function
-support_demand_get_island_mutable() or support_demand_get_island_mutable_v2(),
-which both check the running step; every step
+support_demand_get_island_mutable_v2(), which checks the running step; every step
 reads it with layer_island_get_support_demand().
 */
 

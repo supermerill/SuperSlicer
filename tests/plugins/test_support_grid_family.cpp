@@ -1,5 +1,6 @@
 #include "polygon_metrics_test_helpers.hpp"
 #include "support_grid_test_helpers.hpp"
+#include "support_tree_test_helpers.hpp"
 #include "gcode_test_helpers.hpp"
 #include "libslic3r/Plugins/Support/Grid/SupportFamilyGrid.hpp"
 #include "libslic3r/Plugins/Support/Grid/GridSupportGenerator.hpp"
@@ -353,11 +354,11 @@ TEST_CASE("Support families publish each style with demand and skip empty demand
             [expected_key](const Plugin::UsedConfigKey &key) { return key.key == expected_key; }));
     }
     if (empty) {
-        plugin_run_context ctx{};
-        ctx.step = STEP_SUPPORT_DEMAND;
+        const Test::SupportTree::SupportTestExecution execution(&print);
         for (Layer &layer : print.object(0).layers())
             for (LayerSliceIsland &island : layer.islands())
-                expolygons_clear(support_demand_get_island_mutable(&ctx, reinterpret_cast<const layer_island_handle *>(&island)));
+                expolygons_clear(support_demand_get_island_mutable_v2(execution.call().context(),
+                    reinterpret_cast<const layer_island_handle *>(&island)));
     }
     SG::family(print);
     const bool expected = !empty;

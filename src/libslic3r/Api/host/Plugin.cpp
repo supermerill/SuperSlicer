@@ -21,6 +21,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_pre_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_toolpath.h"
 #include "libslic3r/Api/plugin/c/slic3r_perimeter_generation_module.h"
 #include "libslic3r/Api/plugin/c/slic3r_infill_recipe_modifier.h"
@@ -509,9 +510,10 @@ const char *Plugin::validate_pipeline_interface() noexcept
         m_step == STEP_LAYER_HEIGHT || m_step == STEP_SLICING || m_step == STEP_POST_SLICING;
     if (requires_slice_pipeline && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for layer height, slicing and post-slicing";
-    const bool requires_support_pipeline = m_step == STEP_SUPPORT || m_step == STEP_SUPPORT_TOOLPATH;
+    const bool requires_support_pipeline =
+        m_step == STEP_SUPPORT_DEMAND || m_step == STEP_SUPPORT || m_step == STEP_SUPPORT_TOOLPATH;
     if (requires_support_pipeline && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for support and support toolpaths";
+        return m_interface_error = "slic3r.pipeline is required for support demand, support and support toolpaths";
     const bool requires_perimeter_edit_pipeline = m_step == STEP_PRE_PERIMETER || m_step == STEP_POST_PERIMETER;
     if (requires_perimeter_edit_pipeline && m_validated_vtable.get_interface == nullptr)
         return m_interface_error = "slic3r.pipeline is required for perimeter preparation and editing";
@@ -556,6 +558,9 @@ const char *Plugin::validate_pipeline_interface() noexcept
     if (m_step == STEP_POST_SLICING && !declares_payload("steps/slic3r_step_post_slicing.h",
             SLIC3R_PLUGIN_API_STEP_POST_SLICING_MAJOR, SLIC3R_PLUGIN_API_STEP_POST_SLICING_MINOR))
         return m_interface_error = "STEP_POST_SLICING pipeline requires steps/slic3r_step_post_slicing.h 2.0";
+    if (m_step == STEP_SUPPORT_DEMAND && !declares_payload("steps/slic3r_step_support_demand.h",
+            SLIC3R_PLUGIN_API_STEP_SUPPORT_DEMAND_MAJOR, SLIC3R_PLUGIN_API_STEP_SUPPORT_DEMAND_MINOR))
+        return m_interface_error = "STEP_SUPPORT_DEMAND pipeline requires steps/slic3r_step_support_demand.h 3.0";
     if (m_step == STEP_SUPPORT && !declares_payload("steps/slic3r_step_support.h",
             SLIC3R_PLUGIN_API_STEP_SUPPORT_MAJOR, SLIC3R_PLUGIN_API_STEP_SUPPORT_MINOR))
         return m_interface_error = "STEP_SUPPORT pipeline requires steps/slic3r_step_support.h 2.0";

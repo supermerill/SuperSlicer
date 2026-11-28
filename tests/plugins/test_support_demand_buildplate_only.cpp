@@ -5,6 +5,7 @@
 #include <sstream>
 
 #include "plugin_test_helpers.hpp"
+#include "support_tree_test_helpers.hpp"
 #include "test_data.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
@@ -108,12 +109,11 @@ TEST_CASE("Buildplate-only demand removes expanded lower coverage for grid snug 
     expolygons_copy(layer_borrow_mutable_slices(reinterpret_cast<layer_handle *>(&object.layer(1))),
                     reinterpret_cast<const expolygon_collection_handle *>(&second));
 
-    plugin_run_context context = {};
-    context.step = STEP_SUPPORT_DEMAND;
+    const Test::SupportTree::SupportTestExecution execution(&print);
     const ExPolygons demand {rectangle(0., 10.)};
     for (Layer &layer : object.layers()) {
         REQUIRE(layer.islands().size() == 1);
-        expolygons_copy(support_demand_get_island_mutable(&context,
+        expolygons_copy(support_demand_get_island_mutable_v2(execution.call().context(),
                             reinterpret_cast<const layer_island_handle *>(&layer.island(0))),
                         reinterpret_cast<const expolygon_collection_handle *>(&demand));
     }

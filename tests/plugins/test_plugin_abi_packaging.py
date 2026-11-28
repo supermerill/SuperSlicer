@@ -632,7 +632,6 @@ class AbiPackagingTests(unittest.TestCase):
             execution_methods = {
                 "pre_infill_context": "steps/slic3r_step_pre_infill.h",
                 "infill_grouping_context": "steps/slic3r_step_infill_group.h",
-                "support_demand_context": "steps/slic3r_step_support_demand.h",
                 "skirt_brim_context": "steps/slic3r_step_skirt_brim.h",
                 "ordering_context": "steps/slic3r_step_ordering.h",
                 "gcode_context": "steps/slic3r_step_gcode.h",
@@ -804,6 +803,8 @@ class AbiPackagingTests(unittest.TestCase):
             root = Path(directory)
             catalog, _catalog_path = self._write_catalog(root)
             bindings = self.analyzer.build_binding_index(runtime, catalog)
+            self.assertIn("steps/slic3r_step_support_demand.h",
+                          bindings.method_requirements("PluginCall", "support_demand_get_island_mutable"))
             for method in (
                 "plugin_storage",
                 "is_cancelled",
@@ -1217,7 +1218,7 @@ class AbiPackagingTests(unittest.TestCase):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"
         cases = (
             ("PipelinePrePerimeterPayload", "pre_perimeter", (2, 0)),
-            ("PipelineSupportDemandPayload", "support_demand", (2, 1)),
+            ("PipelineSupportDemandPayload", "support_demand", (3, 0)),
             ("RunCtxSkirtBrim", "skirt_brim", (1, 0)),
             ("RunCtxExtrusionEdition", "extrusion_edit", (1, 0)),
             ("RunCtxExtrusionOrdering", "ordering", (1, 0)),

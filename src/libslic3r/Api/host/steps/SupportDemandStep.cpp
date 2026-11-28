@@ -4,7 +4,6 @@
 ///|/
 #include "SupportDemandStep.hpp"
 
-#include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support_demand.h"
 #include "libslic3r/Api/internal/LayerIslandAccess.hpp"
@@ -14,10 +13,10 @@
 #include "libslic3r/Steps/StepPipeline.hpp"
 
 // Expose the support requests stored on layer islands to slicing plugins.
-// The host clears requests before recomputing; either C entry lends the same
+// The host clears requests before recomputing; the C entry lends the
 // island-owned collection only while the Print allows it to be edited.
 //   clear_support_demand -> clear each island's requests
-//   support_demand_get_island_mutable / support_demand_get_island_mutable_v2
+//   support_demand_get_island_mutable_v2
 //       -> check the Print's running step, then borrow demand or report refusal
 
 namespace {
@@ -55,23 +54,6 @@ void clear_support_demand(Print &print)
 } // namespace Slic3r::ApiHost::Steps
 
 extern "C" {
-
-expolygon_collection_handle *support_demand_get_island_mutable(const plugin_run_context *run_ctx,
-                                                               const layer_island_handle *island)
-{
-    if (run_ctx == nullptr || island == nullptr)
-        return nullptr;
-    // The running pipeline step, not run_ctx->step, decides: service plugins
-    // (infill patterns, perimeter modules) run inside a pipeline step under
-    // their own step id. As for every data-tree edit, no running step (host
-    // tools, tests calling a step directly) means no restriction.
-    plugin_host_context *host_context = run_ctx->host_context;
-    const Slic3r::Print *print = host_context == nullptr ? nullptr : host_context->print;
-    expolygon_collection_handle *result = editable_demand(print, island);
-    if (result == nullptr && run_ctx->report_error != nullptr)
-        run_ctx->report_error(host_context, edit_error);
-    return result;
-}
 
 expolygon_collection_handle *support_demand_get_island_mutable_v2(const plugin_call_context *call,
                                                                   const layer_island_handle *island)

@@ -763,7 +763,7 @@ SLIC3R_HOST_API const expolygon_collection_handle *layer_island_get_infill_no_ov
 /*
 Borrow the areas of this island that ask for support. STEP_SUPPORT_DEMAND
 writes them (it runs right after STEP_POST_SLICING); plugins up to STEP_SUPPORT
-may refine them with support_demand_get_island_mutable() (bridge removal in
+may refine them with support_demand_get_island_mutable_v2() (bridge removal in
 STEP_POST_PERIMETER, bridged infill removal in STEP_POST_INFILL); support
 generation reads them. Any step may read them;
 before STEP_SUPPORT_DEMAND the collection is empty. A valid island
