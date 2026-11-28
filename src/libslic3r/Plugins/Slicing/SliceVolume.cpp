@@ -674,16 +674,11 @@ int32_t SliceVolume::priority_impl() const noexcept
     return 0;
 }
 
-const char *SliceVolume::progress_message_format_impl() const noexcept
-{
-    return "Slicing volumes: %u / %u layers";
-}
-
 std::unique_ptr<PluginCallProgress> SliceVolume::pipeline_setup(PluginCall call, pipeline_slicing_payload &payload) const
 {
     call.throw_if_cancelled();
     auto progress = std::make_unique<PluginCallProgress>(call, payload.count);
-    progress->set_phase_format(PluginCallProgress::DefaultPhase, progress_message_format_impl());
+    progress->set_phase_format(PluginCallProgress::DefaultPhase, "Slicing volumes: %u / %u layers");
     for (uint32_t idx = 0; idx < payload.count; ++idx)
         progress->add_max(Object(payload.objects[idx].object).layer_count());
     return progress;

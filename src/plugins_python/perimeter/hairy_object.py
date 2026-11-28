@@ -325,7 +325,8 @@ class HairyObjectPlugin(PluginPipeline[PostPerimeterBatch, Session]):
         )
         self.api = api
 
-    def initialize(self, storage_address: int) -> None:
+    def initialize(self) -> None:
+        """Register the facet marker and settings."""
         self.api.register_generic_facets_annotation(
             key=PAINT_KEY,
             label="Hairy",

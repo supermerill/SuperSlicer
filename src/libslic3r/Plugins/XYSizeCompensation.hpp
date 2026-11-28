@@ -49,7 +49,7 @@ private:
     // Copy the five owned setting keys, or return their count when keys is null.
     int32_t defined_config_keys(const char **keys) const noexcept override;
     // Register regional options once before slicing begins.
-    void inilialize_impl(storage_handle *storage) const override;
+    void initialize_impl() const override;
     // Start a session with no state shared by the object workers.
     std::unique_ptr<EmptySession> pipeline_setup(PluginCall, pipeline_post_slicing_payload &) const override;
     // Compute and publish each object's compensated layers in a joined worker.

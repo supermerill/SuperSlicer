@@ -191,7 +191,7 @@ private:
     // All the settings are defined by the host (FFFPrintConfig).
     int32_t defined_config_keys(const char **) const noexcept override { return 0; }
     // Host-owned definitions require no additional initialization.
-    void inilialize_impl(storage_handle *) const override {}
+    void initialize_impl() const override {}
     // Measure the read-only plan when any active tool has a positive threshold.
     // Cancellation and timing-model errors propagate.
     std::unique_ptr<SlowdownSession> prepare(PluginCall run, const LayerEditBatch &batch) const override;

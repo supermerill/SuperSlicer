@@ -136,7 +136,7 @@ const char *const k_defined_config_keys[] = {
 
 // Register the option definitions owned by this plugin, then the activation
 // rules that decide when they stay editable. Both run once from
-// inilialize_impl().
+// initialize_impl().
 void initialize_default_skirt_generator_settings(orchestrator_handle *orchestrator);
 // Keep the shared-skirt switch editable only in zero-step By object mode; the
 // borrowed host copies the rule, and registration failures follow the host API.
@@ -1028,7 +1028,7 @@ void initialize_default_skirt_generator_settings(orchestrator_handle *orchestrat
     Option definitions owned by this module. Each entry fixes the option type,
     override scope, default and GUI metadata; defined keys are published in the
     print presets, so profiles read and write them by name like any built-in
-    setting. Called once from inilialize_impl().
+    setting. Called once from initialize_impl().
     */
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "complete_objects_one_skirt";
@@ -1098,7 +1098,7 @@ private:
         return int32_t(std::size(k_defined_config_keys));
     }
 
-    void inilialize_impl(storage_handle *) const override
+    void initialize_impl() const override
     {
         initialize_default_skirt_generator_settings(m_orchestrator);
         add_default_skirt_generator_gui_rules(m_orchestrator);

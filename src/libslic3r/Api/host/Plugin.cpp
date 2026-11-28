@@ -52,23 +52,21 @@ optional fields beyond the supplied size.
 
 Read identity and group membership with get_id() and get_exclusive_group().
 get_priority() controls execution ordering; get_exclusive_group_priority()
-ranks alternatives for the same job. After registration, initialize() returns
-a diagnostic id; setup(), setup_run() and run() prepare and execute jobs.
-On activation, validate_execution_interface() checks the applicable table.
-validate_pipeline_interface() checks the table returned for
-SLIC3R_PIPELINE_INTERFACE_ID and retains a borrowed pointer only for steps with
-a pipeline runner. Perimeter modules must provide their own hook table even when
-they supply legacy callbacks. Infill recipe modifiers publish a table with a
-single operation that edits a borrowed surface recipe. The host retains the
-table, not the recipe. Infill patterns publish a table for Print-local
-preparation, surface generation and release. The service owns the lifetime of
-the state returned by preparation.
+ranks alternatives for the same job. After registration, initialize()
+registers settings and returns a diagnostic id on failure.
+On activation, validate_execution_interface() checks the typed table that
+the application's step or service uses. Perimeter modules publish their
+own hook table rather than a pipeline table.
+Metadata-only steps may register settings and participate in selection,
+but no runner calls them. This includes STEP_NONE and extension steps,
+not reserved stages of the built-in pipeline.
+Infill recipe modifiers publish a table with a single operation that edits a
+borrowed surface recipe. The host retains the table, not the recipe.
+Infill patterns publish a table for Print-local preparation, surface generation
+and release. The service owns the lifetime of the state returned by preparation.
 All calls still borrow plugin-owned context and code, which must remain alive.
- The borrowed host context links a callback to one execution's progress and stop state.
- Calls to host services can use their explicit parent to observe the same stop state.
-
-Operation notes:
-- initialize / setup / setup_run / run
+The typed runner supplies a temporary call for progress, cancellation and
+allocations. A service with an explicit parent can observe its stop state.
 
 Representative direct calls (branches are not a timeline):
 
@@ -94,13 +92,8 @@ Representative direct calls (branches are not a timeline):
     Plugin::modify_infill_recipe()
         `-- table.modify() [count the call, then lend the recipe to its provider]
 
-    Plugin::setup()
-        |-- note_plugin_setup()
-        `-- m_c_api.vt->setup()
-
-    Plugin::run()
-        |-- m_run_count.value.fetch_add()
-        `-- m_c_api.vt->run()
+    Plugin::initialize()
+        `-- m_c_api.vt->initialize() [register settings without execution storage]
 */
 
 namespace Slic3r {
@@ -119,6 +112,8 @@ static_assert(sizeof(raw_plugin_descriptor) ==
 // Check the borrowed table's sizes, version and required functions without calling the plugin.
 // An incompatible table throws without changing plugin state.
 void validate_plugin_instance(const plugin_instance &c_api);
+// Identify values that cannot admit providers, even for metadata only.
+bool reserved_provider_step(slicing_step_t step) noexcept;
 // Copy typed settings from a size-checked descriptor into host-owned strings, skipping NULL keys.
 // Untyped keys and allocation failures throw before registration.
 void read_plugin_used_config_keys(const raw_plugin_descriptor &data, std::vector<Plugin::UsedConfigKey> &out);
@@ -142,6 +137,24 @@ void validate_plugin_instance(const plugin_instance &c_api)
         throw std::runtime_error("Plugin vtable has an incomplete required prefix.");
     if (c_api.vt->get_plugin_data == nullptr || c_api.vt->initialize == nullptr)
         throw std::runtime_error("Plugin vtable has missing callbacks.");
+}
+
+bool reserved_provider_step(slicing_step_t step) noexcept
+{
+    switch (step) {
+    case STEP_ANY:
+    case STEP_ALERT_SUPPORTS_NEEDED:
+    case STEP_CHECK_CONFLICT:
+    case STEP_PRE_INFILL:
+    case STEP_INFILL_GROUP:
+    case STEP_SUPPORT_SPOT:
+    case STEP_LAYER_STICHING:
+    case STEP_EXTRUSION_SIMPLIFICATION:
+        return true;
+    default:
+        // 10500 was the exporter service; 0xffff is outside the extension range.
+        return step == 10500 || step > SLICING_STEP_CUSTOM_END;
+    }
 }
 
 void read_plugin_used_config_keys(const raw_plugin_descriptor &data, std::vector<Plugin::UsedConfigKey> &out)
@@ -205,15 +218,6 @@ Plugin::Plugin(plugin_instance c_api,
     validate_plugin_instance(c_api);
     std::memcpy(&m_validated_vtable, c_api.vt,
                 offsetof(plugin_vtable, get_interface) + sizeof(c_api.vt->get_interface));
-    // Copy the required prefix, then only complete optional pointer fields; a short table may end inside one.
-    if (c_api.vt->struct_size >= offsetof(plugin_vtable, setup) + sizeof(c_api.vt->setup))
-        m_validated_vtable.setup = c_api.vt->setup;
-    if (c_api.vt->struct_size >= offsetof(plugin_vtable, setup_run) + sizeof(c_api.vt->setup_run))
-        m_validated_vtable.setup_run = c_api.vt->setup_run;
-    if (c_api.vt->struct_size >= offsetof(plugin_vtable, run) + sizeof(c_api.vt->run))
-        m_validated_vtable.run = c_api.vt->run;
-    if (c_api.vt->struct_size >= offsetof(plugin_vtable, clear) + sizeof(c_api.vt->clear))
-        m_validated_vtable.clear = c_api.vt->clear;
     m_validated_vtable.struct_size = sizeof(plugin_vtable);
     m_c_api.vt = &m_validated_vtable;
 
@@ -243,24 +247,13 @@ Plugin::Plugin(plugin_instance c_api,
     // An explicit empty group opts out of the generated selector for a service.
     this->m_exclusive_group = data->exclusive_group != nullptr ? data->exclusive_group : this->m_id;
     this->m_step = data->step;
-    if (!has_legacy_lifecycle() &&
-        ((!Steps::step_uses_pipeline_runner(m_step) && m_step != PERIMETER_GENERATION_MODULE &&
-          m_step != SEAM_PLACER &&
-          m_step != BRIDGE_DETECTOR &&
-          m_step != GCODE_THUMBNAIL &&
-          m_step != STEP_EXPORT &&
-          m_step != GCODE_READER &&
-          m_step != GCODE_FIRMWARE &&
-          m_step != WIPE_TOWER_WIPE &&
-          m_step != INFILL_SURFACE_RECIPE_MODIFIER && m_step != INFILL_PATTERN) ||
-         m_validated_vtable.get_interface == nullptr))
+    const bool needs_interface = Steps::step_uses_pipeline_runner(m_step) ||
+        m_step == PERIMETER_GENERATION_MODULE || m_step == SEAM_PLACER || m_step == BRIDGE_DETECTOR ||
+        m_step == GCODE_THUMBNAIL || m_step == STEP_EXPORT || m_step == GCODE_READER ||
+        m_step == GCODE_FIRMWARE || m_step == WIPE_TOWER_WIPE ||
+        m_step == INFILL_SURFACE_RECIPE_MODIFIER || m_step == INFILL_PATTERN;
+    if (reserved_provider_step(m_step) || (needs_interface && m_validated_vtable.get_interface == nullptr))
         throw std::runtime_error("Plugin '" + m_id + "' has no supported execution path.");
-    // Service kinds have no checkpoint-owned execution lifetime to pair with a clear callback.
-    if (m_validated_vtable.clear != nullptr &&
-        Steps::execution_index(this->m_step) >= Steps::execution_order().size())
-        throw std::runtime_error(
-            "Plugin '" + this->m_id +
-            "' declares a clear callback without a supported pipeline cleanup boundary.");
     this->m_priority = data->priority;
     this->m_exclusive_group_priority = data->exclusive_group_priority;
     for (uint32_t i = 0; i < data->dependencies.size; ++i) {
@@ -314,10 +307,8 @@ const char *Plugin::validate_execution_interface() noexcept
         (!declares_payload("steps/slic3r_step_gcode.h", SLIC3R_PLUGIN_API_STEP_GCODE_MAJOR, 0) ||
          !declares_payload("slic3r_gcode_firmware.h", SLIC3R_PLUGIN_API_GCODE_FIRMWARE_MAJOR, 0)))
         return m_interface_error = "STEP_GCODE requires the v8 writer and firmware declarations";
-    if (m_step == STEP_PRE_INFILL || m_step == STEP_INFILL_GROUP || m_step == STEP_SUPPORT_SPOT ||
-        m_step == STEP_LAYER_STICHING || m_step == STEP_EXTRUSION_SIMPLIFICATION)
-        return m_interface_error = "This slicing step has no plugin execution interface";
-    return validate_pipeline_interface();
+    // STEP_NONE and extension steps retain metadata without an execution table.
+    return Steps::step_uses_pipeline_runner(m_step) ? validate_pipeline_interface() : nullptr;
 }
 
 const char *Plugin::validate_seam_placer_interface() noexcept
@@ -513,37 +504,10 @@ const char *Plugin::validate_pipeline_interface() noexcept
 {
     m_pipeline_interface = nullptr;
     m_interface_error = nullptr;
-    const bool requires_slice_pipeline =
-        m_step == STEP_LAYER_HEIGHT || m_step == STEP_SLICING || m_step == STEP_POST_SLICING;
-    if (requires_slice_pipeline && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for layer height, slicing and post-slicing";
-    const bool requires_support_pipeline =
-        m_step == STEP_SUPPORT_DEMAND || m_step == STEP_SUPPORT || m_step == STEP_SUPPORT_TOOLPATH;
-    if (requires_support_pipeline && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for support demand, support and support toolpaths";
-    const bool requires_perimeter_edit_pipeline = m_step == STEP_PRE_PERIMETER || m_step == STEP_POST_PERIMETER;
-    if (requires_perimeter_edit_pipeline && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for perimeter preparation and editing";
-    const bool requires_ordering_pipeline = m_step == STEP_ORDERING || m_step == STEP_SKIRT_BRIM;
-    if (requires_ordering_pipeline && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for ordering and first-layer adhesion";
-    const bool requires_gcode_pipeline = m_step == STEP_GCODE || m_step == STEP_WIPETOWER;
-    if (requires_gcode_pipeline && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for G-code writers and wipe tower managers";
-    if (m_step == STEP_SURFACE_GENERATION && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for STEP_SURFACE_GENERATION";
-    if (m_step == STEP_POST_INFILL && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for STEP_POST_INFILL";
-    if (m_step == STEP_FINALIZE_SLICING && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for STEP_FINALIZE_SLICING";
-    if (m_step == STEP_LAYER_EXTRUSION_EDIT && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for STEP_LAYER_EXTRUSION_EDIT";
-    if (m_step == STEP_EXTRUSION_EDIT && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for STEP_EXTRUSION_EDIT";
-    if (m_step == STEP_PERIMETER && m_validated_vtable.get_interface == nullptr)
-        return m_interface_error = "slic3r.pipeline is required for STEP_PERIMETER";
+    if (!Steps::step_uses_pipeline_runner(m_step))
+        return m_interface_error = "Step has no supported pipeline runner";
     if (m_validated_vtable.get_interface == nullptr)
-        return m_step == STEP_INFILL ? (m_interface_error = "slic3r.pipeline is required for STEP_INFILL") : nullptr;
+        return m_interface_error = "slic3r.pipeline is required";
     const raw_interface_header *header;
     try {
         header = m_validated_vtable.get_interface(m_c_api.ctx, SLIC3R_PIPELINE_INTERFACE_ID);
@@ -551,12 +515,7 @@ const char *Plugin::validate_pipeline_interface() noexcept
         return m_interface_error = "get_interface threw an exception";
     }
     if (header == nullptr)
-        return m_step != STEP_INFILL && m_step != STEP_LAYER_EXTRUSION_EDIT && m_step != STEP_EXTRUSION_EDIT &&
-               m_step != STEP_SURFACE_GENERATION && m_step != STEP_POST_INFILL &&
-               m_step != STEP_FINALIZE_SLICING && m_step != STEP_PERIMETER &&
-               !requires_slice_pipeline && !requires_support_pipeline && !requires_perimeter_edit_pipeline &&
-               !requires_ordering_pipeline && !requires_gcode_pipeline && has_legacy_lifecycle() ? nullptr :
-            (m_interface_error = "slic3r.pipeline is missing");
+        return m_interface_error = "slic3r.pipeline is missing";
     if (header->struct_size < sizeof(raw_interface_header))
         return m_interface_error = "slic3r.pipeline has an incomplete header";
     if (header->major != SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR ||
@@ -605,20 +564,16 @@ const char *Plugin::validate_pipeline_interface() noexcept
     if (table->setup == nullptr || table->run == nullptr || table->finalize == nullptr)
         return m_interface_error = "slic3r.pipeline has missing callbacks";
 
-    if (Steps::step_uses_pipeline_runner(m_step)) {
-        if (has_clear())
-            return m_interface_error = "slic3r.pipeline cannot use a legacy clear callback";
-        if (m_step == STEP_PERIMETER && !declares_payload("steps/slic3r_step_perimeter.h",
+    if (m_step == STEP_PERIMETER && !declares_payload("steps/slic3r_step_perimeter.h",
             SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR, SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR))
-            return m_interface_error = "STEP_PERIMETER pipeline requires steps/slic3r_step_perimeter.h 2.0";
-        if (m_step == STEP_LAYER_EXTRUSION_EDIT && !declares_payload("steps/slic3r_step_layer_extrusion_edit.h",
+        return m_interface_error = "STEP_PERIMETER pipeline requires steps/slic3r_step_perimeter.h 2.0";
+    if (m_step == STEP_LAYER_EXTRUSION_EDIT && !declares_payload("steps/slic3r_step_layer_extrusion_edit.h",
                 SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MAJOR, SLIC3R_PLUGIN_API_STEP_LAYER_EXTRUSION_EDIT_MINOR))
-            return m_interface_error = "STEP_LAYER_EXTRUSION_EDIT pipeline requires steps/slic3r_step_layer_extrusion_edit.h 2.0";
-        if (m_step == STEP_EXTRUSION_EDIT && !declares_payload("steps/slic3r_step_extrusion_edit.h",
+        return m_interface_error = "STEP_LAYER_EXTRUSION_EDIT pipeline requires steps/slic3r_step_layer_extrusion_edit.h 2.0";
+    if (m_step == STEP_EXTRUSION_EDIT && !declares_payload("steps/slic3r_step_extrusion_edit.h",
                 SLIC3R_PLUGIN_API_STEP_EXTRUSION_EDIT_MAJOR, SLIC3R_PLUGIN_API_STEP_EXTRUSION_EDIT_MINOR))
-            return m_interface_error = "STEP_EXTRUSION_EDIT pipeline requires steps/slic3r_step_extrusion_edit.h 2.0";
-        m_pipeline_interface = table;
-    }
+        return m_interface_error = "STEP_EXTRUSION_EDIT pipeline requires steps/slic3r_step_extrusion_edit.h 2.0";
+    m_pipeline_interface = table;
     return nullptr;
 }
 
@@ -726,42 +681,6 @@ int32_t Plugin::modify_infill_recipe(const plugin_call_context *call,
     }
     m_run_count.value.fetch_add(1, std::memory_order_relaxed);
     return table->modify(table->header.ctx, call, &recipe);
-}
-
-void Plugin::setup(const plugin_run_context &context, uint32_t run_count) const
-{
-    if (!has_legacy_lifecycle())
-        throw std::runtime_error("Plugin '" + m_id + "' does not support the legacy lifecycle.");
-    // Track before calling setup so partially created caches also receive checkpoint cleanup.
-    note_plugin_setup(context.host_context, *this, context.step);
-    m_c_api.vt->setup(m_c_api.ctx, &context, run_count);
-}
-
-void Plugin::setup_run(const plugin_run_context &context) const
-{
-    if (!has_legacy_lifecycle())
-        throw std::runtime_error("Plugin '" + m_id + "' does not support the legacy lifecycle.");
-    m_c_api.vt->setup_run(m_c_api.ctx, &context);
-}
-
-void Plugin::run(const plugin_run_context &context) const
-{
-    if (!has_legacy_lifecycle())
-        throw std::runtime_error("Plugin '" + m_id + "' does not support the legacy lifecycle.");
-    m_run_count.value.fetch_add(1, std::memory_order_relaxed);
-    m_c_api.vt->run(m_c_api.ctx, &context);
-}
-
-void note_plugin_setup(plugin_host_context *host_context,
-                       const Plugin &plugin,
-                       slicing_step_t step)
-{
-    if (host_context == nullptr || host_context->orchestrator == nullptr ||
-        host_context->print == nullptr || !plugin.has_clear())
-        return;
-    // Only the participation record changes; the registered plugin descriptor remains unchanged.
-    host_context->orchestrator->track_plugin_setup(
-        const_cast<Plugin &>(plugin), *host_context->print, step);
 }
 
 } // namespace Slic3r

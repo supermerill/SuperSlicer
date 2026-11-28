@@ -48,7 +48,7 @@ private:
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
-    void inilialize_impl(storage_handle *storage) const override;
+    void initialize_impl() const override;
     // Allocate an empty session for this plan.
     std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_edition &) const override;
     // Rebuild cleaning events in the borrowed plan; propagate cancellation and insertion failures.

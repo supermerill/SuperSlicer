@@ -15,6 +15,7 @@
 #include "plugin_test_helpers.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Plugins/GuiRulesCore.hpp"
 #include "libslic3r/Config/FFFPrintConfig.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
@@ -458,10 +459,19 @@ void randomize(DynamicPrintConfig &config, std::mt19937 &rng)
 
 } // namespace
 
+// The core provider installs rules without publishing a slicing lifecycle.
 TEST_CASE("FFF print GUI rules match independent activation logic", "[plugins][gui-rules][fff-print]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &orchestrator = Orchestrator::instance();
+    const Plugin *rule_provider = orchestrator.get_plugin(core_gui_rules_owner);
+    REQUIRE(rule_provider != nullptr);
+    REQUIRE(orchestrator.is_plugin_active(rule_provider));
+    CHECK(rule_provider->get_step() == STEP_NONE);
+
+    CHECK(rule_provider->pipeline_interface() == nullptr);
+    const orchestrator_plugin_handle *handle = orchestrator_find_plugin(orchestrator.handle(), core_gui_rules_owner);
+    REQUIRE(handle != nullptr);
 
     bool has_fff_rules = false;
     for (const Orchestrator::PluginGuiRule &rule : orchestrator.gui_rules().rules())

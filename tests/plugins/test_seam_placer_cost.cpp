@@ -113,19 +113,20 @@ struct ProgressProbe {
     std::vector<std::pair<std::string, double>> events;
 };
 
-int cancel_after_checks(plugin_host_context *host_context)
+// Increment the borrowed counter and stop at the configured poll.
+bool cancel_after_checks(CancellationProbe &probe);
+// Copy matching visibility phase reports into the borrowed observation.
+void capture_progress(ProgressProbe &probe, double progress, const char *message);
+
+bool cancel_after_checks(CancellationProbe &probe)
 {
-    CancellationProbe &probe = *reinterpret_cast<CancellationProbe *>(
-        host_context);
-    ++probe.checks;
-    return probe.checks >= probe.cancel_after ? 1 : 0;
+    return ++probe.checks >= probe.cancel_after;
 }
 
-void capture_progress(plugin_host_context *host_context,
+void capture_progress(ProgressProbe &probe,
                       const double progress,
                       const char *message)
 {
-    ProgressProbe &probe = *reinterpret_cast<ProgressProbe *>(host_context);
     if (message != nullptr &&
         (std::string(message).find("Building seam visibility cache") == 0 ||
          std::string(message).find("Calculating seam visibility") == 0))
@@ -1611,7 +1612,7 @@ TEST_CASE("Cost seam visibility reports separate cache and perimeter progress",
     ProgressProbe progress;
     slic3r_api::SeamInitialization run_context;
     run_context.phase_progress = [&](double value, const char *message) {
-        capture_progress(reinterpret_cast<plugin_host_context *>(&progress), value, message);
+        capture_progress(progress, value, message);
     };
 
     const ExtrusionEntity loop = rectangle_loop(-10, -10, 10, 10, true);
@@ -1631,7 +1632,7 @@ TEST_CASE("Cost seam visibility caches models and bounds each progress phase",
     ProgressProbe progress;
     slic3r_api::SeamInitialization context;
     context.phase_progress = [&](double value, const char *message) {
-        capture_progress(reinterpret_cast<plugin_host_context *>(&progress), value, message);
+        capture_progress(progress, value, message);
     };
     CostFixture fixture({{"seam_visibility", "1"}});
     const ExtrusionEntity loop = rectangle_loop(-10, -10, 10, 10, true);
@@ -1732,7 +1733,7 @@ TEST_CASE("Cost seam visibility phases reach production STL export",
         Test::init_print({mesh}, print, model, config);
         print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
             if ((status.flags & PrintBase::SlicingStatus::SECONDARY_STATE) != 0)
-                capture_progress(reinterpret_cast<plugin_host_context *>(&progress),
+                capture_progress(progress,
                     double(status.percent) / 100.0, status.main_text.c_str());
         });
         const uint64_t builds_before = Slic3r::SeamCostModel::visibility_model_build_count();
@@ -1978,7 +1979,7 @@ TEST_CASE("Cost seam cancellation never publishes a partial session",
         PluginStorage storage;
         CancellationProbe probe{0, 1};
         slic3r_api::SeamInitialization run_context;
-        run_context.cancellation = [&] { return cancel_after_checks(reinterpret_cast<plugin_host_context *>(&probe)) != 0; };
+        run_context.cancellation = [&] { return cancel_after_checks(probe); };
         slic3r_api::SeamPlacer instance;
 
         CHECK_THROWS_AS(
@@ -2010,7 +2011,7 @@ TEST_CASE("Cost seam cancellation never publishes a partial session",
         CancellationProbe baseline_probe;
         slic3r_api::SeamInitialization baseline_context;
         baseline_context.cancellation = [&] {
-            return cancel_after_checks(reinterpret_cast<plugin_host_context *>(&baseline_probe)) != 0;
+            return cancel_after_checks(baseline_probe);
         };
         const slic3r_api::SeamPlacer baseline_placer =
             Test::Plugins::initialize_seam_test_session(
@@ -2037,7 +2038,7 @@ TEST_CASE("Cost seam cancellation never publishes a partial session",
         CancellationProbe visible_probe{0, baseline_probe.checks + 1};
         slic3r_api::SeamInitialization visible_context;
         visible_context.cancellation = [&] {
-            return cancel_after_checks(reinterpret_cast<plugin_host_context *>(&visible_probe)) != 0;
+            return cancel_after_checks(visible_probe);
         };
         slic3r_api::SeamPlacer visible_instance;
 

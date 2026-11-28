@@ -153,7 +153,7 @@ TEST_CASE("Support demand dispatches pipeline providers in order", "[plugins][su
         }
     });
     Orchestrator::RunContext run;
-    Orchestrator::RunScope scope = host.enter_run(run, &print);
+    Orchestrator::RunRegistration scope = host.register_run(print, run);
     print.set_running_step(STEP_SUPPORT_DEMAND);
     print.pipeline_progress().initialize({{STEP_SUPPORT_DEMAND, {"support.demand.overhangs", "support.demand.painting",
         "support.demand.modifiers", "support.demand.buildplate_only", writer_id, reader_id}}});

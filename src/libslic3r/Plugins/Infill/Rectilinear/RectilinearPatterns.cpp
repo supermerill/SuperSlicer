@@ -171,7 +171,7 @@ private:
     slicing_step_t step_impl() const noexcept override { return INFILL_PATTERN; }
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return m_definition.priority; }
-    void inilialize_impl(storage_handle *) const override
+    void initialize_impl() const override
     {
         for (const char *const *key = m_definition.list_keys; *key != nullptr; ++key) {
             key_value_string_pair_t entry = { m_definition.id, m_definition.name };

@@ -15,8 +15,7 @@ Representative direct calls (branches are not a timeline):
     TEST_CASE
         |-- Test::Plugins::ensure_plugin_test_runtime_initialized()
         |-- configure_print()
-        |-- host.prepare_plugin_host_context()
-        |-- host.prepare_plugin_run_context()
+        |-- PluginStorage [own the destination roots for the typed service]
         |-- run_service()
         `-- check_leaf()
 */
@@ -591,11 +590,9 @@ TEST_CASE("Tool-change wipe fills rounded-flow bands with scaled four-line speed
     const double requested = 500.;
     const TowerLayout layout = layout_tower(20., 1.5, false, 0., {{0.2, 0.2, 0.3, {{0, requested, 0.6, 0.4}}}});
     const LayoutBand &reserved = layout.layers[0].bands[0];
-    Orchestrator &host = Orchestrator::instance();
-    Plugin *plugin = host.get_plugin(plugin_id);
-    plugin_host_context context = host.prepare_plugin_host_context(WIPE_TOWER_WIPE, plugin, &print);
-    plugin_run_context run = host.prepare_plugin_run_context(WIPE_TOWER_WIPE, plugin, &context);
-    slic3r_api::StoredExtrusionEntity root(run.plugin_storage);
+    PluginStorage storage;
+    storage_handle *const roots = reinterpret_cast<storage_handle *>(&storage);
+    slic3r_api::StoredExtrusionEntity root(roots);
     const c_wipe_tower_request request{1, {0, 0, 1, 0}, {}, 1, 0, requested};
     c_wipe_tower_band band = {};
     band.min = {0., reserved.y0};
@@ -686,12 +683,10 @@ TEST_CASE("Tool-change purge speed follows the filament percentage and its fallb
         const double requested = 100.;
         const TowerLayout layout = layout_tower(20., 1., false, 0., {{0.2, 0.2, 0.3, {{0, requested, 0.6, 0.4}}}});
         const LayoutBand &reserved = layout.layers[0].bands[0];
-        Orchestrator &host = Orchestrator::instance();
-        Plugin *plugin = host.get_plugin(plugin_id);
-        plugin_host_context context = host.prepare_plugin_host_context(WIPE_TOWER_WIPE, plugin, &print);
-        plugin_run_context run = host.prepare_plugin_run_context(WIPE_TOWER_WIPE, plugin, &context);
-        slic3r_api::StoredExtrusionEntity outgoing_root(run.plugin_storage);
-        slic3r_api::StoredExtrusionEntity incoming_root(run.plugin_storage);
+        PluginStorage storage;
+        storage_handle *const roots = reinterpret_cast<storage_handle *>(&storage);
+        slic3r_api::StoredExtrusionEntity outgoing_root(roots);
+        slic3r_api::StoredExtrusionEntity incoming_root(roots);
         const c_wipe_tower_request request{1, {0, 0, 1, 0}, {0, 0, 0, 0}, 1, 1, requested};
         c_wipe_tower_band band = {};
         band.min = {0., reserved.y0};
@@ -1157,12 +1152,10 @@ TEST_CASE("Two-part tool change rams, unloads and loads in its band", "[plugins]
     const double requested = purge + ramming;
     const TowerLayout layout = layout_tower(20., 1., false, 0., {{0.2, 0.2, 0.3, {{0, requested, 0.6, 0.4}}}});
     const LayoutBand &reserved = layout.layers[0].bands[0];
-    Orchestrator &host = Orchestrator::instance();
-    Plugin *plugin = host.get_plugin(plugin_id);
-    plugin_host_context context = host.prepare_plugin_host_context(WIPE_TOWER_WIPE, plugin, &print);
-    plugin_run_context run = host.prepare_plugin_run_context(WIPE_TOWER_WIPE, plugin, &context);
-    slic3r_api::StoredExtrusionEntity outgoing_root(run.plugin_storage);
-    slic3r_api::StoredExtrusionEntity incoming_root(run.plugin_storage);
+    PluginStorage storage;
+    storage_handle *const roots = reinterpret_cast<storage_handle *>(&storage);
+    slic3r_api::StoredExtrusionEntity outgoing_root(roots);
+    slic3r_api::StoredExtrusionEntity incoming_root(roots);
     const c_wipe_tower_request request{1, {0, 0, 1, 0}, {0, 0, 0, 0}, 1, 1, requested};
     c_wipe_tower_band band = {};
     band.min = {0., reserved.y0};
@@ -1245,12 +1238,10 @@ TEST_CASE("Tool change roots request pressure advance", "[plugins][wipe-tower][t
     const double requested = purge + ramming;
     const TowerLayout layout = layout_tower(20., 1., false, 0., {{0.2, 0.2, 0.3, {{0, requested, 0.6, 0.4}}}});
     const LayoutBand &reserved = layout.layers[0].bands[0];
-    Orchestrator &host = Orchestrator::instance();
-    Plugin *plugin = host.get_plugin(plugin_id);
-    plugin_host_context context = host.prepare_plugin_host_context(WIPE_TOWER_WIPE, plugin, &print);
-    plugin_run_context run = host.prepare_plugin_run_context(WIPE_TOWER_WIPE, plugin, &context);
-    slic3r_api::StoredExtrusionEntity outgoing_root(run.plugin_storage);
-    slic3r_api::StoredExtrusionEntity incoming_root(run.plugin_storage);
+    PluginStorage storage;
+    storage_handle *const roots = reinterpret_cast<storage_handle *>(&storage);
+    slic3r_api::StoredExtrusionEntity outgoing_root(roots);
+    slic3r_api::StoredExtrusionEntity incoming_root(roots);
     const c_wipe_tower_request request{1, {0, 0, 1, 0}, {0, 0, 0, 0}, 1, 1, requested};
     c_wipe_tower_band band = {};
     band.min = {0., reserved.y0};
@@ -1354,12 +1345,10 @@ TEST_CASE("SEMM unload and load travel along the band work line", "[plugins][wip
     const double requested = 100.;
     const TowerLayout layout = layout_tower(20., 1., false, 0., {{0.2, 0.2, 0.3, {{0, requested, 0.6, 0.4}}}});
     const LayoutBand &reserved = layout.layers[0].bands[0];
-    Orchestrator &host = Orchestrator::instance();
-    Plugin *plugin = host.get_plugin(plugin_id);
-    plugin_host_context context = host.prepare_plugin_host_context(WIPE_TOWER_WIPE, plugin, &print);
-    plugin_run_context run = host.prepare_plugin_run_context(WIPE_TOWER_WIPE, plugin, &context);
-    slic3r_api::StoredExtrusionEntity outgoing_root(run.plugin_storage);
-    slic3r_api::StoredExtrusionEntity incoming_root(run.plugin_storage);
+    PluginStorage storage;
+    storage_handle *const roots = reinterpret_cast<storage_handle *>(&storage);
+    slic3r_api::StoredExtrusionEntity outgoing_root(roots);
+    slic3r_api::StoredExtrusionEntity incoming_root(roots);
     const c_wipe_tower_request request{1, {0, 0, 1, 0}, {0, 0, 0, 0}, 1, 1, requested};
     c_wipe_tower_band band = {};
     band.min = {0., reserved.y0};

@@ -236,7 +236,7 @@ private:
         return 1;
     }
     // Register only the flow switch; the host generates the model selector.
-    void inilialize_impl(storage_handle *) const override;
+    void initialize_impl() const override;
     // Start a session without object state.
     std::unique_ptr<EmptySession> pipeline_setup(PluginCall, pipeline_finalize_slicing_payload &) const override;
     // Run each object's finalizer on a joined worker.
@@ -663,7 +663,7 @@ int32_t Finalizer::used_config_keys(raw_used_config_key *keys) const noexcept
     if (keys!=nullptr) std::copy(std::begin(values),std::end(values),keys);
     return int32_t(std::size(values));
 }
-void Finalizer::inilialize_impl(storage_handle *) const
+void Finalizer::initialize_impl() const
 {
     raw_config_option_def def=raw_config_option_def_init();
     def.opt_key="bridge_volume_compensation_enabled";def.type=RAW_CO_BOOL;

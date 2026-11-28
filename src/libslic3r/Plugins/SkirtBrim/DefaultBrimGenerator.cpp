@@ -314,7 +314,7 @@ void initialize_default_brim_settings(orchestrator_handle *orchestrator)
     Option definitions owned by this module. Each entry fixes the option type,
     override scope, default and GUI metadata; defined keys are published in the
     print presets, so profiles read and write them by name like any built-in
-    setting. Called once from inilialize_impl().
+    setting. Called once from initialize_impl().
     */
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "brim_inside_holes";
@@ -906,7 +906,7 @@ private:
         return int32_t(std::size(k_defined_config_keys));
     }
 
-    void inilialize_impl(storage_handle *) const override
+    void initialize_impl() const override
     {
         initialize_default_brim_settings(m_orchestrator);
     }

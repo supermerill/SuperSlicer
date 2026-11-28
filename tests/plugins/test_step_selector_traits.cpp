@@ -27,8 +27,9 @@ StepSelectorTraits.hpp defines these declarations. A declaration for an entire s
 to named groups; a declaration for an exact group replaces every field.
 Description checks read the plugin manager without registering settings. Selection checks
 initialize the shared runtime and restore activation flags afterward. Test providers that do no work
-register after startup and remain inactive outside their selection checks. The ordering member publishes
-a typed table whose setup skips work, so it can be activated without modifying the plan.
+register after startup and remain inactive outside their selection checks. Probes
+on a step with a runner publish a table whose setup skips work, so selecting them
+never requires changing the Print.
 The generated-selector snapshot
 checks the serialized definitions and layout strings separately.
 
@@ -109,6 +110,22 @@ public:
     // Return the provider id supplied to the constructor.
     const char *id() const noexcept { return m_id; }
 private:
+    // Publish a pipeline only on a step with a runner. Its C callbacks keep
+    // no borrowed input, open no session and do not change the Print.
+    plugin_get_interface_fn get_interface_impl() const noexcept override
+    {
+        if (!Steps::step_uses_pipeline_runner(m_step))
+            return nullptr;
+        return [](void *, const char *id) -> const raw_interface_header * {
+            static const raw_pipeline_interface pipeline{
+                {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
+                 SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, nullptr},
+                [](void *, const plugin_call_context *, void *) -> void * { return nullptr; },
+                [](void *, const plugin_call_context *, void *, void *) -> int32_t { return 0; },
+                [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
+            return id != nullptr && std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ? &pipeline.header : nullptr;
+        };
+    }
     // Return the provider id supplied to the constructor.
     const char *id_impl() const noexcept override { return m_id; }
     // Return the step supplied to the constructor.
@@ -121,8 +138,6 @@ private:
     int32_t priority_impl() const noexcept override { return m_execution_priority; }
     // Return the immutable group preference without changing execution priority or provider state.
     int32_t exclusive_group_priority_impl() const noexcept override { return m_group_priority; }
-    // Do no work when this provider is run.
-    void run_impl(const plugin_run_context *) const override {}
     slicing_step_t m_step;
     const char *m_id;
     const char *m_group;
@@ -167,14 +182,12 @@ public:
 private:
     // Return the fixed id for this test provider.
     const char *id_impl() const noexcept override { return "slic3r.test.selector_traits.probe"; }
-    // Assign this provider to the post-infill step.
-    slicing_step_t step_impl() const noexcept override { return STEP_POST_INFILL; }
+    // Supply description text without claiming an executable step.
+    slicing_step_t step_impl() const noexcept override { return STEP_NONE; }
     // Report that this provider has no dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Give this provider execution priority zero.
     int32_t priority_impl() const noexcept override { return 0; }
-    // Do no work when this provider is run.
-    void run_impl(const plugin_run_context *) const override {}
 };
 
 void check_seam_selection(Orchestrator &host, const ConfigBase *config, const Plugin *expected)
@@ -679,6 +692,9 @@ TEST_CASE("Exclusive group alternatives require equal execution priorities",
     if (host.get_plugin(different.id()) == nullptr) REQUIRE(host.register_plugin(different.c_instance()));
     REQUIRE(host.set_plugin_active(different.id(), false));
     static SingletonSelectorProbe whole(handle, STEP_PERIMETER, "slic3r.test.execution_equality.whole", "distinct", 0, 42);
+    const std::vector<PluginApiRequirement> abi{{"steps/slic3r_step_perimeter.h",
+        {SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR, SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR}}};
+    const auto registration = host.plugin_registration_scope({}, false, &abi);
     CHECK_FALSE(host.register_plugin(whole.c_instance()));
     CHECK(host.get_plugin(whole.id()) == nullptr);
 }
@@ -1265,23 +1281,7 @@ TEST_CASE("Named groups on whole-step selectors read the stored choice within th
     for (SingletonSelectorProbe *probe : {&first, &second}) {
         if (host.get_plugin(probe->id()) == nullptr) {
             const auto registration = host.plugin_registration_scope({}, false, &abi);
-            plugin_instance instance = probe->c_instance();
-            plugin_vtable table = *instance.vt;
-            // These providers are selected but never run. Offer a valid table whose setup skips work.
-            table.get_interface = [](void *, const char *id) -> const raw_interface_header * {
-                static const raw_pipeline_interface pipeline{
-                    {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
-                     SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, nullptr},
-                    [](void *, const plugin_call_context *, void *) -> void * { return nullptr; },
-                    [](void *, const plugin_call_context *, void *, void *) -> int32_t { return 0; },
-                    [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
-                return id != nullptr && std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ? &pipeline.header : nullptr;
-            };
-            table.setup = nullptr;
-            table.setup_run = nullptr;
-            table.run = nullptr;
-            instance.vt = &table;
-            REQUIRE(host.register_plugin(instance));
+            REQUIRE(host.register_plugin(probe->c_instance()));
         }
         REQUIRE(host.set_plugin_active(probe->id(), false));
     }

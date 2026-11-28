@@ -50,7 +50,7 @@ private:
     int32_t exclusive_group_priority_impl() const noexcept override { return 0; }
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
-    void inilialize_impl(storage_handle *) const override;
+    void initialize_impl() const override;
     // Reserve one progress unit per island in this execution.
     std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_perimeter_payload &payload) const override;
     // Schedule the borrowed records and count islands whose generation succeeds.

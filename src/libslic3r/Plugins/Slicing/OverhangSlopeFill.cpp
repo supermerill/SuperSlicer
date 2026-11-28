@@ -44,7 +44,7 @@ why no "upper layers" look-ahead is needed here, unlike MaxOverhangThreshold.
 
 The normal call flow is:
 
-    OverhangSlopeFill::inilialize_impl()
+    OverhangSlopeFill::initialize_impl()
     `-- create plugin settings, UI line and GUI rule
 
     pipeline_run() -> fill_object() [one joined worker per object]
@@ -518,7 +518,7 @@ const char *OverhangSlopeFill::print_ui_fragment() noexcept
            "end_line\n";
 }
 
-void OverhangSlopeFill::inilialize_impl(storage_handle *) const
+void OverhangSlopeFill::initialize_impl() const
 {
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = k_slope_key;

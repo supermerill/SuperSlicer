@@ -193,7 +193,7 @@ private:
                 Print stopped_print;
                 Orchestrator &host = Orchestrator::instance();
                 Orchestrator::RunContext stopped_run;
-                const Orchestrator::RunScope scope = host.enter_run(stopped_run, &stopped_print);
+                const Orchestrator::RunRegistration scope = host.register_run(stopped_print, stopped_run);
                 PluginExecution stopped(host, *host.get_plugin(id_impl()), stopped_print, STEP_POST_INFILL, stopped_run);
                 stopped.request_stop();
                 saw_expected_state =
@@ -289,7 +289,7 @@ private:
             Print other;
             Orchestrator &host = Orchestrator::instance();
             Orchestrator::RunContext other_run;
-            const Orchestrator::RunScope unrelated = host.enter_run(other_run, &other);
+            const Orchestrator::RunRegistration unrelated = host.register_run(other, other_run);
             const Print *owner = reinterpret_cast<const Print *>(object.print);
             host.find_run_context(owner)->request_plugin_cancel();
             const int fill = object.set_island_fill_areas(island, nullptr);
@@ -325,7 +325,7 @@ void register_recording_plugins();
 // Borrow the function table without changing state.
 const plugin_vtable *recording_vtable();
 // Ignore borrowed initialization arguments and return success without state changes or failure.
-int32_t recording_initialize(void *, storage_handle *);
+int32_t recording_initialize(void *);
 // Borrow the metadata prepared for this probe without changing it.
 const raw_plugin_descriptor *recording_data(void *plugin_ctx);
 const raw_plugin_descriptor *recording_data(void *plugin_ctx)
@@ -333,7 +333,7 @@ const raw_plugin_descriptor *recording_data(void *plugin_ctx)
     return &static_cast<RecordingPluginState *>(plugin_ctx)->descriptor;
 }
 
-int32_t recording_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
+int32_t recording_initialize(void *) { return PLUGIN_ERROR_OK; }
 
 // Record the original borrowed handles and object position within the selected batch.
 template<class Batch>
@@ -509,11 +509,7 @@ const plugin_vtable *recording_vtable()
             if (std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) != 0)
                 return nullptr;
             return &static_cast<RecordingPluginState *>(ctx)->pipeline.header;
-        },
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr
+        }
     };
     return &vt;
 }
@@ -1073,8 +1069,8 @@ TEST_CASE("Perimeter publication replaces whole buckets and preserves source sco
     const Plugin *publisher = orchestrator.get_plugin(scope_publisher_id);
     REQUIRE(simple != nullptr);
     REQUIRE(publisher != nullptr);
-    CHECK_FALSE(simple->has_legacy_lifecycle());
-    CHECK_FALSE(publisher->has_legacy_lifecycle());
+
+
     const uint64_t publisher_before = publisher->get_run_count();
     const uint64_t simple_before = simple->get_run_count();
     size_t islands = 0;
@@ -1263,8 +1259,8 @@ TEST_CASE("Built-in post-perimeter providers report their completed work", "[plu
     Plugin *plugin = host.get_plugin(ids[provider_index]);
     REQUIRE(plugin != nullptr);
     CHECK(plugin->get_step() == STEP_POST_PERIMETER);
-    CHECK_FALSE(plugin->has_legacy_lifecycle());
-    CHECK_FALSE(plugin->has_clear());
+
+
     REQUIRE(plugin->validate_pipeline_interface() == nullptr);
     const raw_pipeline_interface *table = plugin->pipeline_interface();
     REQUIRE(table != nullptr);
@@ -1357,8 +1353,8 @@ TEST_CASE("The native Wave package registers its post-perimeter pipeline table",
     REQUIRE_FALSE(plugin->get_package_root().empty());
     REQUIRE(host.is_plugin_active(plugin));
     CHECK(plugin->get_step() == STEP_POST_PERIMETER);
-    CHECK_FALSE(plugin->has_legacy_lifecycle());
-    CHECK_FALSE(plugin->has_clear());
+
+
     const raw_pipeline_interface *table = plugin->pipeline_interface();
     REQUIRE(table != nullptr);
     CHECK(table->setup != nullptr);
@@ -1439,8 +1435,8 @@ TEST_CASE("Post-slicing completes pipeline editors before attaching regions", "[
         REQUIRE(plugin != nullptr);
         CAPTURE(id);
         CHECK(plugin->get_step() == STEP_POST_SLICING);
-        CHECK_FALSE(plugin->has_legacy_lifecycle());
-        CHECK_FALSE(plugin->has_clear());
+
+
         REQUIRE(plugin->validate_pipeline_interface() == nullptr);
         const raw_pipeline_interface *table = plugin->pipeline_interface();
         REQUIRE(table != nullptr);
@@ -1529,7 +1525,7 @@ TEST_CASE("Post-slicing keeps the host failure after pipeline finalization", "[p
     host.consume_plugin_messages();
     SECTION("a valid layer with no registered execution is refused")
     {
-        const Orchestrator::RunScope unrelated = host.enter_run(other_run, &other);
+        const Orchestrator::RunRegistration unrelated = host.register_run(other, other_run);
         probe.callbacks.layer_assign_islands_by_moving_contents(probe.layer,
             reinterpret_cast<expolygon_collection_handle *>(&source));
         const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
@@ -1540,7 +1536,7 @@ TEST_CASE("Post-slicing keeps the host failure after pipeline finalization", "[p
     }
     SECTION("the host failure is first even if run returns failure and finalize tries to report")
     {
-        const Orchestrator::RunScope owner = host.enter_run(run, &prepared.print);
+        const Orchestrator::RunRegistration owner = host.register_run(prepared.print, run);
         probe.other = &other;
         probe.other_run = &other_run;
         const raw_pipeline_interface table{
@@ -1552,8 +1548,8 @@ TEST_CASE("Post-slicing keeps the host failure after pipeline finalization", "[p
                 const slic3r_api::PluginCall call(context);
                 try {
                     call.parallel_for(0, 1, [&](slic3r_api::PluginCall worker, uint32_t, storage_handle *) {
-                        const Orchestrator::RunScope unrelated =
-                            Orchestrator::instance().enter_run(*result.other_run, result.other);
+                        const Orchestrator::RunRegistration unrelated =
+                            Orchestrator::instance().register_run(*result.other, *result.other_run);
                         result.callbacks.layer_recompute_slices_and_islands_from_layer_region(result.layer);
                         result.worker_stopped = worker.cancelled();
                         result.callbacks.layer_assign_islands_by_moving_contents(result.layer,
@@ -1800,8 +1796,8 @@ TEST_CASE("Built-in post-infill providers use the pipeline lifecycle", "[plugins
         REQUIRE(plugin != nullptr);
         REQUIRE(plugin->validate_pipeline_interface() == nullptr);
         CHECK(plugin->get_step() == STEP_POST_INFILL);
-        CHECK_FALSE(plugin->has_legacy_lifecycle());
-        CHECK_FALSE(plugin->has_clear());
+
+
         const raw_pipeline_interface *table = plugin->pipeline_interface();
         REQUIRE(table != nullptr);
         CHECK(table->setup != nullptr);

@@ -312,7 +312,6 @@ void run_step(Orchestrator &orchestrator, Print &print)
     clear(print);
     // Lives for the whole step; only built when a family calls a pattern callback.
     LazyPatternService patterns(orchestrator, print);
-    std::atomic_bool first_error{false};
     // Borrow the Print, its indexed object and the step-owned pattern service.
     const auto make_record = [&print, &patterns](const size_t object_idx) {
         run_ctx_generate_support context = {};
@@ -330,7 +329,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
             records.push_back(make_record(idx));
         pipeline_generate_support_payload payload{uint32_t(records.size()), records.data()};
         Steps::Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT, *plugin, *plugin->pipeline_interface(),
-                                           &payload, {}, &first_error);
+                                           &payload);
     }
     patterns.finish();
     print.throw_if_canceled();

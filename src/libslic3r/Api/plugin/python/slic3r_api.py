@@ -11,14 +11,8 @@ code and resources. Import PluginBase from this shared runtime module, construct
 your objects and return one object, a list/tuple or None. For example:
     return PluginBase("example.noop", STEP_NONE)
 
-PluginBase stores identity, dependencies (other required plugin ids) and methods.
-Override initialize(), setup(), setup_run() and run() as needed. The application
-initializes enabled objects, prepares an execution with setup(), prepares each
-individual call with setup_run(), waits for all preparations, then invokes run().
-Individual preparations and runs may be parallel. run_context(address) reads
-borrowed application data for that call only. PluginProgress estimates work.
-Initialization exceptions become returned diagnostic ids through the loader;
-store_error_message() stores explanations for other status-returning callbacks.
+PluginBase stores identity and settings declarations. Override initialize()
+to register settings. Derive from PluginPipeline or a typed service for work.
 
 An exclusive group holds alternatives for the same processing stage. Its selector
 is a setting naming one member. Construct PluginBase with exclusive_group and
@@ -229,48 +223,12 @@ def unscaled(value: float) -> float:
     return float(value) * SCALING_FACTOR
 
 
-@abi_requires_headers("slic3r_plugin_run_context.h")
-def run_context(run_ctx_address: int) -> Optional[PluginRunContext]:
-    if not run_ctx_address:
-        return None
-    return ctypes.cast(ctypes.c_void_p(run_ctx_address), ctypes.POINTER(PluginRunContext)).contents
-
-
-@abi_requires_headers("slic3r_plugin_run_context.h")
-def is_cancelled(run_ctx_address: int) -> bool:
-    ctx = run_context(run_ctx_address)
-    if ctx is None or not ctx.is_cancelled:
-        return False
-    fn = PLUGIN_IS_CANCELLED(ctx.is_cancelled)
-    return bool(fn(ctx.host_context))
-
-
-@abi_requires_headers("slic3r_plugin_run_context.h")
-def report_warning(run_ctx_address: int, message: str) -> None:
-    ctx = run_context(run_ctx_address)
-    if ctx is not None and ctx.report_warning:
-        PLUGIN_REPORT(ctx.report_warning)(ctx.host_context, _as_bytes(message))
-
-
-@abi_requires_headers("slic3r_plugin_run_context.h")
-def report_error(run_ctx_address: int, message: str) -> None:
-    ctx = run_context(run_ctx_address)
-    if ctx is not None and ctx.report_error:
-        PLUGIN_REPORT(ctx.report_error)(ctx.host_context, _as_bytes(message))
-
-
-@abi_requires_headers("slic3r_plugin_run_context.h")
-def report_progress(run_ctx_address: int, progress: float, message: Optional[str] = None) -> None:
-    ctx = run_context(run_ctx_address)
-    if ctx is not None and ctx.report_progress:
-        PLUGIN_REPORT_PROGRESS(ctx.report_progress)(ctx.host_context, progress, _as_bytes(message))
-
 
 @abi_requires_headers("slic3r_orchestrator.h")
 def store_error_message(message: str) -> int:
     """Register one failure message and return its diagnostic id.
 
-    Use it from PluginBase.clear() (and future status-returning callbacks)
+    Use it from a status-returning callback
     before returning the id to the host. The registered text stays valid for
     the lifetime of the application. Returns PLUGIN_ERROR_GENERAL when no API
     is registered or the host cannot store the message.
@@ -316,28 +274,8 @@ class PluginBase:
     are alternatives for the same work, give them the same exclusive_group so
     the host can expose a selector and run only one of them. Addressable
     services that are selected explicitly by id may pass an empty string so all
-    their providers can remain active together. Override initialize/setup/
-    setup_run/run as needed.
-
-    Callback arguments are raw C pointer addresses represented as Python int:
-    - initialize(storage_address)
-    - setup(run_ctx_address, run_count)
-    - setup_run(run_ctx_address)
-    - run(run_ctx_address)
-    - clear(print_address, plugin_storage_address), when the plugin owns
-      per-Print state that must be discarded before replay; return
-      PLUGIN_ERROR_OK (or None) when the state was released, or a diagnostic id
-      obtained from store_error_message() to report why it survived.
-
-    The clear status must be a signed 32-bit int, not bool. Omit clear entirely
-    when no per-Print cleanup is needed.
-
-    Use run_context(), is_cancelled(), report_warning(), report_error(),
-    report_progress() and store_error_message() to inspect or use the common
-    callbacks.
-    ``progress`` is reset before setup() and may then be shared by concurrent
-    run() calls. Raise PluginCancelled (normally through throw_if_cancelled())
-    to stop cooperatively without reporting a plugin failure.
+    their providers can remain active together. Override initialize() to register
+    settings before slicing. Use typed subclasses for execution.
     """
 
     def __init__(
@@ -372,7 +310,6 @@ class PluginBase:
         self.dependencies = list(() if dependencies is None else dependencies)
         self.used_config_keys = list(() if used_config_keys is None else used_config_keys)
         self.defined_config_keys = list(() if defined_config_keys is None else defined_config_keys)
-        self.progress = PluginProgress()
 
     @abi_requires_headers("slic3r_config_def.h")
     def declare_exclusive_group(self, **definition_fields):
@@ -383,61 +320,8 @@ class PluginBase:
         self.exclusive_group_definitions.append(definition)
         return self
 
-    def initialize(self, storage_address: int) -> None:
-        pass
-
-    def setup(self, run_ctx_address: int, run_count: int) -> None:
-        pass
-
-    def setup_run(self, run_ctx_address: int) -> None:
-        pass
-
-    def run(self, run_ctx_address: int) -> None:
-        pass
-
-    def progress_message_format(self) -> str:
-        """Return the ``str.format`` template used by this plugin's progress counter."""
-        return "Plugin progress: {done} / {max}"
-
-    def _slic3r_setup(self, run_ctx_address: int, run_count: int) -> None:
-        """Host bridge: reset progress, then contain user-code exceptions."""
-        self._slic3r_call_safely(
-            "setup", run_ctx_address, run_count, reset_progress=True
-        )
-
-    def _slic3r_setup_run(self, run_ctx_address: int) -> None:
-        """Host bridge: run setup_run without letting Python exceptions cross C."""
-        self._slic3r_call_safely("setup_run", run_ctx_address)
-
-    def _slic3r_run(self, run_ctx_address: int) -> None:
-        """Host bridge: run one job without letting Python exceptions cross C."""
-        self._slic3r_call_safely("run", run_ctx_address)
-
-    def _slic3r_call_safely(
-        self,
-        method_name: str,
-        run_ctx_address: int,
-        *args,
-        reset_progress: bool = False,
-    ) -> None:
-        """Translate Python failures to the host error channel and cancellation to success."""
-        try:
-            if reset_progress:
-                self.progress.reset(
-                    run_ctx_address,
-                    args[0],
-                    self.progress_message_format(),
-                )
-            getattr(self, method_name)(run_ctx_address, *args)
-        except PluginCancelled:
-            return
-        except BaseException as exc:
-            context = run_context(run_ctx_address)
-            if context is not None and context.report_error:
-                PLUGIN_REPORT(context.report_error)(
-                    context.host_context,
-                    _as_bytes(f"Python plugin {method_name} failed: {exc}"),
-                )
+    def initialize(self) -> None:
+        """Register settings before execution. The default does nothing."""
 
 
 @abi_requires_headers("slic3r_config_def.h")

@@ -181,6 +181,6 @@ TEST_CASE("Built-in ordering providers publish pipeline tables", "[plugins][orde
         REQUIRE(host.set_plugin_active(plugin, true));
         CHECK(plugin->get_step() == STEP_ORDERING);
         CHECK(plugin->pipeline_interface() != nullptr);
-        CHECK_FALSE(plugin->has_legacy_lifecycle());
+
     }
 }

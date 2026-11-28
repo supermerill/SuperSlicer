@@ -10,6 +10,7 @@
 #include <libslic3r/SVG.hpp>
 #include <libslic3r/Format/3mf.hpp>
 #include <libslic3r/Api/host/Orchestrator.hpp>
+#include <libslic3r/Api/host/PluginCallContext.hpp>
 #include <libslic3r/Api/plugin/c/slic3r_orchestrator.h>
 #include <libslic3r/Api/plugin/c/slic3r_plugin.h>
 #include <libslic3r/Plugins/GuiRulesExample.hpp>
@@ -250,14 +251,13 @@ TEST_CASE("Plugin warning and error callbacks queue GUI notifications", "[Api][P
     // The C callbacks are used by both native and foreign-language plugins.
     // They must copy the message into the host queue because the GUI consumes
     // it later, after the plugin callback has already returned.
-    plugin_host_context host_context =
-        orchestrator.prepare_plugin_host_context(STEP_POST_SLICING, plugin, nullptr);
-    orchestrator.reset_plugin_cancel();
-
-    orchestrator_plugin_report_warning(&host_context, "queued warning");
-    orchestrator_plugin_report_error(&host_context, "queued error");
-
-    CHECK(orchestrator.is_plugin_cancelled());
+    Orchestrator::RunContext run;
+    PluginExecution execution(orchestrator, *plugin, nullptr, STEP_POST_SLICING, run, ServiceFailurePolicy::Shared);
+    plugin_call_report_warning(execution.handle(), "queued warning");
+    plugin_call_report_error(execution.handle(), "queued error");
+    CHECK(plugin_call_is_cancelled(execution.handle()));
+    CHECK(run.plugin_cancel_requested());
+    CHECK_FALSE(orchestrator.is_plugin_cancelled());
 
     const std::vector<Orchestrator::PluginMessage> messages = orchestrator.consume_plugin_messages();
     REQUIRE(messages.size() == 2);
@@ -270,8 +270,6 @@ TEST_CASE("Plugin warning and error callbacks queue GUI notifications", "[Api][P
     CHECK(messages[1].step == STEP_POST_SLICING);
     CHECK(messages[1].message == "queued error");
     CHECK(orchestrator.consume_plugin_messages().empty());
-
-    orchestrator.reset_plugin_cancel();
 }
 
 // Run the post-slicing boundary before later providers consume its island graph.
@@ -284,7 +282,7 @@ TEST_CASE("API print attaches regions and overlap links after post-slicing", "[A
     Print print;
     Slic3r::Test::init_print({TestMesh::cube_20x20x20}, print, model, config);
     Orchestrator::RunContext context;
-    const Orchestrator::RunScope scope = host.enter_run(context, &print);
+    const Orchestrator::RunRegistration scope = host.register_run(print, context);
     Steps::StepLayerHeightGeneration::run_step(host, print);
     Steps::StepSlicing::run_step(host, print);
     REQUIRE_NOTHROW(Steps::StepPostSlicing::run_step(host, print));
@@ -312,13 +310,13 @@ SCENARIO("PrintObject: Perimeter generation", "[Api][perimeter]") {
             Orchestrator &orchestrator = Orchestrator::instance();
             {
                 Orchestrator::RunContext context;
-                const Orchestrator::RunScope scope = orchestrator.enter_run(context, &print);
+                const Orchestrator::RunRegistration scope = orchestrator.register_run(print, context);
                 Steps::StepLayerHeightGeneration::run_step(orchestrator, print);
                 Steps::StepSlicing::run_step(orchestrator, print);
             }
             {
                 Orchestrator::RunContext context;
-                const Orchestrator::RunScope scope = orchestrator.enter_run(context, &print);
+                const Orchestrator::RunRegistration scope = orchestrator.register_run(print, context);
                 Steps::StepPostSlicing::run_step(orchestrator, print);
             }
             Steps::StepPrepareForPeriemters::prepare(print);
@@ -326,7 +324,7 @@ SCENARIO("PrintObject: Perimeter generation", "[Api][perimeter]") {
             Steps::StepGeneratePerimeter::prepare(print);
             {
                 Orchestrator::RunContext context;
-                const Orchestrator::RunScope scope = orchestrator.enter_run(context, &print);
+                const Orchestrator::RunRegistration scope = orchestrator.register_run(print, context);
                 Steps::StepGeneratePerimeter::run_step(orchestrator, print);
             }
             PrintObject &object = print.object(0);

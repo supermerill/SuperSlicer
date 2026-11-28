@@ -995,7 +995,7 @@ int32_t FuzzySkin::used_config_keys(raw_used_config_key *keys) const noexcept
     return int32_t(sizeof(k_used_config_keys) / sizeof(k_used_config_keys[0]));
 }
 
-void FuzzySkin::inilialize_impl(storage_handle *) const
+void FuzzySkin::initialize_impl() const
 {
     raw_generic_facets_annotation_def def = {};
     def.key = k_fuzzy_skin_painting_key;

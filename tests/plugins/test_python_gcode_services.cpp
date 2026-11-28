@@ -9,6 +9,7 @@
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_firmware.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_wipe_tower_wipe.h"
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Print.hpp"
@@ -30,10 +31,10 @@ borrowed firmware result, which the test reads only after joining the thread.
     destroy -> drop the Python session and its last result
   Export test
     export_gcode -> select firmware -> native or Python writer -> publish Reader path
-    legacy observer -> borrow the same installed firmware through GCodeContext
+    pipeline observer -> borrow the same installed firmware as the writer
     GCodeReaderService::read -> installed Reader consumes the published file
   Thumbnail test
-    QUERY -> legacy client -> encode -> copy result after session destruction
+    pipeline client -> encode with a live parent -> copy result after session destruction
     encode on worker -> join -> inspect retained raw bytes or error
   Wipe test
     native manager -> provider edit -> collect -> generate into borrowed roots
@@ -44,6 +45,7 @@ borrowed firmware result, which the test reads only after joining the thread.
 namespace {
 
 bool thumbnail_create_observed = false;
+Slic3r::PluginExecution *thumbnail_parent_to_stop = nullptr;
 
 class MalformedCompletionReader final : public slic3r_api::PluginBase
 {
@@ -67,9 +69,6 @@ private:
 
     // Use neutral priority because the consumer selects this Reader by name.
     int32_t priority_impl() const noexcept override { return 0; }
-
-    // No legacy work is needed; the host calls the typed table directly.
-    void run_impl(const plugin_run_context *) const override {}
 
     // Lend the typed table with one intentionally broken completion callback.
     plugin_get_interface_fn get_interface_impl() const noexcept override
@@ -112,7 +111,7 @@ private:
 
 } // namespace
 
-// Let the borrowed parent observe a synchronous create from the installed encoder.
+// Observe the installed encoder's synchronous create and stop the test's borrowed parent if set.
 #ifdef _WIN32
 extern "C" __declspec(dllexport) void python_thumbnail_probe_created();
 #else
@@ -122,6 +121,8 @@ extern "C" void python_thumbnail_probe_created();
 extern "C" void python_thumbnail_probe_created()
 {
     thumbnail_create_observed = true;
+    if (thumbnail_parent_to_stop != nullptr)
+        thumbnail_parent_to_stop->request_stop();
 }
 
 // Change only the packaged ABI declarations, then test activation through the host.
@@ -195,8 +196,6 @@ TEST_CASE("Packaged Python firmware lends results and reads with its own call",
     REQUIRE(host.set_plugin_active(malformed_provider, true));
     REQUIRE(provider->gcode_firmware_interface() != nullptr);
     REQUIRE(reader->gcode_reader_interface() != nullptr);
-    CHECK_FALSE(provider->has_legacy_lifecycle());
-    CHECK_FALSE(reader->has_legacy_lifecycle());
     Print print;
     Model model;
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
@@ -471,7 +470,6 @@ TEST_CASE("Native and Python writers export with Python firmware and select its 
         REQUIRE(host.set_plugin_active(observer_id, true));
         const Plugin *observer = host.get_plugin(observer_id);
         REQUIRE(observer != nullptr);
-        REQUIRE_FALSE(observer->has_legacy_lifecycle());
         REQUIRE(observer->pipeline_interface() != nullptr);
     }
     SECTION("installed Python writer") {
@@ -480,7 +478,6 @@ TEST_CASE("Native and Python writers export with Python firmware and select its 
         REQUIRE(host.set_plugin_active(writer_id, true));
         Plugin *writer = host.get_plugin(writer_id);
         REQUIRE(writer != nullptr);
-        CHECK_FALSE(writer->has_legacy_lifecycle());
     }
     for (Plugin *plugin : restore.previous)
         REQUIRE(host.set_plugin_active(plugin, false));
@@ -578,12 +575,11 @@ TEST_CASE("Packaged Python thumbnail services expose capability and retain their
     Model model;
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     Test::init_print({make_cube(8., 8., 1.)}, print, model, config);
-    // The public encode entry takes a legacy parent. Obtain it from the
-    // public generic runner without depending on the slicing step's dispatch.
-    const raw_plugin_run_payload client_input{};
-    REQUIRE(orchestrator_execute_plugin(handle, reinterpret_cast<const orchestrator_plugin_handle *>(client),
-                                       reinterpret_cast<const print_handle *>(&print), &client_input, 1) ==
-            RAW_PLUGIN_EXECUTION_SUCCESS);
+    const auto *handle_print = reinterpret_cast<const print_handle *>(&print);
+    run_ctx_post_slicing client_record{};
+    client_record.print = handle_print;
+    pipeline_post_slicing_payload client_input{1, &client_record};
+    REQUIRE_NOTHROW(Test::Plugins::run_pipeline_plugin(host, print, STEP_POST_SLICING, *client, &client_input));
     const auto client_messages = host.consume_plugin_messages();
     std::vector<std::string> observed;
     for (const auto &message : client_messages) {
@@ -628,9 +624,12 @@ TEST_CASE("Packaged Python thumbnail services expose capability and retain their
         &request, 1, &answer, receive) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
     CHECK(answer.count == 0);
     CHECK(host.consume_plugin_messages().empty());
-    plugin_run_context stopped{};
-    stopped.is_cancelled = [](plugin_host_context *) { return 1; };
-    CHECK(orchestrator_encode_gcode_thumbnail(handle, text_handle, nullptr, nullptr, &stopped,
+    Orchestrator::RunContext stopped_run;
+    PluginExecution stopped(host, *client, nullptr, STEP_POST_SLICING, stopped_run, ServiceFailurePolicy::Local);
+    stopped.request_stop();
+    CHECK(orchestrator_encode_gcode_thumbnail(handle, text_handle, handle_print, nullptr, stopped.handle(),
+        &request, 0, &answer, receive) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
+    CHECK(orchestrator_encode_gcode_thumbnail(handle, text_handle, nullptr, nullptr, stopped.handle(),
         &request, 0, &answer, receive) == RAW_PLUGIN_EXECUTION_CANCELLED);
     CHECK(answer.count == 0);
     CHECK(host.consume_plugin_messages().empty());
@@ -658,22 +657,46 @@ TEST_CASE("Packaged Python thumbnail services expose capability and retain their
     CHECK(answer.before_publication[1].message == "thumbnail destroy");
     CHECK(answer.before_publication[2].message == "thumbnail state released");
     thumbnail_create_observed = false;
-    plugin_run_context stop_after_create{};
-    stop_after_create.is_cancelled = [](plugin_host_context *) { return int(thumbnail_create_observed); };
+    Orchestrator::RunContext live_run;
+    PluginExecution stop_after_create(host, *client, print, STEP_POST_SLICING, live_run);
     answer = {};
-    const auto *handle_print = reinterpret_cast<const print_handle *>(&print);
-    CHECK(orchestrator_encode_gcode_thumbnail(handle, text_handle, handle_print, &renderer, &stop_after_create,
-        &request, 0, &answer, receive) == RAW_PLUGIN_EXECUTION_CANCELLED);
+    thumbnail_parent_to_stop = &stop_after_create;
+    const raw_plugin_execution_status cancelled_status = orchestrator_encode_gcode_thumbnail(handle,
+        text_handle, handle_print, &renderer, stop_after_create.handle(), &request, 0, &answer, receive);
+    thumbnail_parent_to_stop = nullptr;
+    CHECK(cancelled_status == RAW_PLUGIN_EXECUTION_CANCELLED);
     CHECK(thumbnail_create_observed);
     CHECK(answer.count == 0);
     CHECK(rendered.calls == 1);
     const auto cancelled = host.consume_plugin_messages();
     REQUIRE(cancelled.size() == 4);
+    for (const auto &message : cancelled) {
+        CHECK(message.plugin_id == text->get_id());
+        CHECK(message.step == GCODE_THUMBNAIL);
+        CHECK(message.level == Orchestrator::PluginMessageLevel::Warning);
+    }
     CHECK(cancelled[0].message == "thumbnail create True True");
     CHECK(cancelled[1].message == "thumbnail inputs " + std::to_string(reinterpret_cast<uintptr_t>(&print)) +
         " " + std::to_string(reinterpret_cast<uintptr_t>(&renderer)));
     CHECK(cancelled[2].message == "thumbnail destroy");
     CHECK(cancelled[3].message == "thumbnail state released");
+
+    // A failing child reports for the encoder without stopping its typed caller.
+    Orchestrator::RunContext healthy_run;
+    PluginExecution healthy_parent(host, *client, print, STEP_POST_SLICING, healthy_run);
+    request.width = 7;
+    answer = {};
+    CHECK(orchestrator_encode_gcode_thumbnail(handle, text_handle, handle_print, nullptr,
+        healthy_parent.handle(), &request, 0, &answer, receive) == RAW_PLUGIN_EXECUTION_PLUGIN_ERROR);
+    CHECK(answer.count == 1);
+    CHECK(answer.error.find("python codec failed") != std::string::npos);
+    CHECK_FALSE(healthy_parent.stopped());
+    const auto failed_child = host.consume_plugin_messages();
+    REQUIRE(failed_child.size() == 4);
+    CHECK(failed_child.back().plugin_id == text->get_id());
+    CHECK(failed_child.back().step == GCODE_THUMBNAIL);
+    CHECK(failed_child.back().level == Orchestrator::PluginMessageLevel::Error);
+    CHECK(failed_child.back().message.find("python codec failed") != std::string::npos);
     for (uint32_t width : {7u, 8u}) {
         request.width = width;
         answer = {};
@@ -788,7 +811,6 @@ TEST_CASE("Native wipe manager consumes the installed Python wipe provider",
     } deactivate{host, provider};
     REQUIRE(host.set_plugin_active(provider, true));
     REQUIRE(provider->wipe_tower_wipe_interface() != nullptr);
-    CHECK_FALSE(provider->has_legacy_lifecycle());
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"filament_diameter", "1.75,1.75"},
         {"single_extruder_multi_material", "0"}, {"perimeter_extruder", "1"}, {"infill_extruder", "2"},
@@ -861,7 +883,6 @@ TEST_CASE("Installed Python wipe manager uses the native dispatchers",
     REQUIRE(host.set_plugin_active(native_id, false));
     REQUIRE(host.set_plugin_active(python_id, true));
     REQUIRE(host.get_active_plugins_for_step(STEP_WIPETOWER) == std::vector<Plugin *>{manager});
-    CHECK_FALSE(manager->has_legacy_lifecycle());
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"filament_diameter", "1.75,1.75"},
         {"single_extruder_multi_material", "0"}, {"perimeter_extruder", "1"}, {"infill_extruder", "2"},

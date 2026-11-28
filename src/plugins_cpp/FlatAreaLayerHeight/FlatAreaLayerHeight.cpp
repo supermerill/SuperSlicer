@@ -689,11 +689,6 @@ int32_t FlatAreaLayerHeight::defined_config_keys(const char **keys) const noexce
     return 1;
 }
 
-const char *FlatAreaLayerHeight::progress_message_format_impl() const noexcept
-{
-    return "Scanning flat surfaces: %u / %u volumes";
-}
-
 const char *FlatAreaLayerHeight::print_ui_fragment() noexcept
 {
     return "page:Slicing\n"
@@ -703,7 +698,7 @@ const char *FlatAreaLayerHeight::print_ui_fragment() noexcept
            "end_line\n";
 }
 
-void FlatAreaLayerHeight::inilialize_impl(storage_handle *) const
+void FlatAreaLayerHeight::initialize_impl() const
 {
     // Register the only setting owned by this plugin. The option lives in the
     // project/FFF print config, so it can be saved in presets and read during
@@ -738,7 +733,7 @@ std::unique_ptr<PluginCallProgress> FlatAreaLayerHeight::pipeline_setup(PluginCa
 {
     call.throw_if_cancelled();
     auto progress = std::make_unique<PluginCallProgress>(call, payload.count);
-    progress->set_phase_format(ProgressScanVolumes, progress_message_format_impl());
+    progress->set_phase_format(ProgressScanVolumes, "Scanning flat surfaces: %u / %u volumes");
     // Walking mesh triangles takes most of the time, so count volumes.
     for (uint32_t index = 0; index < payload.count; ++index)
         progress->add_max(ProgressScanVolumes, Object(payload.objects[index].object).volume_count());

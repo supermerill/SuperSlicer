@@ -1,4 +1,4 @@
-///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
+﻿///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
@@ -115,7 +115,7 @@ struct Session {
 // Expose the probe's immutable perimeter-preparation descriptor.
 const raw_plugin_descriptor *descriptor(void *);
 // Accept initialization without retaining storage.
-int32_t initialize(void *, storage_handle *);
+int32_t initialize(void *);
 // Allocate a session or skip; report the setup outcome requested by the test.
 void *setup(void *, const plugin_call_context *, void *);
 // Count one completed worker on the borrowed session.
@@ -142,16 +142,8 @@ const raw_interface_header *get_interface(void *, const char *);
 const raw_plugin_descriptor *legacy_descriptor(void *);
 // Borrow the test provider's table for the exact pipeline identifier.
 const raw_interface_header *legacy_interface(void *, const char *);
-// Accept cleanup without touching borrowed state.
-int32_t legacy_clear(void *, const print_handle *, storage_handle *);
-// Leave the borrowed context unchanged.
-void legacy_setup(void *, const plugin_run_context *, uint32_t);
-// Leave the borrowed per-object preparation context unchanged.
-void legacy_setup_run(void *, const plugin_run_context *);
-// Count the invocation in the test-owned provider state.
-void legacy_run(void *, const plugin_run_context *);
 
-struct LegacyProbe {
+struct TableProbe {
     raw_plugin_descriptor data {};
     unsigned calls = 0;
     bool publishes_pipeline = true;
@@ -173,10 +165,10 @@ struct LegacyProbe {
     };
 
     // Set the identity and borrow the static dependency list, if one is needed.
-    LegacyProbe(const char *id, const char *const *dependencies = nullptr)
+    TableProbe(const char *id, const char *const *dependencies = nullptr)
     {
         data.struct_size = sizeof(data);
-        data.step = STEP_CHECK_CONFLICT;
+        data.step = STEP_NONE;
         data.id = id;
         data.exclusive_group = "";
         if (dependencies != nullptr) {
@@ -189,51 +181,14 @@ struct LegacyProbe {
 const plugin_vtable legacy_table {
     sizeof(plugin_vtable),
     {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
-    legacy_descriptor, initialize, nullptr, legacy_setup, legacy_setup_run, legacy_run, nullptr
+    legacy_descriptor, initialize, nullptr
 };
 
 const plugin_vtable probe_vtable {
     uint32_t(offsetof(plugin_vtable, get_interface) + sizeof(plugin_get_interface_fn)),
     {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
-    descriptor, initialize, get_interface, nullptr, nullptr, nullptr, nullptr
+    descriptor, initialize, get_interface
 };
-
-// A valid typed generator may supply legacy callbacks, but generic execution must not call them.
-TEST_CASE("Generic execution refuses hybrid island generators", "[plugins][pipeline-v2][abi]")
-{
-    Test::Plugins::ensure_plugin_test_runtime_initialized();
-    Orchestrator &host = Orchestrator::instance();
-    const bool perimeter = GENERATE(true, false);
-    static LegacyProbe perimeter_probe("test.perimeter.hybrid.generic");
-    static LegacyProbe infill_probe("test.infill.hybrid.generic");
-    LegacyProbe &probe = perimeter ? perimeter_probe : infill_probe;
-    probe.data.step = perimeter ? STEP_PERIMETER : STEP_INFILL;
-    const char *id = probe.data.id;
-    const std::vector<PluginApiRequirement> abi{
-        {perimeter ? "steps/slic3r_step_perimeter.h" : "steps/slic3r_step_infill.h",
-         perimeter ? slic3r_major_minor_version{SLIC3R_PLUGIN_API_STEP_PERIMETER_MAJOR, SLIC3R_PLUGIN_API_STEP_PERIMETER_MINOR}
-                   : slic3r_major_minor_version{SLIC3R_PLUGIN_API_STEP_INFILL_MAJOR, SLIC3R_PLUGIN_API_STEP_INFILL_MINOR}}};
-    if (host.get_plugin(id) == nullptr) {
-        const auto registration = host.plugin_registration_scope({}, false, &abi);
-        plugin_vtable hybrid = legacy_table;
-        hybrid.get_interface = legacy_interface;
-        REQUIRE(host.register_plugin({&probe, &hybrid}));
-    }
-    const ScopeGuard deactivate([&] { host.set_plugin_active(id, false); });
-    REQUIRE(host.set_plugin_active(id, true));
-    const Plugin *plugin = host.get_plugin(id);
-    REQUIRE(plugin != nullptr);
-    REQUIRE(plugin->has_legacy_lifecycle());
-    REQUIRE(plugin->pipeline_interface() == &probe.pipeline);
-    const orchestrator_plugin_handle *handle = orchestrator_find_plugin(host.handle(), id);
-    REQUIRE(handle != nullptr);
-    Print print;
-    const raw_plugin_run_payload payload{};
-    CHECK(orchestrator_execute_plugin(host.handle(), handle, reinterpret_cast<const print_handle *>(&print),
-                                    &payload, 1) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
-    CHECK(probe.calls == 0);
-}
-
 // A pipeline generator cannot receive explicit island calls with an older declaration.
 TEST_CASE("STEP_PERIMETER pipeline admission requires the island batch version", "[plugins][perimeter][pipeline-v2]")
 {
@@ -325,7 +280,7 @@ const raw_plugin_descriptor *descriptor(void *)
     return &data;
 }
 
-int32_t initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
+int32_t initialize(void *) { return PLUGIN_ERROR_OK; }
 
 void *setup(void *ctx, const plugin_call_context *call, void *payload)
 {
@@ -453,33 +408,29 @@ const raw_interface_header *get_interface(void *ctx, const char *id)
     return std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ? &static_cast<Probe *>(ctx)->table.header : nullptr;
 }
 
-const raw_plugin_descriptor *legacy_descriptor(void *ctx) { return &static_cast<LegacyProbe *>(ctx)->data; }
+const raw_plugin_descriptor *legacy_descriptor(void *ctx) { return &static_cast<TableProbe *>(ctx)->data; }
 const raw_interface_header *legacy_interface(void *ctx, const char *id)
 {
-    const LegacyProbe &probe = *static_cast<LegacyProbe *>(ctx);
+    const TableProbe &probe = *static_cast<TableProbe *>(ctx);
     return probe.publishes_pipeline && std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ?
         &probe.pipeline.header : nullptr;
 }
 // Borrow the probe's table only for the perimeter module service id.
 const raw_interface_header *perimeter_module_interface(void *ctx, const char *id)
 {
-    const LegacyProbe &probe = *static_cast<LegacyProbe *>(ctx);
+    const TableProbe &probe = *static_cast<TableProbe *>(ctx);
     if (probe.throws_module_lookup)
         throw std::runtime_error("perimeter module lookup failed");
     return probe.publishes_module && std::strcmp(id, SLIC3R_PERIMETER_GENERATION_MODULE_INTERFACE_ID) == 0 ?
         &probe.module.header : nullptr;
 }
-void legacy_setup(void *, const plugin_run_context *, uint32_t) {}
-void legacy_setup_run(void *, const plugin_run_context *) {}
-void legacy_run(void *ctx, const plugin_run_context *) { ++static_cast<LegacyProbe *>(ctx)->calls; }
-int32_t legacy_clear(void *, const print_handle *, storage_handle *) { return PLUGIN_ERROR_OK; }
 }
 
 // Return the borrowed modifier table for the service lookup, or null when disabled.
 const raw_interface_header *recipe_modifier_interface(void *ctx, const char *id);
 const raw_interface_header *recipe_modifier_interface(void *ctx, const char *id)
 {
-    const LegacyProbe &probe = *static_cast<LegacyProbe *>(ctx);
+    const TableProbe &probe = *static_cast<TableProbe *>(ctx);
     return probe.publishes_module && std::strcmp(id, SLIC3R_INFILL_RECIPE_MODIFIER_INTERFACE_ID) == 0 ?
         &probe.modifier.header : nullptr;
 }
@@ -488,15 +439,12 @@ TEST_CASE("Activation validates the typed infill recipe modifier table", "[plugi
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
-    static LegacyProbe modifier("test.infill.admission.typed");
-    static LegacyProbe legacy("test.infill.admission.legacy");
+    static TableProbe modifier("test.infill.admission.typed");
+    static TableProbe legacy("test.infill.admission.legacy");
     static const bool registered = [&] {
         modifier.data.step = legacy.data.step = INFILL_SURFACE_RECIPE_MODIFIER;
         plugin_vtable typed = legacy_table;
         typed.get_interface = &recipe_modifier_interface;
-        typed.setup = nullptr;
-        typed.setup_run = nullptr;
-        typed.run = nullptr;
         plugin_vtable legacy_with_lookup = legacy_table;
         legacy_with_lookup.get_interface = &recipe_modifier_interface;
         return host.register_plugin({&modifier, &typed}) && host.register_plugin({&legacy, &legacy_with_lookup});
@@ -518,7 +466,6 @@ TEST_CASE("Activation validates the typed infill recipe modifier table", "[plugi
     REQUIRE(host.set_plugin_active(modifier.data.id, true));
     const Plugin *provider = host.get_plugin(modifier.data.id);
     REQUIRE(provider != nullptr);
-    CHECK_FALSE(provider->has_legacy_lifecycle());
     CHECK(provider->infill_recipe_modifier_interface() == &modifier.modifier);
     const std::string invalid = GENERATE("incomplete header", "incomplete table", "incompatible version", "no modify");
     if (invalid == "incomplete header")
@@ -533,36 +480,11 @@ TEST_CASE("Activation validates the typed infill recipe modifier table", "[plugi
     CHECK(provider->infill_recipe_modifier_interface() == nullptr);
     CHECK(host.blocked_plugin_activations().at(modifier.data.id).find(invalid) != std::string::npos);
 }
-
-// A finalizer may carry generic callbacks, but only its batched table is executable.
-TEST_CASE("The generic executor cannot run a hybrid finalizer", "[plugins][pipeline-v2][abi]")
-{
-    Test::Plugins::ensure_plugin_test_runtime_initialized();
-    Orchestrator &host = Orchestrator::instance();
-    static LegacyProbe probe("test.finalize.hybrid");
-    static const bool registered = [&] {
-        probe.data.step = STEP_FINALIZE_SLICING;
-        plugin_vtable table = legacy_table;
-        table.get_interface = legacy_interface;
-        return host.register_plugin({&probe, &table});
-    }();
-    REQUIRE(registered);
-    REQUIRE(host.set_plugin_active(probe.data.id, true));
-    const ScopeGuard deactivate([&] { host.set_plugin_active(probe.data.id, false); });
-    Plugin &provider = *host.get_plugin(probe.data.id);
-    REQUIRE(provider.has_legacy_lifecycle());
-    REQUIRE(provider.pipeline_interface() != nullptr);
-    raw_plugin_run_payload payload{};
-    Print print;
-    CHECK(host.execute_plugin(provider, &print, &payload, 1) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
-    CHECK(probe.calls == 0);
-}
-
 TEST_CASE("Activation validates pattern session callbacks", "[plugins][pipeline-v2][infill][abi]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
-    static LegacyProbe probe("test.infill.admission.pattern");
+    static TableProbe probe("test.infill.admission.pattern");
     static const raw_infill_pattern_interface valid{
         {sizeof(raw_infill_pattern_interface), 1, 0, &probe}, false, nullptr,
         [](void *, const plugin_call_context *, const void *, const run_ctx_infill_pattern *) -> int32_t { return 1; },
@@ -613,16 +535,13 @@ TEST_CASE("Activation requires a valid typed perimeter module table", "[plugins]
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
     static const char *dependencies[] = {"test.perimeter.typed_module", nullptr};
-    static LegacyProbe module("test.perimeter.typed_module");
-    static LegacyProbe legacy("test.perimeter.legacy_module");
-    static LegacyProbe dependent("test.perimeter.typed_dependent", dependencies);
+    static TableProbe module("test.perimeter.typed_module");
+    static TableProbe legacy("test.perimeter.legacy_module");
+    static TableProbe dependent("test.perimeter.typed_dependent", dependencies);
     static const bool registered = [&host] {
         module.data.step = legacy.data.step = PERIMETER_GENERATION_MODULE;
         plugin_vtable typed = legacy_table;
         typed.get_interface = perimeter_module_interface;
-        typed.setup = nullptr;
-        typed.setup_run = nullptr;
-        typed.run = nullptr;
         plugin_vtable legacy_with_lookup = legacy_table;
         legacy_with_lookup.get_interface = perimeter_module_interface;
         return host.register_plugin({&module, &typed}) &&
@@ -644,7 +563,6 @@ TEST_CASE("Activation requires a valid typed perimeter module table", "[plugins]
     });
     Plugin *provider = host.get_plugin(module.data.id);
     REQUIRE(provider != nullptr);
-    CHECK_FALSE(provider->has_legacy_lifecycle());
     legacy.publishes_module = false;
     REQUIRE_FALSE(host.set_plugin_active(legacy.data.id, true));
     CHECK(host.blocked_plugin_activations().at(legacy.data.id).find("legacy perimeter modules are unsupported") != std::string::npos);
@@ -727,8 +645,7 @@ TEST_CASE("Built-in perimeter modules publish their typed hook tables", "[plugin
         const Plugin *plugin = host.get_plugin(expected.id);
         REQUIRE(plugin != nullptr);
         REQUIRE(host.is_plugin_active(plugin));
-        CHECK_FALSE(plugin->has_legacy_lifecycle());
-        CHECK_FALSE(plugin->has_clear());
+
         const raw_perimeter_generation_module_interface *table = plugin->perimeter_module_interface();
         REQUIRE(table != nullptr);
         CHECK(table->header.struct_size == sizeof(raw_perimeter_generation_module_interface));
@@ -742,157 +659,12 @@ TEST_CASE("Built-in perimeter modules publish their typed hook tables", "[plugin
     }
 }
 
-TEST_CASE("Activation rejects malformed pipeline tables before checking dependants", "[plugins][pipeline-v2][abi]")
-{
-    using namespace Slic3r;
-    Test::Plugins::ensure_plugin_test_runtime_initialized();
-    Orchestrator &host = Orchestrator::instance();
-    static const char *legacy_dependencies[] = {"test.pipeline.bad_provider", nullptr};
-    static const char *pipeline_dependencies[] = {"test.pipeline.bad_pipeline_only", nullptr};
-    static LegacyProbe legacy_provider("test.pipeline.bad_provider");
-    static LegacyProbe legacy_consumer("test.pipeline.dependant", legacy_dependencies);
-    static LegacyProbe pipeline_provider("test.pipeline.bad_pipeline_only");
-    static LegacyProbe pipeline_consumer("test.pipeline.pipeline_dependant", pipeline_dependencies);
-    // Register invalid tables first to show that registration does not validate them.
-    static const bool registered = [&host] {
-        legacy_provider.data.step = pipeline_provider.data.step = STEP_PRE_PERIMETER;
-        legacy_provider.data.exclusive_group = legacy_consumer.data.exclusive_group = "test.pipeline.legacy_selector";
-        pipeline_provider.data.exclusive_group = pipeline_consumer.data.exclusive_group = "test.pipeline.native_selector";
-        legacy_provider.pipeline.finalize = nullptr;
-        pipeline_provider.pipeline.finalize = nullptr;
-        plugin_vtable table = legacy_table;
-        table.get_interface = legacy_interface;
-        plugin_vtable pipeline_only = table;
-        pipeline_only.struct_size = probe_vtable.struct_size;
-        pipeline_only.setup = nullptr;
-        pipeline_only.setup_run = nullptr;
-        pipeline_only.run = nullptr;
-        return host.register_plugin({&legacy_provider, &table}) &&
-               host.register_plugin({&legacy_consumer, &legacy_table}) &&
-               host.register_plugin({&pipeline_provider, &pipeline_only}) &&
-               host.register_plugin({&pipeline_consumer, &legacy_table});
-    }();
-    REQUIRE(registered);
-    const bool has_legacy = GENERATE(false, true);
-    LegacyProbe &provider = has_legacy ? legacy_provider : pipeline_provider;
-    LegacyProbe &consumer = has_legacy ? legacy_consumer : pipeline_consumer;
-    provider.pipeline = Activation::probe.table;
-    const std::string reason = GENERATE("incomplete header", "incomplete table", "missing callbacks", "wrong major", "newer minor");
-    CAPTURE(has_legacy, reason);
-    if (reason == "incomplete header")
-        provider.pipeline.header.struct_size = sizeof(raw_interface_header) - 1;
-    if (reason == "incomplete table")
-        provider.pipeline.header.struct_size = sizeof(raw_pipeline_interface) - 1;
-    if (reason == "missing callbacks")
-        provider.pipeline.finalize = nullptr;
-    if (reason == "wrong major")
-        ++provider.pipeline.header.major;
-    if (reason == "newer minor")
-        ++provider.pipeline.header.minor;
-    CHECK(legacy_interface(&provider, "slic3r.pipeline-other") == nullptr);
-    REQUIRE(host.set_plugin_active(consumer.data.id, true));
-    // Observe the candidate groups through the same enumeration as selector creation.
-    const auto has_selector_candidates = [&host, &provider] {
-        const std::vector<Steps::StepExclusivePluginGroup> groups = Steps::active_exclusive_plugin_groups(host);
-        return std::any_of(groups.begin(), groups.end(), [&provider](const Steps::StepExclusivePluginGroup &group) {
-            return group.group.step == provider.data.step && group.group.group_id == provider.data.exclusive_group;
-        });
-    };
-    REQUIRE_FALSE(host.set_plugin_active(provider.data.id, true));
-    REQUIRE(host.blocked_plugin_activations().count(provider.data.id) == 1);
-    CHECK_FALSE(host.is_plugin_active(provider.data.id));
-    CHECK(host.is_plugin_active(consumer.data.id));
-    host.block_unsatisfied_plugin_dependencies();
-    CHECK_FALSE(has_selector_candidates());
-    CHECK_FALSE(host.is_plugin_active(provider.data.id));
-    CHECK_FALSE(host.is_plugin_active(consumer.data.id));
-    CHECK(host.get_plugin(provider.data.id) != nullptr);
-    const auto &blocked = host.blocked_plugin_activations();
-    REQUIRE(blocked.count(provider.data.id) == 1);
-    CHECK(blocked.at(provider.data.id).find("slic3r.pipeline") != std::string::npos);
-    REQUIRE(blocked.count(consumer.data.id) == 1);
-    CHECK(blocked.at(consumer.data.id).find(provider.data.id) != std::string::npos);
-    REQUIRE(host.set_plugin_active(provider.data.id, false));
-    CHECK(host.blocked_plugin_activations().count(provider.data.id) == 1);
-    // Restore a valid table and activate once to clear the recorded refusal.
-    provider.pipeline = Activation::probe.table;
-    REQUIRE(host.set_plugin_active(provider.data.id, true));
-    CHECK(host.blocked_plugin_activations().count(provider.data.id) == 0);
-    REQUIRE(host.set_plugin_active(provider.data.id, false));
-    REQUIRE(host.set_plugin_active(consumer.data.id, false));
-}
-
-// Exercise direct activation and recovery for two pipeline admission failures.
-TEST_CASE("Direct activation rejects invalid runner tables and valid tables with legacy clear",
-          "[plugins][pipeline-v2]")
-{
-    const bool with_clear = GENERATE(false, true);
-    Test::Plugins::ensure_plugin_test_runtime_initialized();
-    Orchestrator &host = Orchestrator::instance();
-    static LegacyProbe incomplete("test.pipeline.incomplete");
-    static LegacyProbe cleanup("test.pipeline.clear");
-    static const bool registered = [&host] {
-        incomplete.data.step = cleanup.data.step = STEP_PRE_PERIMETER;
-        incomplete.pipeline.finalize = nullptr;
-        plugin_vtable table = legacy_table;
-        table.get_interface = legacy_interface;
-        const bool first = host.register_plugin({&incomplete, &table});
-        table.clear = legacy_clear;
-        return first && host.register_plugin({&cleanup, &table});
-    }();
-    REQUIRE(registered);
-    LegacyProbe &provider = with_clear ? cleanup : incomplete;
-    provider.publishes_pipeline = true;
-    incomplete.pipeline.finalize = nullptr;
-    REQUIRE_FALSE(host.set_plugin_active(provider.data.id, true));
-    REQUIRE(host.blocked_plugin_activations().count(provider.data.id) == 1);
-    CHECK(host.blocked_plugin_activations().at(provider.data.id).find(
-        with_clear ? "legacy clear" : "missing callbacks") != std::string::npos);
-    CHECK_FALSE(host.is_plugin_active(provider.data.id));
-    // The table can be repaired, but hiding it no longer admits a clear provider.
-    if (with_clear) {
-        provider.publishes_pipeline = false;
-        CHECK_FALSE(host.set_plugin_active(provider.data.id, true));
-    } else {
-        provider.pipeline.finalize = finalize;
-        REQUIRE(host.set_plugin_active(provider.data.id, true));
-        REQUIRE(host.set_plugin_active(provider.data.id, false));
-    }
-}
-
-// A table cannot turn an unwired stage into a pipeline or generic job.
-TEST_CASE("An unwired step refuses a hybrid provider with clear", "[plugins][pipeline-v2]")
-{
-    Test::Plugins::ensure_plugin_test_runtime_initialized();
-    Orchestrator &host = Orchestrator::instance();
-    static LegacyProbe provider("test.pipeline.unmigrated_with_clear");
-    static const bool registered = [&host] {
-        provider.data.step = STEP_LAYER_STICHING;
-        plugin_vtable table = legacy_table;
-        table.get_interface = legacy_interface;
-        table.clear = legacy_clear;
-        return host.register_plugin({&provider, &table});
-    }();
-    REQUIRE(registered);
-    CHECK_FALSE(host.set_plugin_active(provider.data.id, true));
-    Plugin *plugin = host.get_plugin(provider.data.id);
-    REQUIRE(plugin != nullptr);
-    CHECK(plugin->has_clear());
-    CHECK(plugin->pipeline_interface() == nullptr);
-    Print print;
-    raw_plugin_run_payload payload {};
-    provider.calls = 0;
-    CHECK(host.execute_plugin(*plugin, &print, &payload, 1) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
-    CHECK(provider.calls == 0);
-    REQUIRE(host.set_plugin_active(provider.data.id, false));
-}
-
 TEST_CASE("A rejected interface cannot supply group metadata for a surviving provider", "[plugins][pipeline-v2]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
-    static LegacyProbe declarer("test.pipeline.rejected_declarer");
-    static LegacyProbe survivor("test.pipeline.surviving_member");
+    static TableProbe declarer("test.pipeline.rejected_declarer");
+    static TableProbe survivor("test.pipeline.surviving_member");
     static const char *group = "test.pipeline.metadata";
     static const bool registered = [&host] {
         Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope({}, false);
@@ -911,7 +683,24 @@ TEST_CASE("A rejected interface cannot supply group metadata for a surviving pro
         return orchestrator_register_exclusive_group(host.handle(), STEP_PRE_PERIMETER, &definition) >= 0;
     }();
     REQUIRE(registered);
-    declarer.pipeline.finalize = nullptr;
+    const auto corruption = GENERATE(0, 1, 2, 3, 4);
+    CAPTURE(corruption);
+    const raw_pipeline_interface good = survivor.pipeline;
+    declarer.pipeline = good;
+    const ScopeGuard cleanup([&] {
+        declarer.pipeline = good;
+        host.set_plugin_active(declarer.data.id, true);
+        host.set_plugin_active(declarer.data.id, false);
+        host.set_plugin_active(survivor.data.id, false);
+    });
+    const char *reason = nullptr;
+    switch (corruption) {
+    case 0: declarer.pipeline.header.struct_size = sizeof(raw_interface_header) - 1; reason = "an incomplete header"; break;
+    case 1: declarer.pipeline.header.struct_size = sizeof(raw_pipeline_interface) - 1; reason = "an incomplete table"; break;
+    case 2: declarer.pipeline.finalize = nullptr; reason = "missing callbacks"; break;
+    case 3: ++declarer.pipeline.header.major; reason = "an incompatible version"; break;
+    case 4: ++declarer.pipeline.header.minor; reason = "an incompatible version"; break;
+    }
     REQUIRE(host.set_plugin_active(survivor.data.id, true));
     host.elect_exclusive_group_definition(STEP_PRE_PERIMETER, group);
     const Orchestrator::ExclusiveGroupDefinition *inactive = host.exclusive_group_definition(STEP_PRE_PERIMETER, group);
@@ -919,6 +708,9 @@ TEST_CASE("A rejected interface cannot supply group metadata for a surviving pro
     CHECK(inactive->plugin_id == declarer.data.id);
     CHECK(inactive->label == "Rejected provider's label");
     REQUIRE_FALSE(host.set_plugin_active(declarer.data.id, true));
+    CHECK(host.blocked_plugin_activations().at(declarer.data.id) ==
+          std::string("Plugin '") + declarer.data.id + "': slic3r.pipeline has " + reason + ".");
+    CHECK(host.get_plugin(declarer.data.id)->pipeline_interface() == nullptr);
     host.elect_exclusive_group_definition(STEP_PRE_PERIMETER, group);
     CHECK(host.exclusive_group_definition(STEP_PRE_PERIMETER, group) == nullptr);
     const Orchestrator::ExclusiveGroupDefinition fallback = host.exclusive_group_definition_or_default(STEP_PRE_PERIMETER, group);
@@ -928,9 +720,40 @@ TEST_CASE("A rejected interface cannot supply group metadata for a surviving pro
     REQUIRE(selected != nullptr);
     CHECK(selected->get_id() == survivor.data.id);
     host.set_plugin_active(survivor.data.id, false);
-    declarer.pipeline.finalize = finalize;
+    declarer.pipeline = good;
     REQUIRE(host.set_plugin_active(declarer.data.id, true));
+    CHECK(host.get_plugin(declarer.data.id)->pipeline_interface() == &declarer.pipeline);
+    CHECK(host.blocked_plugin_activations().count(declarer.data.id) == 0);
     REQUIRE(host.set_plugin_active(declarer.data.id, false));
+}
+
+// An unpublished provider on a reserved stage cannot be looked up or scheduled.
+TEST_CASE("Reserved steps reject even a complete pipeline table", "[plugins][pipeline-v2][unwired-stages]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static TableProbe probe("test.pipeline.reserved");
+    probe.data.step = STEP_PRE_INFILL;
+    probe.pipeline.header.ctx = &probe;
+    probe.pipeline.setup = [](void *context, const plugin_call_context *, void *) -> void * {
+        ++static_cast<TableProbe *>(context)->calls;
+        return nullptr;
+    };
+    plugin_vtable table = legacy_table;
+    table.get_interface = legacy_interface;
+    REQUIRE(table.get_interface(&probe, SLIC3R_PIPELINE_INTERFACE_ID) == &probe.pipeline.header);
+    REQUIRE(probe.pipeline.setup != nullptr);
+    REQUIRE(probe.pipeline.run != nullptr);
+    REQUIRE(probe.pipeline.finalize != nullptr);
+    CHECK_FALSE(host.register_plugin({&probe, &table}));
+    CHECK(host.get_plugin(probe.data.id) == nullptr);
+    CHECK_FALSE(Steps::step_uses_pipeline_runner(probe.data.step));
+    CHECK(Steps::selected_or_active_plugins_for_step(host, probe.data.step, nullptr).empty());
+    Print print;
+    Model model;
+    Slic3r::Test::init_print({Slic3r::Test::TestMesh::cube_20x20x20}, print, model);
+    REQUIRE_NOTHROW(Steps::StepPipeline::run_slice(host, print));
+    CHECK(probe.calls == 0);
 }
 
 TEST_CASE("Perimeter preparation pipeline finalizes only returned sessions", "[plugins][pipeline-v2]")
@@ -970,7 +793,7 @@ TEST_CASE("Perimeter preparation pipeline finalizes only returned sessions", "[p
     REQUIRE(print.objects().size() == 2);
     active.probe.observation.print = &print;
     Orchestrator::RunContext context;
-    Orchestrator::RunScope scope = active.host.enter_run(context, &print);
+    Orchestrator::RunRegistration scope = active.host.register_run(print, context);
     print.pipeline_progress().initialize({{STEP_PRE_PERIMETER, {"test.pipeline.pre_perimeter"}}});
     print.pipeline_progress().begin_step(STEP_PRE_PERIMETER, "Preparing perimeters");
     REQUIRE(print.pipeline_progress().active());
@@ -1035,7 +858,7 @@ TEST_CASE("One native pipeline instance isolates overlapping Prints", "[plugins]
     // Each thread dispatches the same provider but binds a different Print.
     const auto invoke = [&active, &start](Print &print) {
         Orchestrator::RunContext context;
-        Orchestrator::RunScope scope = active.host.enter_run(context, &print);
+        Orchestrator::RunRegistration scope = active.host.register_run(print, context);
         start.wait();
         try {
             Steps::StepPrepareForPeriemters::run_step(active.host, print);
@@ -1069,44 +892,21 @@ TEST_CASE("A preannulled Print does not enter the pipeline plugin", "[plugins][p
     const Activation active(Mode::Success);
     Print print;
     Orchestrator::RunContext context;
-    Orchestrator::RunScope scope = active.host.enter_run(context, &print);
+    Orchestrator::RunRegistration scope = active.host.register_run(print, context);
     print.cancel();
     CHECK_THROWS_AS(Steps::StepPrepareForPeriemters::run_step(active.host, print), CanceledException);
     CHECK(active.probe.observation.setups == 0);
     CHECK(active.probe.observation.runs == 0);
     CHECK(active.probe.observation.finalizations == 0);
 }
-
-TEST_CASE("The legacy service entry point refuses a pipeline-only provider", "[plugins][pipeline-v2]")
-{
-    const Activation active(Mode::Success);
-    Plugin *plugin = active.host.get_plugin("test.pipeline.pre_perimeter");
-    REQUIRE(plugin != nullptr);
-    REQUIRE(plugin->pipeline_interface() != nullptr);
-    CHECK_FALSE(plugin->has_legacy_lifecycle());
-    CHECK(active.host.execute_plugin(*plugin, nullptr, nullptr, 0, false, nullptr) ==
-          RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
-    const orchestrator_plugin_handle *handle = orchestrator_find_plugin(active.host.handle(), plugin->get_id().c_str());
-    REQUIRE(handle != nullptr);
-    CHECK(orchestrator_execute_plugin(active.host.handle(), handle, nullptr, nullptr, 0) ==
-          RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
-    CHECK(active.probe.observation.setups == 0);
-    plugin_vtable no_path = probe_vtable;
-    no_path.get_interface = nullptr;
-    CHECK_THROWS_WITH(Plugin({&active.probe, &no_path}, "", ""), Catch::Contains("no supported execution path"));
-}
-
 // A pipeline table cannot substitute for any of the five typed service tables.
 TEST_CASE("A pipeline-only table cannot execute an unwired step or a typed service", "[plugins][pipeline-v2][abi]")
 {
     const Activation active(Mode::Success);
-    LegacyProbe provider("test.pipeline.unsupported_path");
+    TableProbe provider("test.pipeline.unsupported_path");
     provider.pipeline = active.probe.table;
     plugin_vtable table = legacy_table;
     table.get_interface = legacy_interface;
-    table.setup = nullptr;
-    table.setup_run = nullptr;
-    table.run = nullptr;
     provider.data.step = STEP_LAYER_STICHING;
     CHECK_THROWS_WITH(Plugin({&provider, &table}, "", ""), Catch::Contains("no supported execution path"));
     const std::pair<slicing_step_t, const char *> services[] = {
@@ -1132,13 +932,13 @@ TEST_CASE("Perimeter preparation pipeline exports a small STL without an injecte
 {
     namespace E2E = Slic3r::Test::PluginE2E;
     const Activation active(Mode::Success);
-    static LegacyProbe demand("test.pipeline.support_demand_counter");
+    static TableProbe demand("test.pipeline.support_demand_counter");
     static const raw_pipeline_interface table{
         {sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
          SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MINOR, &demand},
         [](void *ctx, const plugin_call_context *, void *) -> void * { return ctx; },
         [](void *ctx, const plugin_call_context *, void *, void *) -> int32_t {
-            ++static_cast<LegacyProbe *>(ctx)->calls;
+            ++static_cast<TableProbe *>(ctx)->calls;
             return 0;
         },
         [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
@@ -1147,7 +947,7 @@ TEST_CASE("Perimeter preparation pipeline exports a small STL without an injecte
         legacy_descriptor, initialize,
         [](void *, const char *id) -> const raw_interface_header * {
             return std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0 ? &table.header : nullptr;
-        }, nullptr, nullptr, nullptr, nullptr};
+        }};
     static const bool registered = [&] {
         demand.data.step = STEP_SUPPORT_DEMAND;
         return active.host.register_plugin({&demand, &vtable});
@@ -1393,8 +1193,7 @@ TEST_CASE("Packaged Python pipeline reports native outcomes and joins scratch ta
                 // Disable this probe without removing it from the registry.
                 ~Restore() { host.set_plugin_active(plugin, false); }
             } restore{host, plugin};
-            REQUIRE_FALSE(plugin->has_legacy_lifecycle());
-            REQUIRE_FALSE(plugin->has_clear());
+
             REQUIRE(plugin->pipeline_interface() != nullptr);
             host.consume_plugin_messages();
             for (unsigned pass = 0; pass < (test.check_release ? 2u : 1u); ++pass) {
@@ -1404,7 +1203,7 @@ TEST_CASE("Packaged Python pipeline reports native outcomes and joins scratch ta
                     // Stop only after the runner has received the session.
                     const Test::Plugins::ScopedPrintRun scope(host, print);
                     CHECK_THROWS_AS(Steps::Detail::run_pipeline_plugin(host, print, STEP_POST_SLICING,
-                        *plugin, *plugin->pipeline_interface(), &payload, {}, nullptr,
+                        *plugin, *plugin->pipeline_interface(), &payload, {},
                         [&](const PluginExecution &) { print.cancel(); return true; }), CanceledException);
                 } else if (test.error != nullptr) {
                     CHECK_THROWS(Test::Plugins::run_pipeline_plugin(host, print, STEP_POST_SLICING, *plugin, &payload));

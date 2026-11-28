@@ -294,7 +294,7 @@ DemandSummary run_support_demand(Model &&model, const DynamicPrintConfig &config
     run_until_support_demand_input(orchestrator, print);
     {
         Orchestrator::RunContext run;
-        Orchestrator::RunScope scope = orchestrator.enter_run(run, &print);
+        Orchestrator::RunRegistration scope = orchestrator.register_run(print, run);
         Steps::StepSupportDemand::run_step(orchestrator, print);
     }
     if (prepare_extrusions)
@@ -527,7 +527,7 @@ ThinStrip run_with_thin_strip(const Scene &scene, const double strip_width_in_li
     Steps::StepSupportDemand::prepare(print);
     {
         Orchestrator::RunContext run;
-        Orchestrator::RunScope scope = host.enter_run(run, &print);
+        Orchestrator::RunRegistration scope = host.register_run(print, run);
         Steps::StepSupportDemand::run_step(host, print);
     }
     Steps::StepPrepareForPeriemters::prepare(print);
@@ -750,7 +750,7 @@ TEST_CASE("Painted enforcers on a sloped overhang ask for support outside the la
     run_until_support_demand_input(orchestrator, print);
     {
         Orchestrator::RunContext run;
-        Orchestrator::RunScope scope = orchestrator.enter_run(run, &print);
+        Orchestrator::RunRegistration scope = orchestrator.register_run(print, run);
         Steps::StepSupportDemand::run_step(orchestrator, print);
     }
     const PrintObject &object = print.object(0);

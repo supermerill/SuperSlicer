@@ -128,9 +128,13 @@ records, their indices in the Print and the total number of objects.
 The batch includes only objects that selected the receiving provider.
 Neither step admits a provider that supplies only the legacy callbacks.
 
-The initialization callback returns an error identifier: zero
-means success; nonzero results disable the instance with a diagnostic. The
-orchestrator interface supplies versioned property registration and
+The initialization callback returns an error identifier: zero means success;
+nonzero results disable the instance with a diagnostic. A `STEP_NONE`
+provider can register settings or rules at initialization without supplying
+execution callbacks. The host does not dispatch it. The initializer still
+receives the application storage handle.
+
+The orchestrator interface supplies versioned property registration and
 `orchestrator_property_version()`, activation-independent registration lookup
 and application-side logging. Its registration signature requires a positive
 contract version. Orchestrator 5.0 changes bridge detector creation;

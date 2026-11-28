@@ -28,18 +28,18 @@
 #include "libslic3r/Thread.hpp"
 
 /*
-Run plugin work for the objects selected by a pipeline step. One preparation
-call sets up the plugin execution; per-object setup_run calls prepare the jobs,
-then run calls perform them. All preparation workers finish before execution
-workers begin, and all workers finish before their borrowed callback data dies.
+Run plugin work for the objects selected by a pipeline step. Setup receives
+the step's typed payload and can open a session. Run borrows that session and
+joins its workers before finalize releases it. The execution owns storage
+for all three callbacks.
 
 The helpers test cancellation and plugin failure between these phases. A host
 callback failure is contained before returning through C and is attributed to
 the owning Print rather than allowing an exception across the plugin interface.
 
-A pipeline table instead runs one session per plugin execution. Its setup
-may skip the work. Run is called only for a live session with no pending stop.
-Finalize is called once for every returned session. Print cancellation takes
+A pipeline table runs one session per plugin execution. Setup can skip the work.
+Run requires a live session and no stop, and finalize is called once for every
+returned session. Print cancellation takes
 precedence over local failure and external stop. Only success or a normal
 skip advances progress, after the session and its execution storage are gone.
 Pass an optional after_run callable to run a host check or cleanup on the
@@ -48,29 +48,7 @@ check because the host's output must be valid even when a plugin does no work.
 The callable runs outside the plugin interface and may throw without advancing
 progress. Print cancellation takes precedence over its exception.
 
-For a legacy plugin that works once on an entire print, call
-run_single_run_plugin(orchestrator, print, step, plugin, &payload).
-Use it for chains whose three phases share one payload and whose progress
-advances after each successful plugin and its optional after_run check.
-STEP_GCODE completes each plugin before publishing plan facts. STEP_WIPETOWER
-selects a manager instead of running a chain.
-
-Operation notes:
-- run_object_step_plugin
-- Plugin::setup: prepare one execution
-- Plugin::setup_run: prepare all object jobs, then wait for them
-- Plugin::run: execute those jobs, then wait for them
-- throw_if_plugin_stopped: check cancellation after each phase
-- contain_callback_failure: handle an active exception without letting it cross C
-
 Representative direct calls (branches are not a timeline):
-
-    run_object_step_plugin()
-        |-- prepare_guarded_plugin_host_context()
-        |-- orchestrator.prepare_plugin_run_context()
-        |-- plugin.setup()
-        |-- throw_if_plugin_stopped()
-        `-- parallel_for()
 
     run_pipeline_plugin()
         |-- setup() [skip if stopped; NULL means no session]
@@ -82,12 +60,6 @@ Representative direct calls (branches are not a timeline):
         `-- complete_plugin_after_run()
             |-- after_run() [optional host work after success, including a normal skip]
             `-- complete_plugin() [only if the host work also succeeds]
-
-    parallel_for worker callback [not a direct call of the enclosing function]
-        `-- plugin.setup_run()
-
-    parallel_for worker callback [not a direct call of the enclosing function]
-        `-- plugin.run()
 */
 
 namespace Slic3r {
@@ -243,18 +215,7 @@ inline void contain_callback_failure(Orchestrator &orchestrator, slicing_step_t 
     }
 }
 
-inline plugin_host_context prepare_guarded_plugin_host_context(Orchestrator &orchestrator,
-                                                               slicing_step_t step,
-                                                               Plugin &plugin,
-                                                               Print &print,
-                                                               std::atomic_bool &execution_error)
-{
-    plugin_host_context host_context = orchestrator.prepare_plugin_host_context(step, &plugin, &print);
-    host_context.execution_error = &execution_error;
-    return host_context;
-}
-
-// Check after a legacy phase or after pipeline finalize. First throw for either
+// Check after pipeline finalize. First throw for either
 // user or internal Print cancellation. Use the supplied saved stop cause when
 // finalize could have changed the current cause.
 // A plugin error or execution stop then throws PluginStopped. Its text identifies
@@ -318,30 +279,6 @@ inline void complete_plugin_after_run(Print &print, slicing_step_t step, const P
     print.pipeline_progress().complete_plugin(step, plugin.get_id());
 }
 
-// Run the three legacy phases once with borrowed data, checking for a stop after
-// each phase. Only STEP_SKIRT_BRIM sets host_context.object_count; other
-// steps leave it unset.
-// On success, run the optional host callable before completing progress.
-inline void run_single_run_plugin(Orchestrator &orchestrator, Print &print, slicing_step_t step,
-                                  Plugin &plugin, void *payload, const std::function<void()> &after_run = {})
-{
-    std::atomic_bool execution_error{false};
-    plugin_host_context host_context =
-        prepare_guarded_plugin_host_context(orchestrator, step, plugin, print, execution_error);
-    if (step == STEP_SKIRT_BRIM)
-        host_context.object_count = print.objects().size();
-    plugin_run_context run_context = orchestrator.prepare_plugin_run_context(step, &plugin, &host_context);
-    run_context.data = payload;
-    // Prepare one execution for the entire print, not one per object.
-    plugin.setup(run_context, 1);
-    throw_if_plugin_stopped(orchestrator, print, step, plugin, execution_error, "setup");
-    plugin.setup_run(run_context);
-    throw_if_plugin_stopped(orchestrator, print, step, plugin, execution_error, "setup_run");
-    plugin.run(run_context);
-    throw_if_plugin_stopped(orchestrator, print, step, plugin, execution_error, "run");
-    complete_plugin_after_run(print, step, plugin, after_run);
-}
-
 // Borrow this Print's run context, table and payload for one synchronous
 // execution. Release execution storage after finalizing a returned session.
 // The pipeline shares the RunContext's first stop with the host and services.
@@ -353,7 +290,6 @@ inline void run_single_run_plugin(Orchestrator &orchestrator, Print &print, slic
 inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicing_step_t step,
                                 Plugin &plugin, const raw_pipeline_interface &table, void *payload,
                                 const std::function<void()> &after_run = {},
-                                std::atomic_bool *first_error = nullptr,
                                 const std::function<bool(const PluginExecution &)> &after_setup = {})
 {
     Orchestrator::RunContext *context = orchestrator.find_run_context(&print);
@@ -365,7 +301,7 @@ inline void run_pipeline_plugin(Orchestrator &orchestrator, Print &print, slicin
     bool stopped;
     Orchestrator::PluginStopCause cause;
     {
-        PluginExecution execution(orchestrator, plugin, print, step, *context, first_error);
+        PluginExecution execution(orchestrator, plugin, print, step, *context);
         void *session = nullptr;
         if (!execution.stopped()) {
             try {
@@ -462,77 +398,6 @@ inline void validate_or_report(bool (*validator)(const Print &, std::string *),
 
     BOOST_LOG_TRIVIAL(error) << validation_name << " failed:\n" << error;
     assert(false && "Step data tree validation failed");
-}
-
-// Run one plugin on the listed objects. setup() prepares one run per listed
-// object, while each run sees its real object index among object_count objects.
-template<class PayloadFactory>
-void run_object_step_plugin(Orchestrator &orchestrator,
-                            Print &print,
-                            slicing_step_t step,
-                            Plugin &plugin,
-                            const std::vector<size_t> &object_indices,
-                            size_t object_count,
-                            PayloadFactory payload_factory,
-                            std::atomic_bool *first_error = nullptr)
-{
-    assert(object_indices.size() <= UINT32_MAX);
-    std::atomic_bool execution_error { false };
-    plugin_host_context host_context =
-        prepare_guarded_plugin_host_context(orchestrator, step, plugin, print, execution_error);
-    host_context.first_error = first_error;
-    host_context.object_count = object_count;
-    plugin_run_context run_context = orchestrator.prepare_plugin_run_context(step, &plugin, &host_context);
-    plugin.setup(run_context, uint32_t(object_indices.size()));
-    throw_if_plugin_stopped(orchestrator, print, step, plugin, execution_error, "setup");
-
-    // Prepare every object payload before any object run starts. This gives
-    // plugins a deterministic discovery pass even if the host executes the
-    // per-object setup in parallel.
-    parallel_for(size_t(0), object_indices.size(), [&host_context, &object_indices, &payload_factory, &run_context, &plugin](const size_t run_idx) {
-        const size_t idx = object_indices[run_idx];
-        plugin_run_context context_copy = run_context;
-        plugin_host_context host_context_copy = host_context;
-        host_context_copy.object_idx = idx;
-        context_copy.host_context = &host_context_copy;
-        if (context_copy.is_cancelled != nullptr && context_copy.is_cancelled(context_copy.host_context))
-            return;
-
-        decltype(payload_factory(idx)) payload = payload_factory(idx);
-        context_copy.data = &payload;
-        plugin.setup_run(context_copy);
-    });
-    throw_if_plugin_stopped(orchestrator, print, step, plugin, execution_error, "setup_run");
-
-    parallel_for(size_t(0), object_indices.size(), [&host_context, &object_indices, &payload_factory, &run_context, &plugin](const size_t run_idx) {
-        const size_t idx = object_indices[run_idx];
-        plugin_run_context context_copy = run_context;
-        plugin_host_context host_context_copy = host_context;
-        host_context_copy.object_idx = idx;
-        context_copy.host_context = &host_context_copy;
-        if (context_copy.is_cancelled != nullptr && context_copy.is_cancelled(context_copy.host_context))
-            return;
-
-        decltype(payload_factory(idx)) payload = payload_factory(idx);
-        context_copy.data = &payload;
-        plugin.run(context_copy);
-    });
-    throw_if_plugin_stopped(orchestrator, print, step, plugin, execution_error, "run");
-}
-
-// Run one plugin on objects 0 .. run_count-1 of a print with run_count objects.
-template<class PayloadFactory>
-void run_object_step_plugin(Orchestrator &orchestrator,
-                            Print &print,
-                            slicing_step_t step,
-                            Plugin &plugin,
-                            size_t run_count,
-                            PayloadFactory payload_factory,
-                            std::atomic_bool *first_error = nullptr)
-{
-    std::vector<size_t> object_indices(run_count);
-    std::iota(object_indices.begin(), object_indices.end(), size_t(0));
-    run_object_step_plugin(orchestrator, print, step, plugin, object_indices, run_count, payload_factory, first_error);
 }
 
 } // namespace Slic3r::Steps::Detail

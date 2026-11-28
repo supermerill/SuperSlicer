@@ -651,7 +651,7 @@ TEST_CASE("Packaged Python seam placements overlap on one session",
     REQUIRE(provider != nullptr);
     REQUIRE(host.set_plugin_active(id, true));
     REQUIRE(provider->seam_placer_interface() != nullptr);
-    CHECK_FALSE(provider->has_legacy_lifecycle());
+
     Print print;
     Orchestrator::RunContext run;
     SeamServiceBinding first(host, *provider, &print, run, ServiceFailurePolicy::Local);
@@ -924,7 +924,7 @@ TEST_CASE("Seam admission requires the complete v4 table and package declaration
     std::vector<PluginApiRequirement> requirements = host_plugin_api_contracts();
     SECTION("valid interface is cached") {
         Plugin provider(instance, {}, {}, requirements);
-        CHECK_FALSE(provider.has_legacy_lifecycle());
+
         CHECK(provider.validate_execution_interface() == nullptr);
         CHECK(provider.seam_placer_interface() == &supplied);
         return;

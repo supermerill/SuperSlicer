@@ -215,7 +215,7 @@ void run_recipe_modifier_on_surface(Surface &surface, raw_infill_pattern_params 
 
     Print print;
     Orchestrator::RunContext run;
-    const auto scope = orchestrator.enter_run(run, &print);
+    const auto scope = orchestrator.register_run(print, run);
     PluginExecution execution(orchestrator, *plugin, print, INFILL_SURFACE_RECIPE_MODIFIER, run);
     const auto *table = plugin->infill_recipe_modifier_interface();
     REQUIRE(table != nullptr);
@@ -281,16 +281,16 @@ TEST_CASE("Dense infill declares its processing dependencies",
     REQUIRE(marker != nullptr);
     REQUIRE(recipe != nullptr);
     REQUIRE(order != nullptr);
-    CHECK_FALSE(marker->has_legacy_lifecycle());
+
     REQUIRE(marker->pipeline_interface() != nullptr);
     CHECK(marker->pipeline_interface()->setup != nullptr);
     CHECK(marker->pipeline_interface()->run != nullptr);
     CHECK(marker->pipeline_interface()->finalize != nullptr);
-    CHECK_FALSE(recipe->has_legacy_lifecycle());
+
     REQUIRE(recipe->infill_recipe_modifier_interface() != nullptr);
     CHECK(recipe->infill_recipe_modifier_interface()->modify != nullptr);
     CHECK(recipe->pipeline_interface() == nullptr);
-    CHECK_FALSE(order->has_legacy_lifecycle());
+
     REQUIRE(order->pipeline_interface() != nullptr);
     if (std::getenv("SLIC3R_TEST_DENSE_INFILL_REPOSITORY")) {
         REQUIRE_FALSE(order->get_package_root().empty());
@@ -342,7 +342,7 @@ TEST_CASE("The DenseInfill DLL exposes typed tables and admits its activation gr
         CHECK(host.is_plugin_active(id));
     CHECK(host.active_plugins().size() == 3);
     CHECK(host.blocked_plugin_activations().empty());
-    CHECK_FALSE(recipe->has_legacy_lifecycle());
+
     REQUIRE(recipe->infill_recipe_modifier_interface() != nullptr);
     const auto &table = *recipe->infill_recipe_modifier_interface();
     CHECK(table.header.major == 1);
@@ -363,7 +363,7 @@ TEST_CASE("Direct recipe modification reports a missing table", "[plugins][dense
     (void) host.consume_plugin_messages();
     Print print;
     Orchestrator::RunContext run;
-    const auto scope = host.enter_run(run, &print);
+    const auto scope = host.register_run(print, run);
     PluginExecution execution(host, *plugin, print, INFILL_SURFACE_RECIPE_MODIFIER, run);
     const uint64_t calls = plugin->get_run_count();
     CHECK(plugin->modify_infill_recipe(execution.handle(), {}) == 0);

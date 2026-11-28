@@ -277,10 +277,8 @@ TEST_CASE("Line plugin discards ready extrusion when publication is cancelled", 
         size_t checks = 0;
         bool ready_group_seen = false;
     } probe{&storage, output.handle()};
-    plugin_run_context run_ctx = {};
-    run_ctx.host_context = reinterpret_cast<plugin_host_context *>(&probe);
-    run_ctx.is_cancelled = [](plugin_host_context *host) {
-        Probe &probe = *reinterpret_cast<Probe *>(host);
+    const slic3r_api::CancellationToken run_ctx(&probe, [](const void *host) {
+        Probe &probe = *const_cast<Probe *>(static_cast<const Probe *>(host));
         ++probe.checks;
         // A nonempty temporary group appears only after paths have been built for publication.
         // Inspect a locked pointer snapshot; this single-threaded probe keeps the temporary entities alive.
@@ -288,13 +286,13 @@ TEST_CASE("Line plugin discards ready extrusion when publication is cancelled", 
             const slic3r_api::ExtrusionEntity entity(reinterpret_cast<const extrusion_entity_handle *>(owned));
             if (entity.handle() != probe.output && !entity.is_leaf() && !entity.empty()) {
                 probe.ready_group_seen = true;
-                return 1;
+                return true;
             }
         }
-        return 0;
-    };
+        return false;
+    });
 
-    CHECK_THROWS_AS(slic3r_api::Infill::fill_line_surface(context, handle, slic3r_api::CancellationToken(&run_ctx)),
+    CHECK_THROWS_AS(slic3r_api::Infill::fill_line_surface(context, handle, run_ctx),
                     slic3r_api::PluginCancelled);
     CHECK(probe.ready_group_seen);
     CHECK(probe.checks > 1);

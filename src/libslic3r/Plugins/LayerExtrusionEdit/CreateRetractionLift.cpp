@@ -109,7 +109,7 @@ void initialize_create_retraction_lift_settings(orchestrator_handle *orchestrato
     Option definition owned by this module. It fixes the option type, override
     scope, default and GUI metadata; the defined key is published in the print
     presets, so profiles read and write it by name like any built-in setting.
-    Called once from inilialize_impl().
+    Called once from initialize_impl().
     */
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "print_retract_lift";
@@ -202,7 +202,7 @@ private:
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
-    void inilialize_impl(storage_handle *) const override;
+    void initialize_impl() const override;
 
     /*
     Prepare the shared indexing used by the two per-layer passes.
@@ -1155,7 +1155,7 @@ int32_t CreateRetractionLift::defined_config_keys(const char **keys) const noexc
     return int32_t(std::size(k_defined_config_keys));
 }
 
-void CreateRetractionLift::inilialize_impl(storage_handle *) const
+void CreateRetractionLift::initialize_impl() const
 {
     initialize_create_retraction_lift_settings(m_orchestrator);
 }

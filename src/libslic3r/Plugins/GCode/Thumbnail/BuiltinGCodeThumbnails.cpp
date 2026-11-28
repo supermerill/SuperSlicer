@@ -296,7 +296,7 @@ private:
             std::copy(std::begin(k_defined_setting_keys), std::end(k_defined_setting_keys), keys);
         return int32_t(std::size(k_defined_setting_keys));
     }
-    void inilialize_impl(storage_handle *) const override { register_shared_settings(m_orchestrator); }
+    void initialize_impl() const override { register_shared_settings(m_orchestrator); }
     // Publish a fresh session which borrows the caller's renderer.
     std::unique_ptr<GCodeThumbnailEncoderSession> make_session(
         const plugin_call_context *, const print_handle *, const raw_gcode_thumbnail_renderer *) const override;

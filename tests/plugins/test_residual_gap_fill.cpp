@@ -9,7 +9,7 @@
 #include <exception>
 #include <string>
 #include <utility>
-#include "libslic3r/Api/plugin/cpp/ParallelFor.hpp"
+#include "libslic3r/Api/plugin/c/slic3r_utils.h"
 #include "libslic3r/Plugins/Common/ResidualGapFill.hpp"
 #include "libslic3r/Plugins/Support/Common/ClipperResults.hpp"
 #include "libslic3r/Plugins/Support/Toolpath/LegacySupportPaths.hpp"
@@ -122,9 +122,8 @@ void check(uint32_t, storage_handle *storage, void *error)
         StoredExtrusionEntity area_filtered = generate(storage, domain, domain, flow, limits, RAW_EXTRUSION_ROLE_GAP_FILL);
         REQUIRE(area_filtered.readonly().empty());
         // Cancellation must remain visible even when every component fails the area filter.
-        plugin_run_context run{};
-        run.is_cancelled = [](plugin_host_context *) -> int { return 1; };
-        REQUIRE_THROWS(generate(storage, domain, domain, flow, limits, RAW_EXTRUSION_ROLE_GAP_FILL, &run));
+        const slic3r_api::CancellationToken cancel(nullptr, [](const void *) { return true; });
+        REQUIRE_THROWS(generate(storage, domain, domain, flow, limits, RAW_EXTRUSION_ROLE_GAP_FILL, cancel));
         limits.min_area = 0.;
         limits.min_width = 0.4;
         StoredExtrusionEntity width_filtered = generate(storage, domain, domain, flow, limits, RAW_EXTRUSION_ROLE_GAP_FILL);

@@ -256,15 +256,16 @@ TEST_CASE("Layer height requires the typed package ABI", "[plugins][abi][reposit
 }
 
 // Parse test-owned package descriptions against the compiled header-version table without loading plugin code.
-TEST_CASE("Orchestrator package requirements require major 5 and reject newer minors", "[plugins][abi][repository]")
+TEST_CASE("Orchestrator package requirements accept 6.0 and reject other versions", "[plugins][abi][repository]")
 {
     const std::string version = GENERATE(std::string("3.5"), std::string("4.0"), std::string("4.1"),
-                                         std::string("5.0"), std::string("5.1"), std::string("5.2"));
+                                         std::string("5.0"), std::string("5.1"), std::string("5.2"),
+                                         std::string("6.0"), std::string("6.1"), std::string("7.0"));
     PluginPackageMetadata metadata;
     std::string error;
     REQUIRE(parse_plugin_package_metadata("[plugin]\npackage_version=1.0.0\nslicer_version=2.7.63.0\n" +
         plugin_types_abi + "slic3r_orchestrator.h=" + version + "\n", metadata, error));
-    CHECK(metadata.compatibility.compatible() == (version == "5.0" || version == "5.1"));
+    CHECK(metadata.compatibility.compatible() == (version == "6.0"));
 }
 
 // Check additive data-tree requirements against the host's compiled version table.
@@ -289,7 +290,8 @@ TEST_CASE("Package ABI rejects missing invalid and conflicting requirements", "[
         std::string("[abi]\nslic3r_plugin_types.h=4.2\n"),
         std::string("[abi]\nslic3r_plugin_types.h=5.0\n"),
         std::string("[abi]\nslic3r_plugin_types.h=5.1\n"),
-        std::string("[abi]\nslic3r_plugin_types.h=7.0\n"),
+        std::string("[abi]\nslic3r_plugin_types.h=6.0\nslic3r_orchestrator.h=5.1\n"),
+        std::string("[abi]\nslic3r_plugin_types.h=8.0\n"),
         "[abi]\nslic3r_plugin_types.h=" + std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR) + "." +
             std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR + 1) + "\n",
         plugin_types_abi + "future.h=1.0\n",
@@ -418,7 +420,7 @@ TEST_CASE("DLL and package validators share the same contract registry", "[plugi
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
     table.assign(1, {2, 4});
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
-    table.assign(1, {7, 0});
+    table.assign(1, {6, 0});
     CHECK_FALSE(validate_plugin_api_table(table).compatible());
     table.assign(1, {5, 0});
     CHECK_FALSE(validate_plugin_api_table(table).compatible());

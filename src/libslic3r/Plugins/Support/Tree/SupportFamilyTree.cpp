@@ -13,14 +13,14 @@
    prefers sheath toolpaths; tree prefers sparse toolpaths. The pipeline session
    owns progress; joined jobs use temporary storage owned by their worker.
 
-   inilialize_impl() -> declare_toolpath_preferences() [copy path selection defaults to the host]
+   initialize_impl() -> declare_toolpath_preferences() [copy path selection defaults to the host]
    pipeline_setup() -> PluginCallProgress() [expect every object to be checked]
    pipeline_run() -> run_support_family() [filter style and demand and publish typed layers]
        `-- generate_tree_support() [route and draw the branch slabs]
 */
 
 namespace slic3r_api::Support::Tree {
-void SupportFamilyTree::inilialize_impl(storage_handle *) const
+void SupportFamilyTree::initialize_impl() const
 {
     Common::declare_toolpath_preferences(m_orchestrator, {"tree"},
                                          Common::legacy_toolpath_preferences(Common::k_legacy_sparse_id));

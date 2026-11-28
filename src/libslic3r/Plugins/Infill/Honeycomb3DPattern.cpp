@@ -207,7 +207,7 @@ private:
     slicing_step_t step_impl() const noexcept override { return INFILL_PATTERN; }
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return 11; }
-    void inilialize_impl(storage_handle *) const override
+    void initialize_impl() const override
     {
         add_self_to_pattern_list(m_orchestrator, k_id, "3D Honeycomb", { "fill_pattern" });
     }

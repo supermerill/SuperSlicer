@@ -197,10 +197,6 @@ private:
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     // Publish the typed wipe operations without a generic lifecycle.
     plugin_get_interface_fn get_interface_impl() const noexcept override;
-    // This provider only executes through its typed operations.
-    bool legacy_lifecycle_enabled_impl() const noexcept override { return false; }
-    // No legacy callback is published.
-    void run_impl(const plugin_run_context *) const override {}
 };
 
 // Contain errors at the C boundary and report them on the borrowed provider call.

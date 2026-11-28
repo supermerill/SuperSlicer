@@ -124,7 +124,7 @@ void initialize_extra_perimeters_on_overhangs_settings(orchestrator_handle *orch
     Option definitions owned by this module. Each entry fixes the option type,
     override scope, default and GUI metadata; defined keys are published in the
     print presets, so profiles read and write them by name like any built-in
-    setting. Called once from inilialize_impl().
+    setting. Called once from initialize_impl().
     */
     raw_config_option_def def = raw_config_option_def_init();
 
@@ -1504,7 +1504,7 @@ int32_t ExtraPerimetersOnOverhangs::defined_config_keys(const char **keys) const
     return int32_t(std::size(k_defined_config_keys));
 }
 
-void ExtraPerimetersOnOverhangs::inilialize_impl(storage_handle *) const
+void ExtraPerimetersOnOverhangs::initialize_impl() const
 {
     initialize_extra_perimeters_on_overhangs_settings(m_orchestrator);
     add_extra_perimeters_on_overhangs_gui_rules(m_orchestrator);

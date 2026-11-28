@@ -183,7 +183,7 @@ private:
         return 1;
     }
     // Register the uniform margin beside the existing infill anchor controls.
-    void inilialize_impl(storage_handle *) const override;
+    void initialize_impl() const override;
     // Start a session with no shared worker state.
     std::unique_ptr<EmptySession> pipeline_setup(PluginCall, pipeline_surface_generation_payload &) const override;
     // Prepare disjoint objects in joined, bound workers.
@@ -213,7 +213,7 @@ private:
     int32_t modify(PluginCall call, const run_ctx_infill_surface_recipe_modifier &recipe) const override;
 };
 
-void Preparation::inilialize_impl(storage_handle *) const
+void Preparation::initialize_impl() const
 {
     raw_config_option_def def=raw_config_option_def_init();
     def.opt_key="bridged_infill_uniform_margin";def.type=RAW_CO_FLOAT_OR_PERCENT;

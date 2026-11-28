@@ -307,7 +307,7 @@ TEST_CASE("ArachnePerimeterGenerator publishes variable-width perimeter output",
     const DynamicPrintConfig config = perimeter_config({{"perimeters", "2"}});
     const Plugin *plugin = Orchestrator::instance().get_plugin(ARACHNE_PERIMETER_GENERATOR);
     REQUIRE(plugin != nullptr);
-    CHECK_FALSE(plugin->has_legacy_lifecycle());
+
     const raw_pipeline_interface *table = plugin->pipeline_interface();
     REQUIRE(table != nullptr);
     CHECK(table->header.struct_size == sizeof(raw_pipeline_interface));

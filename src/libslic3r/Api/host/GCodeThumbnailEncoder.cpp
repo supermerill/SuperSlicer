@@ -33,7 +33,7 @@ extern "C" int32_t orchestrator_gcode_thumbnail_supports_images(orchestrator_han
 // until return and convert cancellation and exceptions to status codes.
 extern "C" raw_plugin_execution_status orchestrator_encode_gcode_thumbnail(orchestrator_handle *,
     const orchestrator_plugin_handle *, const print_handle *, const raw_gcode_thumbnail_renderer *,
-    const plugin_run_context *, const raw_gcode_thumbnail_render_request *, int32_t, void *,
+    const plugin_call_context *, const raw_gcode_thumbnail_render_request *, int32_t, void *,
     orchestrator_emit_gcode_thumbnail_fn);
 
 namespace {
@@ -45,23 +45,22 @@ raw_plugin_execution_status validate_provider(const Slic3r::Orchestrator *host, 
 template<class Operation>
 auto encode_one(Slic3r::Orchestrator &host, Slic3r::Plugin &provider,
                 const print_handle *print, const raw_gcode_thumbnail_renderer *renderer,
-                const Slic3r::PluginExecution *parent, const plugin_run_context *legacy_parent, Operation operation);
+                const Slic3r::PluginExecution *parent, Operation operation);
 
 template<class Operation>
 auto encode_one(Slic3r::Orchestrator &host, Slic3r::Plugin &provider,
                 const print_handle *print, const raw_gcode_thumbnail_renderer *renderer,
-                const Slic3r::PluginExecution *parent, const plugin_run_context *legacy_parent, Operation operation)
+                const Slic3r::PluginExecution *parent, Operation operation)
 {
     auto *native_print = reinterpret_cast<Slic3r::Print *>(const_cast<print_handle *>(print));
-    Slic3r::Orchestrator::RunContext *run = parent != nullptr ? &parent->run_context() :
-        native_print != nullptr ? host.find_run_context(native_print) : nullptr;
+    Slic3r::Orchestrator::RunContext *run = parent != nullptr ? &parent->run_context() : nullptr;
     std::optional<Slic3r::Orchestrator::RunContext> standalone;
     if (run == nullptr)
         run = &standalone.emplace();
     // Keep the diagnostic private until cleanup has decided whether the parent stopped.
     std::string reported_error;
     const Slic3r::PluginExecution execution(host, provider, native_print, GCODE_THUMBNAIL, *run,
-        Slic3r::ServiceFailurePolicy::Local, parent, legacy_parent, &reported_error);
+        Slic3r::ServiceFailurePolicy::Local, parent, &reported_error);
     provider.note_pipeline_run();
     const raw_gcode_thumbnail_interface &table = *provider.gcode_thumbnail_interface();
     const plugin_call_context *call = execution.handle();
@@ -147,12 +146,11 @@ int32_t orchestrator_gcode_thumbnail_supports_images(orchestrator_handle *host, 
     }
 }
 
-// Validate the selected provider and request, encode using either borrowed
+// Validate the selected provider and request, encode using the optional
 // parent, and publish a synchronous result only after releasing the session.
 static raw_plugin_execution_status encode_thumbnail(
     orchestrator_handle *host, const orchestrator_plugin_handle *plugin, const print_handle *print,
     const raw_gcode_thumbnail_renderer *renderer, const Slic3r::PluginExecution *parent,
-    const plugin_run_context *legacy_parent,
     const raw_gcode_thumbnail_render_request *request, int32_t raw_image,
     void *context, orchestrator_emit_gcode_thumbnail_fn emit)
 {
@@ -173,7 +171,7 @@ static raw_plugin_execution_status encode_thumbnail(
             return status;
         if (raw_image && provider->gcode_thumbnail_interface()->operations.encode_image == nullptr)
             return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
-        const GCodeThumbnailEncodedImageBlock block = encode_one(*orchestrator, *provider, print, renderer, parent, legacy_parent,
+        const GCodeThumbnailEncodedImageBlock block = encode_one(*orchestrator, *provider, print, renderer, parent,
             [&](const GCodeThumbnailEncoderView &view) -> GCodeThumbnailEncodedImageBlock {
                 if (raw_image)
                     return view.encode_image(*request);
@@ -205,14 +203,18 @@ static raw_plugin_execution_status encode_thumbnail(
     return RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
 }
 
-// Keep the public 5.1 entry point polling its borrowed legacy parent; no typed loan is required.
 raw_plugin_execution_status orchestrator_encode_gcode_thumbnail(
     orchestrator_handle *host, const orchestrator_plugin_handle *plugin, const print_handle *print,
-    const raw_gcode_thumbnail_renderer *renderer, const plugin_run_context *parent,
+    const raw_gcode_thumbnail_renderer *renderer, const plugin_call_context *parent_handle,
     const raw_gcode_thumbnail_render_request *request, int32_t raw_image,
     void *context, orchestrator_emit_gcode_thumbnail_fn emit)
 {
-    return encode_thumbnail(host, plugin, print, renderer, nullptr, parent, request, raw_image, context, emit);
+    const Slic3r::PluginExecution *parent = Slic3r::PluginExecution::from_handle(parent_handle);
+    const auto *native_host = reinterpret_cast<const Slic3r::Orchestrator *>(host);
+    const auto *native_print = reinterpret_cast<const Slic3r::Print *>(print);
+    if (parent_handle != nullptr && (parent == nullptr || native_host == nullptr || !parent->belongs_to(*native_host, native_print)))
+        return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
+    return encode_thumbnail(host, plugin, print, renderer, parent, request, raw_image, context, emit);
 }
 
 // Encode within the live export's run. The host owns the parent and the Print
@@ -225,5 +227,5 @@ raw_plugin_execution_status Slic3r::encode_export_thumbnail(
 {
     assert(parent.belongs_to(host, &print) && parent.step() == STEP_EXPORT);
     return encode_thumbnail(host.handle(), provider, reinterpret_cast<const print_handle *>(&print), renderer,
-                            &parent, nullptr, request, raw_image, context, emit);
+                            &parent, request, raw_image, context, emit);
 }

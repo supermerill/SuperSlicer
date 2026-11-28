@@ -239,9 +239,8 @@ const plugin_vtable default_plugin_vtable = {
     sizeof(plugin_vtable),
     {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
     &BridgeDetector::get_plugin_data_bridge,
-    [](void *, storage_handle *) -> int32_t { return PLUGIN_ERROR_OK; },
-    &get_interface,
-    nullptr, nullptr, nullptr, nullptr
+    [](void *) -> int32_t { return PLUGIN_ERROR_OK; },
+    &get_interface
 };
 
 static const raw_interface_header *get_interface(void *, const char *id)

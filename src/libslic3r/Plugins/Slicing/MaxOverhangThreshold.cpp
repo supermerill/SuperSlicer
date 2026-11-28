@@ -40,7 +40,7 @@ the data consumed by later steps consistent with the raw-slice changes.
 
 The normal call flow is:
 
-    MaxOverhangThreshold::inilialize_impl()
+    MaxOverhangThreshold::initialize_impl()
     `-- create plugin settings and GUI rules
 
     MaxOverhangThreshold::pipeline_setup()
@@ -669,7 +669,7 @@ const char *MaxOverhangThreshold::print_ui_fragment() noexcept
            "end_line\n";
 }
 
-void MaxOverhangThreshold::inilialize_impl(storage_handle *) const
+void MaxOverhangThreshold::initialize_impl() const
 {
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "overhangs_bridge_threshold";

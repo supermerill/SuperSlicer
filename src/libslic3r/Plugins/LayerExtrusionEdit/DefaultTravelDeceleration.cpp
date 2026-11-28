@@ -93,7 +93,7 @@ void initialize_default_travel_deceleration_settings(orchestrator_handle *orches
     Option definitions owned by this module. Each entry fixes the option type,
     override scope, default and GUI metadata; defined keys are published in the
     print presets, so profiles read and write them by name like any built-in
-    setting. Called once from inilialize_impl().
+    setting. Called once from initialize_impl().
     */
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "gcode_min_length";
@@ -292,7 +292,7 @@ private:
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
-    void inilialize_impl(storage_handle *) const override;
+    void initialize_impl() const override;
     // Capture each layer's entry speed from the already resolved plan before starting workers.
     std::unique_ptr<DecelerationSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
     // Apply target deceleration only to travel in the current layer.
@@ -829,7 +829,7 @@ int32_t DefaultTravelDeceleration::defined_config_keys(const char **keys) const 
     return int32_t(std::size(k_defined_config_keys));
 }
 
-void DefaultTravelDeceleration::inilialize_impl(storage_handle *) const
+void DefaultTravelDeceleration::initialize_impl() const
 {
     initialize_default_travel_deceleration_settings(m_orchestrator);
 }

@@ -29,6 +29,7 @@
 #include "plugins_cpp/Polyholes/Polyholes.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -42,6 +43,15 @@
 #include <utility>
 #include <vector>
 
+/*
+Check Polyholes geometry, settings and ownership through native and Python
+post-slicing providers. A test-only Python provider runs the installed
+algorithm and reports allocation counts before cancellation polls.
+
+    Python pipeline run -> python_polyholes_probe_poll() [stop at the chosen live allocation poll]
+        `-- pipeline finalize [release session state before checking execution storage]
+*/
+
 namespace {
 
 using namespace Slic3r;
@@ -51,7 +61,7 @@ const plugin_vtable *duplicate_option_plugin_vtable();
 // Borrow the descriptor prepared by the test without changing it.
 const raw_plugin_descriptor *duplicate_plugin_data(void *plugin_ctx);
 // Borrow test state and register its optional description; return success while the application retains any registration rejection.
-int32_t duplicate_plugin_initialize(void *plugin_ctx, storage_handle *);
+int32_t duplicate_plugin_initialize(void *plugin_ctx);
 // Return a regional Polyholes setting description by value using literal text and slicing invalidation; no registration occurs.
 raw_config_option_def duplicate_polyhole_option_def();
 
@@ -75,6 +85,14 @@ const PolyholeOptionKeys cpp_polyhole_keys = {
 };
 
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
+struct PolyholesStopProbe {
+    Print &print;
+    size_t cancel_at;
+    size_t live_checks = 0;
+    int32_t allocations_at_stop = 0;
+};
+std::atomic<PolyholesStopProbe *> polyholes_stop_probe{nullptr};
+
 const PolyholeOptionKeys python_polyhole_keys[] = {
     {
         "Python low-level Polyholes",
@@ -468,7 +486,7 @@ raw_config_option_def duplicate_polyhole_option_def()
     return def;
 }
 
-int32_t duplicate_plugin_initialize(void *plugin_ctx, storage_handle *)
+int32_t duplicate_plugin_initialize(void *plugin_ctx)
 {
     const DuplicateOptionPluginState &state = *static_cast<DuplicateOptionPluginState *>(plugin_ctx);
     if (!state.create_polyhole_option)
@@ -495,8 +513,7 @@ const plugin_vtable *duplicate_option_plugin_vtable()
         &duplicate_plugin_initialize,
         [](void *, const char *id) -> const raw_interface_header * {
             return std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID ? &pipeline.header : nullptr;
-        },
-        nullptr, nullptr, nullptr, nullptr
+        }
     };
     return &vt;
 }
@@ -551,6 +568,24 @@ private:
 
 } // namespace
 
+#ifdef SLIC3R_TEST_PYTHON_PLUGINS
+// Stop the borrowed Print on the selected live allocation poll, without retaining the storage.
+#ifdef _WIN32
+extern "C" __declspec(dllexport) void python_polyholes_probe_poll(int32_t allocations);
+#else
+extern "C" void python_polyholes_probe_poll(int32_t allocations);
+#endif
+
+extern "C" void python_polyholes_probe_poll(int32_t allocations)
+{
+    PolyholesStopProbe *const probe = polyholes_stop_probe.load();
+    if (probe != nullptr && allocations > 0 && ++probe->live_checks == probe->cancel_at) {
+        probe->allocations_at_stop = allocations;
+        probe->print.cancel();
+    }
+}
+#endif
+
 // Inspect the native table; also check loader provenance when testing a package.
 TEST_CASE("Native Polyholes registers its post-slicing pipeline table", "[plugins][polyholes-package-table]")
 {
@@ -564,8 +599,8 @@ TEST_CASE("Native Polyholes registers its post-slicing pipeline table", "[plugin
         CHECK(plugin->get_package_root().empty());
     REQUIRE(host.is_plugin_active(plugin));
     CHECK(plugin->get_step() == STEP_POST_SLICING);
-    CHECK_FALSE(plugin->has_legacy_lifecycle());
-    CHECK_FALSE(plugin->has_clear());
+
+
     REQUIRE(plugin->validate_pipeline_interface() == nullptr);
     const raw_pipeline_interface *table = plugin->pipeline_interface();
     REQUIRE(table != nullptr);
@@ -870,7 +905,7 @@ TEST_CASE("Python Polyholes runs after native XY compensation in post-slicing", 
     REQUIRE(xy != nullptr);
     REQUIRE(python != nullptr);
     REQUIRE(xy->pipeline_interface() != nullptr);
-    REQUIRE_FALSE(python->has_legacy_lifecycle());
+
     REQUIRE(python->pipeline_interface() != nullptr);
     REQUIRE(xy->get_exclusive_group() != python->get_exclusive_group());
 
@@ -929,10 +964,10 @@ TEST_CASE("Python low-level Polyholes releases polygons after repeated runs and 
 {
     REQUIRE(Slic3r::Test::Plugins::python_plugin_test_runtime_available());
     Orchestrator &orchestrator = Orchestrator::instance();
-    Plugin *plugin = orchestrator.get_plugin("python.polyholes");
+    Plugin *plugin = orchestrator.get_plugin("python.test.polyholes.cancellation");
     REQUIRE(plugin != nullptr);
-    PluginStorage &storage = orchestrator.plugin_storage()[plugin];
-    const size_t initial_count = storage.size();
+    REQUIRE(plugin->validate_execution_interface() == nullptr);
+    REQUIRE(plugin->pipeline_interface() != nullptr);
     const DynamicPrintConfig config = polyhole_config(python_polyhole_keys[0], true);
     const ExPolygons source_slices = make_single_hole_slice(2.5, 2.5, 128);
     for (size_t run_idx = 0; run_idx < 3; ++run_idx) {
@@ -948,45 +983,33 @@ TEST_CASE("Python low-level Polyholes releases polygons after repeated runs and 
         // check 1 interrupts construction, and check 11 interrupts the prepared batch.
         for (const size_t cancel_at : {size_t(1), size_t(11)}) {
             assign_raw_slices_to_all_layers(object, source_slices);
-            struct Probe : plugin_host_context {
-                const PluginStorage *storage = nullptr;
-                size_t cancel_at;
-                size_t live_checks = 0;
-                bool cancelled = false;
-            } probe {orchestrator.prepare_plugin_host_context(STEP_POST_SLICING, plugin, &print),
-                     nullptr, cancel_at};
+            PolyholesStopProbe probe{print, cancel_at};
             run_ctx_post_slicing payload = ApiHost::Steps::make_post_slicing_run_context(print, 0);
             pipeline_post_slicing_payload batch{1, &payload};
-            plugin_run_context parent = {};
-            parent.host_context = &probe;
-            // Keep cancellation deterministic by counting only checks made with live replacement allocations.
-            parent.is_cancelled = [](plugin_host_context *host) {
-                Probe &probe = *static_cast<Probe *>(host);
-                if (probe.storage->size() > 0 && ++probe.live_checks >= probe.cancel_at)
-                    probe.cancelled = true;
-                return probe.cancelled ? 1 : 0;
-            };
             Orchestrator::RunContext context;
-            // A borrowed parent lets the test cancel at an exact allocation check.
             PluginExecution execution(orchestrator, *plugin, &print, STEP_POST_SLICING, context,
-                                      ServiceFailurePolicy::Local, nullptr, &parent);
-            probe.storage = reinterpret_cast<const PluginStorage *>(execution.execution_storage());
+                                      ServiceFailurePolicy::Local);
             const auto &table = *plugin->pipeline_interface();
             void *session = table.setup(table.header.ctx, execution.handle(), &batch);
             REQUIRE(session != nullptr);
+            CHECK(storage_size(execution.execution_storage()) == 0);
+            polyholes_stop_probe.store(&probe);
             const int32_t status = table.run(table.header.ctx, execution.handle(), &batch, session);
+            polyholes_stop_probe.store(nullptr);
+            CHECK(storage_size(execution.execution_storage()) == 0);
             table.finalize(table.header.ctx, execution.handle(), &batch, session, RAW_PIPELINE_CANCELLED);
             CHECK(status == 0);
-            CHECK(probe.cancelled);
+            CHECK(print.canceled());
+            CHECK(probe.live_checks == cancel_at);
+            CHECK(probe.allocations_at_stop == 5);
             CHECK_FALSE(execution.failed());
-            CHECK(probe.storage->size() == 0);
-            CHECK(storage.size() == initial_count);
+            CHECK(storage_size(execution.execution_storage()) == 0);
             CHECK(first_hole(object, 0).points == source_slices.front().holes.front().points);
+            print.restart();
         }
         // Successful post-slicing finalizes and locks the islands, so it runs after the cancellation probes.
         Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, print);
         CHECK(first_hole(object, 0).size() == expected_polyhole_edge_count(2.5, 0.4));
-        CHECK(storage.size() == initial_count);
     }
 }
 

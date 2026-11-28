@@ -184,7 +184,8 @@ class PythonPolyholesPlugin(PluginPipeline[PostSlicingBatch, Session]):
                                      tooltip="Choose which active plugin converts round vertical holes to polyholes.")
         self.api = api
 
-    def initialize(self, storage_address: int) -> None:
+    def initialize(self) -> None:
+        """Register settings for this plugin."""
         self.api.create_option_def(
             opt_key=POLYHOLES_KEY,
             type=RAW_CO_BOOL,

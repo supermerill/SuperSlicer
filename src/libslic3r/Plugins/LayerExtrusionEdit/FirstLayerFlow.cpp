@@ -262,7 +262,7 @@ private:
     }
 
     // Define the regional ratio once; registration failures remain visible.
-    void inilialize_impl(storage_handle *) const override
+    void initialize_impl() const override
     {
         raw_config_option_def def = raw_config_option_def_init();
         def.opt_key = k_ratio_key;

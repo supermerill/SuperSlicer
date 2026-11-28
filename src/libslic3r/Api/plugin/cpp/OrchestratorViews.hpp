@@ -111,7 +111,7 @@ public:
                 "': ID must be nonempty and each declaration needs at least two distinct nonempty members.");
     }
 
-    // Register a namespaced service step. Failure is exceptional in C++
+    // Register a namespaced step for metadata and selection only. Failure is exceptional in C++
     // because a plugin cannot safely register or find its provider afterward.
     slicing_step_t register_step(const std::string &namespaced_name,
                                  slicing_step_t invalidates_step) const
@@ -188,7 +188,6 @@ public:
 
     // Find a plugin in the host's established activation set by exact,
     // non-empty id. An empty, unknown or non-active id returns an invalid view.
-    // execute() defensively validates the handle and its activation again.
     PluginView find_plugin(const std::string &plugin_id) const
     {
         return PluginView(orchestrator_find_plugin(m_orchestrator, plugin_id.c_str()));
@@ -202,58 +201,6 @@ public:
     {
         return PluginView(orchestrator_select_plugin(
             m_orchestrator, config, step, exclusive_group.c_str()));
-    }
-
-    // Execute already prepared raw payload records. The caller keeps every
-    // data pointer alive until both parallel phases have completed.
-    raw_plugin_execution_status execute(const PluginView &plugin,
-                                        const print_handle *print,
-                                        const std::vector<raw_plugin_run_payload> &payloads) const
-    {
-        if (payloads.size() > std::numeric_limits<uint32_t>::max())
-            return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
-        return orchestrator_execute_plugin(m_orchestrator,
-                                           plugin.handle(),
-                                           print,
-                                           payloads.empty() ? nullptr : payloads.data(),
-                                           uint32_t(payloads.size()));
-    }
-
-    // Execute one typed payload without manually constructing the C record.
-    template<class Payload>
-    raw_plugin_execution_status execute(const PluginView &plugin,
-                                        const print_handle *print,
-                                        Payload &payload) const
-    {
-        const raw_plugin_run_payload raw_payload { &payload };
-        return orchestrator_execute_plugin(m_orchestrator, plugin.handle(), print, &raw_payload, 1);
-    }
-
-    // Execute a contiguous vector of typed payloads. The vector must not be
-    // resized while the call is active because workers borrow element addresses.
-    template<class Payload>
-    raw_plugin_execution_status execute(const PluginView &plugin,
-                                        const print_handle *print,
-                                        std::vector<Payload> &payloads) const
-    {
-        if (payloads.size() > std::numeric_limits<uint32_t>::max())
-            return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
-        std::vector<raw_plugin_run_payload> raw_payloads;
-        raw_payloads.reserve(payloads.size());
-        for (Payload &payload : payloads)
-            raw_payloads.push_back(raw_plugin_run_payload { &payload });
-        return orchestrator_execute_plugin(m_orchestrator,
-                                           plugin.handle(),
-                                           print,
-                                           raw_payloads.empty() ? nullptr : raw_payloads.data(),
-                                           uint32_t(raw_payloads.size()));
-    }
-
-    // Execute setup() with a zero run count and no per-run payloads.
-    raw_plugin_execution_status execute_empty(const PluginView &plugin,
-                                              const print_handle *print = nullptr) const
-    {
-        return orchestrator_execute_plugin(m_orchestrator, plugin.handle(), print, nullptr, 0);
     }
 
     // Return the borrowed C handle for APIs not wrapped by this class.

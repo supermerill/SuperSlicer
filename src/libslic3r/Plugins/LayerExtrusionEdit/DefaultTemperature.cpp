@@ -254,7 +254,7 @@ private:
     // Startup temperature does not define a new user setting.
     int32_t defined_config_keys(const char **keys) const noexcept override;
     // Initialize without creating dynamic options.
-    void inilialize_impl(storage_handle *) const override;
+    void initialize_impl() const override;
     // Allocate an empty session without modifying the plan.
     std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_extrusion_edition &) const override;
     // Compute startup requests and append owned heater events after start G-code.
@@ -289,7 +289,7 @@ private:
     // Layer temperature does not define a new user setting.
     int32_t defined_config_keys(const char **keys) const noexcept override;
     // Initialize without creating dynamic options.
-    void inilialize_impl(storage_handle *) const override;
+    void initialize_impl() const override;
     // Read the Print in order and return a complete decision cache without editing the plan.
     std::unique_ptr<TemperatureSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
     // Move owned heater events into this layer and attach cached targets to its roots.
@@ -562,7 +562,7 @@ int32_t StartupTemperature::defined_config_keys(const char **) const noexcept
 }
 
 // Initialize startup temperature without allocating options or retaining plugin storage.
-void StartupTemperature::inilialize_impl(storage_handle *) const
+void StartupTemperature::initialize_impl() const
 {
 }
 
@@ -679,7 +679,7 @@ int32_t LayerTemperature::defined_config_keys(const char **) const noexcept
 }
 
 // Initialize layer temperature without allocating options or retaining plugin storage.
-void LayerTemperature::inilialize_impl(storage_handle *) const
+void LayerTemperature::initialize_impl() const
 {
 }
 

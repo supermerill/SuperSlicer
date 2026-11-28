@@ -82,19 +82,12 @@ elect_exclusive_group_definitions(), create_selector_print_config() and
 finalize_selector_option() to retain descriptions, create settings and filter
 unavailable choices. The retained description also controls text translation.
 
-RunContext holds progress counters and stop state for one independent print.
-register_run() associates it with the Print; worker callbacks carry that
-Print or an explicit call handle rather than a thread association.
-prepare_plugin_host_context() copies the pointer for legacy callbacks. The
-owner keeps RunContext alive until all calls finish.
+RunContext holds the stop state and first stop cause for one Print.
+register_run() binds it until that Print workers finish. A typed execution
+borrows that run or owns a separate run for an independent service.
 
-PluginStorage is still shared by the plugin's executions. Print tracks which
-plugins prepared data so it can ask clear(print, storage) to release that data.
-Cleanup happens when recomputing from a saved pipeline boundary or destroying Print.
-
-initialize_plugins() interprets each initialization return code, disables
-failures and preserves an already-recorded rejection. execute_plugin() runs
-a service, a directly callable job, with borrowed data valid for that call.
+initialize_plugins() interprets each diagnostic and disables only the failing
+provider. It preserves a rejection already recorded by the initializer.
 User intent is separate from executable membership. Registration observes module
 properties; resolution combines host/built-in seeds and package declarations.
 See doc/plugins/package-abi.md for resolution and doc/plugins/properties.md for
@@ -121,10 +114,6 @@ Operation notes:
 - record_plugin_initialization_failure
 - finalize_plugin_option_defs
 - register_run: associate the state with one Print until all workers join
-- prepare_plugin_host_context: pass that association to legacy callbacks
-- prepare_plugin_run_context: supply progress counters and shared storage
-- Plugin::setup / setup_run / run: call the plugin with its borrowed context
-- clear_plugin_participants: release Print-specific caches at a later cleanup boundary
 
 Representative direct calls (branches are not a timeline):
 
@@ -137,12 +126,6 @@ Representative direct calls (branches are not a timeline):
         |-- validate_used_config_key_definition()
         `-- resolve_active_plugin_contracts() [host/built-in seeds, then package maxima; includes failed requested IDs]
 
-    Orchestrator::execute_plugin()
-        |-- this->prepare_plugin_host_context()
-        |-- this->prepare_plugin_run_context()
-        |-- plugin.setup()
-        `-- parallel_for()
-
     Orchestrator::select_gcode_exporter()
         `-- table.query [copy one compatibility answer]
 
@@ -154,13 +137,12 @@ Representative direct calls (branches are not a timeline):
 
 namespace Slic3r {
 
-// Progress and stop diagnostics belong to an execution, while plugin allocations keep their checkpoint lifetime.
+// Share the stop flag and its first known cause across calls of one Print.
 struct Orchestrator::RunContext::State
 {
     std::atomic_bool plugin_cancel_requested { false };
     mutable std::mutex mutex;
     PluginStopCause stop_cause;
-    std::map<Plugin *, std::unique_ptr<slic3r_api::PluginProgress>> progress_by_plugin;
 };
 
 // Return whether every field of the two selector declarations is equal.
@@ -230,7 +212,7 @@ struct ExportAttempt {
 
     // Bind the call to this attempt and optionally to a cancellable Print.
     ExportAttempt(Orchestrator &host, Plugin &plugin, Print *print)
-        : execution(host, plugin, print, STEP_EXPORT, run, ServiceFailurePolicy::Local, nullptr, nullptr, &error) {}
+        : execution(host, plugin, print, STEP_EXPORT, run, ServiceFailurePolicy::Local, nullptr, &error) {}
 };
 
 // Request a stop only on this attempt's call and any children borrowing it.
@@ -1753,13 +1735,6 @@ void Orchestrator::RunContext::reset_plugin_cancel()
     state_->plugin_cancel_requested.store(false, std::memory_order_release);
 }
 
-Orchestrator::RunScope Orchestrator::enter_run(RunContext &context, Print *print)
-{
-    if (print == nullptr)
-        throw std::invalid_argument("A Print is required to register a plugin run.");
-    return register_run(*print, context);
-}
-
 Orchestrator::RunRegistration::RunRegistration(Orchestrator &orchestrator, Print &print, RunContext &run)
     : m_orchestrator(orchestrator), m_print(print)
 {
@@ -2524,212 +2499,6 @@ Orchestrator::property_info(const char *namespaced_name) const
         if (info->name == namespaced_name)
             return &*info;
     return nullptr;
-}
-
-plugin_host_context Orchestrator::prepare_plugin_host_context(slicing_step_t step,
-                                                              Plugin *plugin,
-                                                              Print *print)
-{
-    // These handles are borrowed; the caller must keep the plugin and print alive for the run.
-    plugin_host_context context = {};
-    context.orchestrator = this;
-    context.print = print;
-    context.plugin = plugin;
-    context.step = step;
-    context.run_context = this->find_run_context(print);
-    return context;
-}
-
-plugin_run_context Orchestrator::prepare_plugin_run_context(slicing_step_t step,
-                                                            Plugin *plugin,
-                                                            plugin_host_context *host_context) {
-    // Plugin storage stays owned by this orchestrator; host_context is optional and borrowed.
-    plugin_run_context context = {};
-    context.step = step;
-    context.print = host_context != nullptr && host_context->print != nullptr ?
-        reinterpret_cast<const print_handle *>(host_context->print) : nullptr;
-    // Only entry lookup/insertion needs this lock; the storage protects its own allocations after it is released.
-    {
-        std::lock_guard<std::mutex> lock(m_plugin_storage_map_mutex);
-        context.plugin_storage = reinterpret_cast<storage_handle *>(&m_plugin_storage[plugin]);
-    }
-    RunContext *run = host_context != nullptr ? static_cast<RunContext *>(host_context->run_context) : nullptr;
-    if (run != nullptr) {
-        std::lock_guard<std::mutex> lock(run->state_->mutex);
-        std::unique_ptr<slic3r_api::PluginProgress> &progress = run->state_->progress_by_plugin[plugin];
-        if (progress == nullptr)
-            progress = std::make_unique<slic3r_api::PluginProgress>();
-        context.progress_context = progress.get();
-    }
-    context.host_context = host_context;
-    context.is_cancelled = orchestrator_plugin_is_cancelled;
-    context.report_warning = orchestrator_plugin_report_warning;
-    context.report_error = orchestrator_plugin_report_error;
-    context.report_progress = orchestrator_plugin_report_progress;
-    return context;
-}
-
-void Orchestrator::track_plugin_setup(Plugin &plugin, Print &print, const slicing_step_t step)
-{
-    print.track_plugin_setup(plugin, step);
-}
-
-bool Orchestrator::clear_plugin_participants(Print &print, const slicing_step_t first_invalid_step)
-{
-    const size_t first_invalid_index = Steps::execution_index(first_invalid_step);
-    assert(first_invalid_index < Steps::execution_order().size());
-    if (first_invalid_index >= Steps::execution_order().size())
-        return false;
-
-    // Cleanup removes successful entries from Print, so iterate a copy rather than that changing list.
-    std::vector<Print::PluginCleanupParticipant> participants =
-        print.plugin_cleanup_participants();
-    bool all_clear_succeeded = true;
-    // Consumers may retain producer-owned handles, so unwind steps and setup order in reverse.
-    std::stable_sort(
-        participants.begin(), participants.end(), [](const Print::PluginCleanupParticipant &lhs,
-                                                      const Print::PluginCleanupParticipant &rhs) {
-            const size_t lhs_index = Steps::execution_index(lhs.step);
-            const size_t rhs_index = Steps::execution_index(rhs.step);
-            if (lhs_index != rhs_index)
-                return lhs_index > rhs_index;
-            return lhs.setup_order > rhs.setup_order;
-        });
-
-    for (const Print::PluginCleanupParticipant &participant : participants) {
-        if (participant.plugin == nullptr ||
-            Steps::execution_index(participant.step) < first_invalid_index)
-            continue;
-
-        PluginStorage *storage = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(m_plugin_storage_map_mutex);
-            const std::map<Plugin *, PluginStorage>::iterator found = m_plugin_storage.find(participant.plugin);
-            if (found != m_plugin_storage.end())
-                storage = &found->second;
-        }
-        if (storage == nullptr) {
-            this->add_plugin_message(PluginMessageLevel::Error, participant.plugin, participant.step,
-                                     "Cannot clear Print state: plugin storage is missing.");
-            all_clear_succeeded = false;
-            continue;
-        }
-
-        int32_t clear_code = PLUGIN_ERROR_OK;
-        try {
-            clear_code = participant.plugin->clear(
-                reinterpret_cast<const print_handle *>(&print),
-                reinterpret_cast<storage_handle *>(storage));
-        } catch (const std::exception &error) {
-            clear_code = this->store_error_message(error.what());
-        } catch (...) {
-            clear_code = this->store_error_message("Unknown exception while clearing Print state");
-        }
-        // Failed entries stay tracked for retry instead of being mistaken for released caches.
-        if (clear_code == PLUGIN_ERROR_OK) {
-            print.erase_plugin_cleanup_participant(participant.plugin, participant.step);
-        } else {
-            all_clear_succeeded = false;
-            // The registry owns the text: reserved, unknown or negative codes
-            // resolve to a generic message instead of an empty diagnostic.
-            const std::string message = this->error_message(clear_code);
-            BOOST_LOG_TRIVIAL(error) << "Plugin '" << participant.plugin->get_id()
-                                     << "' failed to clear Print state (code " << clear_code
-                                     << "): " << message;
-            this->add_plugin_message(PluginMessageLevel::Error, participant.plugin, participant.step, message.c_str());
-        }
-    }
-    return all_clear_succeeded;
-}
-
-// Run setup, setup_run, and run for caller-owned payloads; return status, write at most one call-local diagnostic, and retain no context or payload ownership.
-raw_plugin_execution_status Orchestrator::execute_plugin(
-    Plugin &plugin,
-    Print *print,
-    const raw_plugin_run_payload *payloads,
-    uint32_t run_count,
-    bool cancel_on_error,
-    std::string *reported_error)
-{
-    if (reported_error != nullptr)
-        reported_error->clear();
-    if (!this->owns_plugin(&plugin) || plugin.get_step() == STEP_EXPORT || plugin.get_step() == STEP_FINALIZE_SLICING ||
-        plugin.get_step() == STEP_PERIMETER || plugin.get_step() == STEP_INFILL ||
-        plugin.get_step() == STEP_LAYER_HEIGHT || plugin.get_step() == STEP_SLICING ||
-        plugin.get_step() == STEP_POST_SLICING ||
-        plugin.get_step() == STEP_SUPPORT_DEMAND || plugin.get_step() == STEP_SUPPORT ||
-        plugin.get_step() == STEP_SUPPORT_TOOLPATH ||
-        plugin.get_step() == STEP_PRE_PERIMETER || plugin.get_step() == STEP_POST_PERIMETER ||
-        plugin.get_step() == STEP_ORDERING || plugin.get_step() == STEP_SKIRT_BRIM ||
-        plugin.get_step() == STEP_EXTRUSION_EDIT || plugin.get_step() == STEP_LAYER_EXTRUSION_EDIT ||
-        plugin.get_step() == STEP_EXTRUSION_SIMPLIFICATION || plugin.get_step() == STEP_LAYER_STICHING ||
-        plugin.get_step() == STEP_GCODE || plugin.get_step() == STEP_WIPETOWER ||
-        plugin.get_step() == STEP_PRE_INFILL || plugin.get_step() == STEP_INFILL_GROUP ||
-        plugin.get_step() == STEP_SUPPORT_SPOT ||
-        (run_count != 0 && payloads == nullptr) ||
-        (reported_error != nullptr && run_count > 1) || !plugin.has_legacy_lifecycle())
-        return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
-    if (plugin.has_clear() && print == nullptr)
-        return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
-    if (!this->is_plugin_active(&plugin))
-        return RAW_PLUGIN_EXECUTION_INACTIVE;
-    if (this->is_plugin_cancelled(print) ||
-        (print != nullptr && print->canceled()))
-        return RAW_PLUGIN_EXECUTION_CANCELLED;
-
-    std::atomic_bool execution_error { false };
-    plugin_host_context host_context = this->prepare_plugin_host_context(plugin.get_step(), &plugin, print);
-    host_context.object_count = run_count;
-    host_context.execution_error = &execution_error;
-    host_context.cancel_on_error = cancel_on_error;
-    host_context.reported_error = reported_error;
-    plugin_run_context run_context = this->prepare_plugin_run_context(
-        plugin.get_step(), &plugin, &host_context);
-
-    plugin.setup(run_context, run_count);
-    if (execution_error.load(std::memory_order_relaxed))
-        return RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
-    if (this->is_plugin_cancelled(print) ||
-        (print != nullptr && print->canceled()))
-        return RAW_PLUGIN_EXECUTION_CANCELLED;
-
-    parallel_for(size_t(0), size_t(run_count),
-        [&plugin, &payloads, &run_context, &host_context](size_t idx) {
-            plugin_run_context context_copy = run_context;
-            plugin_host_context host_context_copy = host_context;
-            host_context_copy.object_idx = idx;
-            context_copy.host_context = &host_context_copy;
-            if (context_copy.is_cancelled != nullptr &&
-                context_copy.is_cancelled(context_copy.host_context))
-                return;
-            context_copy.data = payloads[idx].data;
-            plugin.setup_run(context_copy);
-        });
-
-    if (execution_error.load(std::memory_order_relaxed))
-        return RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
-    if (this->is_plugin_cancelled(print) ||
-        (print != nullptr && print->canceled()))
-        return RAW_PLUGIN_EXECUTION_CANCELLED;
-
-    parallel_for(size_t(0), size_t(run_count),
-        [&plugin, &payloads, &run_context, &host_context](size_t idx) {
-            plugin_run_context context_copy = run_context;
-            plugin_host_context host_context_copy = host_context;
-            host_context_copy.object_idx = idx;
-            context_copy.host_context = &host_context_copy;
-            if (context_copy.is_cancelled != nullptr &&
-                context_copy.is_cancelled(context_copy.host_context))
-                return;
-            context_copy.data = payloads[idx].data;
-            plugin.run(context_copy);
-        });
-
-    if (execution_error.load(std::memory_order_relaxed))
-        return RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
-    return this->is_plugin_cancelled(print) ||
-                   (print != nullptr && print->canceled()) ?
-        RAW_PLUGIN_EXECUTION_CANCELLED : RAW_PLUGIN_EXECUTION_SUCCESS;
 }
 
 void Orchestrator::add_plugin_message(PluginMessageLevel level,
@@ -4312,7 +4081,7 @@ void Orchestrator::initialize_plugins() {
             m_initializing_plugin = plugin_ptr.get();
             m_initializing_plugin_failed = false;
             m_initializing_plugin_failure.clear();
-            const int32_t result = plugin_ptr->initialize(reinterpret_cast<storage_handle *>(&m_plugin_storage[plugin_ptr.get()]));
+            const int32_t result = plugin_ptr->initialize();
             if (result != PLUGIN_ERROR_OK && !m_initializing_plugin_failed) {
                 const std::string message = error_message(result);
                 record_plugin_initialization_failure(message.c_str());

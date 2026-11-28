@@ -29,7 +29,7 @@
    the host and encloses all returned geometry and snapshots.
 
        register_support_interface_gap_fill_plugin -> instance: host metadata
-       inilialize_impl -> option, print.ui fragment and GUI activation rule
+       initialize_impl -> option, print.ui fragment and GUI activation rule
        pipeline_run -> process (joined object jobs): select dense passes and nominal flows
            surfaces / existing_coverage -> residuals -> GapFill::generate
            overlaps -> Internal::modulate: only new paths
@@ -92,7 +92,7 @@ int32_t SupportInterfaceGapFill::defined_config_keys(const char **keys) const no
     return 1;
 }
 
-void SupportInterfaceGapFill::inilialize_impl(storage_handle *) const
+void SupportInterfaceGapFill::initialize_impl() const
 {
     raw_config_option_def option = raw_config_option_def_init();
     option.opt_key = k_option;

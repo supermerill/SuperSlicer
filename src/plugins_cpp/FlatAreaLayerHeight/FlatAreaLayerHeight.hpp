@@ -39,8 +39,7 @@ private:
     int32_t exclusive_group_priority_impl() const noexcept override { return 10; }
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
-    const char *progress_message_format_impl() const noexcept override;
-    void inilialize_impl(storage_handle *storage) const override;
+    void initialize_impl() const override;
     // Count the volumes of all objects before the scan starts.
     std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_layer_height_payload &payload) const override;
     // Plan and publish layer descriptors in joined workers.

@@ -460,30 +460,6 @@ public:
     // live plan in the state that checkpoint describes (restored Ordering copy,
     // or released plan for Checkpoint::Print and earlier).
     void                prepare_checkpoint_resume();
-    /*
-    One successful plugin setup() that may still hold caches for this Print. The
-    entry is kept until a clear callback succeeds, so a failed cleanup can be
-    retried before the owners it borrowed are replaced. setup_order is the host's
-    monotonic setup counter, used to unwind participants in reverse order.
-    */
-    struct PluginCleanupParticipant
-    {
-        Plugin *plugin = nullptr;
-        // Pipeline step whose setup created the state; also its cleanup boundary.
-        slicing_step_t step = STEP_NONE;
-        size_t setup_order = 0;
-    };
-    // Record one plugin setup so it can receive a clear callback later.
-    void track_plugin_setup(Plugin &plugin, slicing_step_t step);
-    // Ask every tracked plugin at or after first_invalid_step to release the
-    // state it prepared. Returns false when at least one callback failed; failed
-    // entries stay tracked for a retry.
-    bool clear_plugin_state(slicing_step_t first_invalid_step);
-    // Borrowed list used by the orchestrator to unwind plugins before their owners are replaced.
-    const std::vector<PluginCleanupParticipant> &plugin_cleanup_participants() const
-        { return m_plugin_cleanup_participants; }
-    // Drop one participant after its clear callback succeeded.
-    void erase_plugin_cleanup_participant(Plugin *plugin, slicing_step_t step);
     // Pipeline step currently running, or STEP_NONE outside the pipeline.
     slicing_step_t      running_step() const { return m_running_step.load(std::memory_order_acquire); }
     // Publishing a non-idle step starts a fresh execution attempt, including a retry of the same step.
@@ -622,12 +598,8 @@ private:
     // by Print because config changes arrive here, while StepPipeline only
     // knows how to consume the plan in its fixed written order.
     std::set<slicing_step_t> m_steps_to_execute;
-    std::vector<PluginCleanupParticipant>     m_plugin_cleanup_participants;
     // The control path has queued outputs for discard. Read and write under state_mutex().
     bool                                     m_host_invalidation_pending = false;
-    // A legacy cleanup callback failed and must be retried before its owners are discarded.
-    std::atomic_bool                         m_plugin_cleanup_pending { false };
-    size_t                                    m_next_plugin_setup_order = 0;
 
     Steps::PipelineProgress                    m_pipeline_progress;
 

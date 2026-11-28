@@ -52,7 +52,6 @@
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/LineDistancer.hpp"
 #include "libslic3r/Plugins/Support/Common/ClipperResults.hpp"
-#include "libslic3r/Api/plugin/cpp/ParallelFor.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 namespace Slic3r::TreeFamily {

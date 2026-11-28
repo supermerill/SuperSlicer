@@ -366,13 +366,8 @@ void Print::finalize() {}
 
 void Print::clear() {
     std::unique_lock<std::mutex> lock(this->state_mutex());
-    // The GUI stop callback needs this lock; plugin cleanup must run after the lock is released.
+    // Stop the worker before releasing the outputs it can borrow.
     this->call_cancel_callback();
-    lock.unlock();
-    // A full reset must remain possible even when a plugin cannot release its private cache.
-    if (!this->clear_plugin_state(STEP_LAYER_HEIGHT))
-        BOOST_LOG_TRIVIAL(error) << "Discarding failed plugin cleanup participants while resetting Print.";
-    lock.lock();
     // The worker is already stopped; reset its bookkeeping before destroying the retained owners.
     // Plans borrow islands and layers; release them before their owners.
     this->reset_printing_plan();
@@ -391,10 +386,7 @@ void Print::clear() {
     m_print_regions.clear();
     m_model.clear_objects();
     m_records.clear();
-    m_plugin_cleanup_participants.clear();
     m_host_invalidation_pending = false;
-    m_plugin_cleanup_pending.store(false, std::memory_order_release);
-    m_next_plugin_setup_order = 0;
     std::lock_guard<std::mutex> registry_lock(m_region_registry_mutex);
     m_region_registry.clear();
 }
@@ -459,13 +451,7 @@ void Print::prepare_checkpoint_resume()
         this->request_steps_after(checkpoint);
         m_host_invalidation_pending = false;
     }
-    // apply() already notified plugins and destroyed invalidated outputs. Doing it again here
-    // is a no-op in that case, but it also covers a canceled run that produced part of the
-    // suffix and invalidations made outside apply().
-    // Plugins must drop their borrowed handles before the host destroys or replaces those owners.
-    if (!m_plugin_cleanup_participants.empty() &&
-        !this->clear_plugin_state(Steps::checkpoint_resume_step(checkpoint)))
-        throw PluginCleanupError("Plugin cleanup failed before checkpoint resume.");
+    // Also discard partial outputs from a stopped run or invalidation outside apply().
     Steps::StepPipeline::clear_checkpoint_outputs(*this, checkpoint);
     if (checkpoint == Steps::Checkpoint::None || checkpoint == Steps::Checkpoint::Slicing)
         this->restore_metadata_checkpoint(checkpoint);
@@ -474,38 +460,6 @@ void Print::prepare_checkpoint_resume()
         assert(restored);
         (void)restored;
     }
-}
-
-void Print::track_plugin_setup(Plugin &plugin, const slicing_step_t step)
-{
-    // A setup may serve many object/layer runs, but cleanup is once per plugin, step and Print.
-    for (const PluginCleanupParticipant &participant : m_plugin_cleanup_participants)
-        if (participant.plugin == &plugin && participant.step == step)
-            return;
-
-    m_plugin_cleanup_participants.push_back({&plugin, step, m_next_plugin_setup_order++});
-}
-
-bool Print::clear_plugin_state(const slicing_step_t first_invalid_step)
-{
-    const bool succeeded = m_plugin_cleanup_participants.empty() ||
-        Orchestrator::instance().clear_plugin_participants(*this, first_invalid_step);
-    // Keep failures pending even if apply() already consumed the changed inputs before it failed.
-    m_plugin_cleanup_pending.store(!succeeded, std::memory_order_release);
-    return succeeded;
-}
-
-// Drop the entry of a plugin whose clear callback succeeded, so the remaining
-// entries are exactly the ones that still need a retry.
-void Print::erase_plugin_cleanup_participant(Plugin *plugin, const slicing_step_t step)
-{
-    m_plugin_cleanup_participants.erase(
-        std::remove_if(m_plugin_cleanup_participants.begin(),
-                       m_plugin_cleanup_participants.end(),
-                       [plugin, step](const PluginCleanupParticipant &participant) {
-                           return participant.plugin == plugin && participant.step == step;
-                       }),
-        m_plugin_cleanup_participants.end());
 }
 
 bool Print::running_step_may_edit(const slicing_step_t last_editor_step) const

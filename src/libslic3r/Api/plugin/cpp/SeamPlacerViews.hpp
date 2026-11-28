@@ -99,10 +99,6 @@ protected:
 private:
     // Expose only the typed table lookup.
     plugin_get_interface_fn get_interface_impl() const noexcept final;
-    // Disable the generic cycle for this service.
-    bool legacy_lifecycle_enabled_impl() const noexcept final { return false; }
-    // Satisfy the base; the absent legacy callback never dispatches here.
-    void run_impl(const plugin_run_context *) const final {}
     // Borrow the table only for the seam interface identifier.
     static const raw_interface_header *lookup(void *provider, const char *id) noexcept;
     // Initialize and release a session to the caller only if preparation succeeds.

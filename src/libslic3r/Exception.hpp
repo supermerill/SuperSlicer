@@ -33,7 +33,6 @@ SLIC3R_DERIVE_EXCEPTION(PlaceholderParserError, RuntimeError);
 SLIC3R_DERIVE_EXCEPTION(SlicingError,       Exception);
 // A plugin failed to release per-Print state before its owners could be reused.
 // The failed cleanup entry stays registered so a later retry can succeed.
-SLIC3R_DERIVE_EXCEPTION(PluginCleanupError, SlicingError);
 #undef SLIC3R_DERIVE_EXCEPTION
 
 } // namespace Slic3r

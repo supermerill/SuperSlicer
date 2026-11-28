@@ -408,7 +408,7 @@ TEST_CASE("Layer height providers expose pipeline callbacks", "[plugins][layer-h
     for (const char *id : {"standard_layer_height_generator", "flat_area_layer_height"}) {
         Plugin *plugin = Orchestrator::instance().get_plugin(id);
         REQUIRE(plugin != nullptr);
-        CHECK_FALSE(plugin->has_legacy_lifecycle());
+
         REQUIRE(plugin->validate_pipeline_interface() == nullptr);
         const raw_pipeline_interface *table = plugin->pipeline_interface();
         REQUIRE(table != nullptr);
@@ -431,7 +431,7 @@ TEST_CASE("The FlatAreaLayerHeight DLL exposes a valid pipeline table", "[.][fla
     Plugin *plugin = host.get_plugin("flat_area_layer_height");
     REQUIRE(plugin != nullptr);
     REQUIRE_FALSE(plugin->get_package_root().empty());
-    CHECK_FALSE(plugin->has_legacy_lifecycle());
+
     REQUIRE(plugin->validate_pipeline_interface() == nullptr);
     const raw_pipeline_interface *table = plugin->pipeline_interface();
     REQUIRE(table != nullptr);
@@ -512,7 +512,7 @@ TEST_CASE("Layer height dispatches an exclusive profile producer", "[plugins][la
     REQUIRE(host.set_plugin_active(id, true));
     Plugin *plugin = host.get_plugin(id);
     REQUIRE(plugin != nullptr);
-    REQUIRE_FALSE(plugin->has_legacy_lifecycle());
+
     REQUIRE(plugin->pipeline_interface() != nullptr);
 
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
@@ -546,14 +546,14 @@ TEST_CASE("Shared host containment stops the bound layer height worker and the s
         ApiHost::Steps::make_layer_height_run_context(print, 0);
     const auto before = print.object(0).layer_profile();
     Orchestrator::RunContext run, other_run;
-    const Orchestrator::RunScope scope = host.enter_run(run, &print);
+    const Orchestrator::RunRegistration scope = host.register_run(print, run);
     {
-        const Orchestrator::RunScope other_scope = host.enter_run(other_run, &other);
+        const Orchestrator::RunRegistration other_scope = host.register_run(other, other_run);
         PluginExecution execution(host, *plugin, print, STEP_LAYER_HEIGHT, run);
         REQUIRE_THROWS_AS(slic3r_api::PluginCall(execution.handle()).parallel_for(0, 1,
             [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
                 // Keep another Print bound while checking the setter's stopped destination.
-                const Orchestrator::RunScope unrelated = host.enter_run(other_run, &other);
+                const Orchestrator::RunRegistration unrelated = host.register_run(other, other_run);
                 try {
                     throw std::runtime_error("layer height host callback test failure");
                 } catch (...) {

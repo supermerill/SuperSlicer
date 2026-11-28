@@ -169,7 +169,6 @@ struct InfillStepHostContext
         Plugin *plugin;
         std::unique_ptr<PluginExecution> execution;
     };
-    std::atomic_bool first_modifier_error {false};
     std::vector<RecipeModifier> recipe_modifiers;
 };
 
@@ -570,8 +569,7 @@ void prepare_recipe_modifier_plugins(InfillStepHostContext &host)
                 throw std::logic_error("Recipe modifiers require a Print run scope.");
         }
         host.recipe_modifiers.push_back({plugin, std::make_unique<PluginExecution>(
-            *host.orchestrator, *plugin, *host.print, INFILL_SURFACE_RECIPE_MODIFIER, *run,
-            &host.first_modifier_error)});
+            *host.orchestrator, *plugin, *host.print, INFILL_SURFACE_RECIPE_MODIFIER, *run)});
     }
 }
 
@@ -645,7 +643,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
         infill_context.records.push_back(make_record(infill_context, object));
     pipeline_infill_payload payload{uint32_t(infill_context.records.size()), infill_context.records.data()};
     Detail::run_pipeline_plugin(orchestrator, print, STEP_INFILL, *plugin, *plugin->pipeline_interface(), &payload,
-        [&] { infill_context.patterns.finish(); }, &infill_context.first_modifier_error,
+        [&] { infill_context.patterns.finish(); },
         [&](const PluginExecution &execution) {
             infill_context.phase = InfillStepHostContext::Phase::Prepare;
             bool prepare_failed = false;

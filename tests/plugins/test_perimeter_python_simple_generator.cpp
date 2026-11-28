@@ -82,10 +82,6 @@ private:
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return 0; }
 
-    // Expose the stop probe as a typed module, with no legacy callbacks.
-    bool legacy_lifecycle_enabled_impl() const noexcept override { return false; }
-    // Satisfy PluginBase without publishing a legacy callback.
-    void run_impl(const plugin_run_context *) const override {}
     plugin_get_interface_fn get_interface_impl() const noexcept override
     {
         return &lookup;
@@ -172,10 +168,6 @@ private:
     const char *const *dependencies_impl() const noexcept override { return k_no_dependencies; }
     int32_t priority_impl() const noexcept override { return 0; }
 
-    // Expose the boundary probe as a typed module, with no legacy callbacks.
-    bool legacy_lifecycle_enabled_impl() const noexcept override { return false; }
-    // Satisfy PluginBase without publishing a legacy callback.
-    void run_impl(const plugin_run_context *) const override {}
     plugin_get_interface_fn get_interface_impl() const noexcept override
     {
         return &lookup;
@@ -323,7 +315,7 @@ TEST_CASE("Packaged Python perimeter modules join their hooks before releasing t
     REQUIRE(plugin != nullptr);
     REQUIRE(host.set_plugin_active(id, true));
     REQUIRE(plugin->perimeter_module_interface() != nullptr);
-    CHECK_FALSE(plugin->has_legacy_lifecycle());
+
     CHECK((plugin->perimeter_module_interface()->start == nullptr) == (scenario == "stateless"));
     REQUIRE(host.set_plugin_active(id, false));
 
@@ -428,7 +420,7 @@ TEST_CASE("Native Simple perimeter pipeline restores deferred module cancellatio
     const Plugin *provider = Orchestrator::instance().get_plugin(SIMPLE_PERIMETER_GENERATOR);
     REQUIRE(provider != nullptr);
     REQUIRE(provider->pipeline_interface() != nullptr);
-    REQUIRE_FALSE(provider->has_legacy_lifecycle());
+
     BoundaryExceptionModule &probe = registered_boundary_exception_module();
     const tbb::global_control one_island_at_a_time(tbb::global_control::max_allowed_parallelism, 1);
     using Failure = BoundaryExceptionModule::Failure;
@@ -650,8 +642,7 @@ constexpr const char *FAILING_NATIVE_MODULE = "tests.perimeter.failing_native_mo
 constexpr const char *STOPPING_GENERATOR = "tests.perimeter.stopping_generator";
 const char *k_failing_module_dependencies[] = { nullptr };
 
-// Report through the C callback and return normally. Keep legacy callbacks as
-// counters so the test can detect any legacy dispatch.
+// Report failure through the module call and observe whether cleanup follows.
 class FailingNativeModule : public slic3r_api::PluginBase
 {
 public:
@@ -664,8 +655,7 @@ public:
     }
 
     // Reset observations for an independent slicing pass.
-    void set_phase(const Phase phase) { m_phase = phase; legacy = ended = 0; stopped_in_end = false; }
-    mutable unsigned legacy = 0;
+    void set_phase(const Phase phase) { m_phase = phase; ended = 0; stopped_in_end = false; }
     unsigned ended = 0;
     bool stopped_in_end = false;
 
@@ -680,12 +670,8 @@ private:
     const char *const *dependencies_impl() const noexcept override { return k_failing_module_dependencies; }
     int32_t priority_impl() const noexcept override { return 0; }
 
-    // Count unexpected legacy calls.
-    void setup_impl(const plugin_run_context *, uint32_t) const override { ++legacy; }
-    void setup_run_impl(const plugin_run_context *) const override { ++legacy; }
-    void run_impl(const plugin_run_context *) const override { ++legacy; }
 
-    // Publish the C hooks without invoking any of the legacy callbacks.
+    // Lend the matching module hooks to the host.
     plugin_get_interface_fn get_interface_impl() const noexcept override { return &lookup; }
     static const raw_interface_header *lookup(void *ctx, const char *id) noexcept
     {
@@ -806,7 +792,7 @@ private:
 
 } // namespace
 
-// Exercise the public C++ adapter directly and through the legacy generator.
+// Exercise the public C++ adapter directly and through the generator.
 TEST_CASE("The C++ perimeter module base owns its table and contains hook exceptions", "[plugins][perimeter][module-failure]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -873,7 +859,6 @@ TEST_CASE("A failing perimeter module reports only its own error",
     CHECK(capture.perimeter_output_count == 0);
     CHECK(capture.infill_area_count == 0);
     CHECK(capture.infill_free_area_count == 0);
-    CHECK(module.legacy == 0);
     CHECK(module.ended == (phase == FailingNativeModule::Phase::StartWithoutState ? 0u : 1u));
     REQUIRE(capture.error_messages.size() == 1);
     CHECK(capture.error_messages.front().message.find("failing module error") != std::string::npos);
@@ -903,7 +888,6 @@ TEST_CASE("A perimeter module sees a generator failure in its end hook", "[plugi
     CHECK(capture.perimeter_output_count == 0);
     CHECK(capture.infill_area_count == 0);
     CHECK(capture.infill_free_area_count == 0);
-    CHECK(module.legacy == 0);
     CHECK(module.ended == 1);
     CHECK(module.stopped_in_end);
     REQUIRE(capture.error_messages.size() == 1);

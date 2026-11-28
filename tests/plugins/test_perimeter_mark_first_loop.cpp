@@ -115,7 +115,7 @@ void run_mark_first_loop_module(perimeter_node &root, Print &print)
     Orchestrator &orchestrator = Orchestrator::instance();
     Plugin *plugin = orchestrator.get_plugin(MARK_FIRST_LOOP);
     REQUIRE(plugin != nullptr);
-    REQUIRE_FALSE(plugin->has_legacy_lifecycle());
+
     const raw_perimeter_generation_module_interface *module = plugin->perimeter_module_interface();
     REQUIRE(module != nullptr);
     REQUIRE(module->start == nullptr);

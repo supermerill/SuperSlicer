@@ -115,7 +115,7 @@ inline void prefix(Print &print)
     Steps::StepSupportDemand::prepare(print);
     {
         Orchestrator::RunContext run;
-        Orchestrator::RunScope scope = host.enter_run(run, &print);
+        Orchestrator::RunRegistration scope = host.register_run(print, run);
         Steps::StepSupportDemand::run_step(host, print);
     }
     Steps::StepPrepareForPeriemters::prepare(print);

@@ -33,7 +33,7 @@
    These alternatives form an exclusive group: only the selected member performs
    this feature. Execution ordering is separate from preference among alternatives.
 
-   The application calls inilialize_impl() to install settings-window layout, then
+   The application calls initialize_impl() to install settings-window layout, then
    pipeline_setup() to estimate work and pipeline_run() to modify perimeter results.
    pipeline_run() receives a pipeline_post_perimeter_payload whose array of
    records describes each object of this execution. The array and its callbacks
@@ -44,7 +44,7 @@
      register_plugin
        register_extra_perimeter_overhang_wave_plugin
          register_exclusive_group
-     inilialize_impl
+     initialize_impl
        orchestrator_add_ui_fragment
      pipeline_setup
        count layers for progress
@@ -1117,7 +1117,7 @@ const char *ExtraPerimeterOverhangWave::exclusive_group_ui_fragment() noexcept
            "end_line\n";
 }
 
-void ExtraPerimeterOverhangWave::inilialize_impl(storage_handle *) const
+void ExtraPerimeterOverhangWave::initialize_impl() const
 {
     orchestrator_add_ui_fragment(m_orchestrator,
                                  "print.ui",

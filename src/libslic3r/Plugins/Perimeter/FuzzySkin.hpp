@@ -30,7 +30,7 @@ private:
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    void inilialize_impl(storage_handle *storage) const override;
+    void initialize_impl() const override;
     // Reserve one progress unit per layer.
     std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall, pipeline_post_perimeter_payload &) const override;
     // Apply painting and roughen paths per object, retaining layer order.

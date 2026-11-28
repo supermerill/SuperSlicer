@@ -94,7 +94,7 @@ void initialize_extra_perimeter_below_area_settings(orchestrator_handle *orchest
     Option definitions owned by this module. Each entry fixes the option type,
     override scope, default and GUI metadata; defined keys are published in the
     print presets, so profiles read and write them by name like any built-in
-    setting. Called once from inilialize_impl().
+    setting. Called once from initialize_impl().
     */
     raw_config_option_def def = raw_config_option_def_init();
 
@@ -351,7 +351,7 @@ int32_t ExtraPerimeterBelowArea::defined_config_keys(const char **keys) const no
     return int32_t(std::size(k_defined_config_keys));
 }
 
-void ExtraPerimeterBelowArea::inilialize_impl(storage_handle *) const
+void ExtraPerimeterBelowArea::initialize_impl() const
 {
     initialize_extra_perimeter_below_area_settings(m_orchestrator);
     add_extra_perimeter_below_area_gui_rules(m_orchestrator);

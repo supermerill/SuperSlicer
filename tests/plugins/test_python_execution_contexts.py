@@ -45,34 +45,6 @@ class PythonExecutionContextTests(unittest.TestCase):
         sys.path.remove(cls.generated_directory.name)
         cls.generated_directory.cleanup()
 
-    def make_common(self, step, payload, *, cancelled=False, progress=None, errors=None):
-        generated = self.generated
-        keepalive = []
-        cancel_cb = generated.PLUGIN_IS_CANCELLED(lambda _ctx: 1 if cancelled else 0)
-        warning_cb = generated.PLUGIN_REPORT(lambda _ctx, _message: None)
-        error_cb = generated.PLUGIN_REPORT(
-            lambda _ctx, message: errors.append(message.decode("utf-8")) if errors is not None else None
-        )
-        progress_cb = generated.PLUGIN_REPORT_PROGRESS(
-            lambda _ctx, value, message: progress.append(
-                (float(value), None if not message else message.decode("utf-8"))
-            ) if progress is not None else None
-        )
-        keepalive.extend((cancel_cb, warning_cb, error_cb, progress_cb, payload))
-        common = generated.PluginRunContext(
-            step=int(step),
-            print=ctypes.c_void_p(902),
-            plugin_storage=ctypes.c_void_p(900),
-            data=ctypes.c_void_p(ctypes.addressof(payload)),
-            host_context=ctypes.c_void_p(901),
-            is_cancelled=cancel_cb,
-            report_warning=warning_cb,
-            report_error=error_cb,
-            report_progress=progress_cb,
-        )
-        keepalive.append(common)
-        return common, keepalive
-
     def test_plugin_base_distinguishes_default_and_absent_exclusive_groups(self):
         singleton = self.api_module.PluginBase("test.singleton", 1)
         service = self.api_module.PluginBase("test.service", 1, exclusive_group="")
@@ -142,10 +114,6 @@ class PythonExecutionContextTests(unittest.TestCase):
                 self.assertEqual(len(allocated), 5 if failure == "points" else 2)
                 self.assertEqual(released, allocated)
                 self.assertEqual(live, {999})
-
-    def test_plugin_base_does_not_opt_into_clear(self):
-        plugin = self.api_module.PluginBase("test.no_clear", 1)
-        self.assertFalse(hasattr(plugin, "clear"))
 
     def test_pre_perimeter_record_wraps_borrowed_handles(self):
         """Read the original Print and object through the record lent by the batch."""
@@ -453,146 +421,61 @@ class PythonExecutionContextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             batch.object_at(0)
 
-    def test_progress_reports_visible_phase_and_finishes_after_all_runs(self):
-        reports = []
-        payload = self.generated.RunCtxPrepareInfill(ctypes.c_void_p(1), ctypes.c_void_p(2))
-        common, keepalive = self.make_common(
-            self.generated.STEP_PRE_INFILL, payload, progress=reports
-        )
-        progress = self.run_context.PluginProgress()
-        progress.reset(ctypes.addressof(common), 2, "Work {done}/{max}")
-        progress.add_max(2)
-        progress.increment()
-        progress.finish_run()
-        self.assertEqual(progress.done(), 1)
-        progress.increment()
-        progress.finish_run()
-
-        self.assertEqual(progress.done(), 2)
-        self.assertEqual(reports[-1], (1.0, "Work 2/2"))
-        progress.increment_by(-1)
-        self.assertEqual(progress.done(), 1)
-        self.assertTrue(keepalive)
-
-    def test_progress_finish_reports_terminal_completion_without_duplicates(self):
-        reports = []
-        payload = self.generated.RunCtxPrepareInfill(ctypes.c_void_p(1), ctypes.c_void_p(2))
-        common, keepalive = self.make_common(
-            self.generated.STEP_PRE_INFILL, payload, progress=reports
-        )
-        progress = self.run_context.PluginProgress()
-        progress.reset(ctypes.addressof(common), 1, "Work {done}/{max}")
-        progress.add_max(10)
-        progress.increment_by(4)
-        progress.finish_run()
-        self.assertEqual(reports[-1], (1.0, "Work 10/10"))
-        self.assertEqual(progress.done(), 10)
-
-        reports.clear()
-        progress.reset(ctypes.addressof(common), 2, "Work {done}/{max}")
-        progress.add_max(10)
-        progress.increment_by(4)
-        progress.finish_run()
-        self.assertEqual(reports, [(0.4, "Work 4/10")])
-
-        progress.finish_run()
-        self.assertEqual(reports[-1], (1.0, "Work 10/10"))
-        self.assertEqual(progress.done(), 10)
-        report_count = len(reports)
-        progress.finish_run()
-        self.assertEqual(len(reports), report_count)
-
-        reports.clear()
-        progress.reset(ctypes.addressof(common), 1, "Work {done}/{max}")
-        progress.add_max(10)
-        progress.increment_by(10)
-        self.assertEqual(len(reports), 1)
-        progress.finish_run()
-        self.assertEqual(len(reports), 1)
-        self.assertTrue(keepalive)
-
-    def test_progress_finish_keeps_the_next_phase_visible(self):
-        reports = []
-        payload = self.generated.RunCtxPrepareInfill(ctypes.c_void_p(1), ctypes.c_void_p(2))
-        common, keepalive = self.make_common(
-            self.generated.STEP_PRE_INFILL, payload, progress=reports
-        )
-        progress = self.run_context.PluginProgress()
-        progress.reset(ctypes.addressof(common), 1, "First {done}/{max}")
-        progress.add_max(10, phase=0)
-        progress.set_phase_format(1, "Second {done}/{max}")
-        progress.add_max(5, phase=1)
-        progress.increment_by(4, phase=0)
-        progress.finish_run(phase=0)
-
-        self.assertEqual(reports[-1], (0.0, "Second 0/5"))
-        self.assertTrue(keepalive)
-
-    def test_plugin_base_distinguishes_cancellation_from_failure(self):
+    def test_pipeline_setup_distinguishes_cancellation_from_failure(self):
+        """A stop has no diagnostic; a real setup failure prevents the run."""
         errors = []
-        payload = self.generated.RunCtxPrepareInfill(ctypes.c_void_p(1), ctypes.c_void_p(2))
-        common, keepalive = self.make_common(self.generated.STEP_PRE_INFILL, payload, errors=errors)
+        payload = self.generated.PipelinePrePerimeterPayload()
+        step = self.generated.STEP_PRE_PERIMETER
+        for reason in ("cancelled", "failure"):
+            with self.subTest(reason=reason):
+                errors.clear()
+                stopped = reason == "cancelled"
+                ran = []
+                host = types.SimpleNamespace(
+                    plugin_call_is_cancelled=lambda _call: stopped,
+                    plugin_call_report_error=lambda _call, message: errors.append(message.decode("utf-8")),
+                )
+                base = self.pipeline.PluginPipeline
 
-        class Plugin(self.api_module.PluginBase):
-            def __init__(self):
-                super().__init__("test.execution", self_outer.generated.STEP_PRE_INFILL)
+                class Provider(base):
+                    def pipeline_setup(self, execution):
+                        """Fail progress preparation unless the call has already stopped."""
+                        execution.call.throw_if_cancelled()
+                        raise RuntimeError("invalid progress format")
 
-            def setup(self, _address, _count):
-                raise self_outer.run_context.PluginCancelled()
+                    def pipeline_run(self, execution, session):
+                        """Record a run so a failed setup cannot silently proceed."""
+                        ran.append(True)
 
-            def run(self, _address):
-                raise RuntimeError("broken worker")
-
-        self_outer = self
-        plugin = Plugin()
-        plugin._slic3r_setup(ctypes.addressof(common), 3)
-        self.assertEqual(plugin.progress.run_count(), 3)
-        self.assertEqual(errors, [])
-        plugin._slic3r_run(ctypes.addressof(common))
-        self.assertEqual(errors, ["Python plugin run failed: broken worker"])
-        self.assertTrue(keepalive)
-
-    def test_plugin_base_reports_progress_initialization_failure(self):
-        errors = []
-        payload = self.generated.RunCtxPrepareInfill(ctypes.c_void_p(1), ctypes.c_void_p(2))
-        common, keepalive = self.make_common(self.generated.STEP_PRE_INFILL, payload, errors=errors)
-
-        class Plugin(self.api_module.PluginBase):
-            def __init__(self):
-                super().__init__("test.progress.failure", self_outer.generated.STEP_PRE_INFILL)
-                self.setup_called = False
-
-            def progress_message_format(self):
-                raise RuntimeError("invalid progress format")
-
-            def setup(self, _address, _count):
-                self.setup_called = True
-
-        self_outer = self
-        plugin = Plugin()
-        plugin._slic3r_setup(ctypes.addressof(common), 1)
-
-        self.assertFalse(plugin.setup_called)
-        self.assertEqual(errors, ["Python plugin setup failed: invalid progress format"])
-        self.assertTrue(keepalive)
+                provider = Provider("test.progress.failure", step)
+                api = types.SimpleNamespace(host=host)
+                session = provider._slic3r_pipeline_setup(api, step, 901, ctypes.addressof(payload))
+                if session is not None:
+                    provider._slic3r_pipeline_run(api, step, 901, ctypes.addressof(payload), session)
+                self.assertIsNone(session)
+                self.assertEqual(ran, [])
+                self.assertEqual(errors, [] if stopped else ["Python pipeline_setup failed: invalid progress format"])
 
     def test_parallel_helper_rethrows_worker_failure_after_native_callbacks(self):
         calls = []
 
         class Host:
             @staticmethod
-            def slic3r_parallel_for_storage(begin, end, user_data, callback):
+            def plugin_call_parallel_for(call, begin, end, callback, user_data):
                 for index in range(int(begin), int(end)):
-                    callback(index, ctypes.c_void_p(100 + index), user_data)
+                    callback(call, index, ctypes.c_void_p(100 + index), user_data)
+                return end - begin
 
-        def worker(index, storage):
+        def worker(_call, index, storage):
             calls.append((index, storage))
             if index == 1:
                 raise ValueError("worker failed")
 
-        api = types.SimpleNamespace(host=Host())
+        host = Host()
+        host.plugin_call_is_cancelled = lambda _call: False
+        call = self.run_context.PluginCall(types.SimpleNamespace(host=host), 901)
         with self.assertRaisesRegex(ValueError, "worker failed"):
-            self.run_context.parallel_for_storage_with_progress(api, 0, 3, None, None, worker)
+            call.serial_for(0, 3, worker)
         self.assertEqual(calls, [(0, 100), (1, 101)])
 
     def test_parallel_helper_releases_chained_tracebacks_before_scratch_destruction(self):
@@ -601,11 +484,12 @@ class PythonExecutionContextTests(unittest.TestCase):
         class Host:
             scratch_alive = False
 
-            def slic3r_parallel_for_storage(self, begin, end, user_data, callback):
+            def plugin_call_parallel_for(self, call, begin, end, callback, user_data):
                 for index in range(int(begin), int(end)):
                     self.scratch_alive = True
-                    callback(index, ctypes.c_void_p(100 + index), user_data)
+                    callback(call, index, ctypes.c_void_p(100 + index), user_data)
                     self.scratch_alive = False
+                return end - begin
 
         host = Host()
 
@@ -613,16 +497,17 @@ class PythonExecutionContextTests(unittest.TestCase):
             def __del__(self):
                 releases.append(host.scratch_alive)
 
-        def worker(_index, _storage):
+        def worker(_call, _index, _storage):
             scratch_object = ScratchOwned()
             try:
                 raise ValueError("inner failure")
             except ValueError as inner:
                 raise RuntimeError("outer failure") from inner
 
-        api = types.SimpleNamespace(host=host)
+        host.plugin_call_is_cancelled = lambda _call: False
+        call = self.run_context.PluginCall(types.SimpleNamespace(host=host), 901)
         with self.assertRaisesRegex(RuntimeError, "outer failure"):
-            self.run_context.parallel_for_storage_with_progress(api, 0, 1, None, None, worker)
+            call.serial_for(0, 1, worker)
         gc.collect()
 
         self.assertEqual(releases, [True])

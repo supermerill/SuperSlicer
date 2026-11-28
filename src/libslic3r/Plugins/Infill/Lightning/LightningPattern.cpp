@@ -33,7 +33,7 @@ const char *const *LightningPattern::dependencies_impl() const noexcept
 }
 int32_t LightningPattern::priority_impl() const noexcept { return 23; }
 
-void LightningPattern::inilialize_impl(storage_handle *) const
+void LightningPattern::initialize_impl() const
 {
     PatternHelpers::add_self_to_pattern_list(m_orchestrator, "lightning", "Lightning", {"fill_pattern"});
 }

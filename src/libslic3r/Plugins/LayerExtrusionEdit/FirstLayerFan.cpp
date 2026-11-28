@@ -83,7 +83,7 @@ private:
         return int32_t(std::size(k_defined));
     }
     // Register the owned option definitions before configuration freezes.
-    void inilialize_impl(storage_handle *) const override { initialize_settings(m_orchestrator); }
+    void initialize_impl() const override { initialize_settings(m_orchestrator); }
     // Build this Print's rank cache before starting parallel fan edits.
     std::unique_ptr<FirstLayerFanSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
     // Transform modifiable requests using cached source ranks and publish CLOSED context.

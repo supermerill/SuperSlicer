@@ -151,7 +151,10 @@ typedef uint16_t slicing_step_t;
 #endif
 
 /*
-Runtime service steps use the upper half of the 16-bit step namespace.
+Runtime extension steps use the upper half of the 16-bit step namespace.
+Providers on these steps register settings and can be selected, but do
+not run. The same applies to private numeric IDs outside the built-in
+steps and reserved values.
 
 Plugins should not choose a number from this range directly. Call
 orchestrator_register_step() with a stable namespaced name and keep the

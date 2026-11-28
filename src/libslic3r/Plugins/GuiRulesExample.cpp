@@ -23,16 +23,15 @@ place them in the GUI, and exercise the available GUI-rule conditions.
 
 Initialization creates the test settings with create_rule_test_option(), adds
 one print.ui fragment containing those settings, and registers the rules with
-GuiRule. The host evaluates those rules when the configuration or
-the referenced setting changes; the plugin does not evaluate them in
-run_impl(), which is intentionally empty.
+GuiRule. The host evaluates those rules when the configuration or the
+referenced setting changes. The provider has no execution interface.
 
 The normal call flow is:
 
     register_gui_rules_example_plugin()
     `-- GuiRulesExample::instance()
         `-- orchestrator_register_plugin()
-            `-- GuiRulesExample::inilialize_impl()
+            `-- GuiRulesExample::initialize_impl()
                 |-- create_rule_test_option() for each test setting
                 |-- orchestrator_add_ui_fragment("print.ui", ...)
                 `-- GuiRule::activate(...).when_*() for each activation condition
@@ -180,7 +179,7 @@ const char *GuiRulesExample::print_ui_fragment() noexcept
            "end_line\n";
 }
 
-void GuiRulesExample::inilialize_impl(storage_handle *) const
+void GuiRulesExample::initialize_impl() const
 {
     create_rule_test_option(m_orchestrator, "plugin_gui_rule_test_bool_true_condition", RAW_CO_BOOL, "Test bool true condition", "1");
     create_rule_test_option(m_orchestrator, "plugin_gui_rule_test_bool_true_target", RAW_CO_BOOL, "Enabled by bool true", "0");
@@ -234,10 +233,6 @@ void GuiRulesExample::inilialize_impl(storage_handle *) const
         .when_int_not_equals("perimeter_generator", int(Slic3r::PerimeterGeneratorType::Arachne))
         .when_true("plugin_gui_rule_test_thin_walls")
         .add_to(m_orchestrator);
-}
-
-void GuiRulesExample::run_impl(const plugin_run_context *) const
-{
 }
 
 void register_gui_rules_example_plugin(orchestrator_handle *orch)

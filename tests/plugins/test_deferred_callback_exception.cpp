@@ -16,7 +16,19 @@
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Api/plugin/cpp/DeferredCallbackException.hpp"
-#include "libslic3r/Api/plugin/cpp/ParallelFor.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "support_tree_test_helpers.hpp"
+
+// Run a borrowed loop; publish progress only after a successful job.
+template<class Work>
+void run_with_progress(slic3r_api::PluginCall call, uint32_t count,
+                       slic3r_api::PluginCallProgress &progress, Work &&work)
+{
+    call.parallel_for(0, count, [&](slic3r_api::PluginCall, uint32_t index, storage_handle *scratch) {
+        work(index, scratch);
+        progress.increment();
+    });
+}
 
 using slic3r_api::DeferredCallbackException;
 
@@ -77,35 +89,16 @@ TEST_CASE("Deferred callback exceptions keep exactly one exception when several 
     CHECK_THROWS_WITH(deferred.rethrow_if_captured(), "thread " + std::to_string(winner_id.load()));
 }
 
-namespace {
-// A run context that reports the given flag as its cancellation state.
-plugin_run_context cancellation_context(std::atomic<bool> &cancelled)
-{
-    plugin_run_context context = {};
-    context.host_context = reinterpret_cast<plugin_host_context *>(&cancelled);
-    context.is_cancelled = [](plugin_host_context *host) {
-        return reinterpret_cast<std::atomic<bool> *>(host)->load() ? 1 : 0;
-    };
-    return context;
-}
-
-// A progress counter that expects `jobs` work units and reports to no host.
-void init_progress(slic3r_api::PluginProgress &progress, uint32_t jobs)
-{
-    progress.reset(nullptr, 1, nullptr);
-    progress.add_max(jobs);
-}
-} // namespace
 
 TEST_CASE("The parallel loop wrapper does not run a job of an already cancelled context and rethrows after the call",
           "[plugins][callback-boundary]")
 {
-    std::atomic<bool> cancelled{ true };
-    const plugin_run_context context = cancellation_context(cancelled);
-    slic3r_api::PluginProgress progress;
-    init_progress(progress, 16);
+    Slic3r::Test::SupportTree::SupportTestExecution execution;
+    execution.stop();
+    slic3r_api::PluginCallProgress progress(execution.call());
+    progress.add_max(16);
     std::atomic<int> ran{ 0 };
-    CHECK_THROWS_AS(slic3r_api::parallel_for_storage_with_progress(0, 16, &context, &progress,
+    CHECK_THROWS_AS(run_with_progress(execution.call(), 16, progress,
                         [&ran](uint32_t, storage_handle *) { ++ran; }),
                     slic3r_api::PluginCancelled);
     CHECK(ran.load() == 0);
@@ -119,11 +112,12 @@ TEST_CASE("The parallel loop wrapper rethrows the first exception, skips the lat
 {
     tbb::task_arena single_thread(1);
     single_thread.execute([] {
-        slic3r_api::PluginProgress progress;
-        init_progress(progress, 10);
+        const Slic3r::Test::SupportTree::SupportTestExecution execution;
+        slic3r_api::PluginCallProgress progress(execution.call());
+        progress.add_max(10);
         std::atomic<int> started{ 0 };
         std::atomic<int> completed{ 0 };
-        CHECK_THROWS_WITH(slic3r_api::parallel_for_storage_with_progress(0, 10, nullptr, &progress,
+        CHECK_THROWS_WITH(run_with_progress(execution.call(), 10, progress,
                               [&](uint32_t, storage_handle *) {
                                   const int ticket = ++started;
                                   if (ticket == 4)
@@ -139,13 +133,13 @@ TEST_CASE("The parallel loop wrapper rethrows the first exception, skips the lat
         CHECK(progress.done() == 3);
 
         // The same loop with a worker that does not fail runs every job and counts them all.
-        progress.reset(nullptr, 1, nullptr);
-        progress.add_max(10);
+        slic3r_api::PluginCallProgress success(execution.call());
+        success.add_max(10);
         std::atomic<int> ran{ 0 };
-        CHECK_NOTHROW(slic3r_api::parallel_for_storage_with_progress(0, 10, nullptr, &progress,
+        CHECK_NOTHROW(run_with_progress(execution.call(), 10, success,
                           [&ran](uint32_t, storage_handle *) { ++ran; }));
         CHECK(ran.load() == 10);
-        CHECK(progress.done() == 10);
+        CHECK(success.done() == 10);
     });
 }
 
@@ -153,10 +147,11 @@ TEST_CASE("The parallel loop wrapper rethrows the first exception, skips the lat
 // a job that did not finish is never counted.
 TEST_CASE("The parallel loop wrapper rethrows one exception when every job fails", "[plugins][callback-boundary]")
 {
-    slic3r_api::PluginProgress progress;
-    init_progress(progress, 64);
+    const Slic3r::Test::SupportTree::SupportTestExecution execution;
+    slic3r_api::PluginCallProgress progress(execution.call());
+    progress.add_max(64);
     std::atomic<int> started{ 0 };
-    CHECK_THROWS_AS(slic3r_api::parallel_for_storage_with_progress(0, 64, nullptr, &progress,
+    CHECK_THROWS_AS(run_with_progress(execution.call(), 64, progress,
                         [&started](uint32_t, storage_handle *) {
                             ++started;
                             throw std::invalid_argument("failing job");
@@ -200,10 +195,11 @@ TEST_CASE("The scratch storage of a failing job is destroyed before the caller h
     std::atomic<bool> destroyed{ false };
     bool destroyed_when_handled = false;
     bool handled = false;
-    slic3r_api::PluginProgress progress;
-    init_progress(progress, 1);
+    const Slic3r::Test::SupportTree::SupportTestExecution execution;
+    slic3r_api::PluginCallProgress progress(execution.call());
+    progress.add_max(1);
     try {
-        slic3r_api::parallel_for_storage_with_progress(0, 1, nullptr, &progress,
+        run_with_progress(execution.call(), 1, progress,
             [&destroyed](uint32_t, storage_handle *scratch) {
                 store_witness(scratch, destroyed);
                 throw std::runtime_error("job failed after storing");
@@ -216,31 +212,25 @@ TEST_CASE("The scratch storage of a failing job is destroyed before the caller h
     CHECK(destroyed_when_handled);
 }
 
-TEST_CASE("The C callback of the parallel loop wrapper lets no exception out", "[plugins][callback-boundary]")
+TEST_CASE("The typed callback contains a failure and joins its scratch", "[plugins][callback-boundary]")
 {
-    std::atomic<bool> destroyed{ false };
-    const auto worker = [&destroyed](uint32_t, storage_handle *scratch) {
-        store_witness(scratch, destroyed);
-        throw std::runtime_error("job failed");
-    };
-    using Worker = std::decay_t<decltype(worker)>;
-    slic3r_api::PluginProgress progress;
-    init_progress(progress, 1);
-    slic3r_api::detail::ParallelForStorageWithProgressData<Worker> data{ nullptr, &progress, worker, {} };
-    Slic3r::PluginStorage scratch;
-
-    // The bridge is what the host loop calls: it must return normally and keep the failure for the caller.
-    CHECK_NOTHROW(slic3r_api::detail::parallel_for_storage_with_progress_bridge<Worker>(
-        0, reinterpret_cast<storage_handle *>(&scratch), &data));
-    CHECK(data.failure.captured());
+    const Slic3r::Test::SupportTree::SupportTestExecution execution;
+    std::atomic<bool> destroyed{false};
+    std::atomic_uint entered{0};
+    slic3r_api::PluginCallProgress progress(execution.call());
+    progress.add_max(2);
+    tbb::task_arena serial(1);
+    serial.execute([&] {
+        CHECK_THROWS_WITH(run_with_progress(execution.call(), 2, progress, [&](uint32_t, storage_handle *scratch) {
+            ++entered;
+            store_witness(scratch, destroyed);
+            throw std::runtime_error("job failed");
+        }), "job failed");
+    });
+    CHECK(entered.load() == 1);
     CHECK(progress.done() == 0);
-    CHECK_THROWS_AS(data.failure.rethrow_if_captured(), std::runtime_error);
-
-    // Once failed, a second call returns at once without running the worker (the witness would be stored again).
-    CHECK(scratch.size() == 1);
-    CHECK_NOTHROW(slic3r_api::detail::parallel_for_storage_with_progress_bridge<Worker>(
-        1, reinterpret_cast<storage_handle *>(&scratch), &data));
-    CHECK(scratch.size() == 1);
+    CHECK(destroyed.load());
+    CHECK_FALSE(execution.call().cancelled());
 }
 
 TEST_CASE("Deferred callback exceptions are copyable values", "[plugins][callback-boundary]")

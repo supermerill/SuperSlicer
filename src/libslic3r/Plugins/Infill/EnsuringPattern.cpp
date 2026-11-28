@@ -858,7 +858,7 @@ private:
         return none;
     }
     int32_t priority_impl() const noexcept override { return 24; }
-    void inilialize_impl(storage_handle *) const override {
+    void initialize_impl() const override {
         PatternHelpers::add_self_to_pattern_list(m_orchestrator, "ensuring", "Ensuring", {"solid_fill_pattern"});
     }
     // Add thin-area and regular paths to the borrowed surface output.

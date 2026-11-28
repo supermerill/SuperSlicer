@@ -13,7 +13,7 @@
    step. Each worker uses its own scratch and publishes to its own object.
    Cancellation or worker failure leaves through the pipeline bridge.
 
-   inilialize_impl() -> declare_toolpath_preferences() [copy path selection defaults to the host]
+   initialize_impl() -> declare_toolpath_preferences() [copy path selection defaults to the host]
    pipeline_setup() -> PluginCallProgress() [expect every object to be checked]
    pipeline_run() -> run_support_family() [filter style and demand and publish typed layers]
        `-- generate_support() [project filled slabs below the demand]
@@ -32,7 +32,7 @@ SupportFamilyFilled &SupportFamilyFilled::instance(orchestrator_handle *orchestr
     return provider;
 }
 
-void SupportFamilyFilled::inilialize_impl(storage_handle *) const
+void SupportFamilyFilled::initialize_impl() const
 {
     Common::declare_toolpath_preferences(m_orchestrator, {"filled"},
         Common::legacy_toolpath_preferences(Common::k_legacy_sparse_id));

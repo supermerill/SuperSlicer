@@ -17,6 +17,8 @@
 extern "C" {
 #endif
 
+typedef struct print_handle print_handle;
+
 /*
 Synchronous inputs and output callbacks for a GCODE_READER provider.
 

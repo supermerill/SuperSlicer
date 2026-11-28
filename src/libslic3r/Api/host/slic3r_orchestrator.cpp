@@ -71,11 +71,6 @@ Representative direct calls (branches are not a timeline):
         |-- Orchestrator::property_contract_declared()
         `-- Orchestrator::register_property()
 
-    orchestrator_execute_plugin()
-        |-- to_orchestrator()
-        |-- host_orchestrator->owns_plugin()
-        |-- host_orchestrator->execute_plugin()
-        `-- execute_plugin() [use the shared stop policy]
 */
 
 extern "C" {
@@ -531,30 +526,6 @@ slicing_step_t orchestrator_plugin_step(const orchestrator_plugin_handle *plugin
     return host_plugin == nullptr ? STEP_NONE : host_plugin->get_step();
 }
 
-// Validate borrowed host and provider handles, run borrowed payloads with the worker's stop policy, and return status; exceptions become PLUGIN_ERROR.
-raw_plugin_execution_status orchestrator_execute_plugin(
-    orchestrator_handle *orch,
-    const orchestrator_plugin_handle *plugin,
-    const print_handle *print,
-    const raw_plugin_run_payload *payloads,
-    uint32_t run_count)
-{
-    try {
-        Slic3r::Orchestrator *host_orchestrator = to_orchestrator(orch);
-        Slic3r::Plugin *host_plugin = reinterpret_cast<Slic3r::Plugin *>(
-            const_cast<orchestrator_plugin_handle *>(plugin));
-        if (host_orchestrator == nullptr || !host_orchestrator->owns_plugin(host_plugin))
-            return RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT;
-
-        Slic3r::Print *host_print = reinterpret_cast<Slic3r::Print *>(
-            const_cast<print_handle *>(print));
-        return host_orchestrator->execute_plugin(*host_plugin, host_print, payloads, run_count,
-                                                 true);
-    } catch (...) {
-        return RAW_PLUGIN_EXECUTION_PLUGIN_ERROR;
-    }
-}
-
 void orchestrator_begin_plugin_package_load(orchestrator_handle *orch, const char *package_root)
 {
     if (orch == nullptr || package_root == nullptr || package_root[0] == '\0')
@@ -776,125 +747,6 @@ int32_t orchestrator_add_gui_rule(orchestrator_handle *orch, const raw_gui_rule 
         return -2;
     }
 }
-
-int orchestrator_plugin_is_cancelled(plugin_host_context *host_context)
-{
-    if (host_context == nullptr)
-        return 0;
-
-    // Poll user cancellation on the Print and plugin cancellation on the supplied execution.
-    // The generic runner can operate without a registered Print; it uses the shared legacy stop flag.
-    const bool print_cancelled =
-        host_context->print != nullptr && host_context->print->canceled();
-    const bool plugin_cancelled = host_context->run_context != nullptr ?
-        static_cast<Slic3r::Orchestrator::RunContext *>(host_context->run_context)->plugin_cancel_requested() :
-        (host_context->orchestrator != nullptr && host_context->orchestrator->is_plugin_cancelled());
-    return print_cancelled || plugin_cancelled ? 1 : 0;
-}
-
-// Logs the plugin warning, then queues a copy of the message on the orchestrator.
-// A NULL host context, plugin or message is tolerated; the caller keeps ownership
-// of the message. A lost warning must neither cross the C boundary nor stop the
-// step, so any failure is ignored (no message, no plugin stop).
-void orchestrator_plugin_report_warning(plugin_host_context *host_context, const char *message)
-{
-    try {
-        const char *plugin_id = host_context != nullptr && host_context->plugin != nullptr ?
-                                    host_context->plugin->get_id().c_str() :
-                                    "<unknown>";
-        BOOST_LOG_TRIVIAL(warning) << "Plugin warning from " << plugin_id << ": " << (message != nullptr ? message : "");
-
-        if (host_context != nullptr && host_context->orchestrator != nullptr)
-            host_context->orchestrator->add_plugin_message(Slic3r::Orchestrator::PluginMessageLevel::Warning,
-                                                           host_context->plugin,
-                                                           host_context->step,
-                                                           message);
-    } catch (...) {
-        // A lost warning must neither cross the C boundary nor stop the step: ignore the failure.
-    }
-}
-
-// Mark the call failed and copy or queue its diagnostic. Shared executions
-// claim their Print's stop and cause together; without a cancellable run the
-// shared flag suppresses duplicate reports.
-void orchestrator_plugin_report_error(plugin_host_context *host_context, const char *message)
-{
-    const bool shared_run = host_context != nullptr && host_context->first_error != nullptr &&
-        host_context->run_context != nullptr && host_context->cancel_on_error;
-    if (shared_run) {
-        auto &run = *static_cast<Slic3r::Orchestrator::RunContext *>(host_context->run_context);
-        if (orchestrator_plugin_is_cancelled(host_context) ||
-            !run.try_stop_on_plugin_error(host_context->plugin, host_context->execution_error))
-            return;
-    } else if (host_context != nullptr && host_context->first_error != nullptr &&
-        (orchestrator_plugin_is_cancelled(host_context) ||
-         host_context->first_error->exchange(true, std::memory_order_relaxed)))
-        return;
-    if (!shared_run && host_context != nullptr && host_context->execution_error != nullptr)
-        host_context->execution_error->store(true, std::memory_order_relaxed);
-    if (!shared_run && host_context != nullptr && host_context->orchestrator != nullptr && host_context->cancel_on_error) {
-        // Record the failing plugin only if no cause is known yet, so later errors keep the first cause.
-        if (host_context->run_context != nullptr)
-            static_cast<Slic3r::Orchestrator::RunContext *>(host_context->run_context)->request_plugin_cancel(host_context->plugin);
-        else if (host_context->plugin != nullptr)
-            host_context->orchestrator->request_plugin_cancel(*host_context->plugin, host_context->print);
-        else
-            host_context->orchestrator->request_plugin_cancel(host_context->print);
-    }
-
-    try {
-        const char *plugin_id = host_context != nullptr && host_context->plugin != nullptr ?
-                                    host_context->plugin->get_id().c_str() :
-                                    "<unknown>";
-        BOOST_LOG_TRIVIAL(error) << "Plugin error from " << plugin_id << ": " << (message != nullptr ? message : "");
-
-        if (host_context != nullptr && host_context->reported_error != nullptr)
-            *host_context->reported_error = message != nullptr ? message : "";
-
-        if (host_context != nullptr && host_context->orchestrator != nullptr &&
-            host_context->reported_error == nullptr) {
-            host_context->orchestrator->add_plugin_message(Slic3r::Orchestrator::PluginMessageLevel::Error,
-                                                           host_context->plugin,
-                                                           host_context->step,
-                                                           message);
-        }
-    } catch (...) {
-        // Diagnostic allocation failures must not escape the C ABI or erase the error state.
-    }
-}
-
-// Clamps the progress to [0, 1], rounds it to a percentage and publishes it as the
-// secondary status, with the message or "Plugin <id>" when the message is NULL or
-// empty. A NULL host context, print or plugin is tolerated; the caller keeps
-// ownership of the message. A non-finite progress is ignored: NaN has no defined
-// integer conversion and the infinities are not a valid progress. A lost progress update must neither
-// cross the C boundary nor stop the step, so any failure is ignored.
-void orchestrator_plugin_report_progress(plugin_host_context *host_context, double progress, const char *message)
-{
-    if (host_context == nullptr || host_context->print == nullptr)
-        return;
-    if (!std::isfinite(progress))
-        return;
-
-    try {
-        const int percent = int(std::clamp(progress, 0.0, 1.0) * 100.0 + 0.5);
-        if (message != nullptr && message[0] != '\0') {
-            host_context->print->set_status(percent,
-                                            message,
-                                            Slic3r::PrintBase::SlicingStatus::SECONDARY_STATE);
-            return;
-        }
-
-        const std::string plugin_id = host_context->plugin != nullptr ? host_context->plugin->get_id() : "<unknown>";
-        const std::string message_text = "Plugin " + plugin_id;
-        host_context->print->set_status(percent,
-                                        message_text,
-                                        Slic3r::PrintBase::SlicingStatus::SECONDARY_STATE);
-    } catch (...) {
-        // A lost progress update must neither cross the C boundary nor stop the step: ignore the failure.
-    }
-}
-
 int32_t orchestrator_set_error_message(orchestrator_handle *orchestrator, const char *message)
 {
     if (orchestrator == nullptr)

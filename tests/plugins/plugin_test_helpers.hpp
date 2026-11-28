@@ -102,8 +102,6 @@ void register_support_pattern_service_test_provider(orchestrator_handle *orchest
 // Register and initialize the shared plugin runtime and FFF/SLA print config caches once; call before constructing Slic3r::Print or DynamicPrintConfig::full_print_config(). Missing expected plugins log an error and call assert(false), not a return value.
 void ensure_plugin_test_runtime_initialized();
 bool python_plugin_test_runtime_available();
-// Return the owned startup snapshot, unaffected by tests clearing live reports.
-const PluginPackageLoadReport &python_invalid_clear_package_report();
 // Borrow the saved service package report, unaffected by tests clearing live reports.
 const PluginPackageLoadReport &python_service_admission_report();
 // Borrow the saved package report for a preference below or above the signed 32-bit range.

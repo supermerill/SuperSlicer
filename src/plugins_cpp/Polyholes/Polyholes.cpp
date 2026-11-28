@@ -475,7 +475,7 @@ const char *Polyholes::print_ui_fragment() noexcept
            "end_line\n";
 }
 
-void Polyholes::inilialize_impl(storage_handle *storage) const {
+void Polyholes::initialize_impl() const {
 
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "hole_to_polyhole";

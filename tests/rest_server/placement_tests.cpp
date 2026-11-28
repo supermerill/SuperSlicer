@@ -291,7 +291,7 @@ TEST_CASE("Applied arrangement Print exposes skirt metadata", "[placement]")
     Model scene = make_cube_scene(20., 20., 20.);
     Orchestrator::RunContext run_context;
     Print print;
-    Orchestrator::RunScope run_scope = Orchestrator::instance().enter_run(run_context, &print);
+    Orchestrator::RunRegistration run_scope = Orchestrator::instance().register_run(print, run_context);
     for (ModelObject *object : scene.object_ptrs())
         print.auto_assign_extruders(object);
     print.apply(scene, config);

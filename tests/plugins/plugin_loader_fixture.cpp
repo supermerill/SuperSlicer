@@ -88,10 +88,10 @@ struct Abi3PluginVtable {
     plugin_used_config_keys_fn used_config_keys;
     plugin_defined_config_keys_fn defined_config_keys;
     void (*initialize)(void *, storage_handle *);
-    plugin_setup_fn setup;
-    plugin_setup_run_fn setup_run;
-    plugin_run_fn run;
-    plugin_clear_fn clear;
+    void (*setup)(void *, const struct plugin_run_context *, uint32_t);
+    void (*setup_run)(void *, const struct plugin_run_context *);
+    void (*run)(void *, const struct plugin_run_context *);
+    int32_t (*clear)(void *, const print_handle *, storage_handle *);
 };
 static_assert(offsetof(Abi3PluginVtable, get_id) == 0, "ABI3 has no size prefix.");
 #endif
@@ -134,7 +134,9 @@ extern "C" SLIC3R_PLUGIN_API int32_t slic3r_plugin_abi_version(
     requirements[SLIC3R_PLUGIN_API_COUNT].major = 1;
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_BAD_API_MAJOR
-    requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES] = {5, 1};
+    // Freeze the last ABI pair that admitted the generic lifecycle.
+    requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES] = {6, 0};
+    requirements[SLIC3R_PLUGIN_API_ORCHESTRATOR] = {5, 1};
 #endif
 #ifdef SLIC3R_TEST_PLUGIN_ABI3
     requirements[SLIC3R_PLUGIN_API_PLUGIN_TYPES].major = 3;
@@ -250,7 +252,7 @@ extern "C" SLIC3R_PLUGIN_API void register_deferred_infill_fixture(
         table.get_plugin_data = [](void *ctx) -> const raw_plugin_descriptor * {
             return static_cast<const raw_plugin_descriptor *>(ctx);
         };
-        table.initialize = [](void *, storage_handle *) -> int32_t { return PLUGIN_ERROR_OK; };
+        table.initialize = [](void *) -> int32_t { return PLUGIN_ERROR_OK; };
         table.get_interface = [](void *, const char *) -> const raw_interface_header * { return &pipeline.header; };
         return table;
     }();
@@ -287,7 +289,7 @@ extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *host)
         result.struct_size = sizeof(result);
         result.api_version = {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR};
         result.get_plugin_data = [](void *) { return &descriptor; };
-        result.initialize = [](void *, storage_handle *) -> int32_t {
+        result.initialize = [](void *) -> int32_t {
 #ifdef SLIC3R_TEST_CONTRACT_INIT_FAIL
             return PLUGIN_ERROR_GENERAL;
 #else

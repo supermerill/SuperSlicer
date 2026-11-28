@@ -21,7 +21,7 @@ private:
     slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
-    void inilialize_impl(storage_handle *storage) const override;
+    void initialize_impl() const override;
     // Build object trees in isolated scratch and return owned caches after joining.
     void *prepare_pattern(PluginCall call, const run_ctx_infill_pattern_init &batch) const override;
     // Generate one borrowed surface using its object's immutable trees.

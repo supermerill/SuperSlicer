@@ -36,7 +36,6 @@ import slic3r_api_generated as _raw
 
 from slic3r_abi import abi_requires_headers
 from slic3r_api_generated import (
-    PluginRunContext,
     RawInfillPatternParams,
     RawFinalInfillReplacement,
     RunCtxExtrusionEdition,
@@ -74,7 +73,7 @@ from slic3r_printing_plan_views import (
     PrintingPlan,
 )
 from slic3r_surface_views import Surface
-from slic3r_run_context import PluginCall, PluginRunContextView, _exception_snapshot, _raise_exception_snapshot
+from slic3r_run_context import PluginCall, _exception_snapshot, _raise_exception_snapshot
 
 if TYPE_CHECKING:
     from steps.gcode_firmware import GCodeFirmwareView
@@ -99,38 +98,6 @@ def _address(handle) -> int:
 
 def _void_p(handle) -> ctypes.c_void_p:
     return ctypes.c_void_p(_address(handle))
-
-
-class _PayloadContext(PluginRunContextView):
-    """Shared validated storage for one borrowed ctypes step payload."""
-
-    def __init__(self, api, common: PluginRunContext, payload_ptr) -> None:
-        super().__init__(api, common)
-        self._payload_ptr = payload_ptr
-        self.payload = payload_ptr.contents
-
-    @classmethod
-    def _from_run_context(cls, api, run_ctx_address: int, step: int, payload_type, required=()):
-        if not run_ctx_address:
-            return None
-        common = PluginRunContext.from_address(int(run_ctx_address))
-        if common.step != step or not common.data:
-            return None
-        payload_ptr = ctypes.cast(common.data, ctypes.POINTER(payload_type))
-        payload = payload_ptr.contents
-        if any(not getattr(payload, field) for field in required):
-            return None
-        return cls(api, common, payload_ptr)
-
-
-class _PrintObjectContext(_PayloadContext):
-    """Base for simple object steps with borrowed read-only Print and Object."""
-
-    def _print(self) -> Print:
-        return Print(self.api, self.payload.print)
-
-    def _object(self) -> Object:
-        return Object(self.api, self.payload.object)
 
 
 @abi_requires_headers("steps/slic3r_step_pre_perimeter.h")

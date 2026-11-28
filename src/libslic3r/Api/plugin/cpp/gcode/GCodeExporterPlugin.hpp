@@ -101,10 +101,6 @@ protected:
 private:
     // Expose the dedicated interface and disable the unused legacy lifecycle.
     plugin_get_interface_fn get_interface_impl() const noexcept final { return &get_export_table; }
-    // Do not expose generic run or cleanup callbacks.
-    bool legacy_lifecycle_enabled_impl() const noexcept final { return false; }
-    // Satisfy the base class without adding a legacy execution path.
-    void run_impl(const plugin_run_context *) const final {}
 
     // Report STEP_EXPORT as this provider's step.
     slicing_step_t step_impl() const noexcept final { return STEP_EXPORT; }

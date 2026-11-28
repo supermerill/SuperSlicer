@@ -204,7 +204,7 @@ TEST_CASE("ClassicPerimeterGenerator is registered and selectable", "[plugins][p
     CHECK(plugin->get_step() == STEP_PERIMETER);
     CHECK(plugin->get_priority() == 0);
     CHECK(plugin->get_exclusive_group_priority() == 0);
-    CHECK_FALSE(plugin->has_legacy_lifecycle());
+
     const raw_pipeline_interface *table = plugin->pipeline_interface();
     REQUIRE(table != nullptr);
     CHECK(table->header.struct_size == sizeof(raw_pipeline_interface));

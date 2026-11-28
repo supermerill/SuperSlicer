@@ -98,10 +98,10 @@ using namespace Slic3r;
 using namespace Slic3r::Printing;
 using slic3r_api::PluginPropertyKey;
 
-// Borrow the complete function table with its byte count; optional cleanup/preference functions are null, and no changes or failures occur.
+// Borrow the complete function table without changes to the recorder or its metadata.
 const plugin_vtable *plan_event_editor_vtable();
 // Ignore borrowed initialization arguments and return success without state changes or failure.
-int32_t plan_event_editor_initialize(void *, storage_handle *);
+int32_t plan_event_editor_initialize(void *);
 
 static_assert(sizeof(extruder_index_t) == sizeof(int16_t));
 static_assert(std::is_signed<extruder_index_t>::value);
@@ -415,7 +415,7 @@ void prepare_plan_event_editor_data(PlanEventEditorState &state, slicing_step_t 
         "Records global plan event scheduling.", "", state.priority,
         RAW_PLUGIN_DEFAULT_EXCLUSIVE_GROUP_PRIORITY, {}, 0, 0, nullptr, nullptr};
 }
-int32_t plan_event_editor_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
+int32_t plan_event_editor_initialize(void *) { return PLUGIN_ERROR_OK; }
 
 // Record the single whole-plan payload and lend the test recorder as a session.
 void *plan_event_editor_setup(void *ctx, const plugin_call_context *, void *work)
@@ -463,8 +463,7 @@ const plugin_vtable *plan_event_editor_vtable()
         [](void *ctx, const char *id) -> const raw_interface_header * {
             return std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID
                 ? &static_cast<PlanEventEditorState *>(ctx)->pipeline.header : nullptr;
-        },
-        nullptr, nullptr, nullptr, nullptr
+        }
     };
     return &table;
 }
@@ -1725,9 +1724,6 @@ void register_ordering_boundary_probe()
                 [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
             return std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID ? &ordering.header : nullptr;
         };
-        value.setup = nullptr;
-        value.setup_run = nullptr;
-        value.run = nullptr;
         return value;
     }();
     prepare_plan_event_editor_data(g_ordering_boundary_probe, STEP_ORDERING);
@@ -2008,7 +2004,7 @@ TEST_CASE("Shipped extrusion editors publish pipeline tables", "[plugins][extrus
         const Plugin *plugin = Orchestrator::instance().get_plugin(id);
         REQUIRE(plugin != nullptr);
         CHECK(plugin->pipeline_interface() != nullptr);
-        CHECK_FALSE(plugin->has_legacy_lifecycle());
+
     }
 }
 

@@ -320,7 +320,7 @@ TEST_CASE("InfillRegionCompatibilitySplitter leaves the source intact on append 
     pipeline_surface_generation_payload payload{1, &record};
     Orchestrator::RunContext run;
     {
-        const Orchestrator::RunScope scope = host.enter_run(run, &print);
+        const Orchestrator::RunRegistration scope = host.register_run(print, run);
         CHECK_THROWS_AS(Slic3r::Test::Plugins::run_pipeline_plugin(host, print, STEP_SURFACE_GENERATION, *plugin, &payload),
                         Steps::Detail::PluginStopped);
     }

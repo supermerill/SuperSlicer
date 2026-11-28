@@ -17,7 +17,7 @@
  *
  * How the host calls this plugin:
  *   register_simple_xy_size_compensation_plugin()   registers the plugin
- *   inilialize_impl()                               defines the settings above
+ *   initialize_impl()                               defines the settings above
  *   pipeline_run() -> compensate_object()            one joined worker per object at STEP_POST_SLICING,
  *                                                   after slicing and before perimeters
  *
@@ -362,7 +362,7 @@ int32_t SimpleXYSizeCompensation::defined_config_keys(const char **keys) const n
     return int32_t(std::size(k_defined_config_keys));
 }
 
-void SimpleXYSizeCompensation::inilialize_impl(storage_handle *) const
+void SimpleXYSizeCompensation::initialize_impl() const
 {
     // These are plugin-owned REGION options. Their legacy visibility is retained without vendor-only flags.
     define_region_option(m_orchestrator, k_outer_key, RAW_CO_FLOAT, RAW_OPTION_LEVEL_ADVANCED,

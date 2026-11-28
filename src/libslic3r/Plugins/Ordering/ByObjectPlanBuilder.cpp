@@ -54,7 +54,7 @@ The provider owns object order, height step, height limit, island and first-laye
 Their activation rules keep them editable only for the selected By object mode.
 
     register_by_object_plan_builder_plugin() -> register the alternative provider
-        ByObjectPlanBuilder::inilialize_impl() -> define settings and activation rules
+        ByObjectPlanBuilder::initialize_impl() -> define settings and activation rules
         ByObjectPlanBuilder::pipeline_setup() -> allocate an empty session
         ByObjectPlanBuilder::pipeline_run() -> replace the plan
             build_plan_by_object() -> order instances and visit event bands
@@ -542,7 +542,7 @@ private:
         return 8;
     }
     // Define the provider's settings and rules once without taking ownership of host storage.
-    void inilialize_impl(storage_handle *) const override
+    void initialize_impl() const override
     {
         initialize_by_object_settings(m_orchestrator);
     }

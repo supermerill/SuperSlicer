@@ -326,7 +326,7 @@ private:
         return none;
     }
     int32_t priority_impl() const noexcept override { return 9; }
-    void inilialize_impl(storage_handle *) const override {
+    void initialize_impl() const override {
         PatternHelpers::add_self_to_pattern_list(m_orchestrator, "concentric", "Concentric",
             {"fill_pattern", "top_fill_pattern", "bottom_fill_pattern", "solid_fill_pattern"});
     }

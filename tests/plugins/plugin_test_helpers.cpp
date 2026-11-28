@@ -186,6 +186,14 @@ Representative direct calls (branches are not a timeline):
 
 namespace Slic3r::Test::Plugins {
 
+// Reject a plugin without a validated table, then dispatch in the Print's
+// context. Borrow the payload for the call; it must match the step and Print.
+void run_pipeline_plugin(Orchestrator &host, Print &print, slicing_step_t step, Plugin &plugin, void *payload);
+// Fail with instructions if this process has disabled the linked provider for the DLL test.
+void require_linked_flat_area_layer_height();
+// Register and activate the metadata providers before option initialization,
+// or deactivate them after it; failed registration or activation throws.
+void activate_metadata_only_providers(Orchestrator &host, bool active);
 ScopedPrintRun::ScopedPrintRun(Orchestrator &host, Print &print)
     : m_scope(host.register_run(print, [&]() -> Orchestrator::RunContext & {
         if (Orchestrator::RunContext *existing = host.find_run_context(&print))
@@ -316,7 +324,7 @@ private:
     // existing float key, which the host rejects and uses to disable that provider. The C API
     // copies the definition, produces no direct output, and reports registration failure through
     // the startup diagnostic.
-    void inilialize_impl(storage_handle *) const override
+    void initialize_impl() const override
     {
         raw_config_option_def definition = raw_config_option_def_init();
         definition.opt_key = m_fail_initialization ? m_read_key : m_defined_key;
@@ -365,7 +373,6 @@ bool g_empty_option_list_error_reported = false;
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
 
 bool g_python_plugins_loaded = false;
-Slic3r::PluginPackageLoadReport g_python_invalid_clear_package_report;
 Slic3r::PluginPackageLoadReport g_python_service_admission_report;
 Slic3r::PluginPackageLoadReport g_python_priority_low_report;
 Slic3r::PluginPackageLoadReport g_python_priority_high_report;
@@ -469,12 +476,7 @@ bool load_python_plugins_for_tests(orchestrator_handle *orchestrator)
     sink->flush();
     boost::log::core::get()->remove_sink(sink);
     g_python_metadata_warnings = messages->str();
-    const Slic3r::PluginPackageLoadReport *report = Slic3r::Orchestrator::instance().plugin_package_load_report(
-        "python.test.clear.invalid_registration");
-    if (report == nullptr)
-        throw std::runtime_error("Invalid Python clear package was not discovered.");
-    g_python_invalid_clear_package_report = *report;
-    report = Slic3r::Orchestrator::instance().plugin_package_load_report("python.test.service_admission.missing");
+    const Slic3r::PluginPackageLoadReport *report = Slic3r::Orchestrator::instance().plugin_package_load_report("python.test.service_admission.missing");
     if (report == nullptr)
         throw std::runtime_error("Python service admission package was not discovered.");
     g_python_service_admission_report = *report;
@@ -1224,12 +1226,14 @@ void ensure_plugin_test_runtime_initialized()
         // An isolated import case needs the startup enum built without the object provider.
         if (std::getenv("SLIC3R_TEST_WITHOUT_BY_OBJECT") != nullptr)
             orchestrator.set_plugin_active("ordering.plan_builder.by_object", false);
+        activate_metadata_only_providers(orchestrator, true);
         register_exclusive_step_group_options(orchestrator);
         // An isolated test run can prove that another encoder publishes every
         // shared option before PNG has ever been initialized.
         const bool without_png = std::getenv("SLIC3R_TEST_THUMBNAILS_WITHOUT_PNG") != nullptr;
         if (without_png) orchestrator.set_plugin_active("PNG", false);
         orchestrator.initialize_plugins();
+        activate_metadata_only_providers(orchestrator, false);
         if (without_png) orchestrator.set_plugin_active("PNG", true);
         // Test-only defaults must precede option finalization and typed-config caches. The registered definition owns its
         // replacement bool; a missing/incompatible visibility option fails startup rather than silently enabling raytracing.
@@ -1350,12 +1354,6 @@ const std::string &python_metadata_warnings()
 {
     ensure_plugin_test_runtime_initialized();
     return g_python_metadata_warnings;
-}
-
-const PluginPackageLoadReport &python_invalid_clear_package_report()
-{
-    ensure_plugin_test_runtime_initialized();
-    return g_python_invalid_clear_package_report;
 }
 
 const PluginPackageLoadReport &python_service_admission_report()

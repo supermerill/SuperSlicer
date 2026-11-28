@@ -32,7 +32,6 @@
 #endif
 #include <string.h>
 #include "libslic3r/Api/plugin/c/slic3r_volume.h"
-#include "libslic3r/Api/plugin/c/slic3r_plugin_run_context.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_call_context.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_types.h"
 #include "libslic3r/Api/plugin/c/slic3r_pipeline_interface.h"
@@ -71,7 +70,16 @@ _Static_assert(SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_SURFACE) == 1,
 _Static_assert(offsetof(plugin_vtable, struct_size) == 0, "Table size offset");
 _Static_assert(offsetof(plugin_vtable, api_version) == 4, "Table version offset");
 _Static_assert(offsetof(plugin_vtable, get_plugin_data) == 8, "Table getter offset");
-_Static_assert(offsetof(plugin_vtable, get_interface) < offsetof(plugin_vtable, setup), "Interface precedes legacy callbacks");
+_Static_assert(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR == 7 && SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR == 0,
+    "Plugin ABI version");
+_Static_assert(offsetof(plugin_vtable, initialize) == 8 + sizeof(plugin_get_plugin_data_fn), "Initializer offset");
+_Static_assert(offsetof(plugin_vtable, get_interface) == 8 + 2 * sizeof(plugin_get_plugin_data_fn),
+    "Interface lookup offset");
+_Static_assert(sizeof(plugin_vtable) == 8 + 3 * sizeof(plugin_get_plugin_data_fn) &&
+               sizeof(plugin_vtable) == offsetof(plugin_vtable, get_interface) + sizeof(plugin_get_interface_fn),
+    "Table ends after interface lookup");
+_Static_assert(_Generic((plugin_initialize_fn)0, int32_t (*)(void *): 1, default: 0), "Initialize takes only context");
+_Static_assert(SLIC3R_PLUGIN_API_ORCHESTRATOR == 17 && SLIC3R_PLUGIN_API_PLUGIN == 19, "ABI ID 18 stays reserved");
 _Static_assert(SLIC3R_PLUGIN_API_PIPELINE_INTERFACE == 63, "Pipeline interface ABI ID");
 _Static_assert(SLIC3R_PLUGIN_API_PERIMETER_GENERATION_MODULE == 64, "Perimeter module interface ABI ID");
 _Static_assert(SLIC3R_PLUGIN_API_INFILL_RECIPE_MODIFIER == 66, "Infill recipe modifier ABI ID");
@@ -84,9 +92,9 @@ _Static_assert(SLIC3R_PLUGIN_API_STEP_SEAM_PLACER_MAJOR == 4u &&
                offsetof(raw_seam_placer_interface, header) == 0, "Seam placer uses the v4 typed table");
 _Static_assert(SLIC3R_PLUGIN_API_STEP_BRIDGE_DETECTOR_MAJOR == 2 &&
                SLIC3R_PLUGIN_API_BRIDGE_DETECTOR_MAJOR == 2 &&
-               SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 5 &&
+               SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 6 &&
                offsetof(raw_bridge_detector_interface, header) == 0,
-               "Bridge detector uses typed v2 and orchestrator v5");
+               "Bridge detector uses typed v2 and orchestrator v6");
 _Static_assert(_Generic(((raw_bridge_detector_interface *)0)->create,
     void *(*)(void *, const plugin_call_context *, const bridge_detector_create_input *): 1, default: 0) &&
     _Generic(((raw_bridge_detector_interface *)0)->destroy,
@@ -98,19 +106,19 @@ _Static_assert(SLIC3R_PLUGIN_API_GCODE_THUMBNAIL_MAJOR == 3 &&
                SLIC3R_PLUGIN_API_STEP_GCODE_THUMBNAIL_MAJOR == 2 &&
                offsetof(raw_gcode_thumbnail_interface, header) == 0,
                "Thumbnail encoder uses the typed v2 table");
-_Static_assert(SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 5 &&
-               SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR == 1 &&
+_Static_assert(SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR == 6 &&
+               SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR == 0 &&
     _Generic(&orchestrator_read_gcode, raw_plugin_execution_status (*)(orchestrator_handle *,
         const orchestrator_plugin_handle *, const plugin_call_context *, const run_ctx_gcode_reader *): 1, default: 0) &&
     _Generic(&orchestrator_gcode_thumbnail_supports_images,
         int32_t (*)(orchestrator_handle *, const orchestrator_plugin_handle *): 1, default: 0) &&
     _Generic(&orchestrator_encode_gcode_thumbnail, raw_plugin_execution_status (*)(orchestrator_handle *,
         const orchestrator_plugin_handle *, const print_handle *, const raw_gcode_thumbnail_renderer *,
-        const plugin_run_context *, const raw_gcode_thumbnail_render_request *, int32_t, void *,
+        const plugin_call_context *, const raw_gcode_thumbnail_render_request *, int32_t, void *,
         orchestrator_emit_gcode_thumbnail_fn): 1, default: 0) &&
     _Generic((orchestrator_emit_gcode_thumbnail_fn)0,
         void (*)(void *, const raw_gcode_thumbnail_encoded_image_result *): 1, default: 0),
-    "G-code clients use the synchronous orchestrator 5.1 C entry points");
+    "G-code clients use the synchronous orchestrator 6.0 C entry points");
 _Static_assert(_Generic(((raw_gcode_thumbnail_interface *)0)->create,
     void *(*)(void *, const plugin_call_context *, const print_handle *, const raw_gcode_thumbnail_renderer *): 1, default: 0) &&
     _Generic(((raw_gcode_thumbnail_encoder_vtable *)0)->encode,
@@ -307,12 +315,8 @@ _Static_assert(sizeof(raw_plugin_descriptor) == offsetof(raw_plugin_descriptor, 
 
 /* Return an immutable descriptor without reading the context or transferring ownership. */
 static const raw_plugin_descriptor *c_plugin_data(void *ctx);
-/* Initialize this probe without touching its borrowed context or storage. */
-static int32_t c_plugin_initialize(void *ctx, storage_handle *storage);
-/* Ignore the borrowed setup arguments; this probe has no work to prepare. */
-static void c_plugin_setup(void *ctx, const plugin_run_context *run_ctx, uint32_t run_count);
-/* Ignore the borrowed execution arguments; this probe performs no work. */
-static void c_plugin_run(void *ctx, const plugin_run_context *run_ctx);
+/* Return success without modifying the borrowed context. */
+static int32_t c_plugin_initialize(void *ctx);
 /* Count any unexpected task invocation without using the borrowed handles. */
 static void c_plugin_call_task(const plugin_call_context *ctx, uint32_t index, storage_handle *scratch, void *data);
 /* Return a borrowed context as a session without touching the call or payload. */
@@ -384,24 +388,10 @@ static const raw_plugin_descriptor *c_plugin_data(void *ctx)
     return &data;
 }
 
-static int32_t c_plugin_initialize(void *ctx, storage_handle *storage)
+static int32_t c_plugin_initialize(void *ctx)
 {
     (void)ctx;
-    (void)storage;
     return PLUGIN_ERROR_OK;
-}
-
-static void c_plugin_setup(void *ctx, const plugin_run_context *run_ctx, uint32_t run_count)
-{
-    (void)ctx;
-    (void)run_ctx;
-    (void)run_count;
-}
-
-static void c_plugin_run(void *ctx, const plugin_run_context *run_ctx)
-{
-    (void)ctx;
-    (void)run_ctx;
 }
 
 static const plugin_vtable c_plugin_table = {
@@ -409,10 +399,7 @@ static const plugin_vtable c_plugin_table = {
     .api_version = {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
     .get_plugin_data = c_plugin_data,
     .initialize = c_plugin_initialize,
-    .get_interface = c_get_interface,
-    .setup = c_plugin_setup,
-    .setup_run = c_plugin_run,
-    .run = c_plugin_run
+    .get_interface = c_get_interface
 };
 
 /* Compile-only probe, never called: invoke support lookup and the typed exchange
@@ -608,7 +595,6 @@ int test_plugin_api_headers_c(void)
     int32_t slice_statuses[4] = {RAW_MESH_SLICE_STATUS_DONE, RAW_MESH_SLICE_STATUS_CANCELLED,
                                  RAW_MESH_SLICE_STATUS_INVALID_ARGUMENT, RAW_MESH_SLICE_STATUS_INTERNAL_ERROR};
     c_surface surface;
-    plugin_run_context context;
     slicing_step_t step = STEP_SLICING;
     int32_t (*parallel_fn)(const plugin_call_context *, uint32_t, uint32_t, plugin_call_task_fn, void *) =
         plugin_call_parallel_for;
@@ -631,7 +617,6 @@ int test_plugin_api_headers_c(void)
     surface.expolygon = 0;
     surface.type = (raw_surface_type)0;
     surface.id = 0;
-    context.step = step;
     /* A call with no argument at all is rejected before anything is dereferenced. */
     if (slice_fn(NULL, NULL, NULL, NULL, 0u, NULL) != RAW_MESH_SLICE_STATUS_INVALID_ARGUMENT)
         return 0;
@@ -641,6 +626,6 @@ int test_plugin_api_headers_c(void)
            union_fn != 0 && union_ex_fn != 0 && offset_ex_fn != 0 && offset2_ex_fn != 0 &&
            fill_rules[0] == 0 && fill_rules[1] == 1 && fill_rules[2] == 2 &&
            slice_statuses[0] == 1 && slice_statuses[1] == 0 && slice_statuses[2] == -1 &&
-           slice_statuses[3] == -2 && context.step == STEP_SLICING && surface.id == 0 &&
+           slice_statuses[3] == -2 && step == STEP_SLICING && surface.id == 0 &&
            c_plugin_table.get_plugin_data(NULL)->step == STEP_POST_SLICING;
 }

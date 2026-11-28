@@ -407,11 +407,7 @@ private:
     // Enumerate dialect settings plus the calibration shared by every alternative.
     int32_t defined_config_keys(const char **keys) const noexcept override;
     // Create dialect settings before optionally publishing the shared selector.
-    void inilialize_impl(storage_handle *storage) const override;
-    // Publish the typed table with no legacy jobs.
-    bool legacy_lifecycle_enabled_impl() const noexcept override { return false; }
-    // No legacy work is exposed by the firmware service.
-    void run_impl(const plugin_run_context *) const override {}
+    void initialize_impl() const override;
     // Return the interface lookup used by the host during admission.
     plugin_get_interface_fn get_interface_impl() const noexcept override;
     // Open one session borrowing Print, the script processor and the service call.
@@ -453,7 +449,7 @@ int32_t BuiltinGCodeFirmwarePlugin::defined_config_keys(const char **keys) const
 
 // Initialize owned settings through the definition before the shared UI guard.
 // Host registration copies strings; settings errors propagate, storage is unused.
-void BuiltinGCodeFirmwarePlugin::inilialize_impl(storage_handle *) const
+void BuiltinGCodeFirmwarePlugin::initialize_impl() const
 {
     if (m_definition.create_settings != nullptr)
         m_definition.create_settings(m_orchestrator);

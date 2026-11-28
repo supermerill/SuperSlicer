@@ -195,7 +195,7 @@ private:
     int32_t exclusive_group_priority_impl() const noexcept override { return 40; }
     const char *const *dependencies_impl() const noexcept override { static const char *const dependencies[]={nullptr}; return dependencies; }
     /* Register both visible booleans and the object-only seed definition. */
-    void inilialize_impl(storage_handle *) const override;
+    void initialize_impl() const override;
     /* Declare dependencies so object seed edits invalidate ordering. */
     int32_t used_config_keys(raw_used_config_key *out) const noexcept override;
     int32_t defined_config_keys(const char **out) const noexcept override;
@@ -700,7 +700,7 @@ c_point RandomSession::place_seam(const ExtrusionEntity &loop, const LayerRegion
     return found->second.second;
 }
 
-void RandomProvider::inilialize_impl(storage_handle *) const
+void RandomProvider::initialize_impl() const
 {
     const char *const labels[]={"Vertices only","Align inner seams","Random seam seed"};
     const char *const tooltips[]={

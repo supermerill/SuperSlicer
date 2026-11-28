@@ -1163,7 +1163,7 @@ ExtrusionEditProbeState g_extrusion_edit_probe_second("test.step_gcode.edit_prob
 // Callbacks of the test plugins' C vtable. Each one answers from the StepProbeState behind the context.
 // Borrow the metadata prepared for the probe without changing it.
 const raw_plugin_descriptor *probe_data(void *ctx);
-int32_t probe_initialize(void *ctx, storage_handle *storage);
+int32_t probe_initialize(void *ctx);
 
 // Append the movement to the file already published at output_path, then fail as the mode requests.
 // Modify the output file from the borrowed writer record, then request a stop on the selected path.
@@ -1190,7 +1190,7 @@ void prepare_pending_step_gcode_print(Print &print);
 std::string export_gcode_error(Print &print, const boost::filesystem::path &path, GCodeProcessorResult &result);
 
 const raw_plugin_descriptor *probe_data(void *ctx) { return &static_cast<StepProbeState *>(ctx)->descriptor; }
-int32_t probe_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
+int32_t probe_initialize(void *) { return PLUGIN_ERROR_OK; }
 int32_t step_gcode_modifier_run(void *ctx, const plugin_call_context *call, void *work, void *)
 {
     StepGcodeModifierState &state =
@@ -1253,8 +1253,7 @@ void register_step_gcode_modifier()
                 [](void *ctx, const plugin_call_context *, void *) -> void * { return ctx; },
                 &step_gcode_modifier_run, [](void *, const plugin_call_context *, void *, void *, raw_pipeline_status) {}};
             return std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID ? &pipeline.header : nullptr;
-        },
-        nullptr, nullptr, nullptr, nullptr};
+        }};
     register_probe_plugin(g_step_gcode_modifier, &table);
 }
 
@@ -1266,8 +1265,7 @@ void register_extrusion_edit_probes()
         [](void *ctx, const char *id) -> const raw_interface_header * {
             return std::string_view(id) == SLIC3R_PIPELINE_INTERFACE_ID
                 ? &static_cast<ExtrusionEditProbeState *>(static_cast<StepProbeState *>(ctx))->pipeline.header : nullptr;
-        },
-        nullptr, nullptr, nullptr, nullptr};
+        }};
     for (ExtrusionEditProbeState *probe : {&g_extrusion_edit_probe_first, &g_extrusion_edit_probe_second}) {
         if (Orchestrator::instance().get_plugin(probe->id) == nullptr)
             probe->pipeline = {{sizeof(raw_pipeline_interface), SLIC3R_PLUGIN_API_PIPELINE_INTERFACE_MAJOR,
@@ -1315,12 +1313,11 @@ FirmwareDestroyProbe &register_firmware_destroy_probe(Orchestrator &host)
     static const plugin_vtable callbacks{
         sizeof(plugin_vtable), {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         [](void *ctx) -> const raw_plugin_descriptor * { return &static_cast<FirmwareDestroyProbe *>(ctx)->descriptor; },
-        [](void *, storage_handle *) -> int32_t { return PLUGIN_ERROR_OK; },
+        [](void *) -> int32_t { return PLUGIN_ERROR_OK; },
         [](void *ctx, const char *id) -> const raw_interface_header * {
             return std::string_view(id) == SLIC3R_GCODE_FIRMWARE_INTERFACE_ID ?
                 &static_cast<FirmwareDestroyProbe *>(ctx)->table.header : nullptr;
-        },
-        nullptr, nullptr, nullptr, nullptr};
+        }};
     probe.table.operations.destroy = [](const plugin_call_context *call, void *session) {
         ++probe.calls;
         probe.storage_live = plugin_call_execution_storage(call) != nullptr;
@@ -1418,7 +1415,7 @@ TEST_CASE("Shipped G-code generation plugins publish pipeline tables",
         const Plugin *plugin = host.get_plugin(id);
         REQUIRE(plugin != nullptr);
         CHECK(plugin->pipeline_interface() != nullptr);
-        CHECK_FALSE(plugin->has_legacy_lifecycle());
+
     }
 }
 

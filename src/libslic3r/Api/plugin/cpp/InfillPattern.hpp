@@ -39,14 +39,8 @@ protected:
     virtual void finish_pattern(PluginCall, void *) const noexcept {}
 
 private:
-    // The legacy counter is not bound by the typed table.
-    using PluginBase::progress;
-    // Publish the table lookup without exposing the legacy lifecycle.
+    // Publish the lookup that consumers use to obtain the infill pattern table.
     plugin_get_interface_fn get_interface_impl() const noexcept final { return &lookup; }
-    // Suppress legacy setup and run callbacks.
-    bool legacy_lifecycle_enabled_impl() const noexcept final { return false; }
-    // Implement the base run_impl() without running any work.
-    void run_impl(const plugin_run_context *) const final {}
     // Borrow the table only for the matching interface identifier.
     static const raw_interface_header *lookup(void *ctx, const char *id) noexcept
     {

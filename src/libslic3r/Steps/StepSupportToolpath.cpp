@@ -147,7 +147,6 @@ void run_step(Orchestrator &orchestrator, Print &print)
     // initialization pass are refused because this step has none. The service
     // sets up the patterns, so it is skipped when no algorithm can call them.
     std::optional<InfillPatternService> patterns;
-    std::atomic_bool first_error{false};
     if (!orchestrator.get_active_plugins_for_step(STEP_SUPPORT_TOOLPATH).empty())
         patterns.emplace(orchestrator, print,
                          InfillPatternService::SetupPatterns::Refuse);
@@ -192,7 +191,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
         pipeline_support_toolpath_payload payload{uint32_t(objects.size()), objects.data(), object_indices.data(),
                                                    uint32_t(print.objects().size())};
         Detail::run_pipeline_plugin(orchestrator, print, STEP_SUPPORT_TOOLPATH, *entry.plugin,
-                                    *entry.plugin->pipeline_interface(), &payload, {}, &first_error);
+                                    *entry.plugin->pipeline_interface(), &payload);
         // Only a joined, successful provider contributes its exclusive role group.
         for (const size_t idx : entry.object_indices)
             provided[idx].insert(entry.plugin->get_exclusive_group());

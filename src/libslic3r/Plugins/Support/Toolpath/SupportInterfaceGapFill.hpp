@@ -37,7 +37,7 @@ private:
     // Write the sole owned option key, or just return its count for a null buffer.
     int32_t defined_config_keys(const char **) const noexcept override;
     // Create the disabled object option and UI rule; host registration failures throw.
-    void inilialize_impl(storage_handle *) const override;
+    void initialize_impl() const override;
     // Start a session with no shared work state.
     std::unique_ptr<EmptySession> pipeline_setup(PluginCall, pipeline_support_toolpath_payload &) const override;
     // Fill residual interface gaps on the selected objects and join their workers.

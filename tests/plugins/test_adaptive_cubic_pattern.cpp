@@ -503,30 +503,6 @@ std::string paths_snapshot(const work::Polylines &paths)
     return out.str();
 }
 
-struct CallbackProbe
-{
-    size_t checks = 0;
-    size_t cancel_at = 0;
-    std::string error;
-};
-
-plugin_run_context probe_context(CallbackProbe &probe, PluginStorage &storage)
-{
-    plugin_run_context context = {};
-    context.step = INFILL_PATTERN;
-    context.plugin_storage = reinterpret_cast<storage_handle *>(&storage);
-    context.host_context = reinterpret_cast<plugin_host_context *>(&probe);
-    context.is_cancelled = [](plugin_host_context *handle) {
-        CallbackProbe &probe = *reinterpret_cast<CallbackProbe *>(handle);
-        ++probe.checks;
-        return int(probe.cancel_at > 0 && probe.checks >= probe.cancel_at);
-    };
-    context.report_error = [](plugin_host_context *handle, const char *message) {
-        reinterpret_cast<CallbackProbe *>(handle)->error = message;
-    };
-    return context;
-}
-
 raw_infill_pattern_params test_recipe()
 {
     raw_infill_pattern_params raw = {};
@@ -599,11 +575,11 @@ TEST_CASE("Configured Cubic preparation reads only marked bridges", "[plugins][a
     const double bottom_z = unscaled(layer.scaled_bottom_z());
     CHECK(lines_snapshot(*initial->octree, bottom_z) != lines_snapshot(*bridge->octree, bottom_z));
 
-    CallbackProbe probe;
-    PluginStorage storage;
-    plugin_run_context context = probe_context(probe, storage);
-    probe.cancel_at = 8;
-    CHECK_THROWS_AS(adaptive::prepare_cache(print, view, mode, slic3r_api::CancellationToken(&context)),
+    size_t polls = 0;
+    const slic3r_api::CancellationToken cancel(&polls, [](const void *opaque) {
+        return ++*const_cast<size_t *>(static_cast<const size_t *>(opaque)) >= 8;
+    });
+    CHECK_THROWS_AS(adaptive::prepare_cache(print, view, mode, cancel),
                     slic3r_api::PluginCancelled);
     CHECK(surfaces_snapshot(object) == snapshot);
     }

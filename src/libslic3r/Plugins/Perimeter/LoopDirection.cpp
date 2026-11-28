@@ -102,7 +102,7 @@ void initialize_loop_direction_settings(orchestrator_handle *orchestrator)
     Option definitions owned by this module. Each entry fixes the option type,
     override scope, default and GUI metadata; defined keys are published in the
     print presets, so profiles read and write them by name like any built-in
-    setting. Called once from inilialize_impl().
+    setting. Called once from initialize_impl().
     */
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = k_perimeter_reverse_key;
@@ -286,7 +286,7 @@ int32_t LoopDirection::defined_config_keys(const char **keys) const noexcept
     return int32_t(std::size(k_defined_config_keys));
 }
 
-void LoopDirection::inilialize_impl(storage_handle *) const
+void LoopDirection::initialize_impl() const
 {
     initialize_loop_direction_settings(m_orchestrator);
     add_loop_direction_gui_rules(m_orchestrator);

@@ -66,7 +66,6 @@ add_executable(${_TEST_NAME}_tests
     test_plugin_repository.cpp
     test_plugin_translation_catalogs.cpp
     test_python_gcode_services.cpp
-    test_python_plugin_clear.cpp
     test_repository_updater.cpp
     test_seam_placer_cost.cpp
     test_seam_placer_fixed_direction.cpp
@@ -374,7 +373,7 @@ if (SLIC3R_PCH AND NOT SLIC3R_SYNTAXONLY)
 endif()
 # Scoped to the strict-freeze tests so toggling the option rebuilds only them.
 if (SLIC3R_STRICT_FREEZE)
-    set_source_files_properties(test_plugin_property.cpp test_python_plugin_clear.cpp
+    set_source_files_properties(test_plugin_property.cpp
         PROPERTIES COMPILE_DEFINITIONS SLIC3R_TEST_STRICT_FREEZE=1)
 endif()
 set_property(TARGET ${_TEST_NAME}_tests PROPERTY FOLDER "tests")
@@ -465,7 +464,7 @@ if (TARGET python_plugin_loader)
     string(REGEX REPLACE "^.* ([0-9]+)u$" "\\1" _plugin_types_major "${_plugin_types_major}")
     string(REGEX REPLACE "^.* ([0-9]+)u$" "\\1" _plugin_types_minor "${_plugin_types_minor}")
     set(TEST_PLUGIN_TYPES_VERSION "${_plugin_types_major}.${_plugin_types_minor}")
-    foreach(_package pure_python_package python_priority_low_package python_priority_high_package invalid_python_clear_package)
+    foreach(_package pure_python_package python_priority_low_package python_priority_high_package)
         configure_file("${_package}/version.ini.in" "${_package}/version.ini" @ONLY)
     endforeach()
 
@@ -554,14 +553,6 @@ steps/slic3r_step_wipe_tower_wipe.h = 3.0
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${CMAKE_CURRENT_BINARY_DIR}/python_priority_high_package/version.ini"
             "${_python_test_runtime_directory}/plugins/python.test.priority.high/version.ini"
-        COMMAND "${CMAKE_COMMAND}" -E remove_directory
-            "${_python_test_runtime_directory}/plugins/python.test.clear.invalid_registration"
-        COMMAND "${CMAKE_COMMAND}" -E copy_directory
-            "${CMAKE_CURRENT_SOURCE_DIR}/invalid_python_clear_package"
-            "${_python_test_runtime_directory}/plugins/python.test.clear.invalid_registration"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${CMAKE_CURRENT_BINARY_DIR}/invalid_python_clear_package/version.ini"
-            "${_python_test_runtime_directory}/plugins/python.test.clear.invalid_registration/version.ini"
         COMMENT "Copy Python plugin runtime to plugin tests"
         VERBATIM
     )

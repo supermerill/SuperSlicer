@@ -26,7 +26,6 @@
 #ifndef steps_infillpatternservice_hpp_
 #define steps_infillpatternservice_hpp_
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -101,7 +100,6 @@ private:
     Orchestrator &m_orchestrator;
     Print &m_print;
     SetupPatterns m_setup_patterns;
-    std::atomic_bool m_first_error {false};
     std::map<std::string, infill_pattern_runtime_id> m_runtime_ids_by_plugin_id;
     std::map<infill_pattern_runtime_id, Pattern> m_patterns;
 };

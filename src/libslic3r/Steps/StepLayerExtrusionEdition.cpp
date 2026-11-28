@@ -1,7 +1,6 @@
 
 #include "StepLayerExtrusionEdition.hpp"
 
-#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <limits>
@@ -101,9 +100,8 @@ void run_provider(Orchestrator &orchestrator, Print &print, Printing::PrintingPl
     for (const LayerRunLocation &location : locations)
         records.push_back(make_layer_run_context(print, plan, location));
     run_ctx_layer_extrusion_edition_batch payload{uint32_t(records.size()), records.data()};
-    std::atomic_bool first_error{false};
     Detail::run_pipeline_plugin(orchestrator, print, STEP_LAYER_EXTRUSION_EDIT, plugin,
-                                *plugin.pipeline_interface(), &payload, {}, &first_error);
+                                *plugin.pipeline_interface(), &payload);
 }
 
 } // namespace

@@ -72,7 +72,7 @@ const char *const k_defined_config_keys[] = {
 };
 
 // Register the option definitions owned by this plugin; it runs once from
-// inilialize_impl().
+// initialize_impl().
 void initialize_feature_gcode_settings(orchestrator_handle *orchestrator);
 
 // Convert a valid extrusion role to the stable text consumed by feature_gcode.
@@ -357,7 +357,7 @@ void initialize_feature_gcode_settings(orchestrator_handle *orchestrator)
     Option definition owned by this module. It fixes the option type, override
     scope, default and GUI metadata; the defined key is published in the print
     presets, so profiles read and write it by name like any built-in setting.
-    Called once from inilialize_impl().
+    Called once from initialize_impl().
     */
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "feature_gcode";
@@ -419,7 +419,7 @@ private:
                 keys[idx] = k_defined_config_keys[idx];
         return int32_t(std::size(k_defined_config_keys));
     }
-    void inilialize_impl(storage_handle *) const override
+    void initialize_impl() const override
     {
         initialize_feature_gcode_settings(m_orchestrator);
     }

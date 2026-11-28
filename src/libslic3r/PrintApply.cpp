@@ -1050,7 +1050,7 @@ static std::shared_ptr<PrintObjectRegions> generate_print_object_regions(
     return print_object_regions;
 }
 
-// Apply a borrowed model and an owned full config, update print state and invalidate affected outputs; return the strongest change status and propagate cleanup or validation failures.
+// Apply a borrowed model and an owned full config, update print state and invalidate affected outputs; return the strongest change status and propagate validation failures.
 Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_config)
 {
 #ifdef _DEBUG
@@ -1097,33 +1097,22 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         }
         return false;
     };
-    // Failed cleanup can leave effective object settings behind the model.
-    const bool plugin_cleanup_pending_at_entry = m_plugin_cleanup_pending.load(std::memory_order_acquire);
-    const bool invalidation_pending_at_entry = m_host_invalidation_pending || plugin_cleanup_pending_at_entry;
+    const bool invalidation_pending_at_entry = m_host_invalidation_pending;
     // Set once it is safe to discard the outputs; the host destroys them at the end of apply().
     bool destroy_invalidated_outputs = false;
-    const auto consume_invalidation = [this, &lock, &apply_status, &destroy_invalidated_outputs, invalidation_pending_at_entry]()
+    const auto consume_invalidation = [this, &apply_status, &destroy_invalidated_outputs, invalidation_pending_at_entry]()
     {
-        if (!m_host_invalidation_pending && !m_plugin_cleanup_pending.load(std::memory_order_acquire))
+        if (!m_host_invalidation_pending)
             return;
-        // Only an invalidation or a failed cleanup may stop an otherwise valid worker.
+        // Stop and join the worker before discarding outputs.
         this->call_cancel_callback();
         const Steps::Checkpoint checkpoint = this->current_checkpoint();
         m_host_invalidation_pending = false;
-        const bool has_processing_history = !m_plugin_cleanup_participants.empty() ||
-            std::any_of(m_pipeline_state.begin(), m_pipeline_state.end(),
+        const bool has_processing_history = std::any_of(m_pipeline_state.begin(), m_pipeline_state.end(),
                 [](const std::pair<const slicing_step_t, PipelineStepState> &entry) {
                     return entry.second.timestamp != 0;
                 });
         if (checkpoint != Steps::Checkpoint::GCode) {
-            if (!m_plugin_cleanup_participants.empty()) {
-                // Call the remaining legacy providers outside the state lock.
-                // A failed callback leaves its owners in place for the retry.
-                lock.unlock();
-                if (!this->clear_plugin_state(Steps::checkpoint_resume_step(checkpoint)))
-                    throw PluginCleanupError("Plugin cleanup failed before applying Print changes.");
-                lock.lock();
-            }
             // The plan borrows layers and islands that apply() may replace below: drop it now.
             if (checkpoint <= Steps::Checkpoint::Print)
                 this->reset_printing_plan();
@@ -1133,7 +1122,6 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             if (invalidation_pending_at_entry && has_processing_history)
                 apply_status = APPLY_STATUS_INVALIDATED;
         }
-        m_plugin_cleanup_pending.store(false, std::memory_order_release);
     };
     auto update_apply_status = [this, &apply_status, &consume_invalidation](bool invalidated)
     {
@@ -1417,7 +1405,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             bool object_config_changed = ! model_object.config.timestamp_matches(model_object_new.config);
 			if (object_config_changed)
 				model_object.config.assign_config(model_object_new.config);
-            if (plugin_cleanup_pending_at_entry || ! object_diff.empty() || object_config_changed || num_extruders_changed) {
+            if (! object_diff.empty() || object_config_changed || num_extruders_changed) {
                 PrintObjectConfig new_config = PrintObject::object_config_from_model_object(m_default_object_config, model_object, num_extruders);
                 for (const PrintObjectStatus &print_object_status : print_object_status_db.get_range(model_object)) {
                     t_config_option_keys diff = print_object_status.print_object->config().diff(new_config);

@@ -108,34 +108,6 @@ void link_config_definition_api() noexcept;
 
 } // namespace Slic3r
 
-// Host-side state shared by the callbacks in plugin_run_context and the
-// implementation of the separate plugin_call_context in PluginCallContext.hpp.
-// Plugins can call either interface only through that interface's public C header.
-struct plugin_host_context
-{
-    Slic3r::Orchestrator *orchestrator = nullptr;
-    Slic3r::Print *print = nullptr;
-    Slic3r::Plugin *plugin = nullptr;
-    slicing_step_t step = STEP_LAYER_HEIGHT;
-    size_t object_idx = 0;
-    size_t object_count = 0;
-    // Generic executions point this at invocation-local state so a reported
-    // plugin error can be distinguished from an unrelated cancellation.
-    std::atomic_bool *execution_error = nullptr;
-    // Opt into first-error arbitration on the RunContext. Only without a
-    // cancellable run is this flag itself used to select a single report.
-    std::atomic_bool *first_error = nullptr;
-    // Normal pipeline failures cancel dependent work. Independent detection
-    // probes set this false so one malformed candidate cannot suppress the
-    // remaining candidates.
-    bool cancel_on_error = true;
-    // Borrow the registered Print's run or the caller's explicitly supplied run.
-    // Copies keep the same pointer. Its owner must keep it alive until all callbacks return.
-    void *run_context = nullptr;
-    // Borrowed invocation-local output for one payload; report_error writes here instead of queueing a GUI message.
-    std::string *reported_error = nullptr;
-};
-
 namespace Slic3r {
 
 // Identity of the built-in exporter and the printer-profile key that selects an exporter.
@@ -293,8 +265,6 @@ public:
         Print &m_print;
         bool m_inserted;
     };
-    // Compatibility spelling for direct native callers; it has no thread association.
-    using RunScope = RunRegistration;
 
     struct TranslationCatalog
     {
@@ -623,15 +593,6 @@ public:
     option_def_error_code create_selector_print_config(const raw_config_option_def &def,
         const SelectorIdentity &identity, bool auto_enabled);
 
-    // Execute setup/setup_run/run for caller-owned payloads; reported_error is call-local and requires at most one payload.
-    // Reject typed-only steps or an incomplete legacy trio before invoking setup.
-    raw_plugin_execution_status execute_plugin(Plugin &plugin,
-                                               Print *print,
-                                               const raw_plugin_run_payload *payloads,
-                                               uint32_t run_count,
-                                               bool cancel_on_error = true,
-                                               std::string *reported_error = nullptr);
-
     // Start and complete one installed package load. Loaders add precise
     // issues as they encounter them; successful registrations are associated
     // automatically through plugin_registration_scope().
@@ -751,33 +712,11 @@ public:
     Orchestrator(Orchestrator&&) = delete;
     Orchestrator& operator=(Orchestrator&&) = delete;
 
-    // Register an existing run for a non-null Print until its workers have joined.
-    RunScope enter_run(RunContext &context, Print *print);
-
     // Associate a Print with its run without changing any thread-local state.
     RunRegistration register_run(Print &print, RunContext &run);
 
     // Borrow the supplied Print's run or return null if the Print is absent or unregistered.
     RunContext *find_run_context(const Print *print) const;
-    // Access storage owned by registered plugins; clearing it invalidates exported handles.
-    std::map<Plugin *, PluginStorage> &plugin_storage() { return m_plugin_storage; }
-    // Read-only access to plugin-owned storage.
-    const std::map<Plugin *, PluginStorage> &plugin_storage() const { return m_plugin_storage; }
-    // Build the host context used by callbacks for one step and plugin.
-    plugin_host_context prepare_plugin_host_context(slicing_step_t step,
-                                                    Plugin *plugin,
-                                                    Print *print = nullptr);
-    // Build the run context; the optional host context must outlive the run.
-    plugin_run_context prepare_plugin_run_context(slicing_step_t step,
-                                                  Plugin *plugin,
-                                                  plugin_host_context *host_context = nullptr);
-    // Remember that this plugin prepared state for the given Print and step, so
-    // a later replay can ask it to release that state.
-    void track_plugin_setup(Plugin &plugin, Print &print, slicing_step_t step);
-    // Ask plugins that prepared state for this Print at or after
-    // first_invalid_step to release it. Returns false when a callback failed;
-    // failed entries stay registered for a retry.
-    bool clear_plugin_participants(Print &print, slicing_step_t first_invalid_step);
     // Queue a plugin diagnostic for the GUI thread. The message is copied so C,
     // C++ and Python plugins may pass temporary buffers safely.
     void add_plugin_message(PluginMessageLevel level,
@@ -858,9 +797,6 @@ private:
     // Guard each registered Print's borrowed run until its workers join.
     mutable std::mutex m_run_contexts_mutex;
     std::map<const Print *, RunContext *> m_run_contexts;
-    // Protect access to the map of plugin storages during execution. Startup is serialized separately.
-    // Each PluginStorage protects its allocations after this map lock is released.
-    std::mutex m_plugin_storage_map_mutex;
     // One bidirectional intern table per semantic id type. Keeping this host
     // detail private prevents callers from bypassing static reservations or
     // assigning their own numeric values.
@@ -911,7 +847,6 @@ private:
     std::map<std::string, std::string> m_blocked_plugin_activations;
     std::map<std::string, std::set<std::string>> m_activation_groups;
     std::map<slicing_step_t, std::vector<Plugin *>> m_plugins_by_step;
-    std::map<Plugin *, PluginStorage> m_plugin_storage;
     std::vector<PluginUiFragment> m_ui_fragments;
     uint64_t m_next_ui_fragment_order { 0 };
     GuiRuleRegistry m_gui_rule_registry;

@@ -17,14 +17,14 @@
 
 // Implements the C operations on an explicitly borrowed plugin execution.
 // The execution owns its allocation storage and serializes progress before
-// forwarding it to the orchestrator. The existing orchestrator callbacks queue diagnostics and
-// publish progress, using the Print and run explicitly supplied by the host.
+// publishing it. It queues diagnostics and publishes progress using the
+// Print and run explicitly supplied by the host.
 // A loop owns its TBB cancellation group and destroys each callback's scratch
 // storage before joining. Each callback receives the same call handle.
 // Service calls observe their explicit run and optional parent without binding
 // thread state. Local service calls can report an error without stopping the
-// enclosing run; shared service calls stop it. A legacy parent's cancellation
-// callback is polled with its opaque data unchanged.
+// enclosing run; shared service calls stop it. A parent execution is polled
+// through its own stop state.
 // The caller keeps the context and user data alive.
 //
 //   PluginExecution::PluginExecution -> borrow the host state for this call
@@ -116,30 +116,21 @@ int32_t plugin_call_parallel_for(const plugin_call_context *ctx, uint32_t begin,
 namespace Slic3r {
 
 PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print &print, slicing_step_t step,
-                                 Orchestrator::RunContext &run_context, std::atomic_bool *first_error)
+                                 Orchestrator::RunContext &run_context)
     : PluginExecution(orchestrator, plugin, &print, step, run_context, ServiceFailurePolicy::Shared)
 {
     m_service_call = false;
-    if (first_error != nullptr)
-        m_context.first_error = first_error;
 }
 
 PluginExecution::PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print *print, slicing_step_t step,
                                  Orchestrator::RunContext &run_context, ServiceFailurePolicy failure_policy,
-                                 const PluginExecution *parent, const plugin_run_context *legacy_parent,
+                                 const PluginExecution *parent,
                                  std::string *reported_error)
-    : m_run_context(run_context), m_parent(parent), m_legacy_parent(legacy_parent)
+    : m_host(orchestrator), m_plugin(plugin), m_print(print), m_step(step),
+      m_run_context(run_context), m_parent(parent), m_failure_policy(failure_policy),
+      m_reported_error(reported_error)
 {
-    assert(parent == nullptr || (&parent->m_run_context == &run_context && parent->m_context.print == print));
-    m_context.orchestrator = &orchestrator;
-    m_context.plugin = &plugin;
-    m_context.print = print;
-    m_context.step = step;
-    m_context.run_context = &run_context;
-    m_context.execution_error = &m_failed;
-    m_context.first_error = &m_failed;
-    m_context.cancel_on_error = failure_policy == ServiceFailurePolicy::Shared;
-    m_context.reported_error = reported_error;
+    assert(parent == nullptr || (&parent->m_run_context == &run_context && parent->belongs_to(orchestrator, print)));
 }
 
 const plugin_call_context *PluginExecution::handle() const noexcept
@@ -166,14 +157,12 @@ bool PluginExecution::stopped() const noexcept
 
 bool PluginExecution::stopped_externally() const noexcept
 {
-    if (m_context.print != nullptr && m_context.print->canceled())
-        return true;
-    if (m_legacy_parent != nullptr && m_legacy_parent->is_cancelled != nullptr &&
-        m_legacy_parent->is_cancelled(m_legacy_parent->host_context) != 0)
+    if (m_print != nullptr && m_print->canceled())
         return true;
     // A shared error also stops the run; only other causes cancel this caller.
     if (m_run_context.plugin_cancel_requested())
-        return !m_context.cancel_on_error || !failed() || m_run_context.plugin_stop_cause().plugin != m_context.plugin;
+        return m_failure_policy != ServiceFailurePolicy::Shared || !failed() ||
+            m_run_context.plugin_stop_cause().plugin != &m_plugin;
     return m_parent != nullptr && m_parent->stopped();
 }
 
@@ -184,16 +173,36 @@ void PluginExecution::request_stop() noexcept
 
 void PluginExecution::report_warning(const char *message) const
 {
-    orchestrator_plugin_report_warning(&m_context, message);
+    try {
+        BOOST_LOG_TRIVIAL(warning) << "Plugin warning from " << m_plugin.get_id() << ": " << (message != nullptr ? message : "");
+        m_host.add_plugin_message(Orchestrator::PluginMessageLevel::Warning, &m_plugin, m_step, message);
+    } catch (...) {
+        // Losing a warning must not stop the call or let an exception cross C.
+    }
 }
 
 void PluginExecution::report_error(const char *message) const
 {
     if (stopped() || m_service_failed.load(std::memory_order_relaxed) || (m_parent != nullptr && m_parent->stopped()))
         return;
-    orchestrator_plugin_report_error(&m_context, message);
+    if (m_failure_policy == ServiceFailurePolicy::Shared) {
+        if (!m_run_context.try_stop_on_plugin_error(&m_plugin, &m_failed))
+            return;
+    } else if (m_failed.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+
+    try {
+        BOOST_LOG_TRIVIAL(error) << "Plugin error from " << m_plugin.get_id() << ": " << (message != nullptr ? message : "");
+        if (m_reported_error != nullptr)
+            *m_reported_error = message != nullptr ? message : "";
+        else
+            m_host.add_plugin_message(Orchestrator::PluginMessageLevel::Error, &m_plugin, m_step, message);
+    } catch (...) {
+        // The error stays recorded even if its diagnostic cannot be copied.
+    }
     // The enclosing callback may rethrow this error; keep its diagnostic on the provider.
-    if (m_service_call && m_context.cancel_on_error && failed())
+    if (m_service_call && m_failure_policy == ServiceFailurePolicy::Shared)
         for (const PluginExecution *parent = m_parent; parent != nullptr; parent = parent->m_parent)
             parent->m_service_failed.store(true, std::memory_order_relaxed);
 }
@@ -209,9 +218,22 @@ void PluginExecution::report_progress(double fraction, const char *message) cons
         if (fraction <= m_fraction && (message == nullptr || message[0] == '\0'))
             return;
         m_fraction = std::max(m_fraction, fraction);
-        orchestrator_plugin_report_progress(&m_context, m_fraction, message);
+        report_service_phase_progress(m_fraction, message);
     } catch (...) {
         // Best-effort status must not stop the plugin or unwind through C.
+    }
+}
+
+void PluginExecution::report_service_phase_progress(double fraction, const char *message) const
+{
+    if (m_print == nullptr || !std::isfinite(fraction))
+        return;
+    try {
+        const int percent = int(std::clamp(fraction, 0.0, 1.0) * 100.0 + 0.5);
+        m_print->set_status(percent, message != nullptr && message[0] != '\0' ?
+            message : "Plugin " + m_plugin.get_id(), PrintBase::SlicingStatus::SECONDARY_STATE);
+    } catch (...) {
+        // Status publication is best effort; never unwind through a callback.
     }
 }
 

@@ -11,14 +11,14 @@
    or support columns uses its worker's scratch to build slabs; publication
    transfers the result to layers owned by the object.
 
-   inilialize_impl() -> declare_toolpath_preferences() [copy path selection defaults to the host]
+   initialize_impl() -> declare_toolpath_preferences() [copy path selection defaults to the host]
    pipeline_setup() -> PluginCallProgress() [expect every object to be checked]
    pipeline_run() -> run_support_family() [filter style and demand and publish typed layers]
        `-- generate_support() [draw the grid or snug slabs]
 */
 
 namespace slic3r_api::Support::Grid {
-void SupportFamilyGrid::inilialize_impl(storage_handle *) const
+void SupportFamilyGrid::initialize_impl() const
 {
     Common::declare_toolpath_preferences(m_orchestrator, {"grid", "snug"},
                                          Common::legacy_toolpath_preferences(Common::k_legacy_sparse_id));

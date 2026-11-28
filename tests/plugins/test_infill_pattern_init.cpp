@@ -528,7 +528,7 @@ TEST_CASE("Packaged Python infill pattern joins generation before releasing prep
     REQUIRE(host.get_plugin(pattern)->infill_pattern_interface() != nullptr);
     REQUIRE(host.get_plugin("python.test.infill.select")->infill_recipe_modifier_interface() != nullptr);
     REQUIRE(host.get_plugin("python.test.infill.density")->infill_recipe_modifier_interface() != nullptr);
-    CHECK_FALSE(host.get_plugin(pattern)->has_legacy_lifecycle());
+
     prepare_infill_inputs(prepared, host);
     auto &object = prepared.print.object(0);
     for (size_t index = 1; index < object.layer_count(); ++index)
@@ -960,7 +960,7 @@ TEST_CASE("STEP_INFILL discovery groups surfaces and replays them from the cache
     pipeline_infill_payload batch{1, &payload};
     const auto *table = generator->pipeline_interface();
     REQUIRE(table != nullptr);
-    CHECK_FALSE(generator->has_legacy_lifecycle());
+
     const Test::Plugins::ScopedPrintRun scope(orchestrator, prepared.print);
     const tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
     size_t discovered_surfaces = 0;
@@ -968,7 +968,7 @@ TEST_CASE("STEP_INFILL discovery groups surfaces and replays them from the cache
         recorder = DiscoveryRecorder{};
         bool discovered = false;
         Steps::Detail::run_pipeline_plugin(orchestrator, prepared.print, STEP_INFILL, *generator, *table, &batch,
-            {}, nullptr, [&](const PluginExecution &) {
+            {}, [&](const PluginExecution &) {
                 discovered = true;
                 CHECK_FALSE(recorder.invalid_assignment);
                 CHECK(recorder.report_calls > 0);
@@ -1007,7 +1007,6 @@ TEST_CASE("STEP_INFILL admission requires a pipeline table", "[plugins][infill][
         slicing_step_t step_impl() const noexcept override { return STEP_INFILL; }
         const char *const *dependencies_impl() const noexcept override { return nullptr; }
         int32_t priority_impl() const noexcept override { return 0; }
-        void run_impl(const plugin_run_context *) const override {}
         const raw_pipeline_interface &table;
     };
     struct VersionAccess : Plugin {
@@ -1316,7 +1315,7 @@ TEST_CASE("Pipeline after_setup host failure finalizes the session", "[plugins][
     };
     (void) host.consume_plugin_messages();
     CHECK_THROWS_AS(Steps::Detail::run_pipeline_plugin(host, print, STEP_INFILL, plugin, table, nullptr,
-        {}, nullptr, [](const PluginExecution &) -> bool { throw std::runtime_error("probe host preparation failure"); }),
+        {}, [](const PluginExecution &) -> bool { throw std::runtime_error("probe host preparation failure"); }),
         Steps::Detail::PluginStopped);
     CHECK_FALSE(probe.ran);
     CHECK(probe.finalizations == 1);
@@ -1340,11 +1339,10 @@ TEST_CASE("Infill host and pattern failures share the first diagnostic", "[plugi
     Orchestrator &host = Orchestrator::instance();
     Print print;
     Orchestrator::RunContext run;
-    const auto scope = host.enter_run(run, &print);
+    const auto scope = host.register_run(print, run);
     Plugin *pattern = host.get_plugin(probe_pattern_id);
     REQUIRE(pattern != nullptr);
-    std::atomic_bool first_error{false};
-    PluginExecution execution(host, *pattern, print, INFILL_PATTERN, run, &first_error);
+    PluginExecution execution(host, *pattern, print, INFILL_PATTERN, run);
     (void) host.consume_plugin_messages();
     std::atomic_int ready{0};
     const auto rendezvous = [&] {
@@ -1426,7 +1424,7 @@ TEST_CASE("STEP_INFILL contains a failing pattern callback", "[plugins][infill][
     Steps::StepGenerateInfill::clear(prepared.print);
 
     Orchestrator::RunContext run;
-    const auto scope = orchestrator.enter_run(run, &prepared.print);
+    const auto scope = orchestrator.register_run(prepared.print, run);
     (void) orchestrator.consume_plugin_messages();
     pattern_max_active_runs = 0;
     rendezvous_timed_out = false;
@@ -1503,7 +1501,7 @@ TEST_CASE("STEP_INFILL publishes ordered recipe edits or stops at the first fail
     REQUIRE(pattern != nullptr);
     const uint64_t pattern_calls = pattern->get_run_count();
     Orchestrator::RunContext run;
-    const auto scope = orchestrator.enter_run(run, &prepared.print);
+    const auto scope = orchestrator.register_run(prepared.print, run);
     std::string failure;
     try {
         Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
@@ -1595,7 +1593,7 @@ TEST_CASE("STEP_INFILL diagnoses a recipe modifier returning zero",
     Steps::StepGenerateInfill::clear(prepared.print);
 
     Orchestrator::RunContext run;
-    const auto scope = orchestrator.enter_run(run, &prepared.print);
+    const auto scope = orchestrator.register_run(prepared.print, run);
     std::string failure;
     try {
         Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
@@ -1655,7 +1653,7 @@ TEST_CASE("STEP_INFILL recipe modifiers observe a contained pattern failure",
     (void) orchestrator.consume_plugin_messages();
 
     Orchestrator::RunContext run;
-    const auto scope = orchestrator.enter_run(run, &prepared.print);
+    const auto scope = orchestrator.register_run(prepared.print, run);
     std::string failure;
     try {
         Steps::StepGenerateInfill::run_step(orchestrator, prepared.print);
@@ -1734,7 +1732,7 @@ TEST_CASE("STEP_INFILL recipe modifiers leave pattern print cancellation to the 
 
     Orchestrator::RunContext run;
     {
-        const auto scope = orchestrator.enter_run(run, &prepared.print);
+        const auto scope = orchestrator.register_run(prepared.print, run);
         CHECK_THROWS_AS(Steps::StepGenerateInfill::run_step(orchestrator, prepared.print), CanceledException);
         CHECK_FALSE(orchestrator.is_plugin_cancelled(&prepared.print));
     }

@@ -259,12 +259,20 @@ TEST_CASE("Python providers registered while inactive survive later activation a
 }
 
 // Initialize only the Python plugin that raises and require one application-owned explanation with the plugin disabled.
-// Application storage remains borrowed, and the test restores previous activation.
+// Each initializer reports for its own provider; a different provider remains active.
 TEST_CASE("Python initializer exceptions disable providers with attributed diagnostics", "[plugins][python][initialization]")
 {
     REQUIRE(Slic3r::Test::Plugins::python_plugin_test_runtime_available());
     Slic3r::Orchestrator &host = Slic3r::Orchestrator::instance();
-    const char *id = "python.test.initialize.failure";
+    const std::string suffix = GENERATE(std::string(), std::string(".long"), std::string(".unprintable"));
+    const std::string id = "python.test.initialize.failure" + suffix;
+    std::string expected = "Python initializer deliberate failure";
+    if (suffix == ".long") {
+        expected.clear();
+        for (int i = 0; i != 300; ++i)
+            expected += "\xc3\xa9";
+    } else if (suffix == ".unprintable")
+        expected = "UnprintableError";
     REQUIRE(host.get_plugin(id) != nullptr);
     std::vector<Slic3r::Plugin *> previous(host.active_plugins().begin(), host.active_plugins().end());
     const Slic3r::ScopeGuard restore([&]() {
@@ -274,16 +282,19 @@ TEST_CASE("Python initializer exceptions disable providers with attributed diagn
     });
     host.clear_active_plugins();
     REQUIRE(host.set_plugin_active(id, true));
+    const char *survivor = "python.external.package_root";
+    REQUIRE(host.set_plugin_active(survivor, true));
     host.consume_plugin_messages();
     CHECK_NOTHROW(host.initialize_plugins());
     CHECK_FALSE(host.is_plugin_active(id));
+    CHECK(host.is_plugin_active(survivor));
     size_t attributed = 0;
     for (const Slic3r::Orchestrator::PluginMessage &message : host.consume_plugin_messages())
         if (message.plugin_id == id) {
             ++attributed;
             CHECK(message.level == Slic3r::Orchestrator::PluginMessageLevel::Error);
             CHECK(message.step == STEP_POST_SLICING);
-            CHECK(message.message.find("Python initializer deliberate failure") != std::string::npos);
+            CHECK(message.message.find(expected) != std::string::npos);
         }
     CHECK(attributed == 1);
 }
@@ -346,23 +357,12 @@ TEST_CASE("Python loader warns once for supplied obsolete group text slots",
     }
 }
 
-TEST_CASE("Python loader rejects an initially noncallable clear hook without losing valid plugins",
-          "[plugins][python][clear][loader][diagnostics]")
+TEST_CASE("Packaged Python providers are discoverable together", "[plugins][python][loader][diagnostics]")
 {
     REQUIRE(Slic3r::Test::Plugins::python_plugin_test_runtime_available());
-    const Slic3r::PluginPackageLoadReport &report =
-        Slic3r::Test::Plugins::python_invalid_clear_package_report();
-    CHECK(report.state == Slic3r::PluginPackageLoadState::Failed);
-    CHECK(report.registered_plugin_ids.empty());
-    REQUIRE(report.issues.size() == 1);
-    CHECK(report.issues.front().code == Slic3r::PluginPackageLoadErrorCode::PythonRegistrationFailed);
-    CHECK(report.issues.front().detail ==
-          "Python plugin 'python.test.clear.invalid_registration' clear attribute is not callable.");
-    Slic3r::Orchestrator &orchestrator = Slic3r::Orchestrator::instance();
-    CHECK(orchestrator.get_plugin("python.test.clear.invalid_registration") == nullptr);
-    CHECK(orchestrator.get_plugin("python.external.package_root") != nullptr);
-    CHECK(orchestrator.get_plugin("python.test.clear.noncallable") != nullptr);
-    CHECK(orchestrator.get_plugin("python.polyholes") != nullptr);
+    Slic3r::Orchestrator &host = Slic3r::Orchestrator::instance();
+    CHECK(host.get_plugin("python.external.package_root") != nullptr);
+    CHECK(host.get_plugin("python.polyholes") != nullptr);
 }
 #endif
 

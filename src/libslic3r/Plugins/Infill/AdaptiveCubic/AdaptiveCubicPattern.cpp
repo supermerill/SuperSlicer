@@ -89,7 +89,7 @@ int32_t AdaptiveCubicPattern::priority_impl() const noexcept
     return m_priority;
 }
 
-void AdaptiveCubicPattern::inilialize_impl(storage_handle *) const
+void AdaptiveCubicPattern::initialize_impl() const
 {
     PatternHelpers::add_self_to_pattern_list(m_orchestrator, m_id, m_name, { k_fill_pattern_key });
 }

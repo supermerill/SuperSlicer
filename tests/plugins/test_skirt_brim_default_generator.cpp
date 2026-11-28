@@ -1767,7 +1767,7 @@ TEST_CASE("Default skirt/brim plugins are active by default for plugin tests", "
         const Plugin *plugin = Orchestrator::instance().get_plugin(id);
         REQUIRE(plugin != nullptr);
         CHECK(plugin->pipeline_interface() != nullptr);
-        CHECK_FALSE(plugin->has_legacy_lifecycle());
+
     }
 }
 

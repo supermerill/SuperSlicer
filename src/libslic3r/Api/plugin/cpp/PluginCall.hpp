@@ -104,9 +104,8 @@ static_assert(std::is_trivially_copyable_v<PluginCall>);
 // Check for a stop through the borrowed pipeline execution.
 inline void throw_if_cancelled(PluginCall call) { call.throw_if_cancelled(); }
 
-// Use this value in code shared by legacy callbacks that receive
-// plugin_run_context and pipeline callbacks that receive PluginCall.
-// Use PluginCall directly in code that only serves pipeline callbacks.
+// Poll a borrowed stop source from a helper that does not need a full call.
+// Use PluginCall directly when the helper also needs its other operations.
 // For example, a pipeline callback can call a shared helper with:
 //   ExtrusionTree::reverse_tree(entity, CancellationToken(call));
 // Use the token only while its borrowed context is valid. Do not retain it
@@ -124,10 +123,6 @@ public:
     CancellationToken(const void *context, bool (*is_cancelled)(const void *)) noexcept
         : m_context(context), m_cancelled(is_cancelled) {}
 
-    // Borrow the legacy callback context. A null context never cancels.
-    explicit CancellationToken(const plugin_run_context *context) noexcept
-        : m_context(context), m_cancelled(check_legacy) {}
-
     // Borrow the pipeline context without retaining the PluginCall wrapper.
     explicit CancellationToken(PluginCall call) noexcept
         : m_context(call.context()), m_cancelled(check_pipeline) {}
@@ -140,12 +135,6 @@ public:
     }
 
 private:
-    // Check the legacy context with is_cancelled(), which uses its optional host callback.
-    static bool check_legacy(const void *context)
-    {
-        return is_cancelled(static_cast<const plugin_run_context *>(context));
-    }
-
     // Read the host execution state with plugin_call_is_cancelled().
     static bool check_pipeline(const void *context)
     {

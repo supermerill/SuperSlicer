@@ -129,10 +129,6 @@ private:
     // a generated PrintConfig selector.
     const char *exclusive_group_impl() const noexcept final { return ""; }
 
-    // Keep the generic job entry points unpublished for Readers.
-    bool legacy_lifecycle_enabled_impl() const noexcept final { return false; }
-    // Readers expose no generic job.
-    void run_impl(const plugin_run_context *) const final {}
 
     // Borrow the immutable interface for the requested identity.
     plugin_get_interface_fn get_interface_impl() const noexcept final

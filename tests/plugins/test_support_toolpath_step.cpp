@@ -673,7 +673,7 @@ private:
     // Require no other providers.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Declare copied preferences; a rejection stops the loop and becomes a nonzero initialization diagnostic.
-    void inilialize_impl(storage_handle *) const override
+    void initialize_impl() const override
     {
         namespace Common = slic3r_api::Support::Common;
         Common::declare_toolpath_preferences(m_orchestrator, {"test.rejected.family"},
@@ -715,8 +715,7 @@ TEST_CASE("Rejected support family preferences fail initialization visibly",
     if (host.get_plugin(id) == nullptr) REQUIRE(host.register_plugin(family.c_instance()));
     REQUIRE(orchestrator_register_selector_auto_choice(handle, STEP_SUPPORT_TOOLPATH, Common::k_sparse_role,
         "support_material_style", "test.rejected.family", Common::k_branch_sheath_id) >= 0);
-    PluginStorage storage;
-    CHECK(host.get_plugin(id)->initialize(reinterpret_cast<storage_handle *>(&storage)) != PLUGIN_ERROR_OK);
+    CHECK(host.get_plugin(id)->initialize() != PLUGIN_ERROR_OK);
     struct RestoreActivation {
         Orchestrator &host;
         std::vector<Plugin *> saved;
@@ -1327,7 +1326,7 @@ TEST_CASE("A failing pattern clears the pipeline worker's perimeter fill output"
     Plugin *toolpath = host.get_plugin(SupportPatternProbe::k_id);
     REQUIRE(toolpath != nullptr);
     Orchestrator::RunContext run;
-    const Orchestrator::RunScope scope = host.enter_run(run, &supported.print);
+    const Orchestrator::RunRegistration scope = host.register_run(supported.print, run);
     Steps::InfillPatternService service(host, supported.print, Steps::InfillPatternService::SetupPatterns::Refuse);
     struct PatternAccess {
         Orchestrator &host;
@@ -1404,8 +1403,8 @@ TEST_CASE("Support pattern relay attributes a host failure to the payload Print"
     Orchestrator &host = Orchestrator::instance();
     Print target, other;
     Orchestrator::RunContext target_run, other_run;
-    const Orchestrator::RunScope target_scope = host.enter_run(target_run, &target);
-    const Orchestrator::RunScope other_scope = host.enter_run(other_run, &other);
+    const Orchestrator::RunRegistration target_scope = host.register_run(target, target_run);
+    const Orchestrator::RunRegistration other_scope = host.register_run(other, other_run);
     struct FailingAccess {
         Orchestrator &host;
         // Make the relay attempt to borrow the service.

@@ -60,8 +60,8 @@ TEST_CASE("Production demand registrations include all producers and filters", "
         CAPTURE(id);
         const Plugin &plugin = *orchestrator.get_plugin(id);
         CHECK(plugin.get_step() == STEP_SUPPORT_DEMAND);
-        CHECK_FALSE(plugin.has_legacy_lifecycle());
-        CHECK_FALSE(plugin.has_clear());
+
+
         const raw_pipeline_interface *table = plugin.pipeline_interface();
         REQUIRE(table != nullptr);
         CHECK(table->setup != nullptr);

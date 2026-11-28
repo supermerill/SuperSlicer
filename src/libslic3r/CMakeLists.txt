@@ -134,7 +134,6 @@ set(SLIC3R_SOURCES
 	Api/plugin/c/slic3r_infill_pattern.h
 	Api/plugin/c/slic3r_plugin_call_context.h
 	Api/plugin/c/slic3r_plugin_register_version.h
-	Api/plugin/c/slic3r_plugin_run_context.h
 	Api/plugin/c/slic3r_plugin_types.h
 	Api/plugin/c/slic3r_printing_plan.h
 	Api/plugin/c/slic3r_slicing_step.h
@@ -246,7 +245,6 @@ set(SLIC3R_SOURCES
 	Api/plugin/cpp/MeshQueryViews.hpp
 	Api/plugin/cpp/OrderingEngine.hpp
 	Api/plugin/cpp/OrchestratorViews.hpp
-	Api/plugin/cpp/ParallelFor.hpp
 	Api/plugin/cpp/PerimeterStepViews.hpp
 	Api/plugin/cpp/InfillRecipeModifier.hpp
 	Api/plugin/cpp/InfillPattern.hpp

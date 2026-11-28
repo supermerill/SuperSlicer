@@ -471,7 +471,7 @@ TEST_CASE("Volume slicer publishes two objects before slicing progress completes
     Orchestrator &host = Orchestrator::instance();
     Plugin *plugin = host.get_plugin("slice_volume");
     REQUIRE(plugin != nullptr);
-    CHECK_FALSE(plugin->has_legacy_lifecycle());
+
     REQUIRE(plugin->validate_pipeline_interface() == nullptr);
     const raw_pipeline_interface *table = plugin->pipeline_interface();
     REQUIRE(table != nullptr);
@@ -527,7 +527,7 @@ TEST_CASE("Slicing accepts an exclusive square producer", "[plugins][slice-volum
 
     Plugin *plugin = host.get_plugin("test.slicing_square");
     REQUIRE(plugin != nullptr);
-    REQUIRE_FALSE(plugin->has_legacy_lifecycle());
+
     const std::vector<Plugin *> previous = host.get_active_plugins_for_step(STEP_SLICING);
     struct RestoreSlicers {
         Orchestrator &host;

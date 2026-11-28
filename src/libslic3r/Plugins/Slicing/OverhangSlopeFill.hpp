@@ -31,7 +31,7 @@ private:
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
-    void inilialize_impl(storage_handle *storage) const override;
+    void initialize_impl() const override;
     // Count layers below the top layer before reporting any progress.
     std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_post_slicing_payload &payload) const override;
     // Visit the valid object records supplied by the host, one joined worker per object.

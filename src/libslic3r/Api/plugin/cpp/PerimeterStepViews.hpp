@@ -142,10 +142,6 @@ protected:
 private:
     // Advertise only the typed module lookup, never the legacy lifecycle.
     plugin_get_interface_fn get_interface_impl() const noexcept final { return &lookup; }
-    // Suppress the legacy callbacks in the plugin's C instance.
-    bool legacy_lifecycle_enabled_impl() const noexcept final { return false; }
-    // Satisfy PluginBase without running any work.
-    void run_impl(const plugin_run_context *) const final {}
 
     // Borrow this instance's table for the recognized id; return NULL for other ids.
     static const raw_interface_header *lookup(void *ctx, const char *id) noexcept

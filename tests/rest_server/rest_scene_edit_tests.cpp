@@ -548,7 +548,7 @@ TEST_CASE("REST negative volumes and support enforcers change the sliced result"
         Slic3r::Model model(*data.scene);
         Slic3r::Print print;
         Slic3r::Orchestrator::RunContext run_context;
-        Slic3r::Orchestrator::RunScope run_scope = Slic3r::Orchestrator::instance().enter_run(run_context, &print);
+        Slic3r::Orchestrator::RunRegistration run_scope = Slic3r::Orchestrator::instance().register_run(print, run_context);
         for (Slic3r::ModelObject *model_object : model.object_ptrs())
             print.auto_assign_extruders(model_object);
         print.apply(model, data.configuration);

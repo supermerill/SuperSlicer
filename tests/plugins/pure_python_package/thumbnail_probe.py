@@ -1,18 +1,14 @@
 """Exercise thumbnail capability and encode through the installed loader.
 
-The text and image providers expose different tables. A consumer invoked
-through the public generic runner uses its run context for one encode and
-checks the copied results.
+The text and image providers expose different tables. A post-slicing
+consumer lends its live call to one encode and checks both copied results.
 """
 
 import ctypes
 import weakref
 
 import slic3r_api_generated as raw
-from slic3r_api import PluginBase, run_context
-from slic3r_datatree_views import Print
-from slic3r_pipeline import Session
-from slic3r_run_context import PluginCall, PluginRunContextView
+from slic3r_pipeline import PluginCall, PluginPipeline, Session
 from steps.gcode_thumbnail import GCodeThumbnailEncodedImage, GCodeThumbnailPlugin, GCodeThumbnailRequest
 
 
@@ -75,20 +71,25 @@ class ImageThumbnailProbe(TextThumbnailProbe):
             bytes((request.width, 1, request.height)))
 
 
-class ThumbnailClientProbe(PluginBase):
-    """Drive the encode entry point with a parent borrowed from the generic runner."""
+class ThumbnailClientProbe(PluginPipeline):
+    """Drive the encode entry point with a live parent borrowed from the host."""
 
     def __init__(self, api):
-        """Register a probe outside every exclusive group for the standalone job runner."""
-        super().__init__("python.test.thumbnail.client", raw.STEP_CHECK_CONFLICT, exclusive_group="")
+        """Register a post-slicing consumer outside every exclusive group."""
+        super().__init__("python.test.thumbnail.client", raw.STEP_POST_SLICING, exclusive_group="")
         self.api = api
 
-    def run(self, address):
-        """Check capability, copied results, and the legacy-only parent boundary."""
-        common = run_context(address)
-        parent = PluginRunContextView(self.api, common)
-        manager = self.api.orchestrator_view()
-        print_ = Print(self.api, common.print)
+    def pipeline_setup(self, execution):
+        """Open an empty session for the encode checks."""
+        return Session()
+
+    def pipeline_run(self, execution, session):
+        """Check capability, copied results, and typed parent validation."""
+        parent = execution.call
+        print_ = execution.payload.object_at(0).post_slicing_print()
+        # The loader supplies the API for this live call and its borrowed Print.
+        api = print_.api
+        manager = api.orchestrator_view()
         image_id, text_id = "python.test.thumbnail.image", "python.test.thumbnail.text"
         assert manager.gcode_thumbnail_supports_images(image_id)
         assert not manager.gcode_thumbnail_supports_images(text_id)
@@ -116,9 +117,10 @@ class ThumbnailClientProbe(PluginBase):
         assert text == b"\x04\0\x03"
         assert image == GCodeThumbnailEncodedImage(raw.RAW_GCODE_THUMBNAIL_ENCODED_FORMAT_QOI, 4, 3, b"\x04\x01\x03")
         try:
-            manager.encode_gcode_thumbnail(text_id, request, parent=PluginCall(self.api, 0))
+            other_parent = PluginCall(object(), parent.c_handle().value)
+            manager.encode_gcode_thumbnail(text_id, request, print=print_, parent=other_parent)
         except TypeError:
             pass
         else:
-            raise AssertionError("a pipeline call was accepted as a thumbnail parent")
+            raise AssertionError("a call from another API was accepted as a thumbnail parent")
         parent.report_warning("thumbnail Python client completed")

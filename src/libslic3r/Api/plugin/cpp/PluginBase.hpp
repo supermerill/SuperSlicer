@@ -1,4 +1,4 @@
-///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
+﻿///|/ Copyright (c) SuperSlicer 2026 Durand Rémi @supermerill
 ///|/
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
@@ -22,146 +22,21 @@
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 
 /*
-PluginBase, PluginProgress and PluginCallProgress: writing a C++ plugin through the C interface
-===============================================================================================
+PluginBase publishes a C descriptor and function table for a C++ provider.
+Derive from it for metadata and initialization; use PluginPipeline.hpp or a
+service adapter for an executable provider. For example, construct a
+long-lived provider with the host handle and register provider.c_instance()
+with orchestrator_register_plugin(). The host borrows the object and its code,
+which must remain stable until unregistered. Build the descriptor on one
+thread before registration; its strings must stay valid while registered. initialize_impl() can register
+settings and throw a diagnostic that the wrapper stores before returning to C.
 
-The host is the slicer application. A plugin is an object that performs work at
-a processing stage, called a step. PluginBase adapts a derived C++ class to the
-C ABI, the binary calling interface used by the host. It builds the function
-table and descriptor and catches exceptions in its callbacks, so a plugin need not write that
-table or the C-to-C++ wrappers itself.
-
-PluginProgress is a thread-safe work counter selected by PluginBase for each legacy callback. A plugin
-estimates its work during preparation, then reports completed units during
-execution. The host displays the progress it receives; it does not infer how
-much work a plugin will perform.
-
-For a pipeline, keep one PluginCallProgress progress(call) in the pipeline
-session or in the function that joins the workers. Unlike PluginProgress, it
-borrows the explicit call at construction and is never reset or passed to the
-host. For example, register work with progress.add_max(count), then capture
-progress by reference in call.parallel_for and call progress.increment() after
-each unit. Configure phase formats before sharing the counter and register all
-expected work before completing it.
-
-The pipeline counter publishes when the visible phase or its whole percentage
-changes. Either set_phase_format() or add_max() activates a phase. If a phase
-can finish below its maximum, call finish_run(phase) once per planned run to
-fill the remainder. Also finish each phase that must give way to a following
-phase. The host displays the new phase's message without lowering the displayed
-percentage.
-
-A minimal plugin that counts one work unit per call can be written as follows:
-
-    class MyPlugin final : public slic3r_api::PluginBase
-    {
-    public:
-        explicit MyPlugin(orchestrator_handle *host) : PluginBase(host) {}
-
-    private:
-        const char *id_impl() const noexcept override { return "my_plugin"; }
-        slicing_step_t step_impl() const noexcept override { return STEP_POST_SLICING; }
-        const char *const *dependencies_impl() const noexcept override { return nullptr; }
-        int32_t priority_impl() const noexcept override { return 0; }
-
-        const char *progress_message_format_impl() const noexcept override
-        {
-            return "My plugin: %u / %u";
-        }
-
-        void setup_run_impl(const plugin_run_context *) const override
-        {
-            progress().add_max(1);
-        }
-
-        void run_impl(const plugin_run_context *context) const override
-        {
-            slic3r_api::throw_if_cancelled(context);
-            // Perform the work for this call before counting it as complete.
-            progress().increment();
-        }
-    };
-
-Register a long-lived instance with the same host passed to its constructor:
-
-    static MyPlugin plugin(host);
-    orchestrator_register_plugin(host, plugin.c_instance());
-
-The returned plugin_instance contains a borrowed pointer to the C++ object and
-a function table with its size in bytes. The first c_instance() call captures
-the metadata; the metadata methods must have no side effects and their strings
-must remain valid and unchanged while registered. Call c_instance() serially
-during registration. If materialization fails, the host rejects this instance;
-the failure is logged and is not retried. Keep the instance at a stable address.
-Registration does not transfer ownership
-of the object or its code: both must outlive every host callback. The context of
-an individual legacy callback, plugin_run_context, is borrowed only for that call and
-must not be saved for a later run.
-
-Some plugins are alternatives for one job, an exclusive group. Its selector is
-the setting that chooses a member. After registering the plugin, initialize a
-raw_exclusive_group_def with raw_exclusive_group_def_init(), fill its description,
-then call register_exclusive_group(step, definition). The helper supplies this
-plugin's id and throws if the host rejects the description. Execution priority
-controls call order within a step; exclusive_group_priority_impl() separately
-ranks alternatives for the default choice.
-
-get_interface_impl() supplies an optional C interface lookup callback.
-legacy_lifecycle_enabled_impl() controls whether c_instance() publishes
-setup, setup_run, run and optional clear. Pipeline-only plugins use the
-interface published by PluginPipeline.hpp instead of those callbacks.
-
-For one legacy step/plugin pair, register the instance and initialize it before
-preparing execution. Prepare every job before running any of them;
-all preparation workers finish before execution workers start.
-
-setup_run_impl() prepares work and estimates its size. Only run_impl() should
-change the slicer data tree, within the capabilities of its step payload. Keep
-shared plugin state protected or atomic when calls run concurrently. Each
-preparation can add its expected units with progress().add_max(); execution uses
-increment() or increment_by(). progress_message_format_impl() supplies the
-displayed format, and setup_safe() resets the counters before setup_impl().
-
-Initialization returns PLUGIN_ERROR_OK on success or a message id obtained from
-orchestrator_set_error_message() on failure; it does not let exceptions cross C.
-The legacy setup and run wrappers treat PluginCancelled as cooperative cancellation and
-add no error message. Standard and unknown exceptions instead become plugin
-errors through the current callback context. The host observes the stop/error
-state after the callback returns.
-
-The host may supply separate counters for each legacy execution.
-ProgressScope selects them for the current callback, then restores the previous selection.
-Without host counters, PluginBase uses the plugin's own counters.
-On the callback thread, obtain PluginProgress &counters = progress().
-Pass that reference to any threads started by the callback. Finish those threads
-before returning. Do not call progress() from an unassociated thread.
-
-Operation notes:
-- construct the plugin with its host
-- c_instance() :  orchestrator_register_plugin()
-- initialize_bridge() :  initialize_safe() :  inilialize_impl()
-- [the interface spelling is inilialize_impl]
-- setup_bridge() :  setup_safe()
-- setup_impl(context, run_count) once
-- setup_run_bridge() :  setup_run_safe() :  setup_run_impl(context) for each call
-- [these preparations may run in parallel; all finish before execution]
-- run_bridge() :  run_safe() :  run_impl(context) for each call
-- [these executions may also run in parallel]
-
-Representative direct calls (branches are not a timeline):
-
-    setup_bridge()
-        `-- setup_safe()
-            |-- progress()
-            `-- setup_impl()
-
-    setup_run_bridge()
-        `-- setup_run_safe()
-            `-- setup_run_impl()
-
-    run_bridge()
-        `-- run_safe()
-            `-- run_impl()
+PluginCallProgress counts work for one borrowed typed call. Keep this counter
+alive for the whole session, or at least until all workers finish. Set phase
+formats before sharing it, register totals with add_max(), then call
+increment() after each unit. Use finish_run(phase) when a run ends before its
+maximum and before moving to another phase. The host displays each new phase
+without lowering progress.
 */
 
 namespace slic3r_api {
@@ -206,263 +81,7 @@ std::string format_progress_message(const char *format, Args... args)
     return std::string(buffer.data(), size_t(needed));
 }
 
-// Defined in tests to assert PluginProgress layout compatibility.
-struct PluginProgressAbiCheck;
-
 } // namespace detail
-
-// Thread-safe progress helper for C++ plugins.
-//
-// The helper counts "work units". During setup_run_impl(), call
-// add_max() with the amount of work each run expects to do. During run_impl(),
-// call increment()/increment_by() whenever work is completed. A progress update
-// is sent to the host only when the visible percentage changes.
-class PluginProgress
-{
-public:
-    static constexpr uint32_t DefaultPhase = 0;
-    static constexpr uint32_t MaxPhases = 16;
-
-    // Reset all counters. PluginBase calls this automatically in setup()
-    // (before setup_impl()), so normal plugins do not need to call it.
-    // Only the host progress callback is stored; plugin_run_context itself is
-    // not kept because run contexts are copied per worker thread.
-    void reset(const plugin_run_context *ctx, uint32_t run_count, const char *message_format)
-    {
-        m_host_context = ctx != nullptr ? ctx->host_context : nullptr;
-        m_report_progress = ctx != nullptr ? ctx->report_progress : nullptr;
-        m_run_count.store(run_count, std::memory_order_relaxed);
-        for (PhaseProgress &phase : m_phases) {
-            phase.done.store(0, std::memory_order_relaxed);
-            phase.max.store(0, std::memory_order_relaxed);
-            phase.finished_runs.store(0, std::memory_order_relaxed);
-            phase.active.store(0, std::memory_order_relaxed);
-            phase.message_format = message_format != nullptr ? message_format : "Plugin progress: %u / %u";
-        }
-        m_phases[DefaultPhase].active.store(1, std::memory_order_relaxed);
-        m_last_percent.store(-1, std::memory_order_relaxed);
-        m_last_phase.store(-1, std::memory_order_relaxed);
-    }
-
-    // Configure the message used when a phase is the visible phase. The format
-    // receives two integers: completed work and total work for that phase.
-    void set_phase_format(uint32_t phase, const char *message_format)
-    {
-        if (phase >= MaxPhases)
-            return;
-        m_phases[phase].message_format = message_format != nullptr ? message_format : "Plugin progress: %u / %u";
-        m_phases[phase].active.store(1, std::memory_order_relaxed);
-    }
-
-    // Add expected work units. This is atomic so setup_run_impl() may be called
-    // in parallel for multiple objects.
-    void add_max(uint32_t count)
-    {
-        add_max(DefaultPhase, count);
-    }
-
-    // Add expected work units to the selected phase.
-    void add_max(uint32_t phase, uint32_t count)
-    {
-        if (phase >= MaxPhases)
-            return;
-        m_phases[phase].active.store(1, std::memory_order_relaxed);
-        m_phases[phase].max.fetch_add(count, std::memory_order_relaxed);
-    }
-
-    // Mark one work unit as completed and maybe report progress.
-    void increment()
-    {
-        increment(DefaultPhase);
-    }
-
-    void increment(uint32_t phase)
-    {
-        increment_by(phase, 1);
-    }
-
-    // Move progress by `count` work units and maybe report progress. `count`
-    // may be negative if a plugin intentionally wants to move the bar back.
-    void increment_by(int32_t count)
-    {
-        increment_by(DefaultPhase, count);
-    }
-
-    // Move the selected phase by count and publish if its visible percentage changes.
-    void increment_by(uint32_t phase, int32_t count)
-    {
-        if (phase >= MaxPhases)
-            return;
-        m_phases[phase].active.store(1, std::memory_order_relaxed);
-        const int32_t done = add_done(phase, count);
-        report_if_needed(phase, phase_message(phase, done).c_str());
-    }
-
-    // Mark this run as done with a phase. A phase is considered globally
-    // finished only once every planned run called finish_run() for it. The
-    // final run completes any missing work and publishes 100% when there is no
-    // following phase to display.
-    void finish_run(uint32_t phase = DefaultPhase)
-    {
-        if (phase >= MaxPhases)
-            return;
-        m_phases[phase].active.store(1, std::memory_order_relaxed);
-        const uint32_t finished = m_phases[phase].finished_runs.fetch_add(1, std::memory_order_relaxed) + 1;
-        const int32_t done = m_phases[phase].done.load(std::memory_order_relaxed);
-        const uint32_t max = m_phases[phase].max.load(std::memory_order_relaxed);
-        const bool completed_by_this_call = finished == m_run_count.load(std::memory_order_relaxed);
-        if (completed_by_this_call && done < int32_t(max))
-            m_phases[phase].done.store(int32_t(max), std::memory_order_relaxed);
-        report_if_needed(phase, phase_message(phase).c_str(), completed_by_this_call);
-    }
-
-    // Convenience wrapper around increment() with one-shot printf-style
-    // formatting. Most plugins should prefer progress_message_format_impl()
-    // and plain increment().
-    template<class... Args>
-    void incrementf(const char *format, Args... args)
-    {
-        increment_byf(DefaultPhase, 1, format, args...);
-    }
-
-    template<class... Args>
-    void incrementf(uint32_t phase, const char *format, Args... args)
-    {
-        increment_byf(phase, 1, format, args...);
-    }
-
-    // Same as incrementf(), but moves multiple work units at once.
-    template<class... Args>
-    void increment_byf(int32_t count, const char *format, Args... args)
-    {
-        increment_byf(DefaultPhase, count, format, args...);
-    }
-
-    // Move the selected phase by count and publish the formatted text if needed.
-    template<class... Args>
-    void increment_byf(uint32_t phase, int32_t count, const char *format, Args... args)
-    {
-        if (phase >= MaxPhases)
-            return;
-        m_phases[phase].active.store(1, std::memory_order_relaxed);
-        add_done(phase, count);
-        report_if_needed(phase, format_message(format, args...).c_str());
-    }
-
-    int32_t done() const { return done(DefaultPhase); }
-    int32_t done(uint32_t phase) const { return phase < MaxPhases ? m_phases[phase].done.load(std::memory_order_relaxed) : 0; }
-    uint32_t max() const { return max(DefaultPhase); }
-    uint32_t max(uint32_t phase) const { return phase < MaxPhases ? m_phases[phase].max.load(std::memory_order_relaxed) : 0; }
-    uint32_t run_count() const { return m_run_count.load(std::memory_order_relaxed); }
-
-private:
-    friend struct detail::PluginProgressAbiCheck;
-
-    struct PhaseProgress
-    {
-        std::atomic<int32_t> done { 0 };
-        std::atomic<uint32_t> max { 0 };
-        std::atomic<uint32_t> finished_runs { 0 };
-        std::atomic<uint32_t> active { 0 };
-        const char *message_format = "Plugin progress: %u / %u";
-    };
-
-    // Atomically add delta to the phase's completed units and return the new total.
-    int32_t add_done(uint32_t phase, int32_t delta)
-    {
-        int32_t current = m_phases[phase].done.load(std::memory_order_relaxed);
-        for (;;) {
-            const int32_t next = current + delta;
-            if (m_phases[phase].done.compare_exchange_weak(current,
-                                                           next,
-                                                           std::memory_order_relaxed,
-                                                           std::memory_order_relaxed))
-                return next;
-        }
-    }
-
-    bool phase_finished(uint32_t phase) const
-    {
-        const PhaseProgress &progress = m_phases[phase];
-        if (progress.active.load(std::memory_order_relaxed) == 0)
-            return true;
-        if (progress.finished_runs.load(std::memory_order_relaxed) < m_run_count.load(std::memory_order_relaxed))
-            return false;
-        return progress.done.load(std::memory_order_relaxed) >= int32_t(progress.max.load(std::memory_order_relaxed));
-    }
-
-    // Find the first phase with unfinished legacy runs or work.
-    int32_t first_visible_phase() const
-    {
-        return detail::first_progress_phase(MaxPhases, [this](uint32_t phase) { return phase_finished(phase); });
-    }
-
-    // Publish when the visible phase or its percentage changes.
-    void report_if_needed(uint32_t updated_phase,
-                          const char *message,
-                          bool allow_completed_updated_phase = false)
-    {
-        if (m_report_progress == nullptr)
-            return;
-
-        int32_t visible_phase = first_visible_phase();
-        if (visible_phase < 0) {
-            // Once the final active phase is complete there is normally no
-            // visible phase. finish_run() may still publish its terminal 100%,
-            // but ordinary increments and duplicate finish calls may not.
-            if (!allow_completed_updated_phase || updated_phase >= MaxPhases || !phase_finished(updated_phase))
-                return;
-            visible_phase = int32_t(updated_phase);
-        }
-
-        const PhaseProgress &progress = m_phases[uint32_t(visible_phase)];
-        const uint32_t max = progress.max.load(std::memory_order_relaxed);
-        if (max == 0)
-            return;
-
-        const int32_t done = progress.done.load(std::memory_order_relaxed);
-        const int percent = detail::progress_percent(detail::progress_units(done, max), max);
-        const bool phase_changed = m_last_phase.exchange(visible_phase, std::memory_order_relaxed) != visible_phase;
-        if (phase_changed)
-            m_last_percent.store(-1, std::memory_order_relaxed);
-
-        const int previous_percent = m_last_percent.exchange(percent, std::memory_order_relaxed);
-        if (phase_changed || percent != previous_percent) {
-            const std::string visible_message =
-                updated_phase == uint32_t(visible_phase) ? std::string(message != nullptr ? message : "") :
-                phase_message(uint32_t(visible_phase), done);
-            m_report_progress(m_host_context, double(percent) / 100.0, visible_message.c_str());
-        }
-    }
-
-    std::string phase_message(uint32_t phase) const
-    {
-        return phase_message(phase, m_phases[phase].done.load(std::memory_order_relaxed));
-    }
-
-    // Format the completed and total work for this phase.
-    std::string phase_message(uint32_t phase, int32_t done) const
-    {
-        const PhaseProgress &progress = m_phases[phase];
-        const uint32_t max = progress.max.load(std::memory_order_relaxed);
-        const uint32_t clamped_done = detail::progress_units(done, max);
-        return format_message(progress.message_format, clamped_done, max);
-    }
-
-    // Format a legacy status message with the supplied arguments.
-    template<class... Args>
-    static std::string format_message(const char *format, Args... args)
-    {
-        return detail::format_progress_message(format, args...);
-    }
-
-    std::array<PhaseProgress, MaxPhases> m_phases;
-    std::atomic<uint32_t> m_run_count { 0 };
-    std::atomic<int> m_last_percent { -1 };
-    std::atomic<int32_t> m_last_phase { -1 };
-    plugin_host_context *m_host_context = nullptr;
-    plugin_report_progress_fn m_report_progress = nullptr;
-};
 
 // Counts work for one pipeline call without sharing a C++ object with the host.
 // Set each phase's total before it becomes visible. Within a phase only
@@ -471,8 +90,8 @@ private:
 class PluginCallProgress
 {
 public:
-    static constexpr uint32_t DefaultPhase = PluginProgress::DefaultPhase;
-    static constexpr uint32_t MaxPhases = PluginProgress::MaxPhases;
+    static constexpr uint32_t DefaultPhase = 0;
+    static constexpr uint32_t MaxPhases = 16;
 
     // Borrow the call until all workers have joined. Each phase expects
     // run_count finish calls, one per object or other planned run.
@@ -625,9 +244,7 @@ private:
 
 // Base class for C++ plugins exposed through the C ABI.
 //
-// A plugin author normally only interacts with the protected section:
-// implement the required *_impl() methods, optionally implement setup_impl()
-// and setup_run_impl(), and use progress() from run_impl().
+// Implement the metadata methods, and use initialize_impl() to register settings.
 class PluginBase
 {
 public:
@@ -664,17 +281,9 @@ public:
                 log_descriptor_failure("Unknown C++ exception");
             }
         }
-        // A pipeline-only instance publishes no legacy callbacks, so the host cannot run it as legacy.
+        // The table is copied because the execution interface depends on the provider.
         m_instance_vtable = vtable();
         m_instance_vtable.get_interface = get_interface_impl();
-        if (legacy_lifecycle_enabled_impl()) {
-            m_instance_vtable.clear = clear_enabled_impl() ? &PluginBase::clear_bridge : nullptr;
-        } else {
-            m_instance_vtable.setup = nullptr;
-            m_instance_vtable.setup_run = nullptr;
-            m_instance_vtable.run = nullptr;
-            m_instance_vtable.clear = nullptr;
-        }
         instance.vt = &m_instance_vtable;
         return instance;
     }
@@ -731,22 +340,11 @@ protected:
         assert(m_orchestrator);
     }
 
-    // Borrow this callback's counters. Obtain the reference here before starting other threads.
-    // Those threads must finish using it before the callback returns.
-    PluginProgress &progress() const
-    {
-        assert(s_active_progress != nullptr);
-        return s_active_progress != nullptr ? *s_active_progress : m_progress;
-    }
-
     // Stable plugin identifier. It must be unique among registered plugins.
     virtual const char *id_impl() const noexcept = 0;
 
     // Return a C interface lookup callback, or nullptr; the host may call it before initialization.
     virtual plugin_get_interface_fn get_interface_impl() const noexcept { return nullptr; }
-
-    // Return false to publish no setup, setup_run, run or clear callback.
-    virtual bool legacy_lifecycle_enabled_impl() const noexcept { return true; }
 
     // Short user-facing plugin name. It is used in plugin selectors while
     // id_impl() remains the stable serialized value. Override when the id is
@@ -799,67 +397,14 @@ protected:
         return 0;
     }
 
-    // Optional: message format used by PluginProgress when increment() reports
-    // progress. It receives two unsigned integers: completed work and total
-    // expected work. Override for clearer plugin-specific messages.
-    virtual const char *progress_message_format_impl() const noexcept
-    {
-        return "Plugin progress: %u / %u";
-    }
-    
-    // Optional: called once at startup.
-    // You can ask the orchestrator to add settings definitions here.
-    virtual void inilialize_impl(storage_handle *storage) const {};
-
-    // Optional: called once before setup_run_impl()/run_impl().
-    // PluginBase resets progress before calling this method.
-    virtual void setup_impl(const plugin_run_context *, uint32_t) const {}
-
-    // Optional: called once for each future run context, before any run_impl()
-    // starts. Use it to call progress().add_max(...).
-    virtual void setup_run_impl(const plugin_run_context *) const {}
-
-    // Optional: release state associated with the Print that was prepared by
-    // setup(). Return PLUGIN_ERROR_OK on success, or a diagnostic id obtained
-    // from orchestrator_set_error_message() to report why the state survived.
-    // The default keeps the ABI callback absent for services that do not
-    // participate in pipeline cleanup.
-    virtual bool clear_enabled_impl() const noexcept { return false; }
-    virtual int32_t clear_impl(const print_handle *, storage_handle *) const
-    {
-        return PLUGIN_ERROR_OK;
-    }
-
-    // Required: perform the plugin work for one run context. This method may be
-    // called in parallel for different objects, so shared plugin state must be
-    // protected or atomic.
-    virtual void run_impl(const plugin_run_context *run_ctx) const = 0;
+    // Register settings once; an exception becomes a diagnostic to the host.
+    virtual void initialize_impl() const {}
 
 private:
-    // Select one callback's counters on this thread. Restore the previous selection when the scope ends.
-    class ProgressScope
-    {
-    public:
-        // Use the host's execution counters when supplied. Otherwise use this plugin's own counters.
-        ProgressScope(const PluginBase &plugin, const plugin_run_context *run_ctx)
-            : previous_(s_active_progress)
-        {
-            s_active_progress = run_ctx != nullptr && run_ctx->progress_context != nullptr ?
-                static_cast<PluginProgress *>(run_ctx->progress_context) : &plugin.m_progress;
-        }
-        // Restore progress selection when nested callbacks return, including exceptional exits.
-        ~ProgressScope() { s_active_progress = previous_; }
-    private:
-        PluginProgress *previous_;
-    };
-
-    // The *_safe() wrappers are the C++/C ABI safety belt: exceptions are
-    // converted to plugin errors instead of crossing function pointers.
-
-    // Initialize with application-owned storage and return success or a stored error id. Exceptions cannot cross C.
-    int32_t initialize_safe(storage_handle *storage) const noexcept {
+    // Return success or store the diagnostic without unwinding through C.
+    int32_t initialize_safe() const noexcept {
         try {
-            inilialize_impl(storage);
+            initialize_impl();
             return PLUGIN_ERROR_OK;
         } catch (const std::exception &error) {
             return orchestrator_set_error_message(m_orchestrator, error.what());
@@ -869,75 +414,6 @@ private:
     }
 
 
-    void setup_safe(const plugin_run_context *run_ctx, uint32_t run_count) const noexcept
-    {
-        ProgressScope progress_scope(*this, run_ctx);
-        try {
-            progress().reset(run_ctx, run_count, progress_message_format_impl());
-            setup_impl(run_ctx, run_count);
-        } catch (const PluginCancelled &) {
-            return;
-        } catch (const std::exception &e) {
-            report_error(run_ctx, e.what());
-            return;
-        } catch (...) {
-            report_error(run_ctx, "Unknown C++ exception in plugin setup");
-            return;
-        }
-    }
-
-    void setup_run_safe(const plugin_run_context *run_ctx) const noexcept
-    {
-        ProgressScope progress_scope(*this, run_ctx);
-        try {
-            setup_run_impl(run_ctx);
-        } catch (const PluginCancelled &) {
-            return;
-        } catch (const std::exception &e) {
-            report_error(run_ctx, e.what());
-            return;
-        } catch (...) {
-            report_error(run_ctx, "Unknown C++ exception in plugin setup_run");
-            return;
-        }
-    }
-
-    void run_safe(const plugin_run_context *run_ctx) const noexcept
-    {
-        ProgressScope progress_scope(*this, run_ctx);
-        try {
-            run_impl(run_ctx);
-        } catch (const PluginCancelled &) {
-            return;
-        } catch (const std::exception &e) {
-            report_error(run_ctx, e.what());
-            return;
-        } catch (...) {
-            report_error(run_ctx, "Unknown C++ exception in plugin");
-            return;
-        }
-    }
-
-    int32_t clear_safe(const print_handle *print, storage_handle *storage) const noexcept
-    {
-        // Copy the diagnostic into the host registry before the exception dies;
-        // no exception may cross the plugin ABI.
-        try {
-            return clear_impl(print, storage);
-        } catch (const std::exception &error) {
-            return store_error_message(error.what());
-        } catch (...) {
-            return store_error_message("Unknown C++ exception in plugin clear");
-        }
-    }
-
-    // Register the failure text and return its id. The host returns the generic
-    // failure code when it cannot store the message.
-    int32_t store_error_message(const char *message) const noexcept
-    {
-        return orchestrator_set_error_message(m_orchestrator, message);
-    }
-
     // Borrow the plugin's descriptor, or return nullptr after failed materialization, without changing state.
     static const raw_plugin_descriptor *get_plugin_data_bridge(void *plugin_ctx) noexcept
     {
@@ -945,32 +421,10 @@ private:
         return plugin.m_descriptor_failed ? nullptr : &plugin.m_descriptor;
     }
 
-    // Borrow the plugin and storage to initialize it, returning a diagnostic id without allowing exceptions through C.
-    static int32_t initialize_bridge(void *plugin_ctx, storage_handle *storage)
+    // Borrow and initialize the provider, returning a diagnostic id on failure.
+    static int32_t initialize_bridge(void *plugin_ctx) noexcept
     {
-        return static_cast<PluginBase *>(plugin_ctx)->initialize_safe(storage);
-    }
-
-    static void setup_bridge(void *plugin_ctx, const plugin_run_context *run_ctx, uint32_t run_count)
-    {
-        static_cast<PluginBase *>(plugin_ctx)->setup_safe(run_ctx, run_count);
-    }
-
-    static void setup_run_bridge(void *plugin_ctx, const plugin_run_context *run_ctx)
-    {
-        static_cast<PluginBase *>(plugin_ctx)->setup_run_safe(run_ctx);
-    }
-
-    static void run_bridge(void *plugin_ctx, const plugin_run_context *run_ctx)
-    {
-        static_cast<PluginBase *>(plugin_ctx)->run_safe(run_ctx);
-    }
-
-    static int32_t clear_bridge(void *plugin_ctx,
-                                const print_handle *print,
-                                storage_handle *storage) noexcept
-    {
-        return static_cast<PluginBase *>(plugin_ctx)->clear_safe(print, storage);
+        return static_cast<PluginBase *>(plugin_ctx)->initialize_safe();
     }
 
     // Borrow the shared function table, which carries the API version this header was compiled with.
@@ -981,17 +435,12 @@ private:
             {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
             &PluginBase::get_plugin_data_bridge,
             &PluginBase::initialize_bridge,
-            nullptr,
-            &PluginBase::setup_bridge,
-            &PluginBase::setup_run_bridge,
-            &PluginBase::run_bridge,
-            &PluginBase::clear_bridge
+            nullptr
         };
         return vt;
     }
 
-    // Per-instance copy of the shared vtable, so enabling clear for one derived
-    // plugin does not modify the table every other instance points to.
+    // Per-instance function table with the selected interface lookup.
     mutable plugin_vtable m_instance_vtable = {};
     // This instance owns the descriptor and its arrays, which borrow the plugin's strings.
     mutable raw_plugin_descriptor m_descriptor = {};
@@ -1001,8 +450,6 @@ private:
     mutable std::vector<const char *> m_dependencies;
     mutable std::vector<raw_used_config_key> m_used_keys;
     mutable std::vector<const char *> m_defined_keys;
-    mutable PluginProgress m_progress;
-    inline static thread_local PluginProgress *s_active_progress = nullptr;
 
 protected:
     orchestrator_handle *m_orchestrator;

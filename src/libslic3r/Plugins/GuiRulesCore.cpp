@@ -175,7 +175,7 @@ int32_t GuiRulesCore::priority_impl() const noexcept
 }
 
 // Register owned rules with the borrowed orchestrator; tower controls distinguish global positions and instance offsets without parallel-mode restrictions, and registration failures propagate.
-void GuiRulesCore::inilialize_impl(storage_handle *) const
+void GuiRulesCore::initialize_impl() const
 {
     // Register one FFF activation rule: all targets share the FFF scope and
     // every disjunct becomes an activation reason.
@@ -500,10 +500,6 @@ void GuiRulesCore::inilialize_impl(storage_handle *) const
     }));
 
 
-}
-
-void GuiRulesCore::run_impl(const plugin_run_context *) const
-{
 }
 
 void register_gui_rules_core_plugin(orchestrator_handle *orch)

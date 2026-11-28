@@ -23,7 +23,7 @@ from slic3r_abi import abi_requires_headers
 from slic3r_api import PluginBase
 from slic3r_datatree_views import Print
 from slic3r_pipeline import Session, _report_failure
-from slic3r_run_context import PluginCall, PluginCancelled, PluginRunContextView, _exception_snapshot
+from slic3r_run_context import PluginCall, PluginCancelled, _exception_snapshot
 from steps.gcode_thumbnail_data import (
     GCodeThumbnailEncodedImage, GCodeThumbnailImage, GCodeThumbnailRendererView, GCodeThumbnailRequest,
 )
@@ -139,7 +139,7 @@ def _thumbnail_supports_images(orchestrator, provider) -> bool:
 
 
 def _encode_thumbnail(orchestrator, provider, request, raw_image, print_, renderer, parent):
-    """Borrow only the supplied legacy parent and copy the synchronous C result."""
+    """Borrow only the supplied typed parent and copy the synchronous C result."""
     plugin = _provider(orchestrator, provider)
     if not isinstance(request, GCodeThumbnailRequest):
         raise TypeError("request must be a GCodeThumbnailRequest")
@@ -147,8 +147,8 @@ def _encode_thumbnail(orchestrator, provider, request, raw_image, print_, render
         raise ValueError("thumbnail Print must belong to this API")
     if renderer is not None and not isinstance(renderer, GCodeThumbnailRendererView):
         raise TypeError("renderer must be a GCodeThumbnailRendererView")
-    if parent is not None and (not isinstance(parent, PluginRunContextView) or parent.api is not orchestrator.api):
-        raise TypeError("parent must be a PluginRunContextView from this API or None")
+    if parent is not None and (not isinstance(parent, PluginCall) or parent._api is not orchestrator.api):
+        raise TypeError("parent must be a PluginCall from this API or None")
     result = None
     received = False
     failure = None
@@ -174,7 +174,7 @@ def _encode_thumbnail(orchestrator, provider, request, raw_image, print_, render
 
     status = orchestrator.api.host.orchestrator_encode_gcode_thumbnail(orchestrator.c_handle(), plugin.c_handle(),
         None if print_ is None else print_.c_handle(), None if renderer is None else renderer._renderer,
-        None if parent is None else ctypes.byref(parent.common), ctypes.byref(request.raw), int(raw_image), None, receive)
+        None if parent is None else parent.c_handle(), ctypes.byref(request.raw), int(raw_image), None, receive)
     if status == raw.RAW_PLUGIN_EXECUTION_CANCELLED:
         raise PluginCancelled()
     if failure is not None:

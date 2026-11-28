@@ -191,7 +191,6 @@ struct ExporterProbeState
     const print_handle *query_print = nullptr;
     std::string query_notes;
     bool query_call_is_live = false;
-    unsigned legacy_export_runs = 0;
     raw_gcode_export_status raw_export_status = RAW_GCODE_EXPORT_OK;
     bool report_empty_error = false;
     bool concurrent_reports = false;
@@ -593,7 +592,7 @@ private:
     }
 
     // Register the printer-profile setting with a pipeline invalidation witness for host resolution.
-    void inilialize_impl(storage_handle *) const override
+    void initialize_impl() const override
     {
         raw_config_option_def definition = raw_config_option_def_init();
         definition.opt_key = k_probe_option_key;
@@ -766,8 +765,6 @@ private:
     // Keep the raw provider at default priority.
     int32_t priority_impl() const noexcept override { return 0; }
 
-    // Detect a generic attempt to execute this hybrid provider.
-    void run_impl(const plugin_run_context *) const override { ++g_exporter_probe_state.legacy_export_runs; }
     // Borrow the probe table only for the exact requested role.
     plugin_get_interface_fn get_interface_impl() const noexcept override
     {
@@ -904,7 +901,7 @@ public:
     bool stop_export_in_destroy = false;
     bool encode_success = false;
     mutable unsigned opened = 0;
-    bool *stop_parent_in_encode = nullptr;
+    PluginExecution *stop_parent_in_encode = nullptr;
     mutable bool observed_parent_stop = false;
     mutable unsigned destroyed = 0;
     mutable bool live_at_destroy = false;
@@ -928,7 +925,7 @@ private:
         std::vector<uint8_t> encode(const raw_gcode_thumbnail_render_request &) override
         {
             if (provider.stop_parent_in_encode != nullptr) {
-                *provider.stop_parent_in_encode = true;
+                provider.stop_parent_in_encode->request_stop();
                 const slic3r_api::PluginCall execution(call);
                 provider.observed_parent_stop = execution.cancelled();
                 execution.throw_if_cancelled();
@@ -1277,10 +1274,6 @@ private:
     // Keep the raw provider at default priority.
     int32_t priority_impl() const noexcept override { return 0; }
 
-    // Publish only the typed table, with no legacy execution callbacks.
-    bool legacy_lifecycle_enabled_impl() const noexcept override { return false; }
-    // Satisfy the base class without exposing a generic callback.
-    void run_impl(const plugin_run_context *) const override {}
     // Borrow the probe table only for the exact requested role.
     plugin_get_interface_fn get_interface_impl() const noexcept override
     {
@@ -1391,7 +1384,6 @@ TEST_CASE("G-code exporter is the visible FFF profile service", "[plugins][gcode
 
     for (const Plugin *plugin : active) {
         REQUIRE(plugin->gcode_export_interface() != nullptr);
-        CHECK(plugin->has_legacy_lifecycle() == (plugin->get_id() == k_raw_query_exporter_id));
         CHECK(plugin->pipeline_interface() == nullptr);
         CHECK(plugin->gcode_export_interface()->query != nullptr);
         CHECK(plugin->gcode_export_interface()->export_gcode != nullptr);
@@ -1786,7 +1778,7 @@ TEST_CASE("Exporter QUERY borrows the Print only through its payload", "[plugins
         Plugin &plugin = *orchestrator.get_plugin(k_probe_exporter_id);
         Orchestrator::RunContext run;
         PluginExecution execution(orchestrator, plugin, nullptr, STEP_EXPORT, run, ServiceFailurePolicy::Local,
-                                  nullptr, nullptr, &error);
+                                  nullptr, &error);
         const auto &table = *plugin.gcode_export_interface();
         REQUIRE(table.query(table.header.ctx, execution.handle(), &context) == RAW_GCODE_EXPORT_ERROR);
         CHECK(error == "G-code exporter QUERY received invalid operation fields.");
@@ -1866,7 +1858,6 @@ TEST_CASE("Firmware and Reader admission reject incomplete service tables",
     const std::vector<Plugin *> providers = host.get_active_plugins_for_step(step);
     REQUIRE_FALSE(providers.empty());
     const Plugin &active = *providers.front();
-    CHECK_FALSE(active.has_legacy_lifecycle());
     struct Probe {
         raw_plugin_descriptor descriptor;
         const raw_interface_header *table;
@@ -1878,9 +1869,8 @@ TEST_CASE("Firmware and Reader admission reject incomplete service tables",
     const plugin_vtable callbacks{
         sizeof(plugin_vtable), {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         [](void *ctx) -> const raw_plugin_descriptor * { return &static_cast<Probe *>(ctx)->descriptor; },
-        [](void *, storage_handle *) -> int32_t { return PLUGIN_ERROR_OK; },
-        [](void *ctx, const char *) -> const raw_interface_header * { return static_cast<Probe *>(ctx)->table; },
-        nullptr, nullptr, nullptr, nullptr};
+        [](void *) -> int32_t { return PLUGIN_ERROR_OK; },
+        [](void *ctx, const char *) -> const raw_interface_header * { return static_cast<Probe *>(ctx)->table; }};
     raw_interface_header *header = nullptr;
     if (step == GCODE_FIRMWARE) {
         REQUIRE(active.gcode_firmware_interface() != nullptr);
@@ -2284,7 +2274,6 @@ TEST_CASE("Destination names share the host and publisher suffix rule", "[plugin
     ScopedTestDirectory directory;
     const boost::filesystem::path reference = directory.path() / "reference.gcode";
     write_binary_file(reference, "G1 X1\n");
-    const plugin_run_context context = {};
     struct NameCase { const char *extension; const char *name; bool accepted; bool text_aliases; };
     const NameCase cases[] = {
         {".gcode.3mf", "x", true, false},
@@ -2327,13 +2316,13 @@ TEST_CASE("Destination names share the host and publisher suffix rule", "[plugin
             return true;
         };
         if (item.accepted) {
-            const std::string published = slic3r_api::publish_gcode_file(slic3r_api::CancellationToken(&context), format, destination.string(), reference.string(), writer);
+            const std::string published = slic3r_api::publish_gcode_file({}, format, destination.string(), reference.string(), writer);
             CHECK(published == expected);
             CHECK(read_binary_file(published) == "published\n");
             CHECK(wrote);
             boost::filesystem::remove(published);
         } else {
-            CHECK_THROWS(slic3r_api::publish_gcode_file(slic3r_api::CancellationToken(&context), format, destination.string(), reference.string(), writer));
+            CHECK_THROWS(slic3r_api::publish_gcode_file({}, format, destination.string(), reference.string(), writer));
             CHECK_FALSE(wrote);
             CHECK_FALSE(boost::filesystem::exists(destination));
         }
@@ -2628,7 +2617,7 @@ TEST_CASE("G-code exporter EXPORT requires the host configuration", "[plugins][g
     const auto publish = [&] {
         Orchestrator::RunContext run;
         PluginExecution execution(orchestrator, *plugin, &print, STEP_EXPORT, run, ServiceFailurePolicy::Local,
-                                  nullptr, nullptr, &reported_error);
+                                  nullptr, &reported_error);
         reported_error.clear();
         return table.export_gcode(table.header.ctx, execution.handle(), &context);
     };
@@ -3292,7 +3281,6 @@ TEST_CASE("Thumbnail admission requires the typed table and current package majo
     const Plugin *png = host.get_plugin("PNG");
     REQUIRE(png != nullptr);
     REQUIRE(png->gcode_thumbnail_interface() != nullptr);
-    CHECK_FALSE(png->has_legacy_lifecycle());
     CHECK(png->gcode_thumbnail_interface()->operations.encode_image != nullptr);
 
     plugin_instance instance = failing_encoder_probe(host.handle()).c_instance();
@@ -3329,7 +3317,7 @@ TEST_CASE("Thumbnail admission requires the typed table and current package majo
     CHECK(provider.gcode_thumbnail_interface() == nullptr);
 }
 
-// A legacy export borrows opaque callback data even without a registered Print run.
+// A typed parent carries the export stop even without a registered Print run.
 TEST_CASE("Thumbnail operations observe export cancellation before and during encoding",
           "[plugins][gcode][exporter][thumbnails][plugin-call-context]")
 {
@@ -3341,13 +3329,12 @@ TEST_CASE("Thumbnail operations observe export cancellation before and during en
     initialize_fff_print(print, model, k_probe_exporter_id);
     REQUIRE(host.find_run_context(&print) == nullptr);
     const bool before_create = GENERATE(false, true);
-    bool stopped = before_create;
-    plugin_run_context parent{};
-    parent.step = STEP_EXPORT;
-    parent.host_context = reinterpret_cast<plugin_host_context *>(&stopped);
-    parent.is_cancelled = [](plugin_host_context *opaque) -> int {
-        return *reinterpret_cast<const bool *>(opaque);
-    };
+    Plugin *exporter = host.get_plugin(k_probe_exporter_id);
+    REQUIRE(exporter != nullptr);
+    Orchestrator::RunContext run;
+    PluginExecution parent(host, *exporter, &print, STEP_EXPORT, run, ServiceFailurePolicy::Local);
+    if (before_create)
+        parent.request_stop();
     FailingEncoder &provider = failing_encoder_probe(host.handle());
     provider.fail_create = false;
     provider.observed_parent_stop = false;
@@ -3355,13 +3342,13 @@ TEST_CASE("Thumbnail operations observe export cancellation before and during en
     const slic3r_api::Config config(ApiHost::to_config_handle(&print.full_print_config()));
     const slic3r_api::GCodeThumbnailEncoder encoder(
         slic3r_api::OrchestratorView(host.handle()), slic3r_api::Print(reinterpret_cast<const print_handle *>(&print)),
-        config, nullptr, k_failing_encoder_id, &parent);
+        config, nullptr, k_failing_encoder_id, parent.handle());
     host.consume_plugin_messages();
-    provider.stop_parent_in_encode = before_create ? nullptr : &stopped;
+    provider.stop_parent_in_encode = before_create ? nullptr : &parent;
     CHECK_THROWS_AS(encoder.encode(slic3r_api::gcode_thumbnail_request_for_size(config, 4, 4)),
                     slic3r_api::PluginCancelled);
     provider.stop_parent_in_encode = nullptr;
-    CHECK(stopped);
+    CHECK(parent.stopped());
     CHECK(provider.opened == opened + (before_create ? 0 : 1));
     CHECK(provider.observed_parent_stop == !before_create);
     CHECK_FALSE(host.is_plugin_cancelled());
@@ -5150,8 +5137,7 @@ TEST_CASE("Closed export choices keep the provider's mapping", "[plugins][export
     CHECK(g_inputs_state.export_count == (valid ? 1 : 0));
 }
 
-// Verify the provider cannot use its generic callbacks and that a real CANCELLED
-// status is local, unlike a provider error even when no diagnostic text is supplied.
+// Verify typed export cancellation is local and an empty diagnostic is still a failure.
 TEST_CASE("Typed exporter cancellation is local and an empty error is still a failure", "[plugins][exporter]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -5164,12 +5150,7 @@ TEST_CASE("Typed exporter cancellation is local and an empty error is still a fa
     g_exporter_probe_state.raw_query_mode = RawQueryMode::Valid;
     Plugin *provider = host.get_plugin(k_raw_query_exporter_id);
     REQUIRE(provider != nullptr);
-    REQUIRE(provider->has_legacy_lifecycle());
     REQUIRE(provider->gcode_export_interface() != nullptr);
-    raw_plugin_run_payload generic{};
-    CHECK(orchestrator_execute_plugin(host.handle(), reinterpret_cast<const orchestrator_plugin_handle *>(provider),
-          reinterpret_cast<const print_handle *>(&cube.print), &generic, 1) == RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT);
-    CHECK(g_exporter_probe_state.legacy_export_runs == 0);
     const auto before = snapshot_directory(directory.path());
     const std::string reference = cube.print.ready_gcode_reference_path();
     REQUIRE_FALSE(reference.empty());
@@ -5581,7 +5562,7 @@ raw_gcode_export_metadata bambu_test_metadata(bool measured = true);
 // Write a direct archive with borrowed metadata and renderer, returning owned ZIP bytes.
 std::string bambu_test_archive(Print &print, const DynamicPrintConfig &config, const boost::filesystem::path &reference,
     const raw_gcode_export_metadata &metadata, const raw_gcode_thumbnail_renderer *renderer = nullptr,
-    const plugin_run_context &context = {}, const plugin_call_context *call = nullptr);
+    slic3r_api::CancellationToken cancel = {}, const plugin_call_context *call = nullptr);
 // Check exact entry/content types, plate metadata, relations and optional PNG compression methods.
 void check_bambu_package(const BambuEntries &entries, bool thumbnails, const std::map<std::string, mz_uint> &compression = {}, bool plate_json = true);
 
@@ -5674,10 +5655,10 @@ raw_gcode_export_metadata bambu_test_metadata(bool measured)
 // Borrow the Print/config/reference for the direct synchronous writer and return its owned binary string; cancellation/rendering/archive failures propagate and private file cleanup remains production code's responsibility.
 std::string bambu_test_archive(Print &print, const DynamicPrintConfig &config, const boost::filesystem::path &reference,
     const raw_gcode_export_metadata &metadata, const raw_gcode_thumbnail_renderer *renderer,
-    const plugin_run_context &context, const plugin_call_context *call)
+    slic3r_api::CancellationToken cancel, const plugin_call_context *call)
 {
     std::ostringstream output(std::ios::binary);
-    slic3r_api::GCodeGeneration::Exporter::write_bambu_gcode_archive(slic3r_api::CancellationToken(&context), slic3r_api::PluginCall(call),
+    slic3r_api::GCodeGeneration::Exporter::write_bambu_gcode_archive(cancel, slic3r_api::PluginCall(call),
         slic3r_api::OrchestratorView(Orchestrator::instance().handle()),
         slic3r_api::Print(reinterpret_cast<const print_handle *>(&print)),
         slic3r_api::Config(Slic3r::ApiHost::to_config_handle(&config)), reference.string(), renderer, &metadata, output);
@@ -6389,11 +6370,11 @@ TEST_CASE("Bambu failed publication and staged cancellation clean private resour
     CHECK(saw_private);
     CHECK(snapshot_directory(directory.path()) == before);
     struct Cancel { int calls = 0; } cancel;
-    plugin_run_context context = {};
-    context.host_context = reinterpret_cast<plugin_host_context *>(&cancel);
-    context.is_cancelled = [](plugin_host_context *opaque) -> int { return ++reinterpret_cast<Cancel *>(opaque)->calls >= 5; };
+    const slic3r_api::CancellationToken token(&cancel, [](const void *opaque) {
+        return ++const_cast<Cancel *>(static_cast<const Cancel *>(opaque))->calls >= 5;
+    });
     // Four small metadata entries precede the staged header append: the fifth check is inside the opened G-code entry.
-    CHECK_THROWS_AS(bambu_test_archive(cube.print, cube.print.full_print_config(), cube.reference, bambu_test_metadata(), nullptr, context), slic3r_api::PluginCancelled);
+    CHECK_THROWS_AS(bambu_test_archive(cube.print, cube.print.full_print_config(), cube.reference, bambu_test_metadata(), nullptr, token), slic3r_api::PluginCancelled);
     CHECK(cancel.calls == 5);
     CHECK(snapshot_directory(directory.path()) == before);
     CHECK(Test::export_print_to(host, cube.print, cube.print.full_print_config(), cube.reference.string(), destination.string(), selected) == destination.string());

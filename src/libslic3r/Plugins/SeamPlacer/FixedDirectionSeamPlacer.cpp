@@ -170,7 +170,7 @@ private:
     int32_t exclusive_group_priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
-    void inilialize_impl(storage_handle *storage) const override;
+    void initialize_impl() const override;
     // Allocate a session borrowing storage and cancellation during initialization.
     std::unique_ptr<SeamPlacerSession> make_session(const SeamInitialization &initialization) const override;
 };
@@ -341,7 +341,7 @@ int32_t FixedDirectionSeamPlacer::defined_config_keys(const char **keys) const n
     return 1;
 }
 
-void FixedDirectionSeamPlacer::inilialize_impl(storage_handle *) const
+void FixedDirectionSeamPlacer::initialize_impl() const
 {
     // Register the enum definition before exposing its setting in the GUI.
     // Register a regional enum so each LayerRegion can resolve its own value.

@@ -462,7 +462,7 @@ TEST_CASE("Surface generation cleans groups before completion and bound append r
     for (size_t i = 0; i < std::size(ids); ++i) {
         Plugin *plugin = host.get_plugin(ids[i]);
         REQUIRE(plugin != nullptr);
-        CHECK_FALSE(plugin->has_legacy_lifecycle());
+
         REQUIRE(plugin->validate_pipeline_interface() == nullptr);
         REQUIRE(plugin->pipeline_interface() != nullptr);
         CHECK(plugin->pipeline_interface()->setup != nullptr);
@@ -474,7 +474,7 @@ TEST_CASE("Surface generation cleans groups before completion and bound append r
     }
     Plugin *builder = host.get_plugin(selected);
     REQUIRE(builder != nullptr);
-    CHECK_FALSE(builder->has_legacy_lifecycle());
+
     REQUIRE(builder->pipeline_interface() != nullptr);
     const uint64_t builder_runs = builder->get_run_count();
     plan.emplace_back(probe.id);

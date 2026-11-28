@@ -15,7 +15,8 @@
 #include "scoped_plugin_rejection.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_post_infill.h"
+#include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
 
@@ -77,13 +78,14 @@ void append_selection(std::vector<std::string> &rows, Orchestrator &host, const 
 // Missing runtime providers fail REQUIRE, and allocation errors propagate.
 void append_scenarios(std::vector<std::string> &rows, Orchestrator &host, slicing_step_t dynamic_step);
 
-class SnapshotProbe final : public slic3r_api::PluginBase
+class SnapshotProbe final
+    : public slic3r_api::PluginPipeline<pipeline_post_infill_payload, slic3r_api::EmptySession>
 {
 public:
     // Keep the host, id, step and preference for a provider that performs no work.
     SnapshotProbe(orchestrator_handle *host, const char *id = "test.snapshot.selector",
                   slicing_step_t step = STEP_POST_INFILL, int priority = 0)
-        : PluginBase(host), m_id(id), m_step(step), m_priority(priority) {}
+        : PluginPipeline(host), m_id(id), m_step(step), m_priority(priority) {}
 private:
     // Return the id supplied to the constructor; its text must outlive this instance.
     const char *id_impl() const noexcept override { return m_id; }
@@ -101,8 +103,11 @@ private:
     int32_t priority_impl() const noexcept override { return 0; }
     // Return the copied alternative preference without effects or failures.
     int32_t exclusive_group_priority_impl() const noexcept override { return m_priority; }
-    // Do no work when this provider is run.
-    void run_impl(const plugin_run_context *) const override {}
+    // Skip work without retaining any borrowed input.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(
+        slic3r_api::PluginCall, pipeline_post_infill_payload &) const override { return nullptr; }
+    // Do not change the Print; setup never opens a session.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_post_infill_payload &, slic3r_api::EmptySession &) const override {}
     const char *m_id;
     slicing_step_t m_step;
     int m_priority;
@@ -236,7 +241,7 @@ bool python_package_provider(const Plugin &plugin)
     static const std::set<std::string> packages = {
         "python", "python.example.noop", "python.perimeter.post_process.hairy_object",
         "python.surface.initial_typed_surface_builder", "python.polyholes.high_level", "python.polyholes",
-        "python.perimeter.generator.simple", "python.external.package_root", "python.test.clear.invalid_registration",
+        "python.perimeter.generator.simple", "python.external.package_root",
         "python.test.priority.low", "python.test.priority.high",
         "python.test.perimeter_payload.declared", "python.test.perimeter_payload.missing",
         "python.test.service_admission.declared", "python.test.service_admission.missing"

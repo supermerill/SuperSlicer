@@ -19,18 +19,13 @@
 Plugin copies a validated C function table and its metadata for the slicer application.
 The plugin object and its executable code remain owned by the plugin.
 Check the applicable interface when preparing the active set, then call
-initialize(). A perimeter module requires a typed hook table. A legacy call site
-uses setup(), setup_run() and run().
-These phases prepare the plugin before executing its jobs.
-These calls associate the host's execution state with their calling thread.
-clear() releases a Print's cached data at a saved pipeline boundary or during Print destruction.
-It receives the Print identity and the same persistent storage used during setup().
+initialize() to register settings without execution storage. Pipeline
+providers and services publish their own typed interfaces. The host lends
+their callbacks the call and payload; they do not depend on thread state.
 
 The wrapper validates the table's version and size, then copies callback
-addresses and the metadata read from its descriptor. It does not own the provider object or the executable
-code those addresses refer to. Keep both alive through every host callback.
-Cleanup at a saved pipeline boundary releases data for the supplied Print;
-it does not destroy the registered provider.
+addresses and the metadata read from its descriptor. It does not own the
+provider object or executable code. Keep both alive through every host callback.
 */
 
 struct raw_pipeline_interface;
@@ -51,16 +46,6 @@ struct plugin_call_context;
 namespace Slic3r {
 
 class Plugin;
-
-/*
-Record that one plugin received setup() for the given step, so a later Print
-invalidation can ask it to release the state it created. Only plugins with a
-clear callback are tracked; repeated calls for the same plugin and step keep a
-single entry.
-*/
-void note_plugin_setup(plugin_host_context *host_context,
-                       const Plugin &plugin,
-                       slicing_step_t step);
 
 class Plugin
 {
@@ -172,18 +157,6 @@ public:
     int get_priority() const noexcept { return m_priority; }
     // Return the copied rank among alternative plugins.
     int32_t get_exclusive_group_priority() const noexcept { return m_exclusive_group_priority; }
-    // True when the plugin opted into per-Print cleanup through clear().
-    bool has_clear() const noexcept { return m_c_api.vt->clear != nullptr; }
-
-    // Check whether the host can dispatch every legacy job callback for this provider.
-    bool has_legacy_lifecycle() const noexcept
-    {
-        return m_step != SEAM_PLACER && m_step != GCODE_READER && m_step != GCODE_FIRMWARE &&
-            m_step != WIPE_TOWER_WIPE &&
-            m_c_api.vt->setup != nullptr &&
-            m_c_api.vt->setup_run != nullptr && m_c_api.vt->run != nullptr;
-    }
-
     // On activation, cache the required table for this plugin's step or return a rejection reason.
     const char *validate_execution_interface() noexcept;
     // Cache the pipeline table or return the reason it cannot be used.
@@ -197,20 +170,10 @@ public:
     // Borrow the perimeter module table accepted at activation, or NULL if none was accepted.
     const raw_perimeter_generation_module_interface *perimeter_module_interface() const noexcept
     { return m_perimeter_module_interface; }
-    // Initialize with borrowed storage and return the plugin's diagnostic id.
-    int32_t initialize(storage_handle *storage) const {
-        return m_c_api.vt->initialize(m_c_api.ctx, storage);
+    // Initialize the borrowed plugin instance and return its diagnostic id.
+    int32_t initialize() const {
+        return m_c_api.vt->initialize(m_c_api.ctx);
     }
-    // Track legacy cleanup for the supplied Print, then call
-    // the plugin's setup(). Throw if the legacy callbacks are incomplete.
-    void setup(const plugin_run_context &context, uint32_t run_count) const;
-    // Pass the borrowed execution context while the plugin prepares one job.
-    // Throw if the legacy callbacks are incomplete.
-    void setup_run(const plugin_run_context &context) const;
-    // Pass the borrowed execution context while the plugin runs one job.
-    // Count every invocation of the legacy callback, whatever its outcome.
-    // Throw if the legacy callbacks are incomplete.
-    void run(const plugin_run_context &context) const;
     // Count an invocation immediately before entering the pipeline run callback.
     void note_pipeline_run() const noexcept { m_run_count.value.fetch_add(1, std::memory_order_relaxed); }
     // Return the number of host invocations, whatever the outcome, including one
@@ -242,15 +205,6 @@ public:
     // Return zero and report an error through call if there is no usable table.
     int32_t modify_infill_recipe(const plugin_call_context *call,
                                 const run_ctx_infill_surface_recipe_modifier &recipe) const;
-    // An absent callback succeeds without touching the plugin's storage.
-    // Returns PLUGIN_ERROR_OK, or a diagnostic id the host resolves through
-    // Orchestrator::error_message().
-    int32_t clear(const print_handle *print, storage_handle *storage) const {
-        if (m_c_api.vt->clear != nullptr)
-            return m_c_api.vt->clear(m_c_api.ctx, print, storage);
-        return PLUGIN_ERROR_OK;
-    }
-
 };
 
 } // namespace Slic3r

@@ -14,7 +14,7 @@ first-layer limits and geometric overhang increases are independent later plugin
 No G-code is produced here. The firmware sees the resulting inherited
 EPropertyFan and decides whether a physical fan command is necessary.
 
-    inilialize_impl(): publish the standard role options before settings freeze
+    initialize_impl(): publish the standard role options before settings freeze
     prepare(): count roots for progress
     edit_group(): read filament references and publish BASE per tool
         |-- normalize_requests(): move inherited pairs to eligible leaves
@@ -86,7 +86,7 @@ void initialize_default_fan_settings(orchestrator_handle *orchestrator)
     Option definitions owned by this module. Each entry fixes the option type,
     override scope, default and GUI metadata; defined keys are published in the
     print presets, so profiles read and write them by name like any built-in
-    setting. Called once from inilialize_impl().
+    setting. Called once from initialize_impl().
     */
     raw_config_option_def def = raw_config_option_def_init();
 
@@ -401,7 +401,7 @@ private:
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
-    void inilialize_impl(storage_handle *) const override;
+    void initialize_impl() const override;
     // Count batch roots for progress; fan policy data remains local to the task.
     std::unique_ptr<FanTreeHelpers::TreeProgress> prepare(PluginCall call, const LayerEditBatch &batch) const override;
     // Publish base references and fill missing requests only in this layer.
@@ -448,7 +448,7 @@ int32_t DefaultFan::defined_config_keys(const char **keys) const noexcept
     return int32_t(std::size(k_defined_config_keys));
 }
 
-void DefaultFan::inilialize_impl(storage_handle *) const
+void DefaultFan::initialize_impl() const
 {
     initialize_default_fan_settings(m_orchestrator);
 }

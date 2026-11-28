@@ -292,7 +292,7 @@ void SupportPatternFamilyProbe::sample_object(slic3r_api::PluginCall call, const
     }
     case ProbeMode::Fail:
         if (other_print != nullptr) {
-            const Orchestrator::RunScope scope = Orchestrator::instance().enter_run(*other_run, other_print);
+            const Orchestrator::RunRegistration scope = Orchestrator::instance().register_run(*other_print, *other_run);
             record.resolved_id = payload->resolve_pattern_id(payload, "rectilinear");
         } else {
             record.resolved_id = payload->resolve_pattern_id(payload, "rectilinear");
@@ -905,8 +905,8 @@ TEST_CASE("STEP_SUPPORT lazy setup failure stops the payload Print only", "[plug
     other_print = &other;
     other_run = &other_context;
     {
-        const Orchestrator::RunScope target_scope = host.enter_run(target_context, &target);
-        const Orchestrator::RunScope other_scope = host.enter_run(other_context, &other);
+        const Orchestrator::RunRegistration target_scope = host.register_run(target, target_context);
+        const Orchestrator::RunRegistration other_scope = host.register_run(other, other_context);
         check_contained_failure(target, "probe pattern setup failure");
         CHECK(target_context.plugin_cancel_requested());
         CHECK(target_context.plugin_stop_cause().kind == Orchestrator::PluginStopCause::Kind::Plugin);

@@ -28,7 +28,7 @@ private:
     // Run with the default support-family priority.
     int32_t priority_impl() const noexcept override { return 0; }
     // Copy role preferences to the host; initialize_safe returns an error id on rejection, then the host disables the family.
-    void inilialize_impl(storage_handle *storage) const override;
+    void initialize_impl() const override;
     // Fill a caller-sized buffer with shared geometry keys and raft_layers, or return its size for null.
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     // Create progress for every object in the batch, even those with another style.

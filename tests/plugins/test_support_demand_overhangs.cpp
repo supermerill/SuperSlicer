@@ -138,7 +138,7 @@ DemandSummary run_support_demand(const TriangleMesh &mesh, const DynamicPrintCon
     run_until_support_demand_input(orchestrator, print);
 
     Orchestrator::RunContext run;
-    Orchestrator::RunScope scope = orchestrator.enter_run(run, &print);
+    Orchestrator::RunRegistration scope = orchestrator.register_run(print, run);
     Steps::StepSupportDemand::run_step(orchestrator, print);
     return summarize_support_demand(print.object(0));
 }
@@ -261,7 +261,7 @@ TEST_CASE("Support demand is island data, readable later and emptied by the step
     REQUIRE_FALSE(has_meaningful_demand(summarize_support_demand(print.object(0))));
 
     Orchestrator::RunContext run;
-    Orchestrator::RunScope scope = orchestrator.enter_run(run, &print);
+    Orchestrator::RunRegistration scope = orchestrator.register_run(print, run);
     Steps::StepSupportDemand::run_step(orchestrator, print);
     REQUIRE(has_meaningful_demand(summarize_support_demand(print.object(0))));
 

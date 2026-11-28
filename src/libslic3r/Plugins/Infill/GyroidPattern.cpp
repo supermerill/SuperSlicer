@@ -286,7 +286,7 @@ int32_t GyroidPattern::priority_impl() const noexcept
     return 12;
 }
 
-void GyroidPattern::inilialize_impl(storage_handle *) const
+void GyroidPattern::initialize_impl() const
 {
     add_self_to_pattern_list(m_orchestrator, k_gyroid_id, "Gyroid", { k_fill_pattern_key });
 }

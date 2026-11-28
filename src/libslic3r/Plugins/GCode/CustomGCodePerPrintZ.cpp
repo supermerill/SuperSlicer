@@ -74,7 +74,7 @@ const char *const k_defined_config_keys[] = {
 };
 
 // Register the option definitions owned by this plugin; it runs once from
-// inilialize_impl().
+// initialize_impl().
 void initialize_custom_gcode_per_print_z_settings(orchestrator_handle *orchestrator);
 
 /* Add one scalar integer placeholder to the temporary script Config. */
@@ -238,7 +238,7 @@ void initialize_custom_gcode_per_print_z_settings(orchestrator_handle *orchestra
     Option definitions owned by this module. Each entry fixes the option type,
     override scope, default and GUI metadata; defined keys are published in the
     printer presets, so profiles read and write them by name like any built-in
-    setting. Called once from inilialize_impl().
+    setting. Called once from initialize_impl().
     */
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "color_change_gcode";
@@ -339,7 +339,7 @@ private:
                 keys[idx] = k_defined_config_keys[idx];
         return int32_t(std::size(k_defined_config_keys));
     }
-    void inilialize_impl(storage_handle *) const override {
+    void initialize_impl() const override {
         initialize_custom_gcode_per_print_z_settings(m_orchestrator);
     }
 

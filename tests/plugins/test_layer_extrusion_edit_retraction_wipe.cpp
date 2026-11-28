@@ -1027,16 +1027,15 @@ TEST_CASE("Wipe crossing distinguishes inset radii tools instances and global sk
             CHECK(input.target->print_z == target_layer->scaled_print_z());
             CHECK_FALSE(input.target->lslices.empty());
             CHECK_FALSE(input.target->regions.empty());
-            plugin_run_context ctx{};
-            ctx.plugin_storage = reinterpret_cast<storage_handle *>(&storage);
+            auto *scratch = reinterpret_cast<storage_handle *>(&storage);
             AC::LayerInputCache cache;
-            const AC::Input &cached = cache.get(print_view, auxiliary.auxiliary_layer(idx), &ctx);
+            const AC::Input &cached = cache.get(print_view, auxiliary.auxiliary_layer(idx), scratch, {});
             CHECK(cached.target->identity.global_object);
             CHECK(cached.target->identity.object == input.target->identity.object);
             CHECK(cached.target->identity.layer == input.target->identity.layer);
             CHECK(cached.target->identity.auxiliary == input.target->identity.auxiliary);
             CHECK(cached.target->print_z == input.target->print_z);
-            CHECK(&cache.get(print_view, auxiliary.auxiliary_layer(idx), &ctx) == &cached);
+            CHECK(&cache.get(print_view, auxiliary.auxiliary_layer(idx), scratch, {}) == &cached);
             copied = true;
         }
         REQUIRE(copied);

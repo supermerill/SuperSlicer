@@ -7,20 +7,18 @@
    used to invoke plugin functions independently of their implementation language.
 
    A plugin_instance pairs borrowed object data with plugin_vtable, a table of
-   function pointers. Set the table's byte size and compilation API version, provide
-   the required functions and a stable descriptor, then register through the manager API.
-   The object and its code must outlive all application calls. An optional function
-   is available only when its whole field fits within the table's struct_size.
+   function pointers. Set its byte size and compilation API version, provide the
+   required functions and a stable descriptor, then register through the manager API.
+   The object and its code must outlive all application calls.
 
-   The host queries interfaces before initialization. For a job, the host
-   selects a published interface or calls setup, setup_run and run.
-   Initialization and clear (cleanup) return diagnostic numbers. Use
+   The host queries execution interfaces before initialization.
+   Initialization returns a diagnostic number. Use
    orchestrator_set_error_message() to store an explanation and obtain its number.
    The function-type comments describe result codes and argument lifetimes. */
 #ifndef slic3r_plugin_types_h_
 #define slic3r_plugin_types_h_
 
-#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR 6u
+#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR 7u
 #define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR 0u
 
 /* Alternative preference used by the C++ and Python adapters when a plugin sets none. */
@@ -34,7 +32,6 @@
 #include <stdint.h>
 
 #include "slic3r_config_types.h"
-#include "slic3r_plugin_run_context.h"
 #include "slic3r_slicing_step.h"
 #include "slic3r_utils.h"
 
@@ -59,11 +56,11 @@ typedef struct raw_interface_header {
 
 /* ========================= PLUGIN CALLBACKS ========================= */
 
-/* Borrow the plugin context and application storage for initialization. Return 0
+/* Borrow the plugin context for initialization. Return 0
    on success, PLUGIN_ERROR_GENERAL or an orchestrator_set_error_message() id on
    failure. No exception may escape; the application disables failed instances
    and preserves a rejection it already recorded instead of duplicating it. */
-typedef int32_t (*plugin_initialize_fn)(void *plugin_ctx, storage_handle *storage);
+typedef int32_t (*plugin_initialize_fn)(void *plugin_ctx);
 
 /* Look up an exact, NUL-terminated interface identifier. Identifiers beginning
    with slic3r. are reserved by the host. Return NULL for an unknown identifier;
@@ -73,10 +70,6 @@ typedef int32_t (*plugin_initialize_fn)(void *plugin_ctx, storage_handle *storag
    The lookup must not allocate or have side effects, and no exception may escape it. */
 typedef const raw_interface_header *(*plugin_get_interface_fn)(void *plugin_ctx, const char *interface_id);
 
-/* This plugin_run_context is destroyed after each of these function return, so don't keep it, copy the data you want instead. */
-typedef void (*plugin_setup_fn)(void *plugin_ctx, const plugin_run_context *run_ctx, uint32_t run_count);
-typedef void (*plugin_setup_run_fn)(void *plugin_ctx, const plugin_run_context *run_ctx);
-typedef void (*plugin_run_fn)(void *plugin_ctx, const plugin_run_context *run_ctx);
 /*
 Diagnostic identifier returned by plugin callbacks.
 
@@ -94,15 +87,6 @@ typedef enum plugin_error_id {
 
 #define PLUGIN_ERROR_RESERVED_LAST 127
 #define PLUGIN_ERROR_FIRST_DYNAMIC 128
-
-/*
-Inputs remain host-owned; only PLUGIN_ERROR_OK means this Print's private state
-was released. A positive result is a diagnostic id resolved through the host
-error registry; an unknown or negative id is treated as PLUGIN_ERROR_GENERAL.
-*/
-typedef int32_t (*plugin_clear_fn)(void *plugin_ctx,
-                                   const print_handle *print,
-                                   storage_handle *plugin_storage);
 
 /*
 One configuration option read or defined by a plugin.
@@ -152,7 +136,7 @@ typedef enum slic3r_plugin_api_id {
     SLIC3R_PLUGIN_API_GCODE_SCRIPT = 15,
     SLIC3R_PLUGIN_API_GEOMETRY = 16,
     SLIC3R_PLUGIN_API_ORCHESTRATOR = 17,
-    SLIC3R_PLUGIN_API_PLUGIN_RUN_CONTEXT = 18,
+    /* 18 is reserved. */
     SLIC3R_PLUGIN_API_PLUGIN = 19,
     SLIC3R_PLUGIN_API_PRINTING_PLAN = 20,
     SLIC3R_PLUGIN_API_SLICING_STEP = 21,
@@ -264,13 +248,13 @@ typedef const raw_plugin_descriptor *(*plugin_get_plugin_data_fn)(void *plugin_c
    The host rejects any other major after checking this startup layout; package and
    exported API version checks may reject the library earlier.
    The required prefix ends after get_interface, which may be NULL. The
-   initialize and get_plugin_data callbacks must be non-NULL. A step that
-   does not use a published interface requires all three job callbacks: setup, setup_run and run.
+   initialize and get_plugin_data callbacks must be non-NULL. An executable
+   step requires a published execution interface.
    Registration checks that the plugin declares an execution path for its
    step. The host checks the published table when it prepares the active set,
    before checking dependencies or calling initialize. An invalid table
-   prevents activation even when all three legacy callbacks are available.
-   The plugin remains registered, and plugins that depend on it cannot activate.
+   prevents activation.
+   An invalid table leaves the plugin registered, but plugins that depend on it cannot activate.
    Unknown trailing bytes are ignored. Added minor-version fields follow the same
    offset and size rules as raw_plugin_descriptor. */
 typedef struct plugin_vtable {
@@ -288,34 +272,6 @@ typedef struct plugin_vtable {
 
     /* This field must be present. Use NULL if the plugin publishes no interfaces. */
     plugin_get_interface_fn get_interface;
-
-    /*
-    Called once before any setup_run()/run() call for this step/plugin pair.
-    run_count is the number of run contexts that will be prepared for this
-    plugin. Use it to reset plugin-side shared state such as progress helpers.
-    */
-    plugin_setup_fn setup;
-
-    /*
-    Called once for each run context before any run() starts. The host may call
-    setup_run() in parallel, but it guarantees that all setup_run() calls finish
-    before the first run() starts. Use it to estimate per-run work.
-    */
-    plugin_setup_run_fn setup_run;
-
-    /*
-    * Called once per object to do the step this plugin is made for.
-    */
-    plugin_run_fn run;
-
-    /*
-    Optional legacy notification that the host invalidated this plugin's state for one
-    Print. The callback must release only plugin-owned state for that Print.
-    A plugin executed by the pipeline runner must not provide this callback.
-    Missing bytes or NULL mean no cleanup notification. A partially covered
-    pointer is absent and must not be read.
-    */
-    plugin_clear_fn clear;
 
 } plugin_vtable;
 

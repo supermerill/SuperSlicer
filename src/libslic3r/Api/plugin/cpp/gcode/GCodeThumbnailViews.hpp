@@ -346,10 +346,6 @@ protected:
         const raw_gcode_thumbnail_renderer *renderer) const = 0;
 
 private:
-    // Publish the encoder table instead of the legacy callbacks.
-    bool legacy_lifecycle_enabled_impl() const noexcept final { return false; }
-    // No legacy jobs are dispatched to this service.
-    void run_impl(const plugin_run_context *) const final {}
     // Borrow the provider's table when the requested identity matches.
     plugin_get_interface_fn get_interface_impl() const noexcept final
     {
@@ -498,7 +494,7 @@ public:
     // Select and borrow a provider, or throw if the requested provider is unavailable.
     GCodeThumbnailEncoder(const OrchestratorView &orchestrator, const Print &print, const Config &config,
         const raw_gcode_thumbnail_renderer *renderer, const std::string &provider_id = {},
-        const plugin_run_context *parent = nullptr, const raw_gcode_export_request *export_request = nullptr)
+        const plugin_call_context *parent = nullptr, const raw_gcode_export_request *export_request = nullptr)
         : m_host(orchestrator.handle()), m_provider(nullptr), m_print(print.valid() ? print.handle() : nullptr),
           m_renderer(renderer), m_parent(parent), m_export_request(export_request)
     {
@@ -581,7 +577,7 @@ private:
     const orchestrator_plugin_handle *m_provider;
     const print_handle *m_print;
     const raw_gcode_thumbnail_renderer *m_renderer;
-    const plugin_run_context *m_parent;
+    const plugin_call_context *m_parent;
     const raw_gcode_export_request *m_export_request;
 };
 

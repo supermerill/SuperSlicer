@@ -254,22 +254,20 @@ TEST_CASE("Infill work conversions own their points and unwind cancelled copies"
     PluginStorage storage;
     storage_handle *handle = reinterpret_cast<storage_handle *>(&storage);
     struct Probe { uint32_t checks = 0; uint32_t cancel_at = 0; } probe;
-    plugin_run_context context = {};
-    context.host_context = reinterpret_cast<plugin_host_context *>(&probe);
-    context.is_cancelled = [](plugin_host_context *host) {
-        Probe &probe = *reinterpret_cast<Probe *>(host);
-        return int(++probe.checks >= probe.cancel_at);
-    };
+    const slic3r_api::CancellationToken context(&probe, [](const void *host) {
+        Probe &probe = *const_cast<Probe *>(static_cast<const Probe *>(host));
+        return ++probe.checks >= probe.cancel_at;
+    });
     for (const uint32_t cancel_at : {1u, 4u}) {
         probe = {0, cancel_at};
-        CHECK_THROWS_AS(paths::store_polylines(handle, subjects, slic3r_api::CancellationToken(&context)),
+        CHECK_THROWS_AS(paths::store_polylines(handle, subjects, context),
                         slic3r_api::PluginCancelled);
         CHECK(probe.checks == cancel_at);
     }
     slic3r_api::StoredPolylineCollection stored = paths::store_polylines(handle, subjects);
     for (const uint32_t cancel_at : {1u, 4u}) {
         probe = {0, cancel_at};
-        CHECK_THROWS_AS(paths::read_polylines(stored, slic3r_api::CancellationToken(&context)),
+        CHECK_THROWS_AS(paths::read_polylines(stored, context),
                         slic3r_api::PluginCancelled);
         CHECK(probe.checks == cancel_at);
     }
@@ -801,17 +799,15 @@ TEST_CASE("Lightning surface filling matches native paths and connections", "[pl
         }
         if (api_inset.size() > 1 && connection == InfillConnection::icNotConnected && anchors.first == 0.f) {
             struct Probe { size_t checks = 0; size_t cancel_at = 0; } probe;
-            plugin_run_context run = {};
-            run.host_context = reinterpret_cast<plugin_host_context *>(&probe);
-            run.is_cancelled = [](plugin_host_context *host) {
-                Probe &probe = *reinterpret_cast<Probe *>(host);
+            const slic3r_api::CancellationToken run(&probe, [](const void *host) {
+                Probe &probe = *const_cast<Probe *>(static_cast<const Probe *>(host));
                 ++probe.checks;
-                return int(probe.cancel_at > 0 && probe.checks >= probe.cancel_at);
-            };
+                return probe.cancel_at > 0 && probe.checks >= probe.cancel_at;
+            });
             slic3r_api::StoredExtrusionEntity counted(handle);
             context.output = counted.mutable_handle();
             thread_data().seed_random_generator(111);
-            lightning::fill_surface(context, *cache, handle, slic3r_api::CancellationToken(&run));
+            lightning::fill_surface(context, *cache, handle, run);
             REQUIRE_FALSE(counted.empty());
             REQUIRE(probe.checks > 1);
             // Cancel at the final checkpoint after earlier components have built their unpublished paths.
@@ -820,7 +816,7 @@ TEST_CASE("Lightning surface filling matches native paths and connections", "[pl
             slic3r_api::StoredExtrusionEntity cancelled(handle);
             context.output = cancelled.mutable_handle();
             thread_data().seed_random_generator(111);
-            CHECK_THROWS_AS(lightning::fill_surface(context, *cache, handle, slic3r_api::CancellationToken(&run)),
+            CHECK_THROWS_AS(lightning::fill_surface(context, *cache, handle, run),
                             slic3r_api::PluginCancelled);
             CHECK(probe.checks == probe.cancel_at);
             CHECK(cancelled.empty());

@@ -82,7 +82,7 @@ private:
         return int32_t(std::size(k_defined));
     }
     // Publish option definitions before configuration freezes; errors propagate.
-    void inilialize_impl(storage_handle *) const override { initialize_settings(m_orchestrator); }
+    void initialize_impl() const override { initialize_settings(m_orchestrator); }
     // Copy resolved totals, estimating missing ones from the read-only plan.
     std::unique_ptr<FanCoolingSession> prepare(PluginCall run, const LayerEditBatch &batch) const override;
     // Transform eligible requests and publish TIME on each borrowed tool group.

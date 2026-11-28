@@ -57,7 +57,7 @@ private:
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
     int32_t defined_config_keys(const char **keys) const noexcept override;
-    void inilialize_impl(storage_handle *) const override;
+    void initialize_impl() const override;
 };
 
 void register_remove_gap_fill_on_overhangs_plugin(orchestrator_handle *orch);

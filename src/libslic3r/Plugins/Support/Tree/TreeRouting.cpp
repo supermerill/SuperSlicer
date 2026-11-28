@@ -26,7 +26,6 @@ Tree supports by Thomas Rahm, losely based on Tree Supports by CuraEngine.
 #include <oneapi/tbb/task_arena.h>
 
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
-#include "libslic3r/Api/plugin/cpp/ParallelFor.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/PolygonOps.hpp"
 #include "libslic3r/Plugins/Support/Common/PatternService.hpp"

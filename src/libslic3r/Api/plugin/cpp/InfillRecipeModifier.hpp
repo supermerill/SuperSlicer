@@ -35,10 +35,6 @@ protected:
 private:
     // Publish the lookup function through the plugin instance.
     plugin_get_interface_fn get_interface_impl() const noexcept final { return &lookup; }
-    // Publish no legacy lifecycle callbacks.
-    bool legacy_lifecycle_enabled_impl() const noexcept final { return false; }
-    // Satisfy PluginBase without executing any work.
-    void run_impl(const plugin_run_context *) const final {}
     // Borrow this provider's table for the recognized interface only.
     static const raw_interface_header *lookup(void *ctx, const char *id) noexcept
     {

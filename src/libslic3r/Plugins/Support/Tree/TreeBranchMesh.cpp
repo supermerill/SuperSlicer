@@ -9,7 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include "libslic3r/Api/plugin/cpp/ParallelFor.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginContext.hpp"
 #include "libslic3r/Api/plugin/cpp/VolumeViews.hpp"
 #include "TreeGeometry.hpp"

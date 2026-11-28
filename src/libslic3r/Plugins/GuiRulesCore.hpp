@@ -31,8 +31,7 @@ private:
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     // Register built-in GUI activation rules, including per-instance tower controls.
-    void inilialize_impl(storage_handle *storage) const override;
-    void run_impl(const plugin_run_context *run_ctx) const override;
+    void initialize_impl() const override;
 };
 
 // Register the singleton plugin in an orchestrator or external plugin loader.

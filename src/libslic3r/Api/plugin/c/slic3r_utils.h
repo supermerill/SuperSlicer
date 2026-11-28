@@ -53,9 +53,7 @@ cleanup of their frames can be skipped, which corrupts the thread pool state
 exception out ends the process (the host logs the failure, then calls
 std::terminate()). A C++ plugin catches everything in the callback, keeps the
 first exception and rethrows it after the loop returned, in its own C++ code:
-slic3r_api::DeferredCallbackException does this, and
-slic3r_api::parallel_for_storage_with_progress() (ParallelFor.hpp) wraps a whole
-job that way. A cooperative cancellation raised in a nested parallel loop
+slic3r_api::DeferredCallbackException does this. A cooperative cancellation raised in a nested parallel loop
 behaves like any other exception: it is deferred until that loop joins, so the
 job that contains it runs on until then. When the TBB group that runs the caller
 is cancelled (a sibling task failed), the loop may skip some or all of its

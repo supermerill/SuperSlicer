@@ -44,7 +44,7 @@ and stay inside their one-line-width neighbourhood; independent demand is retain
 
 The normal call flow is:
 
-    SupportDemandBridgeRemoval::inilialize_impl()
+    SupportDemandBridgeRemoval::initialize_impl()
     `-- create dont_support_bridges and its GUI activation rules
 
     SupportDemandBridgeRemoval::pipeline_setup()
@@ -246,7 +246,7 @@ const char *SupportDemandBridgeRemoval::print_ui_fragment() noexcept
            "setting:insert$aftersetting$support_material_xy_spacing:dont_support_bridges\n";
 }
 
-void SupportDemandBridgeRemoval::inilialize_impl(storage_handle *) const
+void SupportDemandBridgeRemoval::initialize_impl() const
 {
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "dont_support_bridges";

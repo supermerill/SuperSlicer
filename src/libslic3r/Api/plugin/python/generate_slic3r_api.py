@@ -51,7 +51,6 @@ HEADER_ORDER = [
     "slic3r_config_option.h",
     "slic3r_config.h",
     "slic3r_slicing_step.h",
-    "slic3r_plugin_run_context.h",
     "slic3r_plugin_call_context.h",
     "slic3r_extrusions.h",
     "slic3r_gcode_script.h",
@@ -170,7 +169,6 @@ OPAQUE_TYPES = {
     "storage_handle",
     "orchestrator_handle",
     "orchestrator_plugin_handle",
-    "plugin_host_context",
     "graph_data_handle",
     "config_option_handle",
     "config_option_vector_handle",
@@ -241,7 +239,6 @@ CLASS_NAME_OVERRIDES = {
     "c_extrusion_property_heater": "CExtrusionPropertyHeater",
     "bridge_detector_instance": "BridgeDetectorInstance",
     "bridge_detector_create_input": "BridgeDetectorCreateInput",
-    "plugin_run_context": "PluginRunContext",
     "plugin_instance": "PluginInstance",
     "c_layer_config_range": "CLayerConfigRange",
     "c_triangle_indices": "CTriangleIndices",
@@ -470,8 +467,8 @@ def parse_callbacks(text: str) -> list[CallbackDef]:
         flags=re.S,
     )
     for match in pattern.finditer(remove_preprocessor_lines(text)):
-        # The native loader supplies cleanup and metadata callbacks for Python objects.
-        if match.group("name") in {"plugin_clear_fn", "plugin_get_plugin_data_fn"}:
+        # The native loader supplies the metadata callback for Python objects.
+        if match.group("name") == "plugin_get_plugin_data_fn":
             continue
         args = [arg_type(arg) for arg in split_args(match.group("args"))]
         callbacks.append(CallbackDef(match.group("name"), match.group("ret").strip(), args))

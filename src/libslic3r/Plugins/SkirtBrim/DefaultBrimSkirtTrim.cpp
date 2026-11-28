@@ -456,7 +456,7 @@ private:
         return int32_t(std::size(k_used_config_keys));
     }
 
-    void inilialize_impl(storage_handle *) const override
+    void initialize_impl() const override
     {
         raw_config_option_def def = raw_config_option_def_init();
         def.opt_key = k_trim_enabled_key;

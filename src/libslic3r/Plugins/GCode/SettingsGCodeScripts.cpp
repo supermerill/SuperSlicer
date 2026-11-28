@@ -140,7 +140,7 @@ std::optional<uint32_t> group_object_index(const Print &print,
                                            const std::vector<int32_t> &copies,
                                            PluginCall call);
 // Register the option definitions owned by this plugin; it runs once from
-// inilialize_impl().
+// initialize_impl().
 void initialize_settings_gcode_scripts_settings(orchestrator_handle *orchestrator);
 // Add one typed scalar to the temporary Config transported with a script.
 void set_int_argument(MutableConfig &config, const char *key, int32_t value);
@@ -438,7 +438,7 @@ void initialize_settings_gcode_scripts_settings(orchestrator_handle *orchestrato
     Option definitions owned by this module. Each entry fixes the option type,
     override scope, default and GUI metadata; defined keys are published in the
     print presets, so profiles read and write them by name like any built-in
-    setting. Called once from inilialize_impl().
+    setting. Called once from initialize_impl().
     */
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "start_gcode";
@@ -618,7 +618,7 @@ private:
                 keys[idx] = k_defined_config_keys[idx];
         return int32_t(std::size(k_defined_config_keys));
     }
-    void inilialize_impl(storage_handle *) const override {
+    void initialize_impl() const override {
         initialize_settings_gcode_scripts_settings(m_orchestrator);
     }
     // Compute source ranks from the borrowed Print and plan before inserting scripts.

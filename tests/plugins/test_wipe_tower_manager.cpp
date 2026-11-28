@@ -115,10 +115,6 @@ private:
     int32_t priority_impl() const noexcept override;
     // Publish callbacks that record phase order and fill one local line per enabled part.
     plugin_get_interface_fn get_interface_impl() const noexcept override;
-    // Exercise only the typed provider path.
-    bool legacy_lifecycle_enabled_impl() const noexcept override { return false; }
-    // The legacy callback is not published.
-    void run_impl(const plugin_run_context *) const override {}
     // Record a phase, checking that it borrows live execution storage; return false on selected failure.
     bool enter_phase(const plugin_call_context *, c_wipe_tower_phase) const;
     // Record tool visits from the plan lent exclusively to EDIT.
@@ -241,7 +237,7 @@ extern "C" {
 // Lend the process-lifetime wipe service descriptor.
 const raw_plugin_descriptor *raw_wipe_descriptor(void *);
 // Accept initialization without retaining storage or reporting an error.
-int32_t raw_wipe_initialize(void *, storage_handle *);
+int32_t raw_wipe_initialize(void *);
 // Publish the typed table used to test exception containment.
 const raw_interface_header *raw_wipe_interface(void *, const char *);
 }
@@ -315,7 +311,7 @@ const raw_plugin_descriptor *raw_wipe_descriptor(void *)
     return &descriptor;
 }
 
-int32_t raw_wipe_initialize(void *, storage_handle *) { return PLUGIN_ERROR_OK; }
+int32_t raw_wipe_initialize(void *) { return PLUGIN_ERROR_OK; }
 
 const raw_interface_header *raw_wipe_interface(void *, const char *id)
 {
@@ -338,9 +334,7 @@ void register_throwing_wipe(Orchestrator &host)
         {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         &raw_wipe_descriptor,
         &raw_wipe_initialize,
-        &raw_wipe_interface,
-        nullptr, nullptr, nullptr,
-        nullptr};
+        &raw_wipe_interface};
     static int context = 0;
     if (host.get_plugin(raw_wipe_id) == nullptr)
         REQUIRE(host.register_plugin({&context, &table}));
@@ -878,7 +872,7 @@ TEST_CASE("Shipped wipe tower manager publishes a pipeline table", "[plugins][wi
     const Plugin *manager = Orchestrator::instance().get_plugin("wipe_tower.manager.default");
     REQUIRE(manager != nullptr);
     CHECK(manager->pipeline_interface() != nullptr);
-    CHECK_FALSE(manager->has_legacy_lifecycle());
+
 }
 
 // Exercise table admission separately from dispatch and check that rejected tables are never cached.
@@ -891,15 +885,14 @@ TEST_CASE("Wipe service admission rejects incomplete or incompatible tables", "[
     static const plugin_vtable callbacks{
         sizeof(plugin_vtable), {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         &raw_wipe_descriptor, &raw_wipe_initialize,
-        [](void *ctx, const char *) -> const raw_interface_header * { return static_cast<Probe *>(ctx)->table; },
-        nullptr, nullptr, nullptr, nullptr};
+        [](void *ctx, const char *) -> const raw_interface_header * { return static_cast<Probe *>(ctx)->table; }};
     const raw_interface_header *source = raw_wipe_interface(nullptr, SLIC3R_WIPE_TOWER_WIPE_INTERFACE_ID);
     raw_wipe_tower_wipe_interface table = *reinterpret_cast<const raw_wipe_tower_wipe_interface *>(source);
     Probe probe{&table.header};
     Plugin candidate({&probe, &callbacks}, {}, {});
     REQUIRE(candidate.validate_execution_interface() == nullptr);
     REQUIRE(candidate.wipe_tower_wipe_interface() == &table);
-    CHECK_FALSE(candidate.has_legacy_lifecycle());
+
     SECTION("Missing table") { probe.table = nullptr; }
     SECTION("Truncated table") { table.header.struct_size = sizeof(raw_interface_header); }
     SECTION("Previous major") { table.header.major = 2; }

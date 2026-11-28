@@ -16,7 +16,7 @@ public:
 private:
     // Copy tree's legacy sparse and organic's sheath preferences into the host; borrowed storage is unused.
     // Geometry is unchanged; rejection or allocation failure becomes PluginBase's nonzero initialization diagnostic.
-    void inilialize_impl(storage_handle *storage) const override;
+    void initialize_impl() const override;
     // Connect the provider to the host orchestrator.
     explicit SupportFamilyTree(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator) {}
     // Return the stable activation id.

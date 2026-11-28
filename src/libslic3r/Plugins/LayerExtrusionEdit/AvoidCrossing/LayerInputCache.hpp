@@ -3,13 +3,13 @@
 
 // LayerInputCache supplies copied layer geometry to travel and wipe queries.
 // Call get() with a public layer from the same stable print, the worker's
-// storage and a cancellation token, or with a legacy run context. On the first lookup it finds the owning
+// storage and a cancellation token. On the first lookup it finds the owning
 // object (including the print's global auxiliary object), resolves the normal or
 // auxiliary layer index, and calls build_input(). Later lookups use only the layer
 // handle as a key: edits to the print do not refresh the copy.
 // Use one cache per worker and one unchanged print. Returned references stay valid
 // until the cache is destroyed; keep it alive while crossing tests or routers
-// borrow its inputs. The cache owns these copies, not the print or run context.
+// borrow its inputs. The cache owns these copies, not the print or call.
 // Example, with print, layer, scratch and call from the current worker:
 //     LayerInputCache cache;
 //     const Input &input = cache.get(print, layer, scratch, CancellationToken(call));
@@ -29,12 +29,6 @@ class LayerInputCache
 {
     std::map<const layer_handle *, Input> m_inputs;
 public:
-    // Get a copied input with storage and cancellation borrowed from a non-null legacy context.
-    const Input &get(const Print &print, const Layer &layer, const plugin_run_context *ctx)
-    {
-        return get(print, layer, ctx->plugin_storage, CancellationToken(ctx));
-    }
-
     // Get a copied input using task storage. Only misses scan the Print and can fail or observe cancellation.
     const Input &get(const Print &print, const Layer &layer, storage_handle *storage, CancellationToken cancellation)
     {

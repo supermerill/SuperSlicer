@@ -9,7 +9,6 @@
 #include <stdexcept>
 
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
-#include "libslic3r/Api/plugin/cpp/ParallelFor.hpp"
 
 /* Shared residual geometry for SDK toolpath providers. Snapshots separate reading
    from insertion so changes to trees cannot invalidate inherited attributes.
@@ -41,9 +40,6 @@ StoredPolygonCollection coverage(storage_handle *, const std::vector<Path> &, fl
 // Optional extension stays inside the first allowed bound crossing the component; insertion failure throws.
 StoredExtrusionEntity generate(storage_handle *, const ExPolygonCollection &, const ExPolygonCollection &,
     const c_flow &, const Limits &, raw_extrusion_role, CancellationToken);
-// Adapt cancellation from a legacy callback to the shared generator.
-StoredExtrusionEntity generate(storage_handle *, const ExPolygonCollection &, const ExPolygonCollection &,
-    const c_flow &, const Limits &, raw_extrusion_role, const plugin_run_context *);
 // Move existing content and its properties into an ordered leaf; invalid insertion throws.
 MutableExtrusionEntity ordered_boundary(MutableExtrusionEntity tree);
 // Transfer additions to the borrowed queue; failed insertion throws without hiding the failure.
@@ -138,13 +134,6 @@ StoredExtrusionEntity generate(storage_handle *storage, const ExPolygonCollectio
             throw std::runtime_error("Cannot collect residual gap fill");
     }
     return output;
-}
-
-StoredExtrusionEntity generate(storage_handle *storage, const ExPolygonCollection &residual,
-    const ExPolygonCollection &allowed, const c_flow &flow, const Limits &limits,
-    raw_extrusion_role role, const plugin_run_context *run_ctx)
-{
-    return generate(storage, residual, allowed, flow, limits, role, CancellationToken(run_ctx));
 }
 
 WidthRange width_range(const c_flow &flow, const Limits &limits)

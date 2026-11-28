@@ -1643,7 +1643,7 @@ TEST_CASE("Support completeness separates unavailable producers from computed em
         Steps::StepSupportDemand::clear(print);
         {
             Orchestrator::RunContext run;
-            Orchestrator::RunScope scope = orch.enter_run(run, &print);
+            Orchestrator::RunRegistration scope = orch.register_run(print, run);
             Steps::StepSupportDemand::run_step(orch, print);
         }
         const slic3r_api::SupportPipelineInfo *state=object.get_property<slic3r_api::SupportPipelineInfo>();
@@ -1704,7 +1704,7 @@ TEST_CASE("Forced layers and explicit local demand require a real support produc
         {
             Orchestrator &host = Orchestrator::instance();
             Orchestrator::RunContext run;
-            Orchestrator::RunScope scope = host.enter_run(run, &print);
+            Orchestrator::RunRegistration scope = host.register_run(print, run);
             Steps::StepSupportDemand::run_step(host, print);
         }
         if (kind==1)
@@ -1839,7 +1839,7 @@ TEST_CASE("Bridge finalization completes a two-object payload once", "[plugins][
     Orchestrator &host = Orchestrator::instance();
     Plugin *plugin = host.get_plugin(id);
     REQUIRE(plugin != nullptr);
-    CHECK_FALSE(plugin->has_legacy_lifecycle());
+
     REQUIRE(plugin->validate_pipeline_interface() == nullptr);
     const raw_pipeline_interface *table = plugin->pipeline_interface();
     REQUIRE(table != nullptr);
@@ -1936,10 +1936,10 @@ TEST_CASE("Finalization workers exchange disjoint roots of the same Print", "[pl
 TEST_CASE("Clearance queries remain cancellable inside an occupied region","[plugins][bridge-volume]")
 {
     int cancelled=0;
-    plugin_run_context context={};
-    context.host_context=reinterpret_cast<plugin_host_context *>(&cancelled);
-    context.is_cancelled=[](plugin_host_context *host) { return *reinterpret_cast<int *>(host); };
-    Clearance::Index index{slic3r_api::CancellationToken(&context)};
+    const slic3r_api::CancellationToken cancel(&cancelled, [](const void *opaque) {
+        return *static_cast<const int *>(opaque) != 0;
+    });
+    Clearance::Index index{cancel};
     index.add({{0,0},{3,0},.2,.5,.8,false});
     cancelled=1;
     REQUIRE_THROWS_AS(index.clearance({0,0},{3,0},.4,.4,1.),slic3r_api::PluginCancelled);

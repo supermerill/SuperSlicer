@@ -110,8 +110,7 @@ InfillPatternService::InfillPatternService(Orchestrator &orchestrator,
         Pattern &pattern = m_patterns[runtime_id];
         pattern.plugin = plugin;
         pattern.table = plugin->infill_pattern_interface();
-        pattern.execution = std::make_unique<PluginExecution>(orchestrator, *plugin, print, INFILL_PATTERN, *run,
-                                                              &m_first_error);
+        pattern.execution = std::make_unique<PluginExecution>(orchestrator, *plugin, print, INFILL_PATTERN, *run);
     }
 
     // Support has no discovery batch, but may open Print-local optional state.

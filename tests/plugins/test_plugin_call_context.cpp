@@ -43,43 +43,6 @@
 //           -> check the previous binding after the loop returns or throws
 //       -> destroy execution -> observe release of an owned extrusion object
 
-namespace slic3r_api::detail {
-
-// Match the legacy object passed by the host and cast back in PluginBase.
-struct PluginProgressAbiCheck {
-    struct Phase {
-        std::atomic<int32_t> done;
-        std::atomic<uint32_t> max;
-        std::atomic<uint32_t> finished_runs;
-        std::atomic<uint32_t> active;
-        const char *message_format;
-    };
-    struct Layout {
-        std::array<Phase, 16> phases;
-        std::atomic<uint32_t> run_count;
-        std::atomic<int> last_percent;
-        std::atomic<int32_t> last_phase;
-        plugin_host_context *host_context;
-        plugin_report_progress_fn report_progress;
-    };
-    using LegacyPhase = PluginProgress::PhaseProgress;
-    static_assert(sizeof(PluginProgress) == sizeof(Layout) && alignof(PluginProgress) == alignof(Layout));
-    static_assert(sizeof(LegacyPhase) == sizeof(Phase) && alignof(LegacyPhase) == alignof(Phase));
-    static_assert(offsetof(LegacyPhase, done) == offsetof(Phase, done));
-    static_assert(offsetof(LegacyPhase, max) == offsetof(Phase, max));
-    static_assert(offsetof(LegacyPhase, finished_runs) == offsetof(Phase, finished_runs));
-    static_assert(offsetof(LegacyPhase, active) == offsetof(Phase, active));
-    static_assert(offsetof(LegacyPhase, message_format) == offsetof(Phase, message_format));
-    static_assert(offsetof(PluginProgress, m_phases) == offsetof(Layout, phases));
-    static_assert(offsetof(PluginProgress, m_run_count) == offsetof(Layout, run_count));
-    static_assert(offsetof(PluginProgress, m_last_percent) == offsetof(Layout, last_percent));
-    static_assert(offsetof(PluginProgress, m_last_phase) == offsetof(Layout, last_phase));
-    static_assert(offsetof(PluginProgress, m_host_context) == offsetof(Layout, host_context));
-    static_assert(offsetof(PluginProgress, m_report_progress) == offsetof(Layout, report_progress));
-};
-
-} // namespace slic3r_api::detail
-
 namespace {
 using namespace Slic3r;
 
@@ -87,28 +50,16 @@ class CallProbe final : public slic3r_api::PluginBase
 {
 public:
     // Borrow the host used to register this probe.
-    explicit CallProbe(orchestrator_handle *host, bool legacy_error = false)
-        : PluginBase(host), m_legacy_error(legacy_error) {}
+    explicit CallProbe(orchestrator_handle *host) : PluginBase(host) {}
 private:
-    const bool m_legacy_error;
-    // Provide a unique diagnostic identity and a valid slicing step.
-    const char *id_impl() const noexcept override
-    { return m_legacy_error ? "test.plugin_call_context.legacy_error" : "test.plugin_call_context"; }
-    // Use a remaining generic step for the standalone error probe.
-    // The typed probes pass their own support step to PluginExecution.
-    slicing_step_t step_impl() const noexcept override { return m_legacy_error ? STEP_CHECK_CONFLICT : STEP_SUPPORT; }
+    // Provide a stable diagnostic identity for synthetic typed calls.
+    const char *id_impl() const noexcept override { return "test.plugin_call_context"; }
+    // Register metadata only; these tests supply the actual step to PluginExecution.
+    slicing_step_t step_impl() const noexcept override { return STEP_NONE; }
     // Declare no dependencies.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     // Use the default ordering.
     int32_t priority_impl() const noexcept override { return 0; }
-    // The legacy error probe checks its borrowed host context before reporting an error.
-    void run_impl(const plugin_run_context *run) const override
-    {
-        if (m_legacy_error) {
-            *static_cast<bool *>(run->data) = run->print == nullptr && run->host_context->run_context == nullptr;
-            run->report_error(run->host_context, "Independent legacy error");
-        }
-    }
 };
 
 // Observe which Print and storage the host passes to the detector.
@@ -136,7 +87,7 @@ struct ExecutionFixture
     Plugin &plugin = call_probe(host);
     Print print;
     Orchestrator::RunContext run;
-    Orchestrator::RunScope scope = host.enter_run(run, &print);
+    Orchestrator::RunRegistration scope = host.register_run(print, run);
 };
 
 // One-use barrier for exactly two arrivals. A timed wait reports if the
@@ -222,11 +173,10 @@ BridgeCallProbe &register_bridge_probe(Orchestrator &host)
         sizeof(plugin_vtable),
         {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
         [](void *) { return &descriptor; },
-        [](void *, storage_handle *) -> int32_t { return PLUGIN_ERROR_OK; },
+        [](void *) -> int32_t { return PLUGIN_ERROR_OK; },
         [](void *, const char *id) -> const raw_interface_header * {
             return std::string_view(id) == SLIC3R_BRIDGE_DETECTOR_INTERFACE_ID ? &service.header : nullptr;
-        },
-        nullptr, nullptr, nullptr, nullptr};
+        }};
     static const bool registered = host.register_plugin({&probe, &table});
     REQUIRE(registered);
     probe = {};
@@ -256,7 +206,7 @@ TEST_CASE("Bridge detector factory borrows only the explicit parent",
     REQUIRE(host.find_run_context(&print) == nullptr);
     Print other;
     Orchestrator::RunContext other_run;
-    Orchestrator::RunScope other_scope = host.enter_run(other_run, &other);
+    Orchestrator::RunRegistration other_scope = host.register_run(other, other_run);
     other.cancel();
     PluginExecution execution(host, plugin, print, STEP_POST_PERIMETER, run);
     bool ignored_foreign_cancellation = false, saw_own_cancellation = false;
@@ -416,7 +366,7 @@ TEST_CASE_METHOD(ExecutionFixture, "Call context uses the supplied Print and run
     SECTION("An ambient run does not control this context") {
         Print other_print;
         Orchestrator::RunContext other_run;
-        Orchestrator::RunScope other_scope = host.enter_run(other_run, &other_print);
+        Orchestrator::RunRegistration other_scope = host.register_run(other_print, other_run);
         other_run.request_plugin_cancel();
         CHECK_FALSE(plugin_call_is_cancelled(ctx));
         execution.request_stop();
@@ -589,7 +539,7 @@ TEST_CASE_METHOD(ExecutionFixture, "Pipeline progress counters are shared by wor
 {
     Print second_print;
     Orchestrator::RunContext second_run;
-    Orchestrator::RunScope second_scope = host.enter_run(second_run, &second_print);
+    Orchestrator::RunRegistration second_scope = host.register_run(second_print, second_run);
     PluginExecution first(host, plugin, print, STEP_SUPPORT, run);
     PluginExecution second(host, plugin, second_print, STEP_SUPPORT, second_run);
     const std::array<slic3r_api::PluginCall, 2> calls {
@@ -714,6 +664,9 @@ TEST_CASE_METHOD(ExecutionFixture, "Pipeline progress waits for both object runs
     CHECK(updates.front().percent == 50);
     CHECK(updates.back().percent == 100);
     CHECK(updates.back().main_text == "Objects: 2 / 2");
+    progress.finish_run();
+    CHECK(progress.done() == 2);
+    CHECK(updates.size() == 2);
 }
 
 // Announce an activated empty phase after real work, but silence an empty counter.
@@ -1040,37 +993,38 @@ TEST_CASE_METHOD(ExecutionFixture, "Nested loop callbacks keep their explicit ru
     CHECK(caught == throw_in_callback);
 }
 
-// A generic execution without a Print reports failure without stopping its pipeline caller.
-TEST_CASE_METHOD(ExecutionFixture, "A pipeline worker does not lend its run to generic execution",
+// A standalone typed service on the worker does not inherit the outer call.
+TEST_CASE_METHOD(ExecutionFixture, "A pipeline worker does not lend its run to an unparented service",
                  "[plugins][plugin-call-context]")
 {
-    constexpr const char *id = "test.plugin_call_context.legacy_error";
-    static CallProbe legacy(host.handle(), true);
-    if (host.get_plugin(id) == nullptr)
-        REQUIRE(host.register_plugin(legacy.c_instance()));
-    REQUIRE(host.set_plugin_active(id, true));
-    const ScopeGuard cleanup([&] {
-        host.set_plugin_active(id, false);
-        host.reset_plugin_cancel();
-        host.consume_plugin_messages();
-    });
-    const orchestrator_plugin_handle *provider = orchestrator_find_plugin(host.handle(), id);
+    Plugin *provider = host.get_plugin("seam_placer.fixed");
     REQUIRE(provider != nullptr);
-    host.reset_plugin_cancel();
+    REQUIRE(provider->seam_placer_interface() != nullptr);
+    host.consume_plugin_messages();
+    const ScopeGuard cleanup([&] { host.consume_plugin_messages(); });
     bool independent = false;
-    raw_plugin_execution_status status = RAW_PLUGIN_EXECUTION_SUCCESS;
+    bool failed = false;
+    Orchestrator::RunContext service_run;
     PluginExecution execution(host, plugin, print, STEP_SUPPORT, run);
     execution.set_pipeline_running(true);
     slic3r_api::PluginCall(execution.handle()).parallel_for(0, 1,
         [&](slic3r_api::PluginCall, uint32_t, storage_handle *) {
-            const raw_plugin_run_payload payload{&independent};
-            status = orchestrator_execute_plugin(host.handle(), provider, nullptr, &payload, 1);
+            SeamServiceBinding service(host, *provider, nullptr, service_run, ServiceFailurePolicy::Local);
+            independent = service.execution().print_or_null() == nullptr &&
+                &service.execution().run_context() == &service_run && host.find_run_context(nullptr) == nullptr;
+            plugin_call_report_error(service.execution().handle(), "Independent service error");
+            failed = service.execution().failed();
         });
     CHECK(independent);
-    CHECK(status == RAW_PLUGIN_EXECUTION_PLUGIN_ERROR);
-    CHECK(host.is_plugin_cancelled());
+    CHECK(failed);
+    CHECK_FALSE(service_run.plugin_cancel_requested());
+    CHECK_FALSE(host.is_plugin_cancelled());
     CHECK_FALSE(execution.stopped());
     CHECK_FALSE(run.plugin_cancel_requested());
+    const std::vector<Orchestrator::PluginMessage> diagnostics = host.consume_plugin_messages();
+    REQUIRE(diagnostics.size() == 1);
+    CHECK(diagnostics.front().plugin_id == provider->get_id());
+    CHECK(diagnostics.front().message == "Independent service error");
 }
 
 // Record dispatch and verify that only this execution's cancellation can omit indices.

@@ -59,12 +59,7 @@ StoredPolygonCollection coverage(storage_handle *, const std::vector<Path> &,
 // Open and filter residual areas, then build nominal paths within allowed geometry.
 StoredExtrusionEntity generate(storage_handle *, const ExPolygonCollection &residual,
                                const ExPolygonCollection &allowed, const c_flow &flow,
-                               const Limits &, raw_extrusion_role role, CancellationToken cancel);
-// Use the same gap generator from a legacy callback.
-StoredExtrusionEntity generate(storage_handle *, const ExPolygonCollection &residual,
-                               const ExPolygonCollection &allowed, const c_flow &flow,
-                               const Limits &, raw_extrusion_role role,
-                               const plugin_run_context *run_ctx = nullptr);
+                               const Limits &, raw_extrusion_role role, CancellationToken cancel = {});
 // Move old content and properties behind an ordered boundary and return its new queue.
 MutableExtrusionEntity ordered_boundary(MutableExtrusionEntity tree);
 // Move additions into the queue; insertion failure throws.

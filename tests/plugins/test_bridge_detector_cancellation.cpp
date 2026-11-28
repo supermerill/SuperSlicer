@@ -93,7 +93,7 @@ TEST_CASE("Packaged Python bridge client uses live parent and standalone detecto
     REQUIRE(host.set_plugin_active(provider_id, true));
     REQUIRE(host.set_plugin_active(client_id, true));
     REQUIRE(provider->bridge_detector_interface() != nullptr);
-    CHECK_FALSE(provider->has_legacy_lifecycle());
+
     Print print;
     Model model;
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
@@ -208,7 +208,7 @@ TEST_CASE("Bridge admission requires a complete v2 table and matching package",
     std::vector<PluginApiRequirement> requirements = host_plugin_api_contracts();
     SECTION("Cache the complete table without legacy callbacks") {
         Plugin provider(instance, {}, {}, requirements);
-        CHECK_FALSE(provider.has_legacy_lifecycle());
+
         CHECK(provider.validate_execution_interface() == nullptr);
         CHECK(provider.bridge_detector_interface() == &supplied);
         return;

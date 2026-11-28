@@ -315,10 +315,10 @@ private:
     slicing_step_t step_impl() const noexcept override { return STEP_NONE; }
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
     int32_t priority_impl() const noexcept override { return 0; }
-    void inilialize_impl(storage_handle *) const override {
+    // Register the property layout and retain the assigned id or refusal for the test.
+    void initialize_impl() const override {
         result = orchestrator_register_property(m_orch, contract_name.c_str(), version, byte_count, alignment);
     }
-    void run_impl(const plugin_run_context *) const override {}
     orchestrator_handle *m_orch;
     std::string m_id;
 };

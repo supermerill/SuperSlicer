@@ -5,7 +5,9 @@ change inputs or stop a plugin, then observe replay and cleanup through controll
 providers. Assertions distinguish completion from partial or cancelled work so
 old owners cannot be reused while callbacks still depend on their data.
 
-Checkpoint tests exercise rollback and cleanup barriers before source owners are reused.
+Checkpoint tests exercise rollback and the join before source owners are reused.
+The extrusion-edit witness holds a session while apply decides whether to
+stop the worker. Its finalizer checks that the borrowed owners still exist.
 
 Representative direct calls (branches are not a timeline):
 
@@ -14,15 +16,18 @@ Representative direct calls (branches are not a timeline):
         |-- Steps::checkpoint_before_step()
         |-- Steps::checkpoint_resume_step()
         |-- Test::init_print()
-        |-- applied.apply()
+        |-- Print::apply() [keep the worker or stop and join it]
+        |   `-- LifecycleProbe::pipeline_finalize() [inspect the plan before owners change]
         `-- Steps::executes_before()
 */
 #include <catch2/catch.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <future>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
 #include <boost/filesystem.hpp>
 #include <tbb/global_control.h>
@@ -126,75 +131,81 @@ private:
     bool &m_source_alive;
 };
 
-class LifecycleClearPlugin final : public slic3r_api::PluginBase
+class LifecycleProbe final
+    : public slic3r_api::PluginPipeline<run_ctx_extrusion_edition, slic3r_api::EmptySession>
 {
 public:
-    explicit LifecycleClearPlugin(orchestrator_handle *orchestrator) : PluginBase(orchestrator) {}
-
-    mutable size_t clears = 0;
-    mutable bool owners_alive = false;
-    mutable bool mutex_unlocked = false;
-    mutable bool fail_clear = false;
-    // Number of successful clears before fail_clear takes effect.
-    mutable size_t fail_after = 0;
-    std::mutex *mutex = nullptr;
+    // Bind the witness to the host used to run the typed session.
+    explicit LifecycleProbe(orchestrator_handle *host) : PluginPipeline(host) {}
+    struct Observation {
+        LifecyclePrint &print;
+        const Slic3r::Printing::PrintingPlan *plan;
+        const Slic3r::PrintObject *object;
+        std::promise<void> &started;
+        std::future<void> &finish;
+        size_t finalizations = 0;
+        bool owners_alive = false;
+        bool mutex_unlocked = false;
+        raw_pipeline_status status = RAW_PIPELINE_SUCCESS;
+    };
+    Observation *observation = nullptr;
 
 private:
-    const char *id_impl() const noexcept override { return "test.lifecycle.clear"; }
-    const char *name_impl() const noexcept override { return "Lifecycle clear"; }
-    // Register at a step that still admits legacy cleanup; tests pass the boundary to setup.
-    slicing_step_t step_impl() const noexcept override { return STEP_GCODE; }
+    // Identify this witness without adding it to the default pipeline.
+    const char *id_impl() const noexcept override { return "test.lifecycle.session"; }
+    // Label the provider in the host registry.
+    const char *name_impl() const noexcept override { return "Lifecycle session"; }
+    // Borrow the plan at the extrusion-edit boundary.
+    slicing_step_t step_impl() const noexcept override { return STEP_EXTRUSION_EDIT; }
+    // Use no other provider.
     const char *const *dependencies_impl() const noexcept override { return nullptr; }
+    // Use the default priority.
     int32_t priority_impl() const noexcept override { return 0; }
-    bool clear_enabled_impl() const noexcept override { return true; }
-    void run_impl(const plugin_run_context *) const override {}
 
-    void setup_impl(const plugin_run_context *context, uint32_t) const override
+    // Return state that keeps the finalizer enrolled until the callback returns.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        run_ctx_extrusion_edition &) const override
     {
-        const Slic3r::Print &print = *reinterpret_cast<const Slic3r::Print *>(context->print);
-        expected_plan = print.printing_plan();
-        expected_objects = print.objects().size();
-        clears = 0;
-        owners_alive = false;
-        mutex_unlocked = false;
-        fail_clear = false;
-        fail_after = 0;
+        return std::make_unique<slic3r_api::EmptySession>();
     }
 
-    int32_t clear_impl(const print_handle *handle, storage_handle *) const override
+    // Hold the worker inside the callback until the test releases or cancels it.
+    void pipeline_run(slic3r_api::PluginCall call, run_ctx_extrusion_edition &,
+        slic3r_api::EmptySession &) const override
     {
-        ++clears;
-        const Slic3r::Print &print = *reinterpret_cast<const Slic3r::Print *>(handle);
-        owners_alive = print.printing_plan() == expected_plan && print.objects().size() == expected_objects;
-        std::thread lock_probe([this]() {
-            mutex_unlocked = mutex->try_lock();
-            if (mutex_unlocked)
-                mutex->unlock();
-        });
-        lock_probe.join();
-        if (fail_clear && clears > fail_after)
-            throw std::runtime_error("Intentional lifecycle cleanup failure");
-        return PLUGIN_ERROR_OK;
+        observation->print.request_replay_from_worker(Slic3r::Steps::Checkpoint::Plan);
+        observation->started.set_value();
+        observation->finish.wait();
+        call.throw_if_cancelled();
     }
 
-    mutable const Slic3r::Printing::PrintingPlan *expected_plan = nullptr;
-    mutable size_t expected_objects = 0;
+    // Record whether the plan and object remain alive before the worker exits.
+    void pipeline_finalize(slic3r_api::PluginCall, run_ctx_extrusion_edition &payload,
+        slic3r_api::EmptySession &, raw_pipeline_status status) const override
+    {
+        Observation &out = *observation;
+        ++out.finalizations;
+        out.status = status;
+        out.owners_alive = payload.print == reinterpret_cast<const print_handle *>(&out.print) &&
+            payload.plan == reinterpret_cast<const printing_plan_handle *>(out.plan) &&
+            out.print.printing_plan() == out.plan && out.print.objects().size() == 1 &&
+            &out.print.object(0) == out.object;
+        out.mutex_unlocked = out.print.state_mutex().try_lock();
+        if (out.mutex_unlocked)
+            out.print.state_mutex().unlock();
+    }
 };
 
-LifecycleClearPlugin &prepare_lifecycle_probe(LifecyclePrint &print, const slicing_step_t step = STEP_EXTRUSION_EDIT)
+// Borrow a registered witness without making it part of ordinary slicing.
+LifecycleProbe &lifecycle_probe(Slic3r::Orchestrator &host);
+
+LifecycleProbe &lifecycle_probe(Slic3r::Orchestrator &host)
 {
-    Slic3r::Orchestrator &orchestrator = Slic3r::Orchestrator::instance();
-    static LifecycleClearPlugin probe(reinterpret_cast<orchestrator_handle *>(&orchestrator));
-    probe.mutex = &print.state_mutex();
-    if (orchestrator.get_plugin("test.lifecycle.clear") == nullptr) {
-        REQUIRE(orchestrator.register_plugin(probe.c_instance()));
-        REQUIRE(orchestrator.set_plugin_active("test.lifecycle.clear", false));
+    static LifecycleProbe probe(host.handle());
+    if (host.get_plugin("test.lifecycle.session") == nullptr) {
+        REQUIRE(host.register_plugin(probe.c_instance()));
+        REQUIRE(host.set_plugin_active("test.lifecycle.session", false));
     }
-    Slic3r::Plugin *plugin = orchestrator.get_plugin("test.lifecycle.clear");
-    REQUIRE(plugin != nullptr);
-    plugin_host_context host = orchestrator.prepare_plugin_host_context(step, plugin, &print);
-    const plugin_run_context context = orchestrator.prepare_plugin_run_context(step, plugin, &host);
-    plugin->setup(context, 0);
     return probe;
 }
 
@@ -944,14 +955,10 @@ TEST_CASE("Metadata checkpoints retain PostSlicing and roll back SkirtBrim acros
     REQUIRE(record != nullptr);
 
     print.request_replay_from_worker(Checkpoint::Slicing);
-    LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
-    probe.fail_clear = true;
-    CHECK_THROWS_AS(print.prepare_checkpoint_resume(), PluginCleanupError);
     CHECK(print.has_metadata_checkpoint(Checkpoint::None));
     CHECK(print.has_metadata_checkpoint(Checkpoint::Slicing));
     CHECK(metadata_property(print.object(0)) == 30);
     CHECK(record->option<ConfigOptionInt>("value")->value == 30);
-    probe.fail_clear = false;
     for (int retry = 0; retry < 2; ++retry) {
         print.prepare_checkpoint_resume();
         CHECK(print.records().find("test.metadata") == record);
@@ -1036,13 +1043,9 @@ TEST_CASE("Metadata restoration clears newly added objects and forgets removed o
     CHECK(metadata_property(print.object(0)) == 10);
     CHECK_FALSE(print.object(1).has_properties());
 
-    LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
     model.delete_object(size_t(0));
-    probe.fail_clear = true;
-    CHECK_THROWS_AS(print.apply(model, config), PluginCleanupError);
     CHECK(print.has_metadata_checkpoint(Checkpoint::None));
     REQUIRE(print.objects().size() == 2);
-    probe.fail_clear = false;
     print.apply(model, config);
     REQUIRE(print.objects().size() == 1);
     set_metadata_property(print.object(0), 77);
@@ -1050,27 +1053,23 @@ TEST_CASE("Metadata restoration clears newly added objects and forgets removed o
     CHECK_FALSE(print.object(0).has_properties());
 }
 
-TEST_CASE("Print releases plugin state before destroying its owners", "[plugins][clear][checkpoint][lifetime]")
+TEST_CASE("Print reset drops its live plan", "[plugins][checkpoint][lifetime]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     std::unique_ptr<LifecyclePrint> print = std::make_unique<LifecyclePrint>();
     print->mutable_printing_plan().groups.emplace_back();
-    LifecycleClearPlugin &probe = prepare_lifecycle_probe(*print);
+    REQUIRE(print->printing_plan() != nullptr);
     SECTION("explicit clear") {
         print->clear();
-        CHECK(print->plugin_cleanup_participants().empty());
         CHECK(print->printing_plan() == nullptr);
         print.reset();
     }
     SECTION("destruction") {
         print.reset();
     }
-    CHECK(probe.clears == 1);
-    CHECK(probe.owners_alive);
-    CHECK(probe.mutex_unlocked);
 }
 
-TEST_CASE("Invalidation retains the live plan until plugin cleanup succeeds", "[plugins][clear][checkpoint][lifetime]")
+TEST_CASE("A worker replay keeps the live plan until checkpoint preparation", "[plugins][checkpoint][lifetime]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     LifecyclePrint print;
@@ -1078,48 +1077,13 @@ TEST_CASE("Invalidation retains the live plan until plugin cleanup succeeds", "[
         print.mark_step_executed(step);
     print.mutable_printing_plan().groups.emplace_back();
     const Slic3r::Printing::PrintingPlan *plan = print.printing_plan();
-    LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
     print.request_replay_from_worker(Slic3r::Steps::Checkpoint::Slicing);
     CHECK(print.printing_plan() == plan);
-    CHECK(probe.clears == 0);
-
-    probe.fail_clear = true;
-    CHECK_THROWS(print.prepare_checkpoint_resume());
-    CHECK(print.printing_plan() == plan);
-    CHECK(print.plugin_cleanup_participants().size() == 1);
-    CHECK(probe.owners_alive);
-
-    probe.fail_clear = false;
     print.prepare_checkpoint_resume();
     CHECK(print.printing_plan() == nullptr);
-    CHECK(print.plugin_cleanup_participants().empty());
-    CHECK(probe.clears == 2);
-    CHECK(probe.mutex_unlocked);
 }
 
-TEST_CASE("Apply notifies plugins before replacing model owners", "[plugins][clear][checkpoint][lifetime]")
-{
-    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
-    LifecyclePrint print;
-    Slic3r::Model model;
-    const Slic3r::DynamicPrintConfig config = Slic3r::DynamicPrintConfig::full_print_config();
-    Slic3r::Test::init_print({Slic3r::Test::TestMesh::cube_20x20x20}, print, model, config);
-    for (const slicing_step_t step : Slic3r::Steps::execution_order())
-        print.mark_step_executed(step);
-    print.mutable_printing_plan().groups.emplace_back();
-    LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
-
-    Slic3r::Model replacement;
-    print.apply(replacement, config);
-    CHECK(probe.clears == 1);
-    CHECK(probe.owners_alive);
-    CHECK(probe.mutex_unlocked);
-    CHECK(print.objects().empty());
-    CHECK(print.printing_plan() == nullptr);
-    CHECK(print.plugin_cleanup_participants().empty());
-}
-
-TEST_CASE("Failed apply cleanup preserves owners for retry", "[plugins][clear][checkpoint][lifetime]")
+TEST_CASE("Apply discards the live plan for changed model inputs", "[plugins][checkpoint][lifetime]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     LifecyclePrint print;
@@ -1130,13 +1094,13 @@ TEST_CASE("Failed apply cleanup preserves owners for retry", "[plugins][clear][c
     for (const slicing_step_t step : Slic3r::Steps::execution_order())
         print.mark_step_executed(step);
     print.mutable_printing_plan().groups.emplace_back();
-    const Slic3r::PrintObject *first_object = &print.object(0);
-    const Slic3r::ModelObject *first_model = first_object->model_object();
-    const Slic3r::Printing::PrintingPlan *plan = print.printing_plan();
-    LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
+    REQUIRE(print.objects().size() == 2);
+    REQUIRE(print.printing_plan() != nullptr);
+    size_t remaining = 2;
 
     SECTION("removed model object") {
         model.delete_object(size_t(0));
+        remaining = 1;
     }
     SECTION("replaced transformed object") {
         model.objects()[1].instances.front()->set_scaling_factor(Slic3r::Vec3d(2., 2., 2.));
@@ -1144,26 +1108,16 @@ TEST_CASE("Failed apply cleanup preserves owners for retry", "[plugins][clear][c
     SECTION("reused object with changed XY offset") {
         model.objects()[1].instances.front()->set_offset(Slic3r::Vec3d(40., 40., 0.));
     }
-    probe.fail_clear = true;
-    CHECK_THROWS(print.apply(model, config));
-    REQUIRE(print.objects().size() == 2);
-    CHECK(&print.object(0) == first_object);
-    CHECK(print.object(0).model_object() == first_model);
-    CHECK(print.printing_plan() == plan);
-    CHECK(print.plugin_cleanup_participants().size() == 1);
-    CHECK(probe.owners_alive);
-    CHECK(probe.mutex_unlocked);
-
-    probe.fail_clear = false;
-    CHECK_NOTHROW(print.apply(model, config));
-    CHECK(probe.clears == 2);
-    CHECK(print.plugin_cleanup_participants().empty());
+    CHECK(print.apply(model, config) == Slic3r::Print::APPLY_STATUS_INVALIDATED);
+    CHECK(print.objects().size() == remaining);
+    CHECK(print.printing_plan() == nullptr);
 }
 
-TEST_CASE("Apply cleanup retry synchronizes effective object configs", "[plugins][clear][config][checkpoint][lifetime]")
+TEST_CASE("Apply synchronizes effective object configs without replacing retained slices",
+          "[plugins][config][checkpoint][lifetime]")
 {
     using namespace Slic3r;
-    // Concurrent geometry creation can abort before this fixture reaches the cleanup barrier.
+    // Build only the retained source slices on one thread for this ownership check.
     const tbb::global_control slicing_concurrency(tbb::global_control::max_allowed_parallelism, 1);
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     LifecyclePrint print;
@@ -1227,42 +1181,30 @@ TEST_CASE("Apply cleanup retry synchronizes effective object configs", "[plugins
         CHECK_FALSE(print.should_execute_step(STEP_POST_SLICING));
     };
     print.mutable_printing_plan().groups.emplace_back();
-    const Printing::PrintingPlan *plan = print.printing_plan();
-    LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
+    REQUIRE(print.printing_plan() != nullptr);
     bool object_override = false;
     bool newer_request = false;
     SECTION("global change on multiple objects") {}
-    SECTION("object override with matching timestamp on retry") { object_override = true; }
-    SECTION("new global value on retry") { newer_request = true; }
-    SECTION("new object override on retry") { object_override = true; newer_request = true; }
+    SECTION("object override") { object_override = true; }
+    SECTION("second global change") { newer_request = true; }
+    SECTION("second object override") { object_override = true; newer_request = true; }
     if (object_override)
         model.objects()[0].config.set_deserialize_strict("support_material_spacing", "3.5");
     else
         config.set_deserialize_strict("support_material_spacing", "3.5");
-    probe.fail_clear = true;
-    for (size_t attempt = 0; attempt < 2; ++attempt) {
-        CHECK_THROWS_AS(print.apply(model, config), PluginCleanupError);
-        CHECK(probe.clears == attempt + 1);
-        CHECK(probe.owners_alive);
-        CHECK(probe.mutex_unlocked);
-        CHECK(print.printing_plan() == plan);
-        REQUIRE(print.plugin_cleanup_participants().size() == 1);
-        CHECK(print.plugin_cleanup_participants().front().plugin ==
-              Orchestrator::instance().get_plugin("test.lifecycle.clear"));
-        check_owners();
-        for (size_t idx = 0; idx < objects.size(); ++idx)
-            CHECK(print.object(idx).config().support_material_spacing.value == 2.5);
-    }
+    CHECK(print.apply(model, config) == Print::APPLY_STATUS_INVALIDATED);
+    CHECK(print.printing_plan() == nullptr);
+    check_owners();
+    for (size_t idx = 0; idx < objects.size(); ++idx)
+        CHECK(print.object(idx).config().support_material_spacing.value == (object_override && idx != 0 ? 2.5 : 3.5));
     if (newer_request) {
         if (object_override)
             model.objects()[0].config.set_deserialize_strict("support_material_spacing", "4.5");
         else
             config.set_deserialize_strict("support_material_spacing", "4.5");
+        // No worker has replayed the invalidated suffix, but the new values still apply.
+        CHECK(print.apply(model, config) == Print::APPLY_STATUS_CHANGED);
     }
-    probe.fail_clear = false;
-    CHECK(print.apply(model, config) == Print::APPLY_STATUS_INVALIDATED);
-    CHECK(probe.clears == 3);
-    CHECK(print.plugin_cleanup_participants().empty());
     CHECK(print.printing_plan() == nullptr);
     check_owners();
     for (size_t idx = 0; idx < objects.size(); ++idx) {
@@ -1270,11 +1212,10 @@ TEST_CASE("Apply cleanup retry synchronizes effective object configs", "[plugins
         CHECK(print.object(idx).config().support_material_spacing.value == expected);
     }
     CHECK(print.apply(model, config) == Print::APPLY_STATUS_UNCHANGED);
-    CHECK(probe.clears == 3);
     check_owners();
 }
 
-TEST_CASE("Unchanged apply keeps plugin state and source owners", "[plugins][clear][checkpoint][lifetime]")
+TEST_CASE("Unchanged apply keeps the live plan and source owners", "[plugins][checkpoint][lifetime]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     LifecyclePrint print;
@@ -1285,99 +1226,112 @@ TEST_CASE("Unchanged apply keeps plugin state and source owners", "[plugins][cle
         print.mark_step_executed(step);
     print.mutable_printing_plan().groups.emplace_back();
     const Slic3r::Printing::PrintingPlan *plan = print.printing_plan();
-    LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
+    const Slic3r::PrintObject *object = &print.object(0);
 
     size_t cancellations = 0;
     print.set_cancel_callback([&] { ++cancellations; });
     CHECK(print.apply(model, config) == Slic3r::Print::APPLY_STATUS_UNCHANGED);
     CHECK(cancellations == 0);
-    CHECK(probe.clears == 0);
     CHECK(print.printing_plan() == plan);
-    CHECK(print.plugin_cleanup_participants().size() == 1);
+    REQUIRE(print.objects().size() == 1);
+    CHECK(&print.object(0) == object);
     print.set_cancel_callback([] {});
 }
 
-TEST_CASE("Unchanged apply does not cancel an active execution with plugin state",
-          "[plugins][clear][checkpoint][threading]")
+TEST_CASE("Apply joins an active plugin session before dropping its borrowed owners",
+          "[plugins][checkpoint][threading][lifetime]")
 {
-    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
     LifecyclePrint print;
-    Slic3r::Model model;
-    const Slic3r::DynamicPrintConfig config = Slic3r::DynamicPrintConfig::full_print_config();
-    Slic3r::Test::init_print({Slic3r::Test::TestMesh::cube_20x20x20}, print, model, config);
-    for (const slicing_step_t step : Slic3r::Steps::execution_order())
+    Model model;
+    const DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model, config);
+    for (const slicing_step_t step : Steps::execution_order())
         print.mark_step_executed(step);
     print.mutable_printing_plan().groups.emplace_back();
-    print.request_replay_from_worker(Slic3r::Steps::Checkpoint::Plan);
+    print.request_replay_from_worker(Steps::Checkpoint::Plan);
     print.prepare_checkpoint_resume();
-    const Slic3r::Printing::PrintingPlan *plan = print.printing_plan();
-    REQUIRE(plan != nullptr);
-    LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
-    Slic3r::Orchestrator &orchestrator = Slic3r::Orchestrator::instance();
-    Slic3r::Plugin *plugin = orchestrator.get_plugin("test.lifecycle.clear");
+    REQUIRE(print.printing_plan() != nullptr);
+    REQUIRE(print.objects().size() == 1);
+    Orchestrator &host = Orchestrator::instance();
+    LifecycleProbe &probe = lifecycle_probe(host);
+    Plugin *plugin = host.get_plugin("test.lifecycle.session");
     REQUIRE(plugin != nullptr);
-
+    REQUIRE(plugin->validate_execution_interface() == nullptr);
     std::promise<void> started;
+    std::future<void> running = started.get_future();
     std::promise<void> finish;
     std::future<void> finished = finish.get_future();
-    std::atomic_bool released { false };
-    bool stop_requested = false;
+    LifecycleProbe::Observation observation {print, print.printing_plan(), &print.object(0), started, finished};
+    run_ctx_extrusion_edition input {reinterpret_cast<const print_handle *>(&print),
+        reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan())};
+    probe.observation = &observation;
+    bool released = false;
     const auto release_worker = [&]() {
-        if (!released.exchange(true))
+        if (!std::exchange(released, true))
             finish.set_value();
     };
-    std::thread worker([&]() {
-        plugin_host_context host = orchestrator.prepare_plugin_host_context(STEP_EXTRUSION_EDIT, plugin, &print);
-        const plugin_run_context context = orchestrator.prepare_plugin_run_context(STEP_EXTRUSION_EDIT, plugin, &host);
-        plugin->setup(context, 0);
-        print.request_replay_from_worker(Slic3r::Steps::Checkpoint::Plan);
-        started.set_value();
-        finished.wait();
-        if (!stop_requested)
+    std::future<bool> worker = std::async(std::launch::async, [&]() {
+        try {
+            Test::Plugins::run_pipeline_plugin(host, print, STEP_EXTRUSION_EDIT, *plugin, &input);
             print.mark_step_executed(STEP_GCODE);
+            return false;
+        } catch (const CanceledException &) {
+            return true;
+        }
     });
     size_t cancellations = 0;
     print.set_cancel_callback([&]() {
+        if (released)
+            return;
         ++cancellations;
-        stop_requested = true;
+        print.cancel_internal();
+        print.state_mutex().unlock();
         release_worker();
-        if (worker.joinable())
-            worker.join();
+        worker.wait();
+        print.state_mutex().lock();
     });
-    started.get_future().wait();
-
-    CHECK(print.current_checkpoint() == Slic3r::Steps::Checkpoint::Plan);
-    CHECK(print.apply(model, config) == Slic3r::Print::APPLY_STATUS_UNCHANGED);
-    CHECK(cancellations == 0);
-    CHECK(probe.clears == 0);
-    CHECK(print.printing_plan() == plan);
+    struct Release {
+        LifecyclePrint &print;
+        const decltype(release_worker) &signal;
+        std::future<bool> &worker;
+        LifecycleProbe &probe;
+        // Join before the borrowed session inputs go out of scope, even on assertion failure.
+        ~Release()
+        {
+            print.set_cancel_callback([] {});
+            signal();
+            if (worker.valid())
+                worker.wait();
+            probe.observation = nullptr;
+        }
+    } release{print, release_worker, worker, probe};
+    REQUIRE(running.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    CHECK(print.current_checkpoint() == Steps::Checkpoint::Plan);
+    bool changed = false;
+    SECTION("unchanged inputs leave the worker running") {
+        CHECK(print.apply(model, config) == Print::APPLY_STATUS_UNCHANGED);
+        CHECK(cancellations == 0);
+        CHECK(print.printing_plan() == observation.plan);
+        CHECK(worker.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    }
+    SECTION("removed source stops the worker before changing its owners") {
+        changed = true;
+        model.delete_object(size_t(0));
+        CHECK(print.apply(model, config) == Print::APPLY_STATUS_INVALIDATED);
+        CHECK(cancellations == 1);
+        CHECK(print.printing_plan() == nullptr);
+        CHECK(print.objects().empty());
+    }
     release_worker();
-    if (worker.joinable())
-        worker.join();
-    print.set_cancel_callback([]() {});
-    CHECK(print.is_step_done(STEP_GCODE));
-    CHECK(print.plugin_cleanup_participants().size() == 1);
-}
-
-TEST_CASE("Terminal Print reset abandons failed cleanup and permits a new project",
-          "[plugins][clear][checkpoint][lifetime]")
-{
-    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
-    LifecyclePrint print;
-    print.mutable_printing_plan().groups.emplace_back();
-    LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
-    probe.fail_clear = true;
-    CHECK_NOTHROW(print.clear());
-    CHECK(probe.clears == 1);
-    CHECK(probe.owners_alive);
-    CHECK(print.plugin_cleanup_participants().empty());
-    CHECK(print.printing_plan() == nullptr);
-    CHECK_NOTHROW(print.clear());
-    CHECK(probe.clears == 1);
-
-    Slic3r::Model model;
-    CHECK_NOTHROW(print.apply(model, Slic3r::DynamicPrintConfig::full_print_config()));
-    CHECK(probe.clears == 1);
+    CHECK(worker.get() == changed);
+    CHECK(observation.finalizations == 1);
+    CHECK(observation.owners_alive);
+    CHECK(observation.mutex_unlocked);
+    CHECK(observation.status == (changed ? RAW_PIPELINE_CANCELLED : RAW_PIPELINE_SUCCESS));
+    if (!changed)
+        CHECK(print.is_step_done(STEP_GCODE));
 }
 
 TEST_CASE("Direct G-code export rejects an invalid slicing prefix before clearing owners",
@@ -2026,44 +1980,17 @@ TEST_CASE("Apply destroys invalidated outputs and the next run restores saved ch
         CHECK_FALSE(print.has_ordering_checkpoint());
         CHECK(&print.object(0).layer(0) == source_layer);
     }
-    SECTION("A failed plugin clear destroys nothing until the retry succeeds") {
-        LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
-        const Printing::PrintingPlan *plan = print.printing_plan();
-        probe.fail_clear = true;
-        CHECK_THROWS_AS(apply_option("perimeters", "4"), PluginCleanupError);
-        CHECK(print.printing_plan() == plan);
-        CHECK(count_main_region_islands(print) > 0);
-        CHECK(print.plugin_cleanup_participants().size() == 1);
-
-        probe.fail_clear = false;
-        CHECK(print.apply(model, print.full_print_config()) == Print::APPLY_STATUS_INVALIDATED);
-        CHECK(print.printing_plan() == nullptr);
-        CHECK(count_main_region_islands(print) == 0);
-        CHECK(print.plugin_cleanup_participants().empty());
-    }
-    SECTION("A clear failing after an earlier successful clear defers destruction to the retry") {
-        // One participant per invalidation: travel_speed clears the editor, perimeters the perimeter step.
-        prepare_lifecycle_probe(print, STEP_PERIMETER);
-        LifecycleClearPlugin &probe = prepare_lifecycle_probe(print);
-        const Printing::PrintingPlan *plan = print.printing_plan();
-        probe.fail_clear = true;
-        probe.fail_after = 1;
+    SECTION("One apply retains the earliest checkpoint of simultaneous changes") {
         DynamicPrintConfig changed = print.full_print_config();
         changed.set_deserialize_strict("travel_speed", "187");
         changed.set_deserialize_strict("perimeters", "4");
-        CHECK_THROWS_AS(print.apply(model, changed), PluginCleanupError);
-        CHECK(probe.clears == 2);
-        REQUIRE(print.current_checkpoint() == Checkpoint::Slicing);
-        CHECK(print.printing_plan() == plan);
-        CHECK(count_main_region_islands(print) > 0);
-        CHECK(print.plugin_cleanup_participants().size() == 1);
-
-        probe.fail_clear = false;
         CHECK(print.apply(model, changed) == Print::APPLY_STATUS_INVALIDATED);
+        REQUIRE(print.current_checkpoint() == Checkpoint::Slicing);
         CHECK(print.printing_plan() == nullptr);
         CHECK(count_main_region_islands(print) == 0);
         CHECK_FALSE(print.has_ordering_checkpoint());
-        CHECK(print.plugin_cleanup_participants().empty());
+        CHECK(&print.object(0).layer(0) == source_layer);
+        CHECK(source_layer->region(0).get_raw_slices() == raw_slices);
 
         Steps::StepPipeline::run_slice(Orchestrator::instance(), print);
         CHECK(count_main_region_islands(print) > 0);

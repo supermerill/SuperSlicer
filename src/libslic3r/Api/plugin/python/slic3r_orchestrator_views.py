@@ -16,13 +16,9 @@ description while the member's package directory is current during loading.
 register_selector_auto_choice() copies a setting key/value condition and
 preferred member. The application retains these strings after the call.
 
-execute() accepts per-call payloads, data whose interpretation belongs to
-the plugin, and keeps them alive until the C call returns. It calls setup once,
-prepares individual calls with setup_run, waits, then calls run. Preparations
-and runs within one execution may be parallel. Execute a PluginView only through
-the OrchestratorView that returned it. Executions are synchronous; concurrent
-or recursive executions of the same plugin instance are not supported. Start
-executions sequentially and use the parallelism within their callbacks.
+Use the typed service methods, such as read_gcode() or
+encode_gcode_thumbnail(), with the view that selected the provider. They
+borrow inputs through return and copy results that need to outlive the call.
 """
 
 from __future__ import annotations
@@ -36,8 +32,6 @@ from slic3r_api_generated import (
     ConstStrings,
     ORCHESTRATOR_RUNTIME_ID_INVALID,
     RAW_CO_NONE,
-    RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT,
-    RawPluginRunPayload,
     RawExclusiveGroupDef,
     RAW_CONTAINER_TYPE_PROJECT,
     RAW_OPTION_CATEGORY_SLICING,
@@ -54,7 +48,7 @@ from slic3r_config_def_views import (
 if TYPE_CHECKING:
     from slic3r_datatree_views import Print
     from slic3r_geometry_views import ExPolygon, ExPolygonCollection
-    from slic3r_run_context import PluginCall, PluginRunContextView
+    from slic3r_run_context import PluginCall
     from steps.bridge_detector import BridgeDetector
     from steps.gcode_reader import GCodeReaderEvent, GCodeReaderState
     from steps.gcode_thumbnail import GCodeThumbnailEncodedImage, GCodeThumbnailRendererView, GCodeThumbnailRequest
@@ -70,29 +64,6 @@ def _address(handle) -> int:
     if hasattr(handle, "address"):
         return int(handle.address)
     return int(handle)
-
-
-def _payload_address(payload) -> int:
-    """Resolve one opaque payload address without copying its native object."""
-    if payload is None:
-        return 0
-    if isinstance(payload, (int, ctypes.c_void_p)):
-        return _address(payload)
-    # ctypes.addressof(pointer) addresses the Python pointer container, not the
-    # native object it points to. Resolve typed pointers first so null remains
-    # null and non-null pointers expose their pointee address to the plugin.
-    if isinstance(payload, ctypes._Pointer):
-        return int(ctypes.cast(payload, ctypes.c_void_p).value or 0)
-    try:
-        return ctypes.addressof(payload)
-    except TypeError:
-        pass
-    try:
-        return int(ctypes.cast(payload, ctypes.c_void_p).value or 0)
-    except (TypeError, ValueError, ctypes.ArgumentError) as exc:
-        raise TypeError(
-            "payloads must be ctypes structures, arrays, pointers, addresses, or None"
-        ) from exc
 
 
 @abi_requires_headers("slic3r_orchestrator.h")
@@ -196,7 +167,7 @@ class OrchestratorView:
     def encode_gcode_thumbnail(
         self, provider: str | PluginView, request: GCodeThumbnailRequest, *, raw_image: bool = False,
         print: Print | None = None, renderer: GCodeThumbnailRendererView | None = None,
-        parent: PluginRunContextView | None = None,
+        parent: PluginCall | None = None,
     ) -> bytes | GCodeThumbnailEncodedImage | None:
         """Encode and copy one thumbnail, or return None when the provider skips it."""
         from steps.gcode_thumbnail import _encode_thumbnail
@@ -219,7 +190,7 @@ class OrchestratorView:
             )
 
     def register_step(self, namespaced_name: str, invalidates_step: int) -> int:
-        """Register a runtime service step and return its orchestrator-local id."""
+        """Register a metadata-only step and return its orchestrator-local id."""
         step = int(
             self.api.host.orchestrator_register_step(
                 self.c_handle(), namespaced_name.encode("utf-8"), int(invalidates_step)
@@ -320,8 +291,7 @@ class OrchestratorView:
         """Find an active plugin by exact id.
 
         An empty or unknown id, or a plugin outside the activation set
-        established by the host, produces a false ``PluginView``. ``execute()``
-        defensively validates the handle and its activation again.
+        established by the host, produces a false ``PluginView``.
         """
         if "\0" in plugin_id:
             raise ValueError("plugin id must not contain NUL")
@@ -345,55 +315,5 @@ class OrchestratorView:
             exclusive_group.encode("utf-8"),
         )
         return PluginView(self.api, self.address, handle)
-
-    def execute(self, plugin: PluginView, payloads=(), print=None) -> int:
-        """Execute a plugin with zero, one, or many opaque payload objects.
-
-        A scalar ctypes object, pointer, integer address, or None represents one
-        payload. Other iterables represent multiple payloads. The call blocks
-        until both parallel phases complete, so all supplied Python objects stay
-        alive for every native callback. The raw execution status is returned
-        unchanged, allowing callers to distinguish cancellation, inactivity,
-        invalid arguments, and plugin errors.
-        """
-        if not isinstance(plugin, PluginView):
-            raise TypeError("plugin must be a PluginView")
-        if plugin.api is not self.api or plugin.orchestrator_address != self.address:
-            raise ValueError("plugin belongs to a different orchestrator")
-        if print is not None and getattr(print, "api", self.api) is not self.api:
-            raise ValueError("print must use this API instance")
-
-        if payloads is None or isinstance(
-            payloads, (int, ctypes.c_void_p, ctypes.Structure, ctypes.Array)
-        ) or not isinstance(payloads, Iterable):
-            values = [payloads]
-        else:
-            values = list(payloads)
-        if len(values) > 0xFFFFFFFF:
-            return int(RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT)
-
-        raw_type = RawPluginRunPayload * len(values)
-        raw_payloads = raw_type(
-            *(RawPluginRunPayload(ctypes.c_void_p(_payload_address(value))) for value in values)
-        )
-        raw_pointer = None if not values else raw_payloads
-        return int(
-            self.api.host.orchestrator_execute_plugin(
-                self.c_handle(),
-                plugin.c_handle(),
-                ctypes.c_void_p(_address(print)),
-                raw_pointer,
-                len(values),
-            )
-        )
-
-    def execute_one(self, plugin: PluginView, payload, print=None) -> int:
-        """Execute exactly one payload, including a deliberate null payload."""
-        return self.execute(plugin, [payload], print)
-
-    def execute_empty(self, plugin: PluginView, print=None) -> int:
-        """Run only plugin setup with no per-run payload callbacks."""
-        return self.execute(plugin, (), print)
-
 
 __all__ = ["OrchestratorView", "PluginView"]

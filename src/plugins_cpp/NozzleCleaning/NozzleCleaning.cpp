@@ -1204,9 +1204,8 @@ const char *NozzleCleaning::print_ui_fragment() noexcept
            "end_group\n";
 }
 
-void NozzleCleaning::inilialize_impl(storage_handle *storage) const
+void NozzleCleaning::initialize_impl() const
 {
-    (void)storage;
     // All six options belong to the FFF printer preset and invalidate the plan
     // edit step because changing any value can change script placement/content.
     // The index order matches k_defined_config_keys and the switch below.

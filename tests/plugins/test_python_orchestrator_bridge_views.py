@@ -37,7 +37,6 @@ class OrchestratorBridgeHost:
     def __init__(self, generated):
         self.generated = generated
         self.active_plugins = {b"example.provider"}
-        self.executions = []
         self.bridge_input = None
         self.bridge_destroy_count = 0
         self.coverage_output = None
@@ -99,22 +98,6 @@ class OrchestratorBridgeHost:
 
     def orchestrator_plugin_step(self, plugin):
         return 10001 if address(plugin) == 101 else 0
-
-    def orchestrator_execute_plugin(
-        self, orchestrator, plugin, print_handle, payloads, run_count
-    ):
-        data = []
-        if payloads:
-            data = [address(payloads[idx].data) for idx in range(int(run_count))]
-        self.executions.append(
-            (
-                address(orchestrator),
-                address(plugin),
-                address(print_handle),
-                data,
-            )
-        )
-        return self.generated.RAW_PLUGIN_EXECUTION_SUCCESS
 
     def orchestrator_register_activation_group(self, _orchestrator, _name, _members):
         return 1
@@ -215,7 +198,8 @@ class PythonOrchestratorBridgeViewTests(unittest.TestCase):
         )
         return api, host
 
-    def test_plugin_lookup_selection_and_generic_execution(self):
+    def test_plugin_lookup_and_selection(self):
+        """Look up only active providers and select one from the configuration."""
         api, host = self.make_api()
         orchestrator = self.orchestrator_views.OrchestratorView(api)
 
@@ -233,34 +217,6 @@ class PythonOrchestratorBridgeViewTests(unittest.TestCase):
 
         config = self.datatree.Config(api, 30)
         self.assertTrue(orchestrator.select_plugin(config, step, "providers"))
-        first = ctypes.c_int32(12)
-        second = ctypes.c_int64(34)
-        print_view = self.datatree.Print(api, 40)
-        status = orchestrator.execute(plugin, [first, second], print_view)
-        self.assertEqual(status, self.generated.RAW_PLUGIN_EXECUTION_SUCCESS)
-        self.assertEqual(
-            host.executions[-1],
-            (10, 101, 40, [ctypes.addressof(first), ctypes.addressof(second)]),
-        )
-        orchestrator.execute_one(plugin, None)
-        self.assertEqual(host.executions[-1][3], [0])
-
-        pointed_payload = ctypes.c_int32(56)
-        orchestrator.execute_one(plugin, ctypes.pointer(pointed_payload))
-        self.assertEqual(host.executions[-1][3], [ctypes.addressof(pointed_payload)])
-
-        null_pointer = ctypes.POINTER(ctypes.c_int32)()
-        orchestrator.execute_one(plugin, null_pointer)
-        self.assertEqual(host.executions[-1][3], [0])
-
-        orchestrator.execute_empty(plugin)
-        self.assertEqual(host.executions[-1][3], [])
-
-        foreign = self.orchestrator_views.OrchestratorView(
-            types.SimpleNamespace(host=host, orchestrator=ctypes.c_void_p(11))
-        )
-        with self.assertRaises(ValueError):
-            foreign.execute(plugin)
 
     def test_register_exclusive_group_copies_descriptor_fields(self):
         """Check copied group fields, presence flags and registration result handling."""

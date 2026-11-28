@@ -30,7 +30,6 @@ private:
     slicing_step_t step_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
-    const char *progress_message_format_impl() const noexcept override;
     // Count every prepared layer before scheduling workers.
     std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall call, pipeline_slicing_payload &payload) const override;
     // Join workers after they place raw slices in their assigned object's regions.

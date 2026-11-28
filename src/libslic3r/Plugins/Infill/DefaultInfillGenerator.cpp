@@ -805,7 +805,7 @@ int32_t DefaultInfillGenerator::defined_config_keys(const char **keys) const noe
     return int32_t(sizeof(k_defined_config_keys) / sizeof(k_defined_config_keys[0]));
 }
 
-void DefaultInfillGenerator::inilialize_impl(storage_handle *) const
+void DefaultInfillGenerator::initialize_impl() const
 {
     create_infill_pattern_options(m_orchestrator);
     register_infill_pattern_rules(m_orchestrator);

@@ -13,7 +13,7 @@
    selector setting chooses this or the shrink-based alternative for the same job.
 
    PluginPipeline adapts the C++ object to application-callable functions. Its
-   inilialize_impl(), pipeline_setup() and pipeline_run() overrides install window layout,
+   initialize_impl(), pipeline_setup() and pipeline_run() overrides install window layout,
    prepare work and execute it in that order. priority_impl() orders execution
    relative to other jobs; exclusive_group_priority_impl() separately ranks
    alternatives. */
@@ -51,7 +51,7 @@ private:
     // Prefer the shrink-based alternative when both overhang algorithms are enabled.
     int32_t exclusive_group_priority_impl() const noexcept override { return 10; }
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    void inilialize_impl(storage_handle *storage) const override;
+    void initialize_impl() const override;
     // Reserve one progress unit per layer.
     std::unique_ptr<PluginCallProgress> pipeline_setup(PluginCall, pipeline_post_perimeter_payload &) const override;
     // Generate and publish wave perimeters for every object and layer.

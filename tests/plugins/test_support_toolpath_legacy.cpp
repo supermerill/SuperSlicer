@@ -957,7 +957,7 @@ TEST_CASE("Native support toolpath providers are active in role order", "[plugin
     for (size_t index = 0; index < 7; ++index) {
         CHECK(providers[index]->get_id() == ids[index]);
         CHECK(providers[index]->get_priority() == priorities[index]);
-        CHECK_FALSE(providers[index]->has_legacy_lifecycle());
+
         const raw_pipeline_interface *table = providers[index]->pipeline_interface();
         REQUIRE(table != nullptr);
         CHECK(table->setup != nullptr);

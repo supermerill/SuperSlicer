@@ -202,7 +202,7 @@ int32_t HoleSizeCompensation::defined_config_keys(const char **keys) const noexc
     return int32_t(std::size(k_defined_config_keys));
 }
 
-void HoleSizeCompensation::inilialize_impl(storage_handle *) const
+void HoleSizeCompensation::initialize_impl() const
 {
     define_region_option(m_orchestrator, k_delta_key, "XY compensation", "XY holes compensation",
         "The convex holes will be grown / shrunk in the XY plane by the configured value"

@@ -112,15 +112,14 @@ class AbiPackagingTests(unittest.TestCase):
             abi_requires_headers("")
 
     def test_native_registration_details_are_not_exposed(self):
+        """Keep descriptor internals out of generated Python bindings."""
         namespace = {}
         exec(self.generator.generate(), namespace)
         self.assertNotIn("PLUGIN_CLEAR", namespace)
         self.assertNotIn("PLUGIN_GET_PLUGIN_DATA", namespace)
         self.assertNotIn("RawPluginDescriptor", namespace)
-        self.assertIn("PLUGIN_RUN", namespace)
-        self.assertEqual(self.generator.parse_callbacks(
-            "typedef int32_t (*plugin_clear_fn)(void *plugin_ctx, "
-            "const print_handle *print, storage_handle *plugin_storage);"), [])
+        for symbol in ("PLUGIN_SETUP", "PLUGIN_SETUP_RUN", "PLUGIN_RUN", "PluginRunContext"):
+            self.assertNotIn(symbol, namespace)
         catalog = json.loads(self.generator.generate_abi_catalog())
         self.assertNotIn("PLUGIN_CLEAR", catalog["python_symbols"])
         self.assertNotIn("PLUGIN_GET_PLUGIN_DATA", catalog["python_symbols"])
@@ -136,14 +135,16 @@ class AbiPackagingTests(unittest.TestCase):
         catalog = json.loads(self.generator.generate_abi_catalog())
         for symbol in ("PLUGIN_ERROR_OK", "PLUGIN_ERROR_GENERAL"):
             self.assertEqual(catalog["python_symbols"][symbol], ["slic3r_plugin_types.h"])
-        self.assertEqual(catalog["headers"]["slic3r_plugin_types.h"]["version"], [6, 0])
+        self.assertEqual(catalog["headers"]["slic3r_plugin_types.h"]["version"], [7, 0])
+        self.assertNotIn("slic3r_plugin_run_context.h", catalog["headers"])
+        self.assertNotIn("SLIC3R_PLUGIN_API_PLUGIN_RUN_CONTEXT", namespace)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_STEP_SUPPORT_TOOLPATH"], 58)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_STEP_GCODE_EXPORT"], 59)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_FAN_POLICY"], 60)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_PRINTING_LAYER_TIME"], 61)
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_PLUGIN_CALL_CONTEXT"], 62)
         self.assertEqual(catalog["headers"]["slic3r_config_def.h"]["version"], [1, 7])
-        self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [5, 1])
+        self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [6, 0])
         self.assertEqual(catalog["headers"]["slic3r_def.h"]["version"], [1, 8])
         self.assertEqual(namespace["SLIC3R_PLUGIN_API_PIPELINE_INTERFACE"], 63)
         self.assertEqual(catalog["headers"]["slic3r_pipeline_interface.h"]["version"], [1, 0])
@@ -151,11 +152,15 @@ class AbiPackagingTests(unittest.TestCase):
         self.assertNotIn("RawPipelineInterface", catalog["python_symbols"])
         self.assertNotIn("RawPipelineInterface", namespace)
         self.assertEqual(namespace["PLUGIN_INITIALIZE"]._restype_, ctypes.c_int32)
+        self.assertEqual(namespace["PLUGIN_INITIALIZE"]._argtypes_, (ctypes.c_void_p,))
         self.assertEqual(self.generator.ctype_expr("raw_plugin_log_level", set(), {}), "ctypes.c_int")
         self.assertIn("RawExclusiveGroupDef", namespace)
         for name in ("orchestrator_is_plugin_registered", "orchestrator_send_log"):
             self.assertIn("slic3r_orchestrator.h", catalog["c_functions"][name])
-        for name in ("orchestrator_report_plugin_initialization_failure", "orchestrator_report_plugin_registration_warning"):
+        for name in ("orchestrator_report_plugin_initialization_failure", "orchestrator_report_plugin_registration_warning",
+                     "orchestrator_execute_plugin", "orchestrator_plugin_is_cancelled",
+                     "orchestrator_plugin_report_warning", "orchestrator_plugin_report_error",
+                     "orchestrator_plugin_report_progress"):
             self.assertNotIn(name, catalog["c_functions"])
 
     def test_plugin_call_context_contract(self):
@@ -344,7 +349,7 @@ class AbiPackagingTests(unittest.TestCase):
             output = Path(directory) / "abi.ini"
             output.write_text(self.generator.generate_abi_manifest(), encoding="utf-8")
             versions = manifest.read_ini_abi(output)
-            self.assertEqual(versions["slic3r_plugin_types.h"], (6, 0))
+            self.assertEqual(versions["slic3r_plugin_types.h"], (7, 0))
             self.assertNotIn("slic3r_pipeline_interface.h", versions)
             for header in self.generator.header_paths():
                 if re.search(r"^#define SLIC3R_PLUGIN_API_\w+_MAJOR\s+\d+", header.read_text(encoding="utf-8"), re.MULTILINE):
@@ -359,7 +364,7 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertIn("steps/slic3r_step_support_toolpath.h", catalog["python_symbols"]["RunCtxSupportToolpath"])
             self.assertIn("slic3r_extrusion_entity.h", catalog["c_functions"]["extrusion_is_loop"])
             self.assertIn("slic3r_geometry.h", catalog["python_symbols"]["CPoint"])
-            self.assertIn("slic3r_plugin_types.h", catalog["python_symbols"]["PLUGIN_SETUP"])
+            self.assertIn("slic3r_plugin_types.h", catalog["python_symbols"]["PLUGIN_INITIALIZE"])
             self.assertIn("slic3r_slicing_step.h", catalog["python_symbols"]["STEP_ORDERING"])
             seam_header = "steps/slic3r_step_seam_placer.h"
             self.assertEqual(catalog["headers"][seam_header]["version"], [4, 0])
@@ -367,7 +372,7 @@ class AbiPackagingTests(unittest.TestCase):
                 seam_header, catalog["python_symbols"]["RawSeamPlacerInterface"],
             )
             self.assertNotIn("RawSeamPlacerInstance", catalog["python_symbols"])
-            self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [5, 1])
+            self.assertEqual(catalog["headers"]["slic3r_orchestrator.h"]["version"], [6, 0])
             self.assertEqual(catalog["headers"]["slic3r_bridge_detector.h"]["version"], [2, 0])
             self.assertEqual(catalog["headers"]["steps/slic3r_step_bridge_detector.h"]["version"], [2, 0])
             self.assertEqual(catalog["python_symbols"]["BridgeDetectorCreateInput"], ["slic3r_bridge_detector.h"])
@@ -649,13 +654,10 @@ class AbiPackagingTests(unittest.TestCase):
             for name in ("SupportToolpathBatch", "SupportToolpathObject"):
                 self.assertIn("steps/slic3r_step_support_toolpath.h", bindings.symbols[name])
 
-            self.assertIn(
-                "slic3r_plugin_run_context.h",
-                bindings.symbols["PluginProgress"],
-            )
-            parallel_headers = bindings.symbols["parallel_for_storage_with_progress"]
-            self.assertIn("slic3r_utils.h", parallel_headers)
-            self.assertIn("slic3r_plugin_run_context.h", parallel_headers)
+            self.assertIn("slic3r_plugin_call_context.h",
+                          bindings.method_requirements("PluginCall", "serial_for"))
+            self.assertNotIn("PluginProgress", bindings.symbols)
+            self.assertNotIn("parallel_for_storage_with_progress", bindings.symbols)
 
             auxiliary_headers = bindings.symbols[
                 "build_auxiliary_layer_regions_from_subject"
@@ -802,6 +804,7 @@ class AbiPackagingTests(unittest.TestCase):
             }.issubset(requirements))
 
     def test_typed_context_methods_require_only_their_own_context(self):
+        """Require the typed header for storage, status and diagnostic operations."""
         runtime = ROOT / "src/libslic3r/Api/plugin/python"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -810,24 +813,15 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertIn("steps/slic3r_step_support_demand.h",
                           bindings.method_requirements("PluginCall", "support_demand_get_island_mutable"))
             for method in (
-                "plugin_storage",
+                "execution_storage",
                 "is_cancelled",
                 "report_warning",
                 "report_error",
                 "report_progress",
             ):
                 with self.subTest(method=method):
-                    self.assertEqual(
-                        bindings.method_requirements("PluginRunContextView", method),
-                        {"slic3r_plugin_run_context.h"},
-                    )
-                    if method != "plugin_storage":
-                        self.assertEqual(bindings.method_requirements("PluginCall", method),
-                                         {"slic3r_plugin_call_context.h"})
-                        self.assertEqual(bindings.methods[method],
-                                         {"slic3r_plugin_run_context.h", "slic3r_plugin_call_context.h"})
-                    else:
-                        self.assertEqual(bindings.methods[method], {"slic3r_plugin_run_context.h"})
+                    self.assertEqual(bindings.method_requirements("PluginCall", method),
+                                     {"slic3r_plugin_call_context.h"})
 
     def test_python_script_views_do_not_require_encoder_or_firmware_contracts(self):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"
@@ -1295,7 +1289,7 @@ class AbiPackagingTests(unittest.TestCase):
                         self.assertEqual(requirements["steps/slic3r_step_bridge_detector.h"], (2, 0))
                     else:
                         self.assertNotIn("steps/slic3r_step_bridge_detector.h", requirements)
-                        self.assertGreaterEqual(requirements["slic3r_orchestrator.h"], (5, 0))
+                        self.assertEqual(requirements["slic3r_orchestrator.h"], (6, 0))
 
     def test_firmware_and_reader_roles_generate_service_requirements(self):
         """Resolve each typed provider's step and data headers from its base class."""
@@ -1345,7 +1339,7 @@ class AbiPackagingTests(unittest.TestCase):
                         self.assertEqual(requirements["steps/slic3r_step_wipe_tower_wipe.h"], (3, 0))
                         self.assertNotIn("steps/slic3r_step_wipetower.h", requirements)
                     else:
-                        self.assertEqual(requirements["slic3r_orchestrator.h"], (5, 1))
+                        self.assertEqual(requirements["slic3r_orchestrator.h"], (6, 0))
                         self.assertEqual(requirements[f"slic3r_gcode_{role}.h"], (3, 0))
                         self.assertNotIn("steps/slic3r_step_gcode_firmware.h", requirements)
                         self.assertNotIn("steps/slic3r_step_gcode_thumbnail.h", requirements)

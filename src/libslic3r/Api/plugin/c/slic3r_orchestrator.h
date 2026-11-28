@@ -12,7 +12,6 @@
    instances; orchestrator_find_plugin() finds enabled ones for execution.
    Package-loading functions bracket resource registration and record load errors.
 
-   Use orchestrator_execute_plugin() for jobs with the generic lifecycle.
    Use the dedicated entry points below for typed G-code services.
    Step and property registration functions name processing stages and associated
    values; their function comments describe ownership and valid call times.
@@ -21,14 +20,14 @@
    orchestrator_send_log() uses the application's configured logger rather than
    a plugin library's private logger. It does not create a package error.
    orchestrator_set_error_message() instead stores an explanation and returns
-   a diagnostic id for initialization or cleanup callbacks to return on failure.
-   Warning, error and progress reporting during execution use plugin_host_context,
-   a borrowed reference describing the current application call. */
+   a diagnostic id for initialization to return on failure.
+   Warning, error and progress reporting during execution use the borrowed
+   plugin_call_context defined by slic3r_plugin_call_context.h. */
 #ifndef slic3r_orchestrator_h_
 #define slic3r_orchestrator_h_
 
-#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR 5u
-#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR 1u
+#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MAJOR 6u
+#define SLIC3R_PLUGIN_API_ORCHESTRATOR_MINOR 0u
 
 /*
 Property registration guide:
@@ -72,15 +71,6 @@ the plugin active and must only be passed back to the orchestrator that
 returned it.
 */
 typedef struct orchestrator_plugin_handle orchestrator_plugin_handle;
-
-/*
-One step-specific payload used by setup_run() and run(). The orchestrator does
-not inspect data; its concrete type is the private contract shared by the
-caller and the selected service plugin.
-*/
-typedef struct raw_plugin_run_payload {
-    void *data;
-} raw_plugin_run_payload;
 
 /* Result of one host-managed plugin execution. */
 typedef enum raw_plugin_execution_status {
@@ -190,7 +180,8 @@ SLIC3R_HOST_API void orchestrator_register_plugin_from_package(
 );
 
 /*
-Register a service step which is not part of the host's compiled pipeline.
+Register an extension step for provider metadata and selection. The host
+does not run providers on this step.
 
 namespaced_name is the stable identity shared by providers and consumers, for
 example "com.example.seam_placer". invalidates_step is the normal pipeline
@@ -255,9 +246,7 @@ orchestrator selects the process-wide orchestrator and is therefore valid.
 Returns NULL for an invalid plugin_id, an unknown id, or a plugin that is not
 part of the activation set established by the host.
 
-The returned handle is borrowed from the orchestrator. As a defensive measure,
-orchestrator_execute_plugin() validates the handle and its activation again
-before invoking the plugin.
+The returned handle is borrowed from the orchestrator.
 */
 SLIC3R_HOST_API const orchestrator_plugin_handle *orchestrator_find_plugin(
     orchestrator_handle *orchestrator,
@@ -292,36 +281,10 @@ SLIC3R_HOST_API slicing_step_t orchestrator_plugin_step(
     const orchestrator_plugin_handle *plugin
 );
 
-/*
-Execute one active plugin through the legacy lifecycle. The plugin must
-provide setup, setup_run and run, or this returns RAW_PLUGIN_EXECUTION_INVALID_ARGUMENT.
-Typed-only island generators are not dispatched here, even if their table
-includes the legacy callbacks. A null Print does not inherit a pipeline run.
-
-setup() runs once with data == NULL. The host then calls setup_run() once for
-each payload, waits for every setup_run() call, and calls run() once for each
-payload. Calls inside either per-payload phase may run in parallel. The same
-data pointer is supplied to both calls for an index, and object_idx/object_count
-identify that index and the total count.
-
-print and individual data pointers may be NULL. payloads may be NULL only when
-run_count is zero. Concurrent or recursive executions of the same plugin
-instance are not supported. Plugin code should be invoked from a sequential
-orchestration phase and use the parallelism supplied by this function.
-*/
-SLIC3R_HOST_API raw_plugin_execution_status orchestrator_execute_plugin(
-    orchestrator_handle *orchestrator,
-    const orchestrator_plugin_handle *plugin,
-    const print_handle *print,
-    const raw_plugin_run_payload *payloads,
-    uint32_t run_count
-);
-
 struct raw_gcode_thumbnail_renderer;
 struct raw_gcode_thumbnail_render_request;
 struct raw_gcode_thumbnail_encoded_image_result;
 struct run_ctx_gcode_reader;
-struct plugin_run_context;
 
 /* Borrow an active thumbnail provider; return 1 if it supports raw images, 0
    if it does not, or a negative raw_plugin_execution_status on error.
@@ -335,7 +298,7 @@ typedef void (*orchestrator_emit_gcode_thumbnail_fn)(
     void *context, const struct raw_gcode_thumbnail_encoded_image_result *result);
 
 /* Perform one synchronous text (raw_image == 0) or raw image encode. The
-   optional Print, renderer and export parent, and the required request and
+   optional Print, renderer and typed parent, and the required request and
    emitter, are borrowed through return. Destroy the encoder before publishing
    SUCCESS or SKIPPED. Emit an ERROR result with a borrowed diagnostic for
    provider failures when available. A cancelled call publishes no result.
@@ -343,7 +306,7 @@ typedef void (*orchestrator_emit_gcode_thumbnail_fn)(
 SLIC3R_HOST_API raw_plugin_execution_status orchestrator_encode_gcode_thumbnail(
     orchestrator_handle *orchestrator, const orchestrator_plugin_handle *plugin,
     const print_handle *print, const struct raw_gcode_thumbnail_renderer *renderer,
-    const struct plugin_run_context *parent, const struct raw_gcode_thumbnail_render_request *request,
+    const plugin_call_context *parent, const struct raw_gcode_thumbnail_render_request *request,
     int32_t raw_image, void *context, orchestrator_emit_gcode_thumbnail_fn emit);
 
 /* Read through the active provider using synchronous input/output callbacks
@@ -736,25 +699,9 @@ SLIC3R_HOST_API int32_t orchestrator_selected_plugin_used_config_keys(
 );
 
 /*
-Default host callbacks used to populate plugin_run_context.
-Plugins normally call these through the function pointers stored in the run
-context instead of calling them directly.
-
-report_warning copies the message into the host diagnostic queue. report_error
-marks the current plugin execution as failed; normal slicing also queues the
-message and requests cancellation, while a host action may capture it in
-call-local storage instead. The GUI drains queued messages as Plater
-notifications. NULL host context only logs an unattributed error.
-*/
-SLIC3R_HOST_API int orchestrator_plugin_is_cancelled(plugin_host_context *host_context);
-SLIC3R_HOST_API void orchestrator_plugin_report_warning(plugin_host_context *host_context, const char *message);
-SLIC3R_HOST_API void orchestrator_plugin_report_error(plugin_host_context *host_context, const char *message);
-SLIC3R_HOST_API void orchestrator_plugin_report_progress(plugin_host_context *host_context, double progress, const char *message);
-
-/*
 Register one UTF-8 diagnostic message for the lifetime of the running
-application and return its id. A plugin callback reports a failure by returning
-that id (plugin_initialize_fn or plugin_clear_fn); the host then
+application and return its id. A plugin initializer reports a failure by returning
+that id; the host then
 resolves the id, logs the text and queues it as a Plater notification.
 
 Returns PLUGIN_ERROR_GENERAL (1) when orchestrator is NULL, when message is NULL

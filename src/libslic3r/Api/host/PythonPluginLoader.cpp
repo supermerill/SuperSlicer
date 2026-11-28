@@ -190,10 +190,9 @@ void load_python_plugin_from_path(const boost::filesystem::path &plugin_path, Py
     const OrchestratorFunctions &functions, orchestrator_handle *orchestrator, const boost::filesystem::path &package_root);
 // Append the borrowed path to Python's search list while holding its interpreter lock; log full errors without retaining caller data.
 void append_python_path(const boost::filesystem::path &path);
-// Call an optional Python method; missing attributes succeed, and invalid or failing methods return false.
-// Copy exception text to the optional borrowed failure output instead of logging it; release temporary references without taking ownership.
-bool call_python_void(PyObject *object, const char *method_name, PyObject *args, const std::string &plugin_id,
-    const char *fallback_method_name = nullptr, std::string *failure = nullptr);
+// Call the borrowed provider's optional initialize() under the interpreter
+// lock. Copy the failure text and release the temporary references.
+bool call_python_initialize(PyObject *object, const std::string &plugin_id, std::string &failure);
 
 // Send borrowed UTF-8 text to application logging when available, otherwise stderr; message storage is not retained.
 // Package state is unchanged, and the C logging function contains logging failures.
@@ -250,23 +249,6 @@ int32_t group_priority_attribute(PyObject *object, const std::string &plugin_id)
 // Publish description dictionaries through the Python API's generated C structure after registering their object, with the interpreter lock held.
 // Inputs remain caller-owned; temporary references are released, and Python failures become C++ errors.
 void register_python_group_definitions(PyObject *api, PyObject *plugin, const char *id, slicing_step_t step);
-
-// Register one failure message through the host hook and return its id,
-// or PLUGIN_ERROR_GENERAL when no hook is available.
-int32_t store_python_error_message(OrchestratorSetErrorMessageFn set_error_message,
-                                   orchestrator_handle *orchestrator,
-                                   const char *message) noexcept
-{
-    if (set_error_message == nullptr || orchestrator == nullptr)
-        return PLUGIN_ERROR_GENERAL;
-    return set_error_message(orchestrator, message);
-}
-
-// Format the active Python exception and register it as a diagnostic id. Falls
-// back to the supplied generic text when the exception carries none.
-int32_t take_python_error_message(OrchestratorSetErrorMessageFn set_error_message,
-                                orchestrator_handle *orchestrator,
-                                const char *fallback) noexcept;
 
 // Publish a package-specific Python failure when loading an external script.
 void report_python_package_error(const OrchestratorFunctions &functions,
@@ -440,28 +422,6 @@ std::string take_python_error()
     Py_XDECREF(exception_type);
     PyErr_Clear();
     return result;
-}
-
-int32_t take_python_error_message(OrchestratorSetErrorMessageFn set_error_message,
-                                orchestrator_handle *orchestrator,
-                                const char *fallback) noexcept
-{
-    PyObject *exception_type = nullptr;
-    PyObject *exception_value = nullptr;
-    PyObject *exception_traceback = nullptr;
-    PyErr_Fetch(&exception_type, &exception_value, &exception_traceback);
-    PyErr_NormalizeException(&exception_type, &exception_value, &exception_traceback);
-    PyErr_Clear();
-    PyObject *text = exception_value == nullptr ? nullptr : PyObject_Str(exception_value);
-    const char *utf8 = text == nullptr ? nullptr : PyUnicode_AsUTF8(text);
-    const char *message = utf8 != nullptr && *utf8 != '\0' ? utf8 : fallback;
-    const int32_t id = store_python_error_message(set_error_message, orchestrator, message);
-    Py_XDECREF(text);
-    Py_XDECREF(exception_traceback);
-    Py_XDECREF(exception_value);
-    Py_XDECREF(exception_type);
-    PyErr_Clear();
-    return id;
 }
 
 void report_python_package_error(const OrchestratorFunctions &functions,
@@ -717,58 +677,29 @@ PyObject *pointer_to_python_uint(const void *ptr)
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ptr)));
 }
 
-bool call_python_void(PyObject *object, const char *method_name, PyObject *args, const std::string &plugin_id,
-                      const char *fallback_method_name, std::string *failure)
+bool call_python_initialize(PyObject *object, const std::string &plugin_id, std::string &failure)
 {
-    PyObject *method = PyObject_GetAttrString(object, method_name);
-    if (method == nullptr && fallback_method_name != nullptr) {
-        // PluginBase supplies protected bridge methods. The fallback preserves
-        // older duck-typed Python plugins that implemented only public hooks.
-        PyErr_Clear();
-        method = PyObject_GetAttrString(object, fallback_method_name);
-    }
+    PyObject *method = PyObject_GetAttrString(object, "initialize");
     if (method == nullptr) {
         PyErr_Clear();
         return true;
     }
 
     if (!PyCallable_Check(method)) {
-        if (failure != nullptr) *failure = std::string(method_name) + " attribute is not callable";
-        send_python_log(RAW_PLUGIN_LOG_WARNING, "Python plugin '" + plugin_id + "' attribute " + method_name + " is not callable.");
         Py_DECREF(method);
+        failure = "initialize attribute is not callable";
+        send_python_log(RAW_PLUGIN_LOG_WARNING, "Python plugin '" + plugin_id + "' initialize attribute is not callable.");
         return false;
     }
 
-    PyObject *result = PyObject_CallObject(method, args);
+    PyObject *result = PyObject_CallObject(method, nullptr);
+    Py_DECREF(method);
     if (result == nullptr) {
-        if (failure != nullptr) *failure = take_python_error();
-        else send_python_log(RAW_PLUGIN_LOG_ERROR, "Python plugin '" + plugin_id + "' failed in " + method_name + "(): " + take_python_error());
-        Py_DECREF(method);
+        failure = take_python_error();
         return false;
     }
 
     Py_DECREF(result);
-    Py_DECREF(method);
-    return true;
-}
-
-/*
-Report whether the Python plugin exposes a callable clear hook. A declared but
-non-callable attribute is a plugin error, so it throws instead of silently
-disabling per-Print cleanup.
-*/
-bool python_plugin_has_clear(PyObject *plugin, const std::string &plugin_id)
-{
-    PyObject *method = PyObject_GetAttrString(plugin, "clear");
-    if (method == nullptr) {
-        PyErr_Clear();
-        return false;
-    }
-
-    const bool callable = PyCallable_Check(method) != 0;
-    Py_DECREF(method);
-    if (!callable)
-        throw std::runtime_error("Python plugin '" + plugin_id + "' clear attribute is not callable.");
     return true;
 }
 
@@ -838,9 +769,7 @@ public:
                        ? api : nullptr)
         , m_service_api(service_base_matches(plugin, m_step) ? api : nullptr)
         , m_report_call_error(functions.report_call_error)
-        , m_has_clear(m_pipeline_api == nullptr && m_module_api == nullptr && m_infill_api == nullptr &&
-                      m_service_api == nullptr &&
-                      python_plugin_has_clear(plugin, m_id))
+
     {
         if (m_module_api != nullptr)
             set_module_hooks(plugin);
@@ -891,21 +820,14 @@ public:
         PyGILState_Release(gil_state);
     }
 
-    // Publish a stable instance table, omitting legacy hooks for providers with a typed table.
+    // Publish a stable table with interface lookup only for a typed provider.
     plugin_instance c_instance()
     {
         plugin_instance instance = {};
         instance.ctx = this;
         m_instance_vtable = vtable();
-        // A null callback must remain distinguishable from a Python method that participates in cleanup.
-        if (m_pipeline_api != nullptr || m_module_api != nullptr || m_infill_api != nullptr || m_service_api != nullptr) {
+        if (m_pipeline_api != nullptr || m_module_api != nullptr || m_infill_api != nullptr || m_service_api != nullptr)
             m_instance_vtable.get_interface = &PythonPlugin::get_interface_bridge;
-            m_instance_vtable.setup = nullptr;
-            m_instance_vtable.setup_run = nullptr;
-            m_instance_vtable.run = nullptr;
-        } else {
-            m_instance_vtable.clear = m_has_clear ? &PythonPlugin::clear_bridge : nullptr;
-        }
         instance.vt = &m_instance_vtable;
         return instance;
     }
@@ -1583,141 +1505,20 @@ private:
         return &static_cast<const PythonPlugin *>(plugin_ctx)->m_descriptor;
     }
 
-    // Initialize under Python's interpreter lock using borrowed storage. Return success or an error id without exceptions crossing C.
-    static int32_t initialize_bridge(void *plugin_ctx, storage_handle *storage)
+    // Call optional initialize() under the interpreter lock, with no arguments.
+    // Report Python exceptions as host diagnostics without unwinding through C.
+    static int32_t initialize_bridge(void *plugin_ctx) noexcept
     {
         PythonPlugin *plugin = static_cast<PythonPlugin *>(plugin_ctx);
-        PyGILState_STATE gil_state = PyGILState_Ensure();
-        PyObject *arg = nullptr;
-        PyObject *args = nullptr;
-        int32_t result = PLUGIN_ERROR_GENERAL;
+        PipelineGil gil;
         try {
-            arg = pointer_to_python_uint(storage);
-            args = arg != nullptr ? PyTuple_Pack(1, arg) : nullptr;
             std::string failure;
-            const bool initialized = args != nullptr &&
-                call_python_void(plugin->m_plugin, "initialize", args, plugin->m_id, nullptr, &failure);
-            if (args == nullptr) failure = take_python_error();
-            result = initialized ? PLUGIN_ERROR_OK :
-                plugin->m_set_error_message(plugin->m_orchestrator, failure.c_str());
-        } catch (...) { PyErr_Clear(); }
-        Py_XDECREF(args);
-        Py_XDECREF(arg);
-        PyGILState_Release(gil_state);
-        return result;
-    }
-
-    // Borrow plugin/context to call Python setup under its interpreter lock; release arguments and log complete Python failures.
-    static void setup_bridge(void *plugin_ctx, const plugin_run_context *run_ctx, uint32_t run_count)
-    {
-        PythonPlugin *plugin = static_cast<PythonPlugin *>(plugin_ctx);
-        PyGILState_STATE gil_state = PyGILState_Ensure();
-        PyObject *py_run_ctx = pointer_to_python_uint(run_ctx);
-        PyObject *py_run_count = PyLong_FromUnsignedLong(run_count);
-        PyObject *args = py_run_ctx != nullptr && py_run_count != nullptr ? PyTuple_Pack(2, py_run_ctx, py_run_count) : nullptr;
-        Py_XDECREF(py_run_ctx);
-        Py_XDECREF(py_run_count);
-        if (args != nullptr) {
-            // PluginBase owns the safety wrapper: it resets aggregate progress,
-            // consumes cooperative cancellation and reports Python failures.
-            call_python_void(plugin->m_plugin, "_slic3r_setup", args, plugin->m_id, "setup");
-            Py_DECREF(args);
-        } else {
-            send_python_log(RAW_PLUGIN_LOG_ERROR, "Python plugin '" + plugin->m_id + "' cannot prepare setup arguments: " + take_python_error());
-        }
-        PyGILState_Release(gil_state);
-    }
-
-    // Borrow plugin/context to call Python setup_run under its interpreter lock; release arguments and log complete Python failures.
-    static void setup_run_bridge(void *plugin_ctx, const plugin_run_context *run_ctx)
-    {
-        PythonPlugin *plugin = static_cast<PythonPlugin *>(plugin_ctx);
-        PyGILState_STATE gil_state = PyGILState_Ensure();
-        PyObject *arg = pointer_to_python_uint(run_ctx);
-        PyObject *args = arg != nullptr ? PyTuple_Pack(1, arg) : nullptr;
-        Py_XDECREF(arg);
-        if (args != nullptr) {
-            call_python_void(plugin->m_plugin, "_slic3r_setup_run", args, plugin->m_id, "setup_run");
-            Py_DECREF(args);
-        } else {
-            send_python_log(RAW_PLUGIN_LOG_ERROR, "Python plugin '" + plugin->m_id + "' cannot prepare setup_run arguments: " + take_python_error());
-        }
-        PyGILState_Release(gil_state);
-    }
-
-    // Borrow plugin/context to call Python run under its interpreter lock; release arguments and log complete Python failures.
-    static void run_bridge(void *plugin_ctx, const plugin_run_context *run_ctx)
-    {
-        PythonPlugin *plugin = static_cast<PythonPlugin *>(plugin_ctx);
-        PyGILState_STATE gil_state = PyGILState_Ensure();
-        PyObject *arg = pointer_to_python_uint(run_ctx);
-        PyObject *args = arg != nullptr ? PyTuple_Pack(1, arg) : nullptr;
-        Py_XDECREF(arg);
-        if (args != nullptr) {
-            call_python_void(plugin->m_plugin, "_slic3r_run", args, plugin->m_id, "run");
-            Py_DECREF(args);
-        } else {
-            send_python_log(RAW_PLUGIN_LOG_ERROR, "Python plugin '" + plugin->m_id + "' cannot prepare run arguments: " + take_python_error());
-        }
-        PyGILState_Release(gil_state);
-    }
-
-    static int32_t clear_bridge(void *plugin_ctx,
-                                const print_handle *print,
-                                storage_handle *plugin_storage) noexcept
-    {
-        PythonPlugin *plugin = static_cast<PythonPlugin *>(plugin_ctx);
-        try {
-            // Destruction runs in reverse declaration order: release Python references before releasing the GIL.
-            struct GilGuard {
-                PyGILState_STATE state = PyGILState_Ensure();
-                ~GilGuard() { PyGILState_Release(state); }
-            } gil;
-            const std::unique_ptr<PyObject, decltype(&Py_DecRef)> py_print(
-                pointer_to_python_uint(print), &Py_DecRef);
-            const std::unique_ptr<PyObject, decltype(&Py_DecRef)> py_storage(
-                pointer_to_python_uint(plugin_storage), &Py_DecRef);
-            const std::unique_ptr<PyObject, decltype(&Py_DecRef)> args(
-                py_print && py_storage ? PyTuple_Pack(2, py_print.get(), py_storage.get()) : nullptr,
-                &Py_DecRef);
-            if (args == nullptr)
-                return take_python_error_message(plugin->m_set_error_message, plugin->m_orchestrator,
-                                               "Python plugin clear argument allocation failed");
-            const std::unique_ptr<PyObject, decltype(&Py_DecRef)> method(
-                PyObject_GetAttrString(plugin->m_plugin, "clear"), &Py_DecRef);
-            if (method == nullptr)
-                return take_python_error_message(plugin->m_set_error_message, plugin->m_orchestrator,
-                                               "Python plugin clear method lookup failed");
-            if (!PyCallable_Check(method.get()))
-                return store_python_error_message(plugin->m_set_error_message, plugin->m_orchestrator,
-                                                  "Python plugin clear attribute is not callable");
-            const std::unique_ptr<PyObject, decltype(&Py_DecRef)> result(
-                PyObject_CallObject(method.get(), args.get()), &Py_DecRef);
-            if (result == nullptr)
-                return take_python_error_message(plugin->m_set_error_message, plugin->m_orchestrator,
-                                               "Python plugin failed in clear()");
-
-            // clear() returns PLUGIN_ERROR_OK, a registered diagnostic id, or
-            // None for success. Anything else is a plugin-side contract error
-            // the host must see as a failure.
-            if (result.get() == Py_None)
+            if (call_python_initialize(plugin->m_plugin, plugin->m_id, failure))
                 return PLUGIN_ERROR_OK;
-            if (!PyLong_Check(result.get()) || PyBool_Check(result.get()))
-                return store_python_error_message(plugin->m_set_error_message, plugin->m_orchestrator,
-                                                  "Python plugin clear() must return an int32 status or None");
-            const long long status = PyLong_AsLongLong(result.get());
-            if (PyErr_Occurred() || status < 0 || status > (std::numeric_limits<int32_t>::max)()) {
-                PyErr_Clear();
-                return store_python_error_message(plugin->m_set_error_message, plugin->m_orchestrator,
-                                                  "Python plugin clear() status is outside the int32 range");
-            }
-            return static_cast<int32_t>(status);
-        } catch (const std::exception &error) {
-            return store_python_error_message(plugin->m_set_error_message, plugin->m_orchestrator,
-                                              error.what());
+            return plugin->m_set_error_message(plugin->m_orchestrator, failure.c_str());
         } catch (...) {
-            return store_python_error_message(plugin->m_set_error_message, plugin->m_orchestrator,
-                                              "Unknown C++ exception in Python plugin clear");
+            PyErr_Clear();
+            return PLUGIN_ERROR_GENERAL;
         }
     }
 
@@ -1729,10 +1530,6 @@ private:
             {SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR, SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR},
             &PythonPlugin::get_plugin_data_bridge,
             &PythonPlugin::initialize_bridge,
-            nullptr,
-            &PythonPlugin::setup_bridge,
-            &PythonPlugin::setup_run_bridge,
-            &PythonPlugin::run_bridge,
             nullptr
         };
         return vt;
@@ -1757,8 +1554,7 @@ private:
     PyObject *m_infill_api = nullptr;
     PyObject *m_service_api = nullptr;
     decltype(&plugin_call_report_error) m_report_call_error = nullptr;
-    bool m_has_clear = false;
-    // Host hook and Orchestrator owning the messages returned by clear().
+    // Host registry for diagnostics returned by initialize().
     OrchestratorSetErrorMessageFn m_set_error_message = nullptr;
     orchestrator_handle *m_orchestrator = nullptr;
     plugin_vtable m_instance_vtable = {};

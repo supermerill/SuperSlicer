@@ -62,13 +62,7 @@ private:
     // Expose the lookup before host initialization.
     plugin_get_interface_fn get_interface_impl() const noexcept final { return &get_pipeline; }
 
-    // Do not publish any legacy execution or cleanup callbacks.
-    bool legacy_lifecycle_enabled_impl() const noexcept final { return false; }
-
-    // Satisfy the base class; no legacy callback exposes this method.
-    void run_impl(const plugin_run_context *) const final {}
-
-    // Borrow this instance's table for an exact interface id match, otherwise return null.
+    // Borrow this instance's table only for an exact interface id match.
     static const raw_interface_header *get_pipeline(void *ctx, const char *id) noexcept
     {
         return id != nullptr && std::strcmp(id, SLIC3R_PIPELINE_INTERFACE_ID) == 0

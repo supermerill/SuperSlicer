@@ -31,15 +31,14 @@ enum class ServiceFailurePolicy { Local, Shared };
 class PluginExecution
 {
 public:
-    // Bind diagnostics and cancellation to the supplied Print and run context, optionally sharing the first-error flag.
+    // Bind diagnostics and cancellation to the supplied Print and run, which records the first stop cause.
     PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print &print, slicing_step_t step,
-                    Orchestrator::RunContext &run_context, std::atomic_bool *first_error = nullptr);
+                    Orchestrator::RunContext &run_context);
     // Bind a service to an explicit run and optional Print. A borrowed parent,
     // when supplied, must belong to the same run and outlive the child.
-    // A legacy parent is borrowed only to poll its cancellation callback.
     PluginExecution(Orchestrator &orchestrator, Plugin &plugin, Print *print, slicing_step_t step,
                     Orchestrator::RunContext &run_context, ServiceFailurePolicy failure_policy,
-                    const PluginExecution *parent = nullptr, const plugin_run_context *legacy_parent = nullptr,
+                    const PluginExecution *parent = nullptr,
                     std::string *reported_error = nullptr);
 
     // Borrow a stable C handle for this execution, valid until it is destroyed.
@@ -48,15 +47,15 @@ public:
     static const PluginExecution *from_handle(const plugin_call_context *call) noexcept;
     // Check that this execution belongs to the expected host and Print.
     bool belongs_to(const Orchestrator &host, const Print *print) const noexcept
-    { return m_context.orchestrator == &host && print_or_null() == print; }
+    { return &m_host == &host && print_or_null() == print; }
     // Borrow the run shared by the caller and its service bindings.
     Orchestrator::RunContext &run_context() const noexcept { return m_run_context; }
     // Borrow the Print for a pipeline execution that controls data-tree edits.
     const Print &print() const noexcept { assert(print_or_null() != nullptr); return *print_or_null(); }
     // Borrow the Print if the caller supplied one.
-    const Print *print_or_null() const noexcept { return m_context.print; }
+    const Print *print_or_null() const noexcept { return m_print; }
     // Return the step for which this call was created.
-    slicing_step_t step() const noexcept { return m_context.step; }
+    slicing_step_t step() const noexcept { return m_step; }
     // Whether the pipeline runner is inside its run callback.
     bool pipeline_running() const noexcept { return m_pipeline_running; }
     // Set the run phase at the callback boundary, with no workers active.
@@ -79,25 +78,28 @@ public:
     // Serialize progress publication and retain the highest fraction reported so far.
     void report_progress(double fraction, const char *message) const;
     // Report progress within a sequential service phase, which can restart at zero.
-    void report_service_phase_progress(double fraction, const char *message) const
-    { orchestrator_plugin_report_progress(&m_context, fraction, message); }
+    void report_service_phase_progress(double fraction, const char *message) const;
     // Borrow the storage owned by this execution; it and its allocations live until the execution is destroyed.
     storage_handle *execution_storage() const noexcept;
 
 private:
     const plugin_call_context m_handle{this};
+    Orchestrator &m_host;
+    Plugin &m_plugin;
+    Print *const m_print;
+    const slicing_step_t m_step;
     Orchestrator::RunContext &m_run_context;
-    const PluginExecution *m_parent = nullptr;
-    const plugin_run_context *m_legacy_parent = nullptr;
+    const PluginExecution *const m_parent;
+    const ServiceFailurePolicy m_failure_policy;
+    std::string *const m_reported_error;
     mutable std::atomic_bool m_failed {false};
     // Borrowed host state passed to the orchestrator callbacks; execution_error points at m_failed.
     // Set once a shared service failure must not be reported again by this binding.
     mutable std::atomic_bool m_service_failed {false};
-    // True for a scoped service binding; false for pipeline and legacy executions.
+    // True for a scoped service binding; false for pipeline executions.
     bool m_service_call = true;
     // True only while the pipeline runner is inside its run callback.
     bool m_pipeline_running = false;
-    mutable plugin_host_context m_context;
     mutable PluginStorage m_storage;
     mutable std::mutex m_progress_mutex;
     // Highest published fraction, or -1 before the first publication.
@@ -114,9 +116,9 @@ public:
     // Bind an already selected provider and count one use, regardless of the number of operations.
     ServiceBinding(Orchestrator &host, Plugin &provider, Print *print,
                    Orchestrator::RunContext &run, ServiceFailurePolicy policy,
-                   const PluginExecution *parent = nullptr, const plugin_run_context *legacy_parent = nullptr)
+                   const PluginExecution *parent = nullptr)
         : m_table((provider.*Accessor)()),
-          m_execution(host, provider, print, provider.get_step(), run, policy, parent, legacy_parent)
+          m_execution(host, provider, print, provider.get_step(), run, policy, parent)
     {
         assert(m_table != nullptr);
         provider.note_pipeline_run();

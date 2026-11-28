@@ -9,7 +9,6 @@
 #define SLIC3R_PLUGIN_API_STEP_COMMON_MINOR 0u
 
 #include "../slic3r_data_tree.h"
-#include "../slic3r_plugin_run_context.h"
 
 #ifdef __cplusplus
 extern "C" {

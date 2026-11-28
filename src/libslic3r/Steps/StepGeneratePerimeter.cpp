@@ -7,7 +7,6 @@
 #include "libslic3r/ExtrusionSourcePublication.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <deque>
@@ -340,7 +339,7 @@ void defer_current_perimeter_exception(PerimeterRunContext &run) noexcept;
 // Create one execution for each selected module; borrow its cached table and the Print run.
 // Allocation failures propagate before running any generator or module.
 std::vector<PerimeterModuleExecution> create_perimeter_generation_modules(
-    Orchestrator &host, Print &print, Orchestrator::RunContext &run, std::atomic_bool &first_error);
+    Orchestrator &host, Print &print, Orchestrator::RunContext &run);
 // Open module states in priority order and stop opening states after a failure or cancellation.
 void call_module_start(std::vector<PerimeterModuleRun> &modules,
                        perimeter_generation_context &context, PerimeterRunContext &run) noexcept;
@@ -356,7 +355,7 @@ void call_module_end_noexcept(std::vector<PerimeterModuleRun> &modules,
 // Dispatch the ordered, borrowed island batch, retaining its contexts until all tasks join.
 void run_pipeline_perimeters(Orchestrator &host, Print &print, Plugin &plugin,
                              const raw_pipeline_interface &table, size_t count,
-                             const std::vector<PerimeterModuleExecution> &modules, std::atomic_bool &first_error);
+                             const std::vector<PerimeterModuleExecution> &modules);
 // Run a borrowed generator body only during pipeline run, then publish fill areas on success.
 // Refuse other phases without touching the island; report failures on the generator's
 // execution and return zero without crossing the C ABI.
@@ -979,7 +978,7 @@ void call_module_end_noexcept(std::vector<PerimeterModuleRun> &modules,
 
 std::vector<PerimeterModuleExecution>
 create_perimeter_generation_modules(Orchestrator &host, Print &print,
-                                    Orchestrator::RunContext &run, std::atomic_bool &first_error)
+                                    Orchestrator::RunContext &run)
 {
     std::vector<PerimeterModuleExecution> modules;
     const std::vector<Plugin *> plugins =
@@ -990,7 +989,7 @@ create_perimeter_generation_modules(Orchestrator &host, Print &print,
         if (table == nullptr)
             throw std::logic_error("Selected perimeter module '" + plugin->get_id() + "' has no validated interface.");
         modules.push_back({table, std::make_unique<PluginExecution>(
-            host, *plugin, print, PERIMETER_GENERATION_MODULE, run, &first_error)});
+            host, *plugin, print, PERIMETER_GENERATION_MODULE, run)});
     }
     return modules;
 }
@@ -1241,7 +1240,7 @@ size_t count_layer_islands(const Print &print)
 
 void run_pipeline_perimeters(Orchestrator &host, Print &print, Plugin &plugin,
                              const raw_pipeline_interface &table, size_t count,
-                             const std::vector<PerimeterModuleExecution> &modules, std::atomic_bool &first_error)
+                             const std::vector<PerimeterModuleExecution> &modules)
 {
     if (count > (std::numeric_limits<uint32_t>::max)())
         throw std::overflow_error("STEP_PERIMETER island count exceeds the pipeline payload limit.");
@@ -1265,7 +1264,7 @@ void run_pipeline_perimeters(Orchestrator &host, Print &print, Plugin &plugin,
             }
     pipeline_perimeter_payload payload{uint32_t(records.size()), records.data()};
     try {
-        Detail::run_pipeline_plugin(host, print, STEP_PERIMETER, plugin, table, &payload, {}, &first_error,
+        Detail::run_pipeline_plugin(host, print, STEP_PERIMETER, plugin, table, &payload, {},
             [&](const PluginExecution &execution) {
                 for (size_t i = 0; i < records.size(); ++i) {
                     contexts[i].record = &records[i];
@@ -1378,14 +1377,13 @@ void run_step(Orchestrator &orchestrator, Print &print)
     Orchestrator::RunContext *run = orchestrator.find_run_context(&print);
     if (run == nullptr)
         throw std::logic_error("STEP_PERIMETER requires a Print run context.");
-    std::atomic_bool first_error { false };
     const std::vector<PerimeterModuleExecution> modules =
-        create_perimeter_generation_modules(orchestrator, print, *run, first_error);
+        create_perimeter_generation_modules(orchestrator, print, *run);
     const size_t run_count = count_layer_islands(print);
     const raw_pipeline_interface *table = plugin->pipeline_interface();
     if (table == nullptr)
         throw std::logic_error("STEP_PERIMETER requires an admitted pipeline provider.");
-    run_pipeline_perimeters(orchestrator, print, *plugin, *table, run_count, modules, first_error);
+    run_pipeline_perimeters(orchestrator, print, *plugin, *table, run_count, modules);
 }
 
 } // namespace Slic3r::Steps::StepGeneratePerimeter
