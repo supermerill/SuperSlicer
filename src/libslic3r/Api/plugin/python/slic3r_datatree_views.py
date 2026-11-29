@@ -50,6 +50,9 @@ processing for travel boundaries, not extrusion paths. The collection may be
 empty. See layer_island_get_perimeter_slices in slic3r_data_tree.h for publication,
 lifetime and thread rules.
 
+Use build_auxiliary_layer_regions_from_subject() to create a layer from a 2D
+area and assign its regions. Use the returned layer only when creation succeeds.
+
 Property guide: [Using Plugin Properties](/doc/plugins/properties.md)
 
 Extrusion guide: [Using Unified Extrusion Entities](/doc/plugins/extrusions.md)
@@ -2553,9 +2556,10 @@ def build_auxiliary_layer_regions_from_subject(
     Intermediate polygons are allocated in ``storage_address`` and released by
     their ``Stored*`` wrappers before return. The successful ``Layer`` result is
     a borrowed view owned by ``obj`` and must never be freed by the plugin. A
-    false result means no layer was created. If an exception occurs after host
-    creation, there is no rollback: the object may retain a partially populated
-    auxiliary layer, so callers should validate inputs before invoking it.
+    false result means no layer was created. If region assignment raises, the
+    helper removes the newly created layer before re-raising the original
+    exception. If removal raises an ``Exception``, the original exception
+    still propagates.
     """
     storage = _require_handle(storage_address, "storage")
     if obj.print_region_count() == 0 or int(height) <= 0 or int(print_z) <= 0:
@@ -2568,9 +2572,17 @@ def build_auxiliary_layer_regions_from_subject(
         return AuxiliaryLayerBuildResult(None, False)
 
     layer = MutableLayer(obj.api, layer_handle)
-    _auxiliary_assign_regions_from_masks(
-        storage, print_view, obj, layer, subject, int(slice_z)
-    )
+    try:
+        _auxiliary_assign_regions_from_masks(
+            storage, print_view, obj, layer, subject, int(slice_z)
+        )
+    except BaseException:
+        try:
+            obj.remove_auxiliary_layer(layer)
+        except Exception:
+            # Keep the assignment error if host cleanup raises an Exception.
+            pass
+        raise
     return AuxiliaryLayerBuildResult(layer, True)
 
 

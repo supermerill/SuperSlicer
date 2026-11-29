@@ -7,6 +7,8 @@ Print or slicing job is created; the fixture owns the fake handles and restores
 the API binding after use.
 Hull-bound checks verify value copying and a visible failure when the host cannot
 provide geometry, without substituting empty bounds for an ordering coordinate.
+Auxiliary-layer rollback tests verify that a failed assignment requests removal
+of the new layer. Cleanup errors must not hide the original error.
 
 Representative direct calls (branches are not a timeline):
 
@@ -27,6 +29,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -225,6 +228,35 @@ class PythonDataTreeViewTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             island.get_or_create_full_region_island(1.5)
         self.assertEqual(len(host.region_island_calls), call_count)
+
+    def test_auxiliary_layer_rolls_back_when_region_assignment_raises(self):
+        """Verify cleanup is called with the new layer and the exact assignment exception is re-raised."""
+        api = self.make_api()
+        api.host.object_count_region = Mock(return_value=1)
+        api.host.object_add_auxiliary_layer = Mock(return_value=40)
+        obj = self.views.Object(api, 30)
+        print_view = self.views.Print(api, 20)
+        subject = self.views.ExPolygonCollection(api, 50)
+
+        for cleanup_error in (None, RuntimeError("cleanup failed")):
+            with self.subTest(cleanup_error=cleanup_error):
+                failure = KeyboardInterrupt("assignment interrupted")
+                api.host.object_add_auxiliary_layer.reset_mock()
+                with patch.object(
+                    self.views, "_auxiliary_assign_regions_from_masks", side_effect=failure
+                ) as assign, patch.object(
+                    obj, "remove_auxiliary_layer", side_effect=cleanup_error
+                ) as remove:
+                    with self.assertRaises(KeyboardInterrupt) as raised:
+                        self.views.build_auxiliary_layer_regions_from_subject(
+                            10, print_view, obj, subject, 100, 200, 150
+                        )
+                self.assertIs(raised.exception, failure)
+                api.host.object_add_auxiliary_layer.assert_called_once()
+                assign.assert_called_once()
+                layer = assign.call_args.args[3]
+                self.assertEqual(layer.address, 40)
+                remove.assert_called_once_with(layer)
 
     def test_auxiliary_fill_surface_binding_moves_clears_and_reports_rejection(self):
         """Forward temporary surfaces or None to the auxiliary mutator and preserve its success result."""

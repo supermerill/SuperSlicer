@@ -4,7 +4,8 @@ against the owning Print. Box models distinguish the default, part-override,
 modifier and ignored negative-volume cases at the chosen Z. Tests build auxiliary
 regions and compare their assignments and areas, then check surface transfer and
 native slice/island reconstruction. These checks cover publication as well as
-the geometry that remains owned by the Print.
+the geometry that remains owned by the Print. The mesh-mask error test checks
+that an incomplete auxiliary layer is removed while existing layers remain.
 
 A supported roof is fully processed to obtain object and support islands. Its
 C getter must borrow exactly the native perimeter-slice collection, and the C++
@@ -16,6 +17,7 @@ Test scenes
 |-- box models: check default/override/modifier assignment and that negative volumes
 |   do not further clip the supplied subject
 |-- generic and print-level auxiliary layers: check ownership and region helpers
+|-- mesh-mask error: check exception propagation and removal of only the new layer
 |-- surface publication: check transfer, clearing and rejection on object layers
 |-- layer-height ranges: check every configured range
 |-- native island writes: compare slices, islands, infill areas and bounding boxes
@@ -411,6 +413,32 @@ TEST_CASE("Auxiliary layer helper splits subject into default, part and modifier
     }
     CHECK(has_part_region);
     CHECK(has_modifier_region);
+}
+
+// Trigger a mesh slicing error after creating the new layer. Verify only the new layer is removed.
+TEST_CASE("Auxiliary layer helper removes the new layer when region assignment throws",
+          "[plugins][auxiliary-layer][regions]")
+{
+    Model model = make_auxiliary_region_model(true, false, false);
+    Print print;
+    init_print_from_model(model, print);
+
+    PrintObject &object = print.object(0);
+    const slic3r_api::Object view = object_view(object);
+    const slic3r_api::Layer existing = view.add_auxiliary_layer(scale_i(1.), scale_i(1.), scale_i(0.5));
+    REQUIRE(existing.valid());
+    const size_t layer_count = object.auxiliary_layers().size();
+
+    // Only the mesh slicer reads the closing radius; the host still creates the auxiliary layer.
+    const_cast<PrintObjectConfig &>(object.config()).slice_closing_radius.value = -1.;
+    PluginStorage storage;
+    const ExPolygons subject{rectangle_expolygon(-2., -2., 2., 2.)};
+    CHECK_THROWS_WITH(slic3r_api::build_auxiliary_layer_regions_from_subject(
+                          reinterpret_cast<storage_handle *>(&storage), print_view(print), view,
+                          expolygons_view(subject), scale_i(1.), scale_i(2.), scale_i(1.5)),
+                      "The TriangleMesh slicing arguments are invalid.");
+    REQUIRE(object.auxiliary_layers().size() == layer_count);
+    CHECK(object_get_auxiliary_layer(view.handle(), 0) == existing.handle());
 }
 
 TEST_CASE("Auxiliary layer helper ignores negative volumes by default",

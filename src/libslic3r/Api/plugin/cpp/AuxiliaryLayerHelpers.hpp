@@ -24,10 +24,15 @@ volumes are sliced locally at the requested Z only to decide where alternate
 settings apply. Negative volumes are ignored because the subject is already the
 geometry the plugin wants to print.
 
-After the build helper returns, the Layer has raw LayerRegion slices, cached
-Layer slices and LayerSliceIsland membership ready for later
-perimeter/surface/infill code. What the layer represents and where a plugin
-stores its extrusion output remain feature-specific decisions outside this API.
+On success, the returned Layer has raw LayerRegion slices, cached
+Layer slices, and LayerSliceIsland membership ready for perimeter, surface,
+and infill stages. This API does not define what the layer represents or
+where a plugin stores its extrusion output.
+
+    AuxiliaryLayerBuildResult built = build_auxiliary_layer_regions_from_subject(
+        storage, print, object, subject, height, print_z, slice_z);
+    if (built.created)
+        publish_paths(built.layer); // Supplied by the caller.
 */
 
 struct AuxiliaryLayerBuildResult
@@ -36,6 +41,9 @@ struct AuxiliaryLayerBuildResult
     bool created = false;
 };
 
+// Create a layer owned by object and return a borrowed view of it.
+// Returns created == false with a null view if inputs are invalid or layer creation fails.
+// If region assignment throws, remove the new layer from object and propagate the exception.
 AuxiliaryLayerBuildResult build_auxiliary_layer_regions_from_subject(storage_handle *storage,
                                                                      const Print &print,
                                                                      const Object &object,
