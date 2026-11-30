@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <typeinfo>
@@ -70,6 +71,8 @@ Native-reader probes preserve warmed child-pointer views and stable identities
 through ordering, and compare extents using inherited widths across siblings.
 SEMM probes distinguish repeated visits from distinct tools, including empty
 visits introduced for height-marker events.
+Tool ordering probes keep empty groups and unknown visits in the input and
+compare every visit after ordering and color placement.
 Common-builder probes select source islands and half-open Z intervals, then check
 the cloned roots and source context for the selected object instance.
 Island-stack probes construct ordered source islands directly to exercise bridge
@@ -86,6 +89,8 @@ slices in the same stack when the clearance lead is shorter than one layer.
     Mixed plan editor test -> run STEP_EXTRUSION_EDIT with two editors
         PipelineEventEditor::pipeline_run() -> append a plan-wide event
         plan_event_editor_run() -> check that event and append its own
+    Tool ordering tests -> build groups and compare all assigned tools
+        default_plugin_plan_extruder_order() -> run the tool orderer and optional color consumer
     Island-stack tests -> build synthetic layers and clearance graphs
         add_stack_test_extrusion() -> give selected islands printable tool buckets
         IslandStacks::separate_islands() -> inspect borrowed stack membership
@@ -107,6 +112,17 @@ using slic3r_api::PluginPropertyKey;
 const plugin_vtable *plan_event_editor_vtable();
 // Ignore borrowed initialization arguments and return success without state changes or failure.
 int32_t plan_event_editor_initialize(void *);
+
+using PlanExtruderOrder = std::vector<std::vector<std::vector<extruder_index_t>>>;
+// Return the ordered visits for one group of test layers.
+std::vector<std::vector<extruder_index_t>> default_plugin_extruder_order(
+    const std::vector<std::vector<extruder_index_t>> &layers);
+// Order a test plan, optionally with a color change specified by Z in mm and a one-based tool.
+PlanExtruderOrder default_plugin_plan_extruder_order(const PlanExtruderOrder &groups,
+    std::optional<std::pair<double, int>> color_change = std::nullopt, bool run_color_consumer = false);
+// Run the named ordering plugin on the Print's mutable plan.
+// The test fails if the provider is missing, and a runner stop propagates.
+void run_default_tool_group_ordering_plugin(Print &print, const char *plugin_id = "ordering.tool_groups.default");
 
 static_assert(sizeof(extruder_index_t) == sizeof(int16_t));
 static_assert(std::is_signed<extruder_index_t>::value);
@@ -506,16 +522,59 @@ void append_test_layer(slic3r_api::PrintingGroup group,
         layer.append_tool_group(extruder_id);
 }
 
-// Order the supplied Print's existing tool visits. The test fails if the
-// provider is missing, and a runner stop propagates.
-void run_default_tool_group_ordering_plugin(Print &print);
+std::vector<std::vector<extruder_index_t>> default_plugin_extruder_order(
+    const std::vector<std::vector<extruder_index_t>> &layers)
+{
+    return default_plugin_plan_extruder_order({layers}).front();
+}
 
-void run_default_tool_group_ordering_plugin(Print &print)
+PlanExtruderOrder default_plugin_plan_extruder_order(const PlanExtruderOrder &groups,
+    std::optional<std::pair<double, int>> color_change, bool run_color_consumer)
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+
+    Print print;
+    Model model;
+    if (color_change) {
+        DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+        config.set_deserialize_strict("nozzle_diameter", "0.4,0.4");
+        print.apply(model, config);
+        CustomGCode::Info events;
+        events.mode = CustomGCode::MultiAsSingle;
+        const auto [z, tool] = *color_change;
+        events.gcodes.push_back({scale_to_layer_coord(z), CustomGCode::ColorChange, tool, "#FF0000", ""});
+        DynamicConfig record = CustomGCode::make_print_record(events);
+        print.records().get_or_add(CustomGCode::PrintRecordChannel).swap(record);
+    }
+    PrintingPlan &native_plan = print.mutable_printing_plan();
+    slic3r_api::PrintingPlan plan_view(reinterpret_cast<printing_plan_handle *>(&native_plan));
+    unsigned int height_index = 1;
+    for (const std::vector<std::vector<extruder_index_t>> &layers : groups) {
+        const slic3r_api::PrintingGroup group = plan_view.append_group();
+        for (const std::vector<extruder_index_t> &layer : layers)
+            append_test_layer(group, layer, scale_to_layer_coord(0.2 * height_index++));
+    }
+
+    run_default_tool_group_ordering_plugin(print);
+    if (run_color_consumer)
+        run_default_tool_group_ordering_plugin(print, "ordering.custom_gcode_event_tools");
+
+    REQUIRE(native_plan.groups.size() == groups.size());
+    PlanExtruderOrder out;
+    for (const PrintingGroup &group : native_plan.groups) {
+        out.emplace_back();
+        for (const PrintingLayerGroup &layer : group.layers)
+            out.back().push_back(extruder_order(layer));
+    }
+    return out;
+}
+
+void run_default_tool_group_ordering_plugin(Print &print, const char *plugin_id)
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
 
     Orchestrator &orchestrator = Orchestrator::instance();
-    Plugin *plugin = orchestrator.get_plugin("ordering.tool_groups.default");
+    Plugin *plugin = orchestrator.get_plugin(plugin_id);
     REQUIRE(plugin != nullptr);
 
     PrintingPlan &native_plan = print.mutable_printing_plan();
@@ -526,33 +585,25 @@ void run_default_tool_group_ordering_plugin(Print &print)
     Test::Plugins::run_pipeline_plugin(orchestrator, print, STEP_ORDERING, *plugin, &payload);
 }
 
-std::vector<std::vector<extruder_index_t>> default_plugin_extruder_order(
-    const std::vector<std::vector<extruder_index_t>> &layers)
-{
-    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
-
-    Print print;
-    PrintingPlan &native_plan = print.mutable_printing_plan();
-    slic3r_api::PrintingPlan plan_view(reinterpret_cast<printing_plan_handle *>(&native_plan));
-    slic3r_api::PrintingGroup group = plan_view.append_group();
-
-    coord_t print_z = 0;
-    for (const std::vector<extruder_index_t> &layer : layers) {
-        append_test_layer(group, layer, print_z);
-        ++print_z;
-    }
-
-    run_default_tool_group_ordering_plugin(print);
-
-    REQUIRE(native_plan.groups.size() == 1);
-    std::vector<std::vector<extruder_index_t>> out;
-    out.reserve(native_plan.groups.front().layers.size());
-    for (const PrintingLayerGroup &layer : native_plan.groups.front().layers)
-        out.push_back(extruder_order(layer));
-    return out;
-}
-
 } // namespace
+
+// Compare every visit after ordering, including the first visit required by a color change.
+TEST_CASE("Default tool ordering resolves unknown visits across groups", "[printing][plan][step-ordering]")
+{
+    CHECK(default_plugin_plan_extruder_order({{{-1}}, {{1}}}) == PlanExtruderOrder{{{1}}, {{1}}});
+    CHECK(default_plugin_plan_extruder_order({{{-1}}, {}, {{2, 1}, {2}}}) ==
+          PlanExtruderOrder{{{1}}, {}, {{1, 2}, {2}}});
+    CHECK(default_plugin_plan_extruder_order({{{3, -1}, {}}, {{-1}}, {{2, 3}}}) ==
+          PlanExtruderOrder{{{3, 3}, {}}, {{3}}, {{3, 2}}});
+    CHECK(default_plugin_plan_extruder_order({{{2}}, {{-1}}}) == PlanExtruderOrder{{{2}}, {{2}}});
+    CHECK(default_plugin_plan_extruder_order({{{-1}}, {}, {{-1, -1}}}) ==
+          PlanExtruderOrder{{{0}}, {}, {{0, 0}}});
+    const std::pair<double, int> color_change{0.4, 2};
+    CHECK(default_plugin_plan_extruder_order({{{-1}}, {{0, 1}}}, color_change) ==
+          PlanExtruderOrder{{{1}}, {{1, 0}}});
+    CHECK(default_plugin_plan_extruder_order({{{0}}, {{-1}}, {{0, 1}}}, color_change, true) ==
+          PlanExtruderOrder{{{0}}, {{1, 1}}, {{1, 0}}});
+}
 
 TEST_CASE("PrintingPlan scopes carry mutable plugin properties",
           "[printing][plan][properties]")
