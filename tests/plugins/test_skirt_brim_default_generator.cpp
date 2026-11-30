@@ -81,6 +81,9 @@ They identify brim by its source auxiliary layer, measure deposited-width
 coverage in plateau coordinates and check each physical instance separately.
 The leading adhesion case checks that an unassigned visit before the object
 inherits its only tool, both in the ordered plan and in exported G-code.
+Brim nozzle cases compare widths, tool assignments and reference heights
+across plate and object scopes. Export checks follow brim from its published
+layer through ordering to the selected G-code tool.
 
 The model and Print own the input and generated layers; cases inspect their paths and final plan.
 
@@ -162,6 +165,11 @@ centers can lie inside a hole while bead width overlaps its edge.
     Direct trim cases
     |-- run_brim_trim(): clip the prepared layers without rerunning their generators
     `-- object_brim_auxiliary_layers(): inspect unioned islands, tools and copy order
+
+    Brim nozzle cases
+    |-- Print::process(): generate object and support paths before brim
+    |-- check_extrusion_widths(): compare the published width on each path
+    `-- StepPipeline::run_gcode(): check the brim source in the ordered plan and exported tool visits
 
     The five brim publication scenarios add their own checks:
     |-- complete-object origin pattern
@@ -4255,6 +4263,278 @@ void check_extrusion_widths(const ExtrusionEntity &root, double expected_width)
 
 } // namespace
 
+TEST_CASE("Brim uses the largest nozzle only when lowest-layer nozzle diameters differ",
+          "[plugins][skirt-brim][brim][plugin-e2e]")
+{
+    struct Scenario {
+        const char *name;
+        const char *nozzle_diameters;
+        bool local;
+        bool upper_volume;
+        bool by_object_export;
+        bool trim;
+        bool mixed_at_lowest_z;
+    };
+    const Scenario scenario = GENERATE(
+        Scenario{"equal nozzles", "0.4,0.4", false, false, false, false, false},
+        Scenario{"mixed plate brim", "0.4,0.8", false, false, false, false, true},
+        Scenario{"mixed plate brim with By object export", "0.4,0.8", false, false, true, false, true},
+        Scenario{"mixed object brim", "0.4,0.8", true, false, false, false, true},
+        Scenario{"larger nozzle only above first layer", "0.4,0.8", false, true, false, false, false},
+        Scenario{"trimmed mixed plate brim", "0.4,0.8", false, false, false, true, true},
+        Scenario{"trimmed mixed object brim", "0.4,0.8", true, false, false, true, true});
+    CAPTURE(scenario.name);
+    DynamicPrintConfig config = skirt_test_config(scenario.trim ? 1 : 0, 0, scenario.local);
+    config.set_deserialize_strict({
+        {"nozzle_diameter", scenario.nozzle_diameters},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"filament_diameter", "1.75,1.75"},
+        {"brim_width", "3"}, {"brim_per_object", scenario.local ? "1" : "0"},
+        {"first_layer_extrusion_width", "110%"},
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}, {"gcode_comments", "1"},
+        {"skirt_distance", "1"}, {"draft_shield", scenario.trim ? "enabled" : "disabled"},
+        {"brim_skirt_trim", scenario.trim ? "1" : "0"}
+    });
+    if (scenario.by_object_export)
+        config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_object"},
+                                       {"complete_objects_step", "0"}, {"complete_objects_sort", "object"}});
+    const GraphData clearance(0, 2, GraphData::LINEAR, {{0., 0.}, {10., 2.}});
+    config.set_key_value("extruder_clearance", new ConfigOptionGraphs({clearance, clearance}));
+    const TriangleMesh cube = Test::PluginE2E::stl_round_trip(make_cube(5., 5., 0.8));
+    PreparedBrimPrint prepared;
+    Print &print = prepared.print;
+    Test::init_print(std::vector<TriangleMesh>(scenario.local || scenario.upper_volume ? 1 : 2, cube),
+                     print, prepared.model, config);
+    for (size_t i = 0; i < prepared.model.objects().size(); ++i) {
+        ModelObject &object = prepared.model.objects()[i];
+        object.config.set_deserialize_strict("extruder", std::to_string(i + 1));
+        object.instances.front()->set_offset(Vec3d(50. + 20. * i, 50., 0.));
+    }
+    if (scenario.local || scenario.upper_volume) {
+        ModelVolume *volume = prepared.model.objects().front().add_volume(cube);
+        volume->set_offset(scenario.upper_volume ? Vec3d(0., 0., 0.8) : Vec3d(5., 0., 0.));
+        volume->config.set_deserialize_strict("extruder", "2");
+    }
+    print.apply(prepared.model, config);
+    print.process();
+
+    const PrintObject *owner = scenario.local ? &print.object(0) : print.auxiliary_object();
+    REQUIRE(owner != nullptr);
+    std::set<const LayerRegionIsland *> sources;
+    const double expected_width = scenario.mixed_at_lowest_z ? 0.88 : 0.44;
+    const extruder_index_t expected_tool = scenario.mixed_at_lowest_z ? 1 : EXTRUDER_ID_UNKNOWN;
+    for (const Layer &layer : owner->auxiliary_layers())
+        if (layer_is_brim_adhesion(layer))
+            for (const LayerSliceIsland &island : layer.islands())
+                for (const LayerRegionIsland &region : island.regions_islands()) {
+                    CHECK(region.extruder_id() == expected_tool);
+                    sources.insert(&region);
+                    check_extrusion_widths(region.extrusion(LayerRegionIsland::PERIMETERS), expected_width);
+                }
+    REQUIRE_FALSE(sources.empty());
+    if (scenario.trim) {
+        double trimmed_length = 0;
+        for (const LayerRegionIsland *region : sources)
+            trimmed_length += extrusion_tree_length_mm(region->extrusion(LayerRegionIsland::PERIMETERS));
+        DynamicPrintConfig untrimmed_config = config;
+        untrimmed_config.set_deserialize_strict("brim_skirt_trim", "0");
+        Print untrimmed;
+        untrimmed.apply(prepared.model, untrimmed_config);
+        untrimmed.process();
+        const PrintObject *untrimmed_owner = scenario.local ? &untrimmed.object(0) : untrimmed.auxiliary_object();
+        REQUIRE(untrimmed_owner != nullptr);
+        double untrimmed_length = 0;
+        for (const Layer &layer : untrimmed_owner->auxiliary_layers())
+            if (layer_is_brim_adhesion(layer))
+                for (const LayerSliceIsland &island : layer.islands())
+                    for (const LayerRegionIsland &region : island.regions_islands()) {
+                        CHECK(region.extruder_id() == 1);
+                        untrimmed_length += extrusion_tree_length_mm(region.extrusion(LayerRegionIsland::PERIMETERS));
+                    }
+        CHECK(trimmed_length < untrimmed_length);
+    }
+
+    const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+    const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+    Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+    REQUIRE(print.printing_plan() != nullptr);
+    size_t planned_brims = 0;
+    for (const Printing::PrintingGroup &group : print.printing_plan()->groups)
+        for (const Printing::PrintingLayerGroup &layer : group.layers)
+            for (const Printing::PrintingToolGroup &tool : layer.tool_groups)
+                for (const Printing::PrintingExtrusion &extrusion : tool.extrusions)
+                    if (sources.count(extrusion.region_island) != 0) {
+                        if (scenario.mixed_at_lowest_z)
+                            CHECK(tool.extruder_id == 1);
+                        ++planned_brims;
+                    }
+    REQUIRE(planned_brims > 0);
+    if (scenario.mixed_at_lowest_z && !scenario.trim) {
+        int current_tool = -1;
+        bool in_brim = false;
+        size_t moves = 0;
+        GCodeReader reader;
+        reader.apply_config(config);
+        reader.parse_buffer(Test::GCode::read_text_file(output), [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+            if (line.cmd_is("T0")) current_tool = 0;
+            if (line.cmd_is("T1")) current_tool = 1;
+            if (line.raw().compare(0, 6, ";TYPE:") == 0)
+                in_brim = line.raw().compare(0, 11, ";TYPE:Skirt") == 0;
+            if (in_brim && line.cmd_is("G1") && line.dist_XY(state) > 0. && line.dist_E(state) > 0.) {
+                CHECK(current_tool == 1);
+                ++moves;
+            }
+        });
+        REQUIRE(moves > 0);
+    }
+}
+
+TEST_CASE("Global brim shares the plate nozzle selection across settings groups and patches",
+          "[plugins][brim][skirt-brim]")
+{
+    DynamicPrintConfig config = skirt_test_config(1, 0, false);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"first_layer_extrusion_width", "110%"}, {"brim_width", "3"},
+        {"draft_shield", "enabled"}, {"skirt_distance", "1"}, {"brim_skirt_trim", "0"}});
+    const TriangleMesh cube = Test::PluginE2E::stl_round_trip(make_cube(5., 5., 0.8));
+    PreparedBrimPrint prepared;
+    Test::init_print({cube, cube}, prepared.print, prepared.model, config);
+    for (size_t i = 0; i < 2; ++i) {
+        ModelObject &object = prepared.model.objects()[i];
+        object.config.set_deserialize_strict("extruder", std::to_string(i + 1));
+        object.instances.front()->set_offset(Vec3d(50. + 30. * i, 50., 0.));
+    }
+    ModelObject &first = prepared.model.objects()[0];
+    first.config.set_deserialize_strict("brim_width", "4");
+    TriangleMesh patch = make_cube(5., 5., 0.2);
+    patch.translate(8., 0., 0.);
+    first.add_volume(patch)->set_type(ModelVolumeType::BRIM_PATCH);
+    prepared.print.apply(prepared.model, config);
+    prepared.print.process();
+    const std::vector<const Layer *> patches = object_brim_auxiliary_layers(prepared.print.object(0));
+    REQUIRE(patches.size() == 1);
+    const LayerInstanceProperty *instance = patches.front()->get_property<LayerInstanceProperty>();
+    REQUIRE(instance != nullptr);
+    CHECK(instance->object_instance_idx == 0);
+    REQUIRE(patches.front()->islands().front().regions_islands().size() == 1);
+    CHECK(patches.front()->islands().front().regions_islands().front().extruder_id() == 1);
+
+    std::vector<bool> untrimmed_order;
+    for (bool trim : {false, true}) {
+        CAPTURE(trim);
+        Print trimmed;
+        const Print *current = &prepared.print;
+        if (trim) {
+            config.set_deserialize_strict("brim_skirt_trim", "1");
+            trimmed.apply(prepared.model, config);
+            trimmed.process();
+            current = &trimmed;
+        }
+        REQUIRE(current->auxiliary_object() != nullptr);
+        const std::vector<const Layer *> layers = object_brim_auxiliary_layers(*current->auxiliary_object());
+        REQUIRE(layers.size() == 2);
+        REQUIRE(layers[0]->scaled_print_z() == layers[1]->scaled_print_z());
+        std::vector<bool> order;
+        for (const Layer *layer : layers) {
+            const Polylines paths = brim_layer_paths(*layer);
+            REQUIRE_FALSE(paths.empty());
+            REQUIRE_FALSE(paths.front().points.empty());
+            order.push_back(paths.front().points.front().x() < scale_i(65.));
+            REQUIRE(layer->islands().front().regions_islands().size() == 1);
+            CHECK(layer->islands().front().regions_islands().front().extruder_id() == 1);
+        }
+        REQUIRE(order[0] != order[1]);
+        if (trim)
+            CHECK(order == untrimmed_order);
+        else
+            untrimmed_order = order;
+    }
+}
+
+TEST_CASE("Brim nozzle scope follows the lowest Z of its plate or object",
+          "[plugins][brim][skirt-brim]")
+{
+    const bool local = GENERATE(false, true);
+    DynamicPrintConfig config = skirt_test_config(0, 0, local);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"first_layer_extrusion_width", "110%"}, {"brim_width", "3"},
+        {"brim_per_object", local ? "1" : "0"}});
+    const TriangleMesh cube = Test::PluginE2E::stl_round_trip(make_cube(5., 5., 0.8));
+    PreparedBrimPrint prepared;
+    Test::init_print({cube, cube}, prepared.print, prepared.model, config);
+    prepared.model.objects()[0].config.set_deserialize_strict("extruder", "2");
+    prepared.model.objects()[0].config.set_deserialize_strict("first_layer_height", "0.3");
+    prepared.model.objects()[0].instances.front()->set_offset(Vec3d(50., 50., 0.));
+    prepared.model.objects()[1].instances.front()->set_offset(Vec3d(80., 50., 0.));
+    prepared.print.apply(prepared.model, config);
+    prepared.print.process();
+    REQUIRE(prepared.print.object(0).layer(0).scaled_print_z() == scale_to_layer_coord(0.3));
+    REQUIRE(prepared.print.object(1).layer(0).scaled_print_z() == scale_to_layer_coord(0.2));
+    for (size_t i = 0; i < (local ? 2 : 1); ++i) {
+        const bool wide = local && i == 0;
+        const PrintObject *owner = local ? &prepared.print.object(i) : prepared.print.auxiliary_object();
+        REQUIRE(owner != nullptr);
+        const std::vector<const Layer *> layers = object_brim_auxiliary_layers(*owner);
+        REQUIRE_FALSE(layers.empty());
+        size_t roots = 0;
+        for (const Layer *layer : layers) {
+            CHECK(layer->scaled_print_z() == scale_to_layer_coord(wide ? 0.3 : 0.2));
+            for (const LayerSliceIsland &island : layer->islands())
+                for (const LayerRegionIsland &region : island.regions_islands()) {
+                    CHECK(region.extruder_id() == EXTRUDER_ID_UNKNOWN);
+                    check_extrusion_widths(region.extrusion(LayerRegionIsland::PERIMETERS), wide ? 0.88 : 0.44);
+                    ++roots;
+                }
+        }
+        REQUIRE(roots > 0);
+    }
+}
+
+TEST_CASE("Brim includes a larger support nozzle at the first object Z",
+          "[plugins][brim][skirt-brim]")
+{
+    DynamicPrintConfig config = skirt_test_config(0, 0, false);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"first_layer_extrusion_width", "110%"}, {"brim_width", "3"},
+        {"support_material", "1"}, {"support_material_auto", "1"},
+        {"support_material_extruder", "2"}, {"support_material_interface_extruder", "2"},
+        {"dont_support_bridges", "0"}});
+    TriangleMesh mesh = make_cube(10., 10., 1.);
+    TriangleMesh pillar = make_cube(2., 10., 1.);
+    pillar.translate(4., 0., 1.);
+    mesh.merge(pillar);
+    TriangleMesh roof = make_cube(14., 10., 1.);
+    roof.translate(0., 0., 2.);
+    mesh.merge(roof);
+    PreparedBrimPrint prepared;
+    Test::init_print({Test::PluginE2E::stl_round_trip(mesh)}, prepared.print, prepared.model, config);
+    prepared.print.process();
+    const PrintObject &object = prepared.print.object(0);
+    const coord_t first_z = object.layer(0).scaled_print_z();
+    bool has_support_tool = false;
+    for (const Layer &layer : object.auxiliary_layers())
+        if (layer.scaled_print_z() == first_z && layer.get_property<LayerSupportProperty>() != nullptr)
+            for (const LayerSliceIsland &island : layer.islands())
+                for (const LayerRegionIsland &region : island.regions_islands())
+                    has_support_tool |= region.has_extrusions() && region.extruder_id() == 1;
+    REQUIRE(has_support_tool);
+    REQUIRE(prepared.print.auxiliary_object() != nullptr);
+    const std::vector<const Layer *> layers = object_brim_auxiliary_layers(*prepared.print.auxiliary_object());
+    REQUIRE_FALSE(layers.empty());
+    size_t roots = 0;
+    for (const Layer *layer : layers)
+        for (const LayerSliceIsland &island : layer->islands())
+            for (const LayerRegionIsland &region : island.regions_islands()) {
+                CHECK(region.extruder_id() == 1);
+                check_extrusion_widths(region.extrusion(LayerRegionIsland::PERIMETERS), 0.88);
+                ++roots;
+            }
+    REQUIRE(roots > 0);
+}
+
 // Overlapping paths of different tools survive in separate extrusion buckets of one unioned island.
 TEST_CASE("Trim republishes overlapping brim tool footprints in one layer",
           "[plugins][brim][skirt-brim]")
@@ -4373,6 +4653,65 @@ TEST_CASE("Object brim trim keeps equal-Z copy order, tools and path permissions
         const double length = extrusion_tree_length_mm(trimmed);
         CHECK(length > 0.);
         CHECK(length < source_lengths.at(expected_owners[index]));
+    }
+}
+
+TEST_CASE("By-layer brim trim preserves concrete tools and copy order",
+          "[plugins][brim][skirt-brim]")
+{
+    const bool common_source = GENERATE(false, true);
+    DynamicPrintConfig config = skirt_test_config(1, 0, false);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"first_layer_extrusion_width", "110%"}, {"brim_width", "5"}, {"brim_per_object", "1"},
+        {"draft_shield", "enabled"}, {"skirt_distance", "1"}, {"brim_skirt_trim", "1"}});
+    const TriangleMesh cube = make_cube(5., 5., 0.8);
+    PreparedBrimPrint prepared;
+    Test::init_print({cube}, prepared.print, prepared.model, config);
+    ModelObject &object = prepared.model.objects().front();
+    object.instances.front()->set_offset(Vec3d(50., 50., 0.));
+    object.add_instance(*object.instances.front())->set_offset(Vec3d(80., 50., 0.));
+    ModelVolume *volume = object.add_volume(cube);
+    volume->set_offset(Vec3d(5., 0., 0.));
+    volume->config.set_deserialize_strict("extruder", "2");
+    prepared.print.apply(prepared.model, config);
+    // Generate both tools' first-layer paths, then run trim independently on that output.
+    Orchestrator &orchestrator = Orchestrator::instance();
+    {
+        REQUIRE(orchestrator.is_plugin_active(DEFAULT_BRIM_SKIRT_TRIM));
+        REQUIRE(orchestrator.set_plugin_active(DEFAULT_BRIM_SKIRT_TRIM, false));
+        const ScopeGuard restore_trim([&orchestrator]() { orchestrator.set_plugin_active(DEFAULT_BRIM_SKIRT_TRIM, true); });
+        prepared.print.process();
+    }
+    PrintObject &owner = prepared.print.object(0);
+    std::vector<const Layer *> layers = object_brim_auxiliary_layers(owner);
+    REQUIRE(layers.size() == 2);
+    std::vector<uint32_t> expected;
+    for (const Layer *layer : layers) {
+        const LayerInstanceProperty *instance = layer->get_property<LayerInstanceProperty>();
+        REQUIRE(instance != nullptr);
+        expected.push_back(instance->object_instance_idx);
+        REQUIRE(layer->island(0).regions_islands().front().extruder_id() == 1);
+    }
+    if (common_source) {
+        // Turn one real pattern into a common pattern to exercise its two projections.
+        remove_auxiliary_layers(owner, [source = layers.back()](const Layer &layer) { return &layer == source; });
+        REQUIRE(object_brim_auxiliary_layers(owner).size() == 1);
+        REQUIRE(const_cast<Layer *>(layers.front())->remove_property<LayerInstanceProperty>());
+        expected = {0, 1};
+    }
+    // The full slice has finished; the isolated trim has no planned progress unit.
+    prepared.print.pipeline_progress().reset();
+    run_brim_trim(prepared.print);
+
+    layers = object_brim_auxiliary_layers(owner);
+    REQUIRE(layers.size() == 2);
+    for (size_t index = 0; index < layers.size(); ++index) {
+        const LayerInstanceProperty *instance = layers[index]->get_property<LayerInstanceProperty>();
+        REQUIRE(instance != nullptr);
+        CHECK(instance->object_instance_idx == expected[index]);
+        REQUIRE(layers[index]->island(0).regions_islands().size() == 1);
+        CHECK(layers[index]->island(0).regions_islands().front().extruder_id() == 1);
     }
 }
 
