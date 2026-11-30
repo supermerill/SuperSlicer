@@ -19,6 +19,7 @@
    they depend on, not independent proof that a bridge can be printed physically.
    run_step() captures those fingerprints before dispatch and checks them after
    each joined plugin has completed its progress unit.
+   After the finalizers finish, it rebuilds the skirt links for ordering.
 
    Selected direct calls, not a timeline:
 
@@ -26,7 +27,8 @@
            |-- object_certificates() [before dispatch and after each provider]
            |   `-- collect_certificates() [validate records and hash path data]
            |       `-- collect_certificates() [recursive children]
-           `-- run_pipeline_plugin() [joined dispatch]
+           |-- Detail::run_pipeline_plugin() [joined dispatch]
+           `-- PrintAccess::rebuild_skirt_overlap_graph() [link the remaining skirt layers]
 
        validate_post()
            `-- object_certificates()
@@ -56,6 +58,7 @@
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/host/PluginCallContext.hpp"
+#include "libslic3r/Api/internal/PrintAccess.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
 #include "libslic3r/Api/plugin/cpp/properties/BridgeProperties.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -263,6 +266,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
         }
         certificates.swap(after);
     }
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
 }
 }
 

@@ -14,6 +14,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "plugin_test_helpers.hpp"
@@ -27,9 +28,9 @@
 #include "libslic3r/Api/internal/PrintAccess.hpp"
 #include "libslic3r/Api/internal/ExtrusionPropertyAccess.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_skirt_brim.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
@@ -53,6 +54,7 @@
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Steps/StepLayerHeightGeneration.hpp"
 #include "libslic3r/Steps/StepExtrusionOrdering.hpp"
+#include "libslic3r/Steps/StepFinalizeSlicing.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
 #include "libslic3r/Steps/StepSlicing.hpp"
 #include "libslic3r/Steps/StepSkirtBrim.hpp"
@@ -143,6 +145,12 @@ centers can lie inside a hole while bead width overlaps its edge.
     |-- run_mesh_until_skirt_brim(): publish skirts in each placement mode
     |-- check_normal_skirt_layers(): compare published Z, path widths and flow
     `-- read_gcode_skirt_loops(): compare heights and tools in the exported skirt
+
+    Skirt overlap cases
+    |-- check_skirt_neighbors(): compare native and plugin neighbors and reciprocal areas
+    |-- PrintAccess::rebuild_skirt_overlap_graph(): rebuild after changing owners or levels
+    `-- run_print_step(): register the Print for the real skirt or finalization step
+        `-- StepFinalizeSlicing::run_step(): run the auxiliary-layer edits and relink the survivors
 
     The five brim publication scenarios add their own checks:
     |-- complete-object origin pattern
@@ -442,6 +450,13 @@ GCodeSkirtLoops read_gcode_skirt_loops(const DynamicPrintConfig &config,
 
 // Check each normal layer's Z, thickness, width and rounded-bead flow across all perimeter regions.
 void check_normal_skirt_layers(const PrintObject &owner, const std::vector<coord_t> &expected_z, size_t loops);
+
+// Check the exact neighbors of all three levels in native and API views.
+void check_three_layer_skirt(const std::vector<Layer *> &stack);
+
+// Check both views of one island's neighbors, including each reciprocal link and area.
+void check_skirt_neighbors(const Layer &layer, const std::vector<const Layer *> &below,
+                           const std::vector<const Layer *> &above);
 
 // Check that temporary generation did not change instance ownership, source handles or placement.
 void check_brim_instances(const PrintObject &object, const PrintInstances &saved);
@@ -2942,7 +2957,445 @@ void check_normal_skirt_layers(const PrintObject &owner, const std::vector<coord
     CHECK(index == expected_z.size());
 }
 
+void check_three_layer_skirt(const std::vector<Layer *> &stack)
+{
+    REQUIRE(stack.size() == 3);
+    for (size_t i = 0; i < stack.size(); ++i)
+        CHECK(stack[i]->scaled_print_z() == scale_to_layer_coord(0.2 * (i + 1)));
+    check_skirt_neighbors(*stack[0], {}, {stack[1]});
+    check_skirt_neighbors(*stack[1], {stack[0]}, {stack[2]});
+    check_skirt_neighbors(*stack[2], {stack[1]}, {});
+}
+
+void check_skirt_neighbors(const Layer &layer, const std::vector<const Layer *> &below,
+                           const std::vector<const Layer *> &above)
+{
+    REQUIRE(layer.islands().size() == 1);
+    const LayerSliceIsland &island = layer.island(0);
+    const slic3r_api::LayerIsland view(reinterpret_cast<const layer_island_handle *>(&island));
+    const auto check_direction = [&island](bool up, const std::vector<LayerSliceIsland::Link> &links,
+        const std::vector<slic3r_api::LayerIsland> &api, const std::vector<const Layer *> &neighbors) {
+        std::vector<const LayerSliceIsland *> expected;
+        for (const Layer *neighbor : neighbors) {
+            REQUIRE(neighbor->islands().size() == 1);
+            expected.push_back(&neighbor->island(0));
+        }
+        std::sort(expected.begin(), expected.end(),
+            [](const LayerSliceIsland *l, const LayerSliceIsland *r) { return uint64_t(l) < uint64_t(r); });
+        REQUIRE(links.size() == expected.size());
+        REQUIRE(api.size() == expected.size());
+        for (size_t i = 0; i < links.size(); ++i) {
+            REQUIRE(links[i].to == expected[i]);
+            CHECK(api[i].handle() == reinterpret_cast<const layer_island_handle *>(expected[i]));
+            CHECK(links[i].area > 0.f);
+            const std::vector<LayerSliceIsland::Link> &reverse =
+                up ? expected[i]->overlaps_below : expected[i]->overlaps_above;
+            size_t count = 0;
+            for (const LayerSliceIsland::Link &link : reverse)
+                if (link.to == &island) {
+                    ++count;
+                    CHECK(link.area == links[i].area);
+                }
+            CHECK(count == 1);
+        }
+    };
+    check_direction(false, island.overlaps_below, view.lower_islands(), below);
+    check_direction(true, island.overlaps_above, view.upper_islands(), above);
+}
+
+// Run an auxiliary-layer edit through the actual finalization dispatcher.
+class SkirtFinalizerProbe final
+    : public slic3r_api::PluginPipeline<pipeline_finalize_slicing_payload, slic3r_api::EmptySession>
+{
+public:
+    // Bind the probe to the host without retaining a Print.
+    explicit SkirtFinalizerProbe(orchestrator_handle *host) : PluginPipeline(host) {}
+    std::function<void(const run_ctx_finalize_slicing &)> action;
+    static constexpr const char *id = "test.skirt.finalizer_probe";
+private:
+    const char *id_impl() const noexcept override { return id; }
+    slicing_step_t step_impl() const noexcept override { return STEP_FINALIZE_SLICING; }
+    const char *const *dependencies_impl() const noexcept override { static const char *none[] = {nullptr}; return none; }
+    int32_t priority_impl() const noexcept override { return 0; }
+
+    // Open a session without retaining the borrowed object records.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        pipeline_finalize_slicing_payload &) const override
+    {
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+
+    // Run the test edit once per borrowed object record, in payload order.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_finalize_slicing_payload &payload,
+        slic3r_api::EmptySession &) const override
+    {
+        for (uint32_t index = 0; index < payload.count; ++index)
+            action(payload.objects[index]);
+    }
+};
+
+// Return the registered probe; each test scopes activation and clears its action.
+SkirtFinalizerProbe &skirt_finalizer_probe();
+
+SkirtFinalizerProbe &skirt_finalizer_probe()
+{
+    Orchestrator &host = Orchestrator::instance();
+    static SkirtFinalizerProbe probe(host.handle());
+    if (host.get_plugin(SkirtFinalizerProbe::id) == nullptr)
+        REQUIRE(host.register_plugin(probe.c_instance()));
+    return probe;
+}
+
 } // namespace
+
+// First-layer-only paths do not join the plate-wide stack, even at its first Z.
+TEST_CASE("Global skirt overlap links ignore instance metadata and skirt-brim", "[plugins][skirt-brim]")
+{
+    DynamicPrintConfig config = skirt_test_config(1, 2, false);
+    config.set_deserialize_strict("skirt_height", "3");
+    PreparedBrimPrint prepared;
+    run_mesh_until_skirt_brim(prepared, make_cube(20., 20., 0.6), config);
+    std::vector<Layer *> stack;
+    size_t first_only = 0;
+    for (Layer &layer : prepared.print.mutable_auxiliary_object().auxiliary_layers()) {
+        if (layer_is_normal_skirt_adhesion(layer))
+            stack.push_back(&layer);
+        else if (layer_is_first_layer_skirt_adhesion(layer)) {
+            ++first_only;
+            REQUIRE_FALSE(layer.islands().empty());
+            for (const LayerSliceIsland &island : layer.islands()) {
+                CHECK(island.overlaps_below.empty());
+                CHECK(island.overlaps_above.empty());
+            }
+        }
+    }
+    CHECK(first_only == 1);
+    check_three_layer_skirt(stack);
+    stack[1]->get_or_add_property<LayerInstanceProperty>().object_instance_idx = 99;
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(prepared.print);
+    check_three_layer_skirt(stack);
+}
+
+// Copies accepted together share one stack; partial acceptance yields isolated instance stacks.
+TEST_CASE("Local skirt overlap links follow the layer owner", "[plugins][skirt-brim]")
+{
+    const bool shared = GENERATE(true, false);
+    DynamicPrintConfig config = skirt_test_config(1, 0, true);
+    config.set_deserialize_strict({{"skirt_height", "3"}, {"skirt_distance", "1"}, {"complete_objects_step", "0"}});
+    PreparedBrimPrint prepared;
+    Test::init_print({make_cube(20., 20., 0.6)}, prepared.print, prepared.model, config);
+    ModelObject &model = prepared.model.objects().front();
+    model.instances.front()->set_offset(Vec3d(40., 50., 0.));
+    for (double x : shared ? std::vector<double>{120.} : std::vector<double>{61., 120., 170.})
+        model.add_instance(*model.instances.front())->set_offset(Vec3d(x, 50., 0.));
+    prepared.print.apply(prepared.model, config);
+    run_prepared_print_until_skirt_brim(prepared, false);
+    std::map<std::optional<uint32_t>, std::vector<Layer *>> stacks;
+    for (Layer &layer : prepared.print.object(0).auxiliary_layers()) {
+        REQUIRE(layer_is_normal_skirt_adhesion(layer));
+        const LayerInstanceProperty *owner = layer.get_property<LayerInstanceProperty>();
+        stacks[owner == nullptr ? std::nullopt : std::optional<uint32_t>(owner->object_instance_idx)].push_back(&layer);
+    }
+    if (shared) {
+        REQUIRE(stacks.size() == 1);
+        check_three_layer_skirt(stacks.at(std::nullopt));
+    } else {
+        REQUIRE(stacks.size() == 2);
+        check_three_layer_skirt(stacks.at(2));
+        check_three_layer_skirt(stacks.at(3));
+        for (size_t i = 0; i < 3; ++i) {
+            const ExPolygons &a = stacks.at(2)[i]->lslices();
+            const ExPolygons &b = stacks.at(3)[i]->lslices();
+            CHECK(diff_ex(a, b).empty());
+            CHECK(diff_ex(b, a).empty());
+        }
+        stacks.at(3)[1]->get_or_add_property<LayerInstanceProperty>().object_instance_idx = 4;
+        CHECK_THROWS_AS(ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(prepared.print), std::out_of_range);
+        check_three_layer_skirt(stacks.at(2));
+        check_three_layer_skirt(stacks.at(3));
+    }
+}
+
+// Two distinct layers at the middle Z can both be neighbors but are never linked to one another.
+TEST_CASE("Skirt overlap rebuild combines same-Z layers without changing object or support links", "[plugins][skirt-brim]")
+{
+    const bool disjoint = GENERATE(false, true);
+    DynamicPrintConfig config = skirt_test_config(1, 0, false);
+    config.set_deserialize_strict({{"skirt_height", "3"}, {"support_material", "1"}, {"support_material_style", "grid"}});
+    TriangleMesh mesh = make_cube(4., 4., 3.);
+    TriangleMesh overhang = make_cube(14., 14., 1.);
+    overhang.translate(Vec3f(-5.f, -5.f, 3.f));
+    mesh.merge(overhang);
+    PreparedBrimPrint prepared;
+    Test::init_print({mesh}, prepared.print, prepared.model, config);
+    Print &print = prepared.print;
+    print.set_status_silent();
+    print.process();
+    PrintObject &object = print.object(0);
+    using LinkRecord = std::tuple<const LayerSliceIsland *, bool, const LayerSliceIsland *, float>;
+    // Copy the edge identity, direction, order and area without borrowing the link vectors.
+    const auto snapshot = [](const LayerCRefs &layers) {
+        std::vector<LinkRecord> links;
+        for (const Layer &layer : layers)
+            for (const LayerSliceIsland &island : layer.islands()) {
+                for (const LayerSliceIsland::Link &link : island.overlaps_below)
+                    links.emplace_back(&island, false, link.to, link.area);
+                for (const LayerSliceIsland::Link &link : island.overlaps_above)
+                    links.emplace_back(&island, true, link.to, link.area);
+            }
+        return links;
+    };
+    const PrintObject &read_object = object;
+    const std::vector<LinkRecord> object_links = snapshot(read_object.layers());
+    std::vector<LinkRecord> support_links = snapshot(read_object.auxiliary_layers());
+    // Grid publishes islands without links; connect its actual support slices for the preservation check.
+    if (support_links.empty()) {
+        Layer *below = nullptr;
+        for (Layer &layer : object.auxiliary_layers()) {
+            REQUIRE(layer.get_property<LayerSupportProperty>() != nullptr);
+            if (below != nullptr && below->scaled_print_z() < layer.scaled_print_z())
+                Layer::build_up_down_graph(*below, layer);
+            below = &layer;
+        }
+        support_links = snapshot(read_object.auxiliary_layers());
+    }
+    REQUIRE_FALSE(object_links.empty());
+    REQUIRE_FALSE(support_links.empty());
+    Orchestrator &host = Orchestrator::instance();
+    // Run adhesion on its own, outside the progress plan of the completed slice.
+    print.pipeline_progress().reset();
+    Steps::StepSkirtBrim::clear(print);
+    print.set_running_step(STEP_SKIRT_BRIM);
+    const ScopeGuard reset_step([&print]() { print.set_running_step(STEP_NONE); });
+    Test::Plugins::run_print_step(Steps::StepSkirtBrim::run_step, host, print);
+    CHECK(snapshot(read_object.layers()) == object_links);
+    CHECK(snapshot(read_object.auxiliary_layers()) == support_links);
+
+    PrintObject &plate = print.mutable_auxiliary_object();
+    std::vector<Layer *> stack;
+    for (Layer &layer : plate.auxiliary_layers())
+        if (layer_is_normal_skirt_adhesion(layer))
+            stack.push_back(&layer);
+    check_three_layer_skirt(stack);
+    Layer &bottom = *stack[0], &middle = *stack[1], &top = *stack[2];
+    Layer &extra = plate.add_auxiliary_layer(middle.id(), scale_to_layer_coord(0.1), middle.scaled_print_z());
+    extra.get_or_add_property<LayerAdhesionProperty>() = *middle.get_property<LayerAdhesionProperty>();
+    ExPolygons extra_slices = middle.lslices();
+    for (ExPolygon &slice : extra_slices)
+        slice.translate(scale_i(disjoint ? 100. : 0.05), 0);
+    ApiInternal::LayerAccess::set_islands(extra, std::move(extra_slices));
+    LayerUPtrs &layers = plate.mutable_auxiliary_layers();
+    std::reverse(layers.begin(), layers.end());
+    REQUIRE(layers.front()->scaled_print_z() > layers.back()->scaled_print_z());
+    const auto check_graph = [&]() {
+        check_skirt_neighbors(bottom, {}, disjoint ? std::vector<const Layer *>{&middle} :
+                                                     std::vector<const Layer *>{&middle, &extra});
+        check_skirt_neighbors(middle, {&bottom}, {&top});
+        if (disjoint) {
+            check_skirt_neighbors(extra, {}, {});
+            check_skirt_neighbors(top, {&middle}, {});
+        } else {
+            check_skirt_neighbors(extra, {&bottom}, {&top});
+            check_skirt_neighbors(top, {&middle, &extra}, {});
+        }
+        CHECK(snapshot(read_object.layers()) == object_links);
+        CHECK(snapshot(read_object.auxiliary_layers()) == support_links);
+    };
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
+    check_graph();
+    const PrintObject &read_plate = plate;
+    const std::vector<LinkRecord> skirt_links = snapshot(read_plate.auxiliary_layers());
+    ExPolygons &slices = ApiInternal::LayerAccess::slices_mutable(extra);
+    slices.push_back(extra.lslices().front());
+    CHECK_THROWS_WITH(ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print),
+        "Normal skirt layer slices and islands are out of sync.");
+    CHECK(snapshot(read_plate.auxiliary_layers()) == skirt_links);
+    slices.pop_back();
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
+    check_graph();
+    CHECK(snapshot(read_plate.auxiliary_layers()) == skirt_links);
+
+    // Compare every overlap area with a separate build using the same two layers.
+    for (Layer *level : {&middle, &extra})
+        for (Layer *neighbor : {&bottom, &top}) {
+            Layer &lower = neighbor == &bottom ? *neighbor : *level;
+            Layer &upper = neighbor == &top ? *neighbor : *level;
+            lower.detach_overlap_links();
+            upper.detach_overlap_links();
+            Layer::build_up_down_graph(lower, upper);
+            const std::vector<LayerSliceIsland::Link> &links = lower.island(0).overlaps_above;
+            if (level == &extra && disjoint)
+                CHECK(links.empty());
+            else {
+                REQUIRE(links.size() == 1);
+                CHECK(std::find(skirt_links.begin(), skirt_links.end(),
+                    LinkRecord{&lower.island(0), true, &upper.island(0), links.front().area}) != skirt_links.end());
+            }
+        }
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
+    if (!disjoint) {
+        // With two layers at each of the first two Z levels, all four cross-level pairs must link.
+        Layer &second_bottom = plate.add_auxiliary_layer(bottom.id(), bottom.scaled_height(), bottom.scaled_print_z());
+        second_bottom.get_or_add_property<LayerAdhesionProperty>() = *bottom.get_property<LayerAdhesionProperty>();
+        ApiInternal::LayerAccess::set_islands(second_bottom, ExPolygons(bottom.lslices()));
+        ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
+        check_skirt_neighbors(bottom, {}, {&middle, &extra});
+        check_skirt_neighbors(second_bottom, {}, {&middle, &extra});
+        check_skirt_neighbors(middle, {&bottom, &second_bottom}, {&top});
+        check_skirt_neighbors(extra, {&bottom, &second_bottom}, {&top});
+        check_skirt_neighbors(top, {&middle, &extra}, {});
+        remove_auxiliary_layers(plate, [&second_bottom](const Layer &layer) { return &layer == &second_bottom; });
+        check_graph();
+    }
+    Layer *removed = disjoint ? &extra : &middle;
+    Layer *remaining = disjoint ? &middle : &extra;
+    remove_auxiliary_layers(plate, [removed](const Layer &layer) { return &layer == removed; });
+    REQUIRE(plate.auxiliary_layers().size() == 3);
+    check_three_layer_skirt({&bottom, remaining, &top});
+
+    // Remove the tags from both endpoints of one link; finalization must still clear it.
+    SkirtFinalizerProbe &probe = skirt_finalizer_probe();
+    const ScopedActivePlugins active({SkirtFinalizerProbe::id});
+    const ScopeGuard clear_probe([&probe]() { probe.action = {}; });
+    bool retagged = false;
+    probe.action = [&](const run_ctx_finalize_slicing &) {
+        REQUIRE(bottom.remove_property<LayerAdhesionProperty>());
+        REQUIRE(remaining->remove_property<LayerAdhesionProperty>());
+        check_three_layer_skirt({&bottom, remaining, &top});
+        retagged = true;
+    };
+    print.set_running_step(STEP_FINALIZE_SLICING);
+    Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, host, print);
+    REQUIRE(retagged);
+    for (Layer *layer : {&bottom, remaining, &top})
+        check_skirt_neighbors(*layer, {}, {});
+    CHECK(snapshot(read_object.auxiliary_layers()) == support_links);
+}
+
+// Verify immediate cleanup inside the finalizer and reconstruction after it returns.
+TEST_CASE("Skirt finalization detaches removed or rebuilt islands and links the surviving stack",
+          "[plugins][skirt-brim][finalize-slicing]")
+{
+    enum class Edit { Delete, Replace, Rebuild };
+    const Edit edit = GENERATE(Edit::Delete, Edit::Replace, Edit::Rebuild);
+    CAPTURE(int(edit));
+    DynamicPrintConfig config = skirt_test_config(1, 0, true);
+    config.set_deserialize_strict({{"skirt_height", "3"}, {"complete_objects_step", "0"}});
+    PreparedBrimPrint prepared;
+    run_mesh_until_skirt_brim(prepared, make_cube(20., 20., 0.6), config);
+    Print &print = prepared.print;
+    PrintObject &object = print.object(0);
+    REQUIRE(object.auxiliary_layers().size() == 3);
+    Layer &bottom = object.auxiliary_layers()[0];
+    Layer *middle_layer = &object.auxiliary_layers()[1];
+    Layer &top = object.auxiliary_layers()[2];
+    if (edit == Edit::Rebuild) {
+        // Published islands are locked, so use a new editable layer with the same slices.
+        const slic3r_api::Object api_object(reinterpret_cast<const object_handle *>(&object));
+        const LayerAdhesionProperty tag = *middle_layer->get_property<LayerAdhesionProperty>();
+        const coord_t height = middle_layer->scaled_height(), z = middle_layer->scaled_print_z();
+        const ExPolygons slices = middle_layer->lslices();
+        REQUIRE(api_object.remove_auxiliary_layer(slic3r_api::Layer(reinterpret_cast<const layer_handle *>(middle_layer))));
+        const slic3r_api::Layer created = api_object.add_auxiliary_layer(height, z, z);
+        REQUIRE(created.handle() != nullptr);
+        middle_layer = const_cast<Layer *>(reinterpret_cast<const Layer *>(created.handle()));
+        middle_layer->get_or_add_property<LayerAdhesionProperty>() = tag;
+        ApiInternal::LayerAccess::set_islands(*middle_layer, ExPolygons(slices));
+        ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
+    }
+    Layer &middle = *middle_layer;
+    check_three_layer_skirt({&bottom, &middle, &top});
+
+    Orchestrator &host = Orchestrator::instance();
+    SkirtFinalizerProbe &probe = skirt_finalizer_probe();
+    const ScopeGuard clear_probe([&probe]() { probe.action = {}; });
+    Layer *replacement = nullptr;
+    bool ran = false;
+    probe.action = [&](const run_ctx_finalize_slicing &ctx) {
+        if (edit == Edit::Rebuild) {
+            REQUIRE(middle.region_count() == 1);
+            expolygon_collection_handle *raw = layer_region_borrow_mutable_slices(
+                reinterpret_cast<const layer_region_handle *>(&middle.region(0)));
+            REQUIRE(raw != nullptr);
+            *reinterpret_cast<ExPolygons *>(raw) = middle.lslices();
+            const uint64_t old_island = uint64_t(&middle.island(0));
+            layer_recompute_slices_and_islands_from_layer_regions(reinterpret_cast<layer_handle *>(&middle));
+            REQUIRE(middle.islands().size() == 1);
+            CHECK(uint64_t(&middle.island(0)) != old_island);
+            check_skirt_neighbors(bottom, {}, {});
+            check_skirt_neighbors(top, {}, {});
+            replacement = &middle;
+            ran = true;
+            return;
+        }
+        const slic3r_api::Object api_object(ctx.object);
+        const coord_t height = middle.scaled_height();
+        const coord_t z = middle.scaled_print_z();
+        const LayerAdhesionProperty adhesion = *middle.get_property<LayerAdhesionProperty>();
+        REQUIRE(api_object.remove_auxiliary_layer(slic3r_api::Layer(reinterpret_cast<const layer_handle *>(&middle))));
+        check_skirt_neighbors(bottom, {}, {});
+        check_skirt_neighbors(top, {}, {});
+        if (edit == Edit::Replace) {
+            const slic3r_api::Layer created = api_object.add_auxiliary_layer(height, z, z);
+            REQUIRE(created.handle() != nullptr);
+            replacement = const_cast<Layer *>(reinterpret_cast<const Layer *>(created.handle()));
+            replacement->get_or_add_property<LayerAdhesionProperty>() = adhesion;
+            ApiInternal::LayerAccess::set_islands(*replacement, ExPolygons(bottom.lslices()));
+        }
+        ran = true;
+    };
+    print.set_running_step(STEP_FINALIZE_SLICING);
+    const ScopeGuard reset_step([&print]() { print.set_running_step(STEP_NONE); });
+    {
+        const ScopedActivePlugins active({SkirtFinalizerProbe::id});
+        Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, host, print);
+    }
+    REQUIRE(ran);
+    // Re-enter finalization with the probe disabled and no adhesion replay.
+    const auto check_result = [&]() {
+        if (edit != Edit::Delete) {
+            REQUIRE(replacement != nullptr);
+            check_three_layer_skirt({&bottom, replacement, &top});
+        } else {
+            check_skirt_neighbors(bottom, {}, {&top});
+            check_skirt_neighbors(top, {&bottom}, {});
+        }
+    };
+    check_result();
+    ran = false;
+    Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, host, print);
+    CHECK_FALSE(ran);
+    check_result();
+}
+
+// Replay from the real checkpoint that precedes finalization and adhesion.
+TEST_CASE("Slicing checkpoint replay publishes linked skirts again", "[plugins][skirt-brim][finalize-slicing]")
+{
+    DynamicPrintConfig config = skirt_test_config(1, 0, true);
+    config.set_deserialize_strict({{"skirt_height", "3"}, {"complete_objects_step", "0"}});
+    PreparedBrimPrint prepared;
+    Test::init_print({make_cube(20., 20., 0.6)}, prepared.print, prepared.model, config);
+    Print &print = prepared.print;
+    print.set_status_silent();
+    print.process();
+    const auto check_published_stack = [&print]() {
+        std::vector<Layer *> skirts;
+        for (Layer &layer : print.object(0).auxiliary_layers())
+            if (layer_is_normal_skirt_adhesion(layer))
+                skirts.push_back(&layer);
+        check_three_layer_skirt(skirts);
+    };
+    check_published_stack();
+    const PrintStateBase::TimeStamp sliced = print.step_state_with_timestamp(STEP_POST_SLICING).timestamp;
+    const PrintStateBase::TimeStamp finalized = print.step_state_with_timestamp(STEP_FINALIZE_SLICING).timestamp;
+    print.request_replay_from_worker(Steps::Checkpoint::Slicing);
+    REQUIRE(print.current_checkpoint() == Steps::Checkpoint::Slicing);
+    Steps::StepPipeline::run_slice(Orchestrator::instance(), print);
+    CHECK(print.step_state_with_timestamp(STEP_POST_SLICING).timestamp == sliced);
+    CHECK(print.step_state_with_timestamp(STEP_FINALIZE_SLICING).timestamp != finalized);
+    CHECK(print.is_step_done(STEP_FINALIZE_SLICING));
+    check_published_stack();
+}
 
 // Compare the configured and full-height stacks in each supported skirt placement mode.
 TEST_CASE("Normal skirts repeat with the configured height in each placement mode",

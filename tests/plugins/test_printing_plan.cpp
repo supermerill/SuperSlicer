@@ -80,6 +80,8 @@ slice distance; a forward graph evaluation independently bounds every prior stac
 height when lower work is printed. No stack algorithm state is used by these checks.
 History scenes replace sliced layers with rectangular source graphs after releasing
 the original plan, then invoke the same registered builder and independent checks.
+A generated local skirt checks that its lower link keeps neighboring skirt
+slices in the same stack when the clearance lead is shorter than one layer.
 
     Mixed plan editor test -> run STEP_EXTRUSION_EDIT with two editors
         PipelineEventEditor::pipeline_run() -> append a plan-wide event
@@ -92,6 +94,9 @@ the original plan, then invoke the same registered builder and independent check
         run_island_plan_builder() -> invoke By object without later orderers
         check_island_plan_oracles() -> check coverage, parents and collision lead
         append_stack_scene_layer() -> construct owned rectangular source graphs
+    Local skirt stack test -> slice a cube and compare plans with and without a skirt link
+        Layer::detach_overlap_links() -> isolate the top skirt without moving its source
+        run_island_plan_builder() -> rebuild the plan with the changed source graph
 */
 namespace {
 using namespace Slic3r;
@@ -3741,6 +3746,66 @@ TEST_CASE("Stack construction follows children and actual layer heights",
         REQUIRE(plan.groups[0].printing_catalog_ids.size() == 2);
         CHECK(plan.groups[0].layers.size() == 3);
     }
+}
+
+// With a short clearance lead, the upper skirt can stay in the same group only if it links to its predecessor.
+TEST_CASE("Island stacks join successive slices of a local skirt", "[plugins][printing-plan][island-stacks]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_object"},
+        {"complete_objects_one_first_layer", "0"}, {"complete_islands", "1"},
+        {"complete_objects_step", "0"}, {"complete_objects_one_skirt", "0"},
+        {"extruder_clearance_height", "0.15"}, {"extruder_clearance_radius", "1"},
+        {"skirt_distance", "5"}, {"skirts", "1"}, {"skirt_height", "3"}, {"min_skirt_length", "0"},
+        {"brim_width", "0"}, {"wipe_tower", "0"}, {"support_material", "0"},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}});
+    Model model;
+    Print print;
+    Test::init_print({make_cube(20., 20., 0.6)}, print, model, config);
+    print.set_status_silent();
+    print.process();
+    std::map<const LayerRegionIsland *, coord_t> sources;
+    Layer *top_skirt = nullptr;
+    for (Layer &layer : print.object(0).auxiliary_layers())
+        if (LayerAdhesionProperty::layer_is_normal_skirt(layer)) {
+            if (layer.scaled_print_z() == scale_to_layer_coord(0.6))
+                top_skirt = &layer;
+            for (const LayerSliceIsland &island : layer.islands())
+                for (const LayerRegionIsland &region : island.regions_islands())
+                    sources.emplace(&region, layer.scaled_print_z());
+        }
+    REQUIRE(top_skirt != nullptr);
+    REQUIRE(sources.size() == 3);
+    run_island_plan_builder(print);
+    check_island_plan_oracles(print, config);
+    // Locate each skirt exactly once by the region that supplied its paths.
+    const auto collect_skirt_groups = [&]() {
+        const PrintingPlan &plan = *print.printing_plan();
+        std::map<coord_t, size_t> groups;
+        for (size_t g = 0; g < plan.groups.size(); ++g)
+            for (const PrintingLayerGroup &layer : plan.groups[g].layers)
+                for (const PrintingToolGroup &tool : layer.tool_groups)
+                    for (const PrintingExtrusion &extrusion : tool.extrusions) {
+                        const auto source = sources.find(extrusion.region_island);
+                        if (source == sources.end())
+                            continue;
+                        CHECK(layer.print_z == source->second);
+                        CHECK(groups.emplace(source->second, g).second);
+                    }
+        REQUIRE(groups.size() == 3);
+        REQUIRE(groups.count(scale_to_layer_coord(0.2)) == 1);
+        REQUIRE(groups.count(scale_to_layer_coord(0.4)) == 1);
+        REQUIRE(groups.count(scale_to_layer_coord(0.6)) == 1);
+        return groups;
+    };
+    const std::map<coord_t, size_t> skirt_groups = collect_skirt_groups();
+    CHECK(skirt_groups.at(scale_to_layer_coord(0.4)) == skirt_groups.at(scale_to_layer_coord(0.6)));
+    // The same geometry and settings separate the upper skirts without their link.
+    top_skirt->detach_overlap_links();
+    run_island_plan_builder(print);
+    const std::map<coord_t, size_t> unlinked_groups = collect_skirt_groups();
+    CHECK(unlinked_groups.at(scale_to_layer_coord(0.4)) != unlinked_groups.at(scale_to_layer_coord(0.6)));
 }
 
 // Same-Z local skirts can overlap the radius envelope without obstructing the

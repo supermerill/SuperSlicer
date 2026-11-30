@@ -317,9 +317,9 @@ Owner: `Layer::m_islands`. **Freezing `m_slice` does not freeze `m_extrusions`.*
 | `m_infill_areas_bboxes` | Native cache recomputed with the areas | Host setter of the areas | Not directly exposed; the C infill bbox getter computes the first area |
 | `m_perimeter_slices` | Borrowed read-only collection through `layer_island_get_perimeter_slices()` | Filled by perimeter processing on main layers; empty otherwise | Derived source output, global `Print` freeze |
 | `m_support_demand` | ExPolygons asking for support; const getter `layer_island_get_support_demand()` | `STEP_SUPPORT_DEMAND` builds it. Providers through `STEP_SUPPORT` can refine it with `support_demand_get_island_mutable_v2(call, island)`, which checks the edit window | Emptied by the `STEP_SUPPORT_DEMAND` cleanup at a `Slicing` replay; read by support generation |
-| `overlaps_above` | Vector of links borrowing the upper islands | Final post-slicing rebuild | Main topology fixed from `Slicing` |
-| `overlaps_below` | Links to the layer below | Same phase | Same rule |
-| `Link::to` | Borrowed pointer to another island, exposed | Graph construction | Auxiliary layer removal and `LayerAccess::set_islands()` immediately detach reciprocal links before destroying islands. Neighbor lists on surviving islands no longer contain the destroyed islands; handles already borrowed to those islands are invalid |
+| `overlaps_above` | Links borrowing XY-overlapping islands at the next Z in the stack | `STEP_POST_SLICING` for object layers; support producers when they publish support links; `STEP_SKIRT_BRIM` and `STEP_FINALIZE_SLICING` for normal skirt, excluding first-layer-only skirt | Skirt links are cleared before reconstruction without destroying islands. `set_islands()` and auxiliary layer removal detach reciprocal links before destroying islands |
+| `overlaps_below` | Links borrowing overlapping islands at the previous Z in the stack | Same phases | Same rule |
+| `Link::to` | Borrowed pointer to another island, exposed | Graph construction | A graph rebuild can change the neighbor list while island handles remain valid. Replacing or destroying islands invalidates their handles |
 | `Link::area` | Native area, no C getter | Graph construction | Same topology; the API exposes the neighbors, not this area |
 | Base `m_properties` | Island metadata | Main up to `STEP_POST_SLICING`, auxiliary up to `STEP_FINALIZE_SLICING`, inclusive | Freeze helper (§1), no snapshot |
 

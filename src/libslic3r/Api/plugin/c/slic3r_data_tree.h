@@ -831,9 +831,14 @@ SLIC3R_HOST_API layer_region_island_handle *layer_island_get_or_create_region_is
 SLIC3R_HOST_API const layer_handle *layer_island_get_layer(const layer_island_handle *me);
 
 /*
-Borrow overlap links to islands on adjacent object layers. Counts are zero for
-null input; indexed access returns null out of range. Links are derived caches
-and become stale when either layer's islands or overlap graph is rebuilt.
+Borrow islands whose XY slices overlap at neighboring Z levels of the same
+stack. STEP_POST_SLICING rebuilds object links. Support producers build support
+links when they publish them. STEP_SKIRT_BRIM and STEP_FINALIZE_SLICING rebuild
+normal skirt links, excluding first-layer-only skirt.
+Counts are zero for null input; indexed access returns null out of range.
+Rebuilding links changes neighbor results without destroying islands. Replacing
+islands or removing an auxiliary layer invalidates handles to the destroyed
+islands and immediately removes their links from surviving islands.
 */
 SLIC3R_HOST_API uint32_t layer_island_count_lower_island(const layer_island_handle *me);
 SLIC3R_HOST_API const layer_island_handle *layer_island_get_lower_island(const layer_island_handle *me, uint32_t idx);
