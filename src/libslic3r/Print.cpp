@@ -59,6 +59,11 @@ Representative direct calls (branches are not a timeline):
         `-- collect_lowest_auxiliary_layer_extrusions(): rebuild the owned cache
             from global layers of the normal skirt at the lowest print Z
 
+    Print::skirt_first_layer()
+        |-- has_auxiliary_layer(): check for global first-layer-only skirt
+        |-- collect_auxiliary_layer_extrusions(): copy the extra loops
+        `-- collect_lowest_auxiliary_layer_extrusions(): append the lowest normal loops
+
     Print::process()
         |-- slice()
         |-- this->sort_object_instances_by_model_order()
@@ -973,6 +978,8 @@ const std::optional<ExtrusionEntityCollection> &Print::skirt_first_layer() const
         m_legacy_skirt_first_layer_cache.emplace();
         collect_auxiliary_layer_extrusions(
             *auxiliary_object, layer_is_first_layer_skirt_adhesion, *m_legacy_skirt_first_layer_cache);
+        collect_lowest_auxiliary_layer_extrusions(
+            *auxiliary_object, layer_is_normal_skirt_adhesion, *m_legacy_skirt_first_layer_cache);
     }
     return m_legacy_skirt_first_layer_cache;
 }

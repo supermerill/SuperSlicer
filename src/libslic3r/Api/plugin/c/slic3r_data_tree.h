@@ -128,12 +128,16 @@ typedef uint32_t raw_layer_adhesion_flag;
 #define RAW_LAYER_ADHESION_FLAG_FIRST_LAYER_ONLY 1u
 
 /*
-Built-in marker stored on auxiliary Layers that contain first-layer adhesion.
+Built-in payload stored on auxiliary layers for first-layer adhesion.
 
-Auxiliary layers are generic; this payload tells later code whether the layer
-contains brim or skirt geometry. `flags` refines the behavior inside that kind.
-For skirt, FIRST_LAYER_ONLY means the layer carries the special first-layer
-skirt loops that replace the normal skirt only on the first printed Z.
+Auxiliary layers have no adhesion kind of their own. This payload identifies
+brim or skirt geometry. For RAW_LAYER_ADHESION_KIND_SKIRT, FIRST_LAYER_ONLY
+marks extra loops on the first printed layer. A shared skirt places them at
+the lowest initial print Z, while a local skirt places them at the object's
+initial print Z. Consumers read every marked layer, so a producer must publish these extra loops
+only at that Z. They are read together with any normal skirt at the same Z.
+When skirts is zero and skirt_brim is positive, the default generator produces
+only these extra loops.
 */
 typedef struct c_layer_adhesion_property {
     raw_layer_adhesion_kind kind;

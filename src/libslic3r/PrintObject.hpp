@@ -180,6 +180,11 @@ public:
     std::vector<Polygons> project_and_append_custom_facets(const std::string &painting_key, EnforcerBlockerType type) const;
 
     /// skirts if done per copy and not per platter
+    // Rebuild the owned compatibility cache on every call from each owner's
+    // first-layer-only skirt loops followed by its normal skirt loops at the lowest
+    // print Z, in object-local coordinates. Return std::nullopt when no first-layer-only
+    // skirt exists. Shared loops come first, then each instance's loops in ascending
+    // index order. Each call resets the cache and invalidates references into its contents.
     [[deprecated("brim/skirt are stored in auxiliary layers; this accessor materializes a compatibility cache.")]]
     const std::optional<ExtrusionEntityCollection>& skirt_first_layer() const;
     // Rebuild the owned compatibility cache on every call from this object's normal

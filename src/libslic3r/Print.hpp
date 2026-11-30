@@ -294,6 +294,10 @@ public:
     // Produce a vector of PrintObjects in the order of their respective ModelObjects in print.model().
     std::vector<const PrintInstance*> sort_object_instances_by_model_order() const;
 
+    // Rebuild the owned compatibility cache on every call from the first-layer-only
+    // skirt loops followed by the normal skirt loops at the lowest print Z, in plate
+    // coordinates. Return std::nullopt when no first-layer-only skirt exists.
+    // Each call resets the cache and invalidates references into its contents from earlier calls.
     [[deprecated("brim/skirt are stored in auxiliary layers; this accessor materializes a compatibility cache.")]]
     const std::optional<ExtrusionEntityCollection>& skirt_first_layer() const;
     // Rebuild the owned compatibility cache on every call from the normal skirt
