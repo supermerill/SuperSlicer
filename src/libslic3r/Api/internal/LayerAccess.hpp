@@ -21,7 +21,9 @@ namespace ApiInternal {
 struct LayerAccess
 {
     static ExPolygons &slices_mutable(Layer &layer);
-    // Replaces the layer slices and rebuilds the islands; transactional, the source is moved only on success.
+    // Replace the layer's islands and slices in input order. The layer's islands must be unlocked.
+    // If allocation fails, the layer and source are unchanged. After all allocations succeed,
+    // detach reciprocal overlap links and move the source slices into the layer.
     static void set_islands(Layer &layer, ExPolygons &&new_islands);
     // Rebuilds the layer slices cache from the islands' slices; transactional.
     static void recompute_slices_from_islands(Layer &layer);

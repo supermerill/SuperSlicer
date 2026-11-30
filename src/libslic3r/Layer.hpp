@@ -40,8 +40,8 @@ namespace FillLightning {
 class LayerSliceIsland : public PluginPropertyContainer
 {
 public:
-    // only filled when Layer's LayerSliceIsland are locked.
-    // used by supportspotgenerator (badly)
+    // Borrow islands that overlap in XY at neighboring Z levels. Island
+    // replacement and auxiliary layer removal detach these links.
     struct Link
     {
         LayerSliceIsland* to;
@@ -193,6 +193,8 @@ public:
     bool                    empty() const;
     // After creating the slices on all layers, chain the islands overlapping in Z.
     static void             build_up_down_graph(Layer &below, Layer &above);
+    // Clear this layer's overlap links and their reciprocal entries without allocating; all non-null targets must be alive.
+    void                    detach_overlap_links() noexcept;
     // erase LayerRegion's 'slices' surfaces and recreate one from raw
     void                    restore_untyped_slices();
     // Slices merged into islands, to be used by the elephant foot compensation to trim the individual surfaces with the shrunk merged slices.

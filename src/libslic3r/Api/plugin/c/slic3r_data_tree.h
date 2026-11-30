@@ -1071,9 +1071,12 @@ SLIC3R_HOST_API layer_handle *object_add_auxiliary_layer(const object_handle *me
 /*
 Remove an auxiliary Layer previously returned by object_get_auxiliary_layer() or
 object_add_auxiliary_layer(). Returns non-zero on success and immediately
-invalidates layer plus every descendant handle borrowed from it. Other
-auxiliary Layer objects remain alive, but indices after the removed position
-shift down by one. Null, foreign or already removed handles return zero.
+invalidates layer plus every descendant handle borrowed from it. Overlap links
+to the removed islands are detached from surviving islands before destruction.
+Other auxiliary Layer objects remain alive, but indices after the removed
+position shift down by one. Null handles, handles the object may not edit in this
+phase, and handles with an address no listed layer has return zero; an already
+removed handle returns zero only while no later layer reuses its address.
 Only steps up to STEP_FINALIZE_SLICING may call it (debug builds assert it).
 */
 SLIC3R_HOST_API int32_t object_remove_auxiliary_layer(const object_handle *me, layer_handle *layer);

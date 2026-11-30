@@ -319,7 +319,7 @@ Owner: `Layer::m_islands`. **Freezing `m_slice` does not freeze `m_extrusions`.*
 | `m_support_demand` | ExPolygons asking for support; const getter `layer_island_get_support_demand()` | `STEP_SUPPORT_DEMAND` builds it. Providers through `STEP_SUPPORT` can refine it with `support_demand_get_island_mutable_v2(call, island)`, which checks the edit window | Emptied by the `STEP_SUPPORT_DEMAND` cleanup at a `Slicing` replay; read by support generation |
 | `overlaps_above` | Vector of links borrowing the upper islands | Final post-slicing rebuild | Main topology fixed from `Slicing` |
 | `overlaps_below` | Links to the layer below | Same phase | Same rule |
-| `Link::to` | Pointer to another island, exposed | Graph construction | Invalid if the target is rebuilt |
+| `Link::to` | Borrowed pointer to another island, exposed | Graph construction | Auxiliary layer removal and `LayerAccess::set_islands()` immediately detach reciprocal links before destroying islands. Neighbor lists on surviving islands no longer contain the destroyed islands; handles already borrowed to those islands are invalid |
 | `Link::area` | Native area, no C getter | Graph construction | Same topology; the API exposes the neighbors, not this area |
 | Base `m_properties` | Island metadata | Main up to `STEP_POST_SLICING`, auxiliary up to `STEP_FINALIZE_SLICING`, inclusive | Freeze helper (§1), no snapshot |
 

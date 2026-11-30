@@ -21,9 +21,17 @@ Test scenes
 |-- surface publication: check transfer, clearing and rejection on object layers
 |-- layer-height ranges: check every configured range
 |-- native island writes: compare slices, islands, infill areas and bounding boxes
+|-- overlap detachment
+|   |-- build_up_down_graph(): link consecutive auxiliary test layers
+|   |-- detach_overlap_links(): clear only affected neighbor references
+|   |-- set_islands(): replace islands and clear affected neighbor references
+|   |-- object_remove_auxiliary_layer(): remove one layer and clear affected neighbor references
+|   `-- remove_auxiliary_layers(): count selections and verify survivor order
 `-- supported roof: compare C/C++ borrowed perimeter slices with native collections
 */
 #include <catch2/catch.hpp>
+
+#include <array>
 
 #include "plugin_test_helpers.hpp"
 #include "test_data.hpp"
@@ -40,6 +48,7 @@ Test scenes
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/NativeAdhesionLayerHelpers.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/PrintRegion.hpp"
@@ -622,6 +631,80 @@ TEST_CASE("Layer native island writes publish consistent slices, islands and inf
     REQUIRE(layer.island(0).infill_areas_bboxes().size() == areas.size());
     for (size_t idx = 0; idx < areas.size(); ++idx)
         CHECK(layer.island(0).infill_areas_bboxes()[idx] == get_extents(areas[idx]));
+}
+
+// Prove that link detachment, island replacement and layer removal clear reciprocal links across layers.
+TEST_CASE("Auxiliary island edits detach reciprocal overlap links", "[plugins][auxiliary-layer][islands]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    PrintObject &object = print.mutable_auxiliary_object();
+    const coord_t height = scale_i(0.2);
+    const ExPolygons slices{rectangle_expolygon(0., 0., 10., 10.)};
+    for (size_t idx = 0; idx < 5; ++idx) {
+        Layer &layer = object.add_auxiliary_layer(idx, height, coord_t(idx + 1) * height);
+        ApiInternal::LayerAccess::set_islands(layer, ExPolygons(slices));
+        if (idx != 0)
+            Layer::build_up_down_graph(object.auxiliary_layer(idx - 1), layer);
+    }
+    Layer &bottom = object.auxiliary_layer(0);
+    Layer &middle = object.auxiliary_layer(1);
+    Layer &above = object.auxiliary_layer(2);
+    const Layer &next = object.auxiliary_layer(3);
+    const Layer &top = object.auxiliary_layer(4);
+    REQUIRE(bottom.island(0).overlaps_above.size() == 1);
+    REQUIRE(middle.island(0).overlaps_below.size() == 1);
+    REQUIRE(middle.island(0).overlaps_above.size() == 1);
+    REQUIRE(above.island(0).overlaps_below.size() == 1);
+    REQUIRE(bottom.island(0).overlaps_above.front().to == &middle.island(0));
+    REQUIRE(middle.island(0).overlaps_below.front().to == &bottom.island(0));
+    REQUIRE(middle.island(0).overlaps_above.front().to == &above.island(0));
+    REQUIRE(above.island(0).overlaps_below.front().to == &middle.island(0));
+
+    SECTION("Clear an island's links without destroying it") {
+        middle.detach_overlap_links();
+        CHECK(middle.island(0).overlaps_below.empty());
+        CHECK(middle.island(0).overlaps_above.empty());
+        CHECK(above.island(0).overlaps_below.empty());
+        CHECK(object.auxiliary_layers().size() == 5);
+    }
+    SECTION("Replace the linked islands") {
+        const ExPolygons replacement{rectangle_expolygon(1., 1., 9., 9.)};
+        ApiInternal::LayerAccess::set_islands(middle, ExPolygons(replacement));
+        REQUIRE(middle.islands().size() == 1);
+        CHECK(middle.island(0).get_slice() == replacement.front());
+        CHECK(middle.island(0).overlaps_below.empty());
+        CHECK(middle.island(0).overlaps_above.empty());
+        CHECK(above.island(0).overlaps_below.empty());
+    }
+    SECTION("Remove a linked layer through the C API") {
+        REQUIRE(object_remove_auxiliary_layer(object_view(object).handle(),
+                                              reinterpret_cast<layer_handle *>(&middle)) != 0);
+        REQUIRE(object.auxiliary_layers().size() == 4);
+        CHECK(&object.auxiliary_layer(1) == &above);
+        CHECK(above.island(0).overlaps_below.empty());
+        const layer_island_handle *above_island = reinterpret_cast<const layer_island_handle *>(&above.island(0));
+        CHECK(layer_island_count_lower_island(above_island) == 0);
+    }
+    SECTION("Remove two linked layers while visiting each original layer once") {
+        std::array<int, 5> visits{};
+        remove_auxiliary_layers(object, [&visits](const Layer &layer) {
+            ++visits.at(layer.id());
+            return layer.id() == 1 || layer.id() == 2;
+        });
+        CHECK(visits == (std::array<int, 5>{1, 1, 1, 1, 1}));
+        REQUIRE(object.auxiliary_layers().size() == 3);
+        CHECK(&object.auxiliary_layer(0) == &bottom);
+        CHECK(&object.auxiliary_layer(1) == &next);
+        CHECK(&object.auxiliary_layer(2) == &top);
+        CHECK(next.island(0).overlaps_below.empty());
+    }
+
+    CHECK(bottom.island(0).overlaps_above.empty());
+    REQUIRE(next.island(0).overlaps_above.size() == 1);
+    REQUIRE(top.island(0).overlaps_below.size() == 1);
+    CHECK(next.island(0).overlaps_above.front().to == &top.island(0));
+    CHECK(top.island(0).overlaps_below.front().to == &next.island(0));
 }
 
 // Slice a supported roof and compare borrowed collections with their owners after perimeter and support publication.

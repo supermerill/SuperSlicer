@@ -83,6 +83,10 @@ Representative direct calls (branches are not a timeline):
     object_get_convex_hull_bounding_box()
         `-- PrintObject::convex_hull_bounding_box(): copy centered model bounds
 
+    object_remove_auxiliary_layer()
+        |-- Slic3r::data_tree_editable(): check whether the caller may edit the object
+        `-- Layer::detach_overlap_links(): clear neighbor references before destruction
+
     layer_region_island_set_fill_surfaces()
         |-- Slic3r::to_layer_region_island()
         |-- island->regions()
@@ -1499,6 +1503,7 @@ int32_t object_remove_auxiliary_layer(const object_handle *me, layer_handle *lay
     });
     if (it == layers.end())
         return 0;
+    target->detach_overlap_links();
     layers.erase(it);
     return 1;
 }

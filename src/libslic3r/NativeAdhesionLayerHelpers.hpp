@@ -42,7 +42,7 @@ The helpers classify, traverse and place adhesion geometry:
 - test an auxiliary layer with a small predicate;
 - append owned copies of extrusion roots from all matched layers, or only
   the matched layers at the lowest print Z;
-- remove matched auxiliary layers;
+- remove matched auxiliary layers after detaching their overlap links;
 - visit matched extrusion roots for post-processing;
 - project the physical layer slice points used by first-layer hull rebuilding.
 
@@ -118,10 +118,9 @@ void collect_lowest_auxiliary_layer_extrusions(const PrintObject &object,
                                                ExtrusionEntity &dst);
 
 /*
-Remove every auxiliary layer matched by matches_layer. The predicate can be a
-named helper or a lambda with the shape `bool(const Layer&)`; keep it side
-effect free because this helper mutates the PrintObject layer list during the
-walk.
+Apply matches_layer once per non-null layer, without changing the layer list
+or its links inside the predicate. Detach the matched layers' overlap links
+before destroying them, and keep the surviving layers in their original order.
 */
 template<class MatchesLayer>
 void remove_auxiliary_layers(PrintObject &object, MatchesLayer matches_layer);
@@ -233,12 +232,13 @@ template<class MatchesLayer>
 void remove_auxiliary_layers(PrintObject &object, MatchesLayer matches_layer)
 {
     LayerUPtrs &layers = object.mutable_auxiliary_layers();
-    layers.erase(std::remove_if(layers.begin(),
-                                layers.end(),
-                                [&matches_layer](const LayerUPtr &layer) {
-                                    return layer != nullptr && matches_layer(*layer);
-                                }),
-                 layers.end());
+    const LayerUPtrs::iterator tail = std::stable_partition(layers.begin(), layers.end(), [&matches_layer](const LayerUPtr &layer) {
+        return layer == nullptr || !matches_layer(*layer);
+    });
+    // Every overlap target remains alive until the whole matched group has been detached.
+    for (LayerUPtrs::iterator it = tail; it != layers.end(); ++it)
+        (*it)->detach_overlap_links();
+    layers.erase(tail, layers.end());
 }
 
 template<class MatchesLayer>
