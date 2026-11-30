@@ -3396,7 +3396,7 @@ TEST_CASE("Height G-code barriers partition the complete By object plan",
         {"complete_objects_one_first_layer", prefix ? "1" : "0"},
         {"complete_objects_step_max_z", tail ? "0.7" : "0"},
         {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
-        {"skirts", skirt ? "1" : "0"}, {"skirt_height", "8"}, {"skirt_distance", "2"},
+        {"skirts", skirt ? "1" : "0"}, {"skirt_height", production_skirt ? "8" : "1"}, {"skirt_distance", "2"},
         {"skirt_per_object", "0"}, {"brim_width", "0"}, {"wipe_tower", "0"},
         {"perimeters", "1"}, {"fill_density", "0%"}, {"top_solid_layers", "0"},
         {"bottom_solid_layers", "0"}, {"extruder_clearance_radius", skirt ? "0" : "10"},
@@ -3518,6 +3518,7 @@ TEST_CASE("Height G-code barriers partition the complete By object plan",
     }
     bool reached = false;
     size_t below = 0, above = 0, skirt_below = 0, skirt_above = 0;
+    std::set<coord_t> skirt_z;
     for (const PrintingGroup &group : plan.groups) {
         REQUIRE_FALSE(group.layers.empty());
         const bool upper_group = group.layers.front().print_z >= scale_to_layer_coord(barrier);
@@ -3531,6 +3532,8 @@ TEST_CASE("Height G-code barriers partition the complete By object plan",
             for (const PrintingToolGroup &tool : layer.tool_groups)
                 for (const PrintingExtrusion &extrusion : tool.extrusions)
                     if (extrusion.printing_catalog_id == PRINTING_OBJECT_INSTANCE_ID_NONE) {
+                        if (production_skirt)
+                            skirt_z.insert(layer.print_z);
                         if (upper) ++skirt_above;
                         else ++skirt_below;
                     }
@@ -3544,11 +3547,22 @@ TEST_CASE("Height G-code barriers partition the complete By object plan",
     }
     if (production_skirt) {
         REQUIRE(print.auxiliary_object() != nullptr);
-        REQUIRE_FALSE(print.auxiliary_object()->auxiliary_layers().empty());
+        size_t normal_skirt_count = 0;
+        std::set<coord_t> published_z, object_z;
         for (const Layer &layer : print.auxiliary_object()->auxiliary_layers())
-            CHECK(layer.scaled_print_z() == scale_to_layer_coord(0.2));
+            if (LayerAdhesionProperty::layer_is_normal_skirt(layer)) {
+                ++normal_skirt_count;
+                published_z.insert(layer.scaled_print_z());
+            }
+        REQUIRE(print.object(0).layers().size() == 8);
+        for (const Layer &layer : print.object(0).layers())
+            object_z.insert(layer.scaled_print_z());
+        CHECK(normal_skirt_count == 8);
+        CHECK(published_z.size() == 8);
+        CHECK(published_z == object_z);
+        CHECK(skirt_z == published_z);
         CHECK(skirt_below > 0);
-        CHECK(skirt_above == 0);
+        CHECK(skirt_above > 0);
     }
     // Same-Z rows do not create repeated groups; empty outer bands create none.
     const size_t groups = plan.groups.size();
