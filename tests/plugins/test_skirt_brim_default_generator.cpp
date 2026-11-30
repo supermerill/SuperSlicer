@@ -159,6 +159,10 @@ centers can lie inside a hole while bead width overlaps its edge.
     |-- StepPipeline::run_gcode(): order and export the leading adhesion and the object
     `-- GCodeReader::parse_buffer(): verify the selected tool
 
+    Direct trim cases
+    |-- run_brim_trim(): clip the prepared layers without rerunning their generators
+    `-- object_brim_auxiliary_layers(): inspect unioned islands, tools and copy order
+
     The five brim publication scenarios add their own checks:
     |-- complete-object origin pattern
     |   `-- check_isolated_brim_bounds() against the origin slice; keep original instances
@@ -463,6 +467,9 @@ void check_three_layer_skirt(const std::vector<Layer *> &stack);
 
 // Require at least one path and compare every path's stored width with the expected width in mm.
 void check_extrusion_widths(const ExtrusionEntity &root, double expected_width);
+
+// Run only the trim plugin in the Print's execution, without regenerating adhesion.
+void run_brim_trim(Print &print);
 
 // Check both views of one island's neighbors, including each reciprocal link and area.
 void check_skirt_neighbors(const Layer &layer, const std::vector<const Layer *> &below,
@@ -4244,6 +4251,142 @@ void check_extrusion_widths(const ExtrusionEntity &root, double expected_width)
     };
     inspect(inspect, root);
     REQUIRE(paths > 0);
+}
+
+} // namespace
+
+// Overlapping paths of different tools survive in separate extrusion buckets of one unioned island.
+TEST_CASE("Trim republishes overlapping brim tool footprints in one layer",
+          "[plugins][brim][skirt-brim]")
+{
+    DynamicPrintConfig config = skirt_test_config(1, 0, false);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"}, {"brim_width", "5"},
+        {"draft_shield", "enabled"}, {"skirt_distance", "1"}, {"brim_skirt_trim", "1"}});
+    PreparedBrimPrint prepared;
+    run_until_skirt_brim(prepared, config, false);
+    PrintObject &owner = prepared.print.mutable_auxiliary_object();
+    Layer *source = nullptr;
+    for (Layer &layer : owner.auxiliary_layers())
+        if (layer_is_brim_adhesion(layer))
+            source = &layer;
+    REQUIRE(source != nullptr);
+    REQUIRE(source->islands().size() == 1);
+    LayerSliceIsland &island = source->island(0);
+    REQUIRE(island.regions_islands().size() == 1);
+    const ExtrusionEntity original = island.regions_island(0).extrusion(LayerRegionIsland::PERIMETERS);
+    REQUIRE_FALSE(original.empty());
+    island.mutable_regions_islands().clear();
+    for (extruder_index_t tool : {0, 1}) {
+        ExtrusionEntity &part = island.add_region_island(island.regions(), tool)
+            .mutable_extrusion(LayerRegionIsland::PERIMETERS);
+        part = original;
+        if (tool == 1)
+            part.translate(Point::new_scale(0.05, 0.));
+    }
+    run_brim_trim(prepared.print);
+
+    const std::vector<const Layer *> layers = object_brim_auxiliary_layers(owner);
+    REQUIRE(layers.size() == 1);
+    REQUIRE(layers.front()->islands().size() == 1);
+    std::vector<extruder_index_t> tools;
+    for (const LayerSliceIsland &result : layers.front()->islands())
+        for (const LayerRegionIsland &region : result.regions_islands()) {
+            REQUIRE(region.has_extrusions());
+            tools.push_back(region.extruder_id());
+        }
+    CHECK(tools == std::vector<extruder_index_t>{0, 1});
+}
+
+// Give real brim paths concrete tools before running trim, without relying on generator tool selection.
+TEST_CASE("Object brim trim keeps equal-Z copy order, tools and path permissions",
+          "[plugins][brim][skirt-brim]")
+{
+    const bool shared = GENERATE(false, true);
+    DynamicPrintConfig config = skirt_test_config(1, 0, false);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"}, {"brim_width", "5"}, {"brim_per_object", "1"},
+        {"draft_shield", "enabled"}, {"skirt_distance", "1"}, {"brim_skirt_trim", "1"}});
+    PreparedBrimPrint prepared;
+    Test::init_print({make_cube(5., 5., 0.8)}, prepared.print, prepared.model, config);
+    ModelObject &model = prepared.model.objects().front();
+    model.instances.front()->set_offset(Vec3d(50., 50., 0.));
+    model.add_instance(*model.instances.front())->set_offset(Vec3d(80., 50., 0.));
+    prepared.print.apply(prepared.model, config);
+    run_prepared_print_until_skirt_brim(prepared, false);
+
+    PrintObject &object = prepared.print.object(0);
+    const std::vector<const Layer *> sources = object_brim_auxiliary_layers(object);
+    REQUIRE(sources.size() == 2);
+    const coord_t z = sources.front()->scaled_print_z();
+    std::vector<uint32_t> expected_owners;
+    std::vector<extruder_index_t> expected_tools;
+    std::map<uint32_t, double> source_lengths;
+    for (Layer &layer : object.auxiliary_layers()) {
+        if (!layer_is_brim_adhesion(layer))
+            continue;
+        CHECK(layer.scaled_print_z() == z);
+        const LayerInstanceProperty *owner = layer.get_property<LayerInstanceProperty>();
+        REQUIRE(owner != nullptr);
+        REQUIRE(owner->object_instance_idx < 2);
+        const extruder_index_t tool = extruder_index_t(owner->object_instance_idx);
+        REQUIRE(layer.islands().size() == 1);
+        LayerSliceIsland &island = layer.island(0);
+        REQUIRE(island.regions_islands().size() == 1);
+        const ExtrusionEntity root = island.regions_island(0).extrusion(LayerRegionIsland::PERIMETERS);
+        REQUIRE_FALSE(root.empty());
+        island.mutable_regions_islands().clear();
+        ExtrusionEntity &part = island.add_region_island(island.regions(), tool)
+            .mutable_extrusion(LayerRegionIsland::PERIMETERS);
+        part = root;
+        expected_owners.push_back(owner->object_instance_idx);
+        expected_tools.push_back(tool);
+        source_lengths.emplace(owner->object_instance_idx, extrusion_tree_length_mm(root));
+    }
+    REQUIRE(source_lengths.size() == 2);
+    if (shared) {
+        // An unmarked source projects onto both copies in ascending instance order.
+        remove_auxiliary_layers(object, [source = sources.back()](const Layer &layer) { return &layer == source; });
+        REQUIRE(const_cast<Layer *>(sources.front())->remove_property<LayerInstanceProperty>());
+        const double shared_length = source_lengths.at(expected_owners.front());
+        source_lengths = {{0, shared_length}, {1, shared_length}};
+        expected_owners = {0, 1};
+        expected_tools = {expected_tools.front(), expected_tools.front()};
+    }
+    run_brim_trim(prepared.print);
+
+    const std::vector<const Layer *> trimmed_layers = object_brim_auxiliary_layers(object);
+    REQUIRE(trimmed_layers.size() == expected_owners.size());
+    for (size_t index = 0; index < trimmed_layers.size(); ++index) {
+        const Layer &layer = *trimmed_layers[index];
+        CHECK(layer.scaled_print_z() == z);
+        const LayerInstanceProperty *owner = layer.get_property<LayerInstanceProperty>();
+        REQUIRE(owner != nullptr);
+        CHECK(owner->object_instance_idx == expected_owners[index]);
+        REQUIRE_FALSE(layer.islands().empty());
+        const LayerRegionIslandCRefs regions = layer.island(0).regions_islands();
+        REQUIRE(regions.size() == 1);
+        CHECK(regions.front().extruder_id() == expected_tools[index]);
+        const ExtrusionEntity &published = regions.front().extrusion(LayerRegionIsland::PERIMETERS);
+        REQUIRE(published.children().size() == 1);
+        const ExtrusionEntity &trimmed = published.child(0);
+        CHECK_FALSE(trimmed.can_sort());
+        CHECK_FALSE(trimmed.can_reverse());
+        const double length = extrusion_tree_length_mm(trimmed);
+        CHECK(length > 0.);
+        CHECK(length < source_lengths.at(expected_owners[index]));
+    }
+}
+
+namespace {
+
+void run_brim_trim(Print &print)
+{
+    Orchestrator &orchestrator = Orchestrator::instance();
+    Plugin *plugin = orchestrator.get_plugin(DEFAULT_BRIM_SKIRT_TRIM);
+    REQUIRE(plugin != nullptr);
+    run_ctx_skirt_brim payload{reinterpret_cast<print_handle *>(&print)};
+    print.set_running_step(STEP_SKIRT_BRIM);
+    const ScopeGuard reset_step([&print]() { print.set_running_step(STEP_NONE); });
+    Test::Plugins::run_pipeline_plugin(orchestrator, print, STEP_SKIRT_BRIM, *plugin, &payload);
 }
 
 } // namespace
