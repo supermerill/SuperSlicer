@@ -19,8 +19,6 @@
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/SkirtBrimStepViews.hpp"
-#include "libslic3r/ClipperUtils.hpp"
-#include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/PrintObject.hpp"
 
 /*
@@ -81,6 +79,10 @@ Representative direct calls (branches are not a timeline):
         |-- append_trimmed_brim_tree()
         |-- remove_auxiliary_layers()
         `-- publish_brim()
+
+    publish_brim()
+        |-- adhesion_subject_from_extrusions(): build the subject from the remaining paths
+        `-- publish_adhesion_extrusions_to_auxiliary_layer(): move the tree with its brim tag
 */
 
 namespace slic3r_api { namespace SkirtBrim { namespace DefaultBrimSkirtTrimPlugin {
@@ -256,19 +258,6 @@ void append_trimmed_brim_tree(storage_handle *storage,
         append_trimmed_brim_tree(storage, entity.child(child_idx), trim_area, out);
 }
 
-Slic3r::ExPolygons brim_subject_from_extrusion(const ExtrusionEntity &extrusion)
-{
-    /*
-    Auxiliary brim layers need an area subject, while the trimmed result is an
-    extrusion tree. Reuse the native cover computation here because the trim
-    plugin is built into the host and the API has no cover-by-width helper yet.
-    */
-    const Slic3r::ExtrusionEntity *native =
-        reinterpret_cast<const Slic3r::ExtrusionEntity *>(extrusion.handle());
-    Slic3r::Polygons coverage = native->polygons_covered_by_width(float(SCALED_EPSILON));
-    return coverage.empty() ? Slic3r::ExPolygons{} : Slic3r::union_ex(coverage);
-}
-
 bool publish_brim(storage_handle *storage,
                   orchestrator_handle *orchestrator,
                   const Print &print,
@@ -282,23 +271,14 @@ bool publish_brim(storage_handle *storage,
     if (storage == nullptr || brim.empty())
         return false;
 
-    Slic3r::ExPolygons subject = brim_subject_from_extrusion(brim.readonly());
+    const std::vector<AdhesionExtrusionPart> parts{{EXTRUDER_ID_UNKNOWN, brim.mutable_view()}};
+    const StoredExPolygonCollection subject = adhesion_subject_from_extrusions(storage, parts);
     if (subject.empty())
         return false;
 
-    const ExPolygonCollection subject_view(reinterpret_cast<const expolygon_collection_handle *>(&subject));
-
-    return publish_adhesion_extrusion_to_auxiliary_layer(storage,
-                                                         orchestrator,
-                                                         print,
-                                                         object,
-                                                         subject_view,
-                                                         height,
-                                                         print_z,
-                                                         slice_z,
-                                                         RAW_LAYER_ADHESION_KIND_BRIM,
-                                                         0,
-                                                         brim.mutable_view(), owner_instance);
+    return publish_adhesion_extrusions_to_auxiliary_layer(
+        storage, orchestrator, print, object, subject.readonly(), height, print_z, slice_z,
+        RAW_LAYER_ADHESION_KIND_BRIM, 0, parts, owner_instance);
 }
 
 bool trim_print_brim(storage_handle *storage,

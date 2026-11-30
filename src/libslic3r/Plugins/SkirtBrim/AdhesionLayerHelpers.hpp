@@ -6,6 +6,7 @@
 #define slic3r_Plugins_SkirtBrim_AdhesionLayerHelpers_hpp_
 
 #include <optional>
+#include <vector>
 
 #include "libslic3r/Api/plugin/cpp/AuxiliaryLayerHelpers.hpp"
 
@@ -18,33 +19,55 @@ Adhesion layer helpers
 The public auxiliary-layer API builds a region-aware Layer from a 2D subject,
 but deliberately does not decide what that layer means. These helpers contain
 the conventions shared specifically by the built-in skirt and brim plugins:
-tag the layer as adhesion output, store its generated tree in the perimeter
-bucket, and retrieve or remove that output during later skirt/brim passes.
+tag the layer as adhesion output, store its generated trees in perimeter
+buckets by extruder, and retrieve or remove that output during later passes.
 
 Keeping these decisions beside their consumers prevents a future auxiliary
 feature from accidentally inheriting skirt/brim storage rules merely because it
 uses the same generic Layer construction primitive.
 
-Real-object geometry stays in object coordinates and may be restricted to one
-physical instance through owner_instance. Global auxiliary-object geometry is
-already in plate coordinates. For example, publish an instance-local brim with
-RAW_LAYER_ADHESION_KIND_BRIM, flags zero and that instance's original index;
-leave owner_instance unset for a local pattern shared by all copies.
+Real-object geometry stays in object coordinates. Restrict it to one physical
+instance with owner_instance, or leave owner_instance unset for a shared
+pattern. Global auxiliary-object geometry is already in plate coordinates.
+Use EXTRUDER_ID_UNKNOWN for a tree without an assigned extruder.
+
+To publish a brim for one instance, borrow a tree from storage, build its
+covered area, and move the tree into a layer marked for that instance:
+
+    const std::vector<AdhesionExtrusionPart> parts{{extruder_id, brim.mutable_view()}};
+    const StoredExPolygonCollection subject = adhesion_subject_from_extrusions(storage, parts);
+    const bool published = publish_adhesion_extrusions_to_auxiliary_layer(
+        storage, orchestrator, print, object, subject.readonly(), height, print_z,
+        slice_z, RAW_LAYER_ADHESION_KIND_BRIM, 0, parts, owner_instance);
 */
 
-// Borrow subject/root handles in real-object local or global-auxiliary plate coordinates, create the owner's layer and move its root with optional real-instance provenance; return false and remove incomplete output on failure, while allocation failures propagate.
-bool publish_adhesion_extrusion_to_auxiliary_layer(storage_handle *storage,
-                                                   orchestrator_handle *orchestrator,
-                                                   const Print &print,
-                                                   const Object &object,
-                                                   const ExPolygonCollection &subject,
-                                                   coord_t height,
-                                                   coord_t print_z,
-                                                   coord_t slice_z,
-                                                   raw_layer_adhesion_kind kind,
-                                                   raw_layer_adhesion_flag flags,
-                                                   MutableExtrusionEntity extrusion,
-                                                   std::optional<uint32_t> owner_instance = std::nullopt);
+// Non-owning view of an extrusion tree paired with its extruder ID; publication moves the tree into the layer.
+struct AdhesionExtrusionPart {
+    extruder_index_t extruder_id = EXTRUDER_ID_UNKNOWN;
+    MutableExtrusionEntity extrusion;
+};
+
+// Owning counterpart to AdhesionExtrusionPart; keeps a generated tree in storage until a mutable view is published.
+struct OwnedAdhesionExtrusionPart {
+    extruder_index_t extruder_id = EXTRUDER_ID_UNKNOWN;
+    StoredExtrusionEntity extrusion;
+};
+
+// Union the areas covered by all valid, non-empty trees into polygons owned by storage, without consuming the trees.
+// Precondition: storage must be non-null. Returns an empty collection if no tree produces any area.
+StoredExPolygonCollection adhesion_subject_from_extrusions(storage_handle *storage,
+                                                          const std::vector<AdhesionExtrusionPart> &parts);
+
+// Move the trees into the first island's perimeter buckets by extruder and return true on success.
+// Returns false without creating a layer if required handles, subject, or parts are invalid or empty.
+// If a later step fails or throws (including a duplicate aliased part), remove the incomplete layer
+// and destroy any trees already moved. Exceptions propagate.
+bool publish_adhesion_extrusions_to_auxiliary_layer(
+    storage_handle *storage, orchestrator_handle *orchestrator,
+    const Print &print, const Object &object, const ExPolygonCollection &subject,
+    coord_t height, coord_t print_z, coord_t slice_z, raw_layer_adhesion_kind kind,
+    raw_layer_adhesion_flag flags, const std::vector<AdhesionExtrusionPart> &parts,
+    std::optional<uint32_t> owner_instance = std::nullopt);
 
 inline bool layer_is_brim_adhesion(const Layer &layer)
 {

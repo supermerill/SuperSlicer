@@ -25,7 +25,6 @@
 #include "libslic3r/Api/plugin/cpp/PrintHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/SkirtBrimStepViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
-#include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Layer.hpp"
 
 /*
@@ -77,8 +76,14 @@ Representative direct calls (branches are not a timeline):
 
     generate_default_skirt()
         |-- make_skirt()
+        |-- prepare_local_skirt_geometry(): calculate coverage for placement checks
+        |   `-- adhesion_subject_from_extrusions(): merge the printed coverage of normal and first-layer-only skirts
         |-- publish_object_skirt()
         `-- publish_print_skirt()
+
+    publish_skirt_tree() (called by both publication paths)
+        |-- adhesion_subject_from_extrusions(): build the subject from the printed width
+        `-- publish_adhesion_extrusions_to_auxiliary_layer(): move the tree with its skirt tag
 */
 
 namespace slic3r_api { namespace SkirtBrim { namespace DefaultSkirtGeneratorPlugin {
@@ -240,10 +245,7 @@ std::string local_skirt_conflict(const std::vector<std::vector<LocalSkirtGeometr
 
 // Project slices and auxiliary layers once and cache both filled envelopes and deposited skirt coverage.
 std::vector<std::vector<LocalSkirtGeometry>> prepare_local_skirt_geometry(
-    const Print &print, const std::vector<std::vector<SkirtOutput>> &outputs, SkirtArea &global);
-
-// Collect the deposited width of normal and first-layer-only skirt loops without filling their holes.
-Slic3r::ExPolygons local_skirt_coverage(const SkirtOutput &output);
+    storage_handle *storage, const Print &print, const std::vector<std::vector<SkirtOutput>> &outputs, SkirtArea &global);
 
 // Place and merge owned polygons, optionally fill their holes, and compute the resulting box.
 SkirtArea make_skirt_area(Slic3r::ExPolygons polygons, c_point shift = {}, bool fill_holes = false);
@@ -743,21 +745,6 @@ SkirtOutput make_skirt(storage_handle *storage,
     return output;
 }
 
-StoredExPolygonCollection skirt_subject_from_extrusion(storage_handle *storage, const StoredExtrusionEntity &extrusion)
-{
-    StoredExPolygonCollection stored_subject(storage);
-    const Slic3r::ExtrusionEntity *native =
-        reinterpret_cast<const Slic3r::ExtrusionEntity *>(extrusion.readonly().handle());
-    if (native == nullptr || native->empty())
-        return stored_subject;
-
-    const Slic3r::Polygons coverage = native->polygons_covered_by_width(float(SCALED_EPSILON));
-    Slic3r::ExPolygons subject = coverage.empty() ? Slic3r::ExPolygons{} : union_ex(coverage);
-    for (const Slic3r::ExPolygon &expolygon : subject)
-        stored_subject.push_back(ExPolygon(reinterpret_cast<const expolygon_handle *>(&expolygon)));
-    return stored_subject;
-}
-
 bool publish_skirt_tree(storage_handle *storage,
                         orchestrator_handle *orchestrator,
                         const Print &print,
@@ -770,21 +757,15 @@ bool publish_skirt_tree(storage_handle *storage,
     if (extrusion.empty())
         return true;
 
-    StoredExPolygonCollection subject = skirt_subject_from_extrusion(storage, extrusion);
+    const std::vector<AdhesionExtrusionPart> parts{{EXTRUDER_ID_UNKNOWN, extrusion.mutable_view()}};
+    const StoredExPolygonCollection subject = adhesion_subject_from_extrusions(storage, parts);
     if (subject.empty())
         return false;
 
-    return publish_adhesion_extrusion_to_auxiliary_layer(storage,
-                                                         orchestrator,
-                                                         print,
-                                                         object,
-                                                         subject.readonly(),
-                                                         reference_layer.height(),
-                                                         reference_layer.print_z(),
-                                                         reference_layer.slice_z(),
-                                                         RAW_LAYER_ADHESION_KIND_SKIRT,
-                                                         flags,
-                                                          extrusion.mutable_view(), owner_instance);
+    return publish_adhesion_extrusions_to_auxiliary_layer(
+        storage, orchestrator, print, object, subject.readonly(), reference_layer.height(),
+        reference_layer.print_z(), reference_layer.slice_z(), RAW_LAYER_ADHESION_KIND_SKIRT,
+        flags, parts, owner_instance);
 }
 
 Layer first_print_layer_or_throw(const std::vector<Object> &objects)
@@ -838,19 +819,6 @@ void publish_object_skirt(storage_handle *storage,
         throw std::runtime_error("Default skirt generator could not publish object first-layer skirt.");
 }
 
-Slic3r::ExPolygons local_skirt_coverage(const SkirtOutput &output)
-{
-    Slic3r::Polygons coverage;
-    for (const StoredExtrusionEntity *tree : {&output.skirt, &output.first_layer}) {
-        const Slic3r::ExtrusionEntity *native =
-            reinterpret_cast<const Slic3r::ExtrusionEntity *>(tree->readonly().handle());
-        if (native == nullptr || native->empty()) continue;
-        Slic3r::Polygons part = native->polygons_covered_by_width(float(SCALED_EPSILON));
-        coverage.insert(coverage.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
-    }
-    return Slic3r::union_ex(coverage);
-}
-
 SkirtArea make_skirt_area(Slic3r::ExPolygons polygons, const c_point shift, const bool fill_holes)
 {
     for (Slic3r::ExPolygon &area : polygons) {
@@ -870,7 +838,7 @@ bool skirt_envelope_overlaps(const SkirtArea &envelope, const SkirtArea &other)
 }
 
 std::vector<std::vector<LocalSkirtGeometry>> prepare_local_skirt_geometry(
-    const Print &print, const std::vector<std::vector<SkirtOutput>> &outputs, SkirtArea &global)
+    storage_handle *storage, const Print &print, const std::vector<std::vector<SkirtOutput>> &outputs, SkirtArea &global)
 {
     std::vector<std::vector<LocalSkirtGeometry>> geometry(print.object_count());
     // Global auxiliary geometry has no real-instance owner, even when it surrounds only this object.
@@ -893,7 +861,12 @@ std::vector<std::vector<LocalSkirtGeometry>> prepare_local_skirt_geometry(
             const c_point placement = object.instance_shift(copy);
             LocalSkirtGeometry &cached = geometry[object_idx][copy];
             cached.body = make_skirt_area(first->lslices(), placement);
-            cached.skirt = make_skirt_area(local_skirt_coverage(outputs[object_idx][copy]), placement);
+            const SkirtOutput &output = outputs[object_idx][copy];
+            StoredExPolygonCollection coverage = adhesion_subject_from_extrusions(
+                storage, {{EXTRUDER_ID_UNKNOWN, output.skirt.mutable_view()},
+                          {EXTRUDER_ID_UNKNOWN, output.first_layer.mutable_view()}});
+            cached.skirt = make_skirt_area(
+                std::move(*reinterpret_cast<Slic3r::ExPolygons *>(coverage.mutable_handle())), placement);
             cached.envelope = make_skirt_area(cached.skirt.polygons, {}, true);
         }
         // Enumerate a common layer's K projections once, not again inside each of the K copy comparisons.
@@ -966,7 +939,8 @@ void generate_default_skirt(PluginCall call, const run_ctx_skirt_brim &payload, 
         }
         // Record all decisions before publication; newly published skirts must not alter later decisions.
         SkirtArea global;
-        const std::vector<std::vector<LocalSkirtGeometry>> geometry = prepare_local_skirt_geometry(print, outputs, global);
+        const std::vector<std::vector<LocalSkirtGeometry>> geometry =
+            prepare_local_skirt_geometry(storage, print, outputs, global);
         std::vector<std::vector<bool>> accepted(print.object_count());
         std::vector<std::vector<std::string>> reasons(print.object_count());
         for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx)

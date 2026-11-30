@@ -117,8 +117,8 @@ The generation and publication branches are:
     `-- publish_brim_to_auxiliary_layer() using the object's first layer
 
     publish_brim_to_auxiliary_layer()
-    |-- brim_subject_from_extrusion() builds the full-width subject
-    `-- publish_adhesion_extrusion_to_auxiliary_layer()
+    |-- adhesion_subject_from_extrusions() builds the full-width subject
+    `-- publish_adhesion_extrusions_to_auxiliary_layer()
         `-- transfer the tree with a BRIM tag and reference-layer height/position
 */
 
@@ -237,9 +237,6 @@ bool same_brim_group_settings(const PrintObject &lhs, const PrintObject &rhs);
 // Build the running occupied area used to keep generated brim away from objects and negative patches.
 ExPolygons initial_unbrimmable_area(const std::vector<std::vector<PrintObject *>> &object_groups,
                                     bool brim_per_object);
-
-// Convert centerline brim extrusions into the 2D subject owned by the auxiliary layer.
-ExPolygons brim_subject_from_extrusion(const Slic3r::ExtrusionEntity &extrusion);
 
 // Select the extrusion flow used by per-object brim generation.
 Flow brim_flow_for_object(const Slic3r::Print &print, const PrintObject &object);
@@ -622,18 +619,6 @@ ExPolygons initial_unbrimmable_area(const std::vector<std::vector<PrintObject *>
     return brim_area;
 }
 
-ExPolygons brim_subject_from_extrusion(const Slic3r::ExtrusionEntity &extrusion)
-{
-    /*
-    Brim paths are stored as centerlines, but auxiliary layers own printable
-    area. Inflate every leaf by the width carried in its extrusion attributes,
-    then union the polygons so region/island reconstruction receives a clean
-    subject instead of a set of overlapping path covers.
-    */
-    Polygons coverage = extrusion.polygons_covered_by_width(float(SCALED_EPSILON));
-    return coverage.empty() ? ExPolygons{} : union_ex(coverage);
-}
-
 Flow brim_flow_for_object(const Slic3r::Print &print, const PrintObject &object)
 {
     std::set<extruder_index_t> extruders = print.object_extruders(PrintObjectPtrs{ const_cast<PrintObject *>(&object) });
@@ -708,26 +693,17 @@ bool publish_brim_to_auxiliary_layer(storage_handle *storage,
     if (storage == nullptr || brim.empty())
         return false;
 
-    ExPolygons subject = brim_subject_from_extrusion(brim);
+    const std::vector<AdhesionExtrusionPart> parts{
+        {EXTRUDER_ID_UNKNOWN, MutableExtrusionEntity(reinterpret_cast<extrusion_entity_handle *>(&brim))}};
+    const StoredExPolygonCollection subject = adhesion_subject_from_extrusions(storage, parts);
     if (subject.empty())
         return false;
 
     const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
-    const slic3r_api::ExPolygonCollection subject_view(
-        reinterpret_cast<const expolygon_collection_handle *>(&subject));
-
-    return publish_adhesion_extrusion_to_auxiliary_layer(
-        storage,
-        orchestrator,
-        print_view,
-        object,
-        subject_view,
-        reference_layer.scaled_height(),
-        reference_layer.scaled_print_z(),
-        scale_to_layer_coord(reference_layer.slice_z),
-        RAW_LAYER_ADHESION_KIND_BRIM,
-        0,
-        slic3r_api::MutableExtrusionEntity(reinterpret_cast<extrusion_entity_handle *>(&brim)), owner_instance);
+    return publish_adhesion_extrusions_to_auxiliary_layer(
+        storage, orchestrator, print_view, object, subject.readonly(), reference_layer.scaled_height(),
+        reference_layer.scaled_print_z(), scale_to_layer_coord(reference_layer.slice_z),
+        RAW_LAYER_ADHESION_KIND_BRIM, 0, parts, owner_instance);
 }
 
 void generate_per_object_brim(storage_handle *storage,

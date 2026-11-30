@@ -40,6 +40,7 @@
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/PluginProperty.hpp"
+#include "libslic3r/Plugins/SkirtBrim/AdhesionLayerHelpers.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/PrintObject.hpp"
@@ -122,6 +123,10 @@ centers can lie inside a hole while bead width overlaps its edge.
     |-- copy_skirt_layer() clones a published skirt layer at a chosen print Z
     |   `-- LayerAccess::set_islands() rebuilds islands for the copied layer
     `-- Print::skirt() or PrintObject::skirt() returns the lowest-Z paths in layer order
+
+    Tests for adhesion helpers
+    |-- adhesion_subject_from_extrusions(): merge overlapping path coverage without moving the paths
+    `-- publish_adhesion_extrusions_to_auxiliary_layer(): reject invalid or consumed parts without adding or changing a layer
 
     The five brim publication scenarios add their own checks:
     |-- complete-object origin pattern
@@ -2646,6 +2651,79 @@ TEST_CASE("Skirt accessors keep only the lowest normal skirt layers", "[plugins]
         for (size_t index = 0; index < std::min(actual.size(), expected.size()); ++index)
             check_winding_geometry(actual[index], expected[index]);
     }
+}
+
+// Reject an invalid view before moving any tree. Roll back the layer if an aliased part is already consumed.
+TEST_CASE("Skirt adhesion publication rolls back an invalid or consumed part", "[plugins][skirt-brim]")
+{
+    const bool alias = GENERATE(false, true);
+    CAPTURE(alias);
+    PreparedBrimPrint prepared;
+    run_until_skirt_brim(prepared, skirt_test_config(1, 0, false));
+    Print &print = prepared.print;
+    PrintObject &owner = print.mutable_auxiliary_object();
+    REQUIRE(owner.auxiliary_layers().size() == 1);
+    const Layer &neighbor = owner.auxiliary_layers().front();
+    const Polylines before = brim_layer_paths(neighbor);
+    REQUIRE_FALSE(before.empty());
+    const ExPolygons &subject = neighbor.lslices();
+    PluginStorage plugin_storage;
+    storage_handle *storage = reinterpret_cast<storage_handle *>(&plugin_storage);
+    const ExtrusionEntity &source =
+        neighbor.island(0).regions_islands().front().extrusion(LayerRegionIsland::PERIMETERS);
+    slic3r_api::StoredExtrusionEntity tree(storage, slic3r_api::ExtrusionEntity(
+        reinterpret_cast<const extrusion_entity_handle *>(&source)));
+    REQUIRE_FALSE(tree.empty());
+    const slic3r_api::MutableExtrusionEntity second = alias ? tree.mutable_view() : slic3r_api::MutableExtrusionEntity{};
+    print.set_running_step(STEP_SKIRT_BRIM);
+    const ScopeGuard reset_step([&print]() { print.set_running_step(STEP_NONE); });
+    CHECK_FALSE(slic3r_api::SkirtBrim::publish_adhesion_extrusions_to_auxiliary_layer(
+        storage, Orchestrator::instance().handle(),
+        slic3r_api::Print(reinterpret_cast<const print_handle *>(&print)),
+        slic3r_api::Object(reinterpret_cast<const object_handle *>(&owner)),
+        slic3r_api::ExPolygonCollection(reinterpret_cast<const expolygon_collection_handle *>(&subject)),
+        neighbor.scaled_height(), neighbor.scaled_print_z(), scale_to_layer_coord(neighbor.slice_z),
+        RAW_LAYER_ADHESION_KIND_SKIRT, 0, {{0, tree.mutable_view()}, {1, second}}));
+    CHECK(tree.empty() == alias);
+    REQUIRE(owner.auxiliary_layers().size() == 1);
+    REQUIRE(&owner.auxiliary_layers().front() == &neighbor);
+    const Polylines after = brim_layer_paths(neighbor);
+    REQUIRE(after.size() == before.size());
+    for (size_t i = 0; i < before.size(); ++i)
+        CHECK(after[i].points == before[i].points);
+}
+
+// Two paths on one line share a middle segment, but each extends beyond the other.
+TEST_CASE("Adhesion subject merges overlapping coverage from multiple parts", "[plugins][skirt-brim]")
+{
+    using slic3r_api::SkirtBrim::adhesion_subject_from_extrusions;
+    PluginStorage plugin_storage;
+    storage_handle *storage = reinterpret_cast<storage_handle *>(&plugin_storage);
+    ExtrusionEntity left(false, ArcPolyline(Points{{0, 0}, {scale_i(6.), 0}}));
+    ExtrusionEntity right(false, ArcPolyline(Points{{scale_i(4.), 0}, {scale_i(10.), 0}}));
+    const ExtrusionAttributes attributes(ExtrusionRole::Perimeter, ExtrusionFlow(0.2, 1.f, 0.2f));
+    left.add_property(attributes);
+    right.add_property(attributes);
+    const slic3r_api::MutableExtrusionEntity left_view(reinterpret_cast<extrusion_entity_handle *>(&left));
+    const slic3r_api::MutableExtrusionEntity right_view(reinterpret_cast<extrusion_entity_handle *>(&right));
+
+    const slic3r_api::StoredExPolygonCollection no_parts = adhesion_subject_from_extrusions(storage, {});
+    CHECK(no_parts.valid());
+    CHECK(no_parts.empty());
+    const slic3r_api::StoredExPolygonCollection invalid_part = adhesion_subject_from_extrusions(storage, {{0, {}}});
+    CHECK(invalid_part.valid());
+    CHECK(invalid_part.empty());
+
+    const slic3r_api::StoredExPolygonCollection subject =
+        adhesion_subject_from_extrusions(storage, {{0, left_view}, {1, right_view}});
+    REQUIRE(subject.size() == 1);
+    const ExPolygon &area = *reinterpret_cast<const ExPolygon *>(subject.readonly()[0].handle());
+    CHECK(area.contains(Point(scale_i(1.), scale_i(0.25))));
+    CHECK(area.contains(Point(scale_i(5.), scale_i(0.25))));
+    CHECK(area.contains(Point(scale_i(9.), scale_i(0.25))));
+    CHECK(area.area() / scale_d(1.) / scale_d(1.) == Approx(10.).margin(0.1));
+    CHECK_FALSE(left_view.empty());
+    CHECK_FALSE(right_view.empty());
 }
 
 TEST_CASE("Default skirt generator publishes skirt-brim as first-layer-only skirt", "[plugins][skirt-brim]")
