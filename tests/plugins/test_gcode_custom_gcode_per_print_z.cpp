@@ -44,6 +44,8 @@ from Model so malformed producer data and plugin-side validation can be tested
 without involving GUI persistence.
 SEMM checks use the ordering plugin's real height-marker visits, including
 empty visits for a color change on a tool that prints no object extrusion.
+The print mode check uses a prepared cube to supply object layers and adds a
+wipe tower that has neither an object nor a source region.
 */
 
 namespace {
@@ -400,6 +402,41 @@ TEST_CASE("Custom G-code per print Z plugin owns its script settings",
     // The scripts stay always editable: the plugin owns no activation rule.
     for (const Orchestrator::PluginGuiRule &rule : orchestrator.gui_rules().rules())
         CHECK(rule.owner != "gcode.custom_gcode_per_print_z");
+}
+
+// Both source tools on the object determine the print mode, even when the
+// group's catalog lists the wipe tower before the object.
+TEST_CASE("Custom height print mode accepts a regionless wipe tower",
+          "[plugins][gcode][custom-per-print-z][print-mode]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Slic3r::Test::PerimeterPluginTests::PreparedPerimeterPrint prepared;
+    Slic3r::Test::PerimeterPluginTests::prepare_cube_print(
+        prepared, Slic3r::Test::PerimeterPluginTests::perimeter_config({}));
+    Print &print = prepared.print;
+    configure_standard_firmware(print, 2);
+    const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
+    slic3r_api::PrintingPlan plan = printing_plan_view(print);
+    const uint32_t object_id = plan.find_or_add_object_instance(print_view.object(0), 0);
+    PrintObject &object = print.object(0);
+    const uint32_t tower_id = plan.add_synthetic_object_instance("Wipe tower", slic3r_api::Polygon(
+        reinterpret_cast<const polygon_handle *>(&object.layer(0).lslices().front().contour)));
+
+    LayerRegionIsland first_source({&object.layer(0).region(0)}, 0);
+    LayerRegionIsland second_source({&object.layer(0).region(0)}, 1);
+    PrintingGroup &group = print.mutable_printing_plan().groups.emplace_back();
+    group.printing_catalog_ids = {tower_id, object_id};
+    PrintingLayerGroup &layer = group.layers.emplace_back();
+    layer.print_z = scale_i(0.2);
+    PrintingToolGroup &first_tool = layer.tool_groups.emplace_back();
+    first_tool.extruder_id = 0;
+    append_empty_extrusion(first_tool, ExtrusionRole::WipeTower, tower_id);
+    append_empty_extrusion(first_tool, ExtrusionRole::Perimeter, object_id, &first_source);
+    PrintingToolGroup &second_tool = layer.tool_groups.emplace_back();
+    second_tool.extruder_id = 1;
+    append_empty_extrusion(second_tool, ExtrusionRole::Perimeter, object_id, &second_source);
+
+    CHECK(printing_plan_mode(print_view, plan) == CustomGCode::MultiExtruder);
 }
 
 // A height marker can add a second logical tool without adding object extrusion.

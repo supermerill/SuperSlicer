@@ -78,6 +78,13 @@ CustomGCodeColorTargets color_event_targets(const CustomGCodeTable &table, const
 // unchanged, so every consumer sees the same mode. Single-tool printers remain
 // SingleExtruder; API failures propagate without modifying the print or plan.
 Slic3r::CustomGCode::Mode printing_plan_mode(const Print &print, const ConstPrintingPlan &plan);
+
+// Match the extrusion's source layer against the object layers in the group.
+// Extrusions without a source region and catalog entries without an object
+// cannot supply a match.
+bool printing_extrusion_is_object(const ConstPrintingPlan &plan,
+                                  const ConstPrintingGroup &group,
+                                  const ConstPrintingExtrusion &extrusion);
 namespace {
 
 /*
@@ -262,7 +269,7 @@ bool printing_extrusion_is_object(const ConstPrintingPlan &plan,
                                   const ConstPrintingExtrusion &extrusion)
 {
     const LayerRegionIsland region_island = extrusion.region_island();
-    if (region_island.region_count() == 0)
+    if (!region_island.valid() || region_island.region_count() == 0)
         return false;
     const Layer source_layer = region_island.region(0).layer();
     for (uint32_t object_instance_idx = 0; object_instance_idx < group.object_instance_count(); ++object_instance_idx) {
@@ -270,7 +277,10 @@ bool printing_extrusion_is_object(const ConstPrintingPlan &plan,
         if (printing_catalog_id == UINT32_MAX ||
             printing_catalog_id >= plan.object_instance_count())
             continue;
-        const Object object = plan.object_instance(printing_catalog_id).object();
+        const PrintingObjectInstance instance = plan.object_instance(printing_catalog_id);
+        if (!instance.has_object())
+            continue;
+        const Object object = instance.object();
         for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx)
             if (object.layer(layer_idx).same_handle(source_layer))
                 return true;
