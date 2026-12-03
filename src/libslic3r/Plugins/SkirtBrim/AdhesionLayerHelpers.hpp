@@ -20,7 +20,7 @@ The public auxiliary-layer API builds a region-aware Layer from a 2D subject,
 but deliberately does not decide what that layer means. These helpers contain
 the conventions shared specifically by the built-in skirt and brim plugins:
 tag the layer as adhesion output, store its generated trees in perimeter
-buckets by extruder, and retrieve or remove that output during later passes.
+buckets by island and extruder, and retrieve or remove that output during later passes.
 
 Keeping these decisions beside their consumers prevents a future auxiliary
 feature from accidentally inheriting skirt/brim storage rules merely because it
@@ -58,8 +58,12 @@ struct OwnedAdhesionExtrusionPart {
 StoredExPolygonCollection adhesion_subject_from_extrusions(storage_handle *storage,
                                                           const std::vector<AdhesionExtrusionPart> &parts);
 
-// Move the trees into the first island's perimeter buckets by extruder and return true on success.
+// Move the trees into perimeter buckets by island and extruder; return true on success.
 // Returns false without creating a layer if required handles, subject, or parts are invalid or empty.
+// With multiple islands, use the unique final slice that contains the full printed width after
+// expanding by max(scaled resolution, SCALED_EPSILON) + SCALED_EPSILON for simplification and rounding.
+// Otherwise use the greatest overlap with the original slice, then the nearest slice if there is
+// no overlap. Equal scores keep the lowest island index. Use the subject if no final slices survive.
 // If a later step fails or throws (including a duplicate aliased part), remove the incomplete layer
 // and destroy any trees already moved. Exceptions propagate.
 bool publish_adhesion_extrusions_to_auxiliary_layer(

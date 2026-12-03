@@ -32,6 +32,7 @@
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/VolumeViews.hpp"
+#include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Config/ConfigOption.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/BoundingBox.hpp"
@@ -88,6 +89,9 @@ History scenes replace sliced layers with rectangular source graphs after releas
 the original plan, then invoke the same registered builder and independent checks.
 A generated local skirt checks that its lower link keeps neighboring skirt
 slices in the same stack when the clearance lead is shorter than one layer.
+A generated disjoint plate brim checks clearance against its second island
+by feeding the published brim directly to the stack builder. A small deposit
+outside that slice also acts as an obstacle without altering layer topology.
 
     Mixed plan editor test -> run STEP_EXTRUSION_EDIT with two editors
         PipelineEventEditor::pipeline_run() -> append a plan-wide event
@@ -3239,6 +3243,91 @@ TEST_CASE("Island stacks keep equal-Z footprints separate regardless of tools",
         CHECK(std::count_if(stacks.begin(), stacks.end(), [&input](const ObjectsLayerToPrint &stack) {
             return stack.front().islands.count(input.auxiliary_layer.island(0).handle()) != 0;
         }) == 1);
+}
+
+// Prefer a two-layer stack over the same-Z brim. Clearance must print the second
+// brim island before the upper layer; removing the obstacle allows the lead.
+// In the short-fragment case only the deposit outside the brim slice blocks it.
+TEST_CASE("Island stacks block a lead over the second published plate brim island",
+          "[plugins][printing-plan][island-stacks][skirt-brim]")
+{
+    using namespace slic3r_api::Ordering::IslandStacks;
+    const bool fragment_only = GENERATE(false, true);
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"skirts", "0"}, {"brim_width", "2"}, {"brim_per_object", "0"},
+        {"support_material", "0"}, {"wipe_tower", "0"}, {"first_layer_height", "0.2"}});
+    config.set_key_value("extruder_clearance", new ConfigOptionGraphs({
+        GraphData(0, 2, GraphData::LINEAR, {{0., 0.}, {3., 1.}})}));
+    Model model;
+    Print print;
+    Test::init_print({make_cube(5., 5., 0.6)}, print, model, config);
+    ModelObject &object = model.objects().front();
+    object.instances.front()->set_offset(Vec3d(35., 40., 0.));
+    object.add_instance(*object.instances.front())->set_offset(Vec3d(80., 40., 0.));
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+    PrintObject &plate = print.mutable_auxiliary_object();
+    REQUIRE(plate.auxiliary_layers().size() == 1);
+    Layer &brim = plate.auxiliary_layers().front();
+    REQUIRE(brim.islands().size() == 2);
+    LayerSliceIsland &obstacle = brim.island(1);
+    REQUIRE(obstacle.regions_islands().size() == 1);
+    Point near = obstacle.get_slice().contour.first_point();
+    if (fragment_only)
+        near += Point::new_scale(0., 20.);
+    const double x = unscaled(near.x()), y = unscaled(near.y());
+    const ExPolygons footprint{rectangle_expolygon(x - 0.1, y - 0.1, x + 0.1, y + 0.1)};
+    if (fragment_only) {
+        REQUIRE(intersection_ex(offset_ex(footprint, scale_i(3.)), brim.lslices()).empty());
+        ExtrusionEntity fragment(false, ArcPolyline(Points{near, near + Point::new_scale(0.005, 0.)}));
+        // The test adds an extra role bucket; its leaf inherits the bucket's flow.
+        ExtrusionEntity &bucket = obstacle.regions_island(0).mutable_extrusion(LayerRegionIsland::INFILLS);
+        bucket.add_property(ExtrusionAttributes(ExtrusionRole::InternalInfill, ExtrusionFlow(0.06, 0.4f, 0.2f)));
+        bucket.append_child(std::move(fragment));
+        REQUIRE(bucket.child_count() == 1);
+    }
+    const double base_z = unscaled(brim.scaled_print_z());
+    IslandStackTestLayer base(base_z, footprint);
+    IslandStackTestLayer top(base_z + 0.2, footprint);
+    add_stack_test_extrusion(base.island(0), 0);
+    add_stack_test_extrusion(top.island(0), 0);
+    top.island(0).overlaps_below = {{&base.island(0), 1.f}};
+    ObjectsLayerToPrint inputs(3);
+    inputs[0].object_layer = slic3r_api::Layer(reinterpret_cast<const layer_handle *>(&base));
+    inputs[1].object_layer = slic3r_api::Layer(reinterpret_cast<const layer_handle *>(&top));
+    inputs[2].auxiliary_layer = slic3r_api::Layer(reinterpret_cast<const layer_handle *>(&brim));
+    inputs[2].copy_rank = inputs[2].instance_id = 1;
+    const slic3r_api::Config view(reinterpret_cast<const config_handle *>(static_cast<const ConfigBase *>(&config)));
+    const std::vector<slic3r_api::GraphData> graphs{view.get("extruder_clearance").graph(0).value()};
+    PluginStorage storage;
+    const auto run = [&] {
+        return separate_islands(inputs, scale_to_layer_coord(1.), graphs, 0,
+            reinterpret_cast<storage_handle *>(&storage));
+    };
+    const layer_island_handle *obstacle_handle = inputs[2].auxiliary_layer.island(1).handle();
+    bool obstacle_printed = false;
+    bool top_printed = false;
+    for (const ObjectsLayerToPrint &stack : run())
+        for (const ObjectLayerToPrint &selection : stack) {
+            obstacle_printed |= selection.islands.count(obstacle_handle) != 0;
+            if (selection.object_layer.same_handle(inputs[1].object_layer)) {
+                CHECK(obstacle_printed);
+                top_printed = true;
+            }
+        }
+    CHECK(obstacle_printed);
+    CHECK(top_printed);
+
+    if (fragment_only)
+        obstacle.regions_island(0).mutable_extrusion(LayerRegionIsland::INFILLS).remove_child(0);
+    else
+        obstacle.mutable_regions_islands().clear();
+    const std::vector<ObjectsLayerToPrint> clear_stacks = run();
+    REQUIRE_FALSE(clear_stacks.empty());
+    REQUIRE(clear_stacks.front().size() == 2);
+    CHECK(clear_stacks.front().back().object_layer.same_handle(inputs[1].object_layer));
 }
 
 // Lower links join stacks across layers independently of their tools.

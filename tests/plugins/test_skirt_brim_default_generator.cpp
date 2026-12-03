@@ -79,6 +79,8 @@ entry points, arc/Z data, command phases and independent ordering permissions.
 The final-plan placement cases also run the slicing/ordering pipeline.
 They identify brim by its source auxiliary layer, measure deposited-width
 coverage in plateau coordinates and check each physical instance separately.
+Publication and trim cases compare deposited-width coverage with each island's
+final slice, including disjoint brim and a path clipped by a multiloop skirt.
 The leading adhesion case checks that an unassigned visit before the object
 inherits its only tool, both in the ordered plan and in exported G-code.
 Brim nozzle cases compare widths, tool assignments and reference heights
@@ -99,6 +101,7 @@ Representative direct calls (branches are not a timeline):
         |-- prepared.print.process()
         |-- Steps::StepPipeline::run_gcode()
         |-- merge()
+        |-- check_brim_slice_coverage(): compare the bucket's full width with its slice
         `-- collect_diagnostic_brim_coverage()
 The publication cases exercise the public STEP_SKIRT_BRIM runner on sliced
 models, separately from the final-plan cases described above.
@@ -476,6 +479,10 @@ void check_three_layer_skirt(const std::vector<Layer *> &stack);
 // Require at least one path and compare every path's stored width with the expected width in mm.
 void check_extrusion_widths(const ExtrusionEntity &root, double expected_width);
 
+// Require a nonempty PERIMETERS bucket in each island region and check that its
+// bead coverage stays within the island slice.
+void check_brim_slice_coverage(const Layer &layer);
+
 // Run only the trim plugin in the Print's execution, without regenerating adhesion.
 void run_brim_trim(Print &print);
 
@@ -655,6 +662,21 @@ Polylines brim_layer_paths(const Layer &layer, const Point &shift)
     return paths;
 }
 
+void check_brim_slice_coverage(const Layer &layer)
+{
+    const coord_t tolerance =
+        std::max(scale_i(layer.object()->print()->config().resolution), SCALED_EPSILON) + SCALED_EPSILON;
+    for (const LayerSliceIsland &island : layer.islands()) {
+        REQUIRE_FALSE(island.regions_islands().empty());
+        const ExPolygons slice = offset_ex(island.get_slice(), double(tolerance));
+        for (const LayerRegionIsland &region : island.regions_islands()) {
+            const Polygons width = region.extrusion(LayerRegionIsland::PERIMETERS).polygons_covered_by_width();
+            REQUIRE_FALSE(width.empty());
+            CHECK(diff(width, slice).empty());
+        }
+    }
+}
+
 void check_brim_instances(const PrintObject &object, const PrintInstances &saved)
 {
     REQUIRE(object.instances().size() == saved.size());
@@ -776,6 +798,7 @@ TEST_CASE("Final plan places each generated brim around its source instance", "[
                     if (!LayerAdhesionProperty::layer_is_brim(layer) ||
                         layer.scaled_print_z() != object.layer(0).scaled_print_z())
                         continue;
+                    check_brim_slice_coverage(layer);
                     for (const LayerSliceIsland &island : layer.islands())
                         for (const LayerRegionIsland &region : island.regions_islands())
                             brim_sources.emplace(&region, &layer);
@@ -829,7 +852,9 @@ TEST_CASE("Final plan places each generated brim around its source instance", "[
                                 sources[instance].insert(source->second);
                             }
                         }
-            CHECK(roots == (mode == "global" ? 1 : copies));
+            // A cube has four separate ears; the continuous brim has one island per copy.
+            const size_t roots_per_copy = mode == "ears" ? 4 : 1;
+            CHECK(roots == roots_per_copy * copies);
             // The emitted reference uses absolute XY/E. Associate only positive-extrusion brim segments with their firmware label.
             std::ifstream gcode(reference.string());
             REQUIRE(gcode.good());
@@ -882,7 +907,7 @@ TEST_CASE("Final plan places each generated brim around its source instance", "[
                 const BoundingBox wanted = expected[instance].inflated(scale_i(3.));
                 CHECK(sources[instance].size() == 1);
                 if (mode != "global")
-                    CHECK(instance_roots[instance] == 1);
+                    CHECK(instance_roots[instance] == roots_per_copy);
                 CHECK(actual[instance].defined);
                 // Width quantization and rounded path caps may differ from nominal brim width by less than one nozzle width.
                 CHECK(std::abs(unscaled(actual[instance].min.x() - wanted.min.x())) < 0.6);
@@ -1199,6 +1224,7 @@ TEST_CASE("Plateau brim preview expands common patterns and trimmed owners exact
             std::set<const LayerRegionIsland *> sources;
             std::set<uint32_t> owners;
             for (const Layer *layer : object_brim_auxiliary_layers(object)) {
+                check_brim_slice_coverage(*layer);
                 const LayerInstanceProperty *owner = layer->get_property<LayerInstanceProperty>();
                 CHECK((owner != nullptr) == marked);
                 if (owner) owners.insert(owner->object_instance_idx);
@@ -1210,7 +1236,8 @@ TEST_CASE("Plateau brim preview expands common patterns and trimmed owners exact
             const ExtrusionEntityCollection preview = object.brim_in_plateau_coordinates();
             REQUIRE(preview.entities().size() == 2);
             std::vector<BoundingBox> expected(2), preview_boxes(2), plan_boxes(2);
-            std::vector<size_t> preview_counts(2, 0), plan_counts(2, 0);
+            std::vector<size_t> preview_counts(2, 0);
+            std::vector<std::set<const LayerRegionIsland *>> plan_sources(2);
             for (size_t index = 0; index < 2; ++index) {
                 for (const ExPolygon &slice : object.layer(0).lslices()) expected[index].merge(slice.contour.points);
                 expected[index].translate(object.instances()[index].shift);
@@ -1236,7 +1263,7 @@ TEST_CASE("Plateau brim preview expands common patterns and trimmed owners exact
                             REQUIRE(extrusion.printing_catalog_id < plan.object_instances.size());
                             const size_t index = plan.object_instances[extrusion.printing_catalog_id].object_instance_idx;
                             REQUIRE(index < 2);
-                            ++plan_counts[index];
+                            CHECK(plan_sources[index].insert(extrusion.region_island).second);
                             Polygons coverage;
                             collect_diagnostic_brim_coverage(*extrusion.root, coverage);
                             for (const Polygon &polygon : coverage) plan_boxes[index].merge(polygon.points);
@@ -1244,7 +1271,8 @@ TEST_CASE("Plateau brim preview expands common patterns and trimmed owners exact
             for (size_t index = 0; index < 2; ++index) {
                 CAPTURE(index);
                 CHECK(preview_counts[index] == 1);
-                CHECK(plan_counts[index] == 1);
+                // The local skirt separates the inner and outer brim survivors in sequential mode.
+                CHECK(plan_sources[index].size() == (mode == "sequential" && trim ? 2 : 1));
                 CHECK(preview_boxes[index] == plan_boxes[index]);
                 CHECK(std::abs(unscaled(preview_boxes[index].min.x() - expected[index].min.x())) < .6);
                 CHECK(std::abs(unscaled(preview_boxes[index].max.x() - expected[index].max.x())) < .6);
@@ -2851,6 +2879,103 @@ TEST_CASE("Adhesion subject merges overlapping coverage from multiple parts", "[
     CHECK(area.area() / scale_d(1.) / scale_d(1.) == Approx(10.).margin(0.1));
     CHECK_FALSE(left_view.empty());
     CHECK_FALSE(right_view.empty());
+}
+
+// Move a nested fixed container's deposits without cloning or reordering them,
+// including paths that must be assigned by overlap rather than full coverage.
+TEST_CASE("Disjoint adhesion preserves nested permissions and assigns partial deposits",
+          "[plugins][skirt-brim][adhesion-components]")
+{
+    const bool crosses_gap = GENERATE(false, true);
+    PreparedBrimPrint prepared;
+    run_until_skirt_brim(prepared, skirt_test_config(1, 0, false));
+    Print &print = prepared.print;
+    PrintObject &owner = print.mutable_auxiliary_object();
+    const Layer &neighbor = owner.auxiliary_layers().front();
+    PluginStorage plugin_storage;
+    storage_handle *storage = reinterpret_cast<storage_handle *>(&plugin_storage);
+
+    ExtrusionEntity tree(ExtrusionEntity::Children{}, true, true, false);
+    ExtrusionEntity &fixed = tree.append_child(
+        std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, false, false, false));
+    fixed.set_can_rotate(false);
+    const ExtrusionAttributes attributes(ExtrusionRole::Skirt, ExtrusionFlow(0.06, 0.4f, 0.2f));
+    const auto deposit = [&attributes](ExtrusionEntity &parent, Points points) -> const ExtrusionEntity * {
+        auto path = std::make_unique<ExtrusionEntity>(false, ArcPolyline(std::move(points)));
+        path->add_property(attributes);
+        path->set_can_rotate(false);
+        return &parent.append_child(std::move(path));
+    };
+    const ExtrusionEntity *left = deposit(fixed, {Point::new_scale(1., 1.), Point::new_scale(3., 1.)});
+    const Points right_points{Point::new_scale(crosses_gap ? 2.5 : 11., 1.), Point::new_scale(13., 1.)};
+    const ExtrusionEntity *right = deposit(fixed, right_points);
+    const ExtrusionEntity *left_next = deposit(tree, {Point::new_scale(1., 1.3), Point::new_scale(3., 1.3)});
+    const Points edge_points{Point::new_scale(10.04, 0.4), Point::new_scale(10.04, 0.7)};
+    const ExtrusionEntity *right_edge = crosses_gap ? deposit(tree, edge_points) : nullptr;
+    ExPolygons subject{
+        ExPolygon(Polygon({Point::new_scale(0., 0.), Point::new_scale(4., 0.),
+                           Point::new_scale(4., 2.), Point::new_scale(0., 2.)})),
+        ExPolygon(Polygon({Point::new_scale(10., 0.), Point::new_scale(14., 0.),
+                           Point::new_scale(14., 2.), Point::new_scale(10., 2.)}))};
+    if (crosses_gap) {
+        // Keep the axis in the narrow right band. Its bead covers more of the tongue on the left.
+        subject[0] = ExPolygon(Polygon({Point::new_scale(0., 0.), Point::new_scale(4., 0.),
+            Point::new_scale(4., 0.3), Point::new_scale(9.97, 0.3), Point::new_scale(9.97, 0.8),
+            Point::new_scale(4., 0.8), Point::new_scale(4., 2.), Point::new_scale(0., 2.)}));
+        subject[1] = ExPolygon(Polygon({Point::new_scale(10., 0.), Point::new_scale(10.10, 0.),
+            Point::new_scale(10.10, 0.8), Point::new_scale(14., 0.8), Point::new_scale(14., 2.), Point::new_scale(10., 2.)}));
+        REQUIRE(subject[1].contains(edge_points.front()));
+        REQUIRE(subject[1].contains(edge_points.back()));
+        const coord_t tolerance = std::max(scale_i(print.config().resolution), SCALED_EPSILON) + SCALED_EPSILON;
+        const ExPolygons expanded_left = offset_ex(subject[0], double(tolerance));
+        REQUIRE(expanded_left.size() == 1);
+        CHECK_FALSE(expanded_left.front().contains(edge_points.front()));
+        CHECK_FALSE(expanded_left.front().contains(edge_points.back()));
+        const Polygons width = right_edge->polygons_covered_by_width();
+        CHECK(area(intersection(width, subject[0])) > area(intersection(width, subject[1])));
+    }
+    print.set_running_step(STEP_SKIRT_BRIM);
+    const ScopeGuard reset_step([&print]() { print.set_running_step(STEP_NONE); });
+    const bool published = slic3r_api::SkirtBrim::publish_adhesion_extrusions_to_auxiliary_layer(
+        storage, Orchestrator::instance().handle(),
+        slic3r_api::Print(reinterpret_cast<const print_handle *>(&print)),
+        slic3r_api::Object(reinterpret_cast<const object_handle *>(&owner)),
+        slic3r_api::ExPolygonCollection(reinterpret_cast<const expolygon_collection_handle *>(&subject)),
+        neighbor.scaled_height(), neighbor.scaled_print_z(), scale_to_layer_coord(neighbor.slice_z),
+        RAW_LAYER_ADHESION_KIND_BRIM, 0, {{0, slic3r_api::MutableExtrusionEntity(
+            reinterpret_cast<extrusion_entity_handle *>(&tree))}});
+    REQUIRE(published);
+    CHECK(tree.empty());
+    const std::vector<const Layer *> layers = object_brim_auxiliary_layers(owner);
+    REQUIRE(layers.size() == 1);
+    REQUIRE(layers.front()->islands().size() == 2);
+    if (!crosses_gap)
+        check_brim_slice_coverage(*layers.front());
+    for (const LayerSliceIsland &island : layers.front()->islands()) {
+        REQUIRE(island.regions_islands().size() == 1);
+        const ExtrusionEntity &bucket = island.regions_islands().front().extrusion(LayerRegionIsland::PERIMETERS);
+        REQUIRE(bucket.child_count() == 1);
+        const ExtrusionEntity &projected = bucket.child(0);
+        const bool left_island = island.get_bounding_box().min.x() < scale_i(5.);
+        REQUIRE(projected.child_count() == (left_island ? (crosses_gap ? 3 : 2) : 1));
+        CHECK(projected.can_reverse());
+        CHECK(projected.can_sort());
+        const ExtrusionEntity &projected_fixed = projected.child(0);
+        REQUIRE(projected_fixed.child_count() == 1);
+        CHECK_FALSE(projected_fixed.can_sort());
+        CHECK_FALSE(projected_fixed.can_reverse());
+        CHECK_FALSE(projected_fixed.can_rotate());
+        CHECK(&projected_fixed.child(0) == (left_island ? left : right));
+        if (left_island) {
+            CHECK(&projected.child(1) == left_next);
+            if (crosses_gap) {
+                CHECK(&projected.child(2) == right_edge);
+                CHECK(right_edge->polyline_ref().to_polyline().points == edge_points);
+            }
+        } else if (crosses_gap) {
+            CHECK(right->polyline_ref().to_polyline().points == right_points);
+        }
+    }
 }
 
 namespace {
@@ -4536,7 +4661,124 @@ TEST_CASE("Brim includes a larger support nozzle at the first object Z",
     REQUIRE(roots > 0);
 }
 
-// Overlapping paths of different tools survive in separate extrusion buckets of one unioned island.
+// Generate one local brim around two disconnected mesh components and inspect both printable islands.
+TEST_CASE("A local brim publishes both components of one model", "[plugins][brim][skirt-brim]")
+{
+    DynamicPrintConfig config = brim_test_config(true, true);
+    TriangleMesh mesh = make_cube(5., 5., 0.6);
+    TriangleMesh other = mesh;
+    other.translate(30., 0., 0.);
+    mesh.merge(other);
+    PreparedBrimPrint prepared;
+    run_mesh_until_skirt_brim(prepared, mesh, config);
+    const std::vector<const Layer *> layers = object_brim_auxiliary_layers(prepared.print.object(0));
+    REQUIRE(layers.size() == 1);
+    REQUIRE(layers.front()->islands().size() == 2);
+    check_brim_slice_coverage(*layers.front());
+    for (const LayerSliceIsland &island : layers.front()->islands())
+        CHECK(island.regions_islands().size() == 1);
+}
+
+// Clip lines against a two-loop skirt. A short piece stays printable both when its slice
+// disappears beside other slices and when it is the only survivor.
+TEST_CASE("A multiloop skirt keeps brim fragments after trimming", "[plugins][brim][skirt-brim]")
+{
+    const int scenario = GENERATE(0, 1, 2);
+    CAPTURE(scenario);
+    const bool short_end = scenario != 0;
+    const bool only_short = scenario == 2;
+    DynamicPrintConfig config = skirt_test_config(2, 0, false);
+    config.set_deserialize_strict({{"brim_width", "5"}, {"draft_shield", "enabled"},
+        {"skirt_distance", "1"}, {"brim_skirt_trim", "1"}, {"resolution", "0.0125"}});
+    PreparedBrimPrint prepared;
+    run_until_skirt_brim(prepared, config, false);
+    PrintObject &owner = prepared.print.mutable_auxiliary_object();
+    Layer *brim = nullptr;
+    Polylines skirt;
+    double half_spacing = 0.;
+    for (Layer &layer : owner.auxiliary_layers()) {
+        if (layer_is_brim_adhesion(layer))
+            brim = &layer;
+        if (layer_is_normal_skirt_adhesion(layer)) {
+            skirt = brim_layer_paths(layer);
+            const ExtrusionEntity *path = &layer.island(0).regions_island(0).extrusion(LayerRegionIsland::PERIMETERS);
+            while (!path->has_polyline())
+                path = &path->child(0);
+            const ExtrusionAttributes *flow = path->get_property<ExtrusionAttributes>();
+            REQUIRE(flow != nullptr);
+            half_spacing = 0.5 * (flow->width - flow->height * (1. - 0.25 * PI));
+        }
+    }
+    REQUIRE(brim != nullptr);
+    REQUIRE(brim->islands().size() == 1);
+    REQUIRE(skirt.size() == 2);
+    const BoundingBox outer(skirt.front().points);
+    const BoundingBox inner(skirt.back().points);
+    REQUIRE(outer.min.x() < inner.min.x());
+    REQUIRE(outer.max.x() > inner.max.x());
+    const coord_t y = inner.center().y();
+    const coord_t left = only_short ? outer.max.x() : outer.min.x() - scale_i(2.);
+    const coord_t right = outer.max.x() + scale_i(short_end ? half_spacing + 0.005 : 2.);
+    ExtrusionEntityCollection &source = brim->island(0).regions_island(0).mutable_extrusion(LayerRegionIsland::PERIMETERS);
+    source.clear();
+    ExtrusionEntity path(false, ArcPolyline(Points{{left, y}, {right, y}}));
+    path.set_can_rotate(false);
+    path.add_property(ExtrusionAttributes(ExtrusionRole::Skirt, ExtrusionFlow(0.06, 0.4f, 0.2f)));
+    source.append_child(std::move(path));
+
+    run_brim_trim(prepared.print);
+
+    const std::vector<const Layer *> layers = object_brim_auxiliary_layers(owner);
+    REQUIRE(layers.size() == 1);
+    const size_t islands = layers.front()->islands().size();
+    REQUIRE(islands == (only_short ? 1 : short_end ? 2 : 3));
+    if (islands != 2)
+        check_brim_slice_coverage(*layers.front());
+    std::vector<std::pair<coord_t, coord_t>> endpoints;
+    for (const LayerSliceIsland &island : layers.front()->islands()) {
+        REQUIRE(island.regions_islands().size() == 1);
+        const ExtrusionEntity &bucket = island.regions_islands().front().extrusion(LayerRegionIsland::PERIMETERS);
+        REQUIRE(bucket.child_count() == 1);
+        const ExtrusionEntity &wrapper = bucket.child(0);
+        CHECK_FALSE(wrapper.can_sort());
+        CHECK_FALSE(wrapper.can_reverse());
+        const BoundingBox &box = island.get_bounding_box();
+        const bool middle = box.min.x() > inner.min.x() && box.max.x() < inner.max.x();
+        REQUIRE(wrapper.child_count() == (islands == 2 && middle ? 2 : 1));
+        for (const ExtrusionEntityUPtr &piece : wrapper.children()) {
+            CHECK_FALSE(piece->can_reverse());
+            CHECK_FALSE(piece->can_rotate());
+            check_extrusion_widths(*piece, 0.4);
+            CHECK(piece->first_point().y() == y);
+            CHECK(piece->last_point().y() == y);
+            CHECK(piece->first_point().x() < piece->last_point().x());
+            const Polygons width = piece->polygons_covered_by_width();
+            REQUIRE_FALSE(width.empty());
+            if (only_short)
+                CHECK(diff(width, ExPolygons{island.get_slice()}).empty());
+            if (piece->last_point().x() == right) {
+                CHECK((islands == 2 ? middle : box.min.x() > outer.max.x()));
+                if (islands == 2)
+                    CHECK_FALSE(diff(width, ExPolygons{island.get_slice()}).empty());
+            }
+            endpoints.emplace_back(piece->first_point().x(), piece->last_point().x());
+        }
+    }
+    REQUIRE(endpoints.size() == (only_short ? 1 : 3));
+    std::sort(endpoints.begin(), endpoints.end());
+    if (!only_short) {
+        CHECK(endpoints[0].first == left);
+        CHECK(endpoints[0].second < outer.min.x());
+        CHECK(endpoints[1].first > inner.min.x());
+        CHECK(endpoints[1].second < inner.max.x());
+    }
+    CHECK(endpoints.back().first > outer.max.x());
+    CHECK(endpoints.back().second == right);
+    if (short_end)
+        CHECK(unscaled(endpoints.back().second - endpoints.back().first) == Approx(0.005).margin(0.0002));
+}
+
+// Overlapping paths keep two tool buckets on their shared island; the distant path keeps only its tool.
 TEST_CASE("Trim republishes overlapping brim tool footprints in one layer",
           "[plugins][brim][skirt-brim]")
 {
@@ -4561,21 +4803,30 @@ TEST_CASE("Trim republishes overlapping brim tool footprints in one layer",
         ExtrusionEntity &part = island.add_region_island(island.regions(), tool)
             .mutable_extrusion(LayerRegionIsland::PERIMETERS);
         part = original;
-        if (tool == 1)
+        if (tool == 1) {
             part.translate(Point::new_scale(0.05, 0.));
+            ExtrusionEntity distant(false, ArcPolyline(Points{Point::new_scale(5., 5.), Point::new_scale(8., 5.)}));
+            distant.add_property(ExtrusionAttributes(ExtrusionRole::Skirt, ExtrusionFlow(0.06, 0.4f, 0.2f)));
+            part.append_child(std::move(distant));
+        }
     }
     run_brim_trim(prepared.print);
 
     const std::vector<const Layer *> layers = object_brim_auxiliary_layers(owner);
     REQUIRE(layers.size() == 1);
-    REQUIRE(layers.front()->islands().size() == 1);
-    std::vector<extruder_index_t> tools;
-    for (const LayerSliceIsland &result : layers.front()->islands())
+    REQUIRE(layers.front()->islands().size() == 2);
+    check_brim_slice_coverage(*layers.front());
+    for (const LayerSliceIsland &result : layers.front()->islands()) {
+        std::vector<extruder_index_t> tools;
         for (const LayerRegionIsland &region : result.regions_islands()) {
             REQUIRE(region.has_extrusions());
             tools.push_back(region.extruder_id());
         }
-    CHECK(tools == std::vector<extruder_index_t>{0, 1});
+        if (result.get_bounding_box().max.x() < scale_i(15.))
+            CHECK(tools == std::vector<extruder_index_t>{1});
+        else
+            CHECK(tools == std::vector<extruder_index_t>{0, 1});
+    }
 }
 
 // Give real brim paths concrete tools before running trim, without relying on generator tool selection.

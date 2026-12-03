@@ -40,6 +40,17 @@ a shared final group above an object-step limit.
 
 namespace slic3r_api { namespace Ordering { namespace PlanBuilderCommon {
 
+// Role buckets in plan emission order, shared with adhesion clearance.
+inline constexpr raw_extrusion_role k_region_island_roles[] = {
+    RAW_EXTRUSION_ROLE_SUPPORT_MATERIAL,
+    RAW_EXTRUSION_ROLE_SUPPORT_MATERIAL_INTERFACE,
+    RAW_EXTRUSION_ROLE_PERIMETER,
+    // The source gap-fill bucket uses Internal Infill, not the combined Gap Fill role.
+    RAW_EXTRUSION_ROLE_INTERNAL_INFILL,
+    RAW_EXTRUSION_ROLE_IRONING_INFILL,
+    RAW_EXTRUSION_ROLE_MILLING,
+};
+
 struct SourceInstance
 {
     // Borrowed object view. The plan stores the corresponding opaque object

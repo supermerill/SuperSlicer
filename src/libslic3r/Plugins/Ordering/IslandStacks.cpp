@@ -9,6 +9,8 @@
 #include <map>
 #include <stdexcept>
 #include <tuple>
+
+#include "PlanBuilderCommon.hpp"
 #include "libslic3r/Plugins/Common/ClipperHelpers.hpp"
 
 /*
@@ -19,6 +21,10 @@ All units and Z levels are collected before lower-island links are resolved
 within each instance.
 Temporary translated polygons belong to this call; returned selections borrow
 their source layers and islands and retain the physical instance identity.
+Adhesion clearance uses both the source slice and the printed width of the
+buckets emitted by the plan builder. A short disconnected deposit can outlive
+simplification of its slice. Cache the union and its bounds per source island
+for this call, so translated copies reuse the footprint without changing the layer.
 Levels are visited in increasing Z. Lower links extend stacks while their units
 still have unprocessed children. Exhausted stacks remain visible for clearance.
 An extension that would exceed the height lead over a later stack starts at the
@@ -36,12 +42,16 @@ If no complete remaining stack is safe, one group prints the lowest remaining Z
 across all stacks. This breaks history and parent-order deadlocks without adding lead.
 
     separate_islands() -> collect units, group each Z and update open stacks
+        adhesion_clearance() -> union a slice with the width of its emitted paths once
+            append_deposit_width() -> inherit flow and expand each linearized path
         too_close() -> compare translated slices at the requested height lead
         fn_add_group_into() -> retain source islands and instance placements
 */
 namespace slic3r_api { namespace Ordering { namespace IslandStacks {
 
 namespace {
+using PluginCommon::polygon_work::ExPolygons;
+
 struct Member
 {
     size_t source = 0;
@@ -59,6 +69,21 @@ struct Unit
     std::set<extruder_index_t> extruders;
     std::vector<size_t> parents;
 };
+
+struct AdhesionClearance
+{
+    ExPolygons slices;
+    c_bounding_box bounds;
+};
+
+// Copy the slice and union it with the printed width of the plan's nonempty role buckets.
+// Return the unshifted union and its bounds without changing the source island.
+AdhesionClearance adhesion_clearance(storage_handle *storage, const LayerIsland &island);
+
+// Append raw bead outlines with inherited flow attributes. Storage owns the scratch
+// polylines; the accumulator is normalized once after every bucket has been visited.
+void append_deposit_width(storage_handle *storage, const ExtrusionEntity &entity,
+                          const EPropertyAttributes *attributes, ClipperOperand &out);
 
 // Compare owned translated slices using the larger clearance requested by either
 // unit's tools and the optional clearance_tool. Unknown source tools use every profile.
@@ -97,6 +122,7 @@ std::vector<ObjectsLayerToPrint> separate_islands(
         graph_height = std::min(graph_height, last.y);
     }
     std::vector<Unit> units;
+    std::map<const layer_island_handle *, AdhesionClearance> adhesion_by_island;
     std::map<coord_t, std::vector<size_t>> levels;
     std::map<std::pair<uint32_t, const layer_island_handle *>, size_t> unit_by_island;
     std::map<std::pair<uint32_t, coord_t>, size_t> unit_by_level;
@@ -118,12 +144,20 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                 unit.layer = layer;
                 unit.instance_id = selection.instance_id;
                 unit.copy_rank = selection.copy_rank;
-                unit.bb = island.bounding_box();
+                if (layer_is_brim(layer) || layer_has_adhesion_kind(layer, RAW_LAYER_ADHESION_KIND_SKIRT)) {
+                    auto [cached, inserted] = adhesion_by_island.try_emplace(island.handle());
+                    if (inserted)
+                        cached->second = adhesion_clearance(storage, island);
+                    unit.slices = cached->second.slices;
+                    unit.bb = cached->second.bounds;
+                } else {
+                    unit.bb = island.bounding_box();
+                    unit.slices.push_back(PluginCommon::clipper::from_expolygon_view(island.slice()));
+                }
                 unit.bb.min.x += selection.shift.x;
                 unit.bb.max.x += selection.shift.x;
                 unit.bb.min.y += selection.shift.y;
                 unit.bb.max.y += selection.shift.y;
-                unit.slices.push_back(PluginCommon::clipper::from_expolygon_view(island.slice()));
                 for (PluginCommon::polygon_work::ExPolygon &slice : unit.slices) {
                     for (PluginCommon::polygon_work::Point &point : slice.contour.points) {
                         point.x() += selection.shift.x;
@@ -512,6 +546,52 @@ std::vector<ObjectsLayerToPrint> separate_islands(
 }
 
 namespace {
+
+AdhesionClearance adhesion_clearance(storage_handle *storage, const LayerIsland &island)
+{
+    const ClipperContext clipper(storage);
+    ClipperOperand footprint = clipper(island.slice());
+    for (uint32_t index = 0; index < island.region_island_count(); ++index) {
+        const LayerRegionIsland region = island.region_island(index);
+        for (const raw_extrusion_role role : PlanBuilderCommon::k_region_island_roles) {
+            if (!region.has_extrusion(role))
+                continue;
+            const ExtrusionEntity root(region.extrusion(role));
+            if (!root.empty())
+                append_deposit_width(storage, root, nullptr, footprint);
+        }
+    }
+    const StoredExPolygonCollection merged = clipper_union(footprint).to_expolygon_collection();
+    AdhesionClearance clearance{PluginCommon::clipper::from_expolygon_collection_view(merged.readonly()),
+                                bounding_box_empty()};
+    for (const PluginCommon::polygon_work::ExPolygon &slice : clearance.slices)
+        for (const PluginCommon::polygon_work::Point &point : slice.contour.points)
+            bounding_box_merge(clearance.bounds, c_point{point.x(), point.y()});
+    return clearance;
+}
+
+void append_deposit_width(storage_handle *storage, const ExtrusionEntity &entity,
+                          const EPropertyAttributes *attributes, ClipperOperand &out)
+{
+    if (const EPropertyAttributes *direct = entity.get(EPropertyAttributes::key))
+        attributes = direct;
+    if (entity.has_polyline() && attributes != nullptr && attributes->mm3_per_mm() > 0. &&
+        attributes->c_extrusion_property_attributes::width > 0.f) {
+        const std::vector<c_point> points = entity.linear_points();
+        if (points.size() >= 2) {
+            StoredPolyline line(storage);
+            for (const c_point point : points)
+                line.push_back(point);
+            StoredPolylineCollection lines(storage);
+            lines.push_back_move(std::move(line));
+            const double half_width = scale_d(attributes->c_extrusion_property_attributes::width * 0.5);
+            out.concat_replace(clipper_offset_polylines(storage, lines.readonly(), half_width));
+        }
+    }
+    for (uint32_t index = 0; index < entity.child_count(); ++index)
+        append_deposit_width(storage, entity.child(index), attributes, out);
+}
+
 bool too_close(const Unit &island, const Unit &other, coord_t height,
     const std::vector<GraphData> &extruder_min_dist, coord_t radius, double graph_height,
     extruder_index_t clearance_tool, storage_handle *storage)
