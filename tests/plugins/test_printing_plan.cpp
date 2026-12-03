@@ -50,6 +50,7 @@
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/NativeAdhesionLayerHelpers.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/PointUtils.hpp"
@@ -91,9 +92,10 @@ the cloned roots and source context for the selected object instance.
 Island-stack probes construct ordered source islands directly to exercise bridge
 merges, tool-independent grouping, lower links and empty extrusion selections.
 Plate scenes compare source role coverage, translations and parent order against
-the resulting plan. For the rectangular scenes, bounding-box distance is the exact
-slice distance; a forward graph evaluation independently bounds every prior stack's
-height when lower work is printed. No stack algorithm state is used by these checks.
+the resulting plan. Distances use filled polygons on the plate, including holes
+and the native width of adhesion paths. Forward graph evaluation and the height
+step independently bound how far ahead earlier groups may print. These checks
+do not use stack algorithm state or reproduce the production polygon offsets.
 History scenes replace sliced layers with rectangular source graphs after releasing
 the original plan, then invoke the same registered builder and independent checks.
 A generated local skirt checks that its lower link keeps neighboring skirt
@@ -121,6 +123,8 @@ individual heights and tools even though no material has been deposited yet.
     Plate and owned-auxiliary tests -> inspect owner-only cloned paths
         run_island_plan_builder() -> invoke By object without later orderers
         check_island_plan_oracles() -> check coverage, parents and collision lead
+            append_adhesion_width() -> expand deposited paths with their effective attributes
+            filled_surface_distance() -> compare filled contours and all boundary segments
         append_stack_scene_layer() -> construct owned rectangular source graphs
     Ring merge tests -> distinguish tall obstructions inside a surrounding skirt
         build_ring_merge() -> collect membership and height lead after a side collision
@@ -3309,6 +3313,8 @@ struct IslandStackTestLayer : Layer
 
 // Compare the source regions and placements of shared and owned local layers
 // and plate layers across a shared prefix, a stack band and a shared tail.
+// The prefix and tail retain layer context. In the stack band an empty plate
+// island, like an empty copy island, contributes no group or layer context.
 TEST_CASE("Plan builders register the plate before copies only for printable plate work",
           "[plugins][printing-plan][plate-catalog][plan-builder-common]")
 {
@@ -3421,6 +3427,8 @@ TEST_CASE("Plan builders register the plate before copies only for printable pla
         const PrintingGroup *before_pause = nullptr;
         const PrintingGroup *after_pause = nullptr;
         for (const PrintingGroup &group : plan.groups) {
+            if (by_object)
+                CHECK_FALSE(group.printing_catalog_ids.empty());
             size_t plate_roots = 0;
             for (const PrintingLayerGroup &layer : group.layers) {
                 for (const Layer &source : plate.auxiliary_layers()) {
@@ -3433,8 +3441,7 @@ TEST_CASE("Plan builders register the plate before copies only for printable pla
                         if (&source == stack_plate_layer) {
                             CHECK(stack_plate_group == nullptr);
                             stack_plate_group = &group;
-                            CHECK(group.printing_catalog_ids ==
-                                (contributions == 0 ? std::vector<uint32_t>{} : std::vector<uint32_t>{plate_id}));
+                            CHECK(group.printing_catalog_ids == std::vector<uint32_t>{plate_id});
                         } else {
                             CHECK(&group == &plan.groups.back());
                             CHECK(std::count(group.printing_catalog_ids.begin(), group.printing_catalog_ids.end(), copy_id) == 1);
@@ -3482,12 +3489,17 @@ TEST_CASE("Plan builders register the plate before copies only for printable pla
                 (plate_roots == 0 ? 0 : 1));
         }
         CHECK(roots.size() == expected_roots.size());
-        CHECK(contexts == size_t(1 + std::max(1, contributions)));
+        const bool empty_in_stack_band = by_object && contributions == 0;
+        CHECK(contexts == size_t(1 + std::max(1, contributions) - int(empty_in_stack_band)));
         if (by_object) {
-            REQUIRE(stack_plate_group != nullptr);
             REQUIRE(before_pause != nullptr);
             REQUIRE(after_pause != nullptr);
-            CHECK(stack_plate_group < before_pause);
+            if (empty_in_stack_band) {
+                CHECK(stack_plate_group == nullptr);
+            } else {
+                REQUIRE(stack_plate_group != nullptr);
+                CHECK(stack_plate_group < before_pause);
+            }
             CHECK(before_pause < after_pause);
         }
         for (size_t i = 0; i < local_paths.size(); ++i) {
@@ -3598,12 +3610,21 @@ void add_stack_test_extrusion(LayerSliceIsland &island, extruder_index_t tool);
 void run_island_plan_builder(Print &print);
 
 // Check every source role exactly once at its source Z and translated position,
-// then check parents and the lead of every previously printed rectangular unit
-// from another group against a forward evaluation of the augmented graphs.
+// then check parents and the lead of earlier groups against the scaled height
+// step and a forward evaluation of the augmented graphs on filled surfaces.
 // At and above tool_change_z, selected_tool also limits the allowed height lead.
 // The print owns all source pointers; Catch reports missing or repeated work.
 void check_island_plan_oracles(const Print &print, const DynamicPrintConfig &config,
     coord_t tool_change_z = std::numeric_limits<coord_t>::max(), extruder_index_t selected_tool = EXTRUDER_ID_UNKNOWN);
+
+// Measure millimeters between filled surfaces, including every hole and component.
+// The line lists hold the corresponding closed rings. Touching or included
+// surfaces have distance zero. All geometry is borrowed in plate coordinates.
+double filled_surface_distance(const ExPolygons &a, const Lines &a_edges, const ExPolygons &b, const Lines &b_edges);
+
+// Append native outlines of paths with positive flow, using the closest
+// attributes in the source tree. The inherited pointer is borrowed for this call.
+void append_adhesion_width(const ExtrusionEntity &entity, const ExtrusionAttributes *attributes, Polygons &material);
 
 enum RingLayer { RingLow, RingSecondParent, RingChild, InsideLow, InsideMid, InsideHigh, InsideTop, RingBridge, RingLayerCount };
 enum class RingScene { Standard, ReverseClose, ObliqueWall, LongHistories };
@@ -3630,7 +3651,7 @@ RingMergeResult build_ring_merge(const ExPolygon &interior_top, RingScene scene 
 // shared tool orders. Sources must outlive the result; allocation failures propagate.
 PrintingPlan island_stack_test_plan(const std::vector<slic3r_api::Ordering::IslandStacks::ObjectsLayerToPrint> &stacks);
 
-// Append an owned rectangular layer with one printable role per island to the
+// Append an owned layer with one printable role per island to the
 // chosen source list. The returned reference borrows the object's layer lifetime.
 Layer &append_stack_scene_layer(PrintObject &object, double z, const ExPolygons &slices, bool auxiliary = false, double height = 0.2);
 
@@ -4307,7 +4328,7 @@ TEST_CASE("By object primes only the lowest printable plate skirts in their band
     SECTION("Single tool after an empty band") {}
     SECTION("Two skirt heights in the same band") { second_barrier = 0.6; }
     SECTION("Stacks continue the priming tool before copy rank") { multi = true; }
-    SECTION("Stacks continue the brim tool when it follows priming") { multi = true; brim = true; }
+    SECTION("An ordinary brim does not replace the priming tool before stack selection") { multi = true; brim = true; }
     SECTION("A barrier exactly at priming Z") { barrier = 0.2; }
     SECTION("The tail has an empty source layer in an earlier band") { tail = true; brim = true; limit = "0.04"; }
     SECTION("The shared prefix keeps the skirts and copies together") { prefix = true; }
@@ -4321,9 +4342,11 @@ TEST_CASE("By object primes only the lowest printable plate skirts in their band
         {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"skirts", "0"}, {"brim_width", "0"},
         {"wipe_tower", "0"}, {"binary_gcode", "0"},
         {"color_change_gcode", "M117 COLOR {color_change_extruder} {next_color}"}});
-    if (multi || tail)
+    if (multi || tail) {
+        config.set_num_extruders(2);
         config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"min_layer_height", "0.05,0.05"},
             {"max_layer_height", "0.3,0.3"}, {"filament_diameter", "1.75,1.75"}});
+    }
     Model model;
     Print print;
     const TriangleMesh mesh = make_cube(3., 3., 0.6);
@@ -4463,9 +4486,9 @@ TEST_CASE("By object primes only the lowest printable plate skirts in their band
     }
     if (multi) {
         REQUIRE_FALSE(first_copy->layers.front().tool_groups.empty());
-        CHECK(first_copy->layers.front().tool_groups.front().extruder_id == (brim ? 0 : 1));
+        CHECK(first_copy->layers.front().tool_groups.front().extruder_id == 1);
         REQUIRE(first_copy->printing_catalog_ids.size() == 1);
-        CHECK(plan.object_instances.at(first_copy->printing_catalog_ids.front()).object == &print.object(brim ? 0 : 1));
+        CHECK(plan.object_instances.at(first_copy->printing_catalog_ids.front()).object == &print.object(1));
     }
     if (tail) {
         REQUIRE(&plan.groups.front() != &front);
@@ -4988,6 +5011,79 @@ TEST_CASE("Local first-layer skirts do not merge otherwise clear whole copies",
         CHECK(plan.object_instances[plan.groups[copy].printing_catalog_ids.front()].object_instance_idx == copy);
         CHECK(plan.groups[copy].layers.size() == 4);
     }
+}
+
+// A near wall obstructs work below it; a wide hole leaves room to print separate
+// stacks. Both cases keep the lowest skirt in its own priming group.
+TEST_CASE("A plate shield shares stack clearance with the enclosed copy",
+          "[plugins][printing-plan][island-stacks][plate-shield-clearance]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool islands = GENERATE(false, true);
+    const double step = GENERATE(0., 0.4);
+    const bool close = GENERATE(false, true);
+    CAPTURE(islands, step, close);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_object"},
+        {"complete_islands", islands ? "1" : "0"}, {"complete_objects_step", std::to_string(step)},
+        {"complete_objects_one_first_layer", "0"}, {"complete_objects_step_max_z", "0"},
+        {"skirts", "0"}, {"brim_width", "0"}, {"wipe_tower", "0"},
+        {"extruder_clearance_radius", "4"}, {"extruder_clearance_height", "0.6"}});
+    config.set_key_value("extruder_clearance", new ConfigOptionGraphs({GraphData(0, 2,
+        GraphData::LINEAR, {{0., 0.}, {1., 0.1}})}));
+    Model model;
+    Print print;
+    Test::init_print({make_cube(2., 2., 1.4)}, print, model, config);
+    PrintObject &copy = print.object(0);
+    PrintObject &plate = print.mutable_auxiliary_object();
+    REQUIRE(copy.instances().size() == 1);
+    const double wall = close ? 1.4 : 9.;
+    ExPolygon ring = rectangle_expolygon(-10., -10., wall + 1., 10.);
+    ring.holes.push_back(rectangle_expolygon(-9., -9., wall, 9.).contour);
+    ring.holes.back().reverse();
+    ring.translate(copy.instances().front().shift);
+    Layer *previous_body = nullptr, *previous_skirt = nullptr;
+    for (int i = 1; i <= 7; ++i) {
+        const double z = i * 0.2;
+        Layer &body = append_stack_scene_layer(copy, z, {rectangle_expolygon(0., 0., 1., 1.)});
+        Layer &skirt = append_stack_scene_layer(plate, z, {ring}, true);
+        slic3r_api::Layer view(reinterpret_cast<const layer_handle *>(&skirt));
+        view.mutable_properties().get_or_add(slic3r_api::LayerAdhesionProperty::key).kind = RAW_LAYER_ADHESION_KIND_SKIRT;
+        if (previous_body != nullptr) {
+            body.island(0).overlaps_below = {{&previous_body->island(0), 1.f}};
+            skirt.island(0).overlaps_below = {{&previous_skirt->island(0), 1.f}};
+        }
+        previous_body = &body;
+        previous_skirt = &skirt;
+    }
+
+    const auto begin = std::chrono::steady_clock::now();
+    run_island_plan_builder(print);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+    INFO("Shield plan construction in seconds: " << seconds);
+    CHECK(seconds < 30.);
+    check_island_plan_oracles(print, config);
+    const PrintingPlan &plan = *print.printing_plan();
+    const uint32_t plate_id = Test::Plugins::catalog_id_for_source(plan, &plate, 0);
+    REQUIRE(plate_id == 0);
+    REQUIRE(plan.groups.size() > 1);
+    CHECK(plan.groups.front().printing_catalog_ids == std::vector<uint32_t>{plate_id});
+    REQUIRE(plan.groups.front().layers.size() == 1);
+    CHECK(plan.groups.front().layers.front().print_z == scale_to_layer_coord(0.2));
+
+    bool joined = false;
+    coord_t longest_lead = 0;
+    coord_t highest_z = plan.groups.front().layers.front().print_z;
+    for (const PrintingGroup &group : plan.groups) {
+        const bool has_plate = std::find(group.printing_catalog_ids.begin(), group.printing_catalog_ids.end(), plate_id)
+            != group.printing_catalog_ids.end();
+        joined |= has_plate && group.printing_catalog_ids.size() > 1;
+        longest_lead = std::max(longest_lead, highest_z - group.layers.front().print_z);
+        highest_z = std::max(highest_z, group.layers.back().print_z);
+    }
+    CHECK(joined == close);
+    if (!close)
+        CHECK(longest_lead == scale_to_layer_coord(step > 0. ? step : 0.6));
 }
 
 // The side collision keeps the child, the bridge and the higher parent together.
@@ -5535,6 +5631,7 @@ void check_island_plan_oracles(const Print &print, const DynamicPrintConfig &con
         Point shift;
     };
     std::map<RoleKey, Source> expected;
+    const PrintObject *plate = print.auxiliary_object();
     // Enumerate the source independently, including every physical copy and owner.
     for (const PrintObject &object : print.objects()) {
         for (uint32_t instance = 0; instance < object.instances().size(); ++instance) {
@@ -5559,19 +5656,37 @@ void check_island_plan_oracles(const Print &print, const DynamicPrintConfig &con
         }
     }
     // Global auxiliaries retain plate coordinates.
-    if (const PrintObject *auxiliary = print.auxiliary_object())
-        for (const Layer &layer : auxiliary->auxiliary_layers())
+    if (plate != nullptr)
+        for (const Layer &layer : plate->auxiliary_layers())
             for (const LayerSliceIsland &island : layer.islands())
                 for (const LayerRegionIsland &region : island.regions_islands())
                     for (const auto &[role, root] : region.extrusion_buckets())
                         if (!root.empty()) {
-                            const uint32_t plate_id = Test::Plugins::catalog_id_for_source(plan, auxiliary, 0);
+                            const uint32_t plate_id = Test::Plugins::catalog_id_for_source(plan, plate, 0);
                             REQUIRE(plate_id != PRINTING_OBJECT_INSTANCE_ID_NONE);
                             expected.emplace(RoleKey{&region, plate_id, role},
                                 Source{&layer, &island, Point(0, 0)});
                         }
+    if (plate != nullptr) {
+        std::optional<coord_t> first_normal_z;
+        for (const Layer &layer : plate->auxiliary_layers()) {
+            if (layer_is_first_layer_skirt_adhesion(layer)) {
+                for (const LayerSliceIsland &island : layer.islands())
+                    CHECK(island.overlaps_below.empty());
+            } else if (layer_is_normal_skirt_adhesion(layer)) {
+                if (!first_normal_z)
+                    first_normal_z = layer.scaled_print_z();
+                if (layer.scaled_print_z() > *first_normal_z)
+                    for (const LayerSliceIsland &island : layer.islands())
+                        if (island.has_extrusions())
+                            CHECK_FALSE(island.overlaps_below.empty());
+            }
+        }
+    }
     const double radius = config.opt_float("extruder_clearance_radius");
     const double height = config.opt_float("extruder_clearance_height");
+    const double step = config.opt_float("complete_objects_step");
+    const coord_t lead = scale_to_layer_coord(step > 0. ? std::min(step, height) : height);
     std::vector<GraphData> graphs;
     for (const GraphData &source : config.option<ConfigOptionGraphs>("extruder_clearance")->get_values()) {
         Pointfs points;
@@ -5581,13 +5696,18 @@ void check_island_plan_oracles(const Print &print, const DynamicPrintConfig &con
         points.emplace_back(radius, height);
         graphs.emplace_back(0, points.size(), source.type, points);
     }
+    struct Surface {
+        ExPolygons polygons;
+        Lines edges;
+    };
     struct Visit {
         UnitKey key;
-        BoundingBox box;
         coord_t z;
         size_t group;
         extruder_index_t tool;
     };
+    std::map<UnitKey, Surface> surfaces;
+    std::map<std::pair<UnitKey, UnitKey>, double> distances;
     std::vector<Visit> printed;
     std::set<RoleKey> actual;
     std::set<UnitKey> visited_units;
@@ -5601,6 +5721,8 @@ void check_island_plan_oracles(const Print &print, const DynamicPrintConfig &con
                     REQUIRE(expected.count(role) == 1);
                     CHECK(actual.insert(role).second);
                     const Source &source = expected.at(role);
+                    const extruder_index_t source_tool = extrusion.region_island->extruder_id();
+                    CHECK(tool.extruder_id == source_tool);
                     CHECK(layer.print_z == source.layer->scaled_print_z());
                     REQUIRE(extrusion.root != nullptr);
                     Points source_points, cloned_points;
@@ -5615,19 +5737,36 @@ void check_island_plan_oracles(const Print &print, const DynamicPrintConfig &con
                         for (const auto &[parent, overlap] : source.island->overlaps_below)
                             if (parent->has_extrusions())
                                 CHECK(visited_units.count(UnitKey{parent, extrusion.printing_catalog_id}) == 1);
+                        Surface &surface = surfaces[unit];
+                        const ExPolygon &slice = source.island->get_slice();
+                        if (layer_is_any_adhesion(*source.layer)) {
+                            // Native path coverage also retains deposits outside the published slice.
+                            Polygons material = to_polygons(slice);
+                            for (const LayerRegionIsland &region : source.island->regions_islands())
+                                for (const auto &[bucket_role, root] : region.extrusion_buckets())
+                                    append_adhesion_width(root, nullptr, material);
+                            surface.polygons = union_ex(material);
+                        } else {
+                            surface.polygons = {slice};
+                        }
+                        for (ExPolygon &polygon : surface.polygons)
+                            polygon.translate(source.shift);
+                        surface.edges = to_lines(surface.polygons);
                     }
-                    BoundingBox box = source.island->get_bounding_box();
-                    box.translate(source.shift);
                     for (const Visit &previous : printed) {
                         if (previous.group == group_idx || previous.z <= layer.print_z)
                             continue;
-                        const double dx = unscaled(std::max(coord_t(0), std::max(
-                            box.min.x() - previous.box.max.x(), previous.box.min.x() - box.max.x())));
-                        const double dy = unscaled(std::max(coord_t(0), std::max(
-                            box.min.y() - previous.box.max.y(), previous.box.min.y() - box.max.y())));
-                        const double distance = std::hypot(dx, dy);
-                        double allowed = height;
-                        std::vector<extruder_index_t> clearance_tools{tool.extruder_id, previous.tool};
+                        const coord_t dz = previous.z - layer.print_z;
+                        CAPTURE(group_idx, previous.z, layer.print_z, lead);
+                        CHECK(dz <= lead);
+                        auto [distance_entry, inserted] = distances.try_emplace({unit, previous.key}, 0.);
+                        if (inserted) {
+                            const Surface &a = surfaces.at(unit), &b = surfaces.at(previous.key);
+                            distance_entry->second = filled_surface_distance(a.polygons, a.edges, b.polygons, b.edges);
+                        }
+                        const double distance = distance_entry->second;
+                        double allowed = std::numeric_limits<double>::infinity();
+                        std::vector<extruder_index_t> clearance_tools{source_tool, previous.tool};
                         if (selected_tool != EXTRUDER_ID_UNKNOWN && layer.print_z >= tool_change_z)
                             clearance_tools.push_back(selected_tool);
                         for (extruder_index_t id : clearance_tools) {
@@ -5639,14 +5778,47 @@ void check_island_plan_oracles(const Print &print, const DynamicPrintConfig &con
                                 allowed = std::min(allowed, graphs[id].interpolate(distance));
                             }
                         }
-                        CAPTURE(group_idx, distance, allowed, previous.z, layer.print_z);
-                        CHECK(unscaled(previous.z - layer.print_z) <= allowed + 0.00001);
+                        CAPTURE(distance, allowed);
+                        CHECK(unscaled(dz) <= allowed + 0.00001);
                     }
-                    printed.push_back(Visit{unit, box, layer.print_z, group_idx, tool.extruder_id});
+                    printed.push_back(Visit{unit, layer.print_z, group_idx, source_tool});
                 }
         }
     }
     CHECK(actual.size() == expected.size());
+}
+
+void append_adhesion_width(const ExtrusionEntity &entity, const ExtrusionAttributes *attributes, Polygons &material)
+{
+    if (const ExtrusionAttributes *local = entity.get_property<ExtrusionAttributes>())
+        attributes = local;
+    if (const ArcPolyline *path = entity.polyline_or_null();
+        path != nullptr && attributes != nullptr && attributes->mm3_per_mm > 0. && attributes->width > 0.f) {
+        const Polygons coverage = offset(path->to_polyline(), scale_d(attributes->width / 2.));
+        material.insert(material.end(), coverage.begin(), coverage.end());
+    }
+    if (!entity.is_leaf())
+        for (const ExtrusionEntityUPtr &child : entity.children())
+            append_adhesion_width(*child, attributes, material);
+}
+
+double filled_surface_distance(const ExPolygons &a, const Lines &a_edges, const ExPolygons &b, const Lines &b_edges)
+{
+    for (const ExPolygon &one : a)
+        for (const ExPolygon &other : b)
+            if (one.contains(other.contour.first_point()) || other.contains(one.contour.first_point()))
+                return 0.;
+    double squared = std::numeric_limits<double>::infinity();
+    for (const Line &first : a_edges)
+        for (const Line &second : b_edges) {
+            Point crossing;
+            if (first.intersection(second, &crossing))
+                return 0.;
+            // Endpoints also cover collinear intersections, which the line query omits.
+            squared = std::min({squared, first.distance_to_squared(second.a), first.distance_to_squared(second.b),
+                second.distance_to_squared(first.a), second.distance_to_squared(first.b)});
+        }
+    return unscaled(std::sqrt(squared));
 }
 
 TEST_CASE("DataTree extruder index boundaries validate before narrowing",

@@ -10,14 +10,14 @@
 
 /*
 Island stacks for the By object builder borrow source layers and island handles.
-Collect object and auxiliary layers in copy order for every physical instance. Each selection
+Collect object and auxiliary layers for every copy and the unshifted plate. Each selection
 holds one layer, or an object and auxiliary layer at the same Z. Call separate_islands
 after collecting every selection. Its result is an ordered
 vector of stacks; each stack contains selected islands by source layer and instance.
 Source layers must outlive the call and its result; graphs are borrowed during the call.
 The caller emits one group per stack, cloning each selection at its instance shift.
-Instance ids distinguish copies even when their source island handles are equal.
-copy_rank orders ready stacks after tool continuation. With complete_islands false, all
+Catalog ids distinguish copies even when their source island handles are equal.
+Rank orders ready stacks after tool continuation. With complete_islands false, all
 selected islands of one instance at a Z share a unit, linked to its previous Z unit.
 With complete_islands true, source lower-island links define parents instead.
 Exhausted stacks and stacks closed for children remain visible for proximity.
@@ -45,7 +45,10 @@ namespace slic3r_api { namespace Ordering { namespace IslandStacks {
 
 struct ObjectLayerToPrint
 {
+    // Catalog ID of the copy or plate instance.
     uint32_t instance_id = 0;
+    // By object gives the plate rank zero and each copy its zero-based index in
+    // the ordered copy list plus one.
     uint32_t copy_rank = 0;
     c_point shift = {};
     Layer object_layer;

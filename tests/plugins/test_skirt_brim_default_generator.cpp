@@ -3207,7 +3207,7 @@ SkirtFinalizerProbe &skirt_finalizer_probe()
 
 } // namespace
 
-// First-layer-only paths do not join the plate-wide stack, even at its first Z.
+// The extra first-layer skirt stays outside the normal skirt's lower links.
 TEST_CASE("Global skirt overlap links ignore instance metadata and skirt-brim", "[plugins][skirt-brim]")
 {
     DynamicPrintConfig config = skirt_test_config(1, 2, false);
@@ -3215,24 +3215,28 @@ TEST_CASE("Global skirt overlap links ignore instance metadata and skirt-brim", 
     PreparedBrimPrint prepared;
     run_mesh_until_skirt_brim(prepared, make_cube(20., 20., 0.6), config);
     std::vector<Layer *> stack;
-    size_t first_only = 0;
+    std::vector<const Layer *> first_only;
     for (Layer &layer : prepared.print.mutable_auxiliary_object().auxiliary_layers()) {
         if (layer_is_normal_skirt_adhesion(layer))
             stack.push_back(&layer);
-        else if (layer_is_first_layer_skirt_adhesion(layer)) {
-            ++first_only;
-            REQUIRE_FALSE(layer.islands().empty());
-            for (const LayerSliceIsland &island : layer.islands()) {
-                CHECK(island.overlaps_below.empty());
-                CHECK(island.overlaps_above.empty());
-            }
-        }
+        else if (layer_is_first_layer_skirt_adhesion(layer))
+            first_only.push_back(&layer);
     }
-    CHECK(first_only == 1);
+    REQUIRE(first_only.size() == 1);
+    const Layer &extra = *first_only.front();
+    REQUIRE_FALSE(extra.islands().empty());
+    for (const LayerSliceIsland &island : extra.islands()) {
+        CHECK(island.overlaps_below.empty());
+        CHECK(island.overlaps_above.empty());
+    }
     check_three_layer_skirt(stack);
     stack[1]->get_or_add_property<LayerInstanceProperty>().object_instance_idx = 99;
     ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(prepared.print);
     check_three_layer_skirt(stack);
+    for (const LayerSliceIsland &island : extra.islands()) {
+        CHECK(island.overlaps_below.empty());
+        CHECK(island.overlaps_above.empty());
+    }
 }
 
 // Copies accepted together share one stack; partial acceptance yields isolated instance stacks.
@@ -3870,9 +3874,11 @@ TEST_CASE("A separate plate priming group exports a layer without completing a c
         {"start_gcode", ""}, {"end_gcode", ""},
         {"before_layer_gcode", "M117 PRIME {layer_num} {current_object_idx} {size(current_instances_id)}"},
         {"between_objects_gcode", "M117 BETWEEN"}});
-    if (multi)
+    if (multi) {
+        config.set_num_extruders(2);
         config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"min_layer_height", "0.05,0.05"},
             {"max_layer_height", "0.3,0.3"}, {"filament_diameter", "1.75,1.75"}, {"brim_width", "2"}});
+    }
     const TriangleMesh mesh = Test::PluginE2E::stl_round_trip(make_cube(4., 4., 0.6));
     Print print;
     Model model;

@@ -20,11 +20,13 @@
 /*
 Builds plate-wide island stacks for the By object builder from borrowed layers.
 A unit contains either one printable island or every selected island of a physical
-instance at one Z. Members retain their source selection and island for filtered emission.
+instance at one Z, including the plate as a single instance. Members retain their
+source selection and island for filtered emission.
 All units and Z levels are collected before lower-island links are resolved
 within each instance.
 Temporary translated polygons belong to this call; returned selections borrow
-their source layers and islands and retain the physical instance identity.
+their source layers and islands and retain the catalog ID. Rank prefers the plate
+to copies in otherwise equally ready stacks, after tool continuation.
 Adhesion clearance uses both the source slice and the printed width of the
 buckets emitted by the plan builder. A short disconnected deposit can outlive
 simplification of its slice. Cache the union and its bounds per source island
@@ -75,8 +77,8 @@ struct Unit
 {
     std::vector<Member> members;
     Layer layer;
-    uint32_t instance_id = 0;
-    uint32_t copy_rank = 0;
+    uint32_t instance_id = 0; // Catalog ID of the plate or a placed copy.
+    uint32_t copy_rank = 0; // Rank of that source in the caller's order; lower is preferred.
     c_bounding_box bb;
     PluginCommon::polygon_work::ExPolygons slices;
     std::set<extruder_index_t> extruders;
