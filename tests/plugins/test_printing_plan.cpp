@@ -122,6 +122,9 @@ individual heights and tools even though no material has been deposited yet.
         run_island_plan_builder() -> invoke By object without later orderers
         check_island_plan_oracles() -> check coverage, parents and collision lead
         append_stack_scene_layer() -> construct owned rectangular source graphs
+    Ring merge tests -> distinguish tall obstructions inside a surrounding skirt
+        build_ring_merge() -> collect membership and height lead after a side collision
+            IslandStacks::separate_islands() -> time a longer screen and check cancellation in its history scan
     Local skirt stack test -> slice a cube and compare plans with and without a skirt link
         Layer::detach_overlap_links() -> isolate the top skirt without moving its source
         run_island_plan_builder() -> rebuild the plan with the changed source graph
@@ -3602,6 +3605,27 @@ void run_island_plan_builder(Print &print);
 void check_island_plan_oracles(const Print &print, const DynamicPrintConfig &config,
     coord_t tool_change_z = std::numeric_limits<coord_t>::max(), extruder_index_t selected_tool = EXTRUDER_ID_UNKNOWN);
 
+enum RingLayer { RingLow, RingSecondParent, RingChild, InsideLow, InsideMid, InsideHigh, InsideTop, RingBridge, RingLayerCount };
+enum class RingScene { Standard, ReverseClose, ObliqueWall, LongHistories };
+struct RingMergeResult
+{
+    std::array<size_t, RingLayerCount> visits{};
+    std::set<RingLayer> child_stack;
+    coord_t lead = 0;
+    bool ring_low_at_single_z = false;
+    double seconds = 0.;
+};
+
+// Run a side collision around the supplied upper interior outline. Return the
+// visit counts, the layers emitted with the child, whether the low ring's group
+// prints only one Z, and the largest inter-stack lead. Check that each parent
+// is selected before its children, including when a history spans groups.
+// A scene can move an interior footprint, add an oblique inner wall, or extend
+// the screen around six copies; the token can cancel
+// grouping before any stack is returned.
+RingMergeResult build_ring_merge(const ExPolygon &interior_top, RingScene scene = RingScene::Standard,
+    slic3r_api::CancellationToken cancel = {});
+
 // Clone synthetic stack selections into an owned plan and apply the supplied
 // shared tool orders. Sources must outlive the result; allocation failures propagate.
 PrintingPlan island_stack_test_plan(const std::vector<slic3r_api::Ordering::IslandStacks::ObjectsLayerToPrint> &stacks);
@@ -4966,6 +4990,195 @@ TEST_CASE("Local first-layer skirts do not merge otherwise clear whole copies",
     }
 }
 
+// The side collision keeps the child, the bridge and the higher parent together.
+// The low ring is also a parent, but can print first at its own Z when keeping
+// the whole history together would exceed the height limit over interior work.
+TEST_CASE("A ring merge keeps the side collision and respects the height lead",
+          "[plugins][printing-plan][island-stacks][ring-merge]")
+{
+    // The top interior footprint is near the low wall, remote, or close only
+    // to the bridge at the same Z, respectively.
+    const double interior_x = GENERATE(1.3, 14., 4.);
+    CAPTURE(interior_x);
+    const RingMergeResult result = build_ring_merge(rectangle_expolygon(interior_x, 14., interior_x + 1., 15.));
+    for (size_t count : result.visits)
+        CHECK(count == 1);
+    for (RingLayer layer : {RingSecondParent, RingChild, RingBridge})
+        CHECK(result.child_stack.count(layer) == 1);
+    CHECK((result.child_stack.count(RingLow) == 1 || result.ring_low_at_single_z));
+    CHECK(result.lead <= scale_to_layer_coord(0.4));
+    if (interior_x == 1.3)
+        CHECK(result.child_stack.count(RingLow) == 1);
+    CHECK(result.child_stack.count(InsideTop) == (interior_x == 1.3 ? 1 : 0));
+}
+
+// A close pair in the opposite Z order cannot supply the needed height lead.
+TEST_CASE("A ring merge leaves an earlier lower interior footprint separate",
+          "[plugins][printing-plan][island-stacks][ring-merge]")
+{
+    CHECK(build_ring_merge(rectangle_expolygon(14., 14., 15., 15.), RingScene::ReverseClose).child_stack.count(InsideTop) == 0);
+}
+
+// The low ring is the only nearby merged footprint. Contact with either an
+// axis-aligned wall or an oblique wall must not absorb the interior history.
+TEST_CASE("A ring merge excludes contact exactly at the maximum radius",
+          "[plugins][printing-plan][island-stacks][ring-merge]")
+{
+    SECTION("Parallel to the left inner wall at X=1") {
+        const double x = GENERATE(3.49, 3.5, 3.51);
+        CAPTURE(x);
+        const RingMergeResult result = build_ring_merge(rectangle_expolygon(x, 20., x + 1., 21.));
+        CHECK(result.child_stack.count(InsideTop) == (x < 3.5 ? 1 : 0));
+    }
+    SECTION("The closest corner projects inside the oblique wall") {
+        // The wall's inward unit normal is (0.6, 0.8). The corner at Y=13.92
+        // is exactly 2.5 mm from the wall between (13, 10) and (10, 12.25).
+        const int offset = GENERATE(-1, 0, 1);
+        CAPTURE(offset);
+        ExPolygon footprint = rectangle_expolygon(11.94, 13.92, 12.14, 14.12);
+        footprint.translate(Point(0, offset));
+        const RingMergeResult result = build_ring_merge(footprint, RingScene::ObliqueWall);
+        CHECK(result.child_stack.count(InsideTop) == (offset < 0 ? 1 : 0));
+    }
+}
+
+// A near bridge forces the screen to recheck long histories even though the
+// enclosed copies do not touch the screen.
+TEST_CASE("A multilayer screen rechecks six remote copy histories",
+          "[plugins][printing-plan][island-stacks][ring-merge][stack-timing]")
+{
+    const RingMergeResult result = build_ring_merge(rectangle_expolygon(14., 14., 15., 15.), RingScene::LongHistories);
+    CAPTURE(result.seconds);
+    CHECK(result.seconds < 30.);
+    CHECK(result.lead <= scale_to_layer_coord(0.4));
+    CHECK(result.child_stack.count(InsideTop) == 0);
+}
+
+// The host first allows a candidate pair to be compared, then stops the scan.
+TEST_CASE("A multilayer screen observes cancellation while comparing histories",
+          "[plugins][printing-plan][island-stacks][ring-merge]")
+{
+    int polls = 0;
+    const slic3r_api::CancellationToken cancel(&polls, [](const void *context) {
+        return ++*static_cast<int *>(const_cast<void *>(context)) == 2;
+    });
+    CHECK_THROWS_AS(build_ring_merge(rectangle_expolygon(14., 14., 15., 15.), RingScene::LongHistories, cancel),
+        slic3r_api::PluginCancelled);
+    CHECK(polls == 2);
+}
+
+RingMergeResult build_ring_merge(const ExPolygon &interior_top, RingScene scene, slic3r_api::CancellationToken cancel)
+{
+    using namespace slic3r_api::Ordering::IslandStacks;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    ExPolygon ring = rectangle_expolygon(0., 0., 30., 30.);
+    if (scene == RingScene::ObliqueWall)
+        ring.holes.push_back(Polygon{Points{Point::new_scale(1., 1.), Point::new_scale(10., 1.),
+            Point::new_scale(10., 12.25), Point::new_scale(13., 10.), Point::new_scale(13., 1.),
+            Point::new_scale(29., 1.), Point::new_scale(29., 29.), Point::new_scale(1., 29.)}});
+    else
+        ring.holes.push_back(rectangle_expolygon(1., 1., 29., 29.).contour);
+    ring.holes.back().reverse();
+    IslandStackTestLayer ring_low(0.2, {ring});
+    IslandStackTestLayer second_parent(0.8, {rectangle_expolygon(27., 14., 28., 15.)});
+    IslandStackTestLayer bridge(1., {rectangle_expolygon(1.7, 14., 3., 15.)});
+    IslandStackTestLayer child(1.2, {rectangle_expolygon(2., 14., 3., 15.)});
+    // Both branches retain independent histories until this child meets the bridge.
+    child.island(0).overlaps_below = {{&ring_low.island(0), 1.f}, {&second_parent.island(0), 1.f}};
+    const ExPolygon far = rectangle_expolygon(14., 14., 15., 15.);
+    IslandStackTestLayer inside_low(0.3, {scene == RingScene::ReverseClose ? rectangle_expolygon(2.1, 14., 3.1, 15.) : far});
+    IslandStackTestLayer inside_mid(0.5, {far}), inside_high(0.7, {far});
+    IslandStackTestLayer inside_top(1., {interior_top});
+    inside_mid.island(0).overlaps_below = {{&inside_low.island(0), 1.f}};
+    inside_high.island(0).overlaps_below = {{&inside_mid.island(0), 1.f}};
+    inside_top.island(0).overlaps_below = {{&inside_high.island(0), 1.f}};
+
+    const std::array<IslandStackTestLayer *, RingLayerCount> layers{
+        &ring_low, &second_parent, &child, &inside_low, &inside_mid, &inside_high, &inside_top, &bridge};
+    ObjectsLayerToPrint inputs;
+    std::map<const layer_island_handle *, RingLayer> layer_by_island;
+    for (size_t idx = 0; idx < layers.size(); ++idx) {
+        IslandStackTestLayer *layer = layers[idx];
+        add_stack_test_extrusion(layer->island(0), 0);
+        ObjectLayerToPrint input;
+        input.instance_id = input.copy_rank = idx == RingBridge ? 2 : idx <= RingChild ? 0 : 1;
+        input.object_layer = slic3r_api::Layer(reinterpret_cast<const layer_handle *>(layer));
+        layer_by_island.emplace(input.object_layer.island(0).handle(), RingLayer(idx));
+        inputs.push_back(input);
+    }
+    std::vector<std::unique_ptr<IslandStackTestLayer>> extra_layers;
+    if (scene == RingScene::LongHistories) {
+        // Extend the low ring and reuse one layer sequence at six placements
+        // inside its hole. Their high units are out of the ring's graph window.
+        LayerSliceIsland *previous = nullptr;
+        for (size_t idx = 1; idx <= 40; ++idx) {
+            extra_layers.emplace_back(new IslandStackTestLayer(0.004 * idx, {ring}, nullptr, 0.004));
+            IslandStackTestLayer &layer = *extra_layers.back();
+            add_stack_test_extrusion(layer.island(0), 0);
+            if (previous != nullptr)
+                layer.island(0).overlaps_below = {{previous, 1.f}};
+            previous = &layer.island(0);
+            ObjectLayerToPrint input;
+            input.object_layer = slic3r_api::Layer(reinterpret_cast<const layer_handle *>(&layer));
+            inputs.push_back(input);
+        }
+        ring_low.island(0).overlaps_below = {{previous, 1.f}};
+        previous = nullptr;
+        for (size_t idx = 1; idx <= 40; ++idx) {
+            extra_layers.emplace_back(new IslandStackTestLayer(0.2 + 0.02 * idx,
+                {rectangle_expolygon(5., 6., 6., 7.)}, nullptr, 0.02));
+            IslandStackTestLayer &layer = *extra_layers.back();
+            add_stack_test_extrusion(layer.island(0), 0);
+            if (previous != nullptr)
+                layer.island(0).overlaps_below = {{previous, 1.f}};
+            previous = &layer.island(0);
+            for (uint32_t copy = 0; copy < 6; ++copy) {
+                ObjectLayerToPrint input;
+                input.instance_id = input.copy_rank = 3 + copy;
+                input.shift.x = scale_i(3.5 * copy);
+                input.object_layer = slic3r_api::Layer(reinterpret_cast<const layer_handle *>(&layer));
+                inputs.push_back(input);
+            }
+        }
+    }
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_key_value("extruder_clearance", new ConfigOptionGraphs({GraphData(0, 2,
+        GraphData::LINEAR, {{0., 0.}, {2.5, 0.6}})}));
+    const slic3r_api::Config view(reinterpret_cast<const config_handle *>(static_cast<const ConfigBase *>(&config)));
+    const std::vector<slic3r_api::GraphData> graphs{view.get("extruder_clearance").graph(0).value()};
+    PluginStorage storage;
+    const auto begin = std::chrono::steady_clock::now();
+    const std::vector<ObjectsLayerToPrint> stacks = separate_islands(inputs, scale_i(0.4), graphs,
+        EXTRUDER_ID_UNKNOWN, reinterpret_cast<storage_handle *>(&storage), true, EXTRUDER_ID_UNKNOWN, cancel);
+    RingMergeResult result;
+    result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+    std::set<std::pair<uint32_t, const layer_island_handle *>> visited;
+    coord_t highest_z = 0;
+    for (const ObjectsLayerToPrint &stack : stacks) {
+        std::set<RingLayer> members;
+        result.lead = std::max(result.lead, highest_z - stack.front().layer().print_z());
+        for (const ObjectLayerToPrint &level : stack) {
+            for (const layer_island_handle *island : level.islands) {
+                for (const slic3r_api::LayerIsland &parent : level.layer().island(0).lower_islands())
+                    CHECK(visited.count({level.instance_id, parent.handle()}) == 1);
+                CHECK(visited.emplace(level.instance_id, island).second);
+                const auto source = layer_by_island.find(island);
+                if (source != layer_by_island.end()) {
+                    ++result.visits[source->second];
+                    members.insert(source->second);
+                }
+            }
+            highest_z = std::max(highest_z, level.layer().print_z());
+        }
+        if (members.count(RingLow))
+            result.ring_low_at_single_z = stack.front().layer().print_z() == stack.back().layer().print_z();
+        if (members.count(RingChild))
+            result.child_stack = std::move(members);
+    }
+    CHECK(visited.size() == inputs.size());
+    return result;
+}
+
 // A bounded Z window keeps long, independent and merging copies inexpensive. Only construction
 // is timed; exact source coverage and parent order are checked afterward.
 // Far copies retain 100 layers to catch cubic work. The eight-island merge variant
@@ -5092,6 +5305,8 @@ TEST_CASE("A tall merged history respects short intervening stacks",
 }
 
 // Split and join paths bring a refused stack into an admitted covering merge.
+// The X=52 mm footprint at Z=1.26 is above the one at Z=0.83 by more than
+// the height limit, so their overlap brings that history into the final join.
 // Both copies' following units must continue in the group containing that join.
 TEST_CASE("An admitted covering merge reopens a refused destination",
           "[plugins][printing-plan][ordering][island-stacks][stack-rules][stack-reopen]")
@@ -5124,7 +5339,7 @@ TEST_CASE("An admitted covering merge reopens a refused destination",
         {0, 1.2, 68., 6., -1, -1}, {0, 1.4, 16., 7., 4, 3},
         {1, 0.83, 16., 10., -1, -1}, {1, 0.83, 48., 8., -1, -1},
         {1, 1.23, 16., 7., -1, -1}, {1, 1.63, 28., 7., -1, -1},
-        {2, 0.66, 40., 1., -1, -1}, {2, 1.26, 8., 1., -1, -1},
+        {2, 0.66, 40., 1., -1, -1}, {2, 1.26, 52., 1., -1, -1},
         {2, 1.26, 40., 10., -1, -1}, {2, 1.46, 4., 6., 11, -1},
         {2, 1.46, 28., 8., 12, 11}, {2, 1.66, 28., 8., 13, 14}};
     std::vector<LayerSliceIsland *> units;

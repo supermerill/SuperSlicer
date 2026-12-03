@@ -4,11 +4,15 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
+
+#include <boost/multiprecision/integer.hpp>
 
 #include "PlanBuilderCommon.hpp"
 #include "libslic3r/Plugins/Common/ClipperHelpers.hpp"
@@ -29,15 +33,19 @@ Levels are visited in increasing Z. Lower links extend stacks while their units
 still have unprocessed children. Exhausted stacks remain visible for clearance.
 An extension that would exceed the height lead over a later stack starts at the
 end instead; its old stack stops accepting children but stays visible for proximity.
-Clearance compares each lower layer of a later stack with all higher layers of
-the earlier stack at the actual height difference. Equal-Z geometry is not a
-height obstacle. New units use the bounded Z-level index; only merges recheck
-their histories in that window. A lead above max_height is a collision without
-a graph query only inside the cached radius envelope; far histories stay separate
-for emission to order. Intersecting any layer is equivalent to intersecting their union.
+Clearance compares each lower layer of a later stack with higher layers of the
+earlier stack at the actual height difference. Equal-Z geometry is not a height
+obstacle. New units use the bounded Z-level index; merges recheck their histories
+in that window. A collision can also bring in a higher, earlier history if it
+has a pair of footprints closer than the largest radius at a lead above
+max_height. The height and distance must both qualify for the same pair.
+This scan checks for cancellation and does not query the clearance graphs.
+At emission the height limit applies even when the footprints are far apart.
 Tool ordering is applied only after grouping.
-An optional selected tool adds its clearance profile to those of the source
-tools for every geometric query; it does not change tool ordering or source data.
+For leads up to max_height, an optional selected tool adds its clearance
+profile to those of the source tools. Larger leads use the global maximum
+radius, independent of the selected tool. Neither check changes tool ordering
+or source data.
 If no complete remaining stack is safe, one group prints the lowest remaining Z
 across all stacks. This breaks history and parent-order deadlocks without adding lead.
 
@@ -45,12 +53,17 @@ across all stacks. This breaks history and parent-order deadlocks without adding
         adhesion_clearance() -> union a slice with the width of its emitted paths once
             append_deposit_width() -> inherit flow and expand each linearized path
         too_close() -> compare translated slices at the requested height lead
+        within_radius() -> compare filled footprints for leads above the graph window
+            rings_within_distance() -> compare edges, including edges of holes
+                point_within_radius() -> compare squared distances without rounding contact
+                    filtered_point_distance() -> decide clear cases with bounded double error
         fn_add_group_into() -> retain source islands and instance placements
 */
 namespace slic3r_api { namespace Ordering { namespace IslandStacks {
 
 namespace {
 using PluginCommon::polygon_work::ExPolygons;
+using boost::multiprecision::int256_t;
 
 struct Member
 {
@@ -88,13 +101,35 @@ void append_deposit_width(storage_handle *storage, const ExtrusionEntity &entity
 // Compare owned translated slices using the larger clearance requested by either
 // unit's tools and the optional clearance_tool. Unknown source tools use every profile.
 // A specified clearance_tool indexes extruder_min_dist. The positive requested height
-// does not exceed max_height or the cached final graph height: nearby larger leads
-// are collisions before this geometric query. The cached maximum radius lets bounding boxes
+// does not exceed max_height or the cached final graph height. The cached maximum radius lets bounding boxes
 // reject distances beyond every profile before inverse queries. Geometry allocation
 // and API failures propagate without changing source layers.
 bool too_close(const Unit &island, const Unit &other, coord_t height,
-    const std::vector<GraphData> &extruder_min_dist, coord_t radius, double graph_height,
-    extruder_index_t clearance_tool, storage_handle *storage);
+     const std::vector<GraphData> &extruder_min_dist, coord_t radius, double graph_height,
+     extruder_index_t clearance_tool, storage_handle *storage);
+
+// Reject by unit bounds, then compare filled footprints, including containment
+// and hole boundaries. Only distances strictly below the scaled radius qualify.
+bool within_radius(const Unit &high, const Unit &low, coord_t radius);
+
+// Compare the closed edges of two rings in scaled coordinates. Crossings have
+// distance zero; otherwise the minimum comes from an endpoint and an edge.
+bool rings_within_distance(const PluginCommon::polygon_work::Polygon &first,
+    const PluginCommon::polygon_work::Polygon &second, coord_t radius);
+
+// Test a scaled point against a closed segment, using the nearer endpoint for
+// an outside projection or a zero-length segment. Inside the segment, compare
+// the squared cross product with the squared radius times the squared length.
+// Both comparisons exclude equality. Cases not settled by the double filter
+// use wide integers without rounding a projected point.
+bool point_within_radius(const PluginCommon::polygon_work::Point &point,
+    const PluginCommon::polygon_work::Line &edge, coord_t radius);
+
+// Return the strict distance comparison when double arithmetic can determine
+// both the nearest part of the segment and the side of the threshold. Return
+// no result when large coordinates or roundoff prevent either decision.
+std::optional<bool> filtered_point_distance(const PluginCommon::polygon_work::Point &point,
+    const PluginCommon::polygon_work::Line &edge, coord_t radius);
 
 } // namespace
 
@@ -103,16 +138,19 @@ bool too_close(const Unit &island, const Unit &other, coord_t height,
 // using real height differences. Exhausted stacks remain visible for proximity.
 // Input excludes work already emitted by the caller. Returned selections borrow
 // source views; clearance_tool adds a profile without changing their tool identities.
-// Allocation, invalid tool identities and API failures propagate.
+// Cancellation during the extended history scan, allocation, invalid tool
+// identities and API failures propagate.
 std::vector<ObjectsLayerToPrint> separate_islands(
     const ObjectsLayerToPrint object_layers, coord_t max_height,
     const std::vector<GraphData> &extruder_min_dist, extruder_index_t initial_extruder_id,
-    storage_handle *storage, bool complete_islands, extruder_index_t clearance_tool);
+    storage_handle *storage, bool complete_islands, extruder_index_t clearance_tool,
+    CancellationToken cancel);
 
 std::vector<ObjectsLayerToPrint> separate_islands(
     const ObjectsLayerToPrint object_layers, coord_t max_height,
     const std::vector<GraphData> &extruder_min_dist, extruder_index_t initial_extruder_id,
-    storage_handle *storage, bool complete_islands, extruder_index_t clearance_tool)
+    storage_handle *storage, bool complete_islands, extruder_index_t clearance_tool,
+    CancellationToken cancel)
 {
     coord_t graph_radius = 0;
     double graph_height = std::numeric_limits<double>::max();
@@ -322,7 +360,8 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                 reopen_destination = admission_fits(destination, top, false);
                 if (!reopen_destination)
                     destination = ordered_layers_islands_to_print.size();
-                // Excess lead is not a reason to absorb geometrically remote work.
+                // Reject distant stacks by bounds, then require one close pair with
+                // excess lead. The new island is already at the highest visited Z.
                 merged_box.min.x -= graph_radius;
                 merged_box.max.x += graph_radius;
                 merged_box.min.y -= graph_radius;
@@ -331,13 +370,33 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                     const std::vector<size_t> &history = ordered_layers_islands_to_print[stack];
                     if (candidate_stacks.count(stack) || history.empty() || stack >= destination)
                         continue;
-                    const coord_t dz = units[history.back()].layer.print_z() - first_z;
-                    if (dz > max_height) {
-                        c_bounding_box other_box = units[history.front()].bb;
-                        for (size_t current : history)
-                            bounding_box_merge(other_box, units[current].bb);
-                        if (bounding_box_overlap(merged_box, other_box))
-                            collisions.insert(stack);
+                    const coord_t earlier_top = units[history.back()].layer.print_z();
+                    if (earlier_top - first_z <= max_height)
+                        continue;
+                    c_bounding_box other_box = units[history.front()].bb;
+                    for (size_t current : history)
+                        bounding_box_merge(other_box, units[current].bb);
+                    if (!bounding_box_overlap(merged_box, other_box))
+                        continue;
+                    for (size_t merged : candidate_stacks) {
+                        for (size_t low : ordered_layers_islands_to_print[merged]) {
+                            const coord_t low_z = units[low].layer.print_z();
+                            if (earlier_top - low_z <= max_height)
+                                break;
+                            for (auto high = history.rbegin(); high != history.rend(); ++high) {
+                                if (units[*high].layer.print_z() - low_z <= max_height)
+                                    break;
+                                cancel.throw_if_cancelled();
+                                if (within_radius(units[*high], units[low], graph_radius)) {
+                                    collisions.insert(stack);
+                                    break;
+                                }
+                            }
+                            if (collisions.count(stack))
+                                break;
+                        }
+                        if (collisions.count(stack))
+                            break;
                     }
                 }
                 compare_window(island, true);
@@ -634,6 +693,117 @@ bool too_close(const Unit &island, const Unit &other, coord_t height,
     return bounding_box_overlap(inflated, island.bb) &&
         !PluginCommon::clipper::intersection_ex(storage,
             PluginCommon::clipper::offset_ex(storage, island.slices, double(min_dist)), other.slices).empty();
+}
+
+bool within_radius(const Unit &high, const Unit &low, coord_t radius)
+{
+    using PluginCommon::polygon_work::ExPolygon;
+    c_bounding_box expanded = low.bb;
+    expanded.min.x -= radius;
+    expanded.min.y -= radius;
+    expanded.max.x += radius;
+    expanded.max.y += radius;
+    if (radius == 0 || !bounding_box_overlap(expanded, high.bb))
+        return false;
+    for (const ExPolygon &a : high.slices)
+        for (const ExPolygon &b : low.slices) {
+            if (a.contains(b.contour.points.front()) || b.contains(a.contour.points.front()))
+                return true;
+            // All boundaries count, but an outline entirely inside a hole is not contained.
+            for (size_t i = 0; i < a.num_contours(); ++i)
+                for (size_t j = 0; j < b.num_contours(); ++j)
+                    if (rings_within_distance(a.contour_or_hole(i), b.contour_or_hole(j), radius))
+                        return true;
+        }
+    return false;
+}
+
+bool rings_within_distance(const PluginCommon::polygon_work::Polygon &first,
+    const PluginCommon::polygon_work::Polygon &second, coord_t radius)
+{
+    using PluginCommon::polygon_work::Line;
+    using PluginCommon::polygon_work::Point;
+    for (size_t i = 0, prev_i = first.points.size() - 1; i < first.points.size(); prev_i = i++)
+        for (size_t j = 0, prev_j = second.points.size() - 1; j < second.points.size(); prev_j = j++) {
+            const Line a(first.points[prev_i], first.points[i]);
+            const Line b(second.points[prev_j], second.points[j]);
+            Point crossing;
+            if (a.intersection(b, &crossing) ||
+                point_within_radius(b.a, a, radius) || point_within_radius(b.b, a, radius) ||
+                point_within_radius(a.a, b, radius) || point_within_radius(a.b, b, radius))
+                return true;
+        }
+    return false;
+}
+
+bool point_within_radius(const PluginCommon::polygon_work::Point &point,
+    const PluginCommon::polygon_work::Line &edge, coord_t radius)
+{
+    if (const std::optional<bool> filtered = filtered_point_distance(point, edge, radius))
+        return *filtered;
+    const int256_t radius_squared = int256_t(radius) * radius;
+    const int256_t dx = int256_t(edge.b.x()) - edge.a.x(), dy = int256_t(edge.b.y()) - edge.a.y();
+    int256_t px = int256_t(point.x()) - edge.a.x(), py = int256_t(point.y()) - edge.a.y();
+    const int256_t projection = px * dx + py * dy;
+    if (projection > 0) {
+        const int256_t length_squared = dx * dx + dy * dy;
+        if (projection < length_squared) {
+            const int256_t cross = dx * py - dy * px;
+            return cross * cross < radius_squared * length_squared;
+        }
+        px -= dx;
+        py -= dy;
+    }
+    return px * px + py * py < radius_squared;
+}
+
+std::optional<bool> filtered_point_distance(const PluginCommon::polygon_work::Point &point,
+    const PluginCommon::polygon_work::Line &edge, coord_t radius)
+{
+    using PluginCommon::polygon_work::Point;
+    // At most 52 bits in magnitude plus the endpoint at 2^52 keeps conversions
+    // and differences exact: a difference can reach 2^53.
+    constexpr int64_t limit = int64_t{1} << 52;
+    if (radius > limit)
+        return std::nullopt;
+    for (const Point *p : {&point, &edge.a, &edge.b})
+        if (p->x() < -limit || p->x() > limit || p->y() < -limit || p->y() > limit)
+            return std::nullopt;
+
+    const double dx = double(edge.b.x()) - double(edge.a.x()), dy = double(edge.b.y()) - double(edge.a.y());
+    const double ax = double(point.x()) - double(edge.a.x()), ay = double(point.y()) - double(edge.a.y());
+    const double a_dot = ax * dx + ay * dy, a_scale = std::abs(ax * dx) + std::abs(ay * dy);
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    const double r_squared = double(radius) * double(radius);
+    double lhs, rhs = r_squared, scale;
+    // Two products and their sum have error below 4 eps times the sum of
+    // product magnitudes, even when cancellation makes the dot product small.
+    if (a_scale == 0. || a_dot < -4. * eps * a_scale) {
+        scale = lhs = ax * ax + ay * ay;
+    } else {
+        const double bx = double(point.x()) - double(edge.b.x()), by = double(point.y()) - double(edge.b.y());
+        const double b_dot = bx * dx + by * dy, b_scale = std::abs(bx * dx) + std::abs(by * dy);
+        if (b_scale == 0. || b_dot > 4. * eps * b_scale) {
+            scale = lhs = bx * bx + by * by;
+        } else if (a_dot > 4. * eps * a_scale && b_dot < -4. * eps * b_scale) {
+            const double cross = dx * ay - dy * ax;
+            const double cross_scale = std::abs(dx * ay) + std::abs(dy * ax);
+            lhs = cross * cross;
+            scale = cross_scale * cross_scale;
+            rhs *= dx * dx + dy * dy;
+        } else {
+            return std::nullopt;
+        }
+    }
+
+    // Squaring the cross product doubles its relative error against the
+    // squared sum of product magnitudes, not against the possibly cancelled
+    // cross product. 16 eps also covers rounding both squares, the radius
+    // times the squared length, and the final difference. These bounds assume
+    // strict IEEE double evaluation without algebraic reassociation.
+    if (std::abs(lhs - rhs) > 16. * eps * (scale + rhs))
+        return lhs < rhs;
+    return std::nullopt;
 }
 } // namespace
 }}}

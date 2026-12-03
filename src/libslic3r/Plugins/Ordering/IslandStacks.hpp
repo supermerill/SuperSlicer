@@ -6,6 +6,7 @@
 #include <set>
 #include <vector>
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 
 /*
 Island stacks for the By object builder borrow source layers and island handles.
@@ -25,8 +26,12 @@ provisional stack vector, including middle sibling insertions. Clearance compare
 earlier stack with lower layers of a later stack at their real Z difference;
 equal-Z auxiliary footprints alone do not merge stacks.
 Clearance graphs include the printer's radius and height as their final point.
-An optional clearance_tool adds that tool's profile to every geometric comparison
-without changing source tools or the emitted tool order.
+A merge can also absorb an earlier stack when its higher footprint is strictly
+within that maximum radius of a lower merged footprint and the lead exceeds
+max_height. A borrowed cancellation token is polled during this scan.
+For leads up to max_height, an optional clearance_tool adds that tool's profile
+without changing source tools or the emitted tool order. Larger leads use the
+global maximum radius regardless of this selection.
 max_height is positive and uses scaled coordinate units, not millimeters.
 A blocked stack is split by emitting the lowest remaining Z across all stacks
 before trying whole stacks again.
@@ -59,7 +64,8 @@ std::vector<ObjectsLayerToPrint> separate_islands(
     const ObjectsLayerToPrint object_layers, coord_t max_height,
     const std::vector<GraphData> &extruder_min_dist, extruder_index_t initial_extruder_id,
     storage_handle *storage, bool complete_islands = true,
-    extruder_index_t clearance_tool = EXTRUDER_ID_UNKNOWN);
+    extruder_index_t clearance_tool = EXTRUDER_ID_UNKNOWN,
+    CancellationToken cancel = {});
 
 }}}
 #endif

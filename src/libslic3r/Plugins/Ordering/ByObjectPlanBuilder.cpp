@@ -380,7 +380,8 @@ void append_island_groups(const Print &print, PrintingPlan &plan,
     }
     const std::vector<ObjectsLayerToPrint> stacks = IslandStacks::separate_islands(
         object_and_support_layers, height_step_range, extruder_clearance,
-        previous_tool, call.storage(), print.config().bool_or_default("complete_islands", false), clearance_tool);
+        previous_tool, call.storage(), print.config().bool_or_default("complete_islands", false), clearance_tool,
+        CancellationToken(call));
     for (const ObjectsLayerToPrint &stack : stacks) {
         call.throw_if_cancelled();
         PrintingGroup group = plan.append_group();
