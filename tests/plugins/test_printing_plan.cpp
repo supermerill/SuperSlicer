@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <type_traits>
 #include <typeinfo>
@@ -18,11 +19,14 @@
 #include <vector>
 
 #include "plugin_test_helpers.hpp"
+#include "gcode_test_helpers.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/internal/ExtrusionPropertyAccess.hpp"
+#include "libslic3r/Api/internal/LayerAccess.hpp"
+#include "libslic3r/Api/internal/LayerRegionAccess.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_data_tree.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/c/slic3r_printing_plan.h"
@@ -100,6 +104,10 @@ outside that slice also acts as an obstacle without altering layer topology.
 Priming probes compare root identity and endpoints before and after the
 independent skirt pass and check its precedence in the ordered plan
 from each tree provider, before a wipe tower can insert visits.
+The By object priming probe follows borrowed skirt and brim layers through
+event bands before later orderers run, checking source identity and tool continuity.
+An export with an empty earlier layer checks that color changes keep their
+individual heights and tools even though no material has been deposited yet.
 
     Mixed plan editor test -> run STEP_EXTRUSION_EDIT with two editors
         PipelineEventEditor::pipeline_run() -> append a plan-wide event
@@ -4260,6 +4268,211 @@ TEST_CASE("Whole-copy units use the plate-wide stack process in every mode",
                         CHECK(layer.tool_groups.front().extrusions.size() == 4);
                 }
         }
+    }
+}
+
+// Track each selected plate layer by source identity, including two distinct
+// skirts at the same height and a brim that must stay on the ordinary path.
+TEST_CASE("By object primes only the lowest printable plate skirts in their band",
+          "[plugins][printing-plan][first-layer-priming][by-object-priming]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    bool multi = false, prefix = false, tail = false, brim = false, lower = false;
+    double barrier = 0.1, second_barrier = 0.4;
+    const char *limit = "0";
+    SECTION("Single tool after an empty band") {}
+    SECTION("Two skirt heights in the same band") { second_barrier = 0.6; }
+    SECTION("Stacks continue the priming tool before copy rank") { multi = true; }
+    SECTION("Stacks continue the brim tool when it follows priming") { multi = true; brim = true; }
+    SECTION("A barrier exactly at priming Z") { barrier = 0.2; }
+    SECTION("The tail has an empty source layer in an earlier band") { tail = true; brim = true; limit = "0.04"; }
+    SECTION("The shared prefix keeps the skirts and copies together") { prefix = true; }
+    SECTION("A printable copy layer below the skirt prevents extraction") { lower = true; brim = true; barrier = 0.2; }
+    const coord_t first_z = scale_to_layer_coord(0.2);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_object"},
+        {"complete_islands", "0"}, {"complete_objects_sort", "lowx"}, {"complete_objects_step", "0"},
+        {"complete_objects_one_first_layer", prefix ? "1" : "0"},
+        {"complete_objects_step_max_z", limit},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"skirts", "0"}, {"brim_width", "0"},
+        {"wipe_tower", "0"}, {"binary_gcode", "0"},
+        {"color_change_gcode", "M117 COLOR {color_change_extruder} {next_color}"}});
+    if (multi || tail)
+        config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"min_layer_height", "0.05,0.05"},
+            {"max_layer_height", "0.3,0.3"}, {"filament_diameter", "1.75,1.75"}});
+    Model model;
+    Print print;
+    const TriangleMesh mesh = make_cube(3., 3., 0.6);
+    Test::init_print(multi || tail ? std::vector<TriangleMesh>{mesh, mesh} : std::vector<TriangleMesh>{mesh},
+        print, model, config);
+    model.objects()[0].instances.front()->set_offset(Vec3d(30., 30., 0.));
+    if (multi || tail) {
+        model.objects()[1].instances.front()->set_offset(Vec3d(100., 30., 0.));
+        model.objects()[1].config.set_deserialize_strict("perimeter_extruder", "2");
+    }
+    CustomGCode::Info &events = model.custom_gcode_per_print_z;
+    events.mode = multi || tail ? CustomGCode::MultiExtruder : CustomGCode::SingleExtruder;
+    if (tail) {
+        events.gcodes.push_back({scale_to_layer_coord(0.05), CustomGCode::ColorChange, 1, "#FF0000", ""});
+        events.gcodes.push_back({scale_to_layer_coord(0.2), CustomGCode::ColorChange, 2, "#00FF00", ""});
+    }
+    for (double z : {barrier, second_barrier})
+        events.gcodes.push_back({scale_to_layer_coord(z), CustomGCode::Custom, 1, "", "M117 boundary"});
+    std::stable_sort(events.gcodes.begin(), events.gcodes.end());
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+
+    PrintObject &object = print.object(0);
+    const ExPolygons slices{rectangle_expolygon(20., 20., 110., 40.)};
+    // Give the empty layer a footprint, so it differs from a missing layer.
+    if (!prefix)
+        object.mutable_auxiliary_layers().push_back(
+            std::make_unique<IslandStackTestLayer>(0.05, slices, &object, 0.05));
+    if (lower)
+        append_stack_scene_layer(object, 0.1, slices, true, 0.1);
+    PrintObject &plate = print.mutable_auxiliary_object();
+    const auto add_plate_layer = [&](double z, raw_layer_adhesion_kind kind, extruder_index_t tool, bool extra = false) {
+        std::unique_ptr<IslandStackTestLayer> layer(new IslandStackTestLayer(z, slices, &plate));
+        LayerAdhesionProperty &adhesion = layer->get_or_add_property<LayerAdhesionProperty>();
+        adhesion.kind = kind;
+        adhesion.flags = extra ? RAW_LAYER_ADHESION_FLAG_FIRST_LAYER_ONLY : 0;
+        ApiInternal::LayerAccess::add_region(*layer, object.layer(0).region(0).region());
+        ApiInternal::LayerRegionAccess::slices_mutable(layer->region(0)) = slices;
+        layer->island(0).fill_regions(*layer);
+        LayerRegionIsland &region = layer->island(0).add_region_island(layer->island(0).regions(), tool);
+        region.mutable_extrusion(LayerRegionIsland::PERIMETERS).append(Test::GCode::make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(20., 20.), Point::new_scale(22., 20.)}), 30.f, 500.f,
+            -1.f, -1.f, -1.f, ExtrusionRole::Skirt));
+        const Layer *result = layer.get();
+        plate.mutable_auxiliary_layers().push_back(std::move(layer));
+        return result;
+    };
+    const std::set<const Layer *> first_skirts{
+        add_plate_layer(0.2, RAW_LAYER_ADHESION_KIND_SKIRT, multi ? 1 : 0),
+        add_plate_layer(0.2, RAW_LAYER_ADHESION_KIND_SKIRT, multi || tail ? 1 : 0, true)};
+    const Layer *same_z_brim = brim ? add_plate_layer(0.2, RAW_LAYER_ADHESION_KIND_BRIM, 0) : nullptr;
+    const Layer *higher_skirt = add_plate_layer(0.4, RAW_LAYER_ADHESION_KIND_SKIRT, 0);
+    DynamicConfig record = CustomGCode::make_print_record(events);
+    print.records().get_or_add(CustomGCode::PrintRecordChannel).swap(record);
+    run_island_plan_builder(print);
+
+    const PrintingPlan &plan = *print.printing_plan();
+    REQUIRE_FALSE(plan.groups.empty());
+    const PrintingGroup *first_deposit_group = nullptr;
+    const PrintingExtrusion *first_deposit = nullptr;
+    for (const PrintingGroup &group : plan.groups) {
+        for (const PrintingLayerGroup &layer : group.layers)
+            for (const PrintingToolGroup &tool : layer.tool_groups)
+                if (!tool.extrusions.empty() && first_deposit == nullptr) {
+                    first_deposit = &tool.extrusions.front();
+                    first_deposit_group = &group;
+                }
+        if (first_deposit)
+            break;
+    }
+    REQUIRE(first_deposit != nullptr);
+    const PrintingGroup &front = *first_deposit_group;
+    if (!prefix && !lower) {
+        CHECK(front.printing_catalog_ids == std::vector<uint32_t>{0});
+        REQUIRE(front.layers.size() == 1);
+        CHECK(front.layers.front().print_z == first_z);
+        CHECK(std::set<const Layer *>(front.layers.front().layers.begin(), front.layers.front().layers.end()) == first_skirts);
+        CHECK(first_deposit->printing_catalog_id == 0);
+        CHECK(std::any_of(first_skirts.begin(), first_skirts.end(), [&](const Layer *skirt) {
+            return first_deposit->region_island == &skirt->island(0).regions_islands().front();
+        }));
+    } else {
+        CHECK(std::any_of(front.printing_catalog_ids.begin(), front.printing_catalog_ids.end(),
+            [&](uint32_t id) { return plan.object_instances.at(id).object == &object; }));
+    }
+
+    std::set<const LayerRegionIsland *> plate_roots;
+    std::map<const Layer *, size_t> plate_contexts;
+    std::set<const PrintingGroup *> first_skirt_groups;
+    const PrintingGroup *first_copy = nullptr;
+    const PrintingGroup *brim_group = nullptr;
+    for (const PrintingGroup &group : plan.groups) {
+        size_t roots = 0;
+        for (const PrintingLayerGroup &layer : group.layers) {
+            for (const Layer *source : layer.layers)
+                if (source->object() == &plate)
+                    ++plate_contexts[source];
+            for (const PrintingToolGroup &tool : layer.tool_groups)
+                for (const PrintingExtrusion &root : tool.extrusions) {
+                    ++roots;
+                    if (root.printing_catalog_id != 0) {
+                        if (!first_copy)
+                            first_copy = &group;
+                        continue;
+                    }
+                    REQUIRE(root.region_island != nullptr);
+                    CHECK(plate_roots.insert(root.region_island).second);
+                    for (const Layer *skirt : first_skirts)
+                        if (root.region_island == &skirt->island(0).regions_islands().front())
+                            first_skirt_groups.insert(&group);
+                    if (same_z_brim && root.region_island == &same_z_brim->island(0).regions_islands().front()) {
+                        CHECK(layer.print_z == first_z);
+                        brim_group = &group;
+                    }
+                    if (root.region_island == &higher_skirt->island(0).regions_islands().front()) {
+                        CHECK(layer.print_z == scale_to_layer_coord(0.4));
+                        CHECK(&group != &front);
+                    }
+                }
+        }
+        if (!tail || &group != &plan.groups.front())
+            CHECK(roots > 0);
+    }
+    REQUIRE(first_copy != nullptr);
+    CHECK(plate_roots.size() == (brim ? 4 : 3));
+    for (const Layer *skirt : first_skirts) {
+        CHECK(plate_roots.count(&skirt->island(0).regions_islands().front()) == 1);
+        CHECK(plate_contexts[skirt] == 1);
+    }
+    if (brim) {
+        REQUIRE(brim_group != nullptr);
+        CHECK(brim_group != &front);
+        CHECK((brim_group == first_copy) == tail);
+        if (lower)
+            CHECK(first_skirt_groups == std::set<const PrintingGroup *>{brim_group});
+    }
+    if (multi) {
+        REQUIRE_FALSE(first_copy->layers.front().tool_groups.empty());
+        CHECK(first_copy->layers.front().tool_groups.front().extruder_id == (brim ? 0 : 1));
+        REQUIRE(first_copy->printing_catalog_ids.size() == 1);
+        CHECK(plan.object_instances.at(first_copy->printing_catalog_ids.front()).object == &print.object(brim ? 0 : 1));
+    }
+    if (tail) {
+        REQUIRE(&plan.groups.front() != &front);
+        REQUIRE(plan.groups.front().layers.size() == 1);
+        CHECK(plan.groups.front().layers.front().print_z == scale_to_layer_coord(0.05));
+        CHECK(plan.groups.front().layers.front().tool_groups.empty());
+
+        Test::GCode::select_printing_plan_firmware(print);
+        const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+        const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+        Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+        std::istringstream gcode(Test::GCode::read_text_file(output));
+        std::vector<std::tuple<double, int, std::string>> colors, tags;
+        double z = 0.;
+        int tool = -1;
+        for (std::string line; std::getline(gcode, line);) {
+            if (line.rfind(";Z:", 0) == 0)
+                z = std::stod(line.substr(3));
+            else if (line == "T0" || line.rfind("T0 ", 0) == 0)
+                tool = 0;
+            else if (line == "T1" || line.rfind("T1 ", 0) == 0)
+                tool = 1;
+            else if (line.rfind("M117 COLOR ", 0) == 0)
+                colors.emplace_back(z, tool, line);
+            else if (line.rfind(";COLOR_CHANGE,", 0) == 0)
+                tags.emplace_back(z, tool, line);
+        }
+        CHECK(colors == (std::vector<std::tuple<double, int, std::string>>{
+            {0.05, 0, "M117 COLOR 0 #FF0000"}, {0.2, 1, "M117 COLOR 1 #00FF00"}}));
+        CHECK(tags == (std::vector<std::tuple<double, int, std::string>>{
+            {0.05, 0, ";COLOR_CHANGE,T0,#FF0000"}, {0.2, 1, ";COLOR_CHANGE,T1,#00FF00"}}));
     }
 }
 

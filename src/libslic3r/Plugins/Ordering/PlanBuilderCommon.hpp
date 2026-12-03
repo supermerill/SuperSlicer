@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -32,10 +33,9 @@ Typical use after obtaining a plan, group, source layer and instance placement:
     append_layer_once(layers, layer, call);
     append_layer_instance_extrusions(plan, layers, layer, shift, catalog_id, call);
     sort_layer_groups_by_print_z(group, call);
-The optional LayerExtrusionFilter restricts only the extrusion traversal; callers
-still choose which layer groups and source-layer context entries to create.
-The source group helper selects layer context by the same Z interval, allowing
-a shared final group above an object-step limit.
+The source group helper selects layer context and geometry together by Z or
+source identity. With the lower-level append helpers, callers choose which
+layer groups and source-layer context entries to create.
 */
 
 namespace slic3r_api { namespace Ordering { namespace PlanBuilderCommon {
@@ -66,18 +66,20 @@ struct SourceInstance
     coord_t max_z = 0;
 };
 
-// Select source layers by scaled Z in [min_z, max_z), and optionally by island
-// indices of the layer passed to append_layer_instance_extrusions. An absent
-// interval or index list imposes no restriction; an empty list selects nothing.
-// The list is borrowed only for the duration of the append call.
+// Select source layers by scaled Z in [min_z, max_z). The source group helper
+// can also include or omit particular layers by handle before creating a group.
+// The extrusion helper can select island indices within one layer. The lists
+// and sets are borrowed for the append call; null imposes no restriction.
 struct LayerExtrusionFilter
 {
     std::optional<std::pair<coord_t, coord_t>> print_z_interval;
     const std::vector<uint32_t> *island_indices = nullptr;
+    const std::set<const layer_handle *> *included_layers = nullptr;
+    const std::set<const layer_handle *> *excluded_layers = nullptr;
 };
 
-// Append one group, filtering both layer context and geometry by the half-open Z
-// interval. Skip empty selections unless no interval was supplied.
+// Append one group, filtering layer context and geometry by the half-open Z
+// interval and the supplied layer handles. Skip empty filtered selections.
 // Pass every copy of each included object and, if included, the plate once after
 // the copies to preserve order at equal Z. Never read an owner on plate layers.
 // In layer order, list every copy and honor owners on all model layers. In copy
@@ -86,6 +88,9 @@ struct LayerExtrusionFilter
 void append_source_group(PrintingPlan &plan, const std::vector<SourceInstance> &sources,
     uint32_t plate_id, PluginCall call, const LayerExtrusionFilter &filter = {},
     bool copy_first = false);
+
+// Test whether at least one source role bucket yields an extrusion root.
+bool layer_has_printable_extrusions(const Layer &layer, PluginCall call);
 
 /* Return all copies in model/source order with their shift cached, then the plate if requested. */
 std::vector<SourceInstance> source_instances(

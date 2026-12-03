@@ -3656,10 +3656,9 @@ TEST_CASE("By object height limit merges the remainder by layer", "[plugins][pri
     }
 }
 
-// Mark generated support for the shifted second copy and place the limit below the global skirt.
-// Require real extrusion sources of both kinds and exactly one final-group visit
-// for every source role; the shared checker also checks all other source placements.
-TEST_CASE("Height limit retains global and owned auxiliary extrusions in the final group", "[plugins][printing-plan][ordering][object-step][object-step-max-z]")
+// Place the limit below the global skirt. The leading group primes the skirt,
+// while the tail still prints support owned by the shifted second copy.
+TEST_CASE("Height limit keeps plate priming separate from owned auxiliary work in the tail", "[plugins][printing-plan][ordering][object-step][object-step-max-z]")
 {
     using namespace Slic3r;
     Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -3705,7 +3704,13 @@ TEST_CASE("Height limit retains global and owned auxiliary extrusions in the fin
     REQUIRE_FALSE(owned_sources.empty());
     check_sequence_builder(print, true);
     const Printing::PrintingPlan &plan = *print.printing_plan();
-    REQUIRE_FALSE(plan.groups.empty());
+    REQUIRE(plan.groups.size() == 2);
+    CHECK(plan.groups.front().printing_catalog_ids == std::vector<uint32_t>{0});
+    std::map<Source, size_t> priming_visits;
+    for (const Printing::PrintingLayerGroup &layer : plan.groups.front().layers)
+        for (const Printing::PrintingToolGroup &tool : layer.tool_groups)
+            for (const Printing::PrintingExtrusion &extrusion : tool.extrusions)
+                ++priming_visits[{extrusion.region_island, extrusion.sregion_island_role}];
     std::map<Source, size_t> final_visits;
     for (const Printing::PrintingLayerGroup &layer : plan.groups.back().layers)
         for (const Printing::PrintingToolGroup &tool : layer.tool_groups)
@@ -3723,8 +3728,11 @@ TEST_CASE("Height limit retains global and owned auxiliary extrusions in the fin
                     CHECK(extrusion.root->last_point() == source.last_point() + shift);
                 }
             }
-    for (const Source &source : global_sources)
-        CHECK(final_visits[source] == 1);
+    CHECK(priming_visits.size() == global_sources.size());
+    for (const Source &source : global_sources) {
+        CHECK(priming_visits[source] == 1);
+        CHECK(final_visits.count(source) == 0);
+    }
     for (const Source &source : owned_sources)
         CHECK(final_visits[source] == 1);
 }

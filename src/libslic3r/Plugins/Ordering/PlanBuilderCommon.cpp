@@ -42,18 +42,24 @@ the builder with any partial clones still owned by the plan.
                 append_region_island_once() -> retain unique source context
         sort_layer_groups_by_print_z() -> move groups to increasing Z
     register_plate_if_printing() -> reserve the first catalog ID on finding printable plate work
-        region_island_has_printable_extrusions() -> use the same test as cloning
+        layer_has_printable_extrusions() -> look for a nonempty role bucket in each layer
+            region_island_has_printable_extrusions() -> use the same test as cloning
 */
 
 namespace slic3r_api { namespace Ordering { namespace PlanBuilderCommon {
 
 // Select layers once per borrowed object, then clone them in source or copy
 // order. Keep the plate's zero-shift placement without reading owner metadata.
-// Skip groups with no layers when a Z interval is supplied. Cancellation and
-// invalid local owners propagate. The plan owns new roots, not the sources.
+// Apply the Z and handle filters before creating a group; a filtered empty
+// selection adds nothing. Cancellation and invalid local owners propagate. The plan owns new
+// roots, not the sources.
 void append_source_group(PrintingPlan &plan, const std::vector<SourceInstance> &sources,
     uint32_t plate_id, PluginCall call, const LayerExtrusionFilter &filter,
     bool copy_first);
+
+// Check the islands and role buckets of a borrowed layer without cloning it.
+// Return false if every supported bucket is absent or empty. Cancellation propagates.
+bool layer_has_printable_extrusions(const Layer &layer, PluginCall call);
 
 /*
 Sort model copies in place for a complete-object plan. The plate is excluded.
@@ -319,17 +325,9 @@ uint32_t register_plate_if_printing(const Print &print, PrintingPlan &plan, Plug
 {
     call.throw_if_cancelled();
     const Object plate = print.auxiliary_object();
-    for (uint32_t layer_idx = 0; layer_idx < plate.auxiliary_layer_count(); ++layer_idx) {
-        call.throw_if_cancelled();
-        const Layer layer = plate.auxiliary_layer(layer_idx);
-        for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
-            call.throw_if_cancelled();
-            const LayerIsland island = layer.island(island_idx);
-            for (uint32_t region_idx = 0; region_idx < island.region_island_count(); ++region_idx)
-                if (region_island_has_printable_extrusions(island.region_island(region_idx), call))
-                    return plan.find_or_add_object_instance(plate, 0);
-        }
-    }
+    for (uint32_t layer_idx = 0; layer_idx < plate.auxiliary_layer_count(); ++layer_idx)
+        if (layer_has_printable_extrusions(plate.auxiliary_layer(layer_idx), call))
+            return plan.find_or_add_object_instance(plate, 0);
     return SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE;
 }
 
@@ -368,6 +366,9 @@ void append_source_group(PrintingPlan &plan, const std::vector<SourceInstance> &
                 if (filter.print_z_interval &&
                     (z < filter.print_z_interval->first || z >= filter.print_z_interval->second))
                     continue;
+                if ((filter.included_layers && filter.included_layers->count(layer.handle()) == 0) ||
+                    (filter.excluded_layers && filter.excluded_layers->count(layer.handle()) != 0))
+                    continue;
                 std::optional<uint32_t> owner;
                 // The shared prefix repeats ordinary part layers for every copy;
                 // only its local auxiliary layers can belong to a single copy.
@@ -381,7 +382,7 @@ void append_source_group(PrintingPlan &plan, const std::vector<SourceInstance> &
             }
         }
     }
-    if (!has_layers && filter.print_z_interval)
+    if (!has_layers && (filter.print_z_interval || filter.included_layers || filter.excluded_layers))
         return;
 
     call.throw_if_cancelled();
@@ -453,6 +454,19 @@ void append_source_group(PrintingPlan &plan, const std::vector<SourceInstance> &
     if (plate_emitted)
         group.append_printing_catalog_id(plan, plate_id);
     sort_layer_groups_by_print_z(group, call);
+}
+
+bool layer_has_printable_extrusions(const Layer &layer, PluginCall call)
+{
+    call.throw_if_cancelled();
+    for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
+        call.throw_if_cancelled();
+        const LayerIsland island = layer.island(island_idx);
+        for (uint32_t region_idx = 0; region_idx < island.region_island_count(); ++region_idx)
+            if (region_island_has_printable_extrusions(island.region_island(region_idx), call))
+                return true;
+    }
+    return false;
 }
 
 PrintingLayerGroup layer_group_for_print_z(PrintingGroup &group,

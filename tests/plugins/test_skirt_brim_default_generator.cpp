@@ -153,6 +153,10 @@ centers can lie inside a hole while bead width overlaps its edge.
     |-- StepPipeline::run_gcode(): export the same two copies with and without a skirt
     `-- GCodeReader::parse_buffer(): identify the first deposit and compare script copy lists
 
+    Separate priming group case
+    |-- StepPipeline::run_gcode(): export two copies with a skirt and a first-Z event
+    `-- GCodeReader::parse_buffer(): check repeated layer markers, entry moves and skirt tools before the brim
+
     Upper skirt cases
     |-- run_mesh_until_skirt_brim(): publish skirts in each placement mode
     |-- check_normal_skirt_layers(): compare published Z, path widths and flow
@@ -3848,6 +3852,135 @@ TEST_CASE("A shared first-layer skirt does not count as a copy in G-code scripts
         REQUIRE_FALSE(first_deposit_role.empty());
         CHECK((first_deposit_role.rfind(";TYPE:Skirt", 0) == 0) == (skirts != 0));
     }
+}
+
+// Compare scripts and physical moves when priming precedes the first real copy.
+TEST_CASE("A separate plate priming group exports a layer without completing a copy",
+          "[plugins][skirt-brim][first-layer-priming][by-object-priming][plugin-e2e]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool multi = GENERATE(false, true);
+    DynamicPrintConfig config = skirt_test_config(multi ? 2 : 1, 0, false);
+    config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_object"},
+        {"complete_objects_one_first_layer", "0"}, {"complete_objects_one_skirt", "1"},
+        {"complete_objects_sort", "lowx"}, {"complete_objects_step", "0"}, {"complete_islands", "0"},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"wipe_tower", "0"},
+        {"skirt_extrusion_width", "0.65"}, {"first_layer_extrusion_width", "0.45"},
+        {"binary_gcode", "0"}, {"gcode_comments", "1"}, {"step_gcode_plugin", "gcode.printing_plan_file_writer"},
+        {"start_gcode", ""}, {"end_gcode", ""},
+        {"before_layer_gcode", "M117 PRIME {layer_num} {current_object_idx} {size(current_instances_id)}"},
+        {"between_objects_gcode", "M117 BETWEEN"}});
+    if (multi)
+        config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"min_layer_height", "0.05,0.05"},
+            {"max_layer_height", "0.3,0.3"}, {"filament_diameter", "1.75,1.75"}, {"brim_width", "2"}});
+    const TriangleMesh mesh = Test::PluginE2E::stl_round_trip(make_cube(4., 4., 0.6));
+    Print print;
+    Model model;
+    Test::init_print({mesh, mesh}, print, model, config);
+    model.objects()[0].instances.front()->set_offset(Vec3d(35., 35., 0.));
+    model.objects()[1].instances.front()->set_offset(Vec3d(90., 35., 0.));
+    if (multi)
+        model.objects()[1].config.set_deserialize_strict("perimeter_extruder", "2");
+    model.custom_gcode_per_print_z.mode = multi ? CustomGCode::MultiExtruder : CustomGCode::SingleExtruder;
+    model.custom_gcode_per_print_z.gcodes.push_back(
+        {scale_to_layer_coord(0.2), CustomGCode::Custom, 1, "", "M117 FIRST_Z_EVENT"});
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+    const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+    const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+    Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+    const std::string text = Test::GCode::read_text_file(output);
+
+    GCodeReader reader;
+    reader.apply_config(config);
+    std::vector<std::string> scripts, first_roles;
+    std::vector<double> markers;
+    std::set<std::pair<size_t, int>> skirt_visits;
+    std::set<int> model_tools;
+    std::string role;
+    double width = 0.;
+    bool brim_deposited = false;
+    bool has_deposit = false, entry_move = false;
+    size_t events = 0, between = 0, layer_changes = 0;
+    const size_t first_copy_layer = multi ? 2 : 1;
+    int tool = 0;
+    // Measure real XY deposits and entry travel, not prime or retract moves at a point.
+    reader.parse_buffer(text, [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+        const std::string raw = line.raw();
+        if (raw.rfind("M117 PRIME ", 0) == 0)
+            scripts.push_back(raw);
+        else if (raw == "M117 BETWEEN") {
+            CHECK(first_roles.size() > first_copy_layer);
+            ++between;
+        } else if (raw == "M117 FIRST_Z_EVENT") {
+            CHECK(first_roles.empty());
+            ++events;
+        } else if (raw == ";LAYER_CHANGE")
+            ++layer_changes;
+        else if (raw.rfind(";Z:", 0) == 0) {
+            markers.push_back(std::stod(raw.substr(3)));
+            has_deposit = false;
+        } else if (raw.rfind(";TYPE:", 0) == 0)
+            role = raw;
+        else if (raw.rfind(";WIDTH:", 0) == 0)
+            width = std::stod(raw.substr(7));
+        if (line.cmd_is("T0") || line.cmd_is("T1"))
+            tool = line.cmd_is("T0") ? 0 : 1;
+        if (!(line.cmd_is("G0") || line.cmd_is("G1") || line.cmd_is("G2") || line.cmd_is("G3")) ||
+            line.dist_XY(state) <= 0.f)
+            return;
+        // The group can approach its first point before the exported Z marker.
+        if (line.dist_E(state) <= 0.f)
+            entry_move = true;
+        else if (!markers.empty()) {
+            // Both adhesion types use the Skirt role; only the skirt uses the configured width of 0.65.
+            if (role.rfind(";TYPE:Skirt", 0) != 0)
+                model_tools.insert(tool);
+            else if (width == Approx(0.65))
+                skirt_visits.emplace(markers.size(), tool);
+            else {
+                if (!brim_deposited) {
+                    CHECK(multi);
+                    CHECK(markers.size() == 2);
+                    CHECK(skirt_visits == (std::set<std::pair<size_t, int>>{{1, 0}, {1, 1}}));
+                }
+                brim_deposited = true;
+            }
+            if (!has_deposit) {
+                if (first_roles.size() <= first_copy_layer)
+                    CHECK(entry_move);
+                first_roles.push_back(role);
+                has_deposit = true;
+            }
+            entry_move = false;
+        }
+    });
+    REQUIRE(markers.size() > first_copy_layer);
+    for (size_t idx = 0; idx <= first_copy_layer; ++idx)
+        CHECK(markers[idx] == Approx(0.2));
+    CHECK(layer_changes == markers.size());
+    REQUIRE(scripts.size() == markers.size());
+    CHECK(scripts[0] == "M117 PRIME 0 0 0");
+    if (multi)
+        CHECK(scripts[1] == "M117 PRIME 1 0 0");
+    CHECK(scripts[first_copy_layer] == "M117 PRIME " + std::to_string(first_copy_layer) + " 0 1");
+    bool reached_second_copy = false;
+    for (size_t idx = 0; idx < scripts.size(); ++idx) {
+        const std::string number = "M117 PRIME " + std::to_string(idx);
+        CHECK(scripts[idx].rfind(number + " ", 0) == 0);
+        reached_second_copy |= scripts[idx] == number + " 1 1";
+    }
+    CHECK(reached_second_copy);
+    REQUIRE(first_roles.size() > first_copy_layer);
+    CHECK(first_roles[0].rfind(";TYPE:Skirt", 0) == 0);
+    CHECK(first_roles[first_copy_layer].rfind(";TYPE:Skirt", 0) != 0);
+    CHECK(brim_deposited == multi);
+    CHECK(skirt_visits == (multi ? std::set<std::pair<size_t, int>>{{1, 0}, {1, 1}} :
+        std::set<std::pair<size_t, int>>{{1, 0}}));
+    CHECK(events == 1);
+    CHECK(between == 1);
+    CHECK(model_tools == (multi ? std::set<int>{0, 1} : std::set<int>{0}));
 }
 
 // Use scaled paths to distinguish the common group from two instance owners with different lowest normal Z values.
