@@ -432,11 +432,35 @@ Sources: `src/libslic3r/Printing/PrintingPlan.hpp:134`, `src/libslic3r/Printing/
 | `PrintingScopeEvents::m_before` | Embedded root; const root API, append of mutable children | `Plan` freeze; children destroyed by clear |
 | `PrintingScopeEvents::m_after` | Same model after the content | Same rule |
 
+The plate entry borrows the `Print`-owned auxiliary object. It does not own
+or extend the life of that object. Discard its source handle if the auxiliary
+object is reset or the print is destroyed. A clone keeps the same source
+borrow. A non-null source can be the plate or a model copy; use
+`object_has_model()` in C or `is_model_backed()` in C++ and Python to tell
+whether it has a model.
+
+The projected outline is separate from the source handle. The plate has no
+outline, a completed model entry has an outline, and the plan owns a copy
+of the outline supplied at registration for a synthetic entry. Use `has_projected_outline()` in C++
+and Python, or check `projected_outline` for null in C. An outline view is a
+borrow from the plan even after copying the catalog descriptor. Do not free
+or change it. After catalog changes such as registration or metadata
+replacement, read the entry again from the plan before borrowing its outline.
+The old descriptor still holds the old pointer. Do not assume an old catalog
+ID still names the same entry after the plan is replaced. Copy the geometry
+if it must outlive the plan. The catalog ID is a lookup key within that plan, not
+the [dense model copy number](../plugins/gcode-sdk.md#g-code-identity-and-model-numbering).
+
+Sources: `src/libslic3r/Print.cpp:349`, `src/libslic3r/Print.cpp:383`,
+`src/libslic3r/Printing/PrintingPlan.cpp:336–393`,
+`src/libslic3r/Api/host/slic3r_printing_plan.cpp:402–414`,
+`src/libslic3r/Api/plugin/c/slic3r_printing_plan.h:86–105`.
+
 The C++ catalog wrapper copies the descriptor; it is its `name()` call that copies the text. Scope roots must be non-sortable/non-reversible by contract; do not attach arbitrary data to them by bypassing const access.
 
 An explicit call to `StepExtrusionEdition::clear()` clears the children of the scope events. The pipeline no longer does this when preparing this step: replay replaces the working plan, without clearing events newly produced by previous steps.
 
-Sources: `src/libslic3r/Printing/PrintingPlan.hpp:46`, `src/libslic3r/Printing/PrintingPlan.hpp:111`, `src/libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp:80`, `src/libslic3r/Steps/StepExtrusionEdition.cpp:31`.
+Other sources: `src/libslic3r/Printing/PrintingPlan.hpp:46`, `src/libslic3r/Printing/PrintingPlan.hpp:119`, `src/libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp:80`, `src/libslic3r/Steps/StepExtrusionEdition.cpp:31`.
 
 ### Snapshot and coordinates
 

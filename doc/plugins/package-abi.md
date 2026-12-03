@@ -204,8 +204,17 @@ the plate first (ID 0) only when it has printable work and assign its auxiliary
 extrusions to that entry. Any builder that includes the plate must register it
 first. A replacement `STEP_ORDERING` builder may leave these roots at `NONE`
 (`SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE`), which consumers must still accept.
-Use `is_model_backed()` to identify a model copy, `model_instance_numbers()` for
-its zero-based copy number, and the catalog ID for source identity.
+
+In C++ and Python, use `is_model_backed()` instead of `has_object()` to test
+for a model copy. Use `has_object()` only for source or placement access.
+In C, use `object_has_model()` (data-tree 5.7) instead of testing for a
+non-null source. The plate has a non-null source but no model or outline.
+Check for an outline before borrowing it.
+
+Use `model_instance_numbers()` in C++ or Python for a zero-based model copy
+number, and the catalog ID for source lookup and identity. See
+[source lookup and migration examples](extrusions.md#resolving-extrusion-sources)
+and [G-code numbering](gcode-sdk.md#g-code-identity-and-model-numbering).
 
 Data-tree 5.7 adds `object_get_convex_hull_bounding_box()`: the centered XY bounds
 of the transformed printable hull above the bed, without an instance shift. The

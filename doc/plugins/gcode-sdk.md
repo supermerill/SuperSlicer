@@ -52,6 +52,54 @@ different. In particular, `encode_extrusion_axis_reset()` only changes syntax:
 the default traversal still decides when it resets its E accounting to zero.
 Returning empty text from that encoder does **not** suppress the accounting reset.
 
+## G-code Identity And Model Numbering
+
+A catalog ID identifies an entry in one printing plan. Catalog entries can
+describe the plate, a model copy, or a synthetic entry such as the wipe tower.
+An extrusion can also carry `NONE`, which has no entry and is never a group
+member. See [Resolving Extrusion Sources](extrusions.md#resolving-extrusion-sources)
+for definitions, enumeration, and a group containing the plate and a model copy.
+
+Use `is_model_backed()` in C++ and Python, or `object_has_model()` on the C
+descriptor's source, to select only model copies. `has_object()` is a test
+for source access or placement, not a model test. The plate has a source
+but no model.
+
+`model_instance_numbers(plan)` maps catalog IDs to dense, zero-based model
+copy numbers in catalog order. It returns `UINT32_MAX` in C++ or `None` in
+Python for a catalog entry without a model. Do not index it with `NONE`.
+`M486 S` selects a cancellation slot; a Bambu mask sets one bit per selected
+slot. Both use model copy numbers, as do the `current_instances_id`,
+`previous_instances_id`, and `next_instances_id` script placeholders. If the
+plate has ID 0 and the first model copy has ID 1, use slot 0 for that copy.
+
+`SLIC3R_OBJECT_INSTANCE_ID` is a G-code comment that marks changes in model
+copy identity. With labeling enabled, it carries the catalog ID for a model
+copy and `-1` for work outside model copies, including the plate and
+synthetic entries. Those entries keep their IDs in the plan. With labeling
+disabled, the writer emits no such marker.
+
+Bambu uses catalog IDs in `unique label id` (start and stop comments),
+`; model label id:` (header list), and `identify_id` (slice metadata).
+In the plate JSON, `bbox_objects[].id` uses the catalog ID of the copy with
+the lowest source instance index for each model object. The tower box uses
+the fixed ID `1000`.
+
+The By object builder passes only the islands in the stacked band to
+`IslandStacks`. It handles priming, a shared prefix, and a shared tail
+separately. The plate's source rank is 0, not a promise that it prints first:
+clearance and tool continuity also affect the order.
+The `ordering.first_layer_priming.default` plugin moves plate skirt
+extrusions to the front of each tool visit at the lowest printed Z.
+
+For each wipe tower request, the tower manager looks for the first model
+copy, skipping the plate, synthetic entries, and missing IDs. It searches
+a nonempty incoming visit from the beginning of that visit only. For an
+empty incoming visit or an outgoing-only request, it searches from the
+anchor forward, then backward, within the same layer group. If the selected
+copy has no tower, or no copy is found, the manager uses the global tower
+if one exists. Otherwise it drops the request.
+
 ## Reader
 
 The SDK's `GCodeReaderService` is compiled with the plugin. It calls the host
@@ -60,8 +108,7 @@ host C++ method. A Reader may be selected explicitly and used with no Print.
 Dialect detection still belongs to the host's import path.
 
 Include `libslic3r/Api/plugin/cpp/gcode/BuiltinGCodeReaderBase.hpp` and derive from
-`slic3r_api::GCodeGeneration::Reader::BuiltinGCodeReaderBase`. Its historical name
-is retained, but this base now belongs to the public SDK and is usable externally.
+`slic3r_api::GCodeGeneration::Reader::BuiltinGCodeReaderBase`.
 
 The base reassembles arbitrary chunks, owns run-local state, dispatches common
 commands, recognizes preview comments and conservatively invalidates unknown
