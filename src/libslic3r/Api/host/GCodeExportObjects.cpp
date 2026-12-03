@@ -144,7 +144,8 @@ GCodeExportDescription copy_gcode_export_objects(const print_handle *handle)
         GCodeExportObject copied;
         copied.id = id;
         copied.name = instance.name;
-        copied.real = instance.object != nullptr;
+        // The plate owns paths but is not a copy of a model object.
+        copied.real = instance.object != nullptr && instance.object != print->auxiliary_object();
         if (copied.real) {
             const std::map<const PrintObject *, uint32_t>::const_iterator found = object_indices.find(instance.object);
             if (found == object_indices.end() || instance.object_instance_idx >= instance.object->instances().size())

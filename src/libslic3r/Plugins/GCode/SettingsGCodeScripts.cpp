@@ -34,12 +34,16 @@ into ordered events in the PrintingPlan. It runs at STEP_EXTRUSION_EDIT after
 the plan hierarchy and tool-change scopes have been created. The final
 firmware stage later evaluates these events; this plugin only places them and
 stores their static placeholder values.
-Between-object events compare sorted physical-copy catalog ID sets. Empty groups
-do not replace the preceding object group, and equal sets do not emit an event.
+Between-object events compare sorted sets of model copies. Groups without
+model copies do not replace the preceding object group; equal sets do not emit
+an event.
 Single-copy groups also carry a Print object-list index; multi-copy groups use -1
-for that scalar. Previous/next copy arrays are frozen on the event. Before-move
+for that scalar. Previous/next copy arrays store the dense copy numbers used
+for cancellation and are frozen on the event. Before-move
 events follow the preceding object group. After-move events enter the target
 scope's before phase, after its incoming travel and before printable content.
+Before-move scripts use the last layer of the departing object group; after-move
+scripts use the last layer before the incoming group, which can be a plate layer.
 Groups without an incoming scope keep group-level placement, after the firmware
 group-start approach when one exists.
 
@@ -90,8 +94,8 @@ plan- and layer-level scripts, but cannot receive a tool-specific start script
 until a tool group and its transition scope exist. In single-extruder
 multi-material mode, final filament cleanup is limited to the active tool;
 otherwise each tool used by the plan receives its own final script.
-Synthetic catalog entries label generated geometry but have no model Object;
-groups containing only such an entry do not select an object for object scripts.
+The plate and synthetic entries such as the wipe tower have no model; neither
+selects an object for object scripts.
 */
 
 namespace slic3r_api { namespace GCodeGeneration { namespace SettingsGCodeScriptsPlugin {
@@ -145,7 +149,7 @@ void initialize_settings_gcode_scripts_settings(orchestrator_handle *orchestrato
 // Add one typed scalar to the temporary Config transported with a script.
 void set_int_argument(MutableConfig &config, const char *key, int32_t value);
 void set_float_argument(MutableConfig &config, const char *key, double value);
-// Store an owned integer array of catalog copy IDs in script arguments.
+// Store an owned integer array of cancellation copy numbers in script arguments.
 void set_instance_arguments(MutableConfig &config, const char *key, const std::vector<int32_t> &copies);
 // Build an owned producer Config from the final global layer position, including actual height and preceding Z; storage must remain valid for the returned handle and Config failures propagate.
 StoredConfig layer_arguments(storage_handle *storage,
@@ -250,7 +254,7 @@ std::optional<uint32_t> group_object_index(const Print &print,
         printing_catalog_id >= plan.object_instance_count())
         return std::nullopt;
     const PrintingObjectInstance instance = plan.object_instance(printing_catalog_id);
-    if (!instance.has_object())
+    if (!instance.is_model_backed())
         return std::nullopt;
     const Object object = instance.object();
     for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
@@ -671,8 +675,10 @@ private:
         std::optional<uint32_t> previous_object;
         std::vector<int32_t> previous_copies;
         std::optional<LayerContext> previous_layer;
+        std::optional<LayerContext> previous_object_layer;
         std::optional<PrintingScopeEvents> previous_object_events;
         std::optional<PrintingScopeEvents> previous_tool_events;
+        const std::vector<uint32_t> copy_numbers = model_instance_numbers(read_only_plan);
 
         // The plan hierarchy is not resized during this pass. Borrowed event
         // roots therefore remain valid while scripts are appended to them.
@@ -684,16 +690,19 @@ private:
             std::vector<int32_t> current_copies;
             for (uint32_t i = 0; i < group.object_instance_count(); ++i) {
                 const uint32_t id = group.printing_catalog_id(i);
-                if (id < read_only_plan.object_instance_count() && read_only_plan.object_instance(id).has_object())
+                if (id < copy_numbers.size() && copy_numbers[id] != UINT32_MAX)
                     current_copies.push_back(int32_t(id));
             }
             std::sort(current_copies.begin(), current_copies.end());
             current_copies.erase(std::unique(current_copies.begin(), current_copies.end()), current_copies.end());
             const std::optional<uint32_t> current_object =
                 group_object_index(print, read_only_plan, current_copies, call);
+            for (int32_t &copy : current_copies)
+                copy = int32_t(copy_numbers[copy]);
             if (!current_copies.empty() && !previous_copies.empty() && current_copies != previous_copies && !between_objects.empty()) {
                 StoredConfig arguments(call.storage());
-                const LayerContext object_layer = previous_layer.value_or(LayerContext{});
+                const LayerContext object_layer = (between_before_move ? previous_object_layer : previous_layer)
+                    .value_or(LayerContext{});
                 set_int_argument(arguments, "layer_num", object_layer.number);
                 set_float_argument(arguments, "layer_z", unscaled(object_layer.print_z));
                 set_int_argument(arguments, "previous_object_id", previous_object ? int32_t(*previous_object) : -1);
@@ -715,6 +724,7 @@ private:
                 previous_object = current_object;
                 previous_copies = current_copies;
                 previous_object_events = group_events;
+                previous_object_layer.reset();
             }
 
             std::optional<PrintingScopeEvents> previous_layer_events;
@@ -804,6 +814,8 @@ private:
                     previous_tool_events = tool_events;
                 }
                 previous_layer = current_layer;
+                if (!current_copies.empty())
+                    previous_object_layer = current_layer;
                 previous_layer_events = layer_events;
             }
         }

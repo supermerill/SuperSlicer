@@ -20,10 +20,10 @@ lowest layer of that copy, not necessarily its first object layer or bed contact
 A plan layer takes the minimum index of the copies present in its extrusion
 sources, never the group's instance list. A global-only layer takes the number
 of distinct plan layer heights strictly below it, including global auxiliaries.
-Synthetic auxiliary catalog entries, such as the wipe tower, are never copies.
+The plate and synthetic entries such as the wipe tower are never copies.
 For a real copy with no sliced source layers, the distinct Z values of plan
 passes containing its extrusions supply its sequence instead. This structural
-fallback never gives synthetic catalog entries a copy sequence.
+fallback never gives catalog entries without a model a copy sequence.
 The owned table retains no borrowed views. For example:
     const SourceLayerIndices indices = source_layer_indices(print, plan);
     const bool first = indices[group][layer].index == 0;
@@ -40,7 +40,7 @@ inline SourceLayerIndices source_layer_indices(const Print &print, const ConstPr
     std::vector<coord_t> plate;
     for (uint32_t id = 0; id < plan.object_instance_count(); ++id) {
         const PrintingObjectInstance instance = plan.object_instance(id);
-        if (!instance.has_object()) continue;
+        if (!instance.is_model_backed()) continue;
         const Object object = instance.object();
         for (uint32_t kind = 0; kind < 2; ++kind) {
             const uint32_t count = kind == 0 ? object.layer_count() : object.auxiliary_layer_count();
@@ -65,7 +65,7 @@ inline SourceLayerIndices source_layer_indices(const Print &print, const ConstPr
             for (uint32_t t = 0; t < layer.tool_group_count(); ++t)
                 for (uint32_t e = 0; e < layer.tool_group(t).extrusion_count(); ++e) {
                     const uint32_t id = layer.tool_group(t).extrusion(e).printing_catalog_id();
-                    if (id < sequences.size() && plan.object_instance(id).has_object() && sequences[id].empty())
+                    if (id < sequences.size() && plan.object_instance(id).is_model_backed() && sequences[id].empty())
                         structural[id].push_back(layer.print_z());
                 }
         }

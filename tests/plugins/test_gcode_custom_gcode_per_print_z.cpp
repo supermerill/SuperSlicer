@@ -15,6 +15,7 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/internal/LayerAccess.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/CustomGCode.hpp"
@@ -44,8 +45,8 @@ from Model so malformed producer data and plugin-side validation can be tested
 without involving GUI persistence.
 SEMM checks use the ordering plugin's real height-marker visits, including
 empty visits for a color change on a tool that prints no object extrusion.
-The print mode check uses a prepared cube to supply object layers and adds a
-wipe tower that has neither an object nor a source region.
+The print mode check uses a prepared cube to supply object layers. Other tool
+visits may print only the wipe tower or plate, without a model source layer.
 */
 
 namespace {
@@ -404,12 +405,12 @@ TEST_CASE("Custom G-code per print Z plugin owns its script settings",
         CHECK(rule.owner != "gcode.custom_gcode_per_print_z");
 }
 
-// Both source tools on the object determine the print mode, even when the
-// group's catalog lists the wipe tower before the object.
+// Count the second tool only after it has a model source layer.
 TEST_CASE("Custom height print mode accepts a regionless wipe tower",
-          "[plugins][gcode][custom-per-print-z][print-mode]")
+          "[plugins][gcode][custom-per-print-z][print-mode][plate-catalog]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool registered_plate = GENERATE(false, true);
     Slic3r::Test::PerimeterPluginTests::PreparedPerimeterPrint prepared;
     Slic3r::Test::PerimeterPluginTests::prepare_cube_print(
         prepared, Slic3r::Test::PerimeterPluginTests::perimeter_config({}));
@@ -417,6 +418,10 @@ TEST_CASE("Custom height print mode accepts a regionless wipe tower",
     configure_standard_firmware(print, 2);
     const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
     slic3r_api::PrintingPlan plan = printing_plan_view(print);
+    const uint32_t plate = registered_plate ?
+        print.mutable_printing_plan().find_or_add_object_instance(print.mutable_auxiliary_object(), 0) : UINT32_MAX;
+    if (registered_plate)
+        REQUIRE(plate == 0);
     const uint32_t object_id = plan.find_or_add_object_instance(print_view.object(0), 0);
     PrintObject &object = print.object(0);
     const uint32_t tower_id = plan.add_synthetic_object_instance("Wipe tower", slic3r_api::Polygon(
@@ -426,6 +431,8 @@ TEST_CASE("Custom height print mode accepts a regionless wipe tower",
     LayerRegionIsland second_source({&object.layer(0).region(0)}, 1);
     PrintingGroup &group = print.mutable_printing_plan().groups.emplace_back();
     group.printing_catalog_ids = {tower_id, object_id};
+    if (registered_plate)
+        group.printing_catalog_ids.insert(group.printing_catalog_ids.begin(), plate);
     PrintingLayerGroup &layer = group.layers.emplace_back();
     layer.print_z = scale_i(0.2);
     PrintingToolGroup &first_tool = layer.tool_groups.emplace_back();
@@ -434,6 +441,14 @@ TEST_CASE("Custom height print mode accepts a regionless wipe tower",
     append_empty_extrusion(first_tool, ExtrusionRole::Perimeter, object_id, &first_source);
     PrintingToolGroup &second_tool = layer.tool_groups.emplace_back();
     second_tool.extruder_id = 1;
+    std::optional<LayerRegionIsland> plate_source;
+    if (registered_plate) {
+        Layer &plate_layer = print.mutable_auxiliary_object().add_auxiliary_layer(0, layer.print_z, layer.print_z);
+        ApiInternal::LayerAccess::add_region(plate_layer, object.layer(0).region(0).region());
+        plate_source.emplace(LayerRegionSetCPtrs{&plate_layer.region(0)}, 1);
+        append_empty_extrusion(second_tool, ExtrusionRole::Skirt, plate, &*plate_source);
+    }
+    CHECK(printing_plan_mode(print_view, plan) == CustomGCode::MultiAsSingle);
     append_empty_extrusion(second_tool, ExtrusionRole::Perimeter, object_id, &second_source);
 
     CHECK(printing_plan_mode(print_view, plan) == CustomGCode::MultiExtruder);

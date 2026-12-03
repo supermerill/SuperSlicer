@@ -3788,11 +3788,11 @@ OtherSlicingStatesConfigDef::OtherSlicingStatesConfigDef()
     def->tooltip = L("Number of physical copies entirely finished before the current printing group. This is zero in By layer printing.");
 
     def = this->add("current_instances_id", coInts);
-    def->label = L("Current copy IDs");
-    def->tooltip = L("Array of printing catalog copy IDs in the current group, also used for object labels and cancellation. Empty outside object groups. Unlike previous_object_id and next_object_id, these identify copies, not object-list indices.");
+    def->label = L("Current copy numbers");
+    def->tooltip = L("Copy numbers for cancellation in the current group, or an empty array outside object groups. Numbering starts at zero in catalog order and skips entries without a model. G-code markers and Bambu text labels use catalog IDs instead.");
     def = this->add("current_instance_id", coInt);
-    def->label = L("Current copy ID");
-    def->tooltip = L("Printing catalog copy ID when the current group contains exactly one copy, or -1 for several copies or outside object groups. Unlike previous_object_id and next_object_id, this is a copy ID, not an object-list index.");
+    def->label = L("Current copy number");
+    def->tooltip = L("Copy number for cancellation when the current group contains exactly one model copy, or -1 otherwise. Numbering starts at zero in catalog order and skips entries without a model. G-code markers and Bambu text labels use catalog IDs instead.");
 
     def = this->add("has_single_extruder_multi_material_priming", coBool);
     def->label = L("Has single extruder MM priming");
@@ -4124,11 +4124,11 @@ CustomGcodeSpecificConfigDef::CustomGcodeSpecificConfigDef()
     def->tooltip = L("Zero-based object-list index for a next group containing one copy, or -1 for a multi-copy group. This is not a copy ID; next_instances_id contains the IDs used for labels and cancellation.");
 
     def = this->add("previous_instances_id", coInts);
-    def->label = L("Previous copy IDs");
-    def->tooltip = L("Array of printing catalog copy IDs in the previous object group, used for labels and cancellation. Unlike previous_object_id, an object-list index, this identifies every physical copy in that group.");
+    def->label = L("Previous copy numbers");
+    def->tooltip = L("Copy numbers for cancellation in the previous object group. Numbering starts at zero in catalog order and skips entries without a model. G-code markers and Bambu text labels use catalog IDs instead.");
     def = this->add("next_instances_id", coInts);
-    def->label = L("Next copy IDs");
-    def->tooltip = L("Array of printing catalog copy IDs in the next object group, used for labels and cancellation. Unlike next_object_id, an object-list index, this identifies every physical copy in that group.");
+    def->label = L("Next copy numbers");
+    def->tooltip = L("Copy numbers for cancellation in the next object group. Numbering starts at zero in catalog order and skips entries without a model. G-code markers and Bambu text labels use catalog IDs instead.");
 
     def = this->add("previous_object_name", coString);
     def->label = L("Previous group's object name");

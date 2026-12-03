@@ -72,11 +72,11 @@ Bambu commands written, and where they appear in the file:
 
 Object labels: the printer skips the moves between `M624 <mask>` and `M625` when
 the object whose bit is set in `<mask>` is cancelled. The mask is a 64-bit integer
-with only bit `rank` set (`rank` = position of the object among the real, non
-synthetic, objects of the plan sorted by id), written as 8 little-endian bytes in
+with only the model copy's bit set. The bit number is the copy's zero-based
+position among model copies in catalog order. The mask is written as 8 little-endian bytes in
 standard Base64 (12 characters with `=`). The `<id>` of the comment is the plan
 catalog id. Labels are written when `gcode_label_objects` is `firmware` or `both`
-(rule of the base session). A plan with more than 64 real objects gets no label at
+(rule of the base session). A plan with more than 64 model copies gets no label at
 all, because a bit cannot be given to every object.
 
 `G92 E0` after `M625`: a cancelled object's E moves are skipped by the printer, so
@@ -195,9 +195,9 @@ Operation notes:
 Representative direct calls (branches are not a timeline):
 
     BambuGCodeFirmwareSession::begin_print()
-        |-- plan.object_instance()
-        |-- Marlin2GCodeFirmwareSession::begin_print()
-        `-- plan.group()
+        |-- plan.object_instance(): count model copies for the mask limit
+        |-- source_layer_indices(): schedule copy start and completion commands
+        `-- Marlin2GCodeFirmwareSession::begin_print(): prepare model labels and preamble
 
     BambuGCodeFirmwareSession::begin_layer()
         `-- Marlin2GCodeFirmwareSession::begin_layer()
@@ -215,7 +215,7 @@ namespace {
 constexpr size_t k_max_labelled_objects = 64;
 
 // Encode `1 << rank` as 8 little-endian bytes in standard Base64 with padding.
-// The caller guarantees rank < 64 (ranks come from a table limited to 64 objects).
+// The caller guarantees rank < 64 by disabling blocks when there are more than 64 copies.
 std::string encode_rank_mask(uint32_t rank);
 
 // Format a pressure advance value with 4 significant digits and no trailing zeros.
@@ -249,15 +249,11 @@ std::string format_pressure_advance(const double value)
 
 std::string BambuGCodeFirmwareSession::begin_print(const Print &print, const ConstPrintingPlan &plan)
 {
-    m_object_ranks.assign(plan.object_instance_count(), -1);
-    int32_t real_object_count = 0;
-    for (uint32_t id = 0; id < plan.object_instance_count(); ++id) {
-        if (plan.object_instance(id).has_object())
-            m_object_ranks[id] = real_object_count++;
-    }
-    if (size_t(real_object_count) > k_max_labelled_objects)
-        m_object_ranks.clear();
-
+    uint32_t copy_count = 0;
+    for (uint32_t id = 0; id < plan.object_instance_count(); ++id)
+        if (plan.object_instance(id).is_model_backed())
+            ++copy_count;
+    m_too_many_copies_for_mask = copy_count > k_max_labelled_objects;
     m_group_count = plan.group_count();
     m_ended_group_count = 0;
     const SourceLayerIndices indices = source_layer_indices(print, plan);
@@ -369,21 +365,19 @@ std::string BambuGCodeFirmwareSession::end_print()
     return output;
 }
 
-// Bambu declares nothing before the objects: the label is carried by M624 itself.
+// Bambu declares nothing before the objects: M624 carries the label.
 std::string BambuGCodeFirmwareSession::encode_object_definitions(const std::vector<ObjectLabel> &) const
 {
     return {};
 }
 
-// Open the cancellable block of an object. Returns nothing for an object without
-// rank (synthetic, or plan with more than 64 real objects).
+// Open a model copy's block using its copy number as the mask bit.
 std::string BambuGCodeFirmwareSession::encode_object_start(const ObjectLabel &object) const
 {
-    const int32_t rank = object_rank(object.id);
-    if (rank < 0)
+    if (m_too_many_copies_for_mask)
         return {};
     return "; start printing object, unique label id: " + std::to_string(object.id) +
-        "\nM624 " + encode_rank_mask(uint32_t(rank)) + "\n";
+        "\nM624 " + encode_rank_mask(object.copy_number) + "\n";
 }
 
 // Copy retraction and fan settings from the borrowed Config into per-tool owned
@@ -574,19 +568,19 @@ double BambuGCodeFirmwareSession::object_block_retract_length(const ObjectLabel 
     return tool_id < m_retract_lengths.size() ? std::max(0.0, m_retract_lengths[tool_id]) : 0.0;
 }
 
-// Close the block opened by encode_object_start(); nothing for an unranked object.
+// Close the block opened by encode_object_start() when the mask fits all copies.
 std::string BambuGCodeFirmwareSession::encode_object_end(const ObjectLabel &object) const
 {
-    if (object_rank(object.id) < 0)
+    if (m_too_many_copies_for_mask)
         return {};
     return "; stop printing object, unique label id: " + std::to_string(object.id) + "\nM625\n";
 }
 
 // A closed block gets the E zero exactly when it was labelled (the base session
 // restricts the reset to absolute E).
-bool BambuGCodeFirmwareSession::resets_extrusion_axis_after_object_end(const ObjectLabel &object) const
+bool BambuGCodeFirmwareSession::resets_extrusion_axis_after_object_end(const ObjectLabel &) const
 {
-    return object_rank(object.id) >= 0;
+    return !m_too_many_copies_for_mask;
 }
 
 // Bambu form of the pressure advance command. The tool index is ignored: the
@@ -596,12 +590,6 @@ std::string BambuGCodeFirmwareSession::encode_pressure_advance(extruder_index_t,
 {
     return "M900 K" + format_pressure_advance(pressure_advance) +
         " L1000 M10 ; Override pressure advance value\n";
-}
-
-// Rank of a catalog id in the bitmask, -1 for no label.
-int32_t BambuGCodeFirmwareSession::object_rank(const uint32_t catalog_id) const
-{
-    return catalog_id < m_object_ranks.size() ? m_object_ranks[catalog_id] : -1;
 }
 
 }}} // namespace slic3r_api::GCodeGeneration::Firmware

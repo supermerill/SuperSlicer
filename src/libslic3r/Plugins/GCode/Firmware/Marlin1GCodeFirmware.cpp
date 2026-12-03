@@ -191,7 +191,7 @@ std::string Marlin1GCodeFirmwareSession::encode_object_definitions(
 
 std::string Marlin1GCodeFirmwareSession::encode_object_start(const ObjectLabel &object) const
 {
-    return "M486 S" + std::to_string(object.id) + "\n";
+    return "M486 S" + std::to_string(object.copy_number) + "\n";
 }
 
 std::string Marlin1GCodeFirmwareSession::encode_object_end(const ObjectLabel &) const

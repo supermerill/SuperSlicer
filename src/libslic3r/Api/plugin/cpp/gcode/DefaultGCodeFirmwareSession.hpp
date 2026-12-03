@@ -43,9 +43,11 @@ derive from it and replace only the encoders whose syntax differs. It does not
 register a plugin by itself. PrintingPlanFileWriter remains responsible for the
 output artifact and writes each returned string in plan order.
 
-Object labels identify cancellable model instances. Synthetic catalog entries
-have no source object (wipe towers are synthetic) and are printed outside all
-labels; their plan IDs remain available for extrusion lookup, not cancellation.
+Object labels identify cancellable model copies. The plate and synthetic entries
+such as wipe towers have no model and print outside all labels. A copy number is
+the model instance number from model_instance_numbers(): a zero-based position
+among model copies in catalog order. Cancellation commands use copy numbers;
+markers identify entries by catalog ID.
 */
 
 namespace slic3r_api { namespace GCodeGeneration {
@@ -77,8 +79,9 @@ public:
     // resolves it against the tools actually visited. The Config is not retained.
     void setup(const Config &config);
 
-    // Resolve SEMM from the plan's tool visits. For cancellation, cache group copy
-    // sets and completion counts, and declare only real catalog instances.
+    // Reset the session and return the preamble, declaring model copies only.
+    // Validate the catalog, allowing the plate without a contour; invalid entries throw.
+    // Resolve SEMM and cache group copy numbers and completion counts without retaining views.
     std::string begin_print(const Print &print, const ConstPrintingPlan &plan) override;
     // Build the Reader client for script rereads; the host, Print and provider call outlive this session.
     void set_gcode_reader_context(orchestrator_handle *orchestrator,
@@ -113,14 +116,13 @@ public:
 protected:
     struct ObjectLabel
     {
-        // This is the zero-based PrintingPlan catalog ID. The all-bits-one
-        // value is reserved for work outside a physical object instance.
+        // Zero-based catalog ID; UINT32_MAX means outside any catalog entry.
         uint32_t id = uint32_t(-1);
+        // Number from model_instance_numbers(); UINT32_MAX means this entry has no model.
+        uint32_t copy_number = UINT32_MAX;
         std::string name;
         c_point projected_outline_center{};
         std::vector<c_point> projected_outline;
-        // Synthetic entries have no source object and never receive cancellation labels.
-        bool is_synthetic = false;
     };
 
     // Startup policy hooks. Encoders retain dialect-specific command syntax.
@@ -312,7 +314,9 @@ protected:
 
     // Emit dialect text outside a cancellable block, immediately before its opening.
     virtual std::string write_before_object_start();
-    // Close/open labels, treating synthetic IDs and UINT32_MAX as outside objects.
+    // Return the boundary commands and catalog marker for a changed label.
+    // A catalog ID with no model, or UINT32_MAX, closes any current label without opening one.
+    // Disabled labels or an unchanged selection produce no text.
     std::string transition_object(uint32_t printing_catalog_id);
     // Wrap dialect text in a retraction/unretraction pair of the current tool, so that a
     // pause of the print (a scan, a probe...) happens with the filament pulled back.
@@ -442,8 +446,9 @@ private:
     double m_usage_start_mm = 0.0;
     // Number of copies whose final group precedes the current group; independent of labels.
     int32_t m_current_object_idx = 0;
-    // Per-print caches indexed by plan group: real copy catalog IDs and the number
-    // finished before that group. The current IDs and cursor advance in begin_group().
+    // Per-print caches indexed by plan group: model copy numbers and the number
+    // of copies finished before that group. The current set and cursor advance in begin_group().
+    // The copy vectors use int32_t for integer script placeholders, whose scalar form also uses -1.
     std::vector<std::vector<int32_t>> m_group_instances;
     std::vector<int32_t> m_finished_before_group;
     std::vector<int32_t> m_current_instances;
