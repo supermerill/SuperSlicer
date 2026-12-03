@@ -2001,6 +2001,11 @@ class MutableLayer(Layer):
 
 # Borrowed print object view.
 class Object(DataTreeView):
+    @abi_requires_headers("slic3r_data_tree.h")
+    def has_model(self) -> bool:
+        """Return whether the object has a source model."""
+        return bool(self.api.host.object_has_model(self.c_handle()))
+
     def name(self) -> str:
         """Return the UTF-8 model-object name copied from the host."""
         required = int(self.api.host.object_get_name(self.c_handle(), None, 0))

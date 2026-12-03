@@ -7,9 +7,13 @@
 
 The analyzer never imports the plugin. It parses the shared Python bindings to
 associate their public functions and method names with C headers, then parses
-the plugin and its local imports. Calls whose receiver type is unknown use the
-union of matching binding method contracts; this may be conservative but cannot
-silently omit an ABI requirement.
+the plugin and its local imports. Calls on dotted paths rooted in a name use
+the union of matching method requirements when the receiver type is unknown.
+Calls on computed receivers add method requirements only if the type is known.
+An unqualified constructor name that matches a class in the SDK catalogue
+is treated as that SDK class even without an import. A local class named
+Object, for example, can therefore add an extra requirement rather than risk
+omitting a requirement for the matching SDK method.
 """
 
 from __future__ import annotations
@@ -647,6 +651,7 @@ class PluginUseVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
+        """Record header requirements for the call, then visit its nested expressions."""
         if isinstance(node.func, ast.Name) and node.func.id == "getattr" and node.args:
             parts = attribute_parts(node.args[0])
             if parts and (parts[-1] in {"host", "api"} or parts[0] in self.runtime_module_aliases):
@@ -668,20 +673,21 @@ class PluginUseVisitor(ast.NodeVisitor):
 
         if isinstance(node.func, ast.Attribute):
             parts = attribute_parts(node.func)
-            if parts and not parts[-1].startswith("__") and not (len(parts) >= 2 and parts[-2] == "host"):
+            method_name = node.func.attr
+            if not method_name.startswith("__") and not (parts and len(parts) >= 2 and parts[-2] == "host"):
                 receivers = self._expression_classes(node.func.value)
                 requirements = set()
                 completely_resolved = bool(receivers)
                 for receiver in receivers:
-                    receiver_requirements = self.bindings.method_requirements(receiver, parts[-1])
+                    receiver_requirements = self.bindings.method_requirements(receiver, method_name)
                     if receiver_requirements is None:
                         completely_resolved = False
                         break
                     requirements.update(receiver_requirements)
-                self.requirements.update(
-                    requirements if completely_resolved
-                    else self.bindings.methods.get(parts[-1], ())
-                )
+                if completely_resolved:
+                    self.requirements.update(requirements)
+                elif parts:
+                    self.requirements.update(self.bindings.methods.get(method_name, ()))
         elif isinstance(node.func, ast.Name):
             imported = self.runtime_imports.get(node.func.id)
             if imported is not None:

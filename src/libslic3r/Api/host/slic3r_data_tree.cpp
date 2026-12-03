@@ -117,6 +117,11 @@ Representative direct calls (branches are not a timeline):
 // Borrow the island-owned perimeter collection without copying; null input returns null, without mutation or exceptions.
 extern "C" const expolygon_collection_handle *layer_island_get_perimeter_slices(const layer_island_handle *me);
 
+// Check the model pointer of a borrowed object without allocation, mutation or
+// ownership transfer. Return 0 for a null handle or absent model, and 1 otherwise.
+// Does not throw.
+extern "C" int32_t object_has_model(const object_handle *me);
+
 namespace Slic3r {
 
 static Surface *to_surface(surface_handle *me) { return reinterpret_cast<Surface*>(me); }
@@ -1364,6 +1369,11 @@ plugin_property_container_handle *object_get_properties_mutable(object_handle *m
     if (me != nullptr && !Slic3r::data_tree_editable(*Slic3r::to_object(me), "object_get_properties_mutable"))
         return nullptr;
     return me == nullptr ? nullptr : Slic3r::to_mutable_property_handle(Slic3r::to_object(me));
+}
+
+int32_t object_has_model(const object_handle *me)
+{
+    return me != nullptr && Slic3r::to_object(me)->model_object() != nullptr;
 }
 
 uint32_t object_get_name(const object_handle *me, char *out, uint32_t capacity)

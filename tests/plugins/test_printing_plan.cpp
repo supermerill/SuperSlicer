@@ -1371,6 +1371,30 @@ TEST_CASE("Extruder index boundaries stay explicit across PrintingPlan APIs",
     CHECK(tool.extruder_id() == maximum);
 }
 
+// Compare the C query and C++ view for a model part, the print-level auxiliary
+// object and a null handle. Reading a model part must not create the print-level
+// auxiliary object.
+TEST_CASE("Plugin object views report whether the object has a model", "[printing][plan][api][object-instance]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Model model;
+    Print print;
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
+
+    const object_handle *part_handle = reinterpret_cast<const object_handle *>(&print.object(0));
+    REQUIRE(print.auxiliary_object() == nullptr);
+    CHECK(object_has_model(part_handle) == 1);
+    CHECK(slic3r_api::Object(part_handle).has_model());
+    CHECK(print.auxiliary_object() == nullptr);
+
+    const object_handle *auxiliary_handle =
+        reinterpret_cast<const object_handle *>(&print.mutable_auxiliary_object());
+    CHECK(object_has_model(auxiliary_handle) == 0);
+    CHECK(object_has_model(nullptr) == 0);
+    CHECK_FALSE(slic3r_api::Object(auxiliary_handle).has_model());
+    CHECK_FALSE(slic3r_api::Object().has_model());
+}
+
 TEST_CASE("Plugin object names and mesh projections distinguish empty results from errors",
           "[printing][plan][api][object-instance]")
 {

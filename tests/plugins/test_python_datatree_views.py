@@ -317,6 +317,21 @@ class PythonDataTreeViewTests(unittest.TestCase):
         with self.assertRaises(IndexError):
             layer.curled_line(2)
 
+    def test_object_has_model(self):
+        """Forward each borrowed handle, including null, and convert the C result to bool."""
+        api = self.make_api()
+        api.host.object_has_model = Mock(side_effect=lambda handle: int(address(handle) == 300))
+        for handle, expected in ((300, True), (301, False)):
+            with self.subTest(handle=handle):
+                obj = self.views.Object(api, handle)
+                self.assertIs(obj.has_model(), expected)
+                self.assertEqual(address(api.host.object_has_model.call_args.args[0]), handle)
+
+        # Object construction rejects null; inject it at the host call boundary.
+        with patch.object(obj, "c_handle", return_value=ctypes.c_void_p()):
+            self.assertIs(obj.has_model(), False)
+            self.assertEqual(address(api.host.object_has_model.call_args.args[0]), 0)
+
     def test_object_instance_shifts_are_scaled_value_snapshots(self):
         api = self.make_api()
         obj = self.views.Object(api, 50)

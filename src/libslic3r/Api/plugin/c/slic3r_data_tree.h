@@ -960,6 +960,11 @@ SLIC3R_HOST_API plugin_property_container_handle *object_get_properties_mutable(
    the null terminator; out may be NULL for a sizing query. */
 SLIC3R_HOST_API uint32_t object_get_name(const object_handle *me, char *out, uint32_t capacity);
 
+// Return 1 if the borrowed object has a source model, or 0 for the print-level
+// auxiliary object or a null handle. Does not allocate or change ownership or state.
+// Does not throw.
+SLIC3R_HOST_API int32_t object_has_model(const object_handle *me);
+
 /*
 Deprecated legacy object-local maximum Z in scaled coord_t units. Model-backed Objects use
 the source ModelObject maximum; the hidden auxiliary Object uses its current

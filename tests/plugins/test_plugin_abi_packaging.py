@@ -722,18 +722,19 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertIn("steps/slic3r_step_seam_placer.h", bindings.methods["place_seam"])
 
     def test_auxiliary_fill_surface_mutator_abi(self):
-        """Surface writes and object flow bindings declare the current data-tree API."""
+        """Surface writes and object queries declare the current data-tree API."""
         with tempfile.TemporaryDirectory() as directory:
             catalog, _catalog_path = self._write_catalog(Path(directory))
             self.assertEqual(catalog.headers["slic3r_data_tree.h"]["version"], [5, 7])
             self.assertIn("slic3r_data_tree.h", catalog.c_functions["layer_region_island_set_fill_surfaces"])
-            for function in ("object_get_support_flow", "object_get_region_flow",
+            for function in ("object_has_model", "object_get_support_flow", "object_get_region_flow",
                               "object_get_support_flow_mm", "object_get_region_flow_mm",
                               "print_get_default_region_config",
                               "print_get_default_object_config", "print_resolve_default_region_config",
                               "surface_collection_set_type", "surface_collection_set_bridge_angle"):
                 self.assertIn("slic3r_data_tree.h", catalog.c_functions[function])
             bindings = self.analyzer.build_binding_index(ROOT / "src/libslic3r/Api/plugin/python", catalog)
+            self.assertIn("slic3r_data_tree.h", bindings.methods["has_model"])
             for method in ("set_fill_surfaces", "support_flow", "region_flow", "support_flow_mm", "region_flow_mm", "set_type", "set_bridge_angle", "default_region_config", "default_object_config"):
                 self.assertIn("slic3r_data_tree.h", bindings.methods[method])
 
@@ -881,6 +882,45 @@ class AbiPackagingTests(unittest.TestCase):
             self.assertNotIn("slic3r_gcode_script.h", requirements)
             self.assertNotIn("slic3r_gcode_firmware.h", requirements)
             self.assertNotIn("steps/slic3r_step_gcode_firmware.h", requirements)
+
+    def test_object_constructor_receiver_requires_data_tree(self):
+        """Check the manifest when the only data-tree operation is a direct Object method call."""
+        runtime = ROOT / "src/libslic3r/Api/plugin/python"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalog, _catalog_path = self._write_catalog(root)
+            bindings = self.analyzer.build_binding_index(runtime, catalog)
+            entry = root / "plugin.py"
+            entry.write_text(
+                "from slic3r_api import Object\n"
+                "def inspect(api, handle):\n"
+                "    return Object(api, handle).has_model()\n",
+                encoding="utf-8",
+            )
+            requirements = self.analyzer.analyze_plugin(entry, root, catalog, bindings)
+            manifest = self.analyzer.serialize_manifest(requirements, catalog)
+            self.assertIn("slic3r_data_tree.h = 5.7", manifest.splitlines())
+
+    def test_unknown_computed_receiver_does_not_require_data_tree(self):
+        """Do not select SDK methods by name when a local factory's return type is unknown."""
+        runtime = ROOT / "src/libslic3r/Api/plugin/python"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalog, _catalog_path = self._write_catalog(root)
+            bindings = self.analyzer.build_binding_index(runtime, catalog)
+            entry = root / "plugin.py"
+            entry.write_text(
+                "class LocalObject:\n"
+                "    def has_model(self):\n"
+                "        return False\n"
+                "def make_local_object():\n"
+                "    return LocalObject()\n"
+                "make_local_object().has_model()\n",
+                encoding="utf-8",
+            )
+            requirements = self.analyzer.analyze_plugin(entry, root, catalog, bindings)
+            manifest = self.analyzer.serialize_manifest(requirements, catalog)
+            self.assertNotIn("slic3r_data_tree.h", manifest)
 
     def test_printing_plan_iterator_items_keep_their_receiver_type(self):
         runtime = ROOT / "src/libslic3r/Api/plugin/python"

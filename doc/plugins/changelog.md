@@ -4,7 +4,10 @@
 
 - Data-tree 5.7 adds `object_get_convex_hull_bounding_box()` and its C++ and
   Python views. Add each instance's shift to the centered XY bounds to obtain
-  the printable hull edges used for object ordering.
+  the printable hull edges used for object ordering. It also adds
+  `object_has_model()` in C and `Object.has_model()` in C++ and Python.
+  They return 1/true for a model-backed object and 0/false for the Print's
+  auxiliary object or a null handle/empty view.
 
 - Volume 3.0 includes the non-printing `NoTravel` helper mesh (type 14).
   C++ and Python expose `is_no_travel()`. Projects preserve these meshes,

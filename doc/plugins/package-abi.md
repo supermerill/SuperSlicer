@@ -202,8 +202,13 @@ host resolver instead of duplicating that rule in each language.
 Data-tree 5.7 adds `object_get_convex_hull_bounding_box()`: the centered XY bounds
 of the transformed printable hull above the bed, without an instance shift. The
 object ordering compares these edges, shifted by each instance, for the XY sort
-modes. A package requiring an earlier 5.x data-tree remains compatible with this
-addition when its other ABI requirements match the host; no layout or signature changes.
+modes. This version also adds `object_has_model()` and the C++ and Python `Object.has_model()`
+methods. For a print object with a source model, the C function returns `1`
+and the methods return `true`. For the print-level auxiliary object, C returns
+`0` and the methods return `false`. A null C handle also returns `0`; an empty
+C++ view returns `false`. A package requiring an earlier 5.x data-tree remains
+compatible with these additions when its other ABI requirements match the host;
+no layout or signature changes.
 
 Clipper 2.1 adds `clipper_variable_offset_inner()` without changing the 2.0
 operand layout. Volume 2.0 retains `c_mesh_slicing_params.extra_offset`; moving
