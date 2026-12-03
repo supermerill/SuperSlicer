@@ -327,8 +327,8 @@ TEST_CASE("Custom G-code JSON reports modes and warnings", "[custom_gcode]")
     ensure_engine_initialized();
     const Model scene = make_cube_scene();
     DynamicPrintConfig single = make_session(1);
-    // mach3 has no default color change or pause G-code, so empty options really mean "nothing".
-    single.set_deserialize_strict("gcode_flavor", "mach3");
+    // sprinter has no default color change or pause G-code, so empty options really mean "nothing".
+    single.set_deserialize_strict("gcode_flavor", "sprinter");
     single.set_deserialize_strict("color_change_gcode", "");
     single.set_deserialize_strict("pause_print_gcode", "M601");
     single.set_deserialize_strict("template_custom_gcode", "");
@@ -379,13 +379,13 @@ TEST_CASE("Custom G-code JSON reports modes and warnings", "[custom_gcode]")
         json = custom_gcodes_json(info, scene, single);
         CHECK(has_warning(json, "empty_printer_gcode", 0));
         CHECK_FALSE(has_warning(json, "empty_printer_gcode", 1));
-        single.set_deserialize_strict("gcode_flavor", "mach3");
+        single.set_deserialize_strict("gcode_flavor", "sprinter");
         CHECK(has_warning(custom_gcodes_json(info, scene, single), "empty_printer_gcode", 1));
     }
 
     SECTION("color changes are checked in every mode") {
         DynamicPrintConfig dual = make_session(2);
-        dual.set_deserialize_strict("gcode_flavor", "mach3");
+        dual.set_deserialize_strict("gcode_flavor", "sprinter");
         dual.set_deserialize_strict("color_change_gcode", "");
         info.mode = CustomGCode::MultiAsSingle;
         CHECK(has_warning(custom_gcodes_json(info, scene, dual), "empty_printer_gcode", 0));

@@ -199,7 +199,7 @@ TEST_CASE("Packaged Python firmware lends results and reads with its own call",
     Print print;
     Model model;
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
-    config.set_deserialize_strict({{"skirts", "0"}, {"gcode_firmware_plugin", "gcode.firmware.marlin2"}});
+    config.set_deserialize_strict({{"skirts", "0"}, {"gcode_flavor", "marlin2"}});
     Test::init_print({make_cube(8., 8., 1.)}, print, model, config);
     print.process();
     const auto path = Test::GCode::temporary_gcode_path();

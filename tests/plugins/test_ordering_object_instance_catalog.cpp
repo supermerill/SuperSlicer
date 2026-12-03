@@ -59,7 +59,7 @@ TEST_CASE("Klipper catalog names distinguish homonymous physical copies",
     print.apply(model, config);
     print.set_status_silent();
     print.process();
-    Test::GCode::select_printing_plan_firmware(print, "gcode.firmware.klipper");
+    Test::GCode::select_printing_plan_firmware(print, "klipper");
     const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
     Orchestrator::instance().export_gcode(print, output.string(), nullptr);
     const std::string text = Test::GCode::read_text_file(output);

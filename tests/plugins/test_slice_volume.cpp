@@ -210,6 +210,36 @@ TEST_CASE("Support volume kind changes and moves synchronize the applied Print",
     CHECK(print.object(0).model_object()->volumes.front()->is_model_part());
 }
 
+// Seam helper volumes also keep their engine ID when they change kind, so the applied copy must take the new kind.
+TEST_CASE("Seam volume kind changes and moves synchronize the applied Print", "[volume][seam][replay]")
+{
+    using namespace Slic3r;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Model model;
+    ModelObject *object = model.add_object("part", "part.stl", make_cube(4, 4, 1.5));
+    object->add_instance();
+    Print print;
+    const DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    print.apply(model, config);
+    const ObjectID part_id = object->volumes.front()->id();
+    ModelVolume *helper = object->add_volume(make_cube(1, 1, 1), ModelVolumeType::SEAM_POSITION_INSIDE, false);
+    const ObjectID helper_id = helper->id();
+    for (const ModelVolumeType type : {ModelVolumeType::SEAM_POSITION_INSIDE, ModelVolumeType::SEAM_POSITION_CENTER,
+             ModelVolumeType::SEAM_POSITION_CENTER_Z, ModelVolumeType::SEAM_POSITION_INSIDE}) {
+        CAPTURE(int(type));
+        helper->set_type(type);
+        helper->set_offset(helper->get_offset() + Vec3d(0.25, 0.5, 0));
+        print.apply(model, config);
+        REQUIRE(print.objects().size() == 1);
+        const ModelObject &applied = *print.object(0).model_object();
+        REQUIRE(applied.volumes.size() == 2);
+        CHECK(applied.volumes.front()->id() == part_id);
+        CHECK(applied.volumes.back()->id() == helper_id);
+        CHECK(applied.volumes.back()->type() == type);
+        CHECK(applied.volumes.back()->get_matrix().isApprox(helper->get_matrix()));
+    }
+}
+
 namespace {
 
 using namespace Slic3r;

@@ -484,10 +484,10 @@ TEST_CASE("Plugin activation migration replaces the generic firmware with Marlin
     config.plugin_packages["gcode.firmware.default"] = "obsolete.package";
 
     REQUIRE(Slic3r::migrate_plugin_activation_id(
-        config, "gcode.firmware.default", {"gcode.firmware.marlin2"}));
+        config, "gcode.firmware.default", {"marlin2"}));
     CHECK(config.activated.count("gcode.firmware.default") == 0);
     CHECK(config.plugin_packages.count("gcode.firmware.default") == 0);
-    CHECK(config.activated.at("gcode.firmware.marlin2"));
+    CHECK(config.activated.at("marlin2"));
 }
 
 // Move the enabled builder activation to its new id and remove the obsolete package association.

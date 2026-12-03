@@ -11,17 +11,19 @@
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
 
 /*
-This layer editor applies the disabled-layer/full-speed-layer program to eligible
-fan requests and closes role fallbacks. In Api/plugin/cpp/FanPolicy.hpp, BASE is
-the initial reference table, TIME applies layer-duration limits, and CLOSED adds
-first-layer limits and final fallbacks. This editor accepts TIME, or BASE when
-optional cooling is absent. Protected requests are those whose mode forbids this
-policy from modifying them; their speed and mode pair remains unchanged.
-First-layer limits use cached source ranks: each copy merges its object and local
-auxiliary heights, and a shared pass takes the minimum rank of its actual sources.
+This layer editor applies an optional published first-layer program, falling back
+to the disabled-layer/full-speed-layer settings, and closes role fallbacks. In
+Api/plugin/cpp/FanPolicy.hpp, BASE is the initial reference table, TIME applies
+layer-duration limits, and CLOSED adds first-layer limits and final fallbacks.
+This editor accepts TIME, or BASE as an identity time stage when optional cooling
+is absent. Published programs are validated before use; protected pairs whose
+mode forbids this policy from modifying them remain unchanged. First-layer limits
+use cached source ranks: each copy merges its object and local auxiliary heights,
+and a shared pass takes the minimum rank of its actual sources.
 
     prepare(): cache source ranks and count roots before editing begins
     edit_group(): validate the preceding public context
+    |-- read a published program, or derive one from the host's settings
     |-- close_first_layers(): compute CLOSED references and dynamic bounds
     `-- for_each_leaf(): apply the program once or fill a late absence
 
@@ -57,8 +59,11 @@ struct FirstLayerFanSession
 
 class FirstLayerFan : public LayerExtrusionEditPlugin<FirstLayerFanSession> {
 public:
-    // Bind the public context key to the host that owns this provider.
-    explicit FirstLayerFan(orchestrator_handle *orch) : LayerExtrusionEditPlugin(orch), m_context(FanPolicy::context_property_key(orch)) {}
+    // Bind context and optional-program keys to the host that owns this provider.
+    explicit FirstLayerFan(orchestrator_handle *orch) :
+        LayerExtrusionEditPlugin(orch),
+        m_context(FanPolicy::context_property_key(orch)),
+        m_program(FanPolicy::first_layer_program_key(orch)) {}
 private:
     // Return the stable first-layer policy identity.
     const char *id_impl() const noexcept override { return "layer_extrusion_edit.fan.first_layers"; }
@@ -87,8 +92,10 @@ private:
     // Build this Print's rank cache before starting parallel fan edits.
     std::unique_ptr<FirstLayerFanSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
     // Transform modifiable requests using cached source ranks and publish CLOSED context.
+    // Apply the published program if present and throw if it is invalid; otherwise use the tool settings.
     void edit_group(PluginCall run, LayerEditGroup group, FirstLayerFanSession &session, storage_handle *) const override;
     PluginPropertyKey<FanPolicy::Context> m_context;
+    PluginPropertyKey<FanPolicy::FirstLayerProgram> m_program;
 };
 
 void initialize_settings(orchestrator_handle *orch)
@@ -154,15 +161,22 @@ void FirstLayerFan::edit_group(PluginCall run, LayerEditGroup group, FirstLayerF
         FanPolicy::Context time = FanTreeHelpers::read_context(tool, m_context, expected);
         // With no cooling plugin, BASE is the numerical identity for TIME.
         time.phase = RAW_FAN_POLICY_PHASE_TIME;
-        const FanPolicy::Settings settings = FanPolicy::read_first_layer_settings(config, tool.extruder_id());
-        const FanPolicy::Context closed = FanPolicy::close_first_layers(time, settings, source_index);
+        FanPolicy::FirstLayerProgram program;
+        if (const FanPolicy::FirstLayerProgram *published_program = m_program.get(tool.properties())) {
+            published_program->validate();
+            program = *published_program;
+        } else {
+            program = FanPolicy::first_layer_program(FanPolicy::read_first_layer_settings(config, tool.extruder_id()),
+                                                     source_index);
+        }
+        const FanPolicy::Context closed = FanPolicy::close_first_layers(time, program);
         for (uint32_t extrusion = 0; extrusion < tool.extrusion_count(); ++extrusion) {
             FanTreeHelpers::for_each_leaf(tool.extrusion(extrusion).mutable_root(),
                 [&](MutableExtrusionEntity leaf, const ProcessParameterHelpers::EffectiveTreeState &state) {
                     if (!state.fan.can_modify(FAN_REQUEST_MODE_AUTOMATIC)) return;
                     const raw_extrusion_role role = state.attributes.extrusion_role();
                     const float percent = state.fan.is_set() ?
-                        FanPolicy::first_layer_percent(state.fan.percent, FanPolicy::fan_role(role), settings, source_index) :
+                        FanPolicy::first_layer_percent(state.fan.percent, FanPolicy::fan_role(role), program) :
                         FanTreeHelpers::closed_reference(closed, role);
                     if (percent >= 0.f)
                         leaf.get_or_add(EPropertyFan::key) = FanPolicy::transform_request(state.fan, percent, FAN_REQUEST_MODE_AUTOMATIC);

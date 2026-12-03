@@ -99,8 +99,8 @@ SCENARIO("set_speed emits values with floating-point output, 8 significant digit
 SCENARIO("set_fan rescales based on fan_percentage.", "[GCode][GCodeWriter]") {
     GIVEN("GCodeWriter instance with comments off and RepRap flavor") {
         GCodeWriter writer;
+        writer.apply_print_config(PrintConfig{}, gcfRepRap);
         writer.config.gcode_comments.value = false;
-        writer.config.gcode_flavor.value = gcfRepRap;
         WHEN("set_fan is called to set speed to 100\% with fan_percentage = true") {
             writer.config.fan_percentage.value = true;
             THEN("Fan value is set to 100.") {
@@ -138,8 +138,8 @@ SCENARIO("set_fan rescales based on fan_percentage.", "[GCode][GCodeWriter]") {
 SCENARIO("set_fan saves state.", "[GCode][GCodeWriter]") {
     GIVEN("GCodeWriter instance with comments off and RepRap flavor") {
         GCodeWriter writer;
+        writer.apply_print_config(PrintConfig{}, gcfRepRap);
         writer.config.gcode_comments.value = false;
-        writer.config.gcode_flavor.value = gcfRepRap;
         writer.config.fan_percentage.value = true;
         WHEN("set_fan is called to set speed to 100\%, saving") {
             THEN("Fan gcode is emitted.") {

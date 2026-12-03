@@ -62,6 +62,9 @@ print_custom_setting stores JSON groups named print and printer.
 filament_custom_setting stores one JSON string per filament position.
 These fields preserve imported data; they are not the custom-variable fields.
 
+gcode_flavor() converts the firmware plugin id chosen by the `gcode_flavor`
+selector into the GCodeFlavor value that the legacy G-code generator compares.
+
 Operation notes:
 - init_categories: assign keys to the profile types that own them
 - init_fff_params: define FFF options and their defaults
@@ -156,6 +159,16 @@ CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(GCodeFlavor, {
     {"machinekit",      gcfMachinekit},
     {"no-extrusion",    gcfNoExtrusion},
 })
+GCodeFlavor gcode_flavor(const ConfigBase &config)
+{
+    const ConfigOption *selected = config.option("gcode_flavor");
+    if (selected == nullptr)
+        return gcfMarlinFirmware;
+    const t_config_enum_values &flavors = ConfigOptionEnum<GCodeFlavor>::get_enum_values();
+    const t_config_enum_values::const_iterator found = flavors.find(selected->serialize());
+    return found == flavors.end() ? gcfMarlinFirmware : GCodeFlavor(found->second);
+}
+
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(MachineLimitsUsage, {
     {"emit_to_gcode",       int(MachineLimitsUsage::EmitToGCode)},
     {"time_estimate_only",  int(MachineLimitsUsage::TimeEstimateOnly)},
@@ -512,25 +525,22 @@ std::string validate(const FullPrintConfig& cfg)
     if (cfg.bottom_solid_layers < 0)
         return "Invalid value for --bottom-solid-layers";
 
+    const GCodeFlavor flavor = gcode_flavor(cfg);
     if (cfg.use_firmware_retraction.value &&
-        cfg.gcode_flavor.value != gcfSmoothie &&
-        cfg.gcode_flavor.value != gcfSprinter &&
-        cfg.gcode_flavor.value != gcfRepRap &&
-        cfg.gcode_flavor.value != gcfMarlinLegacy &&
-        cfg.gcode_flavor.value != gcfMarlinFirmware &&
-        cfg.gcode_flavor.value != gcfMachinekit &&
-        cfg.gcode_flavor.value != gcfRepetier &&
-        cfg.gcode_flavor.value != gcfKlipper)
+        flavor != gcfSmoothie &&
+        flavor != gcfSprinter &&
+        flavor != gcfRepRap &&
+        flavor != gcfMarlinLegacy &&
+        flavor != gcfMarlinFirmware &&
+        flavor != gcfMachinekit &&
+        flavor != gcfRepetier &&
+        flavor != gcfKlipper)
         return "--use-firmware-retraction is only supported by Marlin 1&2, Smoothie, Sprinter, Reprap, Repetier, Machinekit, Repetier, Klipper? and Lerdge firmware";
 
     if (cfg.use_firmware_retraction.value)
         for (unsigned char wipe : cfg.wipe.get_values())
              if (wipe)
                 return "--use-firmware-retraction is not compatible with --wipe";
-
-    // --gcode-flavor
-    if (! PrintConfigDef::instance().get("gcode_flavor")->has_enum_value(cfg.gcode_flavor.serialize()))
-        return "Invalid value for --gcode-flavor";
 
     // --fill-pattern, --top-fill-pattern, --bottom-fill-pattern,
     // --solid-fill-pattern
@@ -3625,31 +3635,6 @@ void init_fff_params(PrintConfigDef &definition)
     def->mode = comExpert | comSuSi;
     def->set_default_value(new ConfigOptionString("[<>:\"/\\\\|?*]"));
 
-    def = definition.add("gcode_flavor", coEnum, ptFFF);
-    def->label = L("G-code flavor");
-    def->category = OptionCategory::general;
-    def->invalidates_step = STEP_ORDERING;
-    def->tooltip = L("Some G/M-code commands, including temperature control and others, are not universal. "
-                   "Set this option to your printer's firmware to get a compatible output. "
-                   "The \"No extrusion\" flavor prevents Slic3r from exporting any extrusion value at all.");
-    def->set_enum<GCodeFlavor>({
-        { "sprinter",       "RepRap/Sprinter" },
-        { "reprapfirmware", "RepRapFirmware" },
-        { "repetier",       "Repetier" },
-        { "teacup",         "Teacup" },
-        { "makerware",      "MakerWare (MakerBot)" },
-        { "marlin",         "Marlin (legacy)" },
-        { "marlin2",        "Marlin 2" },
-        { "klipper",        "Klipper" },
-        { "sailfish",       "Sailfish (MakerBot)" },
-        { "mach3",          "Mach3/LinuxCNC" },
-        { "machinekit",     "Machinekit" },
-        { "smoothie",       "Smoothie" },
-        { "no-extrusion",   L("No extrusion") }
-    });
-    def->mode = comAdvancedE | comPrusa;
-    def->set_default_value(new ConfigOptionEnum<GCodeFlavor>(gcfMarlinLegacy));
-
     def = definition.add("gcode_label_objects", coEnum, ptFFF);
     def->label = L("Label objects");
     def->invalidates_step = STEP_GCODE;
@@ -4176,11 +4161,12 @@ void init_fff_params(PrintConfigDef &definition)
     def = definition.add("fan_speedup_time", coFloat, ptFFF);
     def->label = L("Fan startup delay");
     def->category = OptionCategory::firmware;
-    def->invalidates_step = STEP_GCODE;
-    def->tooltip = L("Move the fan start in the past by at least this delay (in seconds, you can use decimals)."
-        " It assumes infinite acceleration for this time estimation, and will only take into account G1 and G0 moves."
-        "\nIt won't move fan commands from custom gcodes (they act as a sort of 'barrier')."
-        "\nIt won't move fan commands into the start gcode if the 'only custom start gcode' is activated."
+    def->invalidates_step = STEP_LAYER_EXTRUSION_EDIT;
+    def->tooltip = L("Move the fan start in the past by up to this delay (in seconds, you can use decimals)."
+        " It is shorter at the start of a group or after a barrier."
+        " It is applied to the layer extrusions by the selected fan timing plugin, and ignored when none is selected."
+        " It assumes infinite acceleration for this time estimation, and will only take into account extrusion and travel moves."
+        "\nIt won't move fan commands past custom gcodes (they act as a sort of 'barrier'); scripts inserted later (layer, height) are not analyzed."
         "\nUse 0 to deactivate.");
     def->sidetext = L("s");
     def->mode = comAdvancedE | comSuSi;
@@ -4189,7 +4175,7 @@ void init_fff_params(PrintConfigDef &definition)
     def = definition.add("fan_speedup_overhangs", coBool, ptFFF);
     def->label = L("Fan delay only for overhangs");
     def->category = OptionCategory::firmware;
-    def->invalidates_step = STEP_GCODE;
+    def->invalidates_step = STEP_LAYER_EXTRUSION_EDIT;
     def->tooltip = L("Will only take into account the delay for the cooling of overhangs.");
     def->mode = comAdvancedE | comSuSi;
     def->set_default_value(new ConfigOptionBool(true));
@@ -4204,8 +4190,9 @@ void init_fff_params(PrintConfigDef &definition)
     def = definition.add("fan_kickstart", coFloat, ptFFF);
     def->label = L("Fan KickStart time");
     def->category = OptionCategory::firmware;
-    def->invalidates_step = STEP_GCODE;
+    def->invalidates_step = STEP_LAYER_EXTRUSION_EDIT;
     def->tooltip = L("Add a M106 S255 (max speed for fan) for this amount of seconds before going down to the desired speed to kick-start the cooling fan."
+                    "\nIt is applied to the layer extrusions by the selected fan timing plugin, and ignored when none is selected."
                     "\nThis value is used for a 0->100% speedup, it will go down if the delta is lower."
                     "\nSet to 0 to deactivate.");
     def->sidetext = L("s");
@@ -6197,7 +6184,7 @@ void init_fff_params(PrintConfigDef &definition)
     def->label = L("Single Extruder Multi Material");
     def->category = OptionCategory::mmsetup;
     def->invalidates_step = STEP_SKIRT_BRIM;
-    def->required_plugin_group = "gcode_firmware_plugin";
+    def->required_plugin_group = "gcode_flavor";
     def->tooltip = L("The printer multiplexes filaments into a single hot end.");
     def->mode = comAdvancedE | comPrusa;
     def->set_default_value(new ConfigOptionBool(false));

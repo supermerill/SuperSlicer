@@ -2123,7 +2123,7 @@ TEST_CASE("A print with support exports support moves at the support speeds",
     DynamicPrintConfig config = Slic3r::Test::SupportGrid::config("grid", false, 3, true);
     config.set_deserialize_strict({
         {"step_gcode_plugin", "gcode.printing_plan_file_writer"},
-        {"gcode_firmware_plugin", "gcode.firmware.marlin2"},
+        {"gcode_flavor", "marlin2"},
         {"support_material_speed", "40"}, {"support_material_interface_speed", "50%"},
         {"max_print_speed", "80"}, {"first_layer_speed", "100%"}, {"first_layer_min_speed", "0"},
         {"max_volumetric_speed", "0"}, {"filament_max_speed", "0,0"},
@@ -2853,9 +2853,9 @@ TEST_CASE("Layer fan plugin exposes its independent contract",
     CHECK(fan_def->invalidates_step == STEP_GCODE);
     CHECK(std::find(defined_keys.begin(), defined_keys.end(), "fan_printer_min_speed") == defined_keys.end());
     CHECK(fan_def->translation_domain == "Slic3r");
-    for (const char *id : {"gcode.firmware.marlin2", "gcode.firmware.marlin1",
-                           "gcode.firmware.klipper", "gcode.firmware.prusa",
-                           "gcode.firmware.reprap", "gcode.firmware.sprinter"}) {
+    for (const char *id : {"marlin2", "marlin",
+                           "klipper", "prusa",
+                           "reprapfirmware", "sprinter"}) {
         INFO(id);
         Plugin *firmware_plugin = Orchestrator::instance().get_plugin(id);
         REQUIRE(firmware_plugin != nullptr);
@@ -3439,7 +3439,8 @@ TEST_CASE("Fan setup is read only and every tool consumes total layer duration",
     CHECK(published->duration_seconds == Approx(total));
     const slic3r_api::FanPolicy::Settings settings = slic3r_api::FanPolicy::read_settings(config_view, 0);
     const slic3r_api::FanPolicy::Context expected = slic3r_api::FanPolicy::close_first_layers(
-        slic3r_api::FanPolicy::apply_layer_time(slic3r_api::FanPolicy::make_base(settings), settings, total), settings, 0);
+        slic3r_api::FanPolicy::apply_layer_time(slic3r_api::FanPolicy::make_base(settings), settings, total),
+        slic3r_api::FanPolicy::first_layer_program(settings, 0));
     REQUIRE(published_layer.tool_groups.size() == 2);
     for (PrintingToolGroup &tool : published_layer.tool_groups) {
         const slic3r_api::PrintingToolGroup view(reinterpret_cast<printing_tool_group_handle *>(&tool));
@@ -3848,6 +3849,53 @@ TEST_CASE("Fan closure works without optional time cooling and retains late fami
     const PrintingLayerGroup &layer = prepared.print.printing_plan()->groups.front().layers.front();
     const slic3r_api::ConstPrintingLayerGroup view(reinterpret_cast<const printing_layer_group_handle *>(&layer));
     CHECK(registered_layer_time_property_key().get(view.properties()) == nullptr);
+}
+
+// Publish one first-layer program on every tool group, as an optional provider does.
+void publish_first_layer_program(PreparedSpeedPrint &prepared, const slic3r_api::FanPolicy::FirstLayerProgram &program)
+{
+    const PluginPropertyKey<slic3r_api::FanPolicy::FirstLayerProgram> key = slic3r_api::FanPolicy::first_layer_program_key(
+        reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
+    for (PrintingGroup &group : prepared.print.mutable_printing_plan().groups)
+        for (PrintingLayerGroup &layer : group.layers)
+            for (PrintingToolGroup &tool : layer.tool_groups) {
+                slic3r_api::PrintingToolGroup view(reinterpret_cast<printing_tool_group_handle *>(&tool));
+                key.get_or_add(view.properties()) = program;
+            }
+}
+
+TEST_CASE("First-layer fan stage uses the published program instead of the tool settings",
+          "[plugins][layer-extrusion-edit][fan-policy]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    // Without a program, disable_fan_first_layers = 1 would stop both paths.
+    const DynamicPrintConfig config = speed_config({
+        {"default_fan_speed", "80"}, {"bridge_fan_speed", "60"}, {"fan_below_layer_time", "0"},
+        {"slowdown_below_layer_time", "0"}, {"disable_fan_first_layers", "1"}, {"full_fan_speed_layer", "0"}});
+    slic3r_api::FanPolicy::FirstLayerProgram program;
+    program.state = slic3r_api::FanPolicy::FirstLayerProgram::Ramp;
+    program.factor = 0.5f;
+    PreparedSpeedPrint prepared;
+    prepare_ordered_plan(prepared, config, {{{ExtrusionRole::Perimeter, 0.2}, {ExtrusionRole::BridgeInfill, 0.2}}});
+    publish_first_layer_program(prepared, program);
+    run_editors(prepared, {DEFAULT_FAN_PLUGIN, FIRST_LAYER_FAN_PLUGIN});
+    const std::map<uint16_t, ObservedLeaf> leaves = observed_by_role(observed_plan_leaves(prepared.print));
+    CHECK(leaves.at(uint16_t(ExtrusionRole::Perimeter)).fan_speed == 40);
+    CHECK(leaves.at(uint16_t(ExtrusionRole::BridgeInfill)).fan_speed == 60); // bridges do not ramp
+    CHECK(first_fan_context(prepared).dynamic_max == 40);
+
+    program.factor = 2.f;
+    PreparedSpeedPrint invalid;
+    prepare_ordered_plan(invalid, config, {{{ExtrusionRole::Perimeter, 0.2}}});
+    publish_first_layer_program(invalid, program);
+    ScopedActivePlugins active({DEFAULT_FAN_PLUGIN, FIRST_LAYER_FAN_PLUGIN});
+    Orchestrator &orch = Orchestrator::instance();
+    const Test::Plugins::ScopedPrintRun scope(orch, invalid.print);
+    orch.reset_plugin_cancel(&invalid.print);
+    CHECK_THROWS_AS(Steps::StepLayerExtrusionEdition::run_step(orch, invalid.print), RuntimeError);
+    CHECK(orch.is_plugin_cancelled(&invalid.print));
+    orch.reset_plugin_cancel(&invalid.print);
+    orch.consume_plugin_messages();
 }
 
 TEST_CASE("Standard fan honors the configured overhang role when the dynamic graph is disabled",
@@ -4307,7 +4355,7 @@ TEST_CASE("Composable fan stages pass their declared linear STL export catalogue
     baseline.set_deserialize_strict({{"layer_height", "0.2"}, {"first_layer_height", "0.2"},
         {"default_fan_speed", "20"}, {"disable_fan_first_layers", "0"}, {"full_fan_speed_layer", "0"},
         {"fan_below_layer_time", "0"}, {"slowdown_below_layer_time", "0"},
-        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}, {"gcode_firmware_plugin", "gcode.firmware.marlin2"}});
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}, {"gcode_flavor", "marlin2"}});
     const std::string ordering_key = Steps::plugin_exclusive_group_option_key(host, STEP_ORDERING, "ordering.extrusion_tree");
     REQUIRE_FALSE(ordering_key.empty());
     baseline.set_deserialize_strict(ordering_key, "ordering.extrusion_tree.advanced");
@@ -4375,7 +4423,7 @@ TEST_CASE("Short-layer slowdown and cooling pass their declared linear STL expor
         {"slowdown_below_layer_time", "5"}, {"min_print_speed", "10"}, {"max_speed_reduction", "90%"},
         {"travel_speed", "100"}, {"default_fan_speed", "20"}, {"max_fan_speed", "100"},
         {"fan_below_layer_time", "60"}, {"disable_fan_first_layers", "0"}, {"full_fan_speed_layer", "0"},
-        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}, {"gcode_firmware_plugin", "gcode.firmware.marlin2"}});
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}, {"gcode_flavor", "marlin2"}});
     const std::string ordering_key = Steps::plugin_exclusive_group_option_key(host, STEP_ORDERING, "ordering.extrusion_tree");
     REQUIRE_FALSE(ordering_key.empty());
     baseline.set_deserialize_strict(ordering_key, "ordering.extrusion_tree.advanced");
@@ -4468,7 +4516,7 @@ TEST_CASE("Default speed declared settings pass a linear STL export matrix",
     Orchestrator &host = Orchestrator::instance();
     DynamicPrintConfig baseline = DynamicPrintConfig::full_print_config();
     baseline.set_deserialize_strict({{"layer_height", "0.2"}, {"first_layer_height", "0.2"},
-        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}, {"gcode_firmware_plugin", "gcode.firmware.marlin2"}});
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}, {"gcode_flavor", "marlin2"}});
     const std::string ordering_key = Steps::plugin_exclusive_group_option_key(host, STEP_ORDERING, "ordering.extrusion_tree");
     REQUIRE_FALSE(ordering_key.empty());
     baseline.set_deserialize_strict(ordering_key, "ordering.extrusion_tree.advanced");
@@ -4535,7 +4583,7 @@ TEST_CASE("First-layer flow declared settings pass a linear STL export matrix",
     DynamicPrintConfig baseline = DynamicPrintConfig::full_print_config();
     baseline.set_deserialize_strict({{"layer_height", "0.2"}, {"first_layer_height", "0.2"},
         {"first_layer_flow_ratio", "125%"}, {"filament_first_layer_flow_ratio", "120%"},
-        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}, {"gcode_firmware_plugin", "gcode.firmware.marlin2"}});
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}, {"gcode_flavor", "marlin2"}});
     const std::string ordering_key = Steps::plugin_exclusive_group_option_key(host, STEP_ORDERING, "ordering.extrusion_tree");
     REQUIRE_FALSE(ordering_key.empty());
     baseline.set_deserialize_strict(ordering_key, "ordering.extrusion_tree.advanced");
@@ -5060,7 +5108,7 @@ TEST_CASE("Fan cooling follows the layer duration after the slowdown",
     const auto expected = [&](double seconds) {
         return slic3r_api::FanPolicy::close_first_layers(
             slic3r_api::FanPolicy::apply_layer_time(slic3r_api::FanPolicy::make_base(settings), settings, seconds),
-            settings, 0);
+            slic3r_api::FanPolicy::first_layer_program(settings, 0));
     };
     const int after_percent = expected(time->duration_seconds).roles[RAW_FAN_ROLE_PERIMETER].percent;
     const int estimated_percent = expected(before).roles[RAW_FAN_ROLE_PERIMETER].percent;

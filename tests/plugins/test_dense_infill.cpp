@@ -494,7 +494,7 @@ TEST_CASE("Dense infill settings pass a linear STL export matrix",
         {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"nozzle_diameter", "0.4"},
         {"infill_extruder", "1"}, {"solid_infill_extruder", "1"}, {"support_material", "0"},
         {"step_gcode_plugin", "gcode.printing_plan_file_writer"},
-        {"gcode_firmware_plugin", "gcode.firmware.marlin2"}, {"gcode_exporter_plugin", "gcode.exporter.simple"},
+        {"gcode_flavor", "marlin2"}, {"gcode_exporter_plugin", "gcode.exporter.simple"},
         {"binary_gcode", "0"}, {"use_relative_e_distances", "0"}
     });
     // Margin affects the anchored algorithm; select it only for those rows.
