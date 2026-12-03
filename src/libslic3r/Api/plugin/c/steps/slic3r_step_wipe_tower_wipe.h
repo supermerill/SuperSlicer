@@ -22,14 +22,15 @@ Publish the typed table via get_interface. Calls for one manager run are
 sequential. No service is called when the
 configured towers are ineligible, or there are no active services.
 
-Tower choice uses the first PrintingExtrusion of an incoming part's tool visit,
-regardless of its insertion index. An empty incoming visit uses the next extrusion
-in tool-visit order inside the same layer group. For an outgoing-only request,
-the extrusion at its anchor index is following; an end anchor searches later
-tool visits in that layer. If no following extrusion exists, use the nearest
-preceding extrusion in that same layer. No search crosses a layer-group boundary.
-An instance tower takes precedence over the global tower; when neither exists,
-the request is silently dropped. A source-less extrusion has no instance tower.
+The incoming part takes priority when both parts are present. For a nonempty
+incoming visit, search only that visit from its first extrusion, regardless of
+the insertion index. For an empty incoming visit or an outgoing-only request,
+search extrusions forward from the anchor, then backward from just before it,
+without leaving the layer group. In either direction, skip any extrusion whose
+catalog entry does not identify a model copy, including plate and synthetic
+entries and missing IDs. Stop at the first qualifying extrusion. If no copy is
+found or that copy has no instance tower, use the global tower or silently drop
+the request if there is none; do not substitute another copy.
 
 Phase arguments (Print is read-only in every phase):
   EDIT:     Only this phase receives a mutable plan.

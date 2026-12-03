@@ -6,11 +6,12 @@
 /*
 Wipe manager tests lend a typed test service to the host. The service reports
 real changes between consecutive concrete tool visits and writes one local
-straight line per band. Constructed plans isolate insertion and ownership;
-an exclusive selector test drives the service through a recording manager and the
-built-in pipeline manager, then checks progress and post-validation;
-another test sends a raw service exception through each manager lifecycle.
-the sliced-print test exercises the export-side ordering and downstream path.
+straight line per enabled part. Constructed plans use model copies and plate
+skirt paths to check tower ownership and insertion among source extrusions.
+An exclusive selector test drives the service through a recording manager and
+the built-in pipeline manager, then checks progress and post-validation.
+Another test sends a raw service exception through each manager lifecycle.
+The sliced-print test exercises the export-side ordering and downstream path.
 Its positive object-step variant checks validation acceptance only, not export.
 copy_gcode_export_objects, checking owned footprints after real tower generation.
 
@@ -27,6 +28,8 @@ Representative direct calls (branches are not a timeline):
         |-- Test::Plugins::run_print_step() [bind the Print for each step]
         |   |-- Steps::StepExtrusionOrdering::run_step()
         |   `-- Steps::StepGenerateWipeTower::run_step()
+        |       |-- TestWipe::collect() [report request anchors]
+        |       `-- TestWipe::generate() [record the selected tower and purge volume]
         `-- check_wipes()
 */
 #include <catch2/catch.hpp>
@@ -81,6 +84,7 @@ struct BandRecord {
     double width;
     uint32_t catalog_id;
     c_vec2d entry;
+    double purge_volume;
 };
 
 class TestWipe final : public slic3r_api::PluginBase {
@@ -268,8 +272,10 @@ bool child_has_command(const ExtrusionEntity &root, uint32_t idx, ExtrusionPrope
 size_t count_commands(const ExtrusionEntity &entity, ExtrusionPropertySpecialCommand::Code code);
 // Count the given special command in every plan root and scope event, in print order.
 size_t count_plan_commands(const Printing::PrintingPlan &plan, ExtrusionPropertySpecialCommand::Code code);
-// Build small real-owner plans with two copies and independently configured tower offsets.
-void build_instance_plan(Print &print, Model &model, bool separate_groups, bool global_tower);
+// Build plans with two model copies and separate tower offsets. In shared-group mode only,
+// with_extra_sources adds the plate at catalog ID zero and a model copy without an instance tower.
+void build_instance_plan(Print &print, Model &model, bool separate_groups, bool global_tower,
+                         bool with_extra_sources = false);
 // Attach a Print-owned source layer with an explicit height to a compact plan group.
 void attach_source_layer(Print &print, slic3r_api::PrintingLayerGroup group, double height);
 
@@ -439,7 +445,8 @@ void TestWipe::generate(const plugin_call_context *call, const c_wipe_tower_requ
                         const c_wipe_tower_band &band, c_vec2d &exit) const
 {
     bands.push_back({request.private_id, band.print_z, band.layer_height,
-                      band.min.y, band.max.y, band.extrusion_width, band.tower_catalog_id, band.entry});
+                      band.min.y, band.max.y, band.extrusion_width, band.tower_catalog_id, band.entry,
+                      request.purge_volume});
     exit = {band.max.x, band.min.y};
     if (empty)
         return;
@@ -664,8 +671,8 @@ size_t count_plan_commands(const Printing::PrintingPlan &plan, const ExtrusionPr
     return count;
 }
 
-// Apply two real model copies then own two compact source layers per owner, either in one group or separate restarting-Z groups; ids link PrintObject instances, configuration/allocation failures propagate.
-void build_instance_plan(Print &print, Model &model, const bool separate_groups, const bool global_tower)
+void build_instance_plan(Print &print, Model &model, const bool separate_groups, const bool global_tower,
+                         const bool with_extra_sources)
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_num_extruders(2);
@@ -675,20 +682,44 @@ void build_instance_plan(Print &print, Model &model, const bool separate_groups,
     Test::init_print({Test::TestMesh::cube_20x20x20}, print, model, config);
     model.objects()[0].name = "Owner";
     model.objects()[0].instances[0]->set_offset(Vec3d(10., 20., 0.));
+    const ModelObject *unequipped = nullptr;
+    if (with_extra_sources) {
+        REQUIRE_FALSE(separate_groups);
+        ModelObject *copy = model.add_object(model.objects()[0]);
+        copy->name = "Without instance tower";
+        copy->instances[0]->set_offset(Vec3d(210., 20., 0.));
+        copy->config.set_deserialize_strict("wipe_tower_per_object", "0");
+        unequipped = copy;
+    }
     model.objects()[0].add_instance()->set_offset(Vec3d(110., 20., 0.));
     model.objects()[0].config.set_deserialize_strict("wipe_tower_per_object", separate_groups ? "0" : "1");
     model.objects()[0].config.set_deserialize_strict("wipe_tower_object_x", "50");
     print.apply(model, config);
     slic3r_api::PrintingPlan plan = Test::GCode::printing_plan_view(print);
     plan.clear();
-    const slic3r_api::Object object(reinterpret_cast<const object_handle *>(&print.object(0)));
+    if (with_extra_sources)
+        REQUIRE(plan.find_or_add_object_instance(slic3r_api::Object(
+            reinterpret_cast<const object_handle *>(&print.mutable_auxiliary_object())), 0) == 0);
+    const PrintObject *owner = print.get_print_object_by_model_object_id(model.objects()[0].id());
+    REQUIRE(owner != nullptr);
+    const slic3r_api::Object object(reinterpret_cast<const object_handle *>(owner));
     const uint32_t ids[] = {plan.find_or_add_object_instance(object, 0), plan.find_or_add_object_instance(object, 1)};
     const uint32_t groups = separate_groups ? 2 : 1;
     for (uint32_t g = 0; g < groups; ++g) {
         slic3r_api::PrintingGroup group = plan.append_group();
+        if (with_extra_sources)
+            group.append_printing_catalog_id(plan, 0);
         for (uint32_t owner = 0; owner < 2; ++owner)
             if (!separate_groups || owner == g)
                 group.append_printing_catalog_id(plan, ids[owner]);
+        if (unequipped != nullptr) {
+            const PrintObject *source = print.get_print_object_by_model_object_id(unequipped->id());
+            REQUIRE(source != nullptr);
+            const uint32_t id = plan.find_or_add_object_instance(
+                slic3r_api::Object(reinterpret_cast<const object_handle *>(source)), 0);
+            REQUIRE(id != UINT32_MAX);
+            group.append_printing_catalog_id(plan, id);
+        }
         for (const double z : {0.2, 0.4}) {
             slic3r_api::PrintingLayerGroup layer = group.append_layer_group(scale_i(z));
             attach_source_layer(print, layer, 0.2);
@@ -1665,51 +1696,196 @@ TEST_CASE("Global and instance towers coexist without cataloguing unused towers"
         CHECK(maintenance_paths(layer).size() == 2);
 }
 
-// Inspect incoming-first and outgoing-end anchors against borrowed owners, requiring only the selected instance/global catalog entry or a silent drop when neither tower exists; source ownership remains unchanged.
+// Check which copy an anchor serves within its layer, and both outcomes when no model copy
+// is present in that layer. Check that the generated band remains at the requested anchor.
 TEST_CASE("Tower choice at end anchors stays in the layer and supports global fallback", "[plugins][wipe-tower]")
 {
     WipeActivation active;
     Print print;
     Model model;
     build_instance_plan(print, model, false, true);
-    bool fallback = false;
-    bool dropped = false;
     bool incoming = false;
     uint32_t tool = 0;
+    uint32_t anchor_index = 1;
+    const char *expected = "Wipe tower Owner #2";
+    slic3r_api::PrintingPlan view = Test::GCode::printing_plan_view(print);
+    const slic3r_api::ConstPrintingPlan source(view);
+    Printing::PrintingLayerGroup &source_layer = print.mutable_printing_plan().groups[0].layers[1];
     SECTION("following visit owns the tower") {}
     SECTION("last end anchor uses previous extrusion") { tool = 1; }
+    SECTION("forward search skips an unowned extrusion before the following owner in the same visit") {
+        slic3r_api::PrintingToolGroup visit = view.group(0).layer_group(1).tool_group(1);
+        const Printing::PrintingExtrusion &owner = source_layer.tool_groups[1].extrusions[0];
+        REQUIRE(printing_tool_group_append_extrusion_clone(view.handle(), visit.mutable_handle(), nullptr,
+            RAW_EXTRUSION_ROLE_PERIMETER, reinterpret_cast<const extrusion_entity_handle *>(owner.root.get()),
+            Printing::PRINTING_OBJECT_INSTANCE_ID_NONE) != nullptr);
+        REQUIRE(visit.move_extrusion(1, 0));
+    }
+    SECTION("backward search skips an unowned extrusion at the end of the anchored visit") {
+        tool = 1;
+        anchor_index = 2;
+        slic3r_api::PrintingToolGroup visit = view.group(0).layer_group(1).tool_group(1);
+        const Printing::PrintingExtrusion &owner = source_layer.tool_groups[1].extrusions[0];
+        REQUIRE(printing_tool_group_append_extrusion_clone(view.handle(), visit.mutable_handle(), nullptr,
+            RAW_EXTRUSION_ROLE_PERIMETER, reinterpret_cast<const extrusion_entity_handle *>(owner.root.get()),
+            Printing::PRINTING_OBJECT_INSTANCE_ID_NONE) != nullptr);
+    }
     SECTION("incoming anchor uses the visit's first owner rather than the anchor's following owner") {
         incoming = true;
-        slic3r_api::PrintingPlan view = Test::GCode::printing_plan_view(print);
+        expected = "Wipe tower Owner #1";
         slic3r_api::PrintingToolGroup visit = view.group(0).layer_group(1).tool_group(0);
         std::unique_ptr<ExtrusionPath> path = Test::GCode::make_firmware_path(
             ArcPolyline(Points{Point::new_scale(110., 20.), Point::new_scale(111., 20.)}), 20.f, 500.f);
         REQUIRE(printing_tool_group_append_extrusion_clone(view.handle(), visit.mutable_handle(), nullptr,
             RAW_EXTRUSION_ROLE_PERIMETER, reinterpret_cast<const extrusion_entity_handle *>(path.get()), 1) != nullptr);
     }
-    SECTION("source-less following extrusion uses global tower") {
-        print.mutable_printing_plan().groups[0].layers[1].tool_groups[1].extrusions[0].printing_catalog_id = UINT32_MAX;
-        fallback = true;
+    SECTION("source-less following extrusion is skipped") {
+        CHECK_FALSE(source.object_instance(UINT32_MAX).is_model_backed());
+        CHECK_FALSE(source.object_instance(source.object_instance_count()).is_model_backed());
+        source_layer.tool_groups[1].extrusions[0].printing_catalog_id = UINT32_MAX;
+        expected = "Wipe tower Owner #1";
     }
-    SECTION("no tower for source-less following extrusion drops request") {
+    SECTION("source-less previous extrusion is skipped even without a global tower") {
+        tool = 1;
         const_cast<PrintObjectConfig &>(print.default_object_config()).wipe_tower.value = false;
-        print.mutable_printing_plan().groups[0].layers[1].tool_groups[1].extrusions[0].printing_catalog_id = UINT32_MAX;
-        dropped = true;
+        source_layer.tool_groups[1].extrusions[0].printing_catalog_id = UINT32_MAX;
+        expected = "Wipe tower Owner #1";
+    }
+    SECTION("a layer with no model copy uses the global tower") {
+        for (Printing::PrintingToolGroup &visit : source_layer.tool_groups)
+            visit.extrusions[0].printing_catalog_id = UINT32_MAX;
+        expected = "Wipe tower";
+    }
+    SECTION("a layer with no model copy or global tower drops the request") {
+        for (Printing::PrintingToolGroup &visit : source_layer.tool_groups)
+            visit.extrusions[0].printing_catalog_id = UINT32_MAX;
+        const_cast<PrintObjectConfig &>(print.default_object_config()).wipe_tower.value = false;
+        expected = nullptr;
     }
     active.first->supplied_requests = true;
     active.first->supplied = incoming ? std::vector<c_wipe_tower_request>{{1, {0, 1, 0, 1}, {}, 1, 0, 8.}} :
-        std::vector<c_wipe_tower_request>{{1, {}, {0, 1, tool, 1}, 0, 1, 8.}};
+        std::vector<c_wipe_tower_request>{{1, {}, {0, 1, tool, anchor_index}, 0, 1, 8.}};
     Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
-    if (dropped) {
+    const Printing::PrintingPlan &plan = *print.printing_plan();
+    const Printing::PrintingLayerGroup &layer = plan.groups[0].layers[1];
+    const Printing::PrintingToolGroup &anchored = layer.tool_groups[tool];
+    if (expected == nullptr) {
         CHECK(active.first->bands.empty());
-        CHECK(print.printing_plan()->object_instances.size() == 2);
-        CHECK(maintenance_paths(print.printing_plan()->groups[0].layers[1]).empty());
+        CHECK(plan.object_instances.size() == 2);
+        CHECK(maintenance_paths(layer).empty());
+        CHECK(wipe_bands(anchored).empty());
     } else {
         REQUIRE(active.first->bands.size() == 1);
-        REQUIRE(print.printing_plan()->object_instances.size() == 3);
-        const uint32_t id = active.first->bands[0].catalog_id;
-        CHECK(print.printing_plan()->object_instances[id].name == (fallback ? "Wipe tower" :
-            incoming ? "Wipe tower Owner #1" : "Wipe tower Owner #2"));
+        REQUIRE(plan.object_instances.size() == 3);
+        const BandRecord &band = active.first->bands.front();
+        REQUIRE(band.catalog_id < plan.object_instances.size());
+        CHECK(plan.object_instances[band.catalog_id].name == expected);
+        CHECK(band.purge_volume == Approx(8.));
+        const std::vector<const Printing::PrintingExtrusion *> wipes = wipe_bands(anchored);
+        REQUIRE(wipes.size() == 1);
+        CHECK(wipes.front()->printing_catalog_id == band.catalog_id);
+        REQUIRE(anchored.extrusions.size() >= 2);
+        CHECK(wipes.front() == &anchored.extrusions[anchored.extrusions.size() - (incoming ? 2 : 1)]);
+    }
+}
+
+// Check incoming ownership with a plate skirt, an empty visit, and a model copy that has
+// no instance tower. The generated parts must use one tower without moving their insertion anchors.
+TEST_CASE("Incoming tower choice follows the first model copy served", "[plugins][wipe-tower][tower-choice]")
+{
+    const bool global = GENERATE(false, true);
+    WipeActivation active;
+    Print print;
+    Model model;
+    // Both configured instance towers belong to copies of Owner; the third copy is from
+    // a separate model object so it can have a different tower setting.
+    build_instance_plan(print, model, false, global, true);
+    slic3r_api::PrintingPlan view = Test::GCode::printing_plan_view(print);
+    REQUIRE(view.object_instance_count() == 4);
+    CHECK_FALSE(view.object_instance(0).is_model_backed());
+    REQUIRE(view.object_instance(3).is_model_backed());
+    slic3r_api::PrintingLayerGroup source = view.group(0).layer_group(1);
+    const uint32_t a = source.tool_group(0).extrusion(0).printing_catalog_id();
+    const uint32_t b = source.tool_group(1).extrusion(0).printing_catalog_id();
+    const uint32_t plate = 0;
+    const std::unique_ptr<ExtrusionPath> skirt = Test::GCode::make_firmware_path(
+        ArcPolyline(Points{Point::new_scale(90., 10.), Point::new_scale(120., 10.)}), 20.f, 500.f,
+        -1.f, -1.f, -1.f, ExtrusionRole::Skirt);
+    slic3r_api::PrintingToolGroup visit = source.tool_group(1);
+    REQUIRE(printing_tool_group_append_extrusion_clone(view.handle(), visit.mutable_handle(), nullptr,
+        RAW_EXTRUSION_ROLE_SKIRT, reinterpret_cast<const extrusion_entity_handle *>(skirt.get()), plate) != nullptr);
+    REQUIRE(visit.move_extrusion(1, 0));
+    const char *expected = "Wipe tower Owner #2";
+    std::vector<uint32_t> source_ids{plate, b};
+    c_wipe_tower_request request{1, {0, 1, 1, 0}, {}, 1, 0, 12.5};
+    SECTION("a skirt before a model copy selects that copy's tower") {}
+    SECTION("a plate-only incoming visit does not borrow either neighboring owner") {
+        // Split the skirt and its following copy into separate visits, still bracketed by A and B.
+        slic3r_api::PrintingToolGroup isolated = source.append_tool_group(0);
+        REQUIRE(source.tool_group(1).transfer_extrusion_to(0, isolated));
+        REQUIRE(source.move_tool_group(2, 1));
+        source_ids = {plate};
+        expected = global ? "Wipe tower" : nullptr;
+    }
+    SECTION("an empty incoming visit searches the next visit past its skirt") {
+        source.append_tool_group(0);
+        REQUIRE(source.move_tool_group(2, 1));
+        source_ids.clear();
+    }
+    SECTION("a two-part request follows the incoming copy, not the outgoing copy") {
+        request.has_outgoing = 1;
+        request.outgoing = {0, 1, 0, 0};
+    }
+    SECTION("the first model copy has no instance tower, but the following copy does") {
+        const std::unique_ptr<ExtrusionPath> path = Test::GCode::make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(210., 20.), Point::new_scale(211., 20.)}), 20.f, 500.f);
+        REQUIRE(printing_tool_group_append_extrusion_clone(view.handle(), visit.mutable_handle(), nullptr,
+            RAW_EXTRUSION_ROLE_PERIMETER, reinterpret_cast<const extrusion_entity_handle *>(path.get()), 3) != nullptr);
+        REQUIRE(visit.move_extrusion(2, 1));
+        source_ids = {plate, 3, b};
+        expected = global ? "Wipe tower" : nullptr;
+    }
+    active.first->supplied_requests = true;
+    active.first->supplied = {request};
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
+
+    const Printing::PrintingPlan &plan = *print.printing_plan();
+    const Printing::PrintingLayerGroup &layer = plan.groups[0].layers[1];
+    const Printing::PrintingToolGroup &incoming = layer.tool_groups[1];
+    const std::vector<const Printing::PrintingExtrusion *> deposits = wipe_bands(incoming);
+    REQUIRE(incoming.extrusions.size() >= source_ids.size());
+    for (size_t i = 0; i < source_ids.size(); ++i)
+        CHECK(incoming.extrusions[incoming.extrusions.size() - source_ids.size() + i].printing_catalog_id == source_ids[i]);
+    if (expected == nullptr) {
+        CHECK(active.first->bands.empty());
+        CHECK(plan.object_instances.size() == 4);
+        CHECK(maintenance_paths(layer).empty());
+        CHECK(deposits.empty());
+        CHECK(incoming.extrusions.size() == source_ids.size());
+        return;
+    }
+
+    REQUIRE(active.first->bands.size() == 1);
+    REQUIRE(plan.object_instances.size() == 5);
+    const BandRecord &band = active.first->bands.front();
+    REQUIRE(band.catalog_id < plan.object_instances.size());
+    CHECK(plan.object_instances[band.catalog_id].name == expected);
+    CHECK(band.purge_volume == Approx(12.5));
+    REQUIRE(deposits.size() == 1);
+    CHECK(deposits.front()->printing_catalog_id == band.catalog_id);
+    REQUIRE(incoming.extrusions.size() > source_ids.size());
+    CHECK(deposits.front() == &incoming.extrusions[incoming.extrusions.size() - source_ids.size() - 1]);
+    const Printing::PrintingToolGroup &previous = layer.tool_groups[0];
+    const std::vector<const Printing::PrintingExtrusion *> outgoing = wipe_bands(previous);
+    REQUIRE_FALSE(previous.extrusions.empty());
+    CHECK(previous.extrusions.back().printing_catalog_id == a);
+    if (request.has_outgoing) {
+        REQUIRE(outgoing.size() == 1);
+        CHECK(outgoing.front()->printing_catalog_id == band.catalog_id);
+        REQUIRE(previous.extrusions.size() >= 2);
+        CHECK(outgoing.front() == &previous.extrusions[previous.extrusions.size() - 2]);
+    } else {
+        CHECK(outgoing.empty());
     }
 }
 
