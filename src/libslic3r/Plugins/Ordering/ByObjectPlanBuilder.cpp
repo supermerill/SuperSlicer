@@ -62,9 +62,8 @@ XY orders compare transformed hull edges on the plate, keeping source order on t
             build_plan_by_object() -> order instances and visit event bands
                 register_plate_if_printing() -> reserve the first source ID before visiting any band
                 append_shared_band() -> clone prefix and tail intersections by Z
-                    append_by_layer_object_layers() -> merge selected instance layers
-                    append_print_auxiliary_layers_to_group() -> merge global layers
-                append_print_auxiliary_group() -> retain the band's global auxiliaries
+                    append_source_group() -> merge selected copy and plate layers
+                append_source_group() -> retain the band's plate layers before the stacks
                 append_island_groups() -> emit plate-wide stacks with instance filters
                     IslandStacks::separate_islands() -> group and follow source islands
 */
@@ -97,12 +96,12 @@ GCodeGeneration::CustomGCodePerPrintZPlugin::CustomGCodeTable read_barrier_event
 void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall call);
 
 // Clone selected object and global auxiliary layers in one half-open Z band.
-// Scan before appending so an empty band adds no group. Supplied instances retain
-// the configured copy order for shared prefixes; tails use model order. Printable
+// Empty bands add no group. Sources retain configured copy order for shared
+// prefixes and model order for tails; the plate follows copies in both. Printable
 // plate layers use the ID registered before the band walk. Sources remain borrowed;
 // cancellation, invalid owners and allocation failures propagate.
-void append_shared_band(const Print &print, PrintingPlan &plan, uint32_t plate_id, coord_t lo, coord_t hi,
-    PluginCall call, const std::vector<SourceInstance> *instances = nullptr);
+void append_shared_band(PrintingPlan &plan, const std::vector<SourceInstance> &sources,
+    uint32_t plate_id, coord_t lo, coord_t hi, PluginCall call, bool copy_first);
 
 // Build plate-wide stacks from selected layers in a half-open Z band,
 // including each copy's owned auxiliaries, then clone their selected islands into
@@ -141,8 +140,9 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall cal
     plan.clear();
     const uint32_t plate_id = register_plate_if_printing(print, plan, call);
     call.throw_if_cancelled();
-    const std::vector<SourceInstance> instances =
-        ordered_source_instances_for_object_plan(print, call);
+    std::vector<SourceInstance> tail_sources = source_instances(print, call, false);
+    std::vector<SourceInstance> instances = tail_sources;
+    order_source_instances_for_object_plan(print, instances, call);
 
     const double object_step = print.config().float_or_default("complete_objects_step", 0.);
     const double clearance_height = print.config().float_or_default("extruder_clearance_height", 0.);
@@ -156,6 +156,14 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall cal
                 first_group_z = std::max(first_group_z, source.object.layer(0).print_z());
     const double max_z = print.config().float_or_default("complete_objects_step_max_z", 0.);
     const coord_t object_step_max_z = max_z > 0. ? scale_to_layer_coord(max_z) : 0;
+    const std::vector<SourceInstance> plate{plate_source(print)};
+    std::vector<SourceInstance> prefix_sources;
+    if (first_layer_group) {
+        prefix_sources = instances;
+        prefix_sources.push_back(plate.front());
+    }
+    if (object_step_max_z > 0)
+        tail_sources.push_back(plate.front());
     const coord_t minimum = std::numeric_limits<coord_t>::lowest();
     const coord_t maximum = std::numeric_limits<coord_t>::max();
     const coord_t prefix_end = first_layer_group ? first_group_z + 1 : minimum;
@@ -178,75 +186,27 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall cal
                 clearance_tool = extruder_index_t(row.extruder - 1);
         }
         if (first_layer_group)
-            append_shared_band(print, plan, plate_id, lo, std::min(hi, prefix_end), call, &instances);
+            append_shared_band(plan, prefix_sources, plate_id, lo, std::min(hi, prefix_end), call, true);
         const coord_t stack_lo = std::max(lo, prefix_end), stack_hi = std::min(hi, stack_end);
         if (stack_lo < stack_hi) {
             LayerExtrusionFilter filter;
             filter.print_z_interval = std::make_pair(stack_lo, stack_hi);
-            append_print_auxiliary_group(print, plan, plate_id, call, filter);
+            append_source_group(plan, plate, plate_id, call, filter);
             append_island_groups(print, plan, instances, height_step_range, stack_lo, stack_hi, clearance_tool, call);
         }
         if (object_step_max_z > 0)
-            append_shared_band(print, plan, plate_id, std::max({lo, prefix_end, object_step_max_z}), hi, call);
+            append_shared_band(plan, tail_sources, plate_id, std::max({lo, prefix_end, object_step_max_z}), hi, call, false);
     }
 }
 
-void append_shared_band(const Print &print, PrintingPlan &plan, uint32_t plate_id, coord_t lo, coord_t hi,
-    PluginCall call, const std::vector<SourceInstance> *instances)
+void append_shared_band(PrintingPlan &plan, const std::vector<SourceInstance> &sources,
+    uint32_t plate_id, coord_t lo, coord_t hi, PluginCall call, bool copy_first)
 {
     if (lo >= hi)
         return;
-    bool has_layers = false;
-    for (uint32_t idx = 0; idx <= print.object_count(); ++idx) {
-        const Object object = idx == print.object_count() ? print.auxiliary_object() : print.object(idx);
-        for (uint32_t kind = 0; kind < 2; ++kind) {
-            const uint32_t count = kind == 0 ? object.layer_count() : object.auxiliary_layer_count();
-            for (uint32_t layer_idx = 0; layer_idx < count; ++layer_idx) {
-                const Layer layer = kind == 0 ? object.layer(layer_idx) : object.auxiliary_layer(layer_idx);
-                has_layers |= layer.print_z() >= lo && layer.print_z() < hi;
-            }
-        }
-    }
-    if (!has_layers)
-        return;
-    PrintingGroup group = plan.append_group();
-    if (!group.valid())
-        return;
-    std::map<coord_t, uint32_t> indices;
     LayerExtrusionFilter filter;
     filter.print_z_interval = std::make_pair(lo, hi);
-    if (instances) {
-        for (const SourceInstance &source : *instances) {
-            call.throw_if_cancelled();
-            uint32_t catalog_id = UINT32_MAX;
-            bool added_instance = false;
-            for (uint32_t kind = 0; kind < 2; ++kind) {
-                const uint32_t count = kind == 0 ? source.object.layer_count() : source.object.auxiliary_layer_count();
-                for (uint32_t idx = 0; idx < count; ++idx) {
-                    const Layer layer = kind == 0 ? source.object.layer(idx) : source.object.auxiliary_layer(idx);
-                    if (layer.print_z() < lo || layer.print_z() >= hi)
-                        continue;
-                    const std::optional<uint32_t> owner = kind == 0 ? std::nullopt : layer_instance_owner(layer);
-                    if (owner && *owner >= source.object.instance_count())
-                        throw std::out_of_range("Auxiliary layer owner instance index is outside the Object.");
-                    if (owner && *owner != source.object_instance_idx)
-                        continue;
-                    if (!added_instance) {
-                        catalog_id = plan.find_or_add_object_instance(source.object, source.object_instance_idx);
-                        group.append_printing_catalog_id(plan, catalog_id);
-                        added_instance = true;
-                    }
-                    PrintingLayerGroup layer_group = layer_group_for_print_z(group, indices, layer.print_z(), call);
-                    append_layer_once(layer_group, layer, call);
-                    append_layer_instance_extrusions(plan, layer_group, layer, source.shift, catalog_id, call);
-                }
-            }
-        }
-    } else {
-        append_by_layer_object_layers(print, plan, group, indices, call, filter, false);
-    }
-    append_print_auxiliary_layers_to_group(print, plan, plate_id, group, indices, call, filter);
-    sort_layer_groups_by_print_z(group, call);
+    append_source_group(plan, sources, plate_id, call, filter, copy_first);
 }
 
 GCodeGeneration::CustomGCodePerPrintZPlugin::CustomGCodeTable read_barrier_events(const Print &print)

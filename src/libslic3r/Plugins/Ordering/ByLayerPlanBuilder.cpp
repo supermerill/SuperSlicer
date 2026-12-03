@@ -37,11 +37,8 @@ Representative direct calls (branches are not a timeline):
 
     pipeline_run() -> build_plan_by_layer()
         |-- register_plate_if_printing() -> reserve the first source ID for printable plate work
-        |-- append_by_layer_object_layers() -> clone object layers at instance placements
-        |       `-- append_layer_instance_extrusions()
-        |               `-- layer_instance_projections() -> validate owners and choose shifts
-        |-- append_print_auxiliary_layers_to_group()
-        `-- sort_layer_groups_by_print_z()
+        |-- source_instances() -> collect copies in model order, then the plate
+        `-- append_source_group() -> clone selected placements and sort the Z buckets
 
 */
 
@@ -78,17 +75,8 @@ void build_plan_by_layer(
     /* Cancellation before clear prevents discarding a previously valid plan. */
     plan.clear();
     call.throw_if_cancelled();
-    PrintingGroup group = plan.append_group();
-    if (!group.valid())
-        return;
-
-    std::map<coord_t, uint32_t> layer_index_by_print_z;
     const uint32_t plate_id = register_plate_if_printing(print, plan, call);
-    append_by_layer_object_layers(print, plan, group, layer_index_by_print_z, call);
-
-    append_print_auxiliary_layers_to_group(
-        print, plan, plate_id, group, layer_index_by_print_z, call);
-    sort_layer_groups_by_print_z(group, call);
+    append_source_group(plan, source_instances(print, call), plate_id, call);
 }
 
 class ByLayerPlanBuilder : public PluginPipeline<run_ctx_extrusion_ordering, EmptySession>

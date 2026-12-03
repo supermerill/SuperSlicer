@@ -18,8 +18,8 @@
 /*
 Shared construction helpers for ordering plugins turn borrowed Print views into
 plan-owned extrusion clones. SourceInstance caches placements for object copies;
-source_instances preserves source order and ordered_source_instances_for_object_plan
-applies complete_objects_sort. Group helpers merge source layers by scaled print Z
+source_instances preserves source order and order_source_instances_for_object_plan
+sorts model copies using complete_objects_sort. Group helpers merge source layers by scaled print Z
 and extruder, while append helpers copy role buckets and translate their geometry.
 Source views must remain alive throughout construction. Mutating groups can
 invalidate child views, so retain indices and fetch fresh views after appends.
@@ -34,8 +34,8 @@ Typical use after obtaining a plan, group, source layer and instance placement:
     sort_layer_groups_by_print_z(group, call);
 The optional LayerExtrusionFilter restricts only the extrusion traversal; callers
 still choose which layer groups and source-layer context entries to create.
-The by-layer object and global auxiliary helpers also select layer context by the
-filter's Z interval, allowing a shared final group above an object-step limit.
+The source group helper selects layer context by the same Z interval, allowing
+a shared final group above an object-step limit.
 */
 
 namespace slic3r_api { namespace Ordering { namespace PlanBuilderCommon {
@@ -45,8 +45,9 @@ struct SourceInstance
     // Borrowed object view. The plan stores the corresponding opaque object
     // handle only as source context; append helpers clone the extrusion geometry.
     Object object;
-    // Stable tie-breaks used by the plugin-side complete-object ordering.
-    uint32_t object_idx = 0;
+    // Index in Print::objects(), absent for the print-wide auxiliary object.
+    std::optional<uint32_t> object_idx;
+    // Index local to the source object.
     uint32_t object_instance_idx = 0;
     // Platter-space translation applied to every cloned extrusion root.
     c_point shift = {};
@@ -64,27 +65,37 @@ struct LayerExtrusionFilter
     const std::vector<uint32_t> *island_indices = nullptr;
 };
 
-// Append object and local auxiliary layers selected by Z to a shared by-layer group.
-// Optionally omit layer zero and its auxiliaries already emitted by the first pass.
-void append_by_layer_object_layers(const Print &print, PrintingPlan &plan, PrintingGroup &group,
-    std::map<coord_t, uint32_t> &indices, PluginCall call,
-    const LayerExtrusionFilter &filter = {}, bool omit_first_layers = false);
+// Append one group, filtering both layer context and geometry by the half-open Z
+// interval. Skip empty selections unless no interval was supplied.
+// Pass every copy of each included object and, if included, the plate once after
+// the copies to preserve order at equal Z. Never read an owner on plate layers.
+// In layer order, list every copy and honor owners on all model layers. In copy
+// order (the shared prefix), list only copies with a selected layer and honor
+// owners only on local auxiliary layers.
+void append_source_group(PrintingPlan &plan, const std::vector<SourceInstance> &sources,
+    uint32_t plate_id, PluginCall call, const LayerExtrusionFilter &filter = {},
+    bool copy_first = false);
 
-/* Return all object instances in model/source order with their shift cached. */
+/* Return all copies in model/source order with their shift cached, then the plate if requested. */
 std::vector<SourceInstance> source_instances(
     const Print &print,
-    PluginCall call);
+    PluginCall call,
+    bool include_plate = true);
+
+// Return the plate placement, with no index in Print::objects().
+SourceInstance plate_source(const Print &print);
 
 /*
-Return the object-instance order for a complete-object plan.
+Reorder model copies for a complete-object plan. Do not pass the plate.
 
 This intentionally stays plugin-side. Exact host model order is not exposed as a
 callback; the plugin uses source order, object height, increasing or decreasing
 placed hull edges on X/Y, or a greedy nearest-neighbor walk over instance shifts
 depending on complete_objects_sort. Hull bounds are computed once per object.
 */
-std::vector<SourceInstance> ordered_source_instances_for_object_plan(
+void order_source_instances_for_object_plan(
     const Print &print,
+    std::vector<SourceInstance> &copies,
     PluginCall call);
 
 /*
@@ -152,35 +163,8 @@ bool append_layer_instance_extrusions(PrintingPlan &plan,
 // Register print.auxiliary_object(), the plate's sole instance at index 0 and
 // shift zero, if it has printable work. Return its ID or NONE if there is no
 // work. Call before any other registration to obtain ID 0, then pass the
-// result as plate_id to the helpers below.
+// result as plate_id to append_source_group().
 uint32_t register_plate_if_printing(const Print &print, PrintingPlan &plan, PluginCall call);
-
-/*
-Append print-wide auxiliary layers and list the plate ID once if any root is cloned.
-The plate has one logical instance at shift zero. Its layers are already in
-plate coordinates, so do not duplicate them for model copies.
-The optional filter selects source layers by its half-open Z interval.
-*/
-void append_print_auxiliary_layers_to_group(const Print &print,
-                                            PrintingPlan &plan,
-                                            uint32_t plate_id,
-                                            PrintingGroup &group,
-                                            std::map<coord_t, uint32_t> &layer_index_by_print_z,
-                                             PluginCall call,
-                                             const LayerExtrusionFilter &filter = {});
-
-/*
-Create the leading group used by complete-object plans for global helper
-layers. Return true if a group was created, even if it holds only layer context
-and no cloned roots.
-The optional filter selects source layers by its half-open Z interval.
-*/
-bool append_print_auxiliary_group(
-    const Print &print,
-    PrintingPlan &plan,
-    uint32_t plate_id,
-    PluginCall call,
-    const LayerExtrusionFilter &filter = {});
 
 /*
 Translate stored geometry in the owned canonical clone through the core bridge

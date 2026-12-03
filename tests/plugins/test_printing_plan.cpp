@@ -2884,8 +2884,8 @@ struct IslandStackTestLayer : Layer
     }
 };
 
-// Publish zero, one, or two skirt layers at the same Z above the first object
-// band and compare their contributions before and after rebuilding the plan.
+// Compare the source regions and placements of shared and owned local layers
+// and plate layers across a shared prefix, a stack band and a shared tail.
 TEST_CASE("Plan builders register the plate before copies only for printable plate work",
           "[plugins][printing-plan][plate-catalog][plan-builder-common]")
 {
@@ -2895,17 +2895,21 @@ TEST_CASE("Plan builders register the plate before copies only for printable pla
     const std::string builder = by_object ? "ordering.plan_builder.by_object" : "ordering.plan_builder.by_layer";
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({{"print_plan_builder", builder}, {"complete_islands", "0"},
-        {"complete_objects_one_first_layer", "1"}, {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"complete_objects_one_first_layer", "1"}, {"complete_objects_sort", "highx"},
+        {"complete_objects_step_max_z", "0.8"}, {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
         {"skirts", "0"}, {"brim_width", "0"}, {"wipe_tower", "0"}});
     Model model;
     Print print;
-    Test::init_print({make_cube(3., 3., 0.8)}, print, model, config);
+    Test::init_print({make_cube(3., 3., 1.)}, print, model, config);
+    model.objects().front().instances.front()->set_offset(Vec3d(30., 30., 0.));
+    model.objects().front().add_instance(*model.objects().front().instances.front())->set_offset(Vec3d(100., 30., 0.));
+    print.apply(model, config);
     print.set_status_silent();
     print.process();
     if (by_object) {
         CustomGCode::Info events;
         events.mode = CustomGCode::SingleExtruder;
-        events.gcodes.push_back({scale_to_layer_coord(0.5), CustomGCode::PausePrint, 1, "", ""});
+        events.gcodes.push_back({scale_to_layer_coord(0.6), CustomGCode::PausePrint, 1, "", ""});
         DynamicConfig record = CustomGCode::make_print_record(events);
         print.records().get_or_add(CustomGCode::PrintRecordChannel).swap(record);
     }
@@ -2924,22 +2928,52 @@ TEST_CASE("Plan builders register the plate before copies only for printable pla
         print.pipeline_progress().reset();
     };
     run_builder();
-    REQUIRE(plan.object_instances.size() == 1);
+    REQUIRE(plan.object_instances.size() == 2);
     CHECK(plan.object_instances.front().object == &print.object(0));
 
     PrintObject &plate = print.mutable_auxiliary_object();
+    PrintObject &object = print.object(0);
     const ExPolygons slices{rectangle_expolygon(20., 20., 40., 40.)};
-    std::set<const LayerRegionIsland *> expected_roots;
-    for (int i = 0; i < std::max(1, contributions); ++i) {
-        std::unique_ptr<IslandStackTestLayer> layer(new IslandStackTestLayer(0.6, slices, &plate, 0.2));
+    std::map<const LayerRegionIsland *, std::pair<const Layer *, Point>> expected_roots;
+    const Layer *stack_plate_layer = nullptr;
+    for (int i = 0; i <= std::max(1, contributions); ++i) {
+        const bool stack = i == 0;
+        std::unique_ptr<IslandStackTestLayer> layer(new IslandStackTestLayer(stack ? 0.4 : 0.8, slices, &plate, 0.2));
+        if (stack)
+            stack_plate_layer = layer.get();
+        slic3r_api::Layer(reinterpret_cast<const layer_handle *>(layer.get())).mutable_properties()
+            .get_or_add(slic3r_api::LayerInstanceProperty::key).object_instance_idx = 99;
         LayerRegionIsland &region = layer->island(0).add_region_island({}, 0);
         if (contributions != 0) {
-            ExtrusionEntityUPtr root = test_path({Point::new_scale(20., 20. + i), Point::new_scale(40., 20. + i)});
+            const Point start = Point::new_scale(20., 20. + i);
+            ExtrusionEntityUPtr root = test_path({start, Point::new_scale(40., 20. + i)});
             root->get_or_add_property<ExtrusionAttributes>().set_role(ExtrusionRole::Skirt);
             region.mutable_extrusion(ExtrusionRole::Perimeter).append(std::move(root));
-            expected_roots.insert(&region);
+            expected_roots.emplace(&region, std::make_pair(layer.get(), start));
         }
         plate.mutable_auxiliary_layers().push_back(std::move(layer));
+    }
+    struct LocalPath {
+        const LayerRegionIsland *region;
+        const Layer *layer;
+        Point start;
+        bool owned;
+    };
+    std::vector<LocalPath> local_paths;
+    for (double z : {0.2, 0.8}) {
+        for (bool owned : {false, true}) {
+            std::unique_ptr<IslandStackTestLayer> layer(new IslandStackTestLayer(z, slices, &object, 0.2));
+            if (owned)
+                slic3r_api::Layer(reinterpret_cast<const layer_handle *>(layer.get())).mutable_properties()
+                    .get_or_add(slic3r_api::LayerInstanceProperty::key).object_instance_idx = 1;
+            LayerRegionIsland &region = layer->island(0).add_region_island({}, 0);
+            const Point start = Point::new_scale(20., owned ? 23. : 22.);
+            ExtrusionEntityUPtr root = test_path({start, Point::new_scale(40., owned ? 23. : 22.)});
+            root->get_or_add_property<ExtrusionAttributes>().set_role(ExtrusionRole::Skirt);
+            region.mutable_extrusion(ExtrusionRole::Perimeter).append(std::move(root));
+            local_paths.push_back({&region, layer.get(), start, owned});
+            object.mutable_auxiliary_layers().push_back(std::move(layer));
+        }
     }
 
     for (int rebuild = 0; rebuild < 2; ++rebuild) {
@@ -2947,41 +2981,97 @@ TEST_CASE("Plan builders register the plate before copies only for printable pla
         run_builder();
         const uint32_t plate_id = Test::Plugins::catalog_id_for_source(plan, &plate, 0);
         CHECK(plate_id == (contributions == 0 ? PRINTING_OBJECT_INSTANCE_ID_NONE : 0));
-        REQUIRE(plan.object_instances.size() == (contributions == 0 ? 1 : 2));
+        REQUIRE(plan.object_instances.size() == (contributions == 0 ? 2 : 3));
         const uint32_t copy_id = Test::Plugins::catalog_id_for_source(plan, &print.object(0), 0);
-        REQUIRE(copy_id == (contributions == 0 ? 0 : 1));
+        const uint32_t other_id = Test::Plugins::catalog_id_for_source(plan, &print.object(0), 1);
+        REQUIRE(copy_id != PRINTING_OBJECT_INSTANCE_ID_NONE);
+        REQUIRE(other_id != PRINTING_OBJECT_INSTANCE_ID_NONE);
+        REQUIRE(copy_id != other_id);
         if (by_object) {
             REQUIRE_FALSE(plan.groups.empty());
-            REQUIRE(plan.groups.front().printing_catalog_ids == (std::vector<uint32_t>{copy_id}));
+            CHECK(plan.groups.front().printing_catalog_ids == (std::vector<uint32_t>{other_id, copy_id}));
         }
+        std::vector<std::vector<uint32_t>> local_ids(local_paths.size());
         std::set<const LayerRegionIsland *> roots;
         size_t contexts = 0;
-        bool copy_in_lower_band = false;
+        const PrintingGroup *stack_plate_group = nullptr;
+        const PrintingGroup *before_pause = nullptr;
+        const PrintingGroup *after_pause = nullptr;
         for (const PrintingGroup &group : plan.groups) {
             size_t plate_roots = 0;
             for (const PrintingLayerGroup &layer : group.layers) {
-                for (const Layer &source : plate.auxiliary_layers())
-                    contexts += std::count(layer.layers.begin(), layer.layers.end(), &source);
-                for (const PrintingToolGroup &tool : layer.tool_groups)
+                for (const Layer &source : plate.auxiliary_layers()) {
+                    if (std::find(layer.layers.begin(), layer.layers.end(), &source) == layer.layers.end())
+                        continue;
+                    CHECK(std::count(layer.layers.begin(), layer.layers.end(), &source) == 1);
+                    CHECK(layer.print_z == source.scaled_print_z());
+                    ++contexts;
+                    if (by_object) {
+                        if (&source == stack_plate_layer) {
+                            CHECK(stack_plate_group == nullptr);
+                            stack_plate_group = &group;
+                            CHECK(group.printing_catalog_ids ==
+                                (contributions == 0 ? std::vector<uint32_t>{} : std::vector<uint32_t>{plate_id}));
+                        } else {
+                            CHECK(&group == &plan.groups.back());
+                            CHECK(std::count(group.printing_catalog_ids.begin(), group.printing_catalog_ids.end(), copy_id) == 1);
+                            CHECK(std::count(group.printing_catalog_ids.begin(), group.printing_catalog_ids.end(), other_id) == 1);
+                        }
+                    }
+                }
+                for (const PrintingToolGroup &tool : layer.tool_groups) {
+                    bool seen_plate = false;
                     for (const PrintingExtrusion &root : tool.extrusions)
                         if (expected_roots.count(root.region_island)) {
+                            const auto &[source, start] = expected_roots.at(root.region_island);
                             if (by_object)
-                                CHECK(copy_in_lower_band);
+                                CHECK(&group == (source == stack_plate_layer ? stack_plate_group : &plan.groups.back()));
                             CHECK(root.printing_catalog_id == plate_id);
-                            CHECK(layer.print_z == scale_to_layer_coord(0.6));
+                            CHECK(layer.print_z == source->scaled_print_z());
+                            CHECK(std::count(layer.layers.begin(), layer.layers.end(), source) == 1);
                             CHECK(roots.insert(root.region_island).second);
+                            CHECK(root.root->first_point() == start);
+                            seen_plate = true;
                             ++plate_roots;
                         } else {
-                            CHECK(root.printing_catalog_id == copy_id);
+                            CHECK_FALSE(seen_plate);
+                            REQUIRE((root.printing_catalog_id == copy_id || root.printing_catalog_id == other_id));
+                            const size_t copy = root.printing_catalog_id == copy_id ? 0 : 1;
+                            for (size_t i = 0; i < local_paths.size(); ++i) {
+                                const LocalPath &path = local_paths[i];
+                                if (path.region != root.region_island)
+                                    continue;
+                                CHECK(layer.print_z == path.layer->scaled_print_z());
+                                CHECK(std::count(layer.layers.begin(), layer.layers.end(), path.layer) == 1);
+                                CHECK(root.root->first_point() == path.start + object.instances()[copy].shift);
+                                if (by_object)
+                                    CHECK(&group == (i < 2 ? &plan.groups.front() : &plan.groups.back()));
+                                local_ids[i].push_back(root.printing_catalog_id);
+                            }
                             if (layer.print_z == scale_to_layer_coord(0.4))
-                                copy_in_lower_band = true;
+                                before_pause = &group;
+                            if (layer.print_z == scale_to_layer_coord(0.6) && after_pause == nullptr)
+                                after_pause = &group;
                         }
+                }
             }
             CHECK(std::count(group.printing_catalog_ids.begin(), group.printing_catalog_ids.end(), plate_id) ==
                 (plate_roots == 0 ? 0 : 1));
         }
-        CHECK(roots == expected_roots);
-        CHECK(contexts == size_t(std::max(1, contributions)));
+        CHECK(roots.size() == expected_roots.size());
+        CHECK(contexts == size_t(1 + std::max(1, contributions)));
+        if (by_object) {
+            REQUIRE(stack_plate_group != nullptr);
+            REQUIRE(before_pause != nullptr);
+            REQUIRE(after_pause != nullptr);
+            CHECK(stack_plate_group < before_pause);
+            CHECK(before_pause < after_pause);
+        }
+        for (size_t i = 0; i < local_paths.size(); ++i) {
+            const std::vector<uint32_t> expected = local_paths[i].owned ? std::vector<uint32_t>{other_id} :
+                (by_object && i < 2 ? std::vector<uint32_t>{other_id, copy_id} : std::vector<uint32_t>{copy_id, other_id});
+            CHECK(local_ids[i] == expected);
+        }
     }
 }
 

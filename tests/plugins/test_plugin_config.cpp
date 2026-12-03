@@ -2796,6 +2796,10 @@ void check_sequence_builder(Slic3r::Print &print, bool object_mode)
     print.pipeline_progress().reset();
 
     const PrintObject *global = print.auxiliary_object();
+    for (const Printing::PrintingObjectInstance &instance : ordinary.object_instances) {
+        REQUIRE(instance.object != nullptr);
+        CHECK(instance.object->model_object() != nullptr);
+    }
     const size_t leading = object_mode && global != nullptr && std::any_of(global->auxiliary_layers().begin(), global->auxiliary_layers().end(),
         [](const Layer &) { return true; }) ? 1 : 0;
     const ExtrusionRole roles[] = {LayerRegionIsland::SUPPORT, LayerRegionIsland::SUPPORT_INTERFACE,
