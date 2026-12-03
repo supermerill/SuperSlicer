@@ -54,6 +54,7 @@
 #include "libslic3r/ExtrusionEntityCanonical.hpp"
 #include "libslic3r/Steps/StepExtrusionEdition.hpp"
 #include "libslic3r/Steps/StepExtrusionOrdering.hpp"
+#include "libslic3r/Steps/StepGenerateGcode.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
 #include "test_data.hpp"
 
@@ -1421,12 +1422,30 @@ TEST_CASE("PrintingPlan numbers only model instances in catalog order", "[printi
     }
 
     SECTION("Plate entry at catalog ID zero") {
-        // The plate has a source object but cannot be registered through the plugin API.
-        PrintingObjectInstance &plate = plan.object_instances.emplace_back();
-        plate.object = &print.mutable_auxiliary_object();
-        plate.object_instance_idx = 0;
+        const PrintObject &plate = print.mutable_auxiliary_object();
+        const object_handle *plate_handle = reinterpret_cast<const object_handle *>(&plate);
+        const slic3r_api::Object plate_view(plate_handle);
+        slic3r_api::PrintingPlan mutable_view(handle);
+        REQUIRE(printing_plan_register_object_instance(handle, plate_handle, 0, nullptr, nullptr) == 0);
+        CHECK(mutable_view.find_or_add_object_instance(plate_view, 0) == 0);
+        CHECK(plan.object_instances.size() == 1);
+        CHECK(plan.find_or_add_object_instance(plate, 1) == UINT32_MAX);
+        CHECK(printing_plan_register_object_instance(handle, plate_handle, 1, nullptr, nullptr) == UINT32_MAX);
+        const c_printing_object_instance descriptor =
+            printing_plan_get_object_instance_by_printing_catalog_id(handle, 0);
+        CHECK(descriptor.object == plate_handle);
+        CHECK(descriptor.object_instance_idx == 0);
+        CHECK(descriptor.projected_outline == nullptr);
+        CHECK_FALSE(view.object_instance(0).name().empty());
+        CHECK_FALSE(view.object_instance(0).is_model_backed());
         const Polygon outline{Points{Point(0, 0), Point(100, 0), Point(0, 100)}};
         const polygon_handle *outline_handle = reinterpret_cast<const polygon_handle *>(&outline);
+        CHECK_FALSE(plan.set_object_instance_metadata(0, "Replacement", outline));
+        CHECK(view.object_instance(0).name() == "Plate");
+        CHECK_FALSE(view.object_instance(0).has_projected_outline());
+        CHECK(printing_plan_set_object_instance_metadata(handle, 0, "Replacement", outline_handle) == 0);
+        CHECK(view.object_instance(0).name() == "Plate");
+        CHECK_FALSE(view.object_instance(0).has_projected_outline());
 
         SECTION("Synthetic tower only") {
             REQUIRE(printing_plan_register_object_instance(handle, nullptr, UINT64_MAX, "Tower", outline_handle) == 1);
@@ -1448,6 +1467,35 @@ TEST_CASE("PrintingPlan numbers only model instances in catalog order", "[printi
         }
     }
 }
+
+#ifdef SLIC3R_TEST_PYTHON_PLUGINS
+// Activate the installed Python probe for one run against a host-owned plan.
+TEST_CASE("Python ordering views register the plate in the host catalog",
+          "[plugins][printing][plan][api][object-instance][python]")
+{
+    REQUIRE(Test::Plugins::python_plugin_test_runtime_available());
+    Model model;
+    Print print;
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model,
+                     DynamicPrintConfig::full_print_config(), false, 2);
+    Orchestrator &orchestrator = Orchestrator::instance();
+    const char *plugin_id = "python.test.catalog.plate";
+    const ScopedActivePlugins active({plugin_id});
+    orchestrator.consume_plugin_messages();
+    run_default_tool_group_ordering_plugin(print, plugin_id);
+    for (const Orchestrator::PluginMessage &message : orchestrator.consume_plugin_messages()) {
+        INFO(message.message);
+        CHECK(message.level != Orchestrator::PluginMessageLevel::Error);
+    }
+    PrintingPlan &plan = print.mutable_printing_plan();
+    REQUIRE(plan.object_instances.size() == 4);
+    CHECK(plan.object_instances[0].object == print.auxiliary_object());
+    CHECK(plan.object_instances[1].object_instance_idx == 1);
+    CHECK(plan.object_instances[2].object_instance_idx == 0);
+    CHECK(plan.object_instances[3].object == nullptr);
+    CHECK(plan.object_instances[3].name == "Tower");
+}
+#endif
 
 TEST_CASE("Plugin object names and mesh projections distinguish empty results from errors",
           "[printing][plan][api][object-instance]")
@@ -2731,7 +2779,22 @@ TEST_CASE("STEP_ORDERING runs default plugin chain on a shared PrintingPlan", "[
     CHECK(print.printing_plan()->groups.size() == 1);
 }
 
-TEST_CASE("STEP_ORDERING includes print-level auxiliary layers", "[printing][plan][step-ordering]")
+// Reject a registered plate from another Print without creating a local plate.
+TEST_CASE("STEP_ORDERING rejects a plate from another Print", "[printing][plan][step-ordering][object-instance]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print other;
+    Print print;
+    REQUIRE(print.auxiliary_object() == nullptr);
+    PrintingPlan &plan = print.mutable_printing_plan();
+    REQUIRE(plan.find_or_add_object_instance(other.mutable_auxiliary_object(), 0) == 0);
+    std::string error;
+    REQUIRE_FALSE(Steps::StepExtrusionOrdering::validate_post(print, &error));
+    CHECK(error.find("catalog object belongs to another Print") != std::string::npos);
+    CHECK(print.auxiliary_object() == nullptr);
+}
+
+TEST_CASE("STEP_ORDERING includes print-level auxiliary layers", "[printing][plan][step-ordering][object-instance]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
 
@@ -2773,8 +2836,10 @@ TEST_CASE("STEP_ORDERING includes print-level auxiliary layers", "[printing][pla
     REQUIRE(extrusion_handle != nullptr);
     ExtrusionEntityCollection *extrusion_root =
         reinterpret_cast<ExtrusionEntityCollection *>(extrusion_handle);
-    extrusion_root->append(test_path({Point(scale_i(20.), scale_i(20.)),
-                                      Point(scale_i(40.), scale_i(20.))}));
+    ExtrusionEntityUPtr skirt = test_path({Point(scale_i(20.), scale_i(20.)),
+                                         Point(scale_i(40.), scale_i(20.))});
+    skirt->get_or_add_property<ExtrusionAttributes>().set_role(ExtrusionRole::Skirt);
+    extrusion_root->append(std::move(skirt));
 
     Orchestrator &orchestrator = Orchestrator::instance();
     Steps::StepExtrusionOrdering::clear(print);
@@ -2790,6 +2855,25 @@ TEST_CASE("STEP_ORDERING includes print-level auxiliary layers", "[printing][pla
     REQUIRE(group.layers.front().tool_groups.front().extrusions.size() == 1);
     CHECK(group.layers.front().tool_groups.front().extrusions.front().printing_catalog_id ==
           PRINTING_OBJECT_INSTANCE_ID_NONE);
+
+    // Attribute the already ordered skirt to the registered plate without changing its source.
+    PrintingPlan &plan = print.mutable_printing_plan();
+    const uint32_t plate_id = plan.find_or_add_object_instance(*print.auxiliary_object(), 0);
+    REQUIRE(plate_id == 0);
+    PrintingGroup &registered_group = plan.groups.front();
+    registered_group.printing_catalog_ids.push_back(plate_id);
+    registered_group.layers.front().tool_groups.front().extrusions.front().printing_catalog_id = plate_id;
+    std::string error;
+    REQUIRE(Steps::StepExtrusionOrdering::validate_post(print, &error));
+
+    // The skirt has no speed, so G-code validation reports its source and local index.
+    REQUIRE_FALSE(Steps::StepGenerateGcode::validate_pre(orchestrator, print, &error));
+    CHECK(error.find("object=plate") != std::string::npos);
+    CHECK(error.find("catalog_instance=plate, catalog_instance_idx=0") != std::string::npos);
+
+    registered_group.printing_catalog_ids.clear();
+    REQUIRE_FALSE(Steps::StepExtrusionOrdering::validate_post(print, &error));
+    CHECK(error.find("instance=plate, id=0") != std::string::npos);
 }
 
 // Build two printable source islands for one instance, apply each selection,

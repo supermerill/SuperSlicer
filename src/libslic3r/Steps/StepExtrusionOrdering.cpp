@@ -360,7 +360,9 @@ const char *instance_kind(const Printing::PrintingObjectInstance *instance,
 {
     if (printing_catalog_id == Printing::PRINTING_OBJECT_INSTANCE_ID_NONE)
         return "NONE";
-    return instance != nullptr && instance->object != nullptr ? "real" : "synthetic";
+    if (instance == nullptr || instance->object == nullptr)
+        return "synthetic";
+    return instance->object->model_object() == nullptr ? "plate" : "real";
 }
 
 } // namespace

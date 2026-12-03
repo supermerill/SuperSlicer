@@ -334,19 +334,10 @@ PrintingScopeEvents &PrintingScopeEvents::operator=(PrintingScopeEvents &&other)
     return *this;
 }
 
-/*
-Return the stable zero-based ID assigned by this plan to a source instance.
-
-The first group that references a physical instance creates its lightweight
-catalog entry. Later groups reuse that entry, so moving or splitting groups
- does not duplicate the instance identity. Registration remains valid throughout
- plan construction; metadata may be completed later without changing the ID.
-*/
 PrintingObjectInstanceId PrintingPlan::find_or_add_object_instance(
     const PrintObject &object, const size_t object_instance_idx)
 {
-    if (object_instance_idx >= object.instances().size() || object.print() == nullptr ||
-        object.print()->auxiliary_object() == &object)
+    if (object_instance_idx >= object.instances().size() || object.print() == nullptr)
         return PRINTING_OBJECT_INSTANCE_ID_NONE;
 
     for (size_t idx = 0; idx < object_instances.size(); ++idx) {
@@ -361,6 +352,8 @@ PrintingObjectInstanceId PrintingPlan::find_or_add_object_instance(
     PrintingObjectInstance instance;
     instance.object = &object;
     instance.object_instance_idx = object_instance_idx;
+    if (object.model_object() == nullptr)
+        instance.name = "Plate";
     object_instances.push_back(std::move(instance));
     return PrintingObjectInstanceId(object_instances.size() - 1);
 }
@@ -386,6 +379,10 @@ bool PrintingPlan::set_object_instance_metadata(
     if (name.empty() || outline.empty() || outline.area() == 0 ||
         id == PRINTING_OBJECT_INSTANCE_ID_NONE ||
         size_t(id) >= object_instances.size())
+        return false;
+
+    const PrintObject *source = object_instances[size_t(id)].object;
+    if (source != nullptr && source->model_object() == nullptr)
         return false;
 
     PrintingObjectInstance replacement = object_instances[size_t(id)];

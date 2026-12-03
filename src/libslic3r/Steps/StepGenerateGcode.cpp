@@ -299,7 +299,7 @@ const char *extrusion_entity_type(const ExtrusionEntity &entity);
 /* Find a source PrintObject's zero-based position in Print::objects(). */
 std::optional<size_t> print_object_index(const Print &print, const PrintObject *object);
 
-/* Append plan and optional source-object metadata shared by all failures. */
+/* Append source and catalog details, identifying the plate without a model index. */
 void append_plan_source_context(std::ostringstream &out,
                                 const Print &print,
                                 const PrintingTreeLocation &location);
@@ -607,7 +607,9 @@ void append_plan_source_context(std::ostringstream &out,
             out << ", layer_id=" << source_layer->id();
         else
             out << ", layer=unavailable";
-        if (source_object != nullptr) {
+        if (source_object != nullptr && source_object == print.auxiliary_object()) {
+            out << ", object=plate";
+        } else if (source_object != nullptr) {
             out << ", print_object_index=";
             if (source_object_idx)
                 out << *source_object_idx;
@@ -627,6 +629,8 @@ void append_plan_source_context(std::ostringstream &out,
         if (instance == nullptr) {
             out << ", catalog_instance=invalid";
         } else if (instance->object != nullptr) {
+            if (instance->object == print.auxiliary_object())
+                out << ", catalog_instance=plate";
             out << ", catalog_instance_idx=" << instance->object_instance_idx;
             if (source_object != nullptr && instance->object != source_object)
                 out << " (invalid; catalog object differs from source object)";

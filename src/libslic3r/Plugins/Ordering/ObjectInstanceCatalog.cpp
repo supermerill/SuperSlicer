@@ -27,12 +27,14 @@ Object-instance catalog provider
 ================================
 
 This STEP_ORDERING provider completes entries registered by a plan builder. It
-uses only plugin-facing views and services, so the same catalog rules are
-available to native and future non-native plan builders without importing the
-host Print, Model, or mesh slicer implementation.
-After filling missing metadata, it resolves collisions between physical-copy
-names. Every original name is reserved before colliding copies receive catalog-ID
-suffixes, so already unique names remain unchanged, including suffix-like names.
+uses plugin-facing views and services to fill missing metadata for model copies
+(`is_model_backed()`) and check supplied metadata for synthetic entries
+(`!has_object()`). The remaining kind is the plate: `print.auxiliary_object()`
+owns print-wide auxiliary layers and has no model. The provider uses only plugin
+views and checks that the plate's local index is zero.
+Registration names the plate; it has no outline and its metadata cannot be edited.
+Model and synthetic names are reserved before colliding model copies receive
+catalog-ID suffixes. The plate name does not affect model names.
 The plan owns all names and outlines; IDs and source associations never change.
 Temporary outline storage belongs to the call, not to the empty session.
 
@@ -210,13 +212,23 @@ void populate_object_instance_catalog(
     const uint32_t count = plan.object_instance_count();
     for (uint32_t id = 0; id < count; ++id) {
         const PrintingObjectInstance instance = plan.object_instance(id);
-        if (!instance.name().empty() && instance.has_projected_outline())
+        if (!instance.has_object()) {
+            if (instance.name().empty() || !instance.has_projected_outline())
+                throw std::invalid_argument(
+                    "A synthetic object instance must provide its metadata at registration.");
             continue;
-        if (!instance.has_object())
-            throw std::invalid_argument(
-                "A synthetic object instance must provide its metadata at registration.");
+        }
 
         const Object source = instance.object();
+        const uint64_t instance_idx = instance.object_instance_idx();
+        if (!instance.is_model_backed()) {
+            if (instance_idx != 0)
+                throw std::invalid_argument("The catalog plate must have local instance index zero.");
+            continue;
+        }
+        if (!instance.name().empty() && instance.has_projected_outline())
+            continue;
+
         uint32_t object_idx = 0;
         while (object_idx < print.object_count() &&
                print.object(object_idx).handle() != source.handle())
@@ -225,7 +237,6 @@ void populate_object_instance_catalog(
             throw std::invalid_argument(
                 "The PrintingPlan catalog contains an object from another Print.");
 
-        const uint64_t instance_idx = instance.object_instance_idx();
         if (instance_idx >= source.instance_count())
             throw std::out_of_range("The catalog instance index is outside its Object.");
         const std::string name = object_instance_name(
@@ -241,13 +252,16 @@ void populate_object_instance_catalog(
     std::set<std::string> reserved_names;
     for (uint32_t id = 0; id < count; ++id) {
         const PrintingObjectInstance instance = plan.object_instance(id);
+        // As described above, the plate name never affects model names.
+        if (instance.has_object() && !instance.is_model_backed())
+            continue;
         reserved_names.insert(instance.name());
-        if (instance.has_object()) ++name_counts[instance.name()];
+        if (instance.is_model_backed()) ++name_counts[instance.name()];
     }
     // Reserve originals first so a generated suffix cannot steal an existing unique name.
     for (uint32_t id = 0; id < count; ++id) {
         const PrintingObjectInstance instance = plan.object_instance(id);
-        if (!instance.has_object() || name_counts[instance.name()] < 2) continue;
+        if (!instance.is_model_backed() || name_counts[instance.name()] < 2) continue;
         const std::string base = instance.name() + "_id_" + std::to_string(id);
         std::string name = base;
         uint32_t suffix = 0;

@@ -151,8 +151,12 @@ SLIC3R_HOST_API const plugin_property_container_handle *printing_plan_get_proper
 SLIC3R_HOST_API plugin_property_container_handle *printing_plan_get_properties_mutable(
     printing_plan_handle *me);
 /* Register a printable source instance while building the plan. Repeated calls
-   with the same object and local index return the same zero-based ID. A new
-   instance is appended to the catalog in first-registration order. For a
+   with the same object and local index return the same zero-based ID. The
+   object must belong to a Print, outlive the plan, and have an instance at the
+   given index. Pass null synthetic metadata for a source object. The plate
+   (Print's auxiliary object without a model) starts with the name "Plate"
+   and no outline. IDs follow first-registration order and are never reassigned;
+   a producer that includes the plate must register it first to give it ID 0. For a
    synthetic entry, object must be null and object_instance_idx must be UINT64_MAX.
    The plan copies synthetic_name and synthetic_outline; both must be non-null
    and non-empty, and the outline must have nonzero area. Failure returns
@@ -163,10 +167,10 @@ SLIC3R_HOST_API uint32_t printing_plan_register_object_instance(
     uint64_t object_instance_idx,
     const char *synthetic_name,
     const polygon_handle *synthetic_outline);
-/* Copy a replacement name and outline into an existing entry and recompute
+/* Copy a replacement name and outline into a model or synthetic entry and recompute
    its center. Both inputs must be non-null and non-empty, and the outline
    must have nonzero area. Return 1 on success, preserving the source object
-   and local index, or 0 without changing the entry. */
+   and local index, or 0 without changing the entry. The plate cannot be edited. */
 SLIC3R_HOST_API int32_t printing_plan_set_object_instance_metadata(
     printing_plan_handle *me, uint32_t id, const char *name,
     const polygon_handle *outline);

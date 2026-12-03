@@ -121,39 +121,6 @@ const LayerRegionIsland *to_region_island(const layer_region_island_handle *me)
     return reinterpret_cast<const LayerRegionIsland *>(me);
 }
 
-/* Recover the common source object through the island's LayerRegions.
-
-LayerRegionIsland intentionally has no parent pointer. Every member region of
-one island nevertheless belongs to the same Layer and PrintObject. Reject an
-empty or inconsistent source instead of assigning an ID from guessed context.
-*/
-const PrintObject *object_for_region_island(const LayerRegionIsland *island)
-{
-    if (island == nullptr || island->regions().empty())
-        return nullptr;
-    const PrintObject *object = nullptr;
-    for (const LayerRegion *region : island->regions()) {
-        const PrintObject *candidate = region == nullptr || region->layer() == nullptr ?
-            nullptr : region->layer()->object();
-        if (candidate == nullptr || (object != nullptr && object != candidate))
-            return nullptr;
-        object = candidate;
-    }
-    return object;
-}
-
-/*
-Print-level auxiliary layers use a real PrintObject as their data-tree owner,
-but they do not represent a physical PrintInstance. Keep that distinction in
-one place so every plan mutation maps them to the reserved outside ID
-UINT32_MAX.
-*/
-bool is_print_auxiliary_object(const PrintObject *object)
-{
-    return object != nullptr && object->print() != nullptr &&
-           object->print()->auxiliary_object() == object;
-}
-
 const Polygon *to_polygon(const polygon_handle *me)
 {
     return reinterpret_cast<const Polygon *>(me);

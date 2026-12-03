@@ -19,10 +19,12 @@ trees are built. This provider completes the descriptive metadata for those
 entries through the public plugin API. Registration is append-only: the
 provider never assigns IDs, freezes the catalog, or retains data-tree views.
 
-Physical instances keep their source Object and local instance index. Synthetic
-entries, used by work that has no physical source instance, keep only a copied
-name and projected outline. The plan owns the copied metadata; source views are
-borrowed only for the duration of this call.
+Model copies keep a borrowed source Object and local instance index; the provider
+fills their missing name and projected outline. Synthetic entries have no source
+Object and must supply a name and outline when registered. The plate borrows a
+source Object without a model, has local index zero, and keeps its registration
+name without an outline. StepExtrusionOrdering::validate_post() checks that the
+plate belongs to the current Print. The plan owns all names and outlines.
 Physical-copy names are unique after firmware sanitization. Only colliding names
 receive catalog-ID suffixes; existing unique names and all IDs remain unchanged.
 */
