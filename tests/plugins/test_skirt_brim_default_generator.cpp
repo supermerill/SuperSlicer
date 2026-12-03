@@ -149,6 +149,10 @@ centers can lie inside a hole while bead width overlaps its edge.
     |-- planned_skirt_lengths(): check the same closed loops and tools in the plan
     `-- read_gcode_skirt_loops(): check loop lengths and filament in exported G-code
 
+    Shared first-layer prefix case
+    |-- StepPipeline::run_gcode(): export the same two copies with and without a skirt
+    `-- GCodeReader::parse_buffer(): identify the first deposit and compare script copy lists
+
     Upper skirt cases
     |-- run_mesh_until_skirt_brim(): publish skirts in each placement mode
     |-- check_normal_skirt_layers(): compare published Z, path widths and flow
@@ -3779,7 +3783,74 @@ TEST_CASE("The G-code writer extrudes skirts at their published heights",
     CHECK(actual_z == expected_z);
 }
 
-// Use coordinate-scaled paths to distinguish the common group and the two instance owners.
+// Compare the script copy list with and without a shared skirt in the first-layer prefix.
+TEST_CASE("A shared first-layer skirt does not count as a copy in G-code scripts",
+          "[plugins][skirt-brim][first-layer-priming][plugin-e2e]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const TriangleMesh mesh = Test::PluginE2E::stl_round_trip(make_cube(4., 4., 0.6));
+    std::vector<std::string> without_skirt;
+    for (const int skirts : {0, 1}) {
+        CAPTURE(skirts);
+        DynamicPrintConfig config = skirt_test_config(skirts, 0, false);
+        config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_object"},
+            {"complete_objects_one_first_layer", "1"}, {"complete_objects_one_skirt", "1"},
+            {"complete_objects_step", "0"}, {"complete_islands", "0"},
+            {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"wipe_tower", "0"},
+            {"binary_gcode", "0"}, {"gcode_comments", "1"}, {"step_gcode_plugin", "gcode.printing_plan_file_writer"},
+            {"before_layer_gcode", "M117 COPY {current_object_idx} {size(current_instances_id)}"
+                " {if size(current_instances_id)>0}{current_instances_id[0]}{else}-1{endif}"
+                " {if size(current_instances_id)>1}{current_instances_id[1]}{else}-1{endif}"},
+            {"between_objects_gcode", "M117 BETWEEN {current_object_idx}"}});
+        Print print;
+        Model model;
+        Test::init_print({mesh}, print, model, config);
+        model.objects()[0].instances.front()->set_offset(Vec3d(35., 35., 0.));
+        model.objects()[0].add_instance(*model.objects()[0].instances.front())->set_offset(Vec3d(90., 35., 0.));
+        print.apply(model, config);
+        print.process();
+        const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+        const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+        Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+        const std::string text = Test::GCode::read_text_file(output);
+        std::istringstream input(text);
+        std::vector<std::string> markers;
+        for (std::string line; std::getline(input, line);)
+            if (line.rfind("M117 COPY ", 0) == 0 || line.rfind("M117 BETWEEN ", 0) == 0)
+                markers.push_back(line);
+        REQUIRE_FALSE(markers.empty());
+        CHECK(markers.front() == "M117 COPY 0 2 0 1");
+        if (skirts == 0)
+            without_skirt = std::move(markers);
+        else
+            CHECK(markers == without_skirt);
+
+        GCodeReader reader;
+        reader.apply_config(config);
+        std::string last_role, first_deposit_role;
+        bool in_print = false, deposited = false;
+        // Read only geometric deposits so a firmware prime or unretraction cannot satisfy the check.
+        reader.parse_buffer(text, [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+            if (line.raw().rfind("M117 COPY ", 0) == 0)
+                in_print = true;
+            if (!in_print || deposited)
+                return;
+            if (line.raw().rfind(";TYPE:", 0) == 0)
+                last_role = line.raw();
+            const bool path_move = line.cmd_is("G0") || line.cmd_is("G1") || line.cmd_is("G2") || line.cmd_is("G3");
+            if (path_move && line.dist_E(state) > 0.f && line.dist_XY(state) > 0.f) {
+                first_deposit_role = last_role;
+                deposited = true;
+            }
+        });
+        REQUIRE(deposited);
+        CAPTURE(first_deposit_role);
+        REQUIRE_FALSE(first_deposit_role.empty());
+        CHECK((first_deposit_role.rfind(";TYPE:Skirt", 0) == 0) == (skirts != 0));
+    }
+}
+
+// Use scaled paths to distinguish the common group from two instance owners with different lowest normal Z values.
 TEST_CASE("Object first-layer skirt groups common and per-instance layers at each owner's lowest Z",
           "[plugins][skirt-brim]")
 {

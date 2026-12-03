@@ -1,5 +1,6 @@
 /*
-This file initializes the plugin runtime shared by plugin tests.
+This file initializes the shared plugin runtime and lets tests invoke an
+individual ordering provider on an existing print plan.
 Providers are plugins registered with Orchestrator, the runtime's plugin manager.
 Selectors are settings that choose a provider; layout fragments describe pieces of the settings UI.
 
@@ -13,6 +14,8 @@ Both travel providers remain active while the travel selector is created and
 option definitions are finalized, preserving Advanced travel as the default.
 They are then deactivated before FFF/SLA configuration caches are created, so
 unrelated tests can choose editor chains without inserting travel geometry.
+Direct ordering calls borrow the print and plan for setup and execution. They
+use a separate progress table for the selected provider and check completion.
 
 ScopedPrintRun reuses the Print's registered execution context, or creates a
 local one and registers it with the orchestrator. A nested scope for the same
@@ -27,6 +30,11 @@ Representative direct calls (branches are not a timeline):
 
     plugin_test_startup_sets()
         `-- ensure_plugin_test_runtime_initialized()
+
+    run_ordering_plugin()
+        |-- ensure_plugin_test_runtime_initialized()
+        |-- run_pipeline_plugin() [dispatch the ordering payload]
+        `-- verify_step_complete() [check the isolated progress unit]
 
     one-time initialization lambda [not a direct call of the enclosing function]
         |-- init_common_params()
@@ -45,6 +53,8 @@ Representative direct calls (branches are not a timeline):
 */
 #include "plugin_test_helpers.hpp"
 
+#include <boost/scope_exit.hpp>
+
 #include "probe_pattern_plugin.hpp"
 
 #include <cassert>
@@ -53,6 +63,7 @@ Representative direct calls (branches are not a timeline):
 #include <stdexcept>
 #include <sstream>
 
+#include <catch2/catch.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/log/core.hpp>
 #include <boost/log/sinks/sync_frontend.hpp>
@@ -86,7 +97,9 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_slicing.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
 #include "libslic3r/Config/FFFPrintConfig.hpp"
+#include "libslic3r/Print.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Plugins/GCode/FeatureGCode.hpp"
 #include "libslic3r/Plugins/GCode/CustomGCodePerPrintZ.hpp"
@@ -323,6 +336,9 @@ void require_linked_flat_area_layer_height()
     if (std::getenv("SLIC3R_TEST_FLAT_AREA_REPOSITORY") != nullptr)
         throw std::runtime_error("Unset SLIC3R_TEST_FLAT_AREA_REPOSITORY: it disables the linked provider and is only for the dedicated [flat-area-dll] process.");
 }
+// Run a registered ordering provider against the borrowed Print with isolated
+// progress. Missing providers, callback failures and cancellation fail the test.
+void run_ordering_plugin(Print &print, const char *plugin_id);
 // Borrow immutable startup identity sets after shared initialization; later test registrations are excluded and startup/allocation failures propagate.
 const PluginTestStartupSets &plugin_test_startup_sets();
 // Complete shared startup and borrow its saved report for the lower or upper signed-32-bit priority error.
@@ -1252,6 +1268,7 @@ void ensure_plugin_test_runtime_initialized()
         activate_plugin_or_fail(orchestrator, "ordering.custom_gcode_event_tools");
         activate_plugin_or_fail(orchestrator, "ordering.printing_extrusion.presort.default");
         activate_plugin_or_fail(orchestrator, "ordering.wipe_into_first.default");
+        activate_plugin_or_fail(orchestrator, "ordering.first_layer_priming.default");
         activate_plugin_or_fail(orchestrator, "ordering.extrusion_tree.default");
         activate_plugin_or_fail(orchestrator, "wipe_tower.manager.default");
         activate_plugin_or_fail(orchestrator, "wipe_tower.wipe.toolchange.default");
@@ -1446,6 +1463,26 @@ void ensure_plugin_test_runtime_initialized()
         return true;
     }();
     (void)initialized;
+}
+
+void run_ordering_plugin(Print &print, const char *plugin_id)
+{
+    ensure_plugin_test_runtime_initialized();
+    CAPTURE(plugin_id);
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin(plugin_id);
+    REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->get_step() == STEP_ORDERING);
+
+    run_ctx_extrusion_ordering payload{};
+    payload.print = reinterpret_cast<const print_handle *>(&print);
+    payload.plan = reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan());
+    const ScopedPrintRun scope(host, print);
+    print.pipeline_progress().initialize({{STEP_ORDERING, {plugin->get_id()}}});
+    BOOST_SCOPE_EXIT((&print)) { print.pipeline_progress().reset(); } BOOST_SCOPE_EXIT_END
+    run_pipeline_plugin(host, print, STEP_ORDERING, *plugin, &payload);
+    print.pipeline_progress().verify_step_complete(STEP_ORDERING);
+    REQUIRE_FALSE(host.is_plugin_cancelled(&print));
 }
 
 const PluginTestStartupSets &plugin_test_startup_sets()

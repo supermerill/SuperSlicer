@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <limits>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <typeinfo>
@@ -20,6 +21,7 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/internal/ExtrusionPropertyAccess.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_data_tree.h"
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
@@ -27,6 +29,7 @@
 #include "libslic3r/Api/plugin/c/slic3r_volume.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_extrusion_edit.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_wipe_tower_wipe.h"
 #include "libslic3r/Api/plugin/cpp/AuxiliaryLayerHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
@@ -56,7 +59,9 @@
 #include "libslic3r/Steps/StepExtrusionEdition.hpp"
 #include "libslic3r/Steps/StepExtrusionOrdering.hpp"
 #include "libslic3r/Steps/StepGenerateGcode.hpp"
+#include "libslic3r/Steps/StepGenerateWipeTower.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
+#include "libslic3r/Utils.hpp"
 #include "test_data.hpp"
 
 /*
@@ -92,6 +97,9 @@ slices in the same stack when the clearance lead is shorter than one layer.
 A generated disjoint plate brim checks clearance against its second island
 by feeding the published brim directly to the stack builder. A small deposit
 outside that slice also acts as an obstacle without altering layer topology.
+Priming probes compare root identity and endpoints before and after the
+independent skirt pass and check its precedence in the ordered plan
+from each tree provider, before a wipe tower can insert visits.
 
     Mixed plan editor test -> run STEP_EXTRUSION_EDIT with two editors
         PipelineEventEditor::pipeline_run() -> append a plan-wide event
@@ -109,6 +117,10 @@ outside that slice also acts as an obstacle without altering layer topology.
     Local skirt stack test -> slice a cube and compare plans with and without a skirt link
         Layer::detach_overlap_links() -> isolate the top skirt without moving its source
         run_island_plan_builder() -> rebuild the plan with the changed source graph
+    First layer priming tests -> inspect plans made from real skirt layers
+        Test::Plugins::run_ordering_plugin() -> apply one finishing pass
+        StepExtrusionOrdering::run_step() -> run the complete ordering step
+        the tool-change wipe service -> collect the incoming purge after ordering
 */
 namespace {
 using namespace Slic3r;
@@ -127,9 +139,6 @@ std::vector<std::vector<extruder_index_t>> default_plugin_extruder_order(
 // Order a test plan, optionally with a color change specified by Z in mm and a one-based tool.
 PlanExtruderOrder default_plugin_plan_extruder_order(const PlanExtruderOrder &groups,
     std::optional<std::pair<double, int>> color_change = std::nullopt, bool run_color_consumer = false);
-// Run the named ordering plugin on the Print's mutable plan.
-// The test fails if the provider is missing, and a runner stop propagates.
-void run_default_tool_group_ordering_plugin(Print &print, const char *plugin_id = "ordering.tool_groups.default");
 
 static_assert(sizeof(extruder_index_t) == sizeof(int16_t));
 static_assert(std::is_signed<extruder_index_t>::value);
@@ -562,9 +571,9 @@ PlanExtruderOrder default_plugin_plan_extruder_order(const PlanExtruderOrder &gr
             append_test_layer(group, layer, scale_to_layer_coord(0.2 * height_index++));
     }
 
-    run_default_tool_group_ordering_plugin(print);
+    Test::Plugins::run_ordering_plugin(print, "ordering.tool_groups.default");
     if (run_color_consumer)
-        run_default_tool_group_ordering_plugin(print, "ordering.custom_gcode_event_tools");
+        Test::Plugins::run_ordering_plugin(print, "ordering.custom_gcode_event_tools");
 
     REQUIRE(native_plan.groups.size() == groups.size());
     PlanExtruderOrder out;
@@ -574,22 +583,6 @@ PlanExtruderOrder default_plugin_plan_extruder_order(const PlanExtruderOrder &gr
             out.back().push_back(extruder_order(layer));
     }
     return out;
-}
-
-void run_default_tool_group_ordering_plugin(Print &print, const char *plugin_id)
-{
-    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
-
-    Orchestrator &orchestrator = Orchestrator::instance();
-    Plugin *plugin = orchestrator.get_plugin(plugin_id);
-    REQUIRE(plugin != nullptr);
-
-    PrintingPlan &native_plan = print.mutable_printing_plan();
-    run_ctx_extrusion_ordering payload = {};
-    payload.print = reinterpret_cast<const print_handle *>(&print);
-    payload.plan = reinterpret_cast<printing_plan_handle *>(&native_plan);
-
-    Test::Plugins::run_pipeline_plugin(orchestrator, print, STEP_ORDERING, *plugin, &payload);
 }
 
 } // namespace
@@ -1486,7 +1479,7 @@ TEST_CASE("Python ordering views register the plate in the host catalog",
     const char *plugin_id = "python.test.catalog.plate";
     const ScopedActivePlugins active({plugin_id});
     orchestrator.consume_plugin_messages();
-    run_default_tool_group_ordering_plugin(print, plugin_id);
+    Test::Plugins::run_ordering_plugin(print, plugin_id);
     for (const Orchestrator::PluginMessage &message : orchestrator.consume_plugin_messages()) {
         INFO(message.message);
         CHECK(message.level != Orchestrator::PluginMessageLevel::Error);
@@ -2781,6 +2774,421 @@ TEST_CASE("STEP_ORDERING runs default plugin chain on a shared PrintingPlan", "[
 
     REQUIRE(print.printing_plan() != nullptr);
     CHECK(print.printing_plan()->groups.size() == 1);
+}
+
+// Check the selected providers before ordering runs, and the plan contents before
+// any tower edits.
+TEST_CASE("Plate skirt primes its lowest visits with every tree provider",
+          "[plugins][printing-plan][print-sequence][first-layer-priming]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool by_object = GENERATE(false, true);
+    enum class Scenario { SingleTool, TwoTools, ContourTool, SharedNozzle };
+    const Scenario scenario = GENERATE(Scenario::SingleTool, Scenario::TwoTools,
+                                       Scenario::ContourTool, Scenario::SharedNozzle);
+    const int tools = scenario == Scenario::SingleTool ? 1 : 2;
+    const bool contour = scenario == Scenario::ContourTool;
+    const bool shared_nozzle = scenario == Scenario::SharedNozzle;
+    const bool tower = contour || shared_nozzle;
+    CAPTURE(by_object, tools, contour, shared_nozzle);
+    Orchestrator &host = Orchestrator::instance();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_num_extruders(uint16_t(contour ? 3 : tools));
+    config.set_deserialize_strict({{"print_plan_builder", by_object ? "ordering.plan_builder.by_object" : "ordering.plan_builder.by_layer"},
+        {"complete_objects_step", "0.4"},
+        {"complete_objects_one_first_layer", "1"}, {"complete_objects_one_skirt", "1"},
+        {"complete_islands", "0"}, {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"skirts", "2"}, {"skirt_height", "2"}, {"skirt_per_object", "0"}, {"brim_width", "0"},
+        {"wipe_tower", tower ? "1" : "0"}, {"wipe_tower_x", "45"}, {"wipe_tower_y", "45"},
+        {"wipe_tower_width", "20"},
+        {"wiping_volumes_matrix", contour ? "0,50,50,50,0,50,50,50,0" : (shared_nozzle ? "0,50,50,0" : "0")},
+        {"wipe_tower_extruder", contour ? "3" : "0"}, {"wipe_tower_extruder_toolchange", "1"},
+        {"single_extruder_multi_material", shared_nozzle ? "1" : "0"},
+        {"single_extruder_multi_material_priming", shared_nozzle ? "1" : "0"},
+        {"step_wipetower_plugin", "wipe_tower.manager.default"},
+        {"perimeter_extruder", "1"}, {"infill_extruder", "1"}, {"solid_infill_extruder", "1"}});
+    Model model;
+    Print print;
+    Test::init_print({make_cube(4., 4., 0.8), make_cube(4., 4., 0.8)}, print, model, config);
+    model.objects()[0].instances.front()->set_offset(Vec3d(30., 30., 0.));
+    model.objects()[1].instances.front()->set_offset(Vec3d(100., 30., 0.));
+    if (tools == 2)
+        for (const char *key : {"perimeter_extruder", "infill_extruder", "solid_infill_extruder"})
+            model.objects()[1].config.set_deserialize_strict(key, "2");
+    print.set_status_silent();
+
+    for (const char *provider : {"ordering.extrusion_tree.advanced", "ordering.extrusion_tree.xy_serpentine",
+                                  "ordering.extrusion_tree.default"}) {
+        CAPTURE(provider);
+        const bool was_active = host.is_plugin_active(provider);
+        const ScopeGuard restore_provider([&host, provider, was_active]() { host.set_plugin_active(provider, was_active); });
+        REQUIRE(host.set_plugin_active(provider, true));
+        config.set_deserialize_strict("exclusive_group_1500_ordering_extrusion_tree_plugin", provider);
+        print.apply(model, config);
+        print.process();
+        const std::vector<Plugin *> selected = Steps::selected_or_active_plugins_for_step(host, STEP_ORDERING,
+                                                                                          &print.full_print_config());
+        REQUIRE(std::any_of(selected.begin(), selected.end(), [provider](const Plugin *plugin) { return plugin->get_id() == provider; }));
+        print.pipeline_progress().reset();
+        Steps::StepExtrusionOrdering::prepare(print);
+        Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, host, print);
+        REQUIRE(print.printing_plan() != nullptr);
+        const PrintingPlan &plan = *print.printing_plan();
+        const coord_t first_z = scale_i(0.2);
+        REQUIRE(plan.object_instance(0) != nullptr);
+        REQUIRE(plan.object_instance(0)->object == print.auxiliary_object());
+        std::set<extruder_index_t> skirt_tools, model_tools;
+        std::vector<extruder_index_t> lowest_visits;
+        size_t mixed_visits = 0;
+        for (const PrintingGroup &group : plan.groups)
+            for (const PrintingLayerGroup &layer : group.layers) {
+                if (layer.print_z != first_z)
+                    continue;
+                for (const PrintingToolGroup &visit : layer.tool_groups) {
+                    lowest_visits.push_back(visit.extruder_id);
+                    bool seen_skirt = false, seen_other = false, seen_model = false;
+                    for (const PrintingExtrusion &root : visit.extrusions) {
+                        const Layer *source = root.region_island != nullptr && !root.region_island->regions().empty()
+                            ? (*root.region_island->regions().begin())->layer() : nullptr;
+                        if (source != nullptr && source->object() == print.auxiliary_object() &&
+                            LayerAdhesionProperty::layer_is_normal_skirt(*source)) {
+                            skirt_tools.insert(visit.extruder_id);
+                            seen_skirt = true;
+                            CHECK_FALSE(seen_other);
+                        } else {
+                            seen_other = true;
+                            seen_model |= source != nullptr && source->object() != print.auxiliary_object();
+                        }
+                    }
+                    if (seen_model)
+                        model_tools.insert(visit.extruder_id);
+                    if (seen_skirt && seen_model)
+                        ++mixed_visits;
+                }
+            }
+        CHECK(model_tools.size() == size_t(tools));
+        CHECK(skirt_tools.size() == size_t(tools));
+        CHECK(mixed_visits == size_t(tools));
+        if (tower) {
+            REQUIRE(print.has_global_wipe_tower());
+            REQUIRE(lowest_visits.size() == 2);
+            Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, host, print);
+            std::string validation;
+            const bool valid = Steps::StepGenerateWipeTower::validate_post(print, &validation);
+            INFO(validation);
+            REQUIRE(valid);
+            // The tower's speed commands can enclose the purge leaves in a nested tree.
+            const auto has_purge = [](const auto &recurse, const ExtrusionEntity &tree) -> bool {
+                if (const ExtrusionAttributes *attrs = tree.get_property<ExtrusionAttributes>();
+                    attrs != nullptr && attrs->role == RAW_EXTRUSION_ROLE_WIPE_TOWER_WIPE &&
+                    attrs->mm3_per_mm > 0. && tree.has_polyline())
+                    return true;
+                for (const ExtrusionEntityUPtr &child : tree.children())
+                    if (recurse(recurse, *child))
+                        return true;
+                return false;
+            };
+            std::vector<extruder_index_t> final_visits;
+            size_t inserted_visits = 0;
+            for (const PrintingGroup &group : plan.groups)
+                for (const PrintingLayerGroup &layer : group.layers) {
+                    if (layer.print_z != first_z)
+                        continue;
+                    for (const PrintingToolGroup &visit : layer.tool_groups) {
+                        final_visits.push_back(visit.extruder_id);
+                        bool purged = false, skirt = false;
+                        bool model = false;
+                        for (const PrintingExtrusion &root : visit.extrusions) {
+                            if (root.sregion_island_role.is_wipetower()) {
+                                const PrintingObjectInstance *tower_owner = plan.object_instance(root.printing_catalog_id);
+                                REQUIRE(tower_owner != nullptr);
+                                CHECK(tower_owner->object == nullptr);
+                                CHECK(tower_owner->name == "Wipe tower");
+                                if (has_purge(has_purge, *root.root)) {
+                                    CHECK_FALSE(skirt);
+                                    purged = true;
+                                }
+                            } else if (root.printing_catalog_id == 0) {
+                                CHECK_FALSE(model);
+                                skirt = true;
+                            } else {
+                                model = true;
+                            }
+                        }
+                        if (!model) {
+                            ++inserted_visits;
+                            CHECK_FALSE(skirt);
+                            CHECK_FALSE(purged);
+                            CHECK_FALSE(visit.extrusions.empty());
+                        } else {
+                            CHECK(skirt);
+                            CHECK(purged);
+                        }
+                    }
+                }
+            const extruder_index_t inserted_tool = contour ? 2 : lowest_visits[1];
+            CHECK(final_visits == (std::vector<extruder_index_t>{inserted_tool, lowest_visits[0], lowest_visits[1]}));
+            CHECK(inserted_visits == 1);
+        }
+    }
+}
+
+// Check the last two ordering passes on a real incoming visit that can purge into its model.
+TEST_CASE("Plate priming takes precedence over wipe into the incoming model",
+          "[plugins][printing-plan][print-sequence][first-layer-priming]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *priming = host.get_plugin("ordering.first_layer_priming.default");
+    Plugin *wipe_first = host.get_plugin("ordering.wipe_into_first.default");
+    REQUIRE(priming != nullptr);
+    REQUIRE(wipe_first != nullptr);
+    REQUIRE(host.is_plugin_active(priming));
+    REQUIRE(host.is_plugin_active(wipe_first));
+    const ScopeGuard restore_priming([&host, priming]() { host.set_plugin_active(priming, true); });
+
+    constexpr double purge = 100., minimum = 10.;
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_num_extruders(2);
+    config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_layer"},
+        {"perimeter_extruder", "1"}, {"infill_extruder", "1"}, {"solid_infill_extruder", "1"},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"skirts", "2"},
+        {"skirt_height", "1"}, {"skirt_per_object", "0"}, {"brim_width", "0"},
+        {"wipe_tower", "1"}, {"wipe_tower_x", "45"}, {"wipe_tower_y", "45"},
+        {"wipe_into_objects", "0"}, {"wipe_into_infill", "0"},
+        {"single_extruder_multi_material", "0"}, {"filament_soluble", "0,0"},
+        {"filament_multitool_ramming", "0,0"}, {"wiping_volumes_matrix", "0,100,100,0"},
+        {"filament_minimal_purge_on_wipe_tower", "10,10"}});
+    Model model;
+    Print print;
+    Test::init_print({make_cube(4., 4., 0.8), make_cube(4., 4., 0.8)}, print, model, config);
+    model.objects()[0].instances.front()->set_offset(Vec3d(30., 30., 0.));
+    model.objects()[1].instances.front()->set_offset(Vec3d(100., 30., 0.));
+    for (const char *key : {"perimeter_extruder", "infill_extruder", "solid_infill_extruder"})
+        model.objects()[1].config.set_deserialize_strict(key, "2");
+    model.objects()[1].config.set_deserialize_strict("wipe_into_objects", "1");
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+    REQUIRE(print.has_global_wipe_tower());
+    REQUIRE(print.auxiliary_object() != nullptr);
+    REQUIRE_FALSE(print.auxiliary_object()->config().wipe_into_objects.value);
+    REQUIRE(print.object(1).config().wipe_into_objects.value);
+    print.pipeline_progress().reset();
+    Steps::StepExtrusionOrdering::prepare(print);
+
+    Plugin *wipe = host.get_plugin("wipe_tower.wipe.toolchange.default");
+    REQUIRE(wipe != nullptr);
+    double previous_credit = 0.;
+    for (const bool enabled : {false, true}) {
+        CAPTURE(enabled);
+        REQUIRE(host.set_plugin_active(priming, enabled));
+        print.pipeline_progress().reset();
+        Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, host, print);
+        REQUIRE(print.printing_plan() != nullptr);
+        const PrintingPlan &plan = *print.printing_plan();
+        const PrintingLayerGroup &first = plan.groups.at(0).layers.at(0);
+        REQUIRE(first.print_z == scale_i(0.2));
+        REQUIRE(first.tool_groups.size() == 2);
+        CHECK(first.tool_groups[0].extruder_id == 0);
+        REQUIRE(first.tool_groups[1].extruder_id == 1);
+        const PrintingToolGroup &incoming = first.tool_groups[1];
+        REQUIRE_FALSE(incoming.extrusions.empty());
+        double model_volume = 0.;
+        bool seen_plate = false;
+        for (const PrintingExtrusion &root : incoming.extrusions) {
+            const PrintingObjectInstance *owner = plan.object_instance(root.printing_catalog_id);
+            REQUIRE(owner != nullptr);
+            if (owner->object == print.auxiliary_object()) {
+                seen_plate = true;
+                REQUIRE(root.region_island != nullptr);
+                REQUIRE_FALSE(root.region_island->regions().empty());
+                CHECK(LayerAdhesionProperty::layer_is_normal_skirt(*(*root.region_island->regions().begin())->layer()));
+            } else {
+                REQUIRE(owner->object == &print.object(1));
+                CHECK(seen_plate == enabled);
+                model_volume += root.root->total_volume();
+            }
+        }
+        REQUIRE(seen_plate);
+        REQUIRE(model_volume > 0.);
+        REQUIRE(model_volume < purge - minimum);
+        const double credit = enabled ? 0. : model_volume;
+        if (enabled)
+            CHECK(credit < previous_credit);
+        previous_credit = credit;
+
+        // Read requests from the production service without editing the ordered visits.
+        std::vector<c_wipe_tower_request> requests;
+        const auto report_request = [](void *user, const c_wipe_tower_request *request) -> int32_t {
+            static_cast<std::vector<c_wipe_tower_request> *>(user)->push_back(*request);
+            return 1;
+        };
+        REQUIRE(wipe->wipe_tower_wipe_interface() != nullptr);
+        Orchestrator::RunContext run;
+        ServiceBinding<raw_wipe_tower_wipe_interface, &Plugin::wipe_tower_wipe_interface>
+            binding(host, *wipe, &print, run, ServiceFailurePolicy::Shared);
+        const raw_wipe_tower_wipe_interface &table = binding.table();
+        table.collect(table.header.ctx, binding.execution().handle(),
+            reinterpret_cast<const print_handle *>(&print), reinterpret_cast<const printing_plan_handle *>(&plan),
+            &requests, report_request);
+        REQUIRE_FALSE(binding.execution().failed());
+        REQUIRE_FALSE(binding.execution().stopped());
+        REQUIRE_FALSE(requests.empty());
+        const c_wipe_tower_request &change = requests.front();
+        REQUIRE(change.has_incoming == 1);
+        CHECK(change.has_outgoing == 0);
+        CHECK(change.incoming.group_idx == 0);
+        CHECK(change.incoming.layer_group_idx == 0);
+        CHECK(change.incoming.tool_group_idx == 1);
+        CHECK(change.incoming.extrusion_idx == 0);
+        CHECK(change.purge_volume == Approx(std::max(purge - credit, minimum)));
+        CHECK(purge - change.purge_volume == Approx(credit));
+    }
+
+    // Apply just WipeIntoFirst to the primed visit to prove it actually moves eligible work.
+    Test::Plugins::run_ordering_plugin(print, "ordering.wipe_into_first.default");
+    const PrintingPlan &plan = *print.printing_plan();
+    const PrintingToolGroup &incoming = plan.groups.at(0).layers.at(0).tool_groups.at(1);
+    const PrintingObjectInstance *owner = plan.object_instance(incoming.extrusions.at(0).printing_catalog_id);
+    REQUIRE(owner != nullptr);
+    CHECK(owner->object == &print.object(1));
+}
+
+// Check the pass across tied groups, distinguishing the plate skirt from other adhesion.
+TEST_CASE("Plate priming is a stable permutation of existing lowest tool visits",
+          "[plugins][printing-plan][first-layer-priming]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const Plugin *plugin = Orchestrator::instance().get_plugin("ordering.first_layer_priming.default");
+    REQUIRE(plugin != nullptr);
+    CHECK(Orchestrator::instance().is_plugin_active(plugin));
+    CHECK(plugin->get_step() == STEP_ORDERING);
+    CHECK(plugin->get_priority() == 1300);
+    CHECK(plugin->get_exclusive_group().empty());
+    CHECK(plugin->get_dependencies().empty());
+    CHECK(plugin->get_used_config_keys().empty());
+    CHECK(plugin->get_defined_config_keys().empty());
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"skirts", "1"}, {"skirt_brim", "1"}, {"skirt_height", "1"},
+        {"skirt_per_object", "0"}, {"brim_width", "0"}, {"wipe_tower", "0"}});
+    Model model;
+    Print print;
+    Test::init_print({make_cube(5., 5., 1.)}, print, model, config);
+    print.set_status_silent();
+    print.process();
+    REQUIRE(print.auxiliary_object() != nullptr);
+    const LayerRegionIsland *normal = nullptr, *extra = nullptr;
+    for (const Layer &layer : print.auxiliary_object()->auxiliary_layers()) {
+        const LayerAdhesionProperty *adhesion = layer.get_property<LayerAdhesionProperty>();
+        if (adhesion == nullptr || !adhesion->is_skirt())
+            continue;
+        REQUIRE_FALSE(layer.islands().empty());
+        REQUIRE_FALSE(layer.islands().front().regions_islands().empty());
+        (adhesion->is_first_layer_only() ? extra : normal) = &layer.islands().front().regions_islands().front();
+    }
+    REQUIRE(normal != nullptr);
+    REQUIRE(extra != nullptr);
+    PluginStorage storage;
+    const ExPolygons subject{rectangle_expolygon(10., 10., 20., 20.)};
+    // Build tagged sources without changing the generated plate skirt used elsewhere in the plan.
+    const auto adhesion_source = [&](const PrintObject &owner, const raw_layer_adhesion_kind kind) {
+        const slic3r_api::AuxiliaryLayerBuildResult built = slic3r_api::build_auxiliary_layer_regions_from_subject(
+            reinterpret_cast<storage_handle *>(&storage), print_view(print),
+            slic3r_api::Object(reinterpret_cast<const object_handle *>(&owner)), expolygons_view(subject),
+            scale_i(0.2), scale_i(0.2), scale_i(0.1));
+        REQUIRE(built.created);
+        REQUIRE(built.layer.island_count() == 1);
+        built.layer.mutable_properties().get_or_add(slic3r_api::LayerAdhesionProperty::key).kind = kind;
+        layer_region_island_handle *island = layer_island_get_or_create_region_island(
+            const_cast<layer_island_handle *>(built.layer.island(0).handle()), nullptr, 0, 0);
+        REQUIRE(island != nullptr);
+        REQUIRE(layer_region_island_count_region(island) > 0);
+        return reinterpret_cast<const LayerRegionIsland *>(island);
+    };
+    const LayerRegionIsland &brim = *adhesion_source(*print.auxiliary_object(), RAW_LAYER_ADHESION_KIND_BRIM);
+    const LayerRegionIsland &local_skirt = *adhesion_source(print.object(0), RAW_LAYER_ADHESION_KIND_SKIRT);
+    const LayerRegionIsland &model_source = print.object(0).layer(0).islands().front().regions_islands().front();
+    PrintingPlan &plan = print.mutable_printing_plan();
+    plan.groups.clear();
+    plan.groups.resize(3);
+    plan.groups[0].layers.resize(1);
+    plan.groups[1].layers.resize(2);
+    plan.groups[2].layers.resize(1);
+    PrintingLayerGroup &upper = plan.groups[0].layers[0];
+    PrintingLayerGroup &empty_lower = plan.groups[1].layers[0];
+    PrintingLayerGroup &lowest = plan.groups[1].layers[1];
+    PrintingLayerGroup &tied = plan.groups[2].layers[0];
+    upper.print_z = scale_i(0.4);
+    empty_lower.print_z = scale_i(0.1);
+    lowest.print_z = scale_i(0.2);
+    tied.print_z = lowest.print_z;
+    upper.tool_groups.resize(1);
+    empty_lower.tool_groups.resize(1);
+    lowest.tool_groups.resize(4);
+    lowest.tool_groups[0].extruder_id = 0;
+    lowest.tool_groups[1].extruder_id = EXTRUDER_ID_UNKNOWN;
+    lowest.tool_groups[2].extruder_id = 1;
+    lowest.tool_groups[3].extruder_id = 1;
+    tied.tool_groups.resize(1);
+    tied.tool_groups[0].extruder_id = 0;
+
+    std::vector<const ExtrusionEntity *> identities;
+    // Give each root distinct endpoints and keep its identity to detect clones or geometry edits.
+    const auto append = [&](PrintingToolGroup &visit, const LayerRegionIsland &source) {
+        PrintingExtrusion &root = visit.extrusions.emplace_back();
+        const coord_t x = coord_t(10 * identities.size());
+        root.region_island = &source;
+        root.root = test_path({Point(x, 0), Point(x + 5, 0)});
+        identities.push_back(root.root.get());
+    };
+    append(upper.tool_groups[0], model_source); // 0
+    append(upper.tool_groups[0], *normal);      // 1
+    append(lowest.tool_groups[0], model_source); // 2
+    append(lowest.tool_groups[0], *extra);       // 3
+    append(lowest.tool_groups[0], model_source); // 4
+    append(lowest.tool_groups[0], *normal);      // 5
+    append(lowest.tool_groups[2], model_source); // 6
+    append(lowest.tool_groups[2], *normal);      // 7
+    append(lowest.tool_groups[3], model_source); // 8
+    append(lowest.tool_groups[3], model_source); // 9
+    // Place the unrelated adhesion between ordinary roots so neither can pass as a skirt to move.
+    append(lowest.tool_groups[0], brim);         // 10
+    append(lowest.tool_groups[0], model_source); // 11
+    append(lowest.tool_groups[0], local_skirt);  // 12
+    append(lowest.tool_groups[0], model_source); // 13
+    append(tied.tool_groups[0], model_source);   // 14
+    append(tied.tool_groups[0], *normal);        // 15
+
+    Test::Plugins::run_ordering_plugin(print, "ordering.first_layer_priming.default");
+    // Check geometry and identity in the exact expected order for each visit.
+    const auto check_visit = [&](const PrintingToolGroup &visit, std::initializer_list<size_t> expected) {
+        REQUIRE(visit.extrusions.size() == expected.size());
+        size_t i = 0;
+        for (const size_t id : expected) {
+            const ExtrusionEntity &root = *visit.extrusions[i++].root;
+            CHECK(&root == identities[id]);
+            CHECK(root.first_point() == Point(coord_t(10 * id), 0));
+            CHECK(root.last_point() == Point(coord_t(10 * id + 5), 0));
+        }
+    };
+    REQUIRE(plan.groups.size() == 3);
+    REQUIRE(upper.tool_groups.size() == 1);
+    REQUIRE(empty_lower.tool_groups.size() == 1);
+    REQUIRE(lowest.tool_groups.size() == 4);
+    REQUIRE(tied.tool_groups.size() == 1);
+    CHECK(lowest.tool_groups[0].extruder_id == 0);
+    CHECK(lowest.tool_groups[1].extruder_id == EXTRUDER_ID_UNKNOWN);
+    CHECK(lowest.tool_groups[2].extruder_id == 1);
+    CHECK(lowest.tool_groups[3].extruder_id == 1);
+    CHECK(tied.tool_groups[0].extruder_id == 0);
+    check_visit(upper.tool_groups[0], {0, 1});
+    check_visit(empty_lower.tool_groups[0], {});
+    check_visit(lowest.tool_groups[0], {3, 5, 2, 4, 10, 11, 12, 13});
+    check_visit(lowest.tool_groups[1], {});
+    check_visit(lowest.tool_groups[2], {7, 6});
+    check_visit(lowest.tool_groups[3], {8, 9});
+    check_visit(tied.tool_groups[0], {15, 14});
 }
 
 // Reject a registered plate from another Print without creating a local plate.

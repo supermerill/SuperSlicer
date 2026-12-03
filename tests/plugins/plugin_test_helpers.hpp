@@ -32,11 +32,14 @@ Register the Print before calling a step directly. For example:
     run_print_step(Steps::StepSupportDemand::run_step, host, print);
 Keep a ScopedPrintRun alive to check orchestrator.is_plugin_cancelled(&print)
 after a step.
+Use run_ordering_plugin(print, id) to invoke one registered ordering provider
+on the print's mutable plan without running the rest of the ordering step.
 */
 
 struct orchestrator_handle;
 namespace Slic3r {
 struct PluginPackageLoadReport;
+class Print;
 class PrintObject;
 namespace Printing { struct PrintingPlan; }
 }
@@ -107,6 +110,8 @@ void run_pipeline_plugin(Orchestrator &host, Print &print, slicing_step_t step, 
 
 // Fail when the process reserved for loading the FlatAreaLayerHeight DLL runs a test that needs the linked provider.
 void require_linked_flat_area_layer_height();
+// Run a named ordering plugin on the print's plan and fail the test on callback errors or cancellation.
+void run_ordering_plugin(Print &print, const char *plugin_id);
 
 // These sets record the providers, selectors and layout fragments present before individual tests run.
 struct PluginTestStartupSets

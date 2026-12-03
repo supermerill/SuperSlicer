@@ -9,6 +9,9 @@ Overlapping model parts exercise typed surfaces and closed overhang fragments;
 materialized Travel connectors into synthetic towers need machine travel speed.
 Pressure-advance command checks use short 20 mm-wide boxes: they retain the first
 and normal-layer tool changes without generating a tall object for each option.
+The plate skirt probes give the first incoming visit controlled lengths and
+eligibility. They compare collected purge before and after the priming order,
+then verify the request anchors when shared-nozzle editing adds a visit.
 
 Representative direct calls (branches are not a timeline):
 
@@ -18,6 +21,10 @@ Representative direct calls (branches are not a timeline):
         |-- PluginStorage [own the destination roots for the typed service]
         |-- run_service()
         `-- check_leaf()
+    Plate skirt purge test
+        |-- run the skirt ordering plugin on the two original visits
+        |-- collect() reads their incoming purge
+        `-- run_service() adds the shared-nozzle priming visit before collecting again
 */
 #include <catch2/catch.hpp>
 #include <algorithm>
@@ -46,6 +53,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/PrintRegion.hpp"
+#include "libslic3r/PluginProperty.hpp"
 #include "libslic3r/Plugins/WipeTower/WipeTowerLayout.hpp"
 #include "libslic3r/Steps/StepGenerateWipeTower.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
@@ -2581,6 +2589,127 @@ TEST_CASE("Wipe into infill and objects measures the printed prefix",
         }
     CHECK(visits_after == visits);
     CHECK(extrusions_after == extrusions);
+}
+
+// Compare the measured prefix before and after plate priming, then collect again after EDIT.
+TEST_CASE("Plate priming changes only the purge earned by the printed prefix",
+          "[plugins][wipe-tower][toolchange][first-layer-priming]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_num_extruders(2);
+    config.set_deserialize_strict({{"skirts", "1"}, {"skirt_height", "1"}, {"skirt_per_object", "0"},
+        {"brim_width", "0"}, {"wipe_tower", "1"}, {"wipe_tower_x", "80"}, {"wipe_tower_y", "80"},
+        {"first_layer_height", "0.2"}, {"layer_height", "0.2"}, {"filament_soluble", "0,0"}});
+    Print print;
+    Model model;
+    Test::init_print({make_cube(4., 4., 0.8)}, print, model, config);
+    print.set_status_silent();
+    print.process();
+    const LayerRegionIsland &model_source = print.object(0).layer(0).islands().front().regions_islands().front();
+    PrintObject &plate = print.mutable_auxiliary_object();
+    REQUIRE(plate.auxiliary_layer_count() == 1);
+    const Layer &skirt_layer = plate.auxiliary_layer(0);
+    REQUIRE(LayerAdhesionProperty::layer_is_normal_skirt(skirt_layer));
+    const LayerRegionIsland &skirt_source = skirt_layer.islands().front().regions_islands().front();
+
+    double before_credit = 0., after_credit = 0., minimum = 10.;
+    bool soluble = false, model_eligible = false, skirt_eligible = false;
+    SECTION("ineligible skirt cuts off eligible model paths") {
+        model_eligible = true;
+        before_credit = 8.;
+    }
+    SECTION("eligible skirt adds credit ahead of an ineligible model") {
+        skirt_eligible = true;
+        after_credit = 4.;
+    }
+    SECTION("the minimum absorbs the entire credit") {
+        skirt_eligible = true;
+        after_credit = 4.;
+        minimum = 50.;
+    }
+    SECTION("the minimum absorbs only part of the credit") {
+        skirt_eligible = true;
+        after_credit = 4.;
+        minimum = 48.;
+    }
+    SECTION("soluble tool changes never use otherwise eligible paths") {
+        model_eligible = skirt_eligible = soluble = true;
+    }
+    const_cast<PrintObjectConfig &>(print.object(0).config()).wipe_into_objects.value = model_eligible;
+    const_cast<PrintObjectConfig &>(plate.config()).wipe_into_objects.value = skirt_eligible;
+    PrintConfig &native_config = const_cast<PrintConfig &>(print.config());
+    native_config.wiping_volumes_matrix.set(std::vector<double>{0., 50., 50., 0.});
+    native_config.filament_minimal_purge_on_wipe_tower.set(std::vector<double>{minimum, minimum});
+    native_config.filament_soluble.set(std::vector<unsigned char>{0, static_cast<unsigned char>(soluble)});
+    native_config.single_extruder_multi_material.value = false;
+    native_config.filament_multitool_ramming.set(std::vector<unsigned char>{0, 0});
+
+    Printing::PrintingPlan &plan = print.mutable_printing_plan();
+    plan.groups.clear();
+    Printing::PrintingLayerGroup &layer = plan.groups.emplace_back().layers.emplace_back();
+    layer.print_z = scale_i(0.2);
+    layer.tool_groups.resize(2);
+    layer.tool_groups[0].extruder_id = 0;
+    layer.tool_groups[1].extruder_id = 1;
+    // Lengths of 100 and 50 mm give exactly 8 and 4 mm³ at the path helper's flow.
+    const auto append = [&](const size_t index, const LayerRegionIsland &source, const ExtrusionRole role, double mm) {
+        Printing::PrintingExtrusion &root = layer.tool_groups[index].extrusions.emplace_back();
+        root.region_island = &source;
+        root.sregion_island_role = role;
+        root.root = Test::GCode::make_firmware_path(ArcPolyline(Points{Point::new_scale(0., 0.), Point::new_scale(mm, 0.)}),
+                                                   20.f, 500.f, -1.f, -1.f, -1.f, role);
+    };
+    append(0, model_source, ExtrusionRole::Perimeter, 1.);
+    append(1, model_source, ExtrusionRole::Perimeter, 100.);
+    append(1, skirt_source, ExtrusionRole::Skirt, 50.);
+    const std::vector<c_wipe_tower_request> before = collect(print);
+    REQUIRE(before.size() == 1);
+    CHECK(before.front().purge_volume == Approx(std::max(50. - before_credit, minimum)));
+
+    // Run only priming; in particular, wipe-into-first cannot move eligible roots in this call.
+    Test::Plugins::run_ordering_plugin(print, "ordering.first_layer_priming.default");
+    REQUIRE(layer.tool_groups[1].extrusions.front().region_island == &skirt_source);
+
+    const double incoming_purge = std::max(50. - after_credit, minimum);
+    const std::vector<c_wipe_tower_request> after = collect(print);
+    REQUIRE(after.size() == 1);
+    CHECK(after.front().has_incoming == 1);
+    CHECK(after.front().has_outgoing == 0);
+    CHECK(after.front().purge_volume == Approx(incoming_purge));
+    CHECK(after.front().purge_volume + after_credit >= 50.);
+
+    // Shared-nozzle priming puts an empty T1 before the original T0 and T1. A four mm³
+    // ramming profile (two quarter-second steps at 8 mm³/s) applies to both changes.
+    native_config.single_extruder_multi_material.value = true;
+    native_config.single_extruder_multi_material_priming.value = true;
+    native_config.filament_ramming_parameters.set(std::vector<std::string>{"100 100 8 8|", "100 100 8 8|"});
+    run_service(print, [&](const raw_wipe_tower_wipe_interface &table, const plugin_call_context *call,
+                           const print_handle *raw_print) {
+        table.edit(table.header.ctx, call, raw_print, reinterpret_cast<printing_plan_handle *>(&plan));
+    });
+    REQUIRE(layer.tool_groups.size() == 3);
+    CHECK(layer.tool_groups[0].extruder_id == 1);
+    CHECK(layer.tool_groups[0].extrusions.empty());
+    CHECK(layer.tool_groups[1].extruder_id == 0);
+    CHECK(layer.tool_groups[2].extruder_id == 1);
+    CHECK(layer.tool_groups[2].extrusions.front().region_island == &skirt_source);
+    const std::vector<c_wipe_tower_request> edited = collect(print);
+    REQUIRE(edited.size() == 3);
+    CHECK(edited[0].incoming.tool_group_idx == 1);
+    CHECK(edited[0].outgoing.tool_group_idx == 0);
+    CHECK(edited[1].has_incoming == 1);
+    CHECK(edited[1].has_outgoing == 1);
+    CHECK(edited[1].incoming.tool_group_idx == 2);
+    CHECK(edited[1].incoming.extrusion_idx == 0);
+    CHECK(edited[1].outgoing.tool_group_idx == 1);
+    CHECK(edited[1].outgoing.extrusion_idx == 1);
+    const double ramming = 4.;
+    CHECK(edited[1].purge_volume - after.front().purge_volume == Approx(ramming));
+    CHECK(edited[1].purge_volume == Approx(incoming_purge + ramming));
+    CHECK(edited[2].has_incoming == 0);
+    CHECK(edited[2].has_outgoing == 1);
+    CHECK(edited[2].floating == 1);
 }
 
 // Convert owned synthetic reader totals with borrowed config, checking normal
