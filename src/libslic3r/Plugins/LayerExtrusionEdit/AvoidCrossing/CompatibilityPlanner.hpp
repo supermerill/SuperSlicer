@@ -38,18 +38,18 @@ public:
     // get the count, then supply a caller-owned array of that size; copied entries borrow static key strings.
     static int32_t used_config_keys(raw_used_config_key *keys) noexcept;
 
-    // Check regional activation at both endpoints, valid instances and the target's first-layer exclusion.
+    // Check regional activation for both model endpoints and the target's first-layer exclusion.
     bool avoidance_enabled(const TravelConnection::TravelEndpoint &source,
                            const TravelConnection::TravelEndpoint &target) const;
 
-    // Return false without a valid region island, object instance and regional avoid_crossing_perimeters value; retry at the interior probe.
+    // Require a model endpoint and regional avoid_crossing_perimeters; retry at the interior probe.
     bool endpoint_enables_avoidance(const TravelConnection::TravelEndpoint &endpoint) const;
 
-    // Require a valid nonempty region island and a catalog entry naming an existing instance of that island's object.
+    // Require a nonempty region island and a model copy with a valid index in that island's object.
     bool endpoint_has_object_instance(const TravelConnection::TravelEndpoint &endpoint) const;
 
     // Classify a print-space route against the perimeter contours of the target layer, keeping
-    // its tops. Missing or different object provenance counts as a crossing.
+    // its tops. Missing, different or non-model provenance counts as a crossing.
     bool crosses(const TravelConnection::TravelEndpoint &source,
                  const TravelConnection::TravelEndpoint &target,
                  extruder_index_t extruder_id,

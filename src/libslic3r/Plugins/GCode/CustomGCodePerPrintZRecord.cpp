@@ -278,7 +278,7 @@ bool printing_extrusion_is_object(const ConstPrintingPlan &plan,
             printing_catalog_id >= plan.object_instance_count())
             continue;
         const PrintingObjectInstance instance = plan.object_instance(printing_catalog_id);
-        if (!instance.has_object())
+        if (!instance.is_model_backed())
             continue;
         const Object object = instance.object();
         for (uint32_t layer_idx = 0; layer_idx < object.layer_count(); ++layer_idx)

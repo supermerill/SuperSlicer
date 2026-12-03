@@ -101,11 +101,11 @@ connector writes these comments after apply(), in the targets' before phases.
     register_advanced_travel_contributors: register three metadata-only zone choices
     initialize_impl: define the layer-entry routing choice
     prepare: allocate session summaries and read contributor activation
-    prepare_groups: publish boundary and last-instance summaries, then join
+    prepare_groups: publish boundary and last model copy summaries, then join
     edit_group: own the chronology and planners for one worker callback
         |-- ScopeTravelConnector::collect: record ordered gaps and snap seams
         |-- NoTravel::sections: slice NoTravel volumes at print_z
-        |-- entry_in_piece: resolve the start using the joined summary and immutable slices
+        |-- entry_in_piece: find an entry island using the joined summary of the previous layer's last model copy and immutable slices
         |-- eligibility guard: evaluate ZonePlanner::eligible without building zones
         |-- TravelZoneView: collect active attractors, forbidden tops and NoTravel zones when eligible
         |-- ScopeTravelConnector::apply: call the planner once per gap in order and insert routes
@@ -142,10 +142,11 @@ const char *const k_contributor_dependencies[] = {"layer_extrusion_edit.travel.a
 const char *const k_layer_entry_key = "avoid_crossing_layer_entry";
 const char *const k_defined_keys[] = {k_layer_entry_key};
 
-// Return a copy of the layer-entry endpoint that starts inside the perimeter slices of an island of the catalog
-// instance's normal layer at print_z, with that island's regional provenance, when the entry point lies in those
+// Return a copy of the layer-entry endpoint that starts inside the perimeter slices of an island on a model
+// copy's normal layer at print_z, with that island's regional provenance, when the entry point lies in those
 // slices or within max_distance of them; the nearest such area wins. Return nothing without such an island, or when no region
-// island resolves avoid_crossing_perimeters at the start point. Borrow the plan and propagate cancellation.
+// island resolves avoid_crossing_perimeters at the start point. Entries without a model cannot supply an
+// island. Borrow the plan and propagate cancellation.
 std::optional<TravelEndpoint> entry_in_piece(ConstPrintingPlan plan, uint32_t catalog, coord_t print_z,
                                              const TravelEndpoint &entry, coord_t max_distance,
                                              CancellationToken cancel);
@@ -359,13 +360,15 @@ void AdvancedTravel::prepare_groups(PluginCall call, const LayerEditBatch &batch
         session.connector.prepare(group.layer, group.index);
         const ConstPrintingLayerGroup layer = group.layer;
         // Inspect only this group's input trees, before any worker starts editing.
+        // The next group looks up its entry island using the last model copy.
+        // The connector separately keeps the last point actually printed.
         uint32_t last = SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE;
         for (uint32_t t = 0; t < layer.tool_group_count(); ++t) {
             const ConstPrintingToolGroup tool = layer.tool_group(t);
             for (uint32_t e = 0; e < tool.extrusion_count(); ++e) {
                 worker.throw_if_cancelled();
                 const uint32_t catalog = tool.extrusion(e).printing_catalog_id();
-                if (catalog < group.plan.object_instance_count() && group.plan.object_instance(catalog).has_object())
+                if (group.plan.object_instance(catalog).is_model_backed())
                     last = catalog;
             }
         }
@@ -501,9 +504,8 @@ std::optional<TravelEndpoint> entry_in_piece(ConstPrintingPlan plan, const uint3
                                              CancellationToken cancel)
 {
     namespace work = PluginCommon::polygon_work;
-    if (catalog >= plan.object_instance_count()) return std::nullopt;
     const PrintingObjectInstance instance = plan.object_instance(catalog);
-    if (!instance.has_object()) return std::nullopt;
+    if (!instance.is_model_backed()) return std::nullopt;
     const Object object = instance.object();
     const uint64_t copy = instance.object_instance_idx();
     if (copy >= object.instance_count()) return std::nullopt;
