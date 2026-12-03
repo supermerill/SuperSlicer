@@ -27,6 +27,9 @@ the slicing data tree. A PrintingExtrusion instead owns its cloned root; editing
 Move operations consume the contents of a mutable extrusion entity but do not
 take ownership of its handle. A ``StoredExtrusionEntity`` therefore remains a
 valid, empty storage-owned object and must still be released normally.
+
+Use ``model_instance_numbers(plan)`` to map catalog IDs to zero-based model
+instance numbers. Entries without a model do not receive a number.
 """
 
 from __future__ import annotations
@@ -168,6 +171,10 @@ class PrintingObjectInstance:
     def has_object(self) -> bool:
         return self._object_address != 0
 
+    def is_model_backed(self) -> bool:
+        """Report whether this entry refers to an instance of a model object."""
+        return self.has_object() and self.object().has_model()
+
     def object(self) -> Object | None:
         return None if not self._object_address else Object(self.api, self._object_address)
 
@@ -175,7 +182,7 @@ class PrintingObjectInstance:
         return self._instance_idx
 
     def id(self) -> int:
-        """Return the immutable zero-based identity; UINT32_MAX means no object."""
+        """Return the immutable zero-based ID; UINT32_MAX means no catalog entry."""
         return self._id
 
     def name(self) -> str:
@@ -183,7 +190,7 @@ class PrintingObjectInstance:
         return self._name
 
     def projected_outline_center(self) -> tuple[int, int]:
-        """Return the scaled centroid of the simplified object projection."""
+        """Return the scaled centroid, usable only if has_projected_outline() is true."""
         return self._projected_outline_center
 
     def has_projected_outline(self) -> bool:
@@ -952,6 +959,23 @@ class PrintingPlan(_PrintingPlanView):
 
 
 @abi_requires_headers("slic3r_printing_plan.h")
+def model_instance_numbers(plan: PrintingPlan) -> list[int | None]:
+    """Return each model instance's zero-based rank in catalog order, indexed by ID.
+
+    Entries without a model have value None.
+    """
+    numbers: list[int | None] = []
+    next_number = 0
+    for instance in plan.object_instances():
+        if instance.is_model_backed():
+            numbers.append(next_number)
+            next_number += 1
+        else:
+            numbers.append(None)
+    return numbers
+
+
+@abi_requires_headers("slic3r_printing_plan.h")
 class MutablePrintingPlan(PrintingPlan):
     """Mutable borrowed PrintingPlan supplied by a compatible step payload."""
 
@@ -1072,4 +1096,5 @@ __all__ = [
     "PrintingPlan",
     "PrintingScopeEvents",
     "PrintingToolGroup",
+    "model_instance_numbers",
 ]

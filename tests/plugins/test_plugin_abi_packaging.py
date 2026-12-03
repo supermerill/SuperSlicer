@@ -17,7 +17,8 @@ Representative direct calls in the generated mesh-query declaration test:
 
 The generated callbacks are exercised with controlled Python functions; their
 execution is not a call into the native host. Header-requirement tests also check
-that surface edits and flow wrappers declare their data-tree dependency.
+that surface edits, flow wrappers and model instance numbering declare their data-tree
+dependency.
 """
 import importlib.util
 import json
@@ -899,6 +900,35 @@ class AbiPackagingTests(unittest.TestCase):
             )
             requirements = self.analyzer.analyze_plugin(entry, root, catalog, bindings)
             manifest = self.analyzer.serialize_manifest(requirements, catalog)
+            self.assertIn("slic3r_data_tree.h = 5.7", manifest.splitlines())
+
+    def test_model_instance_numbers_requires_plan_and_data_tree(self):
+        """Verify the public import and manifest for a script that only numbers model instances."""
+        runtime = ROOT / "src/libslic3r/Api/plugin/python"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalog, _catalog_path = self._write_catalog(root)
+            bindings = self.analyzer.build_binding_index(runtime, catalog)
+            generated = root / "slic3r_api_generated.py"
+            generated.write_text(self.generator.generate(), encoding="utf-8")
+            entry = root / "plugin.py"
+            entry.write_text(
+                "from slic3r_api import model_instance_numbers\n"
+                "def inspect(plan):\n"
+                "    return model_instance_numbers(plan)\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-c",
+                 "import sys; sys.path[:0] = sys.argv[1:3]; import plugin; "
+                 "assert callable(plugin.model_instance_numbers)",
+                 str(runtime), str(root)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            requirements = self.analyzer.analyze_plugin(entry, root, catalog, bindings)
+            manifest = self.analyzer.serialize_manifest(requirements, catalog)
+            self.assertIn("slic3r_printing_plan.h = 7.0", manifest.splitlines())
             self.assertIn("slic3r_data_tree.h = 5.7", manifest.splitlines())
 
     def test_unknown_computed_receiver_does_not_require_data_tree(self):

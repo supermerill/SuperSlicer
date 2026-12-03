@@ -69,6 +69,8 @@ only a successful complete chain freezes the resulting plan. Reversal probes
 verify the full authorized unit, including fixed descendants and command phases.
 Native-reader probes preserve warmed child-pointer views and stable identities
 through ordering, and compare extents using inherited widths across siblings.
+Catalog numbering probes compare model instance numbers with catalog order, skipping
+entries for the plate and for work without a source object.
 SEMM probes distinguish repeated visits from distinct tools, including empty
 visits introduced for height-marker events.
 Tool ordering probes keep empty groups and unknown visits in the input and
@@ -1393,6 +1395,58 @@ TEST_CASE("Plugin object views report whether the object has a model", "[printin
     CHECK(object_has_model(nullptr) == 0);
     CHECK_FALSE(slic3r_api::Object(auxiliary_handle).has_model());
     CHECK_FALSE(slic3r_api::Object().has_model());
+}
+
+// Check model instance numbers with and without a plate entry, including when
+// catalog order differs from local copy order.
+TEST_CASE("PrintingPlan numbers only model instances in catalog order", "[printing][plan][api][object-instance]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Model model;
+    Print print;
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model,
+                     DynamicPrintConfig::full_print_config(), false, 2);
+
+    PrintingPlan plan;
+    printing_plan_handle *handle = reinterpret_cast<printing_plan_handle *>(&plan);
+    const slic3r_api::ConstPrintingPlan view(handle);
+    CHECK(slic3r_api::model_instance_numbers(view).empty());
+    const object_handle *object = reinterpret_cast<const object_handle *>(&print.object(0));
+
+    SECTION("First model instance has catalog ID zero without a plate") {
+        REQUIRE(printing_plan_register_object_instance(handle, object, 1, nullptr, nullptr) == 0);
+        const std::vector<uint32_t> expected{0};
+        CHECK(slic3r_api::model_instance_numbers(view) == expected);
+        CHECK(view.object_instance(0).is_model_backed());
+    }
+
+    SECTION("Plate entry at catalog ID zero") {
+        // The plate has a source object but cannot be registered through the plugin API.
+        PrintingObjectInstance &plate = plan.object_instances.emplace_back();
+        plate.object = &print.mutable_auxiliary_object();
+        plate.object_instance_idx = 0;
+        const Polygon outline{Points{Point(0, 0), Point(100, 0), Point(0, 100)}};
+        const polygon_handle *outline_handle = reinterpret_cast<const polygon_handle *>(&outline);
+
+        SECTION("Synthetic tower only") {
+            REQUIRE(printing_plan_register_object_instance(handle, nullptr, UINT64_MAX, "Tower", outline_handle) == 1);
+            const std::vector<uint32_t> expected{UINT32_MAX, UINT32_MAX};
+            CHECK(slic3r_api::model_instance_numbers(view) == expected);
+        }
+
+        SECTION("Two copies of one model object and synthetic tower") {
+            REQUIRE(printing_plan_register_object_instance(handle, object, 1, nullptr, nullptr) == 1);
+            REQUIRE(printing_plan_register_object_instance(handle, object, 0, nullptr, nullptr) == 2);
+            REQUIRE(printing_plan_register_object_instance(handle, nullptr, UINT64_MAX, "Tower", outline_handle) == 3);
+            const std::vector<uint32_t> expected{UINT32_MAX, 0, 1, UINT32_MAX};
+            CHECK(slic3r_api::model_instance_numbers(view) == expected);
+            CHECK(view.object_instance(0).has_object());
+            CHECK_FALSE(view.object_instance(0).is_model_backed());
+            CHECK(view.object_instance(1).is_model_backed());
+            CHECK(view.object_instance(2).is_model_backed());
+            CHECK_FALSE(view.object_instance(3).is_model_backed());
+        }
+    }
 }
 
 TEST_CASE("Plugin object names and mesh projections distinguish empty results from errors",

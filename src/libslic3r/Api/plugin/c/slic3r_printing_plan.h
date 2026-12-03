@@ -14,10 +14,22 @@ PrintingPlan property guide:
 
 Extrusion guide:
 [Using Unified Extrusion Entities](/doc/plugins/extrusions.md)
+
+Enumerate the plan's instance catalog with printing_plan_count_object_instance()
+and resolve each ID with printing_plan_get_object_instance_by_printing_catalog_id().
+The source is the PrintObject from which an entry takes its work, if any.
+A model instance is a copy of a model object. The plate is the Print's
+auxiliary PrintObject and has no model. Use object_has_model() on the source
+to identify a model instance; a non-null source alone is not enough. In C++
+and Python, use is_model_backed() instead, and use has_object() only to check
+whether the source is available.
 */
 
 #include <stdint.h>
 
+/* No catalog entry. An extrusion may use this ID, but a group may not contain
+   it. Do not use it to index a table of model instance numbers (zero-based
+   ranks among the catalog entries that have a model). */
 #define SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE UINT32_MAX
 
 #include "slic3r_data_tree.h"
@@ -81,9 +93,11 @@ typedef struct c_printing_object_instance
        structurally changed or destroyed; callers must neither modify nor free
        it. Copy the bytes before an append or clear when it must be retained. */
     const char *name;
-    /* Simplified object projection in scaled platter coordinates. The center
-       is the polygon centroid. projected_outline is a borrowed plan-owned
-       Polygon and follows the same structural-invalidation rules as name. */
+    /* Simplified object projection in scaled platter coordinates. An entry
+       without a model may have no outline. A model instance can also lack an
+       outline until its metadata is complete. Use the center only when the
+       outline is non-null; it is then the polygon centroid. The outline is
+       borrowed from the plan and has the same lifetime as name. */
     c_point projected_outline_center;
     const polygon_handle *projected_outline;
 } c_printing_object_instance;
@@ -139,23 +153,27 @@ SLIC3R_HOST_API plugin_property_container_handle *printing_plan_get_properties_m
 /* Register a printable source instance while building the plan. Repeated calls
    with the same object and local index return the same zero-based ID. A new
    instance is appended to the catalog in first-registration order. For a
-   synthetic entry, object must be null, object_instance_idx must be UINT64_MAX, and
-   synthetic_name and synthetic_outline must both be non-empty. Invalid mixed
-   forms return UINT32_MAX without changing the catalog. */
+   synthetic entry, object must be null and object_instance_idx must be UINT64_MAX.
+   The plan copies synthetic_name and synthetic_outline; both must be non-null
+   and non-empty, and the outline must have nonzero area. Failure returns
+   UINT32_MAX without changing the catalog. */
 SLIC3R_HOST_API uint32_t printing_plan_register_object_instance(
     printing_plan_handle *me,
     const object_handle *object,
     uint64_t object_instance_idx,
     const char *synthetic_name,
     const polygon_handle *synthetic_outline);
-/* Replace the descriptive fields of an existing ID atomically. The source
-   object and local index, if any, are preserved. */
+/* Copy a replacement name and outline into an existing entry and recompute
+   its center. Both inputs must be non-null and non-empty, and the outline
+   must have nonzero area. Return 1 on success, preserving the source object
+   and local index, or 0 without changing the entry. */
 SLIC3R_HOST_API int32_t printing_plan_set_object_instance_metadata(
     printing_plan_handle *me, uint32_t id, const char *name,
     const polygon_handle *outline);
 /* Enumerate and resolve the plan-level instance catalog. IDs are dense in the
-   range 0..count-1; UINT32_MAX means "outside" and is never a catalog entry. The
-   catalog provider completes missing metadata without changing the IDs. */
+   range 0..count-1. If the plate is listed, it has ID 0, but ID 0 alone does not
+   identify the plate. The catalog provider completes missing metadata without
+   changing the IDs. */
 SLIC3R_HOST_API uint32_t printing_plan_count_object_instance(const printing_plan_handle *me);
 SLIC3R_HOST_API c_printing_object_instance printing_plan_get_object_instance_by_printing_catalog_id(
     const printing_plan_handle *me,
