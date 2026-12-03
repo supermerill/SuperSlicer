@@ -44,8 +44,8 @@
    model piece and copy, the plateau (Print::auxiliary_object(), which holds shared
    plate geometry), or a named synthetic entry such as the wipe tower. Internal catalog
    numbers can change without changing any of those sources. A catalog ID indexes the
-   plan's source table; PRINTING_OBJECT_INSTANCE_ID_NONE means there is no entry, but
-   the source region can still identify the plateau. The Reader's separate
+   plan's source table; PRINTING_OBJECT_INSTANCE_ID_NONE means there is no entry.
+   The Reader's separate
    GCodeProcessorResult::OBJECT_INSTANCE_ID_NONE means a movement is outside any object.
    A root is the top of an extrusion tree whose leaves contain the actual paths.
    The separate root file writes one line per tree with its source name, source bucket role mask,
@@ -300,7 +300,11 @@ void capture(const fs::path &directory, const E2E::Case &scene)
         const PrintingGroup &tail = plan.groups.back();
         REQUIRE_FALSE(tail.layers.empty());
         CHECK(tail.layers.front().print_z == scale_to_layer_coord(0.8));
-        CHECK(tail.printing_catalog_ids.size() == 2);
+        REQUIRE(tail.printing_catalog_ids.size() == 3);
+        std::multiset<std::string> tail_sources;
+        for (const PrintingObjectInstanceId id : tail.printing_catalog_ids)
+            tail_sources.insert(source(print, id));
+        CHECK(tail_sources == (std::multiset<std::string>{"objet:0/instance:0", "objet:1/instance:0", "plateau"}));
         CHECK(has_skirt("plateau", scale_to_layer_coord(1.6)));
     } else if (scene.name == "tower") {
         CHECK(std::any_of(paths.begin(), paths.end(), [](const PlanPath &path) {
@@ -427,12 +431,6 @@ std::string source(const Print &print, PrintingObjectInstanceId id)
 std::string record_plan(const Print &print, std::ostream &plan_text, std::ostream &roots_text,
                         std::vector<PlanPath> &paths)
 {
-    std::set<const LayerRegionIsland *> plate_regions;
-    if (const PrintObject *plate = print.auxiliary_object())
-        for (const Layer &layer : plate->auxiliary_layers())
-            for (const LayerSliceIsland &island : layer.islands())
-                for (const LayerRegionIsland &region : island.regions_islands())
-                    plate_regions.insert(&region);
     std::optional<coord_t> first_z;
     std::string first;
     size_t index = 0;
@@ -446,8 +444,7 @@ std::string record_plan(const Print &print, std::ostream &plan_text, std::ostrea
                 plan_text << "  tool " << tool.extruder_id << '\n';
                 roots_text << "  tool " << tool.extruder_id << '\n';
                 for (const PrintingExtrusion &extrusion : tool.extrusions) {
-                    const std::string name = (extrusion.printing_catalog_id == PRINTING_OBJECT_INSTANCE_ID_NONE &&
-                        plate_regions.count(extrusion.region_island)) ? "plateau" : source(print, extrusion.printing_catalog_id);
+                    const std::string name = source(print, extrusion.printing_catalog_id);
                     if (!extrusion.root)
                         continue;
                     const size_t first_path = paths.size();

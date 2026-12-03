@@ -2798,34 +2798,54 @@ void check_sequence_builder(Slic3r::Print &print, bool object_mode)
     const PrintObject *global = print.auxiliary_object();
     const size_t leading = object_mode && global != nullptr && std::any_of(global->auxiliary_layers().begin(), global->auxiliary_layers().end(),
         [](const Layer &) { return true; }) ? 1 : 0;
+    const ExtrusionRole roles[] = {LayerRegionIsland::SUPPORT, LayerRegionIsland::SUPPORT_INTERFACE,
+        LayerRegionIsland::PERIMETERS, LayerRegionIsland::GAP_FILLS, LayerRegionIsland::INFILLS,
+        LayerRegionIsland::IRONINGS, LayerRegionIsland::MILLS};
+    bool has_plate = false;
+    if (global != nullptr)
+        for (const Layer &layer : global->auxiliary_layers())
+            for (const LayerSliceIsland &slice : layer.islands())
+                for (const LayerRegionIsland &island : slice.regions_islands())
+                    for (const ExtrusionRole role : roles)
+                        has_plate |= island.has_extrusion(role) && !island.extrusion(role).empty();
     REQUIRE(actual.groups.size() == ordinary.groups.size() + leading);
-    REQUIRE(actual.object_instances.size() == ordinary.object_instances.size());
+    REQUIRE(actual.object_instances.size() == ordinary.object_instances.size() + has_plate);
+    if (has_plate) {
+        CHECK(actual.object_instances.front().object == global);
+        CHECK(actual.object_instances.front().object_instance_idx == 0);
+    }
+    const uint32_t catalog_offset = has_plate ? 1 : 0;
     for (size_t id = 0; id < ordinary.object_instances.size(); ++id) {
-        CHECK(actual.object_instances[id].object == ordinary.object_instances[id].object);
-        CHECK(actual.object_instances[id].object_instance_idx == ordinary.object_instances[id].object_instance_idx);
+        const uint32_t mapped = uint32_t(id) + catalog_offset;
+        CHECK(actual.object_instances[mapped].object == ordinary.object_instances[id].object);
+        CHECK(actual.object_instances[mapped].object_instance_idx == ordinary.object_instances[id].object_instance_idx);
     }
     if (leading)
-        CHECK(actual.groups.front().printing_catalog_ids.empty());
+        CHECK(actual.groups.front().printing_catalog_ids ==
+            (has_plate ? std::vector<uint32_t>{0} : std::vector<uint32_t>{}));
     using Key = std::tuple<const LayerRegionIsland *, ExtrusionRole, uint32_t>;
     struct Source { size_t group; coord_t z; extruder_index_t tool; double volume; Point first; Point last; };
     std::map<Key, Source> expected;
     std::vector<std::map<coord_t, std::set<const Layer *>>> layers(actual.groups.size());
     for (size_t g = 0; g < ordinary.groups.size(); ++g) {
-        CHECK(actual.groups[g + leading].printing_catalog_ids == ordinary.groups[g].printing_catalog_ids);
+        std::vector<uint32_t> group_ids;
+        for (const uint32_t id : ordinary.groups[g].printing_catalog_ids)
+            group_ids.push_back(id + catalog_offset);
+        if (!object_mode && has_plate)
+            group_ids.push_back(0);
+        CHECK(actual.groups[g + leading].printing_catalog_ids == group_ids);
         for (const Printing::PrintingLayerGroup &layer : ordinary.groups[g].layers) {
             layers[g + leading][layer.print_z].insert(layer.layers.begin(), layer.layers.end());
             for (const Printing::PrintingToolGroup &tool : layer.tool_groups)
                 for (const Printing::PrintingExtrusion &extrusion : tool.extrusions) {
                     REQUIRE(extrusion.root != nullptr);
-                    const Key key{extrusion.region_island, extrusion.sregion_island_role, extrusion.printing_catalog_id};
+                    const Key key{extrusion.region_island, extrusion.sregion_island_role,
+                        extrusion.printing_catalog_id + catalog_offset};
                     REQUIRE(expected.emplace(key, Source{g + leading, layer.print_z, tool.extruder_id,
                         extrusion.root->total_volume(), extrusion.root->first_point(), extrusion.root->last_point()}).second);
                 }
         }
     }
-    const ExtrusionRole roles[] = {LayerRegionIsland::SUPPORT, LayerRegionIsland::SUPPORT_INTERFACE,
-        LayerRegionIsland::PERIMETERS, LayerRegionIsland::GAP_FILLS, LayerRegionIsland::INFILLS,
-        LayerRegionIsland::IRONINGS, LayerRegionIsland::MILLS};
     // Each source layer is projected independently; marked local layers select one copy.
     for (size_t object_index = 0; object_index <= print.objects().size(); ++object_index) {
         const bool is_global = object_index == print.objects().size();
@@ -2838,14 +2858,12 @@ void check_sequence_builder(Slic3r::Print &print, bool object_mode)
             for (size_t copy = 0; copy < copies; ++copy) {
                 if (!is_global && owner != nullptr && owner->object_instance_idx != copy)
                     continue;
-                uint32_t id = Printing::PRINTING_OBJECT_INSTANCE_ID_NONE;
+                uint32_t id = 0;
                 size_t group = 0;
                 Point shift(0, 0);
                 if (!is_global) {
-                    const auto instance = std::find_if(ordinary.object_instances.begin(), ordinary.object_instances.end(),
-                        [object, copy](const Printing::PrintingObjectInstance &item) { return item.object == object && item.object_instance_idx == copy; });
-                    REQUIRE(instance != ordinary.object_instances.end());
-                    id = uint32_t(instance - ordinary.object_instances.begin());
+                    id = Test::Plugins::catalog_id_for_source(ordinary, object, copy);
+                    REQUIRE(ordinary.object_instance(id) != nullptr);
                     shift = object->instances()[copy].shift;
                     if (object_mode) {
                         const auto target = std::find_if(ordinary.groups.begin(), ordinary.groups.end(),
@@ -2853,6 +2871,7 @@ void check_sequence_builder(Slic3r::Print &print, bool object_mode)
                         REQUIRE(target != ordinary.groups.end());
                         group = size_t(target - ordinary.groups.begin()) + leading;
                     }
+                    id += catalog_offset;
                 }
                 layers[group][layer.scaled_print_z()].insert(&layer);
                 for (const LayerSliceIsland &slice : layer.islands())
@@ -2961,13 +2980,10 @@ void check_stack_sequence_sources(Slic3r::Print &print)
             std::set<UnitKey> layer_units;
             for (const Printing::PrintingToolGroup &tool : layer.tool_groups)
                 for (const Printing::PrintingExtrusion &extrusion : tool.extrusions) {
-                    const PrintObject *object = global;
-                    size_t copy = 0;
-                    if (extrusion.printing_catalog_id != Printing::PRINTING_OBJECT_INSTANCE_ID_NONE) {
-                        REQUIRE(extrusion.printing_catalog_id < plan.object_instances.size());
-                        object = plan.object_instances[extrusion.printing_catalog_id].object;
-                        copy = plan.object_instances[extrusion.printing_catalog_id].object_instance_idx;
-                    }
+                    const Printing::PrintingObjectInstance *instance = plan.object_instance(extrusion.printing_catalog_id);
+                    REQUIRE(instance != nullptr);
+                    const PrintObject *object = instance->object;
+                    const size_t copy = instance->object_instance_idx;
                     const Key key{extrusion.region_island, extrusion.sregion_island_role, object, copy};
                     REQUIRE(expected.count(key) == 1);
                     CHECK(visited.insert(key).second);
@@ -3130,7 +3146,18 @@ TEST_CASE("By object builder preserves source plans through the STL export catal
             REQUIRE(print.object(0).layer_count() > 1);
             CHECK(print.object(0).layer(0).scaled_print_z() < scale_to_layer_coord(0.6));
             CHECK(print.object(0).layers().back().scaled_print_z() > scale_to_layer_coord(0.6));
-            REQUIRE(print.printing_plan()->groups.back().printing_catalog_ids.size() == 2);
+            const Printing::PrintingPlan &plan = *print.printing_plan();
+            const uint32_t plate = Test::Plugins::catalog_id_for_source(plan, print.auxiliary_object(), 0);
+            const uint32_t first = Test::Plugins::catalog_id_for_source(plan, &print.object(0), 0);
+            const uint32_t second = Test::Plugins::catalog_id_for_source(plan, &print.object(0), 1);
+            REQUIRE(plan.object_instance(first) != nullptr);
+            REQUIRE(plan.object_instance(second) != nullptr);
+            std::vector<uint32_t> expected_ids{first, second};
+            if (config.opt_int("skirts") > 0) {
+                REQUIRE(plan.object_instance(plate) != nullptr);
+                expected_ids.push_back(plate);
+            }
+            CHECK(plan.groups.back().printing_catalog_ids == expected_ids);
             REQUIRE_FALSE(print.printing_plan()->groups.back().layers.empty());
             CHECK(print.printing_plan()->groups.back().layers.front().print_z >= scale_to_layer_coord(0.6));
         }

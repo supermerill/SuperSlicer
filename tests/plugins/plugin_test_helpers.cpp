@@ -178,6 +178,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Plugins/WipeTower/ToolChangeWipe.hpp"
 #include "libslic3r/Plugins/WipeTower/WipeTowerManager.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
+#include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/SLA/SLAPrintConfig.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
 #include "plugins_cpp/FlatAreaLayerHeight/FlatAreaLayerHeight.hpp"
@@ -188,6 +189,8 @@ Representative direct calls (branches are not a timeline):
 
 namespace Slic3r::Test::Plugins {
 
+// Search existing catalog entries without registering or modifying a source.
+uint32_t catalog_id_for_source(const Printing::PrintingPlan &plan, const PrintObject *object, size_t instance);
 // Reject a plugin without a validated table, then dispatch in the Print's
 // context. Borrow the payload for the call; it must match the step and Print.
 void run_pipeline_plugin(Orchestrator &host, Print &print, slicing_step_t step, Plugin &plugin, void *payload);
@@ -925,6 +928,14 @@ void activate_plugin_or_fail(Slic3r::Orchestrator &orchestrator, const char *plu
 } // namespace
 
 namespace Slic3r::Test::Plugins {
+
+uint32_t catalog_id_for_source(const Printing::PrintingPlan &plan, const PrintObject *object, size_t instance)
+{
+    for (uint32_t id = 0; id < plan.object_instances.size(); ++id)
+        if (plan.object_instances[id].object == object && plan.object_instances[id].object_instance_idx == instance)
+            return id;
+    return Printing::PRINTING_OBJECT_INSTANCE_ID_NONE;
+}
 
 // A function-local static caches successful initialization once per process; this no-argument
 // void function registers and activates providers in the process-wide Orchestrator.

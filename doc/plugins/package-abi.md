@@ -199,6 +199,14 @@ Existing 5.x packages remain compatible without reconstruction. The C++
 `Object::default_region_config(print)` and its Python counterpart delegate to the
 host resolver instead of duplicating that rule in each language.
 
+With PrintingPlan 7.0 (`slic3r_printing_plan.h`), the supplied builders register
+the plate first (ID 0) only when it has printable work and assign its auxiliary
+extrusions to that entry. Any builder that includes the plate must register it
+first. A replacement `STEP_ORDERING` builder may leave these roots at `NONE`
+(`SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE`), which consumers must still accept.
+Use `is_model_backed()` to identify a model copy, `model_instance_numbers()` for
+its zero-based copy number, and the catalog ID for source identity.
+
 Data-tree 5.7 adds `object_get_convex_hull_bounding_box()`: the centered XY bounds
 of the transformed printable hull above the bed, without an instance shift. The
 object ordering compares these edges, shifted by each instance, for the XY sort

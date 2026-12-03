@@ -23,6 +23,8 @@ auxiliary PrintObject and has no model. Use object_has_model() on the source
 to identify a model instance; a non-null source alone is not enough. In C++
 and Python, use is_model_backed() instead, and use has_object() only to check
 whether the source is available.
+Use the dense rank among model copies for masks, commands and placeholders
+that number copies. Internal markers and Bambu identity fields use catalog IDs.
 */
 
 #include <stdint.h>
@@ -155,9 +157,11 @@ SLIC3R_HOST_API plugin_property_container_handle *printing_plan_get_properties_m
    object must belong to a Print, outlive the plan, and have an instance at the
    given index. Pass null synthetic metadata for a source object. The plate
    (Print's auxiliary object without a model) starts with the name "Plate"
-   and no outline. IDs follow first-registration order and are never reassigned;
-   a producer that includes the plate must register it first to give it ID 0. For a
-   synthetic entry, object must be null and object_instance_idx must be UINT64_MAX.
+   and no outline. IDs follow first-registration order and are never reassigned.
+   Any builder that includes the plate must register it first, giving it ID 0.
+   The supplied builders register it only when it has printable work.
+   For a synthetic entry, object must be null and
+   object_instance_idx must be UINT64_MAX.
    The plan copies synthetic_name and synthetic_outline; both must be non-null
    and non-empty, and the outline must have nonzero area. Failure returns
    UINT32_MAX without changing the catalog. */
@@ -175,9 +179,8 @@ SLIC3R_HOST_API int32_t printing_plan_set_object_instance_metadata(
     printing_plan_handle *me, uint32_t id, const char *name,
     const polygon_handle *outline);
 /* Enumerate and resolve the plan-level instance catalog. IDs are dense in the
-   range 0..count-1. If the plate is listed, it has ID 0, but ID 0 alone does not
-   identify the plate. The catalog provider completes missing metadata without
-   changing the IDs. */
+   range 0..count-1. ID 0 alone does not identify the plate. The catalog provider
+   completes missing metadata without changing the IDs. */
 SLIC3R_HOST_API uint32_t printing_plan_count_object_instance(const printing_plan_handle *me);
 SLIC3R_HOST_API c_printing_object_instance printing_plan_get_object_instance_by_printing_catalog_id(
     const printing_plan_handle *me,

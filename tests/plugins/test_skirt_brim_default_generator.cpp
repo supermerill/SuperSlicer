@@ -801,19 +801,20 @@ TEST_CASE("Final plan places each generated brim around its source instance", "[
                             if (source == brim_sources.end() || !extrusion.root)
                                 continue;
                             ++roots;
-                            if (extrusion.printing_catalog_id < plan->object_instances.size())
-                                ++instance_roots.at(plan->object_instances[extrusion.printing_catalog_id].object_instance_idx);
+                            const Printing::PrintingObjectInstance *entry = plan->object_instance(extrusion.printing_catalog_id);
+                            REQUIRE(entry != nullptr);
+                            REQUIRE(entry->object == (mode == "global" ? prepared.print.auxiliary_object() : &object));
+                            if (entry->object == &object)
+                                ++instance_roots.at(entry->object_instance_idx);
                             Polygons coverage;
                             collect_diagnostic_brim_coverage(*extrusion.root, coverage);
                             for (const Polygon &polygon : coverage) {
                                 BoundingBox box(polygon.points);
                                 size_t instance = copies;
-                                if (extrusion.printing_catalog_id < plan->object_instances.size()) {
-                                    const Printing::PrintingObjectInstance &entry = plan->object_instances[extrusion.printing_catalog_id];
-                                    REQUIRE(entry.object == &object);
-                                    instance = entry.object_instance_idx;
+                                if (entry->object == &object) {
+                                    instance = entry->object_instance_idx;
                                 } else {
-                                    // Global brim has no catalog id: spatially assign its disconnected coverage to the nearest cube.
+                                    // Assign the plate brim's disconnected coverage to the nearest cube.
                                     double distance = 1e100;
                                     for (size_t candidate = 0; candidate < copies; ++candidate) {
                                         const double candidate_distance = (box.center() - expected[candidate].center()).cast<double>().squaredNorm();

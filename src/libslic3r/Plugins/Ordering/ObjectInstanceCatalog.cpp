@@ -34,7 +34,8 @@ owns print-wide auxiliary layers and has no model. The provider uses only plugin
 views and checks that the plate's local index is zero.
 Registration names the plate; it has no outline and its metadata cannot be edited.
 Model and synthetic names are reserved before colliding model copies receive
-catalog-ID suffixes. The plate name does not affect model names.
+suffixes based on their zero-based rank among model copies. Neither the plate
+name nor its catalog ID affects model names.
 The plan owns all names and outlines; IDs and source associations never change.
 Temporary outline storage belongs to the call, not to the empty session.
 
@@ -259,10 +260,11 @@ void populate_object_instance_catalog(
         if (instance.is_model_backed()) ++name_counts[instance.name()];
     }
     // Reserve originals first so a generated suffix cannot steal an existing unique name.
+    const std::vector<uint32_t> copy_numbers = model_instance_numbers(ConstPrintingPlan(plan.handle()));
     for (uint32_t id = 0; id < count; ++id) {
         const PrintingObjectInstance instance = plan.object_instance(id);
         if (!instance.is_model_backed() || name_counts[instance.name()] < 2) continue;
-        const std::string base = instance.name() + "_id_" + std::to_string(id);
+        const std::string base = instance.name() + "_id_" + std::to_string(copy_numbers[id]);
         std::string name = base;
         uint32_t suffix = 0;
         while (reserved_names.count(name) != 0) name = base + "_" + std::to_string(++suffix);

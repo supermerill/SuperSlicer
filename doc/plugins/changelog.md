@@ -12,7 +12,11 @@
 - The C++ and Python SDKs add `is_model_backed()` on PrintingPlan catalog
   entries and `model_instance_numbers()`. Model entries receive consecutive
   copy numbers starting at zero in catalog order; other entries receive
-  `UINT32_MAX` in C++ or `None` in Python. The C ABI is unchanged.
+  `UINT32_MAX` in C++ or `None` in Python. These helpers do not change the C ABI.
+
+- The bundled plan builders register the plate at catalog ID 0 when it has
+  printable work. Its extrusion roots use that ID instead of `NONE`, and model
+  catalog IDs shift by one. Copy numbers do not change. PrintingPlan stays at 7.0.
 
 - Volume 3.0 includes the non-printing `NoTravel` helper mesh (type 14).
   C++ and Python expose `is_no_travel()`. Projects preserve these meshes,

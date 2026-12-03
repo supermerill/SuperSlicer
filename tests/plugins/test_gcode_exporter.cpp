@@ -6051,7 +6051,10 @@ TEST_CASE("Bambu archives preserve wrapped reference bytes and fixed identity fo
     InputsPrint cube("gcode.exporter.simple", directory.path(), false,
         {{"seam_visibility", "0"}, {"gcode_flavor", "bambu"}, {"gcode_label_objects", "firmware"}});
     const std::string special = u8"<cube & \"quoted\" \\ café>";
-    cube.print.mutable_printing_plan().object_instances.front().name = special;
+    Printing::PrintingPlan &plan = cube.print.mutable_printing_plan();
+    const uint32_t copy_id = Test::Plugins::catalog_id_for_source(plan, &cube.print.object(0), 0);
+    REQUIRE(plan.object_instance(copy_id) != nullptr);
+    plan.object_instances[copy_id].name = special;
     DynamicPrintConfig config = cube.print.full_print_config();
     config.set_deserialize_strict("perimeters", "2");
     config.set_key_value("start_gcode", new ConfigOptionString("; " + special));
@@ -6531,7 +6534,9 @@ TEST_CASE("Bambu label styles distinguish real and synthetic catalogs", "[plugin
     ScopedTestDirectory directory;
     InputsPrint cube("gcode.exporter.simple", directory.path(), false);
     Printing::PrintingPlan &plan = cube.print.mutable_printing_plan();
-    const Printing::PrintingObjectInstance original = plan.object_instances.front();
+    const uint32_t copy_id = Test::Plugins::catalog_id_for_source(plan, &cube.print.object(0), 0);
+    REQUIRE(plan.object_instance(copy_id) != nullptr);
+    const Printing::PrintingObjectInstance original = *plan.object_instance(copy_id);
     plan.object_instances.assign(2, original);
     DynamicPrintConfig config = cube.print.full_print_config();
     for (const std::string &style : {std::string("both"), std::string("octoprint")}) {

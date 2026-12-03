@@ -740,6 +740,8 @@ printing_extrusion_handle *printing_tool_group_append_extrusion_clone(
     const Slic3r::Printing::PrintingToolGroup *tool_group = Slic3r::to_tool_group(me);
     const Slic3r::LayerRegionIsland *region_island = Slic3r::to_region_island(source_region_island);
     const Slic3r::ExtrusionRole role = Slic3r::to_extrusion_role(source_role);
+    // NONE allows a root without a catalog source; print-wide work from the
+    // supplied builders uses the plate entry.
     if (!Slic3r::plan_owns_tool_group(printing_plan, tool_group) ||
         (printing_catalog_id != Slic3r::Printing::PRINTING_OBJECT_INSTANCE_ID_NONE &&
          printing_plan->object_instance(printing_catalog_id) == nullptr))

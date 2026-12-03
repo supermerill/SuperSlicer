@@ -47,7 +47,8 @@ Each stack becomes one group, with several instances when close copies join.
 Global auxiliary geometry inside the shared first-layer prefix joins its band's
 shared group in increasing Z, even above the height limit. Outside that prefix,
 global geometry below the limit precedes the same band's stacks, and geometry at
-or above the limit joins its tail group. Local auxiliary layers
+or above the limit joins its tail group. A scan before the first band registers
+the plate before any copy when it has printable work. Local auxiliary layers
 marked with an owner are included only for that instance; unmarked local layers
 are reproduced for every copy. Sources remain unchanged.
 The provider owns object order, height step, height limit, island and first-layer settings.
@@ -59,6 +60,7 @@ XY orders compare transformed hull edges on the plate, keeping source order on t
         ByObjectPlanBuilder::pipeline_setup() -> allocate an empty session
         ByObjectPlanBuilder::pipeline_run() -> replace the plan
             build_plan_by_object() -> order instances and visit event bands
+                register_plate_if_printing() -> reserve the first source ID before visiting any band
                 append_shared_band() -> clone prefix and tail intersections by Z
                     append_by_layer_object_layers() -> merge selected instance layers
                     append_print_auxiliary_layers_to_group() -> merge global layers
@@ -96,9 +98,10 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall cal
 
 // Clone selected object and global auxiliary layers in one half-open Z band.
 // Scan before appending so an empty band adds no group. Supplied instances retain
-// the configured copy order for shared prefixes; tails use model order. Sources remain borrowed;
+// the configured copy order for shared prefixes; tails use model order. Printable
+// plate layers use the ID registered before the band walk. Sources remain borrowed;
 // cancellation, invalid owners and allocation failures propagate.
-void append_shared_band(const Print &print, PrintingPlan &plan, coord_t lo, coord_t hi,
+void append_shared_band(const Print &print, PrintingPlan &plan, uint32_t plate_id, coord_t lo, coord_t hi,
     PluginCall call, const std::vector<SourceInstance> *instances = nullptr);
 
 // Build plate-wide stacks from selected layers in a half-open Z band,
@@ -136,6 +139,7 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall cal
         effective_record_mode(events) == Slic3r::CustomGCode::MultiAsSingle;
     /* Do not clear a usable plan after cancellation has already been requested. */
     plan.clear();
+    const uint32_t plate_id = register_plate_if_printing(print, plan, call);
     call.throw_if_cancelled();
     const std::vector<SourceInstance> instances =
         ordered_source_instances_for_object_plan(print, call);
@@ -174,20 +178,20 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall cal
                 clearance_tool = extruder_index_t(row.extruder - 1);
         }
         if (first_layer_group)
-            append_shared_band(print, plan, lo, std::min(hi, prefix_end), call, &instances);
+            append_shared_band(print, plan, plate_id, lo, std::min(hi, prefix_end), call, &instances);
         const coord_t stack_lo = std::max(lo, prefix_end), stack_hi = std::min(hi, stack_end);
         if (stack_lo < stack_hi) {
             LayerExtrusionFilter filter;
             filter.print_z_interval = std::make_pair(stack_lo, stack_hi);
-            append_print_auxiliary_group(print, plan, call, filter);
+            append_print_auxiliary_group(print, plan, plate_id, call, filter);
             append_island_groups(print, plan, instances, height_step_range, stack_lo, stack_hi, clearance_tool, call);
         }
         if (object_step_max_z > 0)
-            append_shared_band(print, plan, std::max({lo, prefix_end, object_step_max_z}), hi, call);
+            append_shared_band(print, plan, plate_id, std::max({lo, prefix_end, object_step_max_z}), hi, call);
     }
 }
 
-void append_shared_band(const Print &print, PrintingPlan &plan, coord_t lo, coord_t hi,
+void append_shared_band(const Print &print, PrintingPlan &plan, uint32_t plate_id, coord_t lo, coord_t hi,
     PluginCall call, const std::vector<SourceInstance> *instances)
 {
     if (lo >= hi)
@@ -241,7 +245,7 @@ void append_shared_band(const Print &print, PrintingPlan &plan, coord_t lo, coor
     } else {
         append_by_layer_object_layers(print, plan, group, indices, call, filter, false);
     }
-    append_print_auxiliary_layers_to_group(print, plan, group, indices, call, filter);
+    append_print_auxiliary_layers_to_group(print, plan, plate_id, group, indices, call, filter);
     sort_layer_groups_by_print_z(group, call);
 }
 

@@ -121,9 +121,9 @@ Clone every printable role bucket of region_island for one object instance.
 
 The source tree is object-local. The appended plan clone is translated by
 instance_shift immediately, so later ordering and G-code code can read plan
-coordinates directly.
+coordinates directly. Return true if at least one root was cloned.
 */
-void append_region_island_instance_extrusions(PrintingPlan &plan,
+bool append_region_island_instance_extrusions(PrintingPlan &plan,
                                               PrintingLayerGroup &layer_group,
                                               const LayerRegionIsland &region_island,
                                               c_point instance_shift,
@@ -138,9 +138,10 @@ entries itself and leaves source geometry unchanged.
 
 Normal object layers and auxiliary layers share the same LayerIsland tree once
 their raw slices have been recomputed. Keeping this traversal shared prevents
-print-level helper layers from needing their own ordering model.
+print-level helper layers from needing their own ordering model. Return true
+if at least one root was cloned.
 */
-void append_layer_instance_extrusions(PrintingPlan &plan,
+bool append_layer_instance_extrusions(PrintingPlan &plan,
                                       PrintingLayerGroup &layer_group,
                                       const Layer &layer,
                                       c_point instance_shift,
@@ -148,16 +149,21 @@ void append_layer_instance_extrusions(PrintingPlan &plan,
                                       PluginCall call,
                                       const LayerExtrusionFilter &filter = {});
 
-/*
-Append the hidden print-level auxiliary object to an existing by-layer group.
+// Register print.auxiliary_object(), the plate's sole instance at index 0 and
+// shift zero, if it has printable work. Return its ID or NONE if there is no
+// work. Call before any other registration to obtain ID 0, then pass the
+// result as plate_id to the helpers below.
+uint32_t register_plate_if_printing(const Print &print, PrintingPlan &plan, PluginCall call);
 
-The auxiliary object has exactly one logical instance at shift zero. Its layers
-are already in platter coordinates, so they must not be duplicated for real
-object instances.
+/*
+Append print-wide auxiliary layers and list the plate ID once if any root is cloned.
+The plate has one logical instance at shift zero. Its layers are already in
+plate coordinates, so do not duplicate them for model copies.
 The optional filter selects source layers by its half-open Z interval.
 */
 void append_print_auxiliary_layers_to_group(const Print &print,
                                             PrintingPlan &plan,
+                                            uint32_t plate_id,
                                             PrintingGroup &group,
                                             std::map<coord_t, uint32_t> &layer_index_by_print_z,
                                              PluginCall call,
@@ -165,12 +171,14 @@ void append_print_auxiliary_layers_to_group(const Print &print,
 
 /*
 Create the leading group used by complete-object plans for global helper
-layers. Return false if there is no auxiliary work or the group cannot be created.
+layers. Return true if a group was created, even if it holds only layer context
+and no cloned roots.
 The optional filter selects source layers by its half-open Z interval.
 */
 bool append_print_auxiliary_group(
     const Print &print,
     PrintingPlan &plan,
+    uint32_t plate_id,
     PluginCall call,
     const LayerExtrusionFilter &filter = {});
 

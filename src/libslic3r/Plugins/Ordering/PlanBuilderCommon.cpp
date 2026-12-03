@@ -32,6 +32,8 @@ the builder with any partial clones still owned by the plan.
         order_instances_by_nearest() -> greedy walk from the origin
     append_by_layer_object_layers() -> merge selected object and local auxiliary layers by Z
         append_layer_instance_extrusions() -> clone each selected instance placement
+    register_plate_if_printing() -> reserve the first catalog ID on finding printable plate work
+        region_island_has_printable_extrusions() -> use the same test as cloning
     append_print_auxiliary_group() -> create a leading global group
         append_print_auxiliary_layers_to_group() -> merge global layers by Z
             layer_group_for_print_z() -> find or append a Z bucket
@@ -123,29 +125,38 @@ static void order_instances_by_nearest(
 // Serialize an optional enum setting; missing settings produce an empty value.
 static std::string config_string_value(const Config &config, const char *key);
 
+// Scan print.auxiliary_object() without a Z limit. Register its sole instance
+// (index 0, shift zero) on the first printable region, or return NONE without
+// adding an entry. Call before other registrations to obtain ID 0, then use
+// the result as plate_id. The plan borrows the plate; cancellation or failed
+// registration propagates.
+uint32_t register_plate_if_printing(const Print &print, PrintingPlan &plan, PluginCall call);
+
 /*
 Create the leading group used by complete-object plans for global helper
-layers. Return false if there is no auxiliary work or the group cannot be created.
+layers. Return true if a group was created, even if it holds only layer context
+and no cloned roots.
 The optional half-open Z interval selects source layers before cloning. The plan
 owns copies; cancellation and allocation failures propagate without changing sources.
 */
 bool append_print_auxiliary_group(
     const Print &print,
     PrintingPlan &plan,
+    uint32_t plate_id,
     PluginCall call,
     const LayerExtrusionFilter &filter);
 
 /*
-Append the hidden print-level auxiliary object to an existing by-layer group.
-
-The auxiliary object has exactly one logical instance at shift zero. Its layers
-are already in platter coordinates, so they must not be duplicated for real
-object instances.
+Append print-wide auxiliary layer context and cloned roots. List the registered
+plate ID once if any root is cloned.
+The plate has one logical instance at shift zero. Its layers are already in
+plate coordinates, so do not duplicate them for model copies.
 The optional half-open Z interval selects source layers. The plan owns copies;
 cancellation and allocation failures propagate without changing sources.
 */
 void append_print_auxiliary_layers_to_group(const Print &print,
                                             PrintingPlan &plan,
+                                            uint32_t plate_id,
                                             PrintingGroup &group,
                                             std::map<coord_t, uint32_t> &layer_index_by_print_z,
                                              PluginCall call,
@@ -176,9 +187,10 @@ entries itself and leaves source geometry unchanged.
 
 Normal object layers and auxiliary layers share the same LayerIsland tree once
 their raw slices have been recomputed. Keeping this traversal shared prevents
-print-level helper layers from needing their own ordering model.
+print-level helper layers from needing their own ordering model. Return true
+if at least one root was cloned.
 */
-void append_layer_instance_extrusions(PrintingPlan &plan,
+bool append_layer_instance_extrusions(PrintingPlan &plan,
                                       PrintingLayerGroup &layer_group,
                                       const Layer &layer,
                                       c_point instance_shift,
@@ -191,9 +203,9 @@ Clone every printable role bucket of region_island for one object instance.
 
 The source tree is object-local. The appended plan clone is translated by
 instance_shift immediately, so later ordering and G-code code can read plan
-coordinates directly.
+coordinates directly. Return true if at least one root was cloned.
 */
-void append_region_island_instance_extrusions(PrintingPlan &plan,
+bool append_region_island_instance_extrusions(PrintingPlan &plan,
                                               PrintingLayerGroup &layer_group,
                                               const LayerRegionIsland &region_island,
                                               c_point instance_shift,
@@ -365,9 +377,28 @@ static std::string config_string_value(const Config &config, const char *key)
     return option == nullptr ? std::string() : ConfigOption(option).serialize();
 }
 
+uint32_t register_plate_if_printing(const Print &print, PrintingPlan &plan, PluginCall call)
+{
+    call.throw_if_cancelled();
+    const Object plate = print.auxiliary_object();
+    for (uint32_t layer_idx = 0; layer_idx < plate.auxiliary_layer_count(); ++layer_idx) {
+        call.throw_if_cancelled();
+        const Layer layer = plate.auxiliary_layer(layer_idx);
+        for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
+            call.throw_if_cancelled();
+            const LayerIsland island = layer.island(island_idx);
+            for (uint32_t region_idx = 0; region_idx < island.region_island_count(); ++region_idx)
+                if (region_island_has_printable_extrusions(island.region_island(region_idx), call))
+                    return plan.find_or_add_object_instance(plate, 0);
+        }
+    }
+    return SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE;
+}
+
 bool append_print_auxiliary_group(
     const Print &print,
     PrintingPlan &plan,
+    uint32_t plate_id,
     PluginCall call,
     const LayerExtrusionFilter &filter)
 {
@@ -394,13 +425,14 @@ bool append_print_auxiliary_group(
 
     std::map<coord_t, uint32_t> layer_index_by_print_z;
     append_print_auxiliary_layers_to_group(
-        print, plan, group, layer_index_by_print_z, call, filter);
+        print, plan, plate_id, group, layer_index_by_print_z, call, filter);
     sort_layer_groups_by_print_z(group, call);
     return true;
 }
 
 void append_print_auxiliary_layers_to_group(const Print &print,
                                             PrintingPlan &plan,
+                                            uint32_t plate_id,
                                             PrintingGroup &group,
                                             std::map<coord_t, uint32_t> &layer_index_by_print_z,
                                              PluginCall call,
@@ -411,11 +443,8 @@ void append_print_auxiliary_layers_to_group(const Print &print,
     if (auxiliary_object.auxiliary_layer_count() == 0)
         return;
 
-    /*
-    Print-level auxiliary layers are global work, not per-object work. They do
-    not receive an object-instance ID; clone each source root once with a zero
-    shift.
-    */
+    const c_point shift = auxiliary_object.instance_shift(0);
+    bool emitted = false;
     for (uint32_t layer_idx = 0; layer_idx < auxiliary_object.auxiliary_layer_count(); ++layer_idx) {
         call.throw_if_cancelled();
         const Layer layer = auxiliary_object.auxiliary_layer(layer_idx);
@@ -426,9 +455,11 @@ void append_print_auxiliary_layers_to_group(const Print &print,
             layer_group_for_print_z(
                 group, layer_index_by_print_z, layer.print_z(), call);
         append_layer_once(layer_group, layer, call);
-        append_layer_instance_extrusions(
-            plan, layer_group, layer, c_point{}, UINT32_MAX, call, filter);
+        emitted |= append_layer_instance_extrusions(
+            plan, layer_group, layer, shift, plate_id, call, filter);
     }
+    if (emitted)
+        group.append_printing_catalog_id(plan, plate_id);
 }
 
 PrintingLayerGroup layer_group_for_print_z(PrintingGroup &group,
@@ -472,7 +503,7 @@ void append_layer_once(
     layer_group.append_layer(layer);
 }
 
-void append_layer_instance_extrusions(PrintingPlan &plan,
+bool append_layer_instance_extrusions(PrintingPlan &plan,
                                       PrintingLayerGroup &layer_group,
                                       const Layer &layer,
                                       const c_point instance_shift,
@@ -482,7 +513,8 @@ void append_layer_instance_extrusions(PrintingPlan &plan,
 {
     if (filter.print_z_interval &&
         (layer.print_z() < filter.print_z_interval->first || layer.print_z() >= filter.print_z_interval->second))
-        return;
+        return false;
+    bool emitted = false;
     for (uint32_t island_idx = 0; island_idx < layer.island_count(); ++island_idx) {
         call.throw_if_cancelled();
         if (filter.island_indices != nullptr &&
@@ -495,18 +527,19 @@ void append_layer_instance_extrusions(PrintingPlan &plan,
             /*
             The layer tree already encodes the region/extruder split. The plan
             only clones the printable role buckets and applies the caller's
-            instance shift when this layer belongs to a real object copy.
+            source instance shift.
             */
-            append_region_island_instance_extrusions(plan, layer_group,
+            emitted |= append_region_island_instance_extrusions(plan, layer_group,
                                                      island.region_island(region_island_idx),
                                                      instance_shift,
                                                      printing_catalog_id,
                                                      call);
         }
     }
+    return emitted;
 }
 
-void append_region_island_instance_extrusions(PrintingPlan &plan,
+bool append_region_island_instance_extrusions(PrintingPlan &plan,
                                               PrintingLayerGroup &layer_group,
                                               const LayerRegionIsland &region_island,
                                               const c_point instance_shift,
@@ -515,12 +548,13 @@ void append_region_island_instance_extrusions(PrintingPlan &plan,
 {
     call.throw_if_cancelled();
     if (!region_island_has_printable_extrusions(region_island, call))
-        return;
+        return false;
 
     const extruder_index_t extruder_id = region_island.extruder_id();
     PrintingToolGroup tool_group = tool_group_for_extruder(
         layer_group, extruder_id, call);
 
+    bool emitted = false;
     for (const raw_extrusion_role role : k_region_island_roles) {
         call.throw_if_cancelled();
         if (!region_island.has_extrusion(role))
@@ -547,9 +581,11 @@ void append_region_island_instance_extrusions(PrintingPlan &plan,
         it here makes the plan self-contained in platter coordinates.
         */
         translate_extrusion_tree(extrusion.mutable_root(), instance_shift, call);
+        emitted = true;
     }
 
     append_region_island_once(tool_group, region_island, call);
+    return emitted;
 }
 
 static bool region_island_has_printable_extrusions(

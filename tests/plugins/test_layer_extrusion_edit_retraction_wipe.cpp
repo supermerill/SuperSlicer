@@ -144,7 +144,7 @@ void check_wipe_gaps(Print &print, const LayerRegionIsland *region, uint32_t cat
             const slic3r_api::ConstPrintingPlan plan_view(reinterpret_cast<const printing_plan_handle *>(&plan));
             const c_point shift = plan_view.object_instance_shift(slic3r_api::ConstPrintingExtrusion(
                 reinterpret_cast<const printing_extrusion_handle *>(&extrusion)));
-            if (catalog == PRINTING_OBJECT_INSTANCE_ID_NONE) {
+            if (catalog == PRINTING_OBJECT_INSTANCE_ID_NONE || target_layer->object() == print.auxiliary_object()) {
                 CHECK(shift.x == 0);
                 CHECK(shift.y == 0);
             }
@@ -631,6 +631,9 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
     Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, Orchestrator::instance(), print);
     PrintingPlan &plan = print.mutable_printing_plan();
     const slic3r_api::ConstPrintingPlan original_plan(reinterpret_cast<const printing_plan_handle *>(&plan));
+    const uint32_t plate_id = Test::Plugins::catalog_id_for_source(plan, print.auxiliary_object(), 0);
+    if (shape == Shape::SkirtPair)
+        REQUIRE(plate_id != PRINTING_OBJECT_INSTANCE_ID_NONE);
     const LayerRegionIsland *region = nullptr;
     uint32_t catalog = PRINTING_OBJECT_INSTANCE_ID_NONE;
     uint32_t source_catalog = PRINTING_OBJECT_INSTANCE_ID_NONE;
@@ -681,7 +684,7 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
                             continue;
                         const slic3r_api::Layer owner = view.region(0).layer();
                         const bool selected = shape == Shape::BrimPair || shape == Shape::OutsideBrims ? slic3r_api::layer_is_brim(owner) :
-                            shape == Shape::SkirtPair ? extrusion.printing_catalog_id == PRINTING_OBJECT_INSTANCE_ID_NONE :
+                            shape == Shape::SkirtPair ? extrusion.printing_catalog_id == plate_id :
                             owner.properties().get(slic3r_api::LayerSupportProperty::key) != nullptr;
                         if (selected) {
                             auxiliary_region = extrusion.region_island;
@@ -695,10 +698,16 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
             catalog = auxiliary_catalog;
             if (shape != Shape::GlobalToSupport)
                 source_region = auxiliary_region;
-            source_catalog = shape == Shape::GlobalToSupport ? PRINTING_OBJECT_INSTANCE_ID_NONE :
-                (catalog == 0 ? 1 : 0);
+            source_catalog = PRINTING_OBJECT_INSTANCE_ID_NONE;
             if (shape != Shape::GlobalToSupport) {
-                REQUIRE(original_plan.object_instance_count() == 2);
+                const PrintingObjectInstance *target = plan.object_instance(catalog);
+                REQUIRE(target != nullptr);
+                REQUIRE(target->object == (catalog == plate_id ? print.auxiliary_object() : &print.object(0)));
+                REQUIRE(target->object_instance_idx < 2);
+                const size_t other_copy = catalog == plate_id ? 0 : 1 - target->object_instance_idx;
+                source_catalog = Test::Plugins::catalog_id_for_source(plan, &print.object(0), other_copy);
+                REQUIRE(plan.object_instance(source_catalog) != nullptr);
+                REQUIRE(original_plan.object_instance_count() == (plate_id == PRINTING_OBJECT_INSTANCE_ID_NONE ? 2 : 3));
                 REQUIRE(source_catalog != catalog);
                 CHECK(slic3r_api::LayerRegionIsland(reinterpret_cast<const layer_region_island_handle *>(source_region)).region(0).layer().print_z() ==
                     slic3r_api::LayerRegionIsland(reinterpret_cast<const layer_region_island_handle *>(target_region)).region(0).layer().print_z());
@@ -786,8 +795,11 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
     if (source_catalog != catalog && source_catalog != PRINTING_OBJECT_INSTANCE_ID_NONE)
         plan.groups.back().printing_catalog_ids.push_back(source_catalog);
     // Global and regionless gaps still have the real object's slices on the platter.
-    if (plan.groups.back().printing_catalog_ids.empty())
-        plan.groups.back().printing_catalog_ids.push_back(0);
+    if (plan.groups.back().printing_catalog_ids.empty() || (off_pair && catalog == plate_id)) {
+        const uint32_t copy = Test::Plugins::catalog_id_for_source(plan, &print.object(0), 0);
+        REQUIRE(plan.object_instance(copy) != nullptr);
+        plan.groups.back().printing_catalog_ids.push_back(copy);
+    }
     plan.groups.back().layers.emplace_back();
     plan.groups.back().layers.back().print_z = mask->scaled_print_z();
     if (off_pair || shape == Shape::OutsideBrims) {
@@ -1110,6 +1122,9 @@ TEST_CASE("Wipe crossing distinguishes inset radii tools instances and global sk
     uint32_t catalog = PRINTING_OBJECT_INSTANCE_ID_NONE;
     const Layer *target_layer = nullptr;
     // Interior layer three avoids top/bottom masks; the skirt instead lives on its global auxiliary layer.
+    const uint32_t plate_id = Test::Plugins::catalog_id_for_source(plan, print.auxiliary_object(), 0);
+    if (scene == Scene::Skirt)
+        REQUIRE(plate_id != PRINTING_OBJECT_INSTANCE_ID_NONE);
     constexpr size_t interior_layer_id = 3;
     for (const PrintingGroup &group : plan.groups)
         for (const PrintingLayerGroup &layer : group.layers)
@@ -1117,7 +1132,8 @@ TEST_CASE("Wipe crossing distinguishes inset radii tools instances and global sk
                 for (const PrintingExtrusion &extrusion : tool.extrusions) {
                     if (region != nullptr || extrusion.region_island == nullptr)
                         continue;
-                    const bool global = extrusion.printing_catalog_id == PRINTING_OBJECT_INSTANCE_ID_NONE;
+                    const bool global = plate_id != PRINTING_OBJECT_INSTANCE_ID_NONE &&
+                        extrusion.printing_catalog_id == plate_id;
                     if (global != (scene == Scene::Skirt))
                         continue;
                     if (!global && plan_view.object_instance(extrusion.printing_catalog_id).object_instance_idx() != 1)
@@ -1168,7 +1184,7 @@ TEST_CASE("Wipe crossing distinguishes inset radii tools instances and global sk
         }
         REQUIRE(copied);
         // Both gaps on this thin skirt domain are noncrossing in the prepared core oracle, including the outgoing chord.
-        // NONE keeps both controlled paths in platter space and must still resolve the global layer.
+        // The plate's instance 0 keeps both controlled paths in platter coordinates.
         check_wipe_gaps(print, region, catalog, 0, {
             {center, Point(bounds.max.x() + scale_i(2.), center.y()), false},
             {center, center + Point(scale_i(1.), 0), false}});

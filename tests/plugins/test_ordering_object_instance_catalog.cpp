@@ -45,7 +45,8 @@ TEST_CASE("Klipper catalog names distinguish homonymous physical copies",
     config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_object"},
         {"complete_objects_step", "0"}, {"complete_objects_sort", "object"}, {"complete_islands", "0"},
         {"complete_objects_one_first_layer", "0"}, {"gcode_label_objects", "firmware"}, {"gcode_flavor", "klipper"},
-        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"skirts", "0"}, {"brim_width", "0"},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"skirts", "1"}, {"skirt_height", "1"},
+        {"complete_objects_one_skirt", "1"}, {"skirt_per_object", "0"}, {"brim_width", "0"},
         {"perimeters", "1"}, {"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"},
         {"start_gcode", ""}, {"end_gcode", ""}, {"binary_gcode", "0"}, {"wipe_tower", "0"}});
     Model model;
@@ -69,9 +70,11 @@ TEST_CASE("Klipper catalog names distinguish homonymous physical copies",
     boost::filesystem::remove(output);
     REQUIRE(print.printing_plan() != nullptr);
     const Printing::PrintingPlan &plan = *print.printing_plan();
-    REQUIRE(plan.object_instances.size() == 3);
+    REQUIRE(plan.object_instances.size() == 4);
+    CHECK(plan.object_instances.front().object == print.auxiliary_object());
+    CHECK(plan.object_instances.front().name == "Plate");
     std::set<std::string> names;
-    for (size_t id = 0; id < plan.object_instances.size(); ++id) {
+    for (size_t id = 1; id < plan.object_instances.size(); ++id) {
         const Printing::PrintingObjectInstance &copy = plan.object_instances[id];
         REQUIRE(copy.object != nullptr);
         CHECK(names.insert(copy.name).second);
@@ -81,6 +84,8 @@ TEST_CASE("Klipper catalog names distinguish homonymous physical copies",
         if (copy.object == &print.objects()[2]) CHECK(copy.name == base + "_id_0");
         if (scene == 2 && copy.object == &print.objects()[0]) CHECK(copy.name == "Part");
         if (scene == 2 && copy.object == &print.objects()[1]) CHECK(copy.name == "Other");
+        if (scene != 2 && copy.object == &print.objects()[0]) CHECK(copy.name == base + "_id_0_1");
+        if (scene != 2 && copy.object == &print.objects()[1]) CHECK(copy.name == base + "_id_1");
     }
     CHECK(names.size() == 3);
 }

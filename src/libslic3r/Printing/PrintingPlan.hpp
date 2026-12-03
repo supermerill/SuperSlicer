@@ -147,8 +147,8 @@ struct PrintingExtrusion
     ExtrusionRole sregion_island_role = ExtrusionRole::None;
     // Owned, mutable work copy of the extrusion tree.
     ExtrusionEntityUPtr root;
-    // Plan-local ID of the source instance. UINT32_MAX means unresolved or
-    // print-level auxiliary work.
+    // Plan-local ID of the source instance, including the plate for print-wide work.
+    // NONE means no catalog entry and is not a group member ID.
     PrintingObjectInstanceId printing_catalog_id = PRINTING_OBJECT_INSTANCE_ID_NONE;
 
     PrintingExtrusion() = default;

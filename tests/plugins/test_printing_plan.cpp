@@ -2849,20 +2849,16 @@ TEST_CASE("STEP_ORDERING includes print-level auxiliary layers", "[printing][pla
     REQUIRE(print.printing_plan() != nullptr);
     REQUIRE(print.printing_plan()->groups.size() == 1);
     const PrintingGroup &group = print.printing_plan()->groups.front();
-    CHECK(group.printing_catalog_ids.empty());
+    REQUIRE(group.printing_catalog_ids == (std::vector<uint32_t>{0}));
     REQUIRE(group.layers.size() == 1);
     REQUIRE(group.layers.front().tool_groups.size() == 1);
     REQUIRE(group.layers.front().tool_groups.front().extrusions.size() == 1);
-    CHECK(group.layers.front().tool_groups.front().extrusions.front().printing_catalog_id ==
-          PRINTING_OBJECT_INSTANCE_ID_NONE);
-
-    // Attribute the already ordered skirt to the registered plate without changing its source.
+    CHECK(group.layers.front().tool_groups.front().extrusions.front().printing_catalog_id == 0);
     PrintingPlan &plan = print.mutable_printing_plan();
-    const uint32_t plate_id = plan.find_or_add_object_instance(*print.auxiliary_object(), 0);
-    REQUIRE(plate_id == 0);
+    REQUIRE(plan.object_instance(0) != nullptr);
+    CHECK(plan.object_instance(0)->object == print.auxiliary_object());
+    CHECK(plan.object_instance(0)->object_instance_idx == 0);
     PrintingGroup &registered_group = plan.groups.front();
-    registered_group.printing_catalog_ids.push_back(plate_id);
-    registered_group.layers.front().tool_groups.front().extrusions.front().printing_catalog_id = plate_id;
     std::string error;
     REQUIRE(Steps::StepExtrusionOrdering::validate_post(print, &error));
 
@@ -2874,6 +2870,119 @@ TEST_CASE("STEP_ORDERING includes print-level auxiliary layers", "[printing][pla
     registered_group.printing_catalog_ids.clear();
     REQUIRE_FALSE(Steps::StepExtrusionOrdering::validate_post(print, &error));
     CHECK(error.find("instance=plate, id=0") != std::string::npos);
+}
+
+// Own a synthetic layer whose islands retain the supplied order for stack tests.
+struct IslandStackTestLayer : Layer
+{
+    // Own polygons at Z with the supplied thickness; the optional source object remains borrowed.
+    IslandStackTestLayer(double z, const ExPolygons &slices, PrintObject *object = nullptr, double height = 0.2)
+        : Layer(1, object, scale_to_layer_coord(height), scale_to_layer_coord(z), z - height / 2., true)
+    {
+        for (const ExPolygon &slice : slices)
+            m_islands.emplace_back(new LayerSliceIsland(slice));
+    }
+};
+
+// Publish zero, one, or two skirt layers at the same Z above the first object
+// band and compare their contributions before and after rebuilding the plan.
+TEST_CASE("Plan builders register the plate before copies only for printable plate work",
+          "[plugins][printing-plan][plate-catalog][plan-builder-common]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool by_object = GENERATE(false, true);
+    const int contributions = GENERATE(0, 1, 2);
+    const std::string builder = by_object ? "ordering.plan_builder.by_object" : "ordering.plan_builder.by_layer";
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"print_plan_builder", builder}, {"complete_islands", "0"},
+        {"complete_objects_one_first_layer", "1"}, {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"skirts", "0"}, {"brim_width", "0"}, {"wipe_tower", "0"}});
+    Model model;
+    Print print;
+    Test::init_print({make_cube(3., 3., 0.8)}, print, model, config);
+    print.set_status_silent();
+    print.process();
+    if (by_object) {
+        CustomGCode::Info events;
+        events.mode = CustomGCode::SingleExtruder;
+        events.gcodes.push_back({scale_to_layer_coord(0.5), CustomGCode::PausePrint, 1, "", ""});
+        DynamicConfig record = CustomGCode::make_print_record(events);
+        print.records().get_or_add(CustomGCode::PrintRecordChannel).swap(record);
+    }
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *plugin = host.get_plugin(builder);
+    REQUIRE(plugin != nullptr);
+    PrintingPlan &plan = print.mutable_printing_plan();
+    run_ctx_extrusion_ordering payload{};
+    payload.print = reinterpret_cast<const print_handle *>(&print);
+    payload.plan = reinterpret_cast<printing_plan_handle *>(&plan);
+    // The full slice has finished; each direct builder invocation has its own progress unit.
+    const auto run_builder = [&] {
+        print.pipeline_progress().initialize({{STEP_ORDERING, {plugin->get_id()}}});
+        Test::Plugins::run_pipeline_plugin(host, print, STEP_ORDERING, *plugin, &payload);
+        print.pipeline_progress().verify_step_complete(STEP_ORDERING);
+        print.pipeline_progress().reset();
+    };
+    run_builder();
+    REQUIRE(plan.object_instances.size() == 1);
+    CHECK(plan.object_instances.front().object == &print.object(0));
+
+    PrintObject &plate = print.mutable_auxiliary_object();
+    const ExPolygons slices{rectangle_expolygon(20., 20., 40., 40.)};
+    std::set<const LayerRegionIsland *> expected_roots;
+    for (int i = 0; i < std::max(1, contributions); ++i) {
+        std::unique_ptr<IslandStackTestLayer> layer(new IslandStackTestLayer(0.6, slices, &plate, 0.2));
+        LayerRegionIsland &region = layer->island(0).add_region_island({}, 0);
+        if (contributions != 0) {
+            ExtrusionEntityUPtr root = test_path({Point::new_scale(20., 20. + i), Point::new_scale(40., 20. + i)});
+            root->get_or_add_property<ExtrusionAttributes>().set_role(ExtrusionRole::Skirt);
+            region.mutable_extrusion(ExtrusionRole::Perimeter).append(std::move(root));
+            expected_roots.insert(&region);
+        }
+        plate.mutable_auxiliary_layers().push_back(std::move(layer));
+    }
+
+    for (int rebuild = 0; rebuild < 2; ++rebuild) {
+        CAPTURE(by_object, contributions, rebuild);
+        run_builder();
+        const uint32_t plate_id = Test::Plugins::catalog_id_for_source(plan, &plate, 0);
+        CHECK(plate_id == (contributions == 0 ? PRINTING_OBJECT_INSTANCE_ID_NONE : 0));
+        REQUIRE(plan.object_instances.size() == (contributions == 0 ? 1 : 2));
+        const uint32_t copy_id = Test::Plugins::catalog_id_for_source(plan, &print.object(0), 0);
+        REQUIRE(copy_id == (contributions == 0 ? 0 : 1));
+        if (by_object) {
+            REQUIRE_FALSE(plan.groups.empty());
+            REQUIRE(plan.groups.front().printing_catalog_ids == (std::vector<uint32_t>{copy_id}));
+        }
+        std::set<const LayerRegionIsland *> roots;
+        size_t contexts = 0;
+        bool copy_in_lower_band = false;
+        for (const PrintingGroup &group : plan.groups) {
+            size_t plate_roots = 0;
+            for (const PrintingLayerGroup &layer : group.layers) {
+                for (const Layer &source : plate.auxiliary_layers())
+                    contexts += std::count(layer.layers.begin(), layer.layers.end(), &source);
+                for (const PrintingToolGroup &tool : layer.tool_groups)
+                    for (const PrintingExtrusion &root : tool.extrusions)
+                        if (expected_roots.count(root.region_island)) {
+                            if (by_object)
+                                CHECK(copy_in_lower_band);
+                            CHECK(root.printing_catalog_id == plate_id);
+                            CHECK(layer.print_z == scale_to_layer_coord(0.6));
+                            CHECK(roots.insert(root.region_island).second);
+                            ++plate_roots;
+                        } else {
+                            CHECK(root.printing_catalog_id == copy_id);
+                            if (layer.print_z == scale_to_layer_coord(0.4))
+                                copy_in_lower_band = true;
+                        }
+            }
+            CHECK(std::count(group.printing_catalog_ids.begin(), group.printing_catalog_ids.end(), plate_id) ==
+                (plate_roots == 0 ? 0 : 1));
+        }
+        CHECK(roots == expected_roots);
+        CHECK(contexts == size_t(std::max(1, contributions)));
+    }
 }
 
 // Build two printable source islands for one instance, apply each selection,
@@ -2967,18 +3076,6 @@ TEST_CASE("Common plan builder filters layer extrusions for one instance",
     for (const LayerRegionIsland *region : source_regions)
         CHECK_FALSE(region->extrusion(LayerRegionIsland::PERIMETERS).empty());
 }
-
-// Own a synthetic layer whose islands retain the supplied order for stack tests.
-struct IslandStackTestLayer : Layer
-{
-    // Own polygons at Z with the supplied thickness; the optional source object remains borrowed.
-    IslandStackTestLayer(double z, const ExPolygons &slices, PrintObject *object = nullptr, double height = 0.2)
-        : Layer(1, object, scale_to_layer_coord(height), scale_to_layer_coord(z), z - height / 2., true)
-    {
-        for (const ExPolygon &slice : slices)
-            m_islands.emplace_back(new LayerSliceIsland(slice));
-    }
-};
 
 // Add one printable tool bucket to a synthetic island; its layer owns the path.
 void add_stack_test_extrusion(LayerSliceIsland &island, extruder_index_t tool);
@@ -3735,6 +3832,7 @@ TEST_CASE("Height G-code barriers partition the complete By object plan",
         CHECK(tool.extrusions.front().printing_catalog_id == prefix_group.printing_catalog_ids[0]);
     }
     bool reached = false;
+    const uint32_t plate_id = Test::Plugins::catalog_id_for_source(plan, print.auxiliary_object(), 0);
     size_t below = 0, above = 0, skirt_below = 0, skirt_above = 0;
     std::set<coord_t> skirt_z;
     for (const PrintingGroup &group : plan.groups) {
@@ -3749,7 +3847,7 @@ TEST_CASE("Height G-code barriers partition the complete By object plan",
             else { CHECK_FALSE(reached); ++below; }
             for (const PrintingToolGroup &tool : layer.tool_groups)
                 for (const PrintingExtrusion &extrusion : tool.extrusions)
-                    if (extrusion.printing_catalog_id == PRINTING_OBJECT_INSTANCE_ID_NONE) {
+                    if (plate_id != PRINTING_OBJECT_INSTANCE_ID_NONE && extrusion.printing_catalog_id == plate_id) {
                         if (production_skirt)
                             skirt_z.insert(layer.print_z);
                         if (upper) ++skirt_above;
@@ -3826,14 +3924,17 @@ TEST_CASE("Shared first layers reach the highest first layer across close copies
     REQUIRE(plan.groups.front().layers.size() == 2);
     CHECK(plan.groups.front().layers[0].print_z == scale_to_layer_coord(0.2));
     CHECK(plan.groups.front().layers[1].print_z == scale_to_layer_coord(0.4));
-    REQUIRE(plan.groups.front().printing_catalog_ids.size() == 2);
+    REQUIRE(plan.groups.front().printing_catalog_ids.size() == (global_brim ? 3 : 2));
     if (global_brim) {
+        const uint32_t plate_id = Test::Plugins::catalog_id_for_source(plan, print.auxiliary_object(), 0);
+        REQUIRE(plate_id != PRINTING_OBJECT_INSTANCE_ID_NONE);
+        CHECK(std::count(plan.groups.front().printing_catalog_ids.begin(), plan.groups.front().printing_catalog_ids.end(), plate_id) == 1);
         size_t global_extrusions = 0;
         for (size_t idx = 0; idx < plan.groups.size(); ++idx)
             for (const PrintingLayerGroup &layer : plan.groups[idx].layers)
                 for (const PrintingToolGroup &tool : layer.tool_groups)
                     for (const PrintingExtrusion &extrusion : tool.extrusions)
-                        if (extrusion.printing_catalog_id == PRINTING_OBJECT_INSTANCE_ID_NONE) {
+                        if (extrusion.printing_catalog_id == plate_id) {
                             ++global_extrusions;
                             CHECK(idx == 0);
                             CHECK(layer.print_z == scale_to_layer_coord(0.2));
@@ -4422,11 +4523,7 @@ void check_island_plan_oracles(const Print &print, const DynamicPrintConfig &con
     // Enumerate the source independently, including every physical copy and owner.
     for (const PrintObject &object : print.objects()) {
         for (uint32_t instance = 0; instance < object.instances().size(); ++instance) {
-            uint32_t catalog_id = uint32_t(-1);
-            for (uint32_t idx = 0; idx < plan.object_instances.size(); ++idx)
-                if (plan.object_instances[idx].object == &object &&
-                    plan.object_instances[idx].object_instance_idx == instance)
-                    catalog_id = idx;
+            const uint32_t catalog_id = Test::Plugins::catalog_id_for_source(plan, &object, instance);
             REQUIRE(catalog_id != uint32_t(-1));
             std::vector<const Layer *> layers;
             for (const Layer &layer : object.layers())
@@ -4446,15 +4543,18 @@ void check_island_plan_oracles(const Print &print, const DynamicPrintConfig &con
                                     Source{layer, &island, object.instances()[instance].shift});
         }
     }
-    // Global auxiliaries have no catalog instance and retain plate coordinates.
+    // Global auxiliaries retain plate coordinates.
     if (const PrintObject *auxiliary = print.auxiliary_object())
         for (const Layer &layer : auxiliary->auxiliary_layers())
             for (const LayerSliceIsland &island : layer.islands())
                 for (const LayerRegionIsland &region : island.regions_islands())
                     for (const auto &[role, root] : region.extrusion_buckets())
-                        if (!root.empty())
-                            expected.emplace(RoleKey{&region, PRINTING_OBJECT_INSTANCE_ID_NONE, role},
+                        if (!root.empty()) {
+                            const uint32_t plate_id = Test::Plugins::catalog_id_for_source(plan, auxiliary, 0);
+                            REQUIRE(plate_id != PRINTING_OBJECT_INSTANCE_ID_NONE);
+                            expected.emplace(RoleKey{&region, plate_id, role},
                                 Source{&layer, &island, Point(0, 0)});
+                        }
     const double radius = config.opt_float("extruder_clearance_radius");
     const double height = config.opt_float("extruder_clearance_height");
     std::vector<GraphData> graphs;

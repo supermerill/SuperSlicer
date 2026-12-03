@@ -1,6 +1,8 @@
 #ifndef test_plugins_plugin_test_helpers_hpp_
 #define test_plugins_plugin_test_helpers_hpp_
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
@@ -23,6 +25,8 @@ and layout fragment ids copied at startup, unaffected by later tests.
 A provider is a registered plugin; a selector is a setting that chooses a provider.
 A layout fragment describes part of the settings UI.
 Example: const auto &sets = Slic3r::Test::Plugins::plugin_test_startup_sets();
+Use catalog_id_for_source(plan, &object, 0) to inspect a built plan without
+registering an entry if a source is missing.
 
 Register the Print before calling a step directly. For example:
     run_print_step(Steps::StepSupportDemand::run_step, host, print);
@@ -31,9 +35,16 @@ after a step.
 */
 
 struct orchestrator_handle;
-namespace Slic3r { struct PluginPackageLoadReport; }
+namespace Slic3r {
+struct PluginPackageLoadReport;
+class PrintObject;
+namespace Printing { struct PrintingPlan; }
+}
 
 namespace Slic3r::Test::Plugins {
+
+// Find the catalog ID associated with a source object and its local instance, or return NONE.
+uint32_t catalog_id_for_source(const Printing::PrintingPlan &plan, const PrintObject *object, size_t instance);
 
 // Shared selector probes lend this state to the host for their registered lifetime.
 inline constexpr const char *ServiceGroup = "slic3r.test.generic_service.provider";

@@ -1482,7 +1482,7 @@ TEST_CASE("Zone planner keeps stacked walls when only the budget rejects detours
     }
 }
 
-TEST_CASE("Zone planner accepts real global adhesion provenance without an object instance", "[plugins][zone-planner]")
+TEST_CASE("Zone planner accepts the plate source for global adhesion", "[plugins][zone-planner]")
 {
     const bool brim = GENERATE(false, true);
     Owner owner;
@@ -1495,21 +1495,26 @@ TEST_CASE("Zone planner accepts real global adhesion provenance without an objec
     Slic3r::Test::Plugins::run_print_step(Slic3r::Steps::StepExtrusionOrdering::run_step,
                                          Slic3r::Orchestrator::instance(), owner.print);
     owner.plan = slic3r_api::PrintingPlan(reinterpret_cast<printing_plan_handle *>(&owner.print.mutable_printing_plan()));
+    const Slic3r::Printing::PrintingPlan &plan = *owner.print.printing_plan();
+    const uint32_t plate = Slic3r::Test::Plugins::catalog_id_for_source(plan, owner.print.auxiliary_object(), 0);
+    REQUIRE(plan.object_instance(plate) != nullptr);
     travel::TravelEndpoint auxiliary;
-    for (const Slic3r::Printing::PrintingGroup &group : owner.print.printing_plan()->groups)
+    for (const Slic3r::Printing::PrintingGroup &group : plan.groups)
         for (const Slic3r::Printing::PrintingLayerGroup &layer : group.layers)
             for (const Slic3r::Printing::PrintingToolGroup &tool : layer.tool_groups)
                 for (const Slic3r::Printing::PrintingExtrusion &extrusion : tool.extrusions)
-                    if (extrusion.printing_catalog_id == SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE && extrusion.region_island != nullptr) {
+                    if (extrusion.printing_catalog_id == plate && extrusion.region_island != nullptr) {
                         auxiliary.region_island = slic3r_api::LayerRegionIsland(
                             reinterpret_cast<const layer_region_island_handle *>(extrusion.region_island));
+                        auxiliary.printing_catalog_id = plate;
                     }
     REQUIRE(auxiliary.region_island.valid());
     REQUIRE(auxiliary.region_island.region_count() > 0);
     const slic3r_api::Layer target_layer(reinterpret_cast<const layer_handle *>(&owner.print.object(0).layers().back()));
     travel::TravelEndpoint object;
     object.region_island = target_layer.island(0).get_or_create_full_region_island(0);
-    object.printing_catalog_id = owner.print.mutable_printing_plan().find_or_add_object_instance(owner.print.object(0), 0);
+    object.printing_catalog_id = Slic3r::Test::Plugins::catalog_id_for_source(plan, &owner.print.object(0), 0);
+    REQUIRE(plan.object_instance(object.printing_catalog_id) != nullptr);
     const Slic3r::Point local = owner.print.object(0).layers().back().lslices().front().contour.bounding_box().center();
     const c_point shift = owner.print_view.object(0).instance_shift(0);
     object.position = {local.x() + shift.x, local.y() + shift.y, 0, true};
@@ -3367,8 +3372,11 @@ TEST_CASE("Support platter routing retains other components and printed instance
     // A group 0 query excludes group 1, which is still in the future.
     REQUIRE(plan.object_instances.size() == 2);
     plan.groups.resize(2);
-    for (uint32_t instance = 0; instance < 2; ++instance)
-        plan.groups[instance].printing_catalog_ids = {plan.find_or_add_object_instance(owner.print.object(0), instance)};
+    for (uint32_t instance = 0; instance < 2; ++instance) {
+        const uint32_t id = Slic3r::Test::Plugins::catalog_id_for_source(plan, &owner.print.object(0), instance);
+        REQUIRE(plan.object_instance(id) != nullptr);
+        plan.groups[instance].printing_catalog_ids = {id};
+    }
     const auto blockers_at = [&](uint32_t group, coord_t z) {
         return ac::platter_blockers(owner.scratch, owner.plan, group, z);
     };
