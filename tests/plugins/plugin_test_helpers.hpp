@@ -1,6 +1,8 @@
 #ifndef test_plugins_plugin_test_helpers_hpp_
 #define test_plugins_plugin_test_helpers_hpp_
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
@@ -23,17 +25,29 @@ and layout fragment ids copied at startup, unaffected by later tests.
 A provider is a registered plugin; a selector is a setting that chooses a provider.
 A layout fragment describes part of the settings UI.
 Example: const auto &sets = Slic3r::Test::Plugins::plugin_test_startup_sets();
+Use catalog_id_for_source(plan, &object, 0) to inspect a built plan without
+registering an entry if a source is missing.
 
 Register the Print before calling a step directly. For example:
     run_print_step(Steps::StepSupportDemand::run_step, host, print);
 Keep a ScopedPrintRun alive to check orchestrator.is_plugin_cancelled(&print)
 after a step.
+Use run_ordering_plugin(print, id) to invoke one registered ordering provider
+on the print's mutable plan without running the rest of the ordering step.
 */
 
 struct orchestrator_handle;
-namespace Slic3r { struct PluginPackageLoadReport; }
+namespace Slic3r {
+struct PluginPackageLoadReport;
+class Print;
+class PrintObject;
+namespace Printing { struct PrintingPlan; }
+}
 
 namespace Slic3r::Test::Plugins {
+
+// Find the catalog ID associated with a source object and its local instance, or return NONE.
+uint32_t catalog_id_for_source(const Printing::PrintingPlan &plan, const PrintObject *object, size_t instance);
 
 // Shared selector probes lend this state to the host for their registered lifetime.
 inline constexpr const char *ServiceGroup = "slic3r.test.generic_service.provider";
@@ -96,6 +110,8 @@ void run_pipeline_plugin(Orchestrator &host, Print &print, slicing_step_t step, 
 
 // Fail when the process reserved for loading the FlatAreaLayerHeight DLL runs a test that needs the linked provider.
 void require_linked_flat_area_layer_height();
+// Run a named ordering plugin on the print's plan and fail the test on callback errors or cancellation.
+void run_ordering_plugin(Print &print, const char *plugin_id);
 
 // These sets record the providers, selectors and layout fragments present before individual tests run.
 struct PluginTestStartupSets

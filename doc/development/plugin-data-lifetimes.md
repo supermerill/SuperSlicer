@@ -317,9 +317,9 @@ Owner: `Layer::m_islands`. **Freezing `m_slice` does not freeze `m_extrusions`.*
 | `m_infill_areas_bboxes` | Native cache recomputed with the areas | Host setter of the areas | Not directly exposed; the C infill bbox getter computes the first area |
 | `m_perimeter_slices` | Borrowed read-only collection through `layer_island_get_perimeter_slices()` | Filled by perimeter processing on main layers; empty otherwise | Derived source output, global `Print` freeze |
 | `m_support_demand` | ExPolygons asking for support; const getter `layer_island_get_support_demand()` | `STEP_SUPPORT_DEMAND` builds it. Providers through `STEP_SUPPORT` can refine it with `support_demand_get_island_mutable_v2(call, island)`, which checks the edit window | Emptied by the `STEP_SUPPORT_DEMAND` cleanup at a `Slicing` replay; read by support generation |
-| `overlaps_above` | Vector of links borrowing the upper islands | Final post-slicing rebuild | Main topology fixed from `Slicing` |
-| `overlaps_below` | Links to the layer below | Same phase | Same rule |
-| `Link::to` | Pointer to another island, exposed | Graph construction | Invalid if the target is rebuilt |
+| `overlaps_above` | Links borrowing XY-overlapping islands at the next Z in the stack | `STEP_POST_SLICING` for object layers; support producers when they publish support links; `STEP_SKIRT_BRIM` and `STEP_FINALIZE_SLICING` for normal skirt, excluding first-layer-only skirt | Skirt links are cleared before reconstruction without destroying islands. `set_islands()` and auxiliary layer removal detach reciprocal links before destroying islands |
+| `overlaps_below` | Links borrowing overlapping islands at the previous Z in the stack | Same phases | Same rule |
+| `Link::to` | Borrowed pointer to another island, exposed | Graph construction | A graph rebuild can change the neighbor list while island handles remain valid. Replacing or destroying islands invalidates their handles |
 | `Link::area` | Native area, no C getter | Graph construction | Same topology; the API exposes the neighbors, not this area |
 | Base `m_properties` | Island metadata | Main up to `STEP_POST_SLICING`, auxiliary up to `STEP_FINALIZE_SLICING`, inclusive | Freeze helper (§1), no snapshot |
 
@@ -432,11 +432,35 @@ Sources: `src/libslic3r/Printing/PrintingPlan.hpp:134`, `src/libslic3r/Printing/
 | `PrintingScopeEvents::m_before` | Embedded root; const root API, append of mutable children | `Plan` freeze; children destroyed by clear |
 | `PrintingScopeEvents::m_after` | Same model after the content | Same rule |
 
+The plate entry borrows the `Print`-owned auxiliary object. It does not own
+or extend the life of that object. Discard its source handle if the auxiliary
+object is reset or the print is destroyed. A clone keeps the same source
+borrow. A non-null source can be the plate or a model copy; use
+`object_has_model()` in C or `is_model_backed()` in C++ and Python to tell
+whether it has a model.
+
+The projected outline is separate from the source handle. The plate has no
+outline, a completed model entry has an outline, and the plan owns a copy
+of the outline supplied at registration for a synthetic entry. Use `has_projected_outline()` in C++
+and Python, or check `projected_outline` for null in C. An outline view is a
+borrow from the plan even after copying the catalog descriptor. Do not free
+or change it. After catalog changes such as registration or metadata
+replacement, read the entry again from the plan before borrowing its outline.
+The old descriptor still holds the old pointer. Do not assume an old catalog
+ID still names the same entry after the plan is replaced. Copy the geometry
+if it must outlive the plan. The catalog ID is a lookup key within that plan, not
+the [dense model copy number](../plugins/gcode-sdk.md#g-code-identity-and-model-numbering).
+
+Sources: `src/libslic3r/Print.cpp:349`, `src/libslic3r/Print.cpp:383`,
+`src/libslic3r/Printing/PrintingPlan.cpp:336–393`,
+`src/libslic3r/Api/host/slic3r_printing_plan.cpp:402–414`,
+`src/libslic3r/Api/plugin/c/slic3r_printing_plan.h:86–105`.
+
 The C++ catalog wrapper copies the descriptor; it is its `name()` call that copies the text. Scope roots must be non-sortable/non-reversible by contract; do not attach arbitrary data to them by bypassing const access.
 
 An explicit call to `StepExtrusionEdition::clear()` clears the children of the scope events. The pipeline no longer does this when preparing this step: replay replaces the working plan, without clearing events newly produced by previous steps.
 
-Sources: `src/libslic3r/Printing/PrintingPlan.hpp:46`, `src/libslic3r/Printing/PrintingPlan.hpp:111`, `src/libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp:80`, `src/libslic3r/Steps/StepExtrusionEdition.cpp:31`.
+Other sources: `src/libslic3r/Printing/PrintingPlan.hpp:46`, `src/libslic3r/Printing/PrintingPlan.hpp:119`, `src/libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp:80`, `src/libslic3r/Steps/StepExtrusionEdition.cpp:31`.
 
 ### Snapshot and coordinates
 

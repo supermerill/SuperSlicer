@@ -6051,7 +6051,10 @@ TEST_CASE("Bambu archives preserve wrapped reference bytes and fixed identity fo
     InputsPrint cube("gcode.exporter.simple", directory.path(), false,
         {{"seam_visibility", "0"}, {"gcode_flavor", "bambu"}, {"gcode_label_objects", "firmware"}});
     const std::string special = u8"<cube & \"quoted\" \\ café>";
-    cube.print.mutable_printing_plan().object_instances.front().name = special;
+    Printing::PrintingPlan &plan = cube.print.mutable_printing_plan();
+    const uint32_t copy_id = Test::Plugins::catalog_id_for_source(plan, &cube.print.object(0), 0);
+    REQUIRE(plan.object_instance(copy_id) != nullptr);
+    plan.object_instances[copy_id].name = special;
     DynamicPrintConfig config = cube.print.full_print_config();
     config.set_deserialize_strict("perimeters", "2");
     config.set_key_value("start_gcode", new ConfigOptionString("; " + special));
@@ -6185,10 +6188,12 @@ TEST_CASE("Bambu archives omit unmeasured statistics and use the host identity f
     CHECK(gcode.find("; filament: \n") != std::string::npos);
 }
 
-// Exercise copied catalog identities independently of geometry: synthetic entries leave holes and repeated source objects remain separate instances; over-limit or disabled labels must not advertise cancellable blocks.
-TEST_CASE("Bambu catalog export preserves holes and instance identities", "[plugins][gcode][exporter][bambu3mf]")
+// The plate and synthetic entries leave holes in exported label IDs. Distinct
+// copies of one source object retain their own IDs, even without labels.
+TEST_CASE("Bambu catalog export preserves holes and instance identities", "[plugins][gcode][exporter][bambu3mf][plate-catalog]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool registered_plate = GENERATE(false, true);
     ScopedTestDirectory directory;
     InputsPrint cube("gcode.exporter.simple", directory.path(), false,
         {{"seam_visibility", "0"}, {"gcode_flavor", "bambu"}, {"gcode_label_objects", "firmware"}});
@@ -6200,15 +6205,28 @@ TEST_CASE("Bambu catalog export preserves holes and instance identities", "[plug
     Orchestrator::instance().export_gcode(cube.print, cube.reference.string(), nullptr);
     Printing::PrintingPlan &plan = cube.print.mutable_printing_plan();
     REQUIRE(plan.object_instances.size() >= 2);
-    const Printing::PrintingObjectInstance original = plan.object_instances.front();
+    const PrintObject &source_object = cube.print.object(0);
+    const std::vector<Printing::PrintingObjectInstance>::const_iterator source = std::find_if(
+        plan.object_instances.cbegin(), plan.object_instances.cend(),
+        [&source_object](const Printing::PrintingObjectInstance &entry) {
+            return entry.object == &source_object && entry.object_instance_idx == 0;
+        });
+    REQUIRE(source != plan.object_instances.cend());
+    const Printing::PrintingObjectInstance original = *source;
     Printing::PrintingObjectInstance synthetic = original;
     synthetic.object = nullptr;
     synthetic.name = "synthetic";
     plan.object_instances.clear();
-    plan.object_instances.push_back(synthetic);
-    plan.object_instances.push_back(original);
-    plan.object_instances.push_back(synthetic);
-    plan.object_instances.push_back(original);
+    if (registered_plate) {
+        REQUIRE(plan.find_or_add_object_instance(cube.print.mutable_auxiliary_object(), 0) == 0);
+    } else {
+        plan.object_instances.push_back(synthetic);
+    }
+    REQUIRE(plan.find_or_add_object_instance(*original.object, 0) == 1);
+    plan.object_instances[1] = original;
+    REQUIRE(plan.add_synthetic_object_instance(synthetic.name, synthetic.projected_outline) == 2);
+    REQUIRE(plan.find_or_add_object_instance(*original.object, 1) == 3);
+    plan.object_instances[3] = original;
     plan.object_instances[3].object_instance_idx = 1;
     const std::vector<Slic3r::ApiHost::GCodeExportObject> copied = Slic3r::ApiHost::copy_gcode_export_objects(reinterpret_cast<const print_handle *>(&cube.print)).objects;
     REQUIRE(copied.size() == 4);
@@ -6251,6 +6269,12 @@ TEST_CASE("Bambu catalog export preserves holes and instance identities", "[plug
     for (const auto &[tag, child] : slice.get_child("config.plate"))
         if (tag == "object") ids.push_back(child.get<int>("<xmlattr>.identify_id"));
     CHECK(ids == (std::vector<int>{1, 3}));
+    if (registered_plate) {
+        const nlohmann::json plate = nlohmann::json::parse(entries.at("Metadata/plate_1.json"));
+        const nlohmann::json &boxes = plate.at("bbox_objects");
+        REQUIRE(boxes.size() == 1);
+        CHECK(boxes[0].at("id") == 1);
+    }
     plan.object_instances.assign(64, original);
     const std::string at_limit = emit(0, 63);
     CHECK(at_limit.find("unique label id: 63\n") != std::string::npos);
@@ -6510,7 +6534,9 @@ TEST_CASE("Bambu label styles distinguish real and synthetic catalogs", "[plugin
     ScopedTestDirectory directory;
     InputsPrint cube("gcode.exporter.simple", directory.path(), false);
     Printing::PrintingPlan &plan = cube.print.mutable_printing_plan();
-    const Printing::PrintingObjectInstance original = plan.object_instances.front();
+    const uint32_t copy_id = Test::Plugins::catalog_id_for_source(plan, &cube.print.object(0), 0);
+    REQUIRE(plan.object_instance(copy_id) != nullptr);
+    const Printing::PrintingObjectInstance original = *plan.object_instance(copy_id);
     plan.object_instances.assign(2, original);
     DynamicPrintConfig config = cube.print.full_print_config();
     for (const std::string &style : {std::string("both"), std::string("octoprint")}) {

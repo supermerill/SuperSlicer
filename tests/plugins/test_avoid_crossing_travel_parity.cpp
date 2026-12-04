@@ -155,9 +155,9 @@ Points oracle_path(const Leaf &source, const Leaf &target, const PrintingPlan &p
 // Build a shallow square ring from four joined bars; the returned mesh owns its triangles.
 TriangleMesh ring_mesh();
 
-// Global adhesion travels now use platter routing; their region ownership
-// still needs to survive ordering without acquiring an object instance.
-TEST_CASE("Global adhesion retains regional identity without an object instance",
+// Check that ordering keeps the source region of global adhesion on the
+// plate's catalog entry, which has no model.
+TEST_CASE("Global adhesion retains regional identity on the plate catalog entry",
           "[plugins][travel][layer-extrusion-edit][global-identity]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -177,17 +177,26 @@ TEST_CASE("Global adhesion retains regional identity without an object instance"
     Steps::StepExtrusionOrdering::clear(print);
     Steps::StepExtrusionOrdering::prepare(print);
     Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, host, print);
+    REQUIRE(print.printing_plan() != nullptr);
+    const PrintingPlan &plan = *print.printing_plan();
+    const PrintObject *plate = print.auxiliary_object();
+    REQUIRE(plate != nullptr);
+    const uint32_t plate_id = Test::Plugins::catalog_id_for_source(plan, plate, 0);
+    REQUIRE(plate_id == 0);
+    CHECK(plate->model_object() == nullptr);
+    const auto *plate_handle = reinterpret_cast<const object_handle *>(plate);
     size_t global_regions = 0;
-    for (const PrintingGroup &group : print.printing_plan()->groups)
+    for (const PrintingGroup &group : plan.groups)
         for (const PrintingLayerGroup &layer : group.layers)
             for (const PrintingToolGroup &tool : layer.tool_groups)
                 for (const PrintingExtrusion &extrusion : tool.extrusions)
-                    if (extrusion.printing_catalog_id == PRINTING_OBJECT_INSTANCE_ID_NONE &&
-                        extrusion.region_island != nullptr) {
+                    if (extrusion.printing_catalog_id == plate_id) {
+                        REQUIRE(extrusion.region_island != nullptr);
                         const slic3r_api::LayerRegionIsland region(
                             reinterpret_cast<const layer_region_island_handle *>(extrusion.region_island));
                         REQUIRE(region.valid());
                         REQUIRE(region.region_count() > 0);
+                        CHECK(region.region(0).layer().object().handle() == plate_handle);
                         ++global_regions;
                     }
     REQUIRE(global_regions > 0);

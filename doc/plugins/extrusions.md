@@ -505,6 +505,98 @@ coordinates. Printing-plan roots are cloned and transformed according to their
 plan instance. Check the contract of the step that supplied the handle before
 applying an instance transform.
 
+### Resolving Extrusion Sources
+
+The instance catalog is a list in the printing plan. Each record in the list
+is an entry, and its catalog ID is its zero-based index, with no gaps.
+The plate is `Print::auxiliary_object()`. It holds the print-wide layers for
+the skirt, draft shield, and global brim. A model copy (called a *model
+instance* in `model_instance_numbers()`) is one placed copy of a model
+object. An entry's source is the `PrintObject` it refers to, if any.
+
+Read the extrusion's `printing_catalog_id()` (C:
+`printing_extrusion_get_printing_catalog_id()`) and look up its entry in
+the same plan, unless the ID is `NONE`. To enumerate the catalog:
+
+- In C, walk IDs from zero up to, but not including,
+  `printing_plan_count_object_instance()`. Read each entry with
+  `printing_plan_get_object_instance_by_printing_catalog_id()`.
+- In C++, use `plan.object_instance_count()` and `plan.object_instance(id)`.
+- In Python, iterate `plan.object_instances()` or look up `plan.object_instance(id)`.
+
+| What the ID refers to | Source object | Model | Projected outline |
+|---|---|---|---|
+| Plate (`Plate`) | The print's auxiliary object | No | None |
+| Model copy | The print object for that copy | Yes | May be missing at registration; `ordering.object_instance_catalog` fills it in the supplied pipeline |
+| Synthetic entry, such as a wipe tower | None | No | Supplied with its name at registration |
+| `NONE` (no catalog entry) | — | — | — |
+
+The plate has no `ModelObject`, one instance (source index 0), and zero
+placement shift. The `ordering.plan_builder.by_layer` and
+`ordering.plan_builder.by_object` plugins register it before any model copy
+if it has printable work, so it gets catalog ID 0 when present. Otherwise
+they do not register it. The supplied builders assign plate extrusions that
+ID; a replacement builder can leave those extrusions at `NONE`.
+
+Use `PrintingObjectInstance::is_model_backed()` in C++ or `is_model_backed()`
+in Python to ask whether an entry is a model copy. In C, use
+`object_has_model(entry.object)`. Do not use the ID to distinguish the plate
+from a model copy. Use `has_object()` only to check whether the source is
+available for access or placement. A non-null source does not imply a model.
+In C and C++, `NONE` is `SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE`; in
+Python it is `PRINTING_OBJECT_INSTANCE_ID_NONE`. It is allowed on an
+extrusion, never in a group's list of catalog IDs.
+
+For example, a group that prints work for both the plate and the first model
+copy can list catalog IDs 0 and 1 when the plate is registered first. The model
+copy's number is 0, not 1. This C++ fragment reads the two kinds of entries in
+the same loop. Use the `ConstPrintingPlan` received by `STEP_GCODE`
+(see [Editing A PrintingPlan Clone](#editing-a-printingplan-clone)) and
+get the `ConstPrintingGroup` with `plan.group(group_index)`.
+
+```cpp
+#include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
+
+// Read the model numbers for a group in the same plan.
+void read_model_numbers(const slic3r_api::ConstPrintingPlan &plan,
+                        const slic3r_api::ConstPrintingGroup &group)
+{
+    const auto numbers = slic3r_api::model_instance_numbers(plan);
+    for (uint32_t i = 0; i < group.object_instance_count(); ++i) {
+        const uint32_t id = group.printing_catalog_id(i);
+        const auto entry = plan.object_instance(id);
+        if (entry.is_model_backed()) {
+            const uint32_t model_number = numbers[id];
+            // Use model_number for a model-only command or mask.
+        }
+    }
+}
+```
+
+In Python, `plan` can come from the firmware session's `begin_print()` callback.
+Get `extrusion` from `tool_group.extrusions()` as you walk that plan's groups,
+layer groups, and tool groups. Build the number table once for the catalog
+you are traversing. This fragment reads the model number if there is one.
+
+```python
+from slic3r_api import model_instance_numbers
+from slic3r_printing_plan_views import PRINTING_OBJECT_INSTANCE_ID_NONE
+
+numbers = model_instance_numbers(plan)
+catalog_id = extrusion.printing_catalog_id()
+model_number = (
+    None if catalog_id == PRINTING_OBJECT_INSTANCE_ID_NONE
+    else numbers[catalog_id]
+)
+```
+
+Neither the C++ group loop nor the Python extrusion lookup needs a test for
+the skirt. See
+[G-code identity and model numbering](gcode-sdk.md#g-code-identity-and-model-numbering)
+for the two number spaces and
+[catalog lifetimes](../development/plugin-data-lifetimes.md#catalog-and-events)
+before retaining an entry's handles.
+
 ### Traversing PrintingPlan Entities By Direct Property
 
 `PrintingEntityPropertyTraversal` streams the entities carrying one direct
@@ -658,6 +750,12 @@ view; no cast or wrapper conversion is required.
 | Set straight geometry from a polyline | `set_polyline()` | `extrusion_polyline_set_points()` | `set_polyline()` |
 | Preserve arcs and Z | `set_segments()` | `extrusion_polyline_set_segments()` | `set_segments()` |
 | Direct property lookup | `entity.get(key)` | `extrusion_property_data()` | `entity.property(Payload)` |
+| Count catalog entries | `plan.object_instance_count()` | `printing_plan_count_object_instance()` | `plan.object_instance_count()` |
+| Look up a catalog entry | `plan.object_instance(id)` | `printing_plan_get_object_instance_by_printing_catalog_id()` | `plan.object_instance(id)` |
+| Test whether an entry is a model copy | `entry.is_model_backed()` | `object_has_model(entry.object)` | `entry.is_model_backed()` |
+| Get model copy numbers | `slic3r_api::model_instance_numbers(plan)` | No helper. Walk catalog IDs in order and assign consecutive numbers from zero to entries for which `object_has_model()` returns true. | `model_instance_numbers(plan)` |
+| Read the ID of an extrusion's source (may be `NONE`) | `extrusion.printing_catalog_id()` | `printing_extrusion_get_printing_catalog_id()` | `extrusion.printing_catalog_id()` |
+| Read a member ID from a group's list (never `NONE`) | `group.printing_catalog_id(i)` | `printing_group_get_printing_catalog_id()` | `group.printing_catalog_id(i)` |
 
 The C ABI is authoritative for binary compatibility. C callers must release
 standalone storage-owned entities with `storage_free()`. Python

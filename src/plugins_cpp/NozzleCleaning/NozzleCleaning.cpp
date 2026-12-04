@@ -974,30 +974,26 @@ void process_plan(
                     const uint32_t object_instance_id = extrusion.printing_catalog_id();
                     bool object_changed = false;
                     bool island_changed = false;
-                    // NONE and out-of-range IDs have no reliable object owner.
-                    // Ignore them rather than inventing a transition from an
-                    // auxiliary tree such as print-level generated geometry.
-                    if (object_instance_id != SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE &&
-                        object_instance_id < plan.object_instance_count()) {
-                        object_changed = previous_object_instance.has_value() &&
-                            *previous_object_instance != object_instance_id;
-                        previous_object_instance = object_instance_id;
-
-                        // Region islands are only subdivisions. Resolve their
-                        // owning LayerIsland so two regions on one island do
-                        // not create a false island transition.
-                        const LayerRegionIsland region_island = extrusion.region_island();
-                        if (region_island.valid()) {
-                            const IslandOwnerMap::const_iterator owner =
-                                island_owners.find(region_island.handle());
-                            if (owner != island_owners.end()) {
-                                const IslandIdentity current_island{
-                                    object_instance_id, owner->second};
-                                // Include the object instance in the comparison:
-                                // two instances can share the same source island.
-                                island_changed = previous_island.has_value() &&
-                                    !(*previous_island == current_island);
-                                previous_island = current_island;
+                    // NONE and out-of-range IDs have no reliable owner.
+                    if (object_instance_id < plan.object_instance_count()) {
+                        const PrintingObjectInstance instance = plan.object_instance(object_instance_id);
+                        // The plate does not interrupt either sequence of owners.
+                        if (!instance.has_object() || instance.is_model_backed()) {
+                            object_changed = previous_object_instance.has_value() &&
+                                *previous_object_instance != object_instance_id;
+                            previous_object_instance = object_instance_id;
+                            // Compare the parent islands so separate regions of one island stay together.
+                            const LayerRegionIsland region_island = extrusion.region_island();
+                            if (region_island.valid()) {
+                                const IslandOwnerMap::const_iterator owner =
+                                    island_owners.find(region_island.handle());
+                                if (owner != island_owners.end()) {
+                                    // Two copies can share the same source island.
+                                    const IslandIdentity current_island{object_instance_id, owner->second};
+                                    island_changed = previous_island.has_value() &&
+                                        !(*previous_island == current_island);
+                                    previous_island = current_island;
+                                }
                             }
                         }
                     }

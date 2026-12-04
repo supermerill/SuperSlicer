@@ -34,6 +34,7 @@ The plan builder has already grouped work by print group, print Z and tool. This
 plugin does not inspect extrusion geometry. It only reorders tool sections
 inside each layer group so consecutive layers can reuse the same tool whenever
 that does not disturb the layer's existing relative order too much.
+A visit is one tool-group entry in a layer.
 
 The algorithm treats each layer group as a small "which tool starts / which tool
 ends" problem:
@@ -46,15 +47,25 @@ ends" problem:
 The plugin does not split tool groups and does not move extrusions between
 tools. Those operations belong to other ordering or post-processing plugins.
 Groups retain their boundaries, but each group starts with the preceding group's
-resolved end tool as its preference. Empty groups do not erase that preference.
+last concrete tool as its preference. Groups without a concrete visit preserve
+that preference.
 When the color-event consumer is active, its mapped targets constrain each
 layer's first tool during candidate selection. Missing color visits are created
-before ordering, so the end tool is not changed later by color placement. The
-session is empty; tool preferences are local to the run and the plan is borrowed.
+before ordering, so the end tool is not changed later by color placement.
+Once all groups are ordered, unknown visits inherit the active tool across
+group boundaries. Visits before the first concrete tool use that tool, or
+tool 0 if the entire plan has no concrete tool. The session is empty; tool
+preferences are local to the run and the plan is borrowed.
 
-    pipeline_run() -> visit groups in plan order and carry the last resolved tool
-        order_tool_groups_in_plugin() -> choose and apply layer tool orders
-        resolve_unassigned_tool_groups() -> assign concrete tools before carrying the end tool
+    pipeline_run() -> insert color visits and carry the last concrete tool between groups
+        color_event_targets() -> map color changes to their required layer and tool
+        order_tool_groups_in_plugin() -> apply layer orders and return the last concrete tool
+            select_tool_order_candidates() -> minimize tool changes between layers
+                unique_layer_extruders() -> read each concrete tool once per layer
+                tool_order_candidates_for_extruders() -> enumerate possible first and last tools
+            apply_tool_order_candidate() -> move visits to realize the chosen order
+        resolve_unassigned_tool_groups() -> assign unknown visits across the ordered plan
+            first_concrete_extruder() -> find the initial tool, with tool 0 as fallback
 */
 
 const char *k_no_dependencies[] = { nullptr };
@@ -80,13 +91,17 @@ The function chooses one first/last extruder pair per layer, then applies those
 choices to the layer groups. It is intentionally local to this plugin so another
 tool-ordering plugin can replace the strategy without relying on host callbacks.
 color_targets has one entry per layer; supplied targets pin that layer's first tool.
+Return the selected candidate's last concrete tool, or first_extruder if the
+group has no concrete visits. Cancellation or a failed move can leave earlier
+moves applied.
 */
-void order_tool_groups_in_plugin(
+extruder_index_t order_tool_groups_in_plugin(
     PrintingGroup &printing_group,
     extruder_index_t first_extruder,
     const std::vector<std::optional<extruder_index_t>> &color_targets,
     PluginCall call);
 
+// Return whether a visit still needs a tool assignment.
 bool is_unassigned_extruder(extruder_index_t extruder_id);
 
 /*
@@ -140,26 +155,14 @@ void apply_tool_order_candidate(
     const ToolOrderCandidate &candidate,
     PluginCall call);
 
-// Find the first assigned tool at or after the supplied indices in the
-// borrowed group. Return tool 0 if none is found; cancellation interrupts the search.
-extruder_index_t next_concrete_extruder(const PrintingGroup &printing_group,
-                               uint32_t start_layer_idx,
-                               uint32_t start_tool_idx,
-                               PluginCall call);
+// Find the first concrete tool in plan order, or return tool 0 if there is none.
+// Throws if cancelled while scanning.
+extruder_index_t first_concrete_extruder(const ConstPrintingPlan &plan, PluginCall call);
 
-// Assign visits in place, preferring the last assigned tool and otherwise
-// searching ahead. Cancellation may leave earlier assignments in place.
-void resolve_unassigned_tool_groups(
-    PrintingGroup &printing_group,
-    PluginCall call);
+// Assign unknown visits in place; cancellation leaves previously assigned visits in place.
+void resolve_unassigned_tool_groups(PrintingPlan &plan, PluginCall call);
 
-bool is_unassigned_extruder(const extruder_index_t extruder_id)
-{
-    assert(extruder_id >= -1);
-    return extruder_id == EXTRUDER_ID_UNKNOWN;
-}
-
-void order_tool_groups_in_plugin(
+extruder_index_t order_tool_groups_in_plugin(
     PrintingGroup &printing_group,
     const extruder_index_t first_extruder,
     const std::vector<std::optional<extruder_index_t>> &color_targets,
@@ -173,11 +176,26 @@ void order_tool_groups_in_plugin(
     Candidate selection is computed for the whole PrintingGroup before any
     layer is moved. Applying moves afterwards keeps the DP input stable.
     */
-    for (uint32_t layer_idx = 0; layer_idx < printing_group.layer_group_count(); ++layer_idx) {
-        call.throw_if_cancelled();
+    extruder_index_t last_extruder = first_extruder;
+    for (uint32_t layer_idx = 0; layer_idx < candidates.size(); ++layer_idx) {
+        const ToolOrderCandidate &candidate = candidates[layer_idx];
         PrintingLayerGroup layer_group = printing_group.layer_group(layer_idx);
-        apply_tool_order_candidate(layer_group, candidates[layer_idx], call);
+        // Put a lone pinned tool before unknown visits so they inherit it, not the preceding tool.
+        if (color_targets[layer_idx] && candidate.first_extruder == candidate.last_extruder) {
+            for (uint32_t tool_idx = 0; tool_idx < layer_group.tool_group_count(); ++tool_idx) {
+                call.throw_if_cancelled();
+                if (layer_group.tool_group(tool_idx).extruder_id() == *color_targets[layer_idx]) {
+                    if (tool_idx != 0 && !layer_group.move_tool_group(tool_idx, 0))
+                        throw std::runtime_error("Cannot place the color-change tool first on its layer.");
+                    break;
+                }
+            }
+        }
+        apply_tool_order_candidate(layer_group, candidate, call);
+        if (candidate.valid)
+            last_extruder = candidate.last_extruder;
     }
+    return last_extruder;
 }
 
 std::vector<extruder_index_t> unique_layer_extruders(
@@ -397,53 +415,46 @@ void apply_tool_order_candidate(
     }
 }
 
-extruder_index_t next_concrete_extruder(const PrintingGroup &printing_group,
-                                const uint32_t start_layer_idx,
-                                const uint32_t start_tool_idx,
-                                PluginCall call)
+void resolve_unassigned_tool_groups(PrintingPlan &plan, PluginCall call)
 {
-    for (uint32_t layer_idx = start_layer_idx; layer_idx < printing_group.layer_group_count(); ++layer_idx) {
-        call.throw_if_cancelled();
-        const ConstPrintingLayerGroup layer_group = printing_group.layer_group(layer_idx);
-        const uint32_t first_tool_idx = layer_idx == start_layer_idx ? start_tool_idx : 0;
-        for (uint32_t tool_idx = first_tool_idx; tool_idx < layer_group.tool_group_count(); ++tool_idx) {
-            call.throw_if_cancelled();
-            const extruder_index_t extruder_id = layer_group.tool_group(tool_idx).extruder_id();
-            if (!is_unassigned_extruder(extruder_id))
-                return extruder_id;
+    extruder_index_t active_tool = first_concrete_extruder(plan, call);
+    for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
+        PrintingGroup group = plan.group(group_idx);
+        for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
+            PrintingLayerGroup layer = group.layer_group(layer_idx);
+            for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
+                call.throw_if_cancelled();
+                PrintingToolGroup tool = layer.tool_group(tool_idx);
+                if (is_unassigned_extruder(tool.extruder_id()))
+                    tool.set_extruder_id(active_tool);
+                else
+                    active_tool = tool.extruder_id();
+            }
         }
     }
+}
 
+extruder_index_t first_concrete_extruder(const ConstPrintingPlan &plan, PluginCall call)
+{
+    for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
+        const ConstPrintingGroup group = plan.group(group_idx);
+        for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
+            const ConstPrintingLayerGroup layer = group.layer_group(layer_idx);
+            for (uint32_t tool_idx = 0; tool_idx < layer.tool_group_count(); ++tool_idx) {
+                call.throw_if_cancelled();
+                const extruder_index_t extruder = layer.tool_group(tool_idx).extruder_id();
+                if (!is_unassigned_extruder(extruder))
+                    return extruder;
+            }
+        }
+    }
     return 0;
 }
 
-void resolve_unassigned_tool_groups(
-    PrintingGroup &printing_group,
-    PluginCall call)
+bool is_unassigned_extruder(const extruder_index_t extruder_id)
 {
-    extruder_index_t previous_extruder = EXTRUDER_ID_UNKNOWN;
-    for (uint32_t layer_idx = 0; layer_idx < printing_group.layer_group_count(); ++layer_idx) {
-        call.throw_if_cancelled();
-        PrintingLayerGroup layer_group = printing_group.layer_group(layer_idx);
-        for (uint32_t tool_idx = 0; tool_idx < layer_group.tool_group_count(); ++tool_idx) {
-            call.throw_if_cancelled();
-            PrintingToolGroup tool_group = layer_group.tool_group(tool_idx);
-            const extruder_index_t extruder_id = tool_group.extruder_id();
-            if (!is_unassigned_extruder(extruder_id)) {
-                previous_extruder = extruder_id;
-                continue;
-            }
-
-            const extruder_index_t resolved_extruder =
-                !is_unassigned_extruder(previous_extruder) ?
-                    previous_extruder :
-                    next_concrete_extruder(
-                        printing_group, layer_idx, tool_idx + 1, call);
-            call.throw_if_cancelled();
-            tool_group.set_extruder_id(resolved_extruder);
-            previous_extruder = resolved_extruder;
-        }
-    }
+    assert(extruder_id >= -1);
+    return extruder_id == EXTRUDER_ID_UNKNOWN;
 }
 
 class DefaultToolGroupOrdering : public PluginPipeline<run_ctx_extrusion_ordering, EmptySession>
@@ -485,9 +496,11 @@ private:
     }
 
     // Reorder each borrowed group with the preceding group's end-tool preference,
-    // pinning mapped color tools first, then resolve unknown tool visits. Empty
-    // groups preserve the preference. Invalid records, conflicting color tools,
-    // cancellation and API failures propagate; completed in-place moves remain.
+    // pinning mapped color tools first, then resolve unknown visits across the
+    // whole plan. Groups with no concrete visits preserve the preference.
+    // Invalid color records, cancellation, and failures to insert a color visit
+    // or move a pinned tool throw. Completed edits stay applied; failed
+    // candidate moves are ignored.
     void pipeline_run(PluginCall call, run_ctx_extrusion_ordering &payload, EmptySession &) const override
     {
         assert(payload.print != nullptr && payload.plan != nullptr);
@@ -505,11 +518,11 @@ private:
         }
         extruder_index_t previous_tool = EXTRUDER_ID_UNKNOWN;
         for (uint32_t group_idx = 0; group_idx < plan.group_count(); ++group_idx) {
-            call.throw_if_cancelled();
             PrintingGroup group = plan.group(group_idx);
             std::vector<std::optional<extruder_index_t>> &targets = color_targets[group_idx];
             targets.resize(group.layer_group_count());
             for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
+                call.throw_if_cancelled();
                 if (!targets[layer_idx])
                     continue;
                 PrintingLayerGroup layer = group.layer_group(layer_idx);
@@ -519,15 +532,9 @@ private:
                 if (!found && !layer.append_tool_group(*targets[layer_idx]).valid())
                     throw std::runtime_error("Cannot create the tool visit required by a color change.");
             }
-            order_tool_groups_in_plugin(group, previous_tool, targets, call);
-            call.throw_if_cancelled();
-            resolve_unassigned_tool_groups(group, call);
-            for (uint32_t layer_idx = 0; layer_idx < group.layer_group_count(); ++layer_idx) {
-                const ConstPrintingLayerGroup layer = group.layer_group(layer_idx);
-                if (layer.tool_group_count() > 0)
-                    previous_tool = layer.tool_group(layer.tool_group_count() - 1).extruder_id();
-            }
+            previous_tool = order_tool_groups_in_plugin(group, previous_tool, targets, call);
         }
+        resolve_unassigned_tool_groups(plan, call);
     }
 };
 

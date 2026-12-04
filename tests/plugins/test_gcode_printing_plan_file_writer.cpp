@@ -8,6 +8,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -20,6 +21,7 @@
 
 #include "plugin_test_helpers.hpp"
 #include "gcode_test_helpers.hpp"
+#include "plugin_e2e_test_helpers.hpp"
 
 #include "libslic3r/Api/host/ApiHostUtils.hpp"
 #include "libslic3r/Api/host/GCodeScriptProcessor.hpp"
@@ -41,6 +43,7 @@
 #include "libslic3r/ExtrusionEntityVisitors.hpp"
 #include "libslic3r/GCode.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Geometry/ArcWelder.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
@@ -71,6 +74,8 @@ publisher, not as an independent geometry-to-command encoder.
 
 PrintingPlan file-writer tests verify sequential scope traversal, firmware boundary calls and atomic publication.
 Shared plan construction and output helpers live in gcode_test_helpers so this file keeps only component-specific behavior.
+The shield export follows deposits in plan order and checks the actual XY move
+between groups against the highest preceding layer.
 
 Representative direct calls (branches are not a timeline):
 
@@ -79,6 +84,7 @@ Representative direct calls (branches are not a timeline):
         |-- print.process()
         |-- orchestrator.export_gcode()
         |-- read_text_file()
+        |-- GCodeReader::parse_buffer() [check shield and copy deposits and their entry moves]
         |-- normalized_commands()
         `-- Steps::checkpoint_before_step()
 */
@@ -1938,6 +1944,109 @@ TEST_CASE("A failing second plugin of a normal step leaves a progress table the 
     CHECK(print.is_step_done(STEP_EXTRUSION_EDIT));
     CHECK(print.is_step_done(STEP_GCODE));
     remove_output_pair(output_path);
+}
+
+// Export a shared shield through the same file writer as the copy. Track
+// geometric deposits, not retractions or priming commands without XY motion.
+TEST_CASE("The file writer follows stepped shield deposits and group entries",
+          "[plugins][gcode][group-clearance-export][plate-shield-export][plugin-e2e]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_object"},
+        {"complete_objects_step", "0.4"}, {"complete_objects_one_first_layer", "0"},
+        {"complete_objects_one_skirt", "1"}, {"complete_islands", "1"},
+        {"extruder_clearance_radius", "4"}, {"extruder_clearance_height", "1"},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"skirts", "1"},
+        {"skirt_distance", "8"}, {"draft_shield", "enabled"}, {"brim_width", "0"},
+        {"wipe_tower", "0"}, {"perimeters", "1"}, {"fill_density", "0%"},
+        {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"}, {"binary_gcode", "0"},
+        {"start_gcode", "G90\nG1 X0 Y0 Z0.1"}, {"end_gcode", ""},
+        {"gcode_comments", "1"}, {"use_relative_e_distances", "1"}, {"gcode_flavor", "marlin2"},
+        {"retract_length", "0"}, {"retract_lift", "0.5"}, {"print_retract_lift", "0.5"},
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}});
+    Print print;
+    Model model;
+    Test::init_print({Test::PluginE2E::stl_round_trip(make_cube(4., 4., 1.4))}, print, model, config);
+    print.set_status_silent();
+    print.process();
+    const boost::filesystem::path output = temporary_gcode_path();
+    const ScopeGuard cleanup([&output]() { remove_output_pair(output); });
+    Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+
+    struct LayerDeposits {
+        double z;
+        bool skirt;
+        bool body;
+        std::optional<double> entry_clearance;
+    };
+    std::vector<LayerDeposits> expected;
+    REQUIRE(print.printing_plan() != nullptr);
+    double previous_top = 0.;
+    for (const PrintingGroup &group : print.printing_plan()->groups) {
+        bool first = true;
+        for (const PrintingLayerGroup &layer : group.layers) {
+            LayerDeposits entry{unscaled(layer.print_z), false, false, std::nullopt};
+            for (const PrintingToolGroup &tool : layer.tool_groups)
+                for (const PrintingExtrusion &extrusion : tool.extrusions) {
+                    entry.skirt |= print.printing_plan()->object_instances.at(extrusion.printing_catalog_id).object == print.auxiliary_object();
+                    entry.body |= print.printing_plan()->object_instances.at(extrusion.printing_catalog_id).object == &print.object(0);
+                }
+            REQUIRE((entry.skirt || entry.body));
+            if (first && !expected.empty())
+                entry.entry_clearance = previous_top + 0.5;
+            expected.push_back(entry);
+            first = false;
+            previous_top = std::max(previous_top, entry.z);
+        }
+    }
+    REQUIRE_FALSE(expected.empty());
+    CHECK(expected.front().z == Approx(0.2));
+    CHECK(expected.front().skirt);
+    CHECK_FALSE(expected.front().body);
+
+    GCodeReader reader;
+    reader.apply_config(config);
+    std::vector<LayerDeposits> deposited;
+    std::optional<double> approach;
+    bool skirt = false, started_layer = false;
+    reader.parse_buffer(read_text_file(output), [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+        const std::string raw = line.raw();
+        if (raw.rfind(";TYPE:", 0) == 0)
+            skirt = raw.rfind(";TYPE:Skirt", 0) == 0;
+        if (raw == ";LAYER_CHANGE")
+            started_layer = true;
+        if (!(line.cmd_is("G0") || line.cmd_is("G1") || line.cmd_is("G2") || line.cmd_is("G3")) ||
+            line.dist_XY(state) <= 0.f)
+            return;
+        if (line.dist_E(state) <= 0.f) {
+            const double move_height = std::min(state.z(), line.new_Z(state));
+            approach = approach ? std::min(*approach, move_height) : move_height;
+        } else if (started_layer || !deposited.empty()) {
+            if (started_layer) {
+                deposited.push_back({line.new_Z(state), false, false, approach});
+                started_layer = false;
+            }
+            CHECK(line.new_Z(state) == Approx(deposited.back().z).margin(0.001));
+            deposited.back().skirt |= skirt;
+            deposited.back().body |= !skirt;
+            approach.reset();
+        }
+    });
+    REQUIRE(deposited.size() == expected.size());
+    size_t entries = 0;
+    for (size_t idx = 0; idx < expected.size(); ++idx) {
+        CAPTURE(idx, expected[idx].z);
+        CHECK(deposited[idx].z == Approx(expected[idx].z).margin(0.001));
+        CHECK(deposited[idx].skirt == expected[idx].skirt);
+        CHECK(deposited[idx].body == expected[idx].body);
+        if (expected[idx].entry_clearance) {
+            REQUIRE(deposited[idx].entry_clearance);
+            CHECK(*deposited[idx].entry_clearance + 0.001 >= *expected[idx].entry_clearance);
+            ++entries;
+        }
+    }
+    CHECK(entries > 1);
 }
 
 // Export an unflattened object-owned brim through the real Cost ordering and

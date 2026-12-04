@@ -13,7 +13,7 @@
 
 /*
 Top contributors copy boundary geometry for travels with a target region island (LayerRegionIsland)
-and a valid target instance. Each target layer builds one boundary using the
+and a valid model instance. Each target layer builds one boundary using the
 worker-local input cache, reused for all its instances within one contributor call.
 Growth masks and excluded tops do
 not depend on the selected tool. Copies are shifted into platter coordinates;
@@ -58,7 +58,7 @@ namespace AC = AvoidCrossing;
 
 // Copy local contours and holes with the instance shift; the source geometry remains unchanged.
 polygon_work::ExPolygons shifted_area(polygon_work::ExPolygons area, c_point shift);
-// Append tops for valid target pairs, optionally dating them after their island's last arrival; cancellation and geometry errors propagate.
+// Append tops for valid model targets, optionally dating them after their island's last arrival; cancellation and geometry errors propagate.
 void contribute_zones(const ZoneContributorInput &input, std::vector<TravelZone> &out, bool printed = false);
 
 void contribute_zones(const ZoneContributorInput &input, std::vector<TravelZone> &out, const bool printed)
@@ -68,13 +68,14 @@ void contribute_zones(const ZoneContributorInput &input, std::vector<TravelZone>
     for (const PendingTravel &travel : input.travels) {
         input.cancel.throw_if_cancelled();
         const TravelConnection::TravelEndpoint &target = travel.target;
-        if (!target.region_island.valid() || target.region_island.region_count() == 0 ||
-            target.printing_catalog_id == SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE ||
-            target.printing_catalog_id >= input.plan.object_instance_count())
+        if (!target.region_island.valid() || target.region_island.region_count() == 0)
+            continue;
+        const PrintingObjectInstance entry = input.plan.object_instance(target.printing_catalog_id);
+        if (!entry.is_model_backed())
             continue;
         const Layer layer = target.region_island.region(0).layer();
         const Object object = layer.object();
-        const uint64_t instance = input.plan.object_instance(target.printing_catalog_id).object_instance_idx();
+        const uint64_t instance = entry.object_instance_idx();
         if (instance >= object.instance_count() ||
             !visited.emplace(layer.handle(), target.printing_catalog_id).second)
             continue;
@@ -133,12 +134,12 @@ void DefaultAttractorContributor::contribute(const ZoneContributorInput &input, 
     for (const PendingTravel &travel : input.travels)
         for (const TravelConnection::TravelEndpoint *endpoint : {&travel.source, &travel.target}) {
             input.cancel.throw_if_cancelled();
-            if (!endpoint->region_island.valid() || endpoint->region_island.region_count() == 0 ||
-                endpoint->printing_catalog_id == SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE ||
-                endpoint->printing_catalog_id >= input.plan.object_instance_count()) continue;
+            if (!endpoint->region_island.valid() || endpoint->region_island.region_count() == 0) continue;
+            const PrintingObjectInstance entry = input.plan.object_instance(endpoint->printing_catalog_id);
+            if (!entry.is_model_backed()) continue;
             const Layer layer = endpoint->region_island.region(0).layer();
             const Object object = layer.object();
-            const uint64_t instance = input.plan.object_instance(endpoint->printing_catalog_id).object_instance_idx();
+            const uint64_t instance = entry.object_instance_idx();
             if (instance >= object.instance_count() || !visited.emplace(layer.handle(), endpoint->printing_catalog_id).second) continue;
             const c_point shift = object.instance_shift(static_cast<size_t>(instance));
             if (slices.find(layer.handle()) == slices.end()) {

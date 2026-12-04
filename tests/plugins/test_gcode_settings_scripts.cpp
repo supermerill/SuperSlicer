@@ -327,9 +327,10 @@ TEST_CASE("Configured layer and filament scripts become scoped plan events",
 }
 // Initialize the complete plan, then verify the finished-copy count on the producer-selected side of the move.
 TEST_CASE("Between-object scripts select the requested side of the group move",
-          "[plugins][gcode][script-type][extrusion-edit][sequential]")
+          "[plugins][gcode][script-type][extrusion-edit][sequential][plate-catalog]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool registered_plate = GENERATE(false, true);
 
     DynamicPrintConfig source_config = DynamicPrintConfig::full_print_config();
     Print print;
@@ -348,18 +349,45 @@ TEST_CASE("Between-object scripts select the requested side of the group move",
     config.option<ConfigOptionStrings>("start_filament_gcode")->set(std::vector<std::string>{""});
     config.option<ConfigOptionStrings>("end_filament_gcode")->set(std::vector<std::string>{""});
     config.option<ConfigOptionString>("between_objects_gcode")->value =
-        "; between [previous_object_id]:[previous_object_name] [next_object_id]:[next_object_name] I[current_object_idx]";
+        "; between [previous_object_id]:[previous_object_name] [next_object_id]:[next_object_name] I[current_object_idx]"
+        " P{previous_instances_id[0]} N{next_instances_id[0]} C{current_instances_id[0]} S[current_instance_id]"
+        " L[layer_num] Z[layer_z]";
 
     PrintingPlan &plan = print.mutable_printing_plan();
+    const uint32_t plate = registered_plate ?
+        plan.find_or_add_object_instance(print.mutable_auxiliary_object(), 0) : UINT32_MAX;
+    if (registered_plate)
+        REQUIRE(plate == 0);
+    const uint32_t first = plan.find_or_add_object_instance(print.objects()[0], 0);
     plan.groups.emplace_back();
-    plan.groups.back().printing_catalog_ids.push_back(
-        plan.find_or_add_object_instance(print.objects()[0], 0));
+    plan.groups.back().printing_catalog_ids.push_back(first);
     // Auxiliary groups do not participate in object-to-object script
     // selection, even when they sit between two real object groups.
     plan.groups.emplace_back();
+    if (registered_plate) {
+        plan.groups.back().printing_catalog_ids.push_back(plate);
+        plan.groups.emplace_back();
+        plan.groups.back().printing_catalog_ids.push_back(first);
+    }
+    // Visit the plate again after the last group of A, immediately before B.
+    const uint32_t outgoing = uint32_t(plan.groups.size() - (registered_plate ? 1 : 2));
+    if (registered_plate) {
+        plan.groups[outgoing].layers.emplace_back().print_z = scale_i(0.2);
+        PrintingGroup &plate_group = plan.groups.emplace_back();
+        plate_group.printing_catalog_ids.push_back(plate);
+        PrintingLayerGroup &plate_pass = plate_group.layers.emplace_back();
+        plate_pass.print_z = scale_i(0.4);
+        PrintingToolGroup &tool = plate_pass.tool_groups.emplace_back();
+        tool.extruder_id = 0;
+        append_path_extrusion(tool, make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(0., 0.), Point::new_scale(1., 0.)}),
+            20.f, 500.f, -1.f, -1.f, -1.f, ExtrusionRole::Skirt));
+        tool.extrusions.back().printing_catalog_id = plate;
+    }
     plan.groups.emplace_back();
     plan.groups.back().printing_catalog_ids.push_back(
         plan.find_or_add_object_instance(print.objects()[1], 0));
+    const uint32_t last = uint32_t(plan.groups.size() - 1);
     PluginStorage catalog_storage;
     slic3r_api::Ordering::ObjectInstanceCatalogPlugin::populate_object_instance_catalog(
         reinterpret_cast<const print_handle *>(&print), reinterpret_cast<printing_plan_handle *>(&plan),
@@ -371,9 +399,10 @@ TEST_CASE("Between-object scripts select the requested side of the group move",
     CHECK_FALSE(plan.groups[0].events.has_after());
     CHECK_FALSE(plan.groups[1].events.has_before());
     CHECK_FALSE(plan.groups[1].events.has_after());
-    REQUIRE(plan.groups[2].events.before().child_count() == 1);
+    if (registered_plate) CHECK_FALSE(plan.groups[2].events.has_before());
+    REQUIRE(plan.groups[last].events.before().child_count() == 1);
 
-    const ExtrusionEntity &event = plan.groups[2].events.before().child(0);
+    const ExtrusionEntity &event = plan.groups[last].events.before().child(0);
     const slic3r_api::ExtrusionEntity event_view(
         reinterpret_cast<const extrusion_entity_handle *>(&event));
     const slic3r_api::EPropertyCustomGcode *property =
@@ -389,26 +418,29 @@ TEST_CASE("Between-object scripts select the requested side of the group move",
     const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
     const slic3r_api::PrintingPlan plan_view = printing_plan_view(print);
     firmware.begin_print(print_view, plan_view);
-    CHECK(firmware.begin_group(plan_view.group(0)).empty());
-    CHECK(firmware.begin_group(plan_view.group(1)).empty());
-    CHECK(firmware.begin_group(plan_view.group(2)).empty());
-    CHECK(firmware.write_event(plan_view.group(2).events().before()) ==
-          "; between 0:First_object 1:Second_object I1\n");
+    for (uint32_t group = 0; group <= last; ++group)
+        CHECK(firmware.begin_group(plan_view.group(group)).empty());
+    const std::string after_context = registered_plate ? " L1 Z0.4\n" : " L-1 Z0\n";
+    CHECK(firmware.write_event(plan_view.group(last).events().before()) ==
+          "; between 0:First_object 1:Second_object I1 P0 N1 C1 S1" + after_context);
 
     config.option<ConfigOptionBool>("between_objects_gcode_before_move")->value = true;
     Steps::StepExtrusionEdition::clear(print);
     Test::Plugins::run_print_step(Steps::StepExtrusionEdition::run_step, Orchestrator::instance(), print);
-    REQUIRE(plan.groups[0].events.after().child_count() == 1);
+    REQUIRE(plan.groups[outgoing].events.after().child_count() == 1);
+    if (registered_plate) CHECK_FALSE(plan.groups[0].events.has_after());
     CHECK_FALSE(plan.groups[1].events.has_before());
     CHECK_FALSE(plan.groups[1].events.has_after());
-    CHECK_FALSE(plan.groups[2].events.has_before());
+    CHECK_FALSE(plan.groups[last].events.has_before());
 
     ScriptStateFirmwareProbe before_move_firmware(scripts, script_storage_handle);
     const slic3r_api::PrintingPlan refreshed_plan_view = printing_plan_view(print);
     before_move_firmware.begin_print(print_view, refreshed_plan_view);
-    CHECK(before_move_firmware.begin_group(refreshed_plan_view.group(0)).empty());
-    CHECK(before_move_firmware.write_event(refreshed_plan_view.group(0).events().after()) ==
-          "; between 0:First_object 1:Second_object I0\n");
+    for (uint32_t group = 0; group <= outgoing; ++group)
+        CHECK(before_move_firmware.begin_group(refreshed_plan_view.group(group)).empty());
+    const std::string before_context = registered_plate ? " L0 Z0.2\n" : " L-1 Z0\n";
+    CHECK(before_move_firmware.write_event(refreshed_plan_view.group(outgoing).events().after()) ==
+          "; between 0:First_object 1:Second_object I0 P0 N1 C0 S0" + before_context);
 }
 TEST_CASE("Single-extruder multimaterial finalizes only the active logical tool",
           "[plugins][gcode][script-type][extrusion-edit]")

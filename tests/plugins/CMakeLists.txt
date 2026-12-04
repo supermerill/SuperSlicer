@@ -182,6 +182,7 @@ test_support_tree_family.cpp
     test_polygon_simplify.cpp
     test_polyholes.cpp
     test_output_filename.cpp
+    test_plate_baseline.cpp
     test_printing_plan.cpp
     test_print_plan_islands.cpp
     test_print_status_queue.cpp

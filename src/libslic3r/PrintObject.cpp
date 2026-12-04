@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -58,6 +59,15 @@ Hull bounds use the transformed printable model above the bed, centered like the
 slices. Ordering adds each copy's shift to compare its actual edges on the plate.
 
 Representative direct calls (branches are not a timeline):
+
+    PrintObject::skirt()
+        `-- collect_lowest_auxiliary_layer_extrusions(): rebuild the owned cache
+            from this object's normal skirt layers at their lowest print Z
+
+    PrintObject::skirt_first_layer()
+        |-- has_auxiliary_layer(): check for any first-layer-only skirt
+        |-- group auxiliary skirt layers by owner, keeping the lowest normal Z of each
+        `-- append_auxiliary_layer_extrusions(): copy one layer's loops
 
     PrintObject::update_slicing_parameters()
         |-- SlicingParameters::create_from_config()
@@ -184,7 +194,7 @@ ExtrusionEntityCollection PrintObject::brim_in_plateau_coordinates() const
 const ExtrusionEntityCollection &PrintObject::skirt() const
 {
     m_legacy_skirt_cache.clear();
-    collect_auxiliary_layer_extrusions(*this, layer_is_normal_skirt_adhesion, m_legacy_skirt_cache);
+    collect_lowest_auxiliary_layer_extrusions(*this, layer_is_normal_skirt_adhesion, m_legacy_skirt_cache);
     return m_legacy_skirt_cache;
 }
 
@@ -193,8 +203,33 @@ const std::optional<ExtrusionEntityCollection> &PrintObject::skirt_first_layer()
     m_legacy_skirt_first_layer_cache.reset();
     if (has_auxiliary_layer(*this, layer_is_first_layer_skirt_adhesion)) {
         m_legacy_skirt_first_layer_cache.emplace();
-        collect_auxiliary_layer_extrusions(
-            *this, layer_is_first_layer_skirt_adhesion, *m_legacy_skirt_first_layer_cache);
+        // Per owner: every first-layer-only layer, and all normal layers at its lowest print Z.
+        struct OwnerSkirtLayers {
+            std::vector<const Layer *> extra;
+            std::vector<const Layer *> lowest_normal;
+        };
+        std::map<std::optional<uint32_t>, OwnerSkirtLayers> by_owner;
+        // Each owner's first-layer-only skirt loops precede its normal skirt loops.
+        for (const Layer &layer : this->auxiliary_layers()) {
+            if (!layer_is_any_skirt_adhesion(layer))
+                continue;
+            const LayerInstanceProperty *owner = layer.get_property<LayerInstanceProperty>();
+            OwnerSkirtLayers &layers = by_owner[owner ? std::optional<uint32_t>(owner->object_instance_idx) : std::nullopt];
+            if (layer_is_first_layer_skirt_adhesion(layer)) {
+                layers.extra.push_back(&layer);
+            } else if (layer_is_normal_skirt_adhesion(layer)) {
+                if (!layers.lowest_normal.empty() && layer.scaled_print_z() < layers.lowest_normal.front()->scaled_print_z())
+                    layers.lowest_normal.clear();
+                if (layers.lowest_normal.empty() || layer.scaled_print_z() == layers.lowest_normal.front()->scaled_print_z())
+                    layers.lowest_normal.push_back(&layer);
+            }
+        }
+        for (const auto &[owner, layers] : by_owner) {
+            for (const Layer *layer : layers.extra)
+                append_auxiliary_layer_extrusions(*layer, *m_legacy_skirt_first_layer_cache);
+            for (const Layer *layer : layers.lowest_normal)
+                append_auxiliary_layer_extrusions(*layer, *m_legacy_skirt_first_layer_cache);
+        }
     }
     return m_legacy_skirt_first_layer_cache;
 }

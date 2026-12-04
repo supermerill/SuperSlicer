@@ -3216,6 +3216,32 @@ TEST_CASE("Firmware and legacy object labels do not duplicate transitions",
     CHECK(result.object_names[1] == "Object 1");
 }
 
+// Moves use the catalog marker, not the preceding firmware cancellation number.
+// The plate has a catalog name but owns no Reader moves.
+TEST_CASE("Reader keeps catalog identities when cancellation numbers differ",
+          "[plugins][gcode][reader][viewer][object-instance][markers][plate-catalog]")
+{
+    ensure_plugin_test_runtime_initialized();
+    Model model;
+    Print print;
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
+    Printing::PrintingPlan &plan = print.mutable_printing_plan();
+    REQUIRE(plan.find_or_add_object_instance(print.mutable_auxiliary_object(), 0) == 0);
+    REQUIRE(plan.find_or_add_object_instance(print.object(0), 0) == 1);
+    plan.object_instances[1].name = "Part";
+    GCodeReaderService service(Orchestrator::instance(), &print);
+    const GCodeProcessorResult result = service.read_for_viewer("gcode.reader.marlin2",
+        "M486 T1\n"
+        "M486 S0\n; SLIC3R_OBJECT_INSTANCE_ID=1\nG1 X1 F60\n"
+        "M486 S-1\n; SLIC3R_OBJECT_INSTANCE_ID=-1\nG1 X2\n"
+        "M486 S0\n; SLIC3R_OBJECT_INSTANCE_ID=1\nG1 X3\n");
+    CHECK(result.object_names == std::vector<std::string>{"Plate", "Part"});
+    REQUIRE(result.moves.size() == 3);
+    CHECK(result.moves[0].object_id == 1);
+    CHECK(result.moves[1].object_id == GCodeProcessorResult::OBJECT_INSTANCE_ID_NONE);
+    CHECK(result.moves[2].object_id == 1);
+}
+
 TEST_CASE("Host G-code reader excludes retraction recovery from material usage",
           "[plugins][gcode][reader][viewer]")
 {

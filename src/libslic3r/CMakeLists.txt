@@ -510,6 +510,7 @@ set(SLIC3R_SOURCES
 	Plugins/Ordering/XYSerpentineExtrusionTreeOrdering.cpp
 	Plugins/Ordering/XYSerpentineExtrusionTreeOrdering.hpp
 	Plugins/Ordering/WipeIntoFirstOrdering.cpp
+	Plugins/Ordering/FirstLayerPrimingOrdering.cpp
 	Plugins/PrintingPlan/EntryPointProperty.h
 	Plugins/PrintingPlan/PrintingLayerEntryStateProperties.h
 	Plugins/PrintingPlan/PrintingExtrusionScopeProperty.h

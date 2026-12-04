@@ -8,6 +8,20 @@ the printable material: model parts and modifiers only decide which PrintRegion
 settings apply to each part of that subject. Negative volumes are ignored here
 because auxiliary geometry such as brim, skirt, support, or plugin-owned paths
 should opt into subtractive behavior explicitly.
+
+The host object owns the new layer. The helper builds temporary polygons in
+plugin storage and moves the assigned slices into the host layer. It rebuilds
+the layer's islands before returning a borrowed view. If assignment throws,
+the helper removes the new layer before propagating the exception.
+
+build_auxiliary_layer_regions_from_subject()
+|-- object_add_auxiliary_layer(): create empty regions for the object's settings
+|-- assign_regions_from_masks(): split the printable subject by settings
+|   |-- layer_range_for_z(): choose the volume entries active at this height
+|   |-- slice_volume_mask(): slice each active volume and clip it to the subject
+|   |-- layer_recompute_slices_and_islands_from_layer_regions(): rebuild islands from the assigned slices
+|   `-- layer_add_regions_to_islands(): attach the regions that overlap each island
+`-- LayerRollback: remove the incomplete layer if assignment did not finish
 */
 #include "AuxiliaryLayerHelpers.hpp"
 
@@ -266,11 +280,23 @@ AuxiliaryLayerBuildResult build_auxiliary_layer_regions_from_subject(storage_han
     if (layer == nullptr)
         return result;
 
+    struct LayerRollback {
+        const Object &object;
+        layer_handle *layer;
+        // Remove the new layer from object unless the handle was cleared on success.
+        ~LayerRollback() noexcept
+        {
+            if (layer != nullptr)
+                object.remove_auxiliary_layer(Layer(layer));
+        }
+    } rollback{object, layer};
+
     // Classify the input subject by region settings and expose the finished
     // Layer view to the caller only after islands/region-islands were rebuilt.
     assign_regions_from_masks(storage, print, object, layer, subject, slice_z);
     result.layer = Layer(layer);
     result.created = true;
+    rollback.layer = nullptr;
     return result;
 }
 

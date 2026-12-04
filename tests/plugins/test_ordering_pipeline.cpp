@@ -164,6 +164,7 @@ TEST_CASE("Built-in ordering providers publish pipeline tables", "[plugins][orde
         "ordering.plan_builder.by_layer", "ordering.plan_builder.by_object",
         "ordering.object_instance_catalog", "ordering.tool_groups.default",
         "ordering.printing_extrusion.presort.default", "ordering.wipe_into_first.default",
+        "ordering.first_layer_priming.default",
         "ordering.extrusion_tree.default", "ordering.extrusion_tree.advanced", "ordering.extrusion_tree.xy_serpentine",
         "ordering.custom_gcode_tool_overrides", "ordering.custom_gcode_event_tools"
     }) {

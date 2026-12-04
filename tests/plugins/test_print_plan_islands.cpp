@@ -608,11 +608,12 @@ TEST_CASE("Stepped copy group entries clear all preceding plan heights",
     const Printing::PrintingPlan &plan = *print.printing_plan();
     if (by_object) REQUIRE(plan.groups.size() > 2);
     else REQUIRE(plan.groups.size() == 1);
+    const slic3r_api::ConstPrintingPlan view(reinterpret_cast<const printing_plan_handle *>(&plan));
     bool saw_tower = false, later_shared = false;
     for (size_t g = 0; g < plan.groups.size(); ++g) {
         size_t physical_copies = 0;
         for (const uint32_t id : plan.groups[g].printing_catalog_ids)
-            if (plan.object_instances[id].object != nullptr) ++physical_copies;
+            if (view.object_instance(id).is_model_backed()) ++physical_copies;
         if (g > 0 && physical_copies > 1) later_shared = true;
         for (const Printing::PrintingLayerGroup &entry : plan.groups[g].layers)
             for (const Printing::PrintingToolGroup &tool : entry.tool_groups)
@@ -762,10 +763,22 @@ TEST_CASE("Copy-set scripts and instance placeholders follow production groups",
     const Printing::PrintingPlan &plan = *print.printing_plan();
     std::vector<std::vector<int32_t>> groups;
     std::map<int32_t, size_t> last;
+    const slic3r_api::ConstPrintingPlan view(reinterpret_cast<const printing_plan_handle *>(&plan));
+    std::vector<uint32_t> copy_numbers(plan.object_instances.size(), UINT32_MAX);
+    std::vector<const PrintObject *> copy_objects;
+    for (uint32_t id = 0; id < copy_numbers.size(); ++id)
+        if (view.object_instance(id).is_model_backed()) {
+            copy_numbers[id] = uint32_t(copy_objects.size());
+            copy_objects.push_back(plan.object_instances[id].object);
+        }
     for (size_t g = 0; g < plan.groups.size(); ++g) {
         std::set<int32_t> copies;
         for (uint32_t id : plan.groups[g].printing_catalog_ids)
-            if (plan.object_instances[id].object) { copies.insert(int32_t(id)); last[int32_t(id)] = g; }
+            if (view.object_instance(id).is_model_backed()) {
+                const int32_t copy = int32_t(copy_numbers.at(id));
+                copies.insert(copy);
+                last[copy] = g;
+            }
         groups.emplace_back(copies.begin(), copies.end());
     }
     // Produce the same compact marker format without using the placeholder implementation.
@@ -791,8 +804,8 @@ TEST_CASE("Copy-set scripts and instance placeholders follow production groups",
             const std::vector<int32_t> &a = groups[previous], &b = groups[g];
             int p = -1, n = -1;
             for (uint32_t obj = 0; obj < print.objects().size(); ++obj) {
-                if (a.size() == 1 && plan.object_instances[a[0]].object == &print.objects()[obj]) p = int(obj);
-                if (b.size() == 1 && plan.object_instances[b[0]].object == &print.objects()[obj]) n = int(obj);
+                if (a.size() == 1 && copy_objects.at(a[0]) == &print.objects()[obj]) p = int(obj);
+                if (b.size() == 1 && copy_objects.at(b[0]) == &print.objects()[obj]) n = int(obj);
             }
             expected_go.push_back("M117 GO P" + std::to_string(p) + " N" + std::to_string(n) +
                 " U" + std::to_string(a.size()) + " V" + std::to_string(b.size()) +
@@ -866,9 +879,10 @@ TEST_CASE("Copy-set scripts and instance placeholders follow production groups",
         CHECK(plan.object_instances[object.id].object == &print.objects()[object.object_index]);
         CHECK(plan.object_instances[object.id].object_instance_idx == object.instance_index);
         CHECK(object.name == plan.object_instances[object.id].name);
-        CHECK(last.count(int32_t(object.id)) == 1);
+        const uint32_t copy_number = copy_numbers.at(object.id);
+        CHECK(last.count(int32_t(copy_number)) == 1);
         if (labels) {
-            CHECK(text.find("M486 S" + std::to_string(object.id) + "\n") != std::string::npos);
+            CHECK(text.find("M486 S" + std::to_string(copy_number) + "\n") != std::string::npos);
             CHECK(text.find("; printing object " + object.name) != std::string::npos);
         }
     }
@@ -1002,19 +1016,21 @@ TEST_CASE("First-layer consumers follow each copy's source sequence",
     size_t expected_scripts = 0;
     size_t group_index = 0;
     bool saw_tower = false;
+    const slic3r_api::ConstPrintingPlan view(reinterpret_cast<const printing_plan_handle *>(&plan));
     for (const Printing::PrintingGroup &group : plan.groups) {
         size_t layer_index = 0;
         for (const Printing::PrintingLayerGroup &layer : group.layers) {
             std::map<uint32_t, size_t> ranks;
             for (const Printing::PrintingToolGroup &tool : layer.tool_groups)
                 for (const Printing::PrintingExtrusion &extrusion : tool.extrusions)
-                    if (extrusion.printing_catalog_id < plan.object_instances.size() &&
-                        plan.object_instances[extrusion.printing_catalog_id].object != nullptr) {
+                    if (view.object_instance(extrusion.printing_catalog_id).is_model_backed()) {
                         const std::vector<coord_t> &sequence = sequences.at(plan.object_instances[extrusion.printing_catalog_id].object);
                         REQUIRE(source_z.count(extrusion.region_island) == 1);
                         const size_t rank = size_t(std::lower_bound(sequence.begin(), sequence.end(), source_z.at(extrusion.region_island)) - sequence.begin());
                         ranks.emplace(extrusion.printing_catalog_id, rank);
-                    } else if (extrusion.printing_catalog_id < plan.object_instances.size()) {
+                    } else if (extrusion.sregion_island_role.is_wipetower() &&
+                               extrusion.printing_catalog_id < plan.object_instances.size() &&
+                               plan.object_instances[extrusion.printing_catalog_id].object == nullptr) {
                         saw_tower = true;
                     }
             bool is_first = layer.print_z == *plate.begin();

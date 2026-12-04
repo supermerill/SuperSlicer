@@ -128,12 +128,16 @@ typedef uint32_t raw_layer_adhesion_flag;
 #define RAW_LAYER_ADHESION_FLAG_FIRST_LAYER_ONLY 1u
 
 /*
-Built-in marker stored on auxiliary Layers that contain first-layer adhesion.
+Built-in payload stored on auxiliary layers for first-layer adhesion.
 
-Auxiliary layers are generic; this payload tells later code whether the layer
-contains brim or skirt geometry. `flags` refines the behavior inside that kind.
-For skirt, FIRST_LAYER_ONLY means the layer carries the special first-layer
-skirt loops that replace the normal skirt only on the first printed Z.
+Auxiliary layers have no adhesion kind of their own. This payload identifies
+brim or skirt geometry. For RAW_LAYER_ADHESION_KIND_SKIRT, FIRST_LAYER_ONLY
+marks extra loops on the first printed layer. A shared skirt places them at
+the lowest initial print Z, while a local skirt places them at the object's
+initial print Z. Consumers read every marked layer, so a producer must publish these extra loops
+only at that Z. They are read together with any normal skirt at the same Z.
+When skirts is zero and skirt_brim is positive, the default generator produces
+only these extra loops.
 */
 typedef struct c_layer_adhesion_property {
     raw_layer_adhesion_kind kind;
@@ -827,9 +831,14 @@ SLIC3R_HOST_API layer_region_island_handle *layer_island_get_or_create_region_is
 SLIC3R_HOST_API const layer_handle *layer_island_get_layer(const layer_island_handle *me);
 
 /*
-Borrow overlap links to islands on adjacent object layers. Counts are zero for
-null input; indexed access returns null out of range. Links are derived caches
-and become stale when either layer's islands or overlap graph is rebuilt.
+Borrow islands whose XY slices overlap at neighboring Z levels of the same
+stack. STEP_POST_SLICING rebuilds object links. Support producers build support
+links when they publish them. STEP_SKIRT_BRIM and STEP_FINALIZE_SLICING rebuild
+normal skirt links, excluding first-layer-only skirt.
+Counts are zero for null input; indexed access returns null out of range.
+Rebuilding links changes neighbor results without destroying islands. Replacing
+islands or removing an auxiliary layer invalidates handles to the destroyed
+islands and immediately removes their links from surviving islands.
 */
 SLIC3R_HOST_API uint32_t layer_island_count_lower_island(const layer_island_handle *me);
 SLIC3R_HOST_API const layer_island_handle *layer_island_get_lower_island(const layer_island_handle *me, uint32_t idx);
@@ -951,6 +960,11 @@ SLIC3R_HOST_API plugin_property_container_handle *object_get_properties_mutable(
    the null terminator; out may be NULL for a sizing query. */
 SLIC3R_HOST_API uint32_t object_get_name(const object_handle *me, char *out, uint32_t capacity);
 
+// Return 1 if the borrowed object has a source model, or 0 for the print-level
+// auxiliary object or a null handle. Does not allocate or change ownership or state.
+// Does not throw.
+SLIC3R_HOST_API int32_t object_has_model(const object_handle *me);
+
 /*
 Deprecated legacy object-local maximum Z in scaled coord_t units. Model-backed Objects use
 the source ModelObject maximum; the hidden auxiliary Object uses its current
@@ -1067,9 +1081,12 @@ SLIC3R_HOST_API layer_handle *object_add_auxiliary_layer(const object_handle *me
 /*
 Remove an auxiliary Layer previously returned by object_get_auxiliary_layer() or
 object_add_auxiliary_layer(). Returns non-zero on success and immediately
-invalidates layer plus every descendant handle borrowed from it. Other
-auxiliary Layer objects remain alive, but indices after the removed position
-shift down by one. Null, foreign or already removed handles return zero.
+invalidates layer plus every descendant handle borrowed from it. Overlap links
+to the removed islands are detached from surviving islands before destruction.
+Other auxiliary Layer objects remain alive, but indices after the removed
+position shift down by one. Null handles, handles the object may not edit in this
+phase, and handles with an address no listed layer has return zero; an already
+removed handle returns zero only while no later layer reuses its address.
 Only steps up to STEP_FINALIZE_SLICING may call it (debug builds assert it).
 */
 SLIC3R_HOST_API int32_t object_remove_auxiliary_layer(const object_handle *me, layer_handle *layer);

@@ -147,8 +147,8 @@ struct PrintingExtrusion
     ExtrusionRole sregion_island_role = ExtrusionRole::None;
     // Owned, mutable work copy of the extrusion tree.
     ExtrusionEntityUPtr root;
-    // Plan-local ID of the source instance. UINT32_MAX means unresolved or
-    // print-level auxiliary work.
+    // Plan-local ID of the source instance, including the plate for print-wide work.
+    // NONE means no catalog entry and is not a group member ID.
     PrintingObjectInstanceId printing_catalog_id = PRINTING_OBJECT_INSTANCE_ID_NONE;
 
     PrintingExtrusion() = default;
@@ -256,10 +256,17 @@ struct PrintingPlan
     std::vector<PrintingObjectInstance> object_instances;
     std::vector<PrintingGroup> groups;
 
+    // Reuse the ID for the same object and local index, or append in registration order.
+    // The index must exist and the object must belong to a Print; rejection returns NONE.
+    // The borrowed object must outlive the plan. The source without a model,
+    // Print::auxiliary_object(), starts with the name "Plate" and no outline.
+    // Register the plate first to give it ID 0; existing IDs are never reassigned.
     PrintingObjectInstanceId find_or_add_object_instance(
         const PrintObject &object, size_t object_instance_idx);
     PrintingObjectInstanceId add_synthetic_object_instance(
         const std::string &name, const Polygon &outline);
+    // Copy a nonempty name and nonzero-area outline and recompute the center.
+    // Accept only model or synthetic entries; return false without editing on rejection.
     bool set_object_instance_metadata(
         PrintingObjectInstanceId id, const std::string &name, const Polygon &outline);
     const PrintingObjectInstance *object_instance(PrintingObjectInstanceId id) const noexcept;

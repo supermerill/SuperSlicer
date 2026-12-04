@@ -39,6 +39,7 @@
 #include "libslic3r/Geometry/ArcWelder.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
+#include "libslic3r/Plugins/Common/SourceLayerIndices.hpp"
 #include "libslic3r/Plugins/GCode/Firmware/BambuGCodeFirmware.hpp"
 #include "libslic3r/Plugins/GCode/Firmware/BuiltinGCodeFirmwares.hpp"
 #include "libslic3r/Plugins/GCode/Firmware/KlipperGCodeFirmware.hpp"
@@ -49,6 +50,7 @@
 #include "libslic3r/Plugins/GCode/Firmware/SprinterGCodeFirmware.hpp"
 #include "libslic3r/Plugins/GCode/Reader/BambuGCodeReaderItems.hpp"
 #include "libslic3r/Plugins/GCode/Reader/RepRapGCodeReaderState.hpp"
+#include "libslic3r/Plugins/Ordering/ObjectInstanceCatalog.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/Config/Preset.hpp"
@@ -2988,6 +2990,136 @@ TEST_CASE("Bambu firmware labels objects with a rank bitmask",
         CHECK(count_occurrences(output, "M624") == 0);
         CHECK(count_occurrences(output, "M625") == 0);
         CHECK(count_occurrences(output, "G92 E0\n") == count_occurrences(baseline, "G92 E0\n"));
+    }
+}
+
+// Register the plate before two model copies and visit model, plate, model, tower,
+// model. Firmware cancellation uses dense numbers while markers retain catalog IDs.
+TEST_CASE("Firmware labels use model copy numbers with a plate in catalog slot zero",
+          "[plugins][gcode][firmware][labels][plate-catalog]")
+{
+    using namespace slic3r_api::GCodeGeneration::Firmware;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Model model;
+    Print print;
+    Test::init_print({Test::TestMesh::cube_20x20x20, Test::TestMesh::cube_20x20x20}, print, model);
+    configure_standard_firmware(print);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.retract_length.set(std::vector<double>{0.0});
+
+    PrintingPlan plan;
+    const uint32_t plate = plan.find_or_add_object_instance(print.mutable_auxiliary_object(), 0);
+    const uint32_t first = plan.find_or_add_object_instance(print.object(0), 0);
+    const uint32_t second = plan.find_or_add_object_instance(print.object(1), 0);
+    const uint32_t tower = plan.add_synthetic_object_instance("Tower",
+        Polygon(Points{Point(0, 0), Point(100, 0), Point(0, 100)}));
+    REQUIRE(plate == 0);
+    REQUIRE(first == 1);
+    REQUIRE(second == 2);
+    REQUIRE(tower == 3);
+    PluginStorage storage;
+    slic3r_api::Ordering::ObjectInstanceCatalogPlugin::populate_object_instance_catalog(
+        reinterpret_cast<const print_handle *>(&print), reinterpret_cast<printing_plan_handle *>(&plan),
+        reinterpret_cast<storage_handle *>(&storage));
+    const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
+    const slic3r_api::ConstPrintingPlan plan_view(reinterpret_cast<const printing_plan_handle *>(&plan));
+    CHECK_FALSE(plan_view.object_instance(plate).has_projected_outline());
+
+    PrintingGroup &group = plan.groups.emplace_back();
+    group.printing_catalog_ids = {first, plate, tower, second};
+    uint32_t pass = 0;
+    for (const uint32_t id : {first, plate, first, tower, second}) {
+        PrintingLayerGroup &layer = group.layers.emplace_back();
+        layer.print_z = scale_i(0.2 * (pass + 1));
+        PrintingToolGroup &tool = layer.tool_groups.emplace_back();
+        tool.extruder_id = 0;
+        append_path_extrusion(tool, make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(double(pass), 0.), Point::new_scale(double(pass + 1), 0.)}),
+            20.f, 500.f, -1.f, -1.f, -1.f,
+            id == plate ? ExtrusionRole::Skirt : id == tower ? ExtrusionRole::WipeTower : ExtrusionRole::Perimeter));
+        tool.extrusions.back().printing_catalog_id = id;
+        ++pass;
+    }
+    SECTION("Plate passes use the plate sequence, with or without a sliced auxiliary layer") {
+        const bool has_auxiliary_layer = GENERATE(false, true);
+        if (has_auxiliary_layer)
+            print.mutable_auxiliary_object().add_auxiliary_layer(0, scale_i(0.2), group.layers[1].print_z);
+        const slic3r_api::SourceLayerIndices indices = slic3r_api::source_layer_indices(print_view, plan_view);
+        REQUIRE(indices[0][0].copies.size() == 1);
+        CHECK(indices[0][0].copies.front().id == first);
+        CHECK(indices[0][1].copies.empty());
+        CHECK(indices[0][1].index == 1);
+        REQUIRE(indices[0][2].copies.size() == 1);
+        CHECK(indices[0][2].copies.front().index == 1);
+        CHECK(indices[0][3].copies.empty());
+    }
+
+    SECTION("The skirt is deposited outside the cancellation block") {
+        const std::string dialect = GENERATE("marlin", "marlin2", "reprap", "bambu", "klipper");
+        const bool labels = GENERATE(false, true);
+        CAPTURE(dialect, labels);
+        config.gcode_label_objects.value = labels ? LabelObjectsStyle::Firmware : LabelObjectsStyle::Disabled;
+        std::unique_ptr<slic3r_api::GCodeGeneration::DefaultGCodeFirmwareSession> session;
+        if (dialect == "marlin")
+            session.reset(new Marlin1GCodeFirmwareSession());
+        else if (dialect == "marlin2")
+            session.reset(new Marlin2GCodeFirmwareSession());
+        else if (dialect == "reprap")
+            session.reset(new RepRapGCodeFirmwareSession());
+        else if (dialect == "klipper")
+            session.reset(new KlipperGCodeFirmwareSession());
+        else
+            session.reset(new BambuGCodeFirmwareSession());
+        std::string output = session->begin_print(print_view, plan_view);
+        std::string plate_fragment;
+        std::string next_copy_fragment;
+        for (uint32_t l = 0; l < group.layers.size(); ++l) {
+            const slic3r_api::ConstPrintingToolGroup tool = plan_view.group(0).layer_group(l).tool_group(0);
+            std::string fragment = session->begin_tool_group(tool);
+            fragment += session->write_extrusion(tool.extrusion(0));
+            output += fragment;
+            if (l == 1) plate_fragment = fragment;
+            if (l == 2) next_copy_fragment = fragment;
+        }
+        output += session->end_print();
+        INFO(output);
+        CHECK(count_occurrences(output, "; SLIC3R_OBJECT_INSTANCE_ID=1\n") == (labels ? 2 : 0));
+        CHECK(count_occurrences(output, "; SLIC3R_OBJECT_INSTANCE_ID=2\n") == (labels ? 1 : 0));
+        CHECK(count_occurrences(output, "; SLIC3R_OBJECT_INSTANCE_ID=0\n") == 0);
+        CHECK(count_occurrences(output, "; SLIC3R_OBJECT_INSTANCE_ID=3\n") == 0);
+        const std::string close = dialect == "bambu" ? "M625\n" :
+            dialect == "klipper" ? "EXCLUDE_OBJECT_END " : "M486 S-1\n";
+        const std::string open = dialect == "bambu" ? "M624 " :
+            dialect == "klipper" ? "EXCLUDE_OBJECT_START " : "M486 S0";
+        const size_t deposit = plate_fragment.find("G1 X2");
+        REQUIRE(deposit != std::string::npos);
+        CHECK(plate_fragment.find(open) == std::string::npos);
+        if (labels) {
+            const size_t outside = plate_fragment.find("; SLIC3R_OBJECT_INSTANCE_ID=-1\n");
+            REQUIRE(outside != std::string::npos);
+            CHECK(plate_fragment.find(close) < outside);
+            CHECK(outside < deposit);
+            const size_t next_deposit = next_copy_fragment.find("G1 X3");
+            REQUIRE(next_deposit != std::string::npos);
+            CHECK(next_copy_fragment.find(open) < next_deposit);
+        } else {
+            CHECK(plate_fragment.find(close) == std::string::npos);
+            CHECK(next_copy_fragment.find(open) == std::string::npos);
+        }
+        if (dialect == "bambu") {
+            CHECK(count_occurrences(output, "unique label id: 1\nM624 AQAAAAAAAAA=\n") == (labels ? 2 : 0));
+            CHECK(count_occurrences(output, "unique label id: 2\nM624 AgAAAAAAAAA=\n") == (labels ? 1 : 0));
+            CHECK(count_occurrences(output, "M624 ") == (labels ? 3 : 0));
+        } else if (dialect == "klipper") {
+            CHECK(count_occurrences(output, "EXCLUDE_OBJECT_DEFINE ") == (labels ? 2 : 0));
+            CHECK(count_occurrences(output, "EXCLUDE_OBJECT_START ") == (labels ? 3 : 0));
+            CHECK(output.find("NAME='Plate'") == std::string::npos);
+        } else {
+            CHECK(count_occurrences(output, "M486 T2\n") == (labels ? 1 : 0));
+            CHECK(count_occurrences(output, "M486 S0") == (labels ? 2 : 0));
+            CHECK(count_occurrences(output, "M486 S1") == (labels ? 1 : 0));
+            CHECK(count_occurrences(output, "M486 S2") == 0);
+        }
     }
 }
 

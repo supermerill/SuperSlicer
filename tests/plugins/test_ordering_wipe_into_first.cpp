@@ -717,6 +717,8 @@ TEST_CASE("STEP_ORDERING separates sparse and solid infill at the infill bucket'
     BOOST_SCOPE_EXIT((&host)(plugin)(plugin_was_active)) {
         host.set_plugin_active(plugin, plugin_was_active);
     } BOOST_SCOPE_EXIT_END
+    // The direct call uses a different plugin list from the progress table prepared by slicing.
+    print.pipeline_progress().reset();
     Test::Plugins::run_print_step(Steps::StepExtrusionOrdering::run_step, host, print);
 
     size_t infill_buckets = 0;

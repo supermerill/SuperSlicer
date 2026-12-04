@@ -653,7 +653,7 @@ const char *const k_expected[] = {
     "select|ordering_active_3_group|ordering.extrusion_tree.advanced",
     "select|ordering_active_3_step|ordering.extrusion_tree.advanced",
     "select|ordering_runtime_group|ordering.extrusion_tree.default",
-    "select|ordering_runtime_step|ordering.plan_builder.by_layer,ordering.object_instance_catalog,ordering.custom_gcode_tool_overrides,ordering.tool_groups.default,ordering.custom_gcode_event_tools,ordering.printing_extrusion.presort.default,ordering.extrusion_tree.default,ordering.wipe_into_first.default",
+    "select|ordering_runtime_step|ordering.plan_builder.by_layer,ordering.object_instance_catalog,ordering.custom_gcode_tool_overrides,ordering.tool_groups.default,ordering.custom_gcode_event_tools,ordering.printing_extrusion.presort.default,ordering.extrusion_tree.default,ordering.wipe_into_first.default,ordering.first_layer_priming.default",
     "select|probe_unknown_absent_group|test.snapshot.selector.low",
     "select|probe_unknown_absent_step|test.snapshot.selector.low",
     "select|probe_unknown_group|test.snapshot.selector.low",

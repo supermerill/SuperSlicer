@@ -9,8 +9,9 @@
 #include "libslic3r/Polygon.hpp"
 
 /*
-The host uses these accessors after an adhesion plugin has published its layers:
-normalize their directions, then rebuild the first-layer hull. For example:
+After the adhesion plugins finish, the host normalizes path directions,
+rebuilds skirt links and rebuilds the first-layer hull. Finalization refreshes
+the links after its plugins have finished editing auxiliary layers. For example:
 
     ApiInternal::PrintAccess::rebuild_first_layer_convex_hull_after_skirt_brim(print);
 
@@ -38,6 +39,11 @@ struct PrintAccess
     static void clear_brim(Print &print);
     static void clear_skirt(Print &print);
     static void normalize_skirt_brim_direction(Print &print);
+    // Detach old overlap links on every non-support auxiliary layer before rebuilding.
+    // Link successive normal-skirt Z levels separately for the plate, each object's shared layers, and each instance.
+    // Invalid copy owners or mismatched slice/island counts throw before any change. Allocation
+    // failures propagate; only the unfinished Z pair is cleared, and earlier pairs are not restored.
+    static void rebuild_skirt_overlap_graph(Print &print);
     // Replace the owned plate-space hull with first-layer geometry, global adhesion and validated instance projections of local slices. Borrowed layers stay unchanged; invalid owners and allocation failures propagate.
     static void rebuild_first_layer_convex_hull_after_skirt_brim(Print &print);
 };

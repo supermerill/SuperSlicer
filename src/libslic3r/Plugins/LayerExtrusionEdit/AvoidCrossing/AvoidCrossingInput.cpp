@@ -188,7 +188,7 @@ pw::ExPolygons platter_blockers(storage_handle *storage, ConstPrintingPlan plan,
         const ConstPrintingGroup group = plan.group(gi);
         for (uint32_t ii = 0; ii < group.object_instance_count(); ++ii) {
             const PrintingObjectInstance instance = plan.object_instance(group.printing_catalog_id(ii));
-            if (!instance.has_object())
+            if (!instance.is_model_backed())
                 continue;
             const Object object = instance.object();
             const std::optional<uint32_t> below = first_layer_below_print_z(object, print_z + SCALED_EPSILON);

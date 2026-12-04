@@ -1,6 +1,7 @@
 #include <catch2/catch.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <initializer_list>
 #include <chrono>
@@ -12,20 +13,24 @@
 #include <set>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "plugin_test_helpers.hpp"
 #include "gcode_test_helpers.hpp"
+#include "plugin_e2e_test_helpers.hpp"
 #include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/internal/LayerAccess.hpp"
 #include "libslic3r/Api/internal/PrintAccess.hpp"
 #include "libslic3r/Api/internal/ExtrusionPropertyAccess.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_support.h"
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_finalize_slicing.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_post_perimeter.h"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_skirt_brim.h"
-#include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/DataTreeViews.hpp"
@@ -35,10 +40,13 @@
 #include "libslic3r/Geometry/ConvexHull.hpp"
 #include "libslic3r/ExtrusionGenerationWinding.hpp"
 #include "libslic3r/Flow.hpp"
+#include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/NativeAdhesionLayerHelpers.hpp"
 #include "libslic3r/PluginProperty.hpp"
+#include "libslic3r/Plugins/SkirtBrim/AdhesionLayerHelpers.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/PrintObject.hpp"
@@ -46,6 +54,7 @@
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Steps/StepLayerHeightGeneration.hpp"
 #include "libslic3r/Steps/StepExtrusionOrdering.hpp"
+#include "libslic3r/Steps/StepFinalizeSlicing.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
 #include "libslic3r/Steps/StepSlicing.hpp"
 #include "libslic3r/Steps/StepSkirtBrim.hpp"
@@ -70,6 +79,13 @@ entry points, arc/Z data, command phases and independent ordering permissions.
 The final-plan placement cases also run the slicing/ordering pipeline.
 They identify brim by its source auxiliary layer, measure deposited-width
 coverage in plateau coordinates and check each physical instance separately.
+Publication and trim cases compare deposited-width coverage with each island's
+final slice, including disjoint brim and a path clipped by a multiloop skirt.
+The leading adhesion case checks that an unassigned visit before the object
+inherits its only tool, both in the ordered plan and in exported G-code.
+Brim nozzle cases compare widths, tool assignments and reference heights
+across plate and object scopes. Export checks follow brim from its published
+layer through ordering to the selected G-code tool.
 
 The model and Print own the input and generated layers; cases inspect their paths and final plan.
 
@@ -85,6 +101,7 @@ Representative direct calls (branches are not a timeline):
         |-- prepared.print.process()
         |-- Steps::StepPipeline::run_gcode()
         |-- merge()
+        |-- check_brim_slice_coverage(): compare the bucket's full width with its slice
         `-- collect_diagnostic_brim_coverage()
 The publication cases exercise the public STEP_SKIRT_BRIM runner on sliced
 models, separately from the final-plan cases described above.
@@ -115,6 +132,55 @@ centers can lie inside a hole while bead width overlaps its edge.
         |-- check_published_brim_layer() checks geometry and first-layer height/position
         |-- brim_layer_paths() copies centerlines without compatibility-cache reads
         `-- check_brim_instances() checks source handles, ownership and placement
+
+    Skirt accessor test case
+    |-- prepare_brim_copies() and run_prepared_print_until_skirt_brim() publish real skirts
+    |-- copy_skirt_layer() clones a published skirt layer at a chosen print Z
+    |   `-- LayerAccess::set_islands() rebuilds islands for the copied layer
+    `-- Print::skirt() or PrintObject::skirt() returns the lowest-Z paths in layer order
+
+    Tests for adhesion helpers
+    |-- adhesion_subject_from_extrusions(): merge overlapping path coverage without moving the paths
+    `-- publish_adhesion_extrusions_to_auxiliary_layer(): reject invalid or consumed parts without adding or changing a layer
+
+    First-layer skirt cases
+    |-- run_print_step(): bind a Print execution for each direct step call in the invalid-settings case
+    |-- brim_layer_paths(): read each normal and extra layer separately
+    |-- planned_skirt_lengths(): check the same closed loops and tools in the plan
+    `-- read_gcode_skirt_loops(): check loop lengths and filament in exported G-code
+
+    Shared first-layer prefix case
+    |-- StepPipeline::run_gcode(): export the same two copies with and without a skirt
+    `-- GCodeReader::parse_buffer(): identify the first deposit and compare script copy lists
+
+    Separate priming group case
+    |-- StepPipeline::run_gcode(): export two copies with a skirt and a first-Z event
+    `-- GCodeReader::parse_buffer(): check repeated layer markers, entry moves and skirt tools before the brim
+
+    Upper skirt cases
+    |-- run_mesh_until_skirt_brim(): publish skirts in each placement mode
+    |-- check_normal_skirt_layers(): compare published Z, path widths and flow
+    `-- read_gcode_skirt_loops(): compare heights and tools in the exported skirt
+
+    Skirt overlap cases
+    |-- check_skirt_neighbors(): compare native and plugin neighbors and reciprocal areas
+    |-- PrintAccess::rebuild_skirt_overlap_graph(): rebuild after changing owners or levels
+    `-- run_print_step(): register the Print for the real skirt or finalization step
+        `-- StepFinalizeSlicing::run_step(): run the auxiliary-layer edits and relink the survivors
+
+    Leading adhesion export case
+    |-- check_extrusion_widths(): verify generated brim before tool assignment
+    |-- StepPipeline::run_gcode(): order and export the leading adhesion and the object
+    `-- GCodeReader::parse_buffer(): verify the selected tool
+
+    Direct trim cases
+    |-- run_brim_trim(): clip the prepared layers without rerunning their generators
+    `-- object_brim_auxiliary_layers(): inspect unioned islands, tools and copy order
+
+    Brim nozzle cases
+    |-- Print::process(): generate object and support paths before brim
+    |-- check_extrusion_widths(): compare the published width on each path
+    `-- StepPipeline::run_gcode(): check the brim source in the ordered plan and exported tool visits
 
     The five brim publication scenarios add their own checks:
     |-- complete-object origin pattern
@@ -393,6 +459,45 @@ void prepare_brim_objects(PreparedBrimPrint &prepared, const DynamicPrintConfig 
                           const std::vector<double> &x_offsets);
 // Copy the stored brim centerlines and optionally project them to the plate, without reading compatibility caches.
 Polylines brim_layer_paths(const Layer &layer, const Point &shift = Point(0, 0));
+
+using SkirtToolZ = std::pair<coord_t, extruder_index_t>;
+using SkirtLengths = std::map<SkirtToolZ, std::vector<double>>;
+
+// Skirt measurements read from G-code, keyed by (print Z, extruder):
+// closed-loop lengths, deposited filament length, and total XY path length.
+struct GCodeSkirtLoops {
+    SkirtLengths lengths;
+    std::map<SkirtToolZ, double> filament_mm;
+    std::map<SkirtToolZ, double> total_xy_mm;
+};
+
+// Read closed skirt paths from the plan by print Z and tool. Verify each path's tool against its source extruder.
+SkirtLengths planned_skirt_lengths(const Print &print);
+
+// Read deposited skirt moves by height and tool. Require linear moves when measuring closed loop lengths.
+GCodeSkirtLoops read_gcode_skirt_loops(const DynamicPrintConfig &config,
+                                     const boost::filesystem::path &output, int tool_count, bool check_loops = true);
+
+// Check each normal layer's Z, thickness, width and rounded-bead flow across all perimeter regions.
+void check_normal_skirt_layers(const PrintObject &owner, const std::vector<coord_t> &expected_z, size_t loops);
+
+// Check the exact neighbors of all three levels in native and API views.
+void check_three_layer_skirt(const std::vector<Layer *> &stack);
+
+// Require at least one path and compare every path's stored width with the expected width in mm.
+void check_extrusion_widths(const ExtrusionEntity &root, double expected_width);
+
+// Require a nonempty PERIMETERS bucket in each island region and check that its
+// bead coverage stays within the island slice.
+void check_brim_slice_coverage(const Layer &layer);
+
+// Run only the trim plugin in the Print's execution, without regenerating adhesion.
+void run_brim_trim(Print &print);
+
+// Check both views of one island's neighbors, including each reciprocal link and area.
+void check_skirt_neighbors(const Layer &layer, const std::vector<const Layer *> &below,
+                           const std::vector<const Layer *> &above);
+
 // Check that temporary generation did not change instance ownership, source handles or placement.
 void check_brim_instances(const PrintObject &object, const PrintInstances &saved);
 // Check a full isolated brim around the reference slice at the given position, with the configured 3 mm limit.
@@ -565,6 +670,21 @@ Polylines brim_layer_paths(const Layer &layer, const Point &shift)
     return paths;
 }
 
+void check_brim_slice_coverage(const Layer &layer)
+{
+    const coord_t tolerance =
+        std::max(scale_i(layer.object()->print()->config().resolution), SCALED_EPSILON) + SCALED_EPSILON;
+    for (const LayerSliceIsland &island : layer.islands()) {
+        REQUIRE_FALSE(island.regions_islands().empty());
+        const ExPolygons slice = offset_ex(island.get_slice(), double(tolerance));
+        for (const LayerRegionIsland &region : island.regions_islands()) {
+            const Polygons width = region.extrusion(LayerRegionIsland::PERIMETERS).polygons_covered_by_width();
+            REQUIRE_FALSE(width.empty());
+            CHECK(diff(width, slice).empty());
+        }
+    }
+}
+
 void check_brim_instances(const PrintObject &object, const PrintInstances &saved)
 {
     REQUIRE(object.instances().size() == saved.size());
@@ -686,6 +806,7 @@ TEST_CASE("Final plan places each generated brim around its source instance", "[
                     if (!LayerAdhesionProperty::layer_is_brim(layer) ||
                         layer.scaled_print_z() != object.layer(0).scaled_print_z())
                         continue;
+                    check_brim_slice_coverage(layer);
                     for (const LayerSliceIsland &island : layer.islands())
                         for (const LayerRegionIsland &region : island.regions_islands())
                             brim_sources.emplace(&region, &layer);
@@ -711,19 +832,20 @@ TEST_CASE("Final plan places each generated brim around its source instance", "[
                             if (source == brim_sources.end() || !extrusion.root)
                                 continue;
                             ++roots;
-                            if (extrusion.printing_catalog_id < plan->object_instances.size())
-                                ++instance_roots.at(plan->object_instances[extrusion.printing_catalog_id].object_instance_idx);
+                            const Printing::PrintingObjectInstance *entry = plan->object_instance(extrusion.printing_catalog_id);
+                            REQUIRE(entry != nullptr);
+                            REQUIRE(entry->object == (mode == "global" ? prepared.print.auxiliary_object() : &object));
+                            if (entry->object == &object)
+                                ++instance_roots.at(entry->object_instance_idx);
                             Polygons coverage;
                             collect_diagnostic_brim_coverage(*extrusion.root, coverage);
                             for (const Polygon &polygon : coverage) {
                                 BoundingBox box(polygon.points);
                                 size_t instance = copies;
-                                if (extrusion.printing_catalog_id < plan->object_instances.size()) {
-                                    const Printing::PrintingObjectInstance &entry = plan->object_instances[extrusion.printing_catalog_id];
-                                    REQUIRE(entry.object == &object);
-                                    instance = entry.object_instance_idx;
+                                if (entry->object == &object) {
+                                    instance = entry->object_instance_idx;
                                 } else {
-                                    // Global brim has no catalog id: spatially assign its disconnected coverage to the nearest cube.
+                                    // Assign the plate brim's disconnected coverage to the nearest cube.
                                     double distance = 1e100;
                                     for (size_t candidate = 0; candidate < copies; ++candidate) {
                                         const double candidate_distance = (box.center() - expected[candidate].center()).cast<double>().squaredNorm();
@@ -738,7 +860,9 @@ TEST_CASE("Final plan places each generated brim around its source instance", "[
                                 sources[instance].insert(source->second);
                             }
                         }
-            CHECK(roots == (mode == "global" ? 1 : copies));
+            // A cube has four separate ears; the continuous brim has one island per copy.
+            const size_t roots_per_copy = mode == "ears" ? 4 : 1;
+            CHECK(roots == roots_per_copy * copies);
             // The emitted reference uses absolute XY/E. Associate only positive-extrusion brim segments with their firmware label.
             std::ifstream gcode(reference.string());
             REQUIRE(gcode.good());
@@ -791,7 +915,7 @@ TEST_CASE("Final plan places each generated brim around its source instance", "[
                 const BoundingBox wanted = expected[instance].inflated(scale_i(3.));
                 CHECK(sources[instance].size() == 1);
                 if (mode != "global")
-                    CHECK(instance_roots[instance] == 1);
+                    CHECK(instance_roots[instance] == roots_per_copy);
                 CHECK(actual[instance].defined);
                 // Width quantization and rounded path caps may differ from nominal brim width by less than one nozzle width.
                 CHECK(std::abs(unscaled(actual[instance].min.x() - wanted.min.x())) < 0.6);
@@ -1108,6 +1232,7 @@ TEST_CASE("Plateau brim preview expands common patterns and trimmed owners exact
             std::set<const LayerRegionIsland *> sources;
             std::set<uint32_t> owners;
             for (const Layer *layer : object_brim_auxiliary_layers(object)) {
+                check_brim_slice_coverage(*layer);
                 const LayerInstanceProperty *owner = layer->get_property<LayerInstanceProperty>();
                 CHECK((owner != nullptr) == marked);
                 if (owner) owners.insert(owner->object_instance_idx);
@@ -1119,7 +1244,8 @@ TEST_CASE("Plateau brim preview expands common patterns and trimmed owners exact
             const ExtrusionEntityCollection preview = object.brim_in_plateau_coordinates();
             REQUIRE(preview.entities().size() == 2);
             std::vector<BoundingBox> expected(2), preview_boxes(2), plan_boxes(2);
-            std::vector<size_t> preview_counts(2, 0), plan_counts(2, 0);
+            std::vector<size_t> preview_counts(2, 0);
+            std::vector<std::set<const LayerRegionIsland *>> plan_sources(2);
             for (size_t index = 0; index < 2; ++index) {
                 for (const ExPolygon &slice : object.layer(0).lslices()) expected[index].merge(slice.contour.points);
                 expected[index].translate(object.instances()[index].shift);
@@ -1145,7 +1271,7 @@ TEST_CASE("Plateau brim preview expands common patterns and trimmed owners exact
                             REQUIRE(extrusion.printing_catalog_id < plan.object_instances.size());
                             const size_t index = plan.object_instances[extrusion.printing_catalog_id].object_instance_idx;
                             REQUIRE(index < 2);
-                            ++plan_counts[index];
+                            CHECK(plan_sources[index].insert(extrusion.region_island).second);
                             Polygons coverage;
                             collect_diagnostic_brim_coverage(*extrusion.root, coverage);
                             for (const Polygon &polygon : coverage) plan_boxes[index].merge(polygon.points);
@@ -1153,7 +1279,8 @@ TEST_CASE("Plateau brim preview expands common patterns and trimmed owners exact
             for (size_t index = 0; index < 2; ++index) {
                 CAPTURE(index);
                 CHECK(preview_counts[index] == 1);
-                CHECK(plan_counts[index] == 1);
+                // The local skirt separates the inner and outer brim survivors in sequential mode.
+                CHECK(plan_sources[index].size() == (mode == "sequential" && trim ? 2 : 1));
                 CHECK(preview_boxes[index] == plan_boxes[index]);
                 CHECK(std::abs(unscaled(preview_boxes[index].min.x() - expected[index].min.x())) < .6);
                 CHECK(std::abs(unscaled(preview_boxes[index].max.x() - expected[index].max.x())) < .6);
@@ -1321,11 +1448,15 @@ TEST_CASE("Object local skirts reject foreign first layer geometry", "[plugins][
 // Reject only the conflicting copies of a shared object and publish the surviving skirt with its instance owner.
 TEST_CASE("Local skirt rejection is per physical instance", "[plugins][brim][skirt-brim][skirt-local-instances]")
 {
+    const int skirt_height = GENERATE(1, 3);
+    CAPTURE(skirt_height);
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     const ScopedBrimTestState state;
     Orchestrator::instance().consume_plugin_messages();
-    DynamicPrintConfig config = skirt_test_config(1, 0, true);
-    config.set_deserialize_strict({{"skirt_distance", "1"}, {"brim_skirt_trim", "0"}});
+    DynamicPrintConfig config = skirt_test_config(2, 2, true);
+    config.set_deserialize_strict({{"skirt_distance", "1"}, {"brim_skirt_trim", "0"},
+        {"skirt_height", std::to_string(skirt_height)}, {"gcode_comments", "1"}, {"use_relative_e_distances", "0"},
+        {"arc_fitting", "disabled"}, {"step_gcode_plugin", "gcode.printing_plan_file_writer"}});
     PreparedBrimPrint prepared;
     Test::init_print({Test::TestMesh::cube_20x20x20}, prepared.print, prepared.model, config);
     ModelObject &model = prepared.model.objects().front();
@@ -1351,17 +1482,28 @@ TEST_CASE("Local skirt rejection is per physical instance", "[plugins][brim][ski
     Steps::StepPipeline::run_gcode(Orchestrator::instance(), prepared.print, output.string());
     const PrintObject &object = prepared.print.object(0);
     std::set<const LayerRegionIsland *> sources;
+    SkirtLengths expected_lengths;
+    std::set<coord_t> expected_z;
+    for (int i = 1; i <= skirt_height; ++i)
+        expected_z.insert(scale_to_layer_coord(i * 0.2));
     size_t skirts = 0;
     for (const Layer &layer : object.auxiliary_layers()) {
-        if (!LayerAdhesionProperty::layer_is_normal_skirt(layer)) continue;
+        if (!layer_is_any_skirt_adhesion(layer)) continue;
         ++skirts;
         const LayerInstanceProperty *owner = layer.get_property<LayerInstanceProperty>();
         REQUIRE(owner != nullptr);
         CHECK(owner->object_instance_idx == 2);
+        CHECK(expected_z.count(layer.scaled_print_z()) == 1);
+        if (layer_is_first_layer_skirt_adhesion(layer))
+            CHECK(layer.scaled_print_z() == object.layer(0).scaled_print_z());
+        CHECK(brim_layer_paths(layer).size() == 2);
+        for (const Polyline &path : brim_layer_paths(layer))
+            expected_lengths[{layer.scaled_print_z(), 0}].push_back(unscaled(path.length()));
         for (const LayerSliceIsland &island : layer.islands())
             for (const LayerRegionIsland &region : island.regions_islands()) sources.insert(&region);
     }
-    CHECK(skirts == 1);
+    CHECK(skirts == size_t(skirt_height + 1));
+    REQUIRE(expected_lengths.size() == expected_z.size());
     REQUIRE(prepared.print.printing_plan() != nullptr);
     const Printing::PrintingPlan &plan = *prepared.print.printing_plan();
     size_t paths = 0;
@@ -1370,11 +1512,26 @@ TEST_CASE("Local skirt rejection is per physical instance", "[plugins][brim][ski
             for (const Printing::PrintingToolGroup &tool : layer.tool_groups)
                 for (const Printing::PrintingExtrusion &extrusion : tool.extrusions) {
                     if (sources.count(extrusion.region_island) == 0) continue;
-                    ++paths;
+                    paths += extrusion.root->as_polylines().size();
                     REQUIRE(extrusion.printing_catalog_id < plan.object_instances.size());
                     CHECK(plan.object_instances[extrusion.printing_catalog_id].object_instance_idx == 2);
                 }
-    CHECK(paths == 1);
+    CHECK(paths == size_t(2 * (skirt_height + 1)));
+    const SkirtLengths planned = planned_skirt_lengths(prepared.print);
+    const GCodeSkirtLoops emitted = read_gcode_skirt_loops(config, output, 1);
+    REQUIRE(planned.size() == expected_lengths.size());
+    REQUIRE(emitted.lengths.size() == expected_lengths.size());
+    for (auto &[key, lengths] : expected_lengths) {
+        REQUIRE(planned.count(key) == 1);
+        REQUIRE(emitted.lengths.count(key) == 1);
+        std::sort(lengths.begin(), lengths.end());
+        REQUIRE(planned.at(key).size() == lengths.size());
+        REQUIRE(emitted.lengths.at(key).size() == lengths.size());
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            CHECK(planned.at(key)[i] == Approx(lengths[i]));
+            CHECK(emitted.lengths.at(key)[i] == Approx(lengths[i]).margin(0.05));
+        }
+    }
 }
 
 // Compare local and shared envelopes on a stepped object so upper slices and draft-shield brim rules agree.
@@ -1743,6 +1900,24 @@ TEST_CASE("Default skirt generator owns its serialized option and activation rul
         CHECK(rule.clauses[1].condition_float_value == 0.);
     }
     CHECK(rule_count == 1);
+}
+
+// The skirt plugin declares all skirt inputs and the nominal filament settings, but not use_volumetric_e.
+TEST_CASE("Default skirt generator plugin owns every skirt config option", "[plugins][config][skirt-brim]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const Plugin *plugin = Orchestrator::instance().get_plugin(DEFAULT_SKIRT_GENERATOR);
+    REQUIRE(plugin != nullptr);
+    std::set<std::string> used;
+    for (const Plugin::UsedConfigKey &key : plugin->get_used_config_keys())
+        used.insert(key.key);
+    for (const char *key : {"skirts", "skirt_height", "skirt_distance", "skirt_distance_from_brim", "skirt_brim",
+                           "skirt_extrusion_width", "min_skirt_length", "draft_shield", "complete_objects_one_skirt",
+                           "filament_diameter", "extrusion_multiplier", "min_layer_height", "max_layer_height", "z_step"}) {
+        CAPTURE(key);
+        CHECK(used.count(key) == 1);
+    }
+    CHECK(used.count("use_volumetric_e") == 0);
 }
 
 TEST_CASE("Default skirt/brim plugins are active by default for plugin tests", "[plugins][skirt-brim]")
@@ -2574,22 +2749,2503 @@ TEST_CASE("Default skirt generator can publish object-owned skirt", "[plugins][s
     CHECK(hull_area_mm2(prepared.print) > first_layer_slice_area_mm2(prepared.print));
 }
 
+// Verify that Print::skirt() and PrintObject::skirt() return only the normal
+// skirt paths at the lowest print Z in layer-list order, excluding higher layers.
+TEST_CASE("Skirt accessors keep only the lowest normal skirt layers", "[plugins][skirt-brim]")
+{
+    for (const bool per_object : {false, true}) {
+        CAPTURE(per_object);
+        const DynamicPrintConfig config = skirt_test_config(1, 0, per_object);
+        PreparedBrimPrint prepared;
+        prepare_brim_copies(prepared, config, 60.);
+        run_prepared_print_until_skirt_brim(prepared, false);
+        PrintObject &owner = per_object ? prepared.print.object(0) : prepared.print.mutable_auxiliary_object();
+
+        REQUIRE(owner.auxiliary_layers().size() == 1);
+        Layer &source = owner.auxiliary_layers().front();
+        REQUIRE(LayerAdhesionProperty::layer_is_normal_skirt(source));
+        const size_t source_path_count = brim_layer_paths(source).size();
+        REQUIRE(source_path_count > 0);
+
+        // Create a layer at print_z with owned copies of the source perimeters, shifted by shift.
+        // Leave the source layer unchanged.
+        const auto copy_skirt_layer = [&owner, &source](coord_t print_z, const Point &shift) -> Layer & {
+            Layer &copy = owner.add_auxiliary_layer(source.id(), source.scaled_height(), print_z);
+            copy.get_or_add_property<LayerAdhesionProperty>() = *source.get_property<LayerAdhesionProperty>();
+            ApiInternal::LayerAccess::set_islands(copy, ExPolygons(source.lslices()));
+            REQUIRE(copy.islands().size() == source.islands().size());
+            for (size_t index = 0; index < source.islands().size(); ++index)
+                for (const LayerRegionIsland &region : source.island(index).regions_islands())
+                    if (region.has_extrusion(LayerRegionIsland::PERIMETERS)) {
+                        ExtrusionEntity &root = copy.island(index).add_region_island({}, 0)
+                            .mutable_extrusion(LayerRegionIsland::PERIMETERS);
+                        root = region.extrusion(LayerRegionIsland::PERIMETERS);
+                        root.translate(shift);
+                    }
+            return copy;
+        };
+
+        // Create two skirts at the same height, one per object instance, instead of one shared skirt.
+        if (per_object) {
+            source.get_or_add_property<LayerInstanceProperty>().object_instance_idx = 0;
+            copy_skirt_layer(source.scaled_print_z(), Point(scale_i(1.), 0))
+                .get_or_add_property<LayerInstanceProperty>().object_instance_idx = 1;
+        }
+        ArcPolylines expected;
+        for (const Layer &layer : owner.auxiliary_layers())
+            for (const LayerSliceIsland &island : layer.islands())
+                for (const LayerRegionIsland &region : island.regions_islands())
+                    if (region.has_extrusion(LayerRegionIsland::PERIMETERS))
+                        region.extrusion(LayerRegionIsland::PERIMETERS).collect_polylines(expected);
+        REQUIRE(expected.size() == source_path_count * (per_object ? 2 : 1));
+        const size_t expected_children = (per_object ? owner.skirt() : prepared.print.skirt()).child_count();
+
+        // The higher skirt must not appear in the accessor output, even when it comes first.
+        Layer &higher = copy_skirt_layer(source.scaled_print_z() + source.scaled_height(), Point(0, scale_i(1.)));
+        if (per_object)
+            higher.get_or_add_property<LayerInstanceProperty>().object_instance_idx = 0;
+        LayerUPtrs &layers = owner.mutable_auxiliary_layers();
+        std::rotate(layers.begin(), layers.end() - 1, layers.end());
+
+        const ExtrusionEntityCollection &after = per_object ? owner.skirt() : prepared.print.skirt();
+        CHECK(after.child_count() == expected_children);
+        const ArcPolylines actual = after.as_polylines();
+        CHECK(actual.size() == expected.size());
+        for (size_t index = 0; index < std::min(actual.size(), expected.size()); ++index)
+            check_winding_geometry(actual[index], expected[index]);
+    }
+}
+
+// Reject an invalid view before moving any tree. Roll back the layer if an aliased part is already consumed.
+TEST_CASE("Skirt adhesion publication rolls back an invalid or consumed part", "[plugins][skirt-brim]")
+{
+    const bool alias = GENERATE(false, true);
+    CAPTURE(alias);
+    PreparedBrimPrint prepared;
+    run_until_skirt_brim(prepared, skirt_test_config(1, 0, false));
+    Print &print = prepared.print;
+    PrintObject &owner = print.mutable_auxiliary_object();
+    REQUIRE(owner.auxiliary_layers().size() == 1);
+    const Layer &neighbor = owner.auxiliary_layers().front();
+    const Polylines before = brim_layer_paths(neighbor);
+    REQUIRE_FALSE(before.empty());
+    const ExPolygons &subject = neighbor.lslices();
+    PluginStorage plugin_storage;
+    storage_handle *storage = reinterpret_cast<storage_handle *>(&plugin_storage);
+    const ExtrusionEntity &source =
+        neighbor.island(0).regions_islands().front().extrusion(LayerRegionIsland::PERIMETERS);
+    slic3r_api::StoredExtrusionEntity tree(storage, slic3r_api::ExtrusionEntity(
+        reinterpret_cast<const extrusion_entity_handle *>(&source)));
+    REQUIRE_FALSE(tree.empty());
+    const slic3r_api::MutableExtrusionEntity second = alias ? tree.mutable_view() : slic3r_api::MutableExtrusionEntity{};
+    print.set_running_step(STEP_SKIRT_BRIM);
+    const ScopeGuard reset_step([&print]() { print.set_running_step(STEP_NONE); });
+    CHECK_FALSE(slic3r_api::SkirtBrim::publish_adhesion_extrusions_to_auxiliary_layer(
+        storage, Orchestrator::instance().handle(),
+        slic3r_api::Print(reinterpret_cast<const print_handle *>(&print)),
+        slic3r_api::Object(reinterpret_cast<const object_handle *>(&owner)),
+        slic3r_api::ExPolygonCollection(reinterpret_cast<const expolygon_collection_handle *>(&subject)),
+        neighbor.scaled_height(), neighbor.scaled_print_z(), scale_to_layer_coord(neighbor.slice_z),
+        RAW_LAYER_ADHESION_KIND_SKIRT, 0, {{0, tree.mutable_view()}, {1, second}}));
+    CHECK(tree.empty() == alias);
+    REQUIRE(owner.auxiliary_layers().size() == 1);
+    REQUIRE(&owner.auxiliary_layers().front() == &neighbor);
+    const Polylines after = brim_layer_paths(neighbor);
+    REQUIRE(after.size() == before.size());
+    for (size_t i = 0; i < before.size(); ++i)
+        CHECK(after[i].points == before[i].points);
+}
+
+// Two paths on one line share a middle segment, but each extends beyond the other.
+TEST_CASE("Adhesion subject merges overlapping coverage from multiple parts", "[plugins][skirt-brim]")
+{
+    using slic3r_api::SkirtBrim::adhesion_subject_from_extrusions;
+    PluginStorage plugin_storage;
+    storage_handle *storage = reinterpret_cast<storage_handle *>(&plugin_storage);
+    ExtrusionEntity left(false, ArcPolyline(Points{{0, 0}, {scale_i(6.), 0}}));
+    ExtrusionEntity right(false, ArcPolyline(Points{{scale_i(4.), 0}, {scale_i(10.), 0}}));
+    const ExtrusionAttributes attributes(ExtrusionRole::Perimeter, ExtrusionFlow(0.2, 1.f, 0.2f));
+    left.add_property(attributes);
+    right.add_property(attributes);
+    const slic3r_api::MutableExtrusionEntity left_view(reinterpret_cast<extrusion_entity_handle *>(&left));
+    const slic3r_api::MutableExtrusionEntity right_view(reinterpret_cast<extrusion_entity_handle *>(&right));
+
+    const slic3r_api::StoredExPolygonCollection no_parts = adhesion_subject_from_extrusions(storage, {});
+    CHECK(no_parts.valid());
+    CHECK(no_parts.empty());
+    const slic3r_api::StoredExPolygonCollection invalid_part = adhesion_subject_from_extrusions(storage, {{0, {}}});
+    CHECK(invalid_part.valid());
+    CHECK(invalid_part.empty());
+
+    const slic3r_api::StoredExPolygonCollection subject =
+        adhesion_subject_from_extrusions(storage, {{0, left_view}, {1, right_view}});
+    REQUIRE(subject.size() == 1);
+    const ExPolygon &area = *reinterpret_cast<const ExPolygon *>(subject.readonly()[0].handle());
+    CHECK(area.contains(Point(scale_i(1.), scale_i(0.25))));
+    CHECK(area.contains(Point(scale_i(5.), scale_i(0.25))));
+    CHECK(area.contains(Point(scale_i(9.), scale_i(0.25))));
+    CHECK(area.area() / scale_d(1.) / scale_d(1.) == Approx(10.).margin(0.1));
+    CHECK_FALSE(left_view.empty());
+    CHECK_FALSE(right_view.empty());
+}
+
+// Move a nested fixed container's deposits without cloning or reordering them,
+// including paths that must be assigned by overlap rather than full coverage.
+TEST_CASE("Disjoint adhesion preserves nested permissions and assigns partial deposits",
+          "[plugins][skirt-brim][adhesion-components]")
+{
+    const bool crosses_gap = GENERATE(false, true);
+    PreparedBrimPrint prepared;
+    run_until_skirt_brim(prepared, skirt_test_config(1, 0, false));
+    Print &print = prepared.print;
+    PrintObject &owner = print.mutable_auxiliary_object();
+    const Layer &neighbor = owner.auxiliary_layers().front();
+    PluginStorage plugin_storage;
+    storage_handle *storage = reinterpret_cast<storage_handle *>(&plugin_storage);
+
+    ExtrusionEntity tree(ExtrusionEntity::Children{}, true, true, false);
+    ExtrusionEntity &fixed = tree.append_child(
+        std::make_unique<ExtrusionEntity>(ExtrusionEntity::Children{}, false, false, false));
+    fixed.set_can_rotate(false);
+    const ExtrusionAttributes attributes(ExtrusionRole::Skirt, ExtrusionFlow(0.06, 0.4f, 0.2f));
+    const auto deposit = [&attributes](ExtrusionEntity &parent, Points points) -> const ExtrusionEntity * {
+        auto path = std::make_unique<ExtrusionEntity>(false, ArcPolyline(std::move(points)));
+        path->add_property(attributes);
+        path->set_can_rotate(false);
+        return &parent.append_child(std::move(path));
+    };
+    const ExtrusionEntity *left = deposit(fixed, {Point::new_scale(1., 1.), Point::new_scale(3., 1.)});
+    const Points right_points{Point::new_scale(crosses_gap ? 2.5 : 11., 1.), Point::new_scale(13., 1.)};
+    const ExtrusionEntity *right = deposit(fixed, right_points);
+    const ExtrusionEntity *left_next = deposit(tree, {Point::new_scale(1., 1.3), Point::new_scale(3., 1.3)});
+    const Points edge_points{Point::new_scale(10.04, 0.4), Point::new_scale(10.04, 0.7)};
+    const ExtrusionEntity *right_edge = crosses_gap ? deposit(tree, edge_points) : nullptr;
+    ExPolygons subject{
+        ExPolygon(Polygon({Point::new_scale(0., 0.), Point::new_scale(4., 0.),
+                           Point::new_scale(4., 2.), Point::new_scale(0., 2.)})),
+        ExPolygon(Polygon({Point::new_scale(10., 0.), Point::new_scale(14., 0.),
+                           Point::new_scale(14., 2.), Point::new_scale(10., 2.)}))};
+    if (crosses_gap) {
+        // Keep the axis in the narrow right band. Its bead covers more of the tongue on the left.
+        subject[0] = ExPolygon(Polygon({Point::new_scale(0., 0.), Point::new_scale(4., 0.),
+            Point::new_scale(4., 0.3), Point::new_scale(9.97, 0.3), Point::new_scale(9.97, 0.8),
+            Point::new_scale(4., 0.8), Point::new_scale(4., 2.), Point::new_scale(0., 2.)}));
+        subject[1] = ExPolygon(Polygon({Point::new_scale(10., 0.), Point::new_scale(10.10, 0.),
+            Point::new_scale(10.10, 0.8), Point::new_scale(14., 0.8), Point::new_scale(14., 2.), Point::new_scale(10., 2.)}));
+        REQUIRE(subject[1].contains(edge_points.front()));
+        REQUIRE(subject[1].contains(edge_points.back()));
+        const coord_t tolerance = std::max(scale_i(print.config().resolution), SCALED_EPSILON) + SCALED_EPSILON;
+        const ExPolygons expanded_left = offset_ex(subject[0], double(tolerance));
+        REQUIRE(expanded_left.size() == 1);
+        CHECK_FALSE(expanded_left.front().contains(edge_points.front()));
+        CHECK_FALSE(expanded_left.front().contains(edge_points.back()));
+        const Polygons width = right_edge->polygons_covered_by_width();
+        CHECK(area(intersection(width, subject[0])) > area(intersection(width, subject[1])));
+    }
+    print.set_running_step(STEP_SKIRT_BRIM);
+    const ScopeGuard reset_step([&print]() { print.set_running_step(STEP_NONE); });
+    const bool published = slic3r_api::SkirtBrim::publish_adhesion_extrusions_to_auxiliary_layer(
+        storage, Orchestrator::instance().handle(),
+        slic3r_api::Print(reinterpret_cast<const print_handle *>(&print)),
+        slic3r_api::Object(reinterpret_cast<const object_handle *>(&owner)),
+        slic3r_api::ExPolygonCollection(reinterpret_cast<const expolygon_collection_handle *>(&subject)),
+        neighbor.scaled_height(), neighbor.scaled_print_z(), scale_to_layer_coord(neighbor.slice_z),
+        RAW_LAYER_ADHESION_KIND_BRIM, 0, {{0, slic3r_api::MutableExtrusionEntity(
+            reinterpret_cast<extrusion_entity_handle *>(&tree))}});
+    REQUIRE(published);
+    CHECK(tree.empty());
+    const std::vector<const Layer *> layers = object_brim_auxiliary_layers(owner);
+    REQUIRE(layers.size() == 1);
+    REQUIRE(layers.front()->islands().size() == 2);
+    if (!crosses_gap)
+        check_brim_slice_coverage(*layers.front());
+    for (const LayerSliceIsland &island : layers.front()->islands()) {
+        REQUIRE(island.regions_islands().size() == 1);
+        const ExtrusionEntity &bucket = island.regions_islands().front().extrusion(LayerRegionIsland::PERIMETERS);
+        REQUIRE(bucket.child_count() == 1);
+        const ExtrusionEntity &projected = bucket.child(0);
+        const bool left_island = island.get_bounding_box().min.x() < scale_i(5.);
+        REQUIRE(projected.child_count() == (left_island ? (crosses_gap ? 3 : 2) : 1));
+        CHECK(projected.can_reverse());
+        CHECK(projected.can_sort());
+        const ExtrusionEntity &projected_fixed = projected.child(0);
+        REQUIRE(projected_fixed.child_count() == 1);
+        CHECK_FALSE(projected_fixed.can_sort());
+        CHECK_FALSE(projected_fixed.can_reverse());
+        CHECK_FALSE(projected_fixed.can_rotate());
+        CHECK(&projected_fixed.child(0) == (left_island ? left : right));
+        if (left_island) {
+            CHECK(&projected.child(1) == left_next);
+            if (crosses_gap) {
+                CHECK(&projected.child(2) == right_edge);
+                CHECK(right_edge->polyline_ref().to_polyline().points == edge_points);
+            }
+        } else if (crosses_gap) {
+            CHECK(right->polyline_ref().to_polyline().points == right_points);
+        }
+    }
+}
+
+namespace {
+
+SkirtLengths planned_skirt_lengths(const Print &print)
+{
+    std::set<const LayerRegionIsland *> sources;
+    // Identify skirt output by its layer, not by properties individual paths may inherit.
+    const auto collect = [&sources](const PrintObject &owner) {
+        for (const Layer &layer : owner.auxiliary_layers())
+            if (layer_is_any_skirt_adhesion(layer))
+                for (const LayerSliceIsland &island : layer.islands())
+                    for (const LayerRegionIsland &region : island.regions_islands())
+                        sources.insert(&region);
+    };
+    if (print.auxiliary_object() != nullptr)
+        collect(*print.auxiliary_object());
+    for (const PrintObject &object : print.objects())
+        collect(object);
+
+    REQUIRE(print.printing_plan() != nullptr);
+    SkirtLengths lengths;
+    for (const Printing::PrintingGroup &group : print.printing_plan()->groups)
+        for (const Printing::PrintingLayerGroup &layer : group.layers)
+            for (const Printing::PrintingToolGroup &tool : layer.tool_groups)
+                for (const Printing::PrintingExtrusion &extrusion : tool.extrusions) {
+                    if (sources.count(extrusion.region_island) == 0)
+                        continue;
+                    CHECK(tool.extruder_id == extrusion.region_island->extruder_id());
+                    for (const ArcPolyline &path : extrusion.root->as_polylines()) {
+                        CHECK(path.front() == path.back());
+                        lengths[{layer.print_z, tool.extruder_id}].push_back(unscaled(path.length()));
+                    }
+                }
+    for (auto &[key, paths] : lengths)
+        std::sort(paths.begin(), paths.end());
+    return lengths;
+}
+
+GCodeSkirtLoops read_gcode_skirt_loops(const DynamicPrintConfig &config,
+                                     const boost::filesystem::path &output, int tool_count, bool check_loops)
+{
+    GCodeSkirtLoops result;
+    extruder_index_t tool = 0;
+    bool in_skirt = false;
+    double open_length = 0.;
+    Point start;
+    SkirtToolZ open_key;
+    GCodeReader reader;
+    reader.apply_config(config);
+    // Each loop must return to its start without a tool change, Z change or travel in the middle.
+    reader.parse_buffer(Test::GCode::read_text_file(output), [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+        if (line.raw().compare(0, 6, ";TYPE:") == 0)
+            in_skirt = line.raw().compare(0, 11, ";TYPE:Skirt") == 0;
+        for (int id = 0; id < tool_count; ++id)
+            if (line.cmd_is(("T" + std::to_string(id)).c_str()))
+                tool = extruder_index_t(id);
+        const double length = line.dist_XY(state);
+        const bool linear = line.cmd_is("G0") || line.cmd_is("G1");
+        if (!in_skirt || (!linear && !line.cmd_is("G2") && !line.cmd_is("G3")) || length <= 0.)
+            return;
+        const double filament = line.dist_E(state);
+        if (filament <= 0.) {
+            CHECK(open_length == 0.);
+            return;
+        }
+        const SkirtToolZ key{scale_to_layer_coord(std::round(line.new_Z(state) * 10000.) / 10000.), tool};
+        result.total_xy_mm[key] += length;
+        result.filament_mm[key] += filament;
+        if (!check_loops)
+            return;
+        REQUIRE(linear);
+        if (open_length == 0.) {
+            start = Point::new_scale(state.x(), state.y());
+            open_key = key;
+        }
+        CHECK(key == open_key);
+        open_length += length;
+        if (line.new_XY_scaled(state) == start) {
+            result.lengths[key].push_back(open_length);
+            open_length = 0.;
+        }
+    });
+    CHECK(open_length == 0.);
+    for (auto &[key, paths] : result.lengths)
+        std::sort(paths.begin(), paths.end());
+    return result;
+}
+
+void check_normal_skirt_layers(const PrintObject &owner, const std::vector<coord_t> &expected_z, size_t loops)
+{
+    size_t index = 0;
+    coord_t previous_z = 0;
+    std::vector<float> bottom_widths;
+    for (const Layer &layer : owner.auxiliary_layers()) {
+        if (!layer_is_normal_skirt_adhesion(layer))
+            continue;
+        CAPTURE(index);
+        REQUIRE(index < expected_z.size());
+        CHECK(layer.scaled_print_z() == expected_z[index]);
+        CHECK(layer.scaled_height() == expected_z[index] - previous_z);
+        const double height = layer.unscaled_height();
+        std::vector<float> widths;
+        // Inspect deposited paths rather than their enclosing collections.
+        std::function<void(const slic3r_api::ExtrusionEntity &)> inspect;
+        inspect = [&](const slic3r_api::ExtrusionEntity &entity) {
+            if (entity.segment_count() > 0 && entity.child_count() == 0) {
+                const c_extrusion_property_attributes *attr = static_cast<const c_extrusion_property_attributes *>(
+                    entity.property_data(EXTRUSION_PROPERTY_TYPE_ATTRIBUTES));
+                REQUIRE(attr != nullptr);
+                widths.push_back(attr->width);
+                CHECK(attr->height == Approx(height));
+                CHECK(attr->mm3_per_mm == Approx(height * (attr->width - height * (1. - PI / 4.))));
+            }
+            for (uint32_t child = 0; child < entity.child_count(); ++child)
+                inspect(entity.child(child));
+        };
+        for (const LayerSliceIsland &island : layer.islands())
+            for (const LayerRegionIsland &region : island.regions_islands())
+                if (region.has_extrusion(LayerRegionIsland::PERIMETERS))
+                    inspect(slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(
+                        &region.extrusion(LayerRegionIsland::PERIMETERS))));
+        CHECK(widths.size() == loops);
+        if (index == 0)
+            bottom_widths = std::move(widths);
+        else
+            CHECK(widths == bottom_widths);
+        previous_z = expected_z[index++];
+    }
+    CHECK(index == expected_z.size());
+}
+
+void check_three_layer_skirt(const std::vector<Layer *> &stack)
+{
+    REQUIRE(stack.size() == 3);
+    for (size_t i = 0; i < stack.size(); ++i)
+        CHECK(stack[i]->scaled_print_z() == scale_to_layer_coord(0.2 * (i + 1)));
+    check_skirt_neighbors(*stack[0], {}, {stack[1]});
+    check_skirt_neighbors(*stack[1], {stack[0]}, {stack[2]});
+    check_skirt_neighbors(*stack[2], {stack[1]}, {});
+}
+
+void check_skirt_neighbors(const Layer &layer, const std::vector<const Layer *> &below,
+                           const std::vector<const Layer *> &above)
+{
+    REQUIRE(layer.islands().size() == 1);
+    const LayerSliceIsland &island = layer.island(0);
+    const slic3r_api::LayerIsland view(reinterpret_cast<const layer_island_handle *>(&island));
+    const auto check_direction = [&island](bool up, const std::vector<LayerSliceIsland::Link> &links,
+        const std::vector<slic3r_api::LayerIsland> &api, const std::vector<const Layer *> &neighbors) {
+        std::vector<const LayerSliceIsland *> expected;
+        for (const Layer *neighbor : neighbors) {
+            REQUIRE(neighbor->islands().size() == 1);
+            expected.push_back(&neighbor->island(0));
+        }
+        std::sort(expected.begin(), expected.end(),
+            [](const LayerSliceIsland *l, const LayerSliceIsland *r) { return uint64_t(l) < uint64_t(r); });
+        REQUIRE(links.size() == expected.size());
+        REQUIRE(api.size() == expected.size());
+        for (size_t i = 0; i < links.size(); ++i) {
+            REQUIRE(links[i].to == expected[i]);
+            CHECK(api[i].handle() == reinterpret_cast<const layer_island_handle *>(expected[i]));
+            CHECK(links[i].area > 0.f);
+            const std::vector<LayerSliceIsland::Link> &reverse =
+                up ? expected[i]->overlaps_below : expected[i]->overlaps_above;
+            size_t count = 0;
+            for (const LayerSliceIsland::Link &link : reverse)
+                if (link.to == &island) {
+                    ++count;
+                    CHECK(link.area == links[i].area);
+                }
+            CHECK(count == 1);
+        }
+    };
+    check_direction(false, island.overlaps_below, view.lower_islands(), below);
+    check_direction(true, island.overlaps_above, view.upper_islands(), above);
+}
+
+// Run an auxiliary-layer edit through the actual finalization dispatcher.
+class SkirtFinalizerProbe final
+    : public slic3r_api::PluginPipeline<pipeline_finalize_slicing_payload, slic3r_api::EmptySession>
+{
+public:
+    // Bind the probe to the host without retaining a Print.
+    explicit SkirtFinalizerProbe(orchestrator_handle *host) : PluginPipeline(host) {}
+    std::function<void(const run_ctx_finalize_slicing &)> action;
+    static constexpr const char *id = "test.skirt.finalizer_probe";
+private:
+    const char *id_impl() const noexcept override { return id; }
+    slicing_step_t step_impl() const noexcept override { return STEP_FINALIZE_SLICING; }
+    const char *const *dependencies_impl() const noexcept override { static const char *none[] = {nullptr}; return none; }
+    int32_t priority_impl() const noexcept override { return 0; }
+
+    // Open a session without retaining the borrowed object records.
+    std::unique_ptr<slic3r_api::EmptySession> pipeline_setup(slic3r_api::PluginCall,
+        pipeline_finalize_slicing_payload &) const override
+    {
+        return std::make_unique<slic3r_api::EmptySession>();
+    }
+
+    // Run the test edit once per borrowed object record, in payload order.
+    void pipeline_run(slic3r_api::PluginCall, pipeline_finalize_slicing_payload &payload,
+        slic3r_api::EmptySession &) const override
+    {
+        for (uint32_t index = 0; index < payload.count; ++index)
+            action(payload.objects[index]);
+    }
+};
+
+// Return the registered probe; each test scopes activation and clears its action.
+SkirtFinalizerProbe &skirt_finalizer_probe();
+
+SkirtFinalizerProbe &skirt_finalizer_probe()
+{
+    Orchestrator &host = Orchestrator::instance();
+    static SkirtFinalizerProbe probe(host.handle());
+    if (host.get_plugin(SkirtFinalizerProbe::id) == nullptr)
+        REQUIRE(host.register_plugin(probe.c_instance()));
+    return probe;
+}
+
+} // namespace
+
+// The extra first-layer skirt stays outside the normal skirt's lower links.
+TEST_CASE("Global skirt overlap links ignore instance metadata and skirt-brim", "[plugins][skirt-brim]")
+{
+    DynamicPrintConfig config = skirt_test_config(1, 2, false);
+    config.set_deserialize_strict("skirt_height", "3");
+    PreparedBrimPrint prepared;
+    run_mesh_until_skirt_brim(prepared, make_cube(20., 20., 0.6), config);
+    std::vector<Layer *> stack;
+    std::vector<const Layer *> first_only;
+    for (Layer &layer : prepared.print.mutable_auxiliary_object().auxiliary_layers()) {
+        if (layer_is_normal_skirt_adhesion(layer))
+            stack.push_back(&layer);
+        else if (layer_is_first_layer_skirt_adhesion(layer))
+            first_only.push_back(&layer);
+    }
+    REQUIRE(first_only.size() == 1);
+    const Layer &extra = *first_only.front();
+    REQUIRE_FALSE(extra.islands().empty());
+    for (const LayerSliceIsland &island : extra.islands()) {
+        CHECK(island.overlaps_below.empty());
+        CHECK(island.overlaps_above.empty());
+    }
+    check_three_layer_skirt(stack);
+    stack[1]->get_or_add_property<LayerInstanceProperty>().object_instance_idx = 99;
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(prepared.print);
+    check_three_layer_skirt(stack);
+    for (const LayerSliceIsland &island : extra.islands()) {
+        CHECK(island.overlaps_below.empty());
+        CHECK(island.overlaps_above.empty());
+    }
+}
+
+// Copies accepted together share one stack; partial acceptance yields isolated instance stacks.
+TEST_CASE("Local skirt overlap links follow the layer owner", "[plugins][skirt-brim]")
+{
+    const bool shared = GENERATE(true, false);
+    DynamicPrintConfig config = skirt_test_config(1, 0, true);
+    config.set_deserialize_strict({{"skirt_height", "3"}, {"skirt_distance", "1"}, {"complete_objects_step", "0"}});
+    PreparedBrimPrint prepared;
+    Test::init_print({make_cube(20., 20., 0.6)}, prepared.print, prepared.model, config);
+    ModelObject &model = prepared.model.objects().front();
+    model.instances.front()->set_offset(Vec3d(40., 50., 0.));
+    for (double x : shared ? std::vector<double>{120.} : std::vector<double>{61., 120., 170.})
+        model.add_instance(*model.instances.front())->set_offset(Vec3d(x, 50., 0.));
+    prepared.print.apply(prepared.model, config);
+    run_prepared_print_until_skirt_brim(prepared, false);
+    std::map<std::optional<uint32_t>, std::vector<Layer *>> stacks;
+    for (Layer &layer : prepared.print.object(0).auxiliary_layers()) {
+        REQUIRE(layer_is_normal_skirt_adhesion(layer));
+        const LayerInstanceProperty *owner = layer.get_property<LayerInstanceProperty>();
+        stacks[owner == nullptr ? std::nullopt : std::optional<uint32_t>(owner->object_instance_idx)].push_back(&layer);
+    }
+    if (shared) {
+        REQUIRE(stacks.size() == 1);
+        check_three_layer_skirt(stacks.at(std::nullopt));
+    } else {
+        REQUIRE(stacks.size() == 2);
+        check_three_layer_skirt(stacks.at(2));
+        check_three_layer_skirt(stacks.at(3));
+        for (size_t i = 0; i < 3; ++i) {
+            const ExPolygons &a = stacks.at(2)[i]->lslices();
+            const ExPolygons &b = stacks.at(3)[i]->lslices();
+            CHECK(diff_ex(a, b).empty());
+            CHECK(diff_ex(b, a).empty());
+        }
+        stacks.at(3)[1]->get_or_add_property<LayerInstanceProperty>().object_instance_idx = 4;
+        CHECK_THROWS_AS(ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(prepared.print), std::out_of_range);
+        check_three_layer_skirt(stacks.at(2));
+        check_three_layer_skirt(stacks.at(3));
+    }
+}
+
+// Two distinct layers at the middle Z can both be neighbors but are never linked to one another.
+TEST_CASE("Skirt overlap rebuild combines same-Z layers without changing object or support links", "[plugins][skirt-brim]")
+{
+    const bool disjoint = GENERATE(false, true);
+    DynamicPrintConfig config = skirt_test_config(1, 0, false);
+    config.set_deserialize_strict({{"skirt_height", "3"}, {"support_material", "1"}, {"support_material_style", "grid"}});
+    TriangleMesh mesh = make_cube(4., 4., 3.);
+    TriangleMesh overhang = make_cube(14., 14., 1.);
+    overhang.translate(Vec3f(-5.f, -5.f, 3.f));
+    mesh.merge(overhang);
+    PreparedBrimPrint prepared;
+    Test::init_print({mesh}, prepared.print, prepared.model, config);
+    Print &print = prepared.print;
+    print.set_status_silent();
+    print.process();
+    PrintObject &object = print.object(0);
+    using LinkRecord = std::tuple<const LayerSliceIsland *, bool, const LayerSliceIsland *, float>;
+    // Copy the edge identity, direction, order and area without borrowing the link vectors.
+    const auto snapshot = [](const LayerCRefs &layers) {
+        std::vector<LinkRecord> links;
+        for (const Layer &layer : layers)
+            for (const LayerSliceIsland &island : layer.islands()) {
+                for (const LayerSliceIsland::Link &link : island.overlaps_below)
+                    links.emplace_back(&island, false, link.to, link.area);
+                for (const LayerSliceIsland::Link &link : island.overlaps_above)
+                    links.emplace_back(&island, true, link.to, link.area);
+            }
+        return links;
+    };
+    const PrintObject &read_object = object;
+    const std::vector<LinkRecord> object_links = snapshot(read_object.layers());
+    std::vector<LinkRecord> support_links = snapshot(read_object.auxiliary_layers());
+    // Grid publishes islands without links; connect its actual support slices for the preservation check.
+    if (support_links.empty()) {
+        Layer *below = nullptr;
+        for (Layer &layer : object.auxiliary_layers()) {
+            REQUIRE(layer.get_property<LayerSupportProperty>() != nullptr);
+            if (below != nullptr && below->scaled_print_z() < layer.scaled_print_z())
+                Layer::build_up_down_graph(*below, layer);
+            below = &layer;
+        }
+        support_links = snapshot(read_object.auxiliary_layers());
+    }
+    REQUIRE_FALSE(object_links.empty());
+    REQUIRE_FALSE(support_links.empty());
+    Orchestrator &host = Orchestrator::instance();
+    // Run adhesion on its own, outside the progress plan of the completed slice.
+    print.pipeline_progress().reset();
+    Steps::StepSkirtBrim::clear(print);
+    print.set_running_step(STEP_SKIRT_BRIM);
+    const ScopeGuard reset_step([&print]() { print.set_running_step(STEP_NONE); });
+    Test::Plugins::run_print_step(Steps::StepSkirtBrim::run_step, host, print);
+    CHECK(snapshot(read_object.layers()) == object_links);
+    CHECK(snapshot(read_object.auxiliary_layers()) == support_links);
+
+    PrintObject &plate = print.mutable_auxiliary_object();
+    std::vector<Layer *> stack;
+    for (Layer &layer : plate.auxiliary_layers())
+        if (layer_is_normal_skirt_adhesion(layer))
+            stack.push_back(&layer);
+    check_three_layer_skirt(stack);
+    Layer &bottom = *stack[0], &middle = *stack[1], &top = *stack[2];
+    Layer &extra = plate.add_auxiliary_layer(middle.id(), scale_to_layer_coord(0.1), middle.scaled_print_z());
+    extra.get_or_add_property<LayerAdhesionProperty>() = *middle.get_property<LayerAdhesionProperty>();
+    ExPolygons extra_slices = middle.lslices();
+    for (ExPolygon &slice : extra_slices)
+        slice.translate(scale_i(disjoint ? 100. : 0.05), 0);
+    ApiInternal::LayerAccess::set_islands(extra, std::move(extra_slices));
+    LayerUPtrs &layers = plate.mutable_auxiliary_layers();
+    std::reverse(layers.begin(), layers.end());
+    REQUIRE(layers.front()->scaled_print_z() > layers.back()->scaled_print_z());
+    const auto check_graph = [&]() {
+        check_skirt_neighbors(bottom, {}, disjoint ? std::vector<const Layer *>{&middle} :
+                                                     std::vector<const Layer *>{&middle, &extra});
+        check_skirt_neighbors(middle, {&bottom}, {&top});
+        if (disjoint) {
+            check_skirt_neighbors(extra, {}, {});
+            check_skirt_neighbors(top, {&middle}, {});
+        } else {
+            check_skirt_neighbors(extra, {&bottom}, {&top});
+            check_skirt_neighbors(top, {&middle, &extra}, {});
+        }
+        CHECK(snapshot(read_object.layers()) == object_links);
+        CHECK(snapshot(read_object.auxiliary_layers()) == support_links);
+    };
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
+    check_graph();
+    const PrintObject &read_plate = plate;
+    const std::vector<LinkRecord> skirt_links = snapshot(read_plate.auxiliary_layers());
+    ExPolygons &slices = ApiInternal::LayerAccess::slices_mutable(extra);
+    slices.push_back(extra.lslices().front());
+    CHECK_THROWS_WITH(ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print),
+        "Normal skirt layer slices and islands are out of sync.");
+    CHECK(snapshot(read_plate.auxiliary_layers()) == skirt_links);
+    slices.pop_back();
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
+    check_graph();
+    CHECK(snapshot(read_plate.auxiliary_layers()) == skirt_links);
+
+    // Compare every overlap area with a separate build using the same two layers.
+    for (Layer *level : {&middle, &extra})
+        for (Layer *neighbor : {&bottom, &top}) {
+            Layer &lower = neighbor == &bottom ? *neighbor : *level;
+            Layer &upper = neighbor == &top ? *neighbor : *level;
+            lower.detach_overlap_links();
+            upper.detach_overlap_links();
+            Layer::build_up_down_graph(lower, upper);
+            const std::vector<LayerSliceIsland::Link> &links = lower.island(0).overlaps_above;
+            if (level == &extra && disjoint)
+                CHECK(links.empty());
+            else {
+                REQUIRE(links.size() == 1);
+                CHECK(std::find(skirt_links.begin(), skirt_links.end(),
+                    LinkRecord{&lower.island(0), true, &upper.island(0), links.front().area}) != skirt_links.end());
+            }
+        }
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
+    if (!disjoint) {
+        // With two layers at each of the first two Z levels, all four cross-level pairs must link.
+        Layer &second_bottom = plate.add_auxiliary_layer(bottom.id(), bottom.scaled_height(), bottom.scaled_print_z());
+        second_bottom.get_or_add_property<LayerAdhesionProperty>() = *bottom.get_property<LayerAdhesionProperty>();
+        ApiInternal::LayerAccess::set_islands(second_bottom, ExPolygons(bottom.lslices()));
+        ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
+        check_skirt_neighbors(bottom, {}, {&middle, &extra});
+        check_skirt_neighbors(second_bottom, {}, {&middle, &extra});
+        check_skirt_neighbors(middle, {&bottom, &second_bottom}, {&top});
+        check_skirt_neighbors(extra, {&bottom, &second_bottom}, {&top});
+        check_skirt_neighbors(top, {&middle, &extra}, {});
+        remove_auxiliary_layers(plate, [&second_bottom](const Layer &layer) { return &layer == &second_bottom; });
+        check_graph();
+    }
+    Layer *removed = disjoint ? &extra : &middle;
+    Layer *remaining = disjoint ? &middle : &extra;
+    remove_auxiliary_layers(plate, [removed](const Layer &layer) { return &layer == removed; });
+    REQUIRE(plate.auxiliary_layers().size() == 3);
+    check_three_layer_skirt({&bottom, remaining, &top});
+
+    // Remove the tags from both endpoints of one link; finalization must still clear it.
+    SkirtFinalizerProbe &probe = skirt_finalizer_probe();
+    const ScopedActivePlugins active({SkirtFinalizerProbe::id});
+    const ScopeGuard clear_probe([&probe]() { probe.action = {}; });
+    bool retagged = false;
+    probe.action = [&](const run_ctx_finalize_slicing &) {
+        REQUIRE(bottom.remove_property<LayerAdhesionProperty>());
+        REQUIRE(remaining->remove_property<LayerAdhesionProperty>());
+        check_three_layer_skirt({&bottom, remaining, &top});
+        retagged = true;
+    };
+    print.set_running_step(STEP_FINALIZE_SLICING);
+    Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, host, print);
+    REQUIRE(retagged);
+    for (Layer *layer : {&bottom, remaining, &top})
+        check_skirt_neighbors(*layer, {}, {});
+    CHECK(snapshot(read_object.auxiliary_layers()) == support_links);
+}
+
+// Verify immediate cleanup inside the finalizer and reconstruction after it returns.
+TEST_CASE("Skirt finalization detaches removed or rebuilt islands and links the surviving stack",
+          "[plugins][skirt-brim][finalize-slicing]")
+{
+    enum class Edit { Delete, Replace, Rebuild };
+    const Edit edit = GENERATE(Edit::Delete, Edit::Replace, Edit::Rebuild);
+    CAPTURE(int(edit));
+    DynamicPrintConfig config = skirt_test_config(1, 0, true);
+    config.set_deserialize_strict({{"skirt_height", "3"}, {"complete_objects_step", "0"}});
+    PreparedBrimPrint prepared;
+    run_mesh_until_skirt_brim(prepared, make_cube(20., 20., 0.6), config);
+    Print &print = prepared.print;
+    PrintObject &object = print.object(0);
+    REQUIRE(object.auxiliary_layers().size() == 3);
+    Layer &bottom = object.auxiliary_layers()[0];
+    Layer *middle_layer = &object.auxiliary_layers()[1];
+    Layer &top = object.auxiliary_layers()[2];
+    if (edit == Edit::Rebuild) {
+        // Published islands are locked, so use a new editable layer with the same slices.
+        const slic3r_api::Object api_object(reinterpret_cast<const object_handle *>(&object));
+        const LayerAdhesionProperty tag = *middle_layer->get_property<LayerAdhesionProperty>();
+        const coord_t height = middle_layer->scaled_height(), z = middle_layer->scaled_print_z();
+        const ExPolygons slices = middle_layer->lslices();
+        REQUIRE(api_object.remove_auxiliary_layer(slic3r_api::Layer(reinterpret_cast<const layer_handle *>(middle_layer))));
+        const slic3r_api::Layer created = api_object.add_auxiliary_layer(height, z, z);
+        REQUIRE(created.handle() != nullptr);
+        middle_layer = const_cast<Layer *>(reinterpret_cast<const Layer *>(created.handle()));
+        middle_layer->get_or_add_property<LayerAdhesionProperty>() = tag;
+        ApiInternal::LayerAccess::set_islands(*middle_layer, ExPolygons(slices));
+        ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
+    }
+    Layer &middle = *middle_layer;
+    check_three_layer_skirt({&bottom, &middle, &top});
+
+    Orchestrator &host = Orchestrator::instance();
+    SkirtFinalizerProbe &probe = skirt_finalizer_probe();
+    const ScopeGuard clear_probe([&probe]() { probe.action = {}; });
+    Layer *replacement = nullptr;
+    bool ran = false;
+    probe.action = [&](const run_ctx_finalize_slicing &ctx) {
+        if (edit == Edit::Rebuild) {
+            REQUIRE(middle.region_count() == 1);
+            expolygon_collection_handle *raw = layer_region_borrow_mutable_slices(
+                reinterpret_cast<const layer_region_handle *>(&middle.region(0)));
+            REQUIRE(raw != nullptr);
+            *reinterpret_cast<ExPolygons *>(raw) = middle.lslices();
+            const uint64_t old_island = uint64_t(&middle.island(0));
+            layer_recompute_slices_and_islands_from_layer_regions(reinterpret_cast<layer_handle *>(&middle));
+            REQUIRE(middle.islands().size() == 1);
+            CHECK(uint64_t(&middle.island(0)) != old_island);
+            check_skirt_neighbors(bottom, {}, {});
+            check_skirt_neighbors(top, {}, {});
+            replacement = &middle;
+            ran = true;
+            return;
+        }
+        const slic3r_api::Object api_object(ctx.object);
+        const coord_t height = middle.scaled_height();
+        const coord_t z = middle.scaled_print_z();
+        const LayerAdhesionProperty adhesion = *middle.get_property<LayerAdhesionProperty>();
+        REQUIRE(api_object.remove_auxiliary_layer(slic3r_api::Layer(reinterpret_cast<const layer_handle *>(&middle))));
+        check_skirt_neighbors(bottom, {}, {});
+        check_skirt_neighbors(top, {}, {});
+        if (edit == Edit::Replace) {
+            const slic3r_api::Layer created = api_object.add_auxiliary_layer(height, z, z);
+            REQUIRE(created.handle() != nullptr);
+            replacement = const_cast<Layer *>(reinterpret_cast<const Layer *>(created.handle()));
+            replacement->get_or_add_property<LayerAdhesionProperty>() = adhesion;
+            ApiInternal::LayerAccess::set_islands(*replacement, ExPolygons(bottom.lslices()));
+        }
+        ran = true;
+    };
+    print.set_running_step(STEP_FINALIZE_SLICING);
+    const ScopeGuard reset_step([&print]() { print.set_running_step(STEP_NONE); });
+    {
+        const ScopedActivePlugins active({SkirtFinalizerProbe::id});
+        Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, host, print);
+    }
+    REQUIRE(ran);
+    // Re-enter finalization with the probe disabled and no adhesion replay.
+    const auto check_result = [&]() {
+        if (edit != Edit::Delete) {
+            REQUIRE(replacement != nullptr);
+            check_three_layer_skirt({&bottom, replacement, &top});
+        } else {
+            check_skirt_neighbors(bottom, {}, {&top});
+            check_skirt_neighbors(top, {&bottom}, {});
+        }
+    };
+    check_result();
+    ran = false;
+    Test::Plugins::run_print_step(Steps::StepFinalizeSlicing::run_step, host, print);
+    CHECK_FALSE(ran);
+    check_result();
+}
+
+// Replay from the real checkpoint that precedes finalization and adhesion.
+TEST_CASE("Slicing checkpoint replay publishes linked skirts again", "[plugins][skirt-brim][finalize-slicing]")
+{
+    DynamicPrintConfig config = skirt_test_config(1, 0, true);
+    config.set_deserialize_strict({{"skirt_height", "3"}, {"complete_objects_step", "0"}});
+    PreparedBrimPrint prepared;
+    Test::init_print({make_cube(20., 20., 0.6)}, prepared.print, prepared.model, config);
+    Print &print = prepared.print;
+    print.set_status_silent();
+    print.process();
+    const auto check_published_stack = [&print]() {
+        std::vector<Layer *> skirts;
+        for (Layer &layer : print.object(0).auxiliary_layers())
+            if (layer_is_normal_skirt_adhesion(layer))
+                skirts.push_back(&layer);
+        check_three_layer_skirt(skirts);
+    };
+    check_published_stack();
+    const PrintStateBase::TimeStamp sliced = print.step_state_with_timestamp(STEP_POST_SLICING).timestamp;
+    const PrintStateBase::TimeStamp finalized = print.step_state_with_timestamp(STEP_FINALIZE_SLICING).timestamp;
+    print.request_replay_from_worker(Steps::Checkpoint::Slicing);
+    REQUIRE(print.current_checkpoint() == Steps::Checkpoint::Slicing);
+    Steps::StepPipeline::run_slice(Orchestrator::instance(), print);
+    CHECK(print.step_state_with_timestamp(STEP_POST_SLICING).timestamp == sliced);
+    CHECK(print.step_state_with_timestamp(STEP_FINALIZE_SLICING).timestamp != finalized);
+    CHECK(print.is_step_done(STEP_FINALIZE_SLICING));
+    check_published_stack();
+}
+
+// Compare the configured and full-height stacks in each supported skirt placement mode.
+TEST_CASE("Normal skirts repeat with the configured height in each placement mode",
+          "[plugins][skirt-brim][skirt-height]")
+{
+    struct Placement { const char *name; bool by_object; bool shared; };
+    const Placement placement = GENERATE(Placement{"By layer", false, true}, Placement{"Local", true, false},
+                                         Placement{"Shared by object", true, true});
+    const std::string shield = GENERATE("disabled", "limited", "enabled");
+    CAPTURE(placement.name, shield);
+    DynamicPrintConfig config = skirt_test_config(2, 1, placement.by_object);
+    config.set_deserialize_strict({{"first_layer_height", "0.3"}, {"skirt_height", "3"},
+        {"draft_shield", shield}, {"complete_objects_one_skirt", placement.shared ? "1" : "0"}});
+    PreparedBrimPrint prepared;
+    run_mesh_until_skirt_brim(prepared, make_cube(20., 20., 2.), config);
+    const PrintObject &object = prepared.print.object(0);
+    REQUIRE(prepared.print.auxiliary_object() != nullptr);
+    const PrintObject &owner = placement.shared ? *prepared.print.auxiliary_object() : object;
+    REQUIRE(object.layer_count() > 3);
+    std::vector<coord_t> expected_z;
+    for (size_t index = 0; index < (shield == "enabled" ? object.layer_count() : 3); ++index)
+        expected_z.push_back(object.layer(index).scaled_print_z());
+    CHECK(expected_z.front() == scale_to_layer_coord(0.3));
+    CHECK(expected_z[1] == scale_to_layer_coord(0.5));
+    CHECK(expected_z[2] == scale_to_layer_coord(0.7));
+    check_normal_skirt_layers(owner, expected_z, 2);
+    size_t first_only = 0;
+    for (const Layer &layer : owner.auxiliary_layers())
+        if (layer_is_first_layer_skirt_adhesion(layer)) {
+            ++first_only;
+            CHECK(layer.scaled_print_z() == expected_z.front());
+        }
+    CHECK(first_only == 1);
+    CHECK((placement.shared ? prepared.print.skirt() : object.skirt()).as_polylines().size() == 2);
+}
+
+// Different object first layers must not make a one-layer skirt repeat without a full-height shield.
+TEST_CASE("A one-layer skirt stays at the first Z unless the draft shield spans the print",
+          "[plugins][skirt-brim][skirt-height]")
+{
+    struct Placement { const char *name; bool local; bool full_height; };
+    const Placement placement = GENERATE(Placement{"Shared", false, false}, Placement{"Local", true, false},
+                                         Placement{"Full-height shield", false, true});
+    CAPTURE(placement.name);
+    DynamicPrintConfig config = skirt_test_config(1, 0, placement.local);
+    config.set_deserialize_strict({{"complete_objects_step", "0"}, {"complete_objects_one_skirt", "0"},
+        {"nozzle_diameter", "0.6"}, {"max_layer_height", "0.45"},
+        {"draft_shield", placement.full_height ? "enabled" : "disabled"}});
+    PreparedBrimPrint prepared;
+    const TriangleMesh cube = make_cube(20., 20., 2.);
+    Test::init_print({cube, cube}, prepared.print, prepared.model, config);
+    prepared.model.objects()[0].instances.front()->set_offset(Vec3d(30., 30., 0.));
+    prepared.model.objects()[1].instances.front()->set_offset(Vec3d(100., 30., 0.));
+    prepared.model.objects()[1].config.set_deserialize_strict("first_layer_height", "0.4");
+    prepared.print.apply(prepared.model, config);
+    run_prepared_print_until_skirt_brim(prepared, false);
+    const PrintObject &low = prepared.print.object(0);
+    const PrintObject &high = prepared.print.object(1);
+    REQUIRE(low.layer(0).scaled_print_z() == scale_to_layer_coord(0.2));
+    REQUIRE(high.layer(0).scaled_print_z() == scale_to_layer_coord(0.4));
+    REQUIRE(prepared.print.auxiliary_object() != nullptr);
+    const auto normal_zs = [](const PrintObject &owner) {
+        std::vector<coord_t> zs;
+        for (const Layer &layer : owner.auxiliary_layers())
+            if (layer_is_normal_skirt_adhesion(layer))
+                zs.push_back(layer.scaled_print_z());
+        return zs;
+    };
+    const std::vector<coord_t> shared_zs = normal_zs(*prepared.print.auxiliary_object());
+    if (placement.local) {
+        CHECK(shared_zs.empty());
+        CHECK(normal_zs(low) == std::vector<coord_t>{scale_to_layer_coord(0.2)});
+        CHECK(normal_zs(high) == std::vector<coord_t>{scale_to_layer_coord(0.4)});
+    } else {
+        std::vector<coord_t> expected;
+        for (int i = 1; i <= (placement.full_height ? 10 : 1); ++i)
+            expected.push_back(scale_to_layer_coord(i * 0.2));
+        CHECK(shared_zs == expected);
+    }
+}
+
+// Combine different object Z grids while respecting the lowest anchor and the nozzle minimum.
+TEST_CASE("Shared skirt uses the lowest first layer and filters combined object grids",
+          "[plugins][skirt-brim][skirt-height]")
+{
+    struct Grid {
+        const char *name;
+        const char *first_z[2];
+        const char *layer_height[2];
+        const char *nozzle_min;
+        double second_height;
+        std::vector<double> expected;
+    };
+    const Grid grid = GENERATE(
+        Grid{"Mixed layer heights", {"0.2", "0.2"}, {"0.2", "0.3"}, "0.05", 2., {0.2, 0.4, 0.5, 0.6, 0.8}},
+        Grid{"Second object is lowest", {"0.3", "0.2"}, {"0.2", "0.2"}, "0.05", 2., {0.2, 0.3, 0.4, 0.5, 0.6, 0.7}},
+        Grid{"Near-duplicate first Z", {"0.2", "0.2001"}, {"0.2", "0.2"}, "0.05", 2., {0.2, 0.4, 0.6}},
+        Grid{"Percentage minimum", {"0.2", "0.24"}, {"0.08", "0.2"}, "15%", 0.24, {0.2, 0.28, 0.36}});
+    CAPTURE(grid.name);
+    DynamicPrintConfig config = skirt_test_config(2, 0, false);
+    config.set_deserialize_strict({{"skirt_height", "3"}, {"nozzle_diameter", "0.4"},
+        {"min_layer_height", grid.nozzle_min}, {"max_layer_height", "0.3"}});
+    PreparedBrimPrint prepared;
+    Test::init_print({make_cube(20., 20., 2.), make_cube(20., 20., grid.second_height)},
+                     prepared.print, prepared.model, config);
+    for (size_t i = 0; i < 2; ++i) {
+        ModelObject &object = prepared.model.objects()[i];
+        object.instances.front()->set_offset(Vec3d(40. + 50. * i, 50., 0.));
+        object.config.set_deserialize_strict("first_layer_height", grid.first_z[i]);
+        object.config.set_deserialize_strict("layer_height", grid.layer_height[i]);
+    }
+    prepared.print.apply(prepared.model, config);
+    run_prepared_print_until_skirt_brim(prepared, false);
+    for (size_t i = 0; i < 2; ++i)
+        REQUIRE(prepared.print.object(i).layer(0).scaled_print_z() == scale_to_layer_coord(std::stod(grid.first_z[i])));
+    std::vector<coord_t> expected_z;
+    for (double z : grid.expected)
+        expected_z.push_back(scale_to_layer_coord(z));
+    REQUIRE(prepared.print.auxiliary_object() != nullptr);
+    check_normal_skirt_layers(*prepared.print.auxiliary_object(), expected_z, 2);
+}
+
+// Cover retained and skipped remainders, a disabled maximum, and both rounded motor-grid boundaries.
+TEST_CASE("Shared skirt subdivides gaps using the objects' nozzle layer height limits",
+          "[plugins][skirt-brim][skirt-height]")
+{
+    struct Grid {
+        const char *name;
+        const char *max_height;
+        const char *upper_height;
+        bool motor_grid;
+        double tall_height;
+        std::vector<double> expected;
+    };
+    const Grid grid = GENERATE(
+        Grid{"Keep remainder", "62.5%,0.60", "0.45", false, 0.65, {0.2, 0.45, 0.65}},
+        Grid{"Skip short remainder", "62.5%,0.60", "0.30", false, 0.5, {0.2, 0.45}},
+        Grid{"Disabled maximum", "!0.25,0.50", "0.45", false, 0.65, {0.2, 0.5, 0.65}},
+        Grid{"Motor maximum", "61%,0.60", "0.5928", true, 0.79248, {0.1997, 0.4431, 0.6864, 0.7925}},
+        Grid{"Motor minimum", "61%,0.60", "0.09984", true, 0.29952, {0.1997, 0.2995}});
+    CAPTURE(grid.name);
+    DynamicPrintConfig config = skirt_test_config(2, 0, false);
+    config.set_deserialize_strict({{"skirt_height", "2"}, {"nozzle_diameter", "0.4,0.8"},
+        {"min_layer_height", "25%,0.10"}, {"max_layer_height", grid.max_height},
+        {"z_step", grid.motor_grid ? "0.00624" : "0"},
+        {"first_layer_height", grid.motor_grid ? "0.19968" : "0.2"}});
+    PreparedBrimPrint prepared;
+    Test::init_print({make_cube(20., 20., grid.motor_grid ? 0.19968 : 0.2), make_cube(20., 20., grid.tall_height)},
+                     prepared.print, prepared.model, config);
+    prepared.model.objects()[0].instances.front()->set_offset(Vec3d(40., 50., 0.));
+    prepared.model.objects()[1].instances.front()->set_offset(Vec3d(90., 50., 0.));
+    ModelConfig &tall_config = prepared.model.objects()[1].config;
+    for (const char *key : {"perimeter_extruder", "infill_extruder", "solid_infill_extruder"})
+        tall_config.set_deserialize_strict(key, "2");
+    tall_config.set_deserialize_strict("layer_height", grid.upper_height);
+    prepared.print.apply(prepared.model, config);
+    run_prepared_print_until_skirt_brim(prepared, false);
+    REQUIRE(prepared.print.object(0).layer_count() == 1);
+    REQUIRE(prepared.print.object(1).layer_count() == 2);
+    REQUIRE(prepared.print.object(1).layer(0).scaled_print_z() == scale_to_layer_coord(grid.expected.front()));
+    REQUIRE(prepared.print.object(1).layer(1).scaled_print_z() == scale_to_layer_coord(grid.tall_height));
+    std::vector<coord_t> expected_z;
+    for (double z : grid.expected)
+        expected_z.push_back(scale_to_layer_coord(z));
+    REQUIRE(prepared.print.auxiliary_object() != nullptr);
+    check_normal_skirt_layers(*prepared.print.auxiliary_object(), expected_z, 2);
+    if (grid.motor_grid)
+        for (const Layer &layer : prepared.print.auxiliary_object()->auxiliary_layers())
+            if (layer_is_normal_skirt_adhesion(layer) && layer.scaled_print_z() > expected_z.front()) {
+                CHECK(layer.scaled_height() >= scale_i(0.0998));
+                CHECK(layer.scaled_height() <= scale_i(0.2434));
+            }
+}
+
+// A width that prints at the first Z cannot support the much thicker upper layer.
+TEST_CASE("The skirt step rejects non-positive flow on an upper skirt layer",
+          "[plugins][skirt-brim][skirt-height]")
+{
+    DynamicPrintConfig config = skirt_test_config(1, 0, false);
+    config.set_deserialize_strict({{"skirt_height", "2"}, {"skirt_extrusion_width", "0.10"},
+        {"first_layer_height", "0.05"}, {"layer_height", "0.05"}, {"nozzle_diameter", "0.8"},
+        {"min_layer_height", "0.05"}, {"max_layer_height", "0.60"}});
+    PreparedBrimPrint prepared;
+    Test::init_print({make_cube(20., 20., 0.55)}, prepared.print, prepared.model, config);
+    prepared.model.objects().front().layer_config_ranges[{0.05, 0.55}].set_deserialize_strict("layer_height", "0.50");
+    prepared.print.apply(prepared.model, config);
+    Orchestrator &host = Orchestrator::instance();
+    const ScopedActivePlugins active({STANDARD_LAYER_HEIGHT_GENERATOR, SLICE_VOLUME, DEFAULT_SKIRT_GENERATOR,
+        "ordering.plan_builder.by_layer"});
+    Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, prepared.print);
+    Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, prepared.print);
+    const PrintObject &object = prepared.print.object(0);
+    REQUIRE(object.layer_count() == 2);
+    REQUIRE(object.layer(1).scaled_height() == scale_to_layer_coord(0.50));
+    (void)host.consume_plugin_messages();
+    REQUIRE_THROWS_WITH(Test::Plugins::run_print_step(Steps::StepSkirtBrim::run_step, host, prepared.print),
+                        Catch::Contains("STEP_SKIRT_BRIM stopped after plugin 'skirt_brim.skirt.default'"));
+    const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+    CHECK(std::any_of(messages.begin(), messages.end(), [](const Orchestrator::PluginMessage &message) {
+        return message.level == Orchestrator::PluginMessageLevel::Error && message.plugin_id == DEFAULT_SKIRT_GENERATOR &&
+            message.message == "Skirt flow produced a non-positive height, width, or spacing.";
+    }));
+}
+
+// Read exported skirt heights for finite shared, full-height shared and finite local skirts.
+TEST_CASE("The G-code writer extrudes skirts at their published heights",
+          "[plugins][skirt-brim][skirt-height][plugin-e2e]")
+{
+    struct Placement { const char *name; bool local; bool full_height; };
+    const Placement placement = GENERATE(Placement{"Shared", false, false}, Placement{"Full-height shield", false, true},
+                                         Placement{"Local", true, false});
+    CAPTURE(placement.name);
+    DynamicPrintConfig config = skirt_test_config(2, 0, placement.local);
+    config.set_deserialize_strict({{"skirt_height", "3"}, {"draft_shield", placement.full_height ? "enabled" : "disabled"},
+        {"complete_objects_step", "0"}, {"gcode_comments", "1"}, {"use_relative_e_distances", "0"},
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}});
+    const TriangleMesh mesh = Test::PluginE2E::stl_round_trip(make_cube(20., 20., 2.));
+    Model model;
+    Print print;
+    Test::init_print({mesh}, print, model, config);
+    print.process();
+    const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+    const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+    Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+    std::set<coord_t> expected_z, actual_z;
+    for (int layer = 1; layer <= (placement.full_height ? 10 : 3); ++layer)
+        expected_z.insert(scale_to_layer_coord(layer * 0.2));
+    for (const auto &[key, length] : read_gcode_skirt_loops(config, output, 1, false).total_xy_mm)
+        actual_z.insert(key.first);
+    CHECK(actual_z == expected_z);
+}
+
+// Compare the script copy list with and without a shared skirt in the first-layer prefix.
+TEST_CASE("A shared first-layer skirt does not count as a copy in G-code scripts",
+          "[plugins][skirt-brim][first-layer-priming][plugin-e2e]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const TriangleMesh mesh = Test::PluginE2E::stl_round_trip(make_cube(4., 4., 0.6));
+    std::vector<std::string> without_skirt;
+    for (const int skirts : {0, 1}) {
+        CAPTURE(skirts);
+        DynamicPrintConfig config = skirt_test_config(skirts, 0, false);
+        config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_object"},
+            {"complete_objects_one_first_layer", "1"}, {"complete_objects_one_skirt", "1"},
+            {"complete_objects_step", "0"}, {"complete_islands", "0"},
+            {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"wipe_tower", "0"},
+            {"binary_gcode", "0"}, {"gcode_comments", "1"}, {"step_gcode_plugin", "gcode.printing_plan_file_writer"},
+            {"before_layer_gcode", "M117 COPY {current_object_idx} {size(current_instances_id)}"
+                " {if size(current_instances_id)>0}{current_instances_id[0]}{else}-1{endif}"
+                " {if size(current_instances_id)>1}{current_instances_id[1]}{else}-1{endif}"},
+            {"between_objects_gcode", "M117 BETWEEN {current_object_idx}"}});
+        Print print;
+        Model model;
+        Test::init_print({mesh}, print, model, config);
+        model.objects()[0].instances.front()->set_offset(Vec3d(35., 35., 0.));
+        model.objects()[0].add_instance(*model.objects()[0].instances.front())->set_offset(Vec3d(90., 35., 0.));
+        print.apply(model, config);
+        print.process();
+        const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+        const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+        Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+        const std::string text = Test::GCode::read_text_file(output);
+        std::istringstream input(text);
+        std::vector<std::string> markers;
+        for (std::string line; std::getline(input, line);)
+            if (line.rfind("M117 COPY ", 0) == 0 || line.rfind("M117 BETWEEN ", 0) == 0)
+                markers.push_back(line);
+        REQUIRE_FALSE(markers.empty());
+        CHECK(markers.front() == "M117 COPY 0 2 0 1");
+        if (skirts == 0)
+            without_skirt = std::move(markers);
+        else
+            CHECK(markers == without_skirt);
+
+        GCodeReader reader;
+        reader.apply_config(config);
+        std::string last_role, first_deposit_role;
+        bool in_print = false, deposited = false;
+        // Read only geometric deposits so a firmware prime or unretraction cannot satisfy the check.
+        reader.parse_buffer(text, [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+            if (line.raw().rfind("M117 COPY ", 0) == 0)
+                in_print = true;
+            if (!in_print || deposited)
+                return;
+            if (line.raw().rfind(";TYPE:", 0) == 0)
+                last_role = line.raw();
+            const bool path_move = line.cmd_is("G0") || line.cmd_is("G1") || line.cmd_is("G2") || line.cmd_is("G3");
+            if (path_move && line.dist_E(state) > 0.f && line.dist_XY(state) > 0.f) {
+                first_deposit_role = last_role;
+                deposited = true;
+            }
+        });
+        REQUIRE(deposited);
+        CAPTURE(first_deposit_role);
+        REQUIRE_FALSE(first_deposit_role.empty());
+        CHECK((first_deposit_role.rfind(";TYPE:Skirt", 0) == 0) == (skirts != 0));
+    }
+}
+
+// Compare scripts and physical moves when priming precedes the first real copy.
+TEST_CASE("A separate plate priming group exports a layer without completing a copy",
+          "[plugins][skirt-brim][first-layer-priming][by-object-priming][plugin-e2e]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool multi = GENERATE(false, true);
+    DynamicPrintConfig config = skirt_test_config(multi ? 2 : 1, 0, false);
+    config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_object"},
+        {"complete_objects_one_first_layer", "0"}, {"complete_objects_one_skirt", "1"},
+        {"complete_objects_sort", "lowx"}, {"complete_objects_step", "0"}, {"complete_islands", "0"},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"wipe_tower", "0"},
+        {"skirt_extrusion_width", "0.65"}, {"first_layer_extrusion_width", "0.45"},
+        {"binary_gcode", "0"}, {"gcode_comments", "1"}, {"step_gcode_plugin", "gcode.printing_plan_file_writer"},
+        {"start_gcode", ""}, {"end_gcode", ""},
+        {"before_layer_gcode", "M117 PRIME {layer_num} {current_object_idx} {size(current_instances_id)}"},
+        {"between_objects_gcode", "M117 BETWEEN"}});
+    if (multi) {
+        config.set_num_extruders(2);
+        config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"min_layer_height", "0.05,0.05"},
+            {"max_layer_height", "0.3,0.3"}, {"filament_diameter", "1.75,1.75"}, {"brim_width", "2"}});
+    }
+    const TriangleMesh mesh = Test::PluginE2E::stl_round_trip(make_cube(4., 4., 0.6));
+    Print print;
+    Model model;
+    Test::init_print({mesh, mesh}, print, model, config);
+    model.objects()[0].instances.front()->set_offset(Vec3d(35., 35., 0.));
+    model.objects()[1].instances.front()->set_offset(Vec3d(90., 35., 0.));
+    if (multi)
+        model.objects()[1].config.set_deserialize_strict("perimeter_extruder", "2");
+    model.custom_gcode_per_print_z.mode = multi ? CustomGCode::MultiExtruder : CustomGCode::SingleExtruder;
+    model.custom_gcode_per_print_z.gcodes.push_back(
+        {scale_to_layer_coord(0.2), CustomGCode::Custom, 1, "", "M117 FIRST_Z_EVENT"});
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+    const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+    const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+    Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+    const std::string text = Test::GCode::read_text_file(output);
+
+    GCodeReader reader;
+    reader.apply_config(config);
+    std::vector<std::string> scripts, first_roles;
+    std::vector<double> markers;
+    std::set<std::pair<size_t, int>> skirt_visits;
+    std::set<int> model_tools;
+    std::string role;
+    double width = 0.;
+    bool brim_deposited = false;
+    bool has_deposit = false, entry_move = false;
+    size_t events = 0, between = 0, layer_changes = 0;
+    const size_t first_copy_layer = multi ? 2 : 1;
+    int tool = 0;
+    // Measure real XY deposits and entry travel, not prime or retract moves at a point.
+    reader.parse_buffer(text, [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+        const std::string raw = line.raw();
+        if (raw.rfind("M117 PRIME ", 0) == 0)
+            scripts.push_back(raw);
+        else if (raw == "M117 BETWEEN") {
+            CHECK(first_roles.size() > first_copy_layer);
+            ++between;
+        } else if (raw == "M117 FIRST_Z_EVENT") {
+            CHECK(first_roles.empty());
+            ++events;
+        } else if (raw == ";LAYER_CHANGE")
+            ++layer_changes;
+        else if (raw.rfind(";Z:", 0) == 0) {
+            markers.push_back(std::stod(raw.substr(3)));
+            has_deposit = false;
+        } else if (raw.rfind(";TYPE:", 0) == 0)
+            role = raw;
+        else if (raw.rfind(";WIDTH:", 0) == 0)
+            width = std::stod(raw.substr(7));
+        if (line.cmd_is("T0") || line.cmd_is("T1"))
+            tool = line.cmd_is("T0") ? 0 : 1;
+        if (!(line.cmd_is("G0") || line.cmd_is("G1") || line.cmd_is("G2") || line.cmd_is("G3")) ||
+            line.dist_XY(state) <= 0.f)
+            return;
+        // The group can approach its first point before the exported Z marker.
+        if (line.dist_E(state) <= 0.f)
+            entry_move = true;
+        else if (!markers.empty()) {
+            // Both adhesion types use the Skirt role; only the skirt uses the configured width of 0.65.
+            if (role.rfind(";TYPE:Skirt", 0) != 0)
+                model_tools.insert(tool);
+            else if (width == Approx(0.65))
+                skirt_visits.emplace(markers.size(), tool);
+            else {
+                if (!brim_deposited) {
+                    CHECK(multi);
+                    CHECK(markers.size() == 2);
+                    CHECK(skirt_visits == (std::set<std::pair<size_t, int>>{{1, 0}, {1, 1}}));
+                }
+                brim_deposited = true;
+            }
+            if (!has_deposit) {
+                if (first_roles.size() <= first_copy_layer)
+                    CHECK(entry_move);
+                first_roles.push_back(role);
+                has_deposit = true;
+            }
+            entry_move = false;
+        }
+    });
+    REQUIRE(markers.size() > first_copy_layer);
+    for (size_t idx = 0; idx <= first_copy_layer; ++idx)
+        CHECK(markers[idx] == Approx(0.2));
+    CHECK(layer_changes == markers.size());
+    REQUIRE(scripts.size() == markers.size());
+    CHECK(scripts[0] == "M117 PRIME 0 0 0");
+    if (multi)
+        CHECK(scripts[1] == "M117 PRIME 1 0 0");
+    CHECK(scripts[first_copy_layer] == "M117 PRIME " + std::to_string(first_copy_layer) + " 0 1");
+    bool reached_second_copy = false;
+    for (size_t idx = 0; idx < scripts.size(); ++idx) {
+        const std::string number = "M117 PRIME " + std::to_string(idx);
+        CHECK(scripts[idx].rfind(number + " ", 0) == 0);
+        reached_second_copy |= scripts[idx] == number + " 1 1";
+    }
+    CHECK(reached_second_copy);
+    REQUIRE(first_roles.size() > first_copy_layer);
+    CHECK(first_roles[0].rfind(";TYPE:Skirt", 0) == 0);
+    CHECK(first_roles[first_copy_layer].rfind(";TYPE:Skirt", 0) != 0);
+    CHECK(brim_deposited == multi);
+    CHECK(skirt_visits == (multi ? std::set<std::pair<size_t, int>>{{1, 0}, {1, 1}} :
+        std::set<std::pair<size_t, int>>{{1, 0}}));
+    CHECK(events == 1);
+    CHECK(between == 1);
+    CHECK(model_tools == (multi ? std::set<int>{0, 1} : std::set<int>{0}));
+}
+
+// Use scaled paths to distinguish the common group from two instance owners with different lowest normal Z values.
+TEST_CASE("Object first-layer skirt groups common and per-instance layers at each owner's lowest Z",
+          "[plugins][skirt-brim]")
+{
+    PreparedBrimPrint prepared;
+    run_until_skirt_brim(prepared, skirt_test_config(1, 0, true));
+    PrintObject &object = prepared.print.object(0);
+    CHECK_FALSE(object.skirt_first_layer().has_value());
+    REQUIRE(object.auxiliary_layers().size() == 1);
+    Layer &source = object.auxiliary_layers().front();
+    const coord_t height = source.scaled_height();
+    const coord_t first_z = source.scaled_print_z();
+    const Polyline path = brim_layer_paths(source).front();
+    const double length = unscaled(path.length());
+    // Distinct scales give each path a recognizable length, keeping its points in object coordinates.
+    const auto add_path = [&path](Layer &layer, extruder_index_t id, double scale) {
+        ExtrusionEntityCollection &root =
+            layer.island(0).add_region_island({}, id).mutable_extrusion(LayerRegionIsland::PERIMETERS);
+        Points points = path.points;
+        for (Point &point : points)
+            point = Point(coord_t(point.x() * scale), coord_t(point.y() * scale));
+        root.append(std::make_unique<ExtrusionEntity>(false, ArcPolyline(std::move(points))));
+    };
+    add_path(source, 1, 0.75);
+    const auto add = [&](std::optional<uint32_t> owner, coord_t z, bool extra, double scale) {
+        Layer &layer = object.add_auxiliary_layer(source.id(), height, z);
+        LayerAdhesionProperty &adhesion = layer.get_or_add_property<LayerAdhesionProperty>();
+        adhesion = *source.get_property<LayerAdhesionProperty>();
+        adhesion.flags = extra ? RAW_LAYER_ADHESION_FLAG_FIRST_LAYER_ONLY : 0;
+        if (owner)
+            layer.get_or_add_property<LayerInstanceProperty>().object_instance_idx = *owner;
+        ApiInternal::LayerAccess::set_islands(layer, ExPolygons(source.lslices()));
+        add_path(layer, 0, scale);
+        add_path(layer, 1, scale - 0.25);
+    };
+    add(2, first_z, true, 6.);
+    add(2, first_z + height, false, 5.);
+    add(2, first_z + 2 * height, false, 8.);
+    add(0, first_z, true, 4.);
+    add(0, first_z, false, 3.);
+    add(std::nullopt, first_z, true, 2.);
+    const std::optional<ExtrusionEntityCollection> &cache = object.skirt_first_layer();
+    REQUIRE(cache.has_value());
+    const ArcPolylines paths = cache->as_polylines();
+    const std::array<double, 12> order{2., 1.75, 1., 0.75, 4., 3.75, 3., 2.75, 6., 5.75, 5., 4.75};
+    REQUIRE(paths.size() == order.size());
+    for (size_t i = 0; i < paths.size(); ++i)
+        CHECK(unscaled(paths[i].length()) == Approx(order[i] * length).margin(0.001));
+}
+
+// Compare separate publication, recomposed caches, the plan and G-code across the three placement modes.
+TEST_CASE("Skirt-brim adds only outer loops at the first Z in each placement mode", "[plugins][skirt-brim][plugin-e2e]")
+{
+    struct Placement { const char *name; bool by_object; bool shared; };
+    const Placement mode = GENERATE(Placement{"By layer", false, true}, Placement{"Local", true, false},
+                                    Placement{"Shared by object", true, true});
+    const int height = GENERATE(1, 3);
+    CAPTURE(mode.name, height);
+    DynamicPrintConfig config = skirt_test_config(2, 2, mode.by_object);
+    config.set_deserialize_strict({{"complete_objects_step", "0"}, {"complete_objects_one_skirt", mode.shared ? "1" : "0"},
+        {"skirt_height", std::to_string(height)},
+        {"gcode_comments", "1"}, {"use_relative_e_distances", "0"}, {"arc_fitting", "disabled"},
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}});
+    PreparedBrimPrint prepared;
+    Print &print = prepared.print;
+    Test::init_print({Test::PluginE2E::stl_round_trip(make_cube(20., 20., 1.))}, print, prepared.model, config);
+    print.process();
+    const PrintObject &object = print.object(0);
+    REQUIRE(print.auxiliary_object() != nullptr);
+    const PrintObject &owner = mode.shared ? *print.auxiliary_object() : object;
+    const coord_t z = object.layer(0).scaled_print_z();
+    size_t normal_layers = 0;
+    std::vector<double> extra, normal;
+    SkirtLengths expected;
+    for (const Layer &layer : owner.auxiliary_layers()) {
+        if (!layer_is_any_skirt_adhesion(layer))
+            continue;
+        const bool first_only = layer_is_first_layer_skirt_adhesion(layer);
+        const coord_t layer_z = layer.scaled_print_z();
+        if (first_only) {
+            CHECK(normal_layers == 0);
+            CHECK(extra.empty());
+            CHECK(layer_z == z);
+        } else {
+            REQUIRE(normal_layers < size_t(height));
+            CHECK(layer_z == object.layer(normal_layers++).scaled_print_z());
+        }
+        std::vector<double> lengths;
+        for (const Polyline &path : brim_layer_paths(layer))
+            lengths.push_back(unscaled(path.length()));
+        REQUIRE(lengths.size() == 2);
+        if (first_only)
+            extra = lengths;
+        else if (layer_z == z)
+            normal = lengths;
+        else
+            CHECK(lengths == normal);
+        std::vector<double> &at_z = expected[{layer_z, 0}];
+        at_z.insert(at_z.end(), lengths.begin(), lengths.end());
+    }
+    CHECK(normal_layers == size_t(height));
+    REQUIRE(extra.size() == 2);
+    REQUIRE(normal.size() == 2);
+    for (double outside : extra)
+        for (double inside : normal)
+            CHECK(outside > inside);
+    const ArcPolylines normal_paths = (mode.shared ? print.skirt() : object.skirt()).as_polylines();
+    const std::optional<ExtrusionEntityCollection> &first = mode.shared ? print.skirt_first_layer() : object.skirt_first_layer();
+    REQUIRE(first.has_value());
+    const ArcPolylines first_paths = first->as_polylines();
+    REQUIRE(normal_paths.size() == 2);
+    REQUIRE(first_paths.size() == 4);
+    for (size_t i = 0; i < normal.size(); ++i) {
+        CHECK(unscaled(first_paths[i].length()) == Approx(extra[i]));
+        CHECK(unscaled(first_paths[i + 2].length()) == Approx(normal[i]));
+        CHECK(unscaled(normal_paths[i].length()) == Approx(normal[i]));
+    }
+    const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+    const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+    Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+    const SkirtLengths planned = planned_skirt_lengths(print);
+    const GCodeSkirtLoops emitted = read_gcode_skirt_loops(config, output, 1);
+    REQUIRE(planned.size() == size_t(height));
+    REQUIRE(emitted.lengths.size() == size_t(height));
+    REQUIRE(emitted.total_xy_mm.size() == size_t(height));
+    REQUIRE(expected.size() == size_t(height));
+    for (auto &[key, lengths] : expected) {
+        CAPTURE(key.first);
+        CHECK(std::is_sorted(lengths.begin(), lengths.end(), std::greater<double>()));
+        std::sort(lengths.begin(), lengths.end());
+        CHECK(std::adjacent_find(lengths.begin(), lengths.end()) == lengths.end());
+        REQUIRE(planned.count(key) == 1);
+        REQUIRE(emitted.lengths.count(key) == 1);
+        REQUIRE(emitted.total_xy_mm.count(key) == 1);
+        REQUIRE(planned.at(key).size() == lengths.size());
+        const std::vector<double> &actual = emitted.lengths.at(key);
+        REQUIRE(actual.size() == lengths.size());
+        double expected_total = 0.;
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            if (i != 0)
+                CHECK(actual[i] - actual[i - 1] > 0.05);
+            CHECK(planned.at(key)[i] == Approx(lengths[i]));
+            CHECK(actual[i] == Approx(lengths[i]).margin(0.05));
+            expected_total += lengths[i];
+        }
+        CHECK(emitted.total_xy_mm.at(key) == Approx(expected_total).margin(0.05 * lengths.size()));
+    }
+}
+
 TEST_CASE("Default skirt generator publishes skirt-brim as first-layer-only skirt", "[plugins][skirt-brim]")
 {
-    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool local = GENERATE(false, true);
+    const bool full_height = GENERATE(false, true);
+    DynamicPrintConfig config = skirt_test_config(0, 2, local);
+    config.set_deserialize_strict({{"min_skirt_length", "20"}, {"complete_objects_step", "0"},
+        {"skirt_height", full_height ? "3" : "1"}, {"draft_shield", full_height ? "enabled" : "disabled"}});
     PreparedBrimPrint prepared;
-    run_until_skirt_brim(prepared, skirt_test_config(0, 2, false));
+    Test::init_print({make_cube(20., 20., 1.)}, prepared.print, prepared.model, config);
+    prepared.print.process();
 
-    CHECK(prepared.print.skirt().empty());
-    REQUIRE(prepared.print.skirt_first_layer().has_value());
-    CHECK_FALSE(prepared.print.skirt_first_layer()->empty());
+    const PrintObject &object = prepared.print.object(0);
+    CHECK((local ? object.skirt() : prepared.print.skirt()).empty());
+    const std::optional<ExtrusionEntityCollection> &first =
+        local ? object.skirt_first_layer() : prepared.print.skirt_first_layer();
+    REQUIRE(first.has_value());
+    CHECK(first->as_polylines().size() == 2);
     CHECK(hull_area_mm2(prepared.print) > first_layer_slice_area_mm2(prepared.print));
+    const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+    const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+    Steps::StepPipeline::run_gcode(Orchestrator::instance(), prepared.print, output.string());
+    const SkirtLengths planned = planned_skirt_lengths(prepared.print);
+    REQUIRE(planned.size() == 1);
+    const SkirtToolZ key{object.layer(0).scaled_print_z(), 0};
+    REQUIRE(planned.count(key) == 1);
+    CHECK(planned.at(key).size() == 2);
+}
+
+// Verify that rejecting a copy keeps the loops of both surviving owners in outside-to-inside order.
+TEST_CASE("Local first-layer skirt puts each surviving copy's outer loops before its inner loops", "[plugins][skirt-brim]")
+{
+    const int height = GENERATE(1, 3);
+    DynamicPrintConfig config = skirt_test_config(2, 2, true);
+    config.set_deserialize_strict({{"skirt_distance", "1"}, {"complete_objects_step", "0"},
+        {"skirt_height", std::to_string(height)}});
+    PreparedBrimPrint prepared;
+    const TriangleMesh cube = make_cube(10., 10., 1.);
+    Test::init_print({cube, cube}, prepared.print, prepared.model, config);
+    ModelObject &model = prepared.model.objects()[0];
+    model.instances.front()->set_offset(Vec3d(40., 50., 0.));
+    model.add_instance(*model.instances.front())->set_offset(Vec3d(90., 50., 0.));
+    model.add_instance(*model.instances.front())->set_offset(Vec3d(140., 50., 0.));
+    prepared.model.objects()[1].instances.front()->set_offset(Vec3d(101., 50., 0.));
+    prepared.print.apply(prepared.model, config);
+    prepared.print.process();
+    const PrintObject &object = prepared.print.object(0);
+    std::map<uint32_t, std::array<std::vector<double>, 2>> by_owner;
+    std::map<uint32_t, size_t> upper;
+    for (const Layer &layer : object.auxiliary_layers()) {
+        if (!layer_is_any_skirt_adhesion(layer))
+            continue;
+        const LayerInstanceProperty *owner = layer.get_property<LayerInstanceProperty>();
+        REQUIRE(owner != nullptr);
+        if (layer.scaled_print_z() != object.layer(0).scaled_print_z()) {
+            CHECK(layer_is_normal_skirt_adhesion(layer));
+            ++upper[owner->object_instance_idx];
+            continue;
+        }
+        const size_t order = layer_is_first_layer_skirt_adhesion(layer) ? 0 : 1;
+        for (const Polyline &path : brim_layer_paths(layer))
+            by_owner[owner->object_instance_idx][order].push_back(unscaled(path.length()));
+    }
+    REQUIRE(by_owner.size() == 2);
+    REQUIRE(by_owner.count(0) == 1);
+    REQUIRE(by_owner.count(2) == 1);
+    if (height == 3)
+        CHECK(upper == (std::map<uint32_t, size_t>{{0, 2}, {2, 2}}));
+    else
+        CHECK(upper.empty());
+    const std::optional<ExtrusionEntityCollection> &cache = object.skirt_first_layer();
+    REQUIRE(cache.has_value());
+    const ArcPolylines paths = cache->as_polylines();
+    REQUIRE(paths.size() == 8);
+    size_t i = 0;
+    for (const auto &[owner, lengths] : by_owner) {
+        CAPTURE(owner);
+        REQUIRE(lengths[0].size() == 2);
+        REQUIRE(lengths[1].size() == 2);
+        CHECK(lengths[0][1] > lengths[1][0]);
+        for (const std::vector<double> &group : lengths) {
+            CHECK(group[0] > group[1]);
+            for (double length : group)
+                CHECK(unscaled(paths[i++].length()) == Approx(length));
+        }
+    }
+}
+
+// Extend one normal skirt to its nominal minimum before placing the two extra loops outside it.
+TEST_CASE("Minimum skirt length extends normal loops before adding skirt-brim", "[plugins][skirt-brim]")
+{
+    constexpr double minimum = 20.;
+    DynamicPrintConfig config = skirt_test_config(1, 2, false);
+    config.set_deserialize_strict({{"min_skirt_length", "20"}, {"filament_diameter", "1.75"},
+        {"extrusion_multiplier", "1"}, {"use_volumetric_e", "0"}});
+    PreparedBrimPrint prepared;
+    Print &print = prepared.print;
+    Test::init_print({make_cube(5., 5., 1.)}, print, prepared.model, config);
+    print.process();
+    const ExtrusionEntityCollection &normal = print.skirt();
+    const ArcPolylines normal_paths = normal.as_polylines();
+    REQUIRE(normal_paths.size() > 1);
+    const double filament_area = PI * 1.75 * 1.75 / 4.;
+    CHECK(normal.total_volume() / filament_area >= minimum);
+    const Layer *extra = nullptr;
+    REQUIRE(print.auxiliary_object() != nullptr);
+    for (const Layer &layer : print.auxiliary_object()->auxiliary_layers())
+        if (layer_is_first_layer_skirt_adhesion(layer)) {
+            CHECK(extra == nullptr);
+            extra = &layer;
+        }
+    REQUIRE(extra != nullptr);
+    const Polylines extra_paths = brim_layer_paths(*extra);
+    REQUIRE(extra_paths.size() == 2);
+    std::vector<double> expected;
+    double normal_length = 0.;
+    for (const ArcPolyline &path : normal_paths) {
+        expected.push_back(unscaled(path.length()));
+        normal_length += expected.back();
+    }
+    std::sort(expected.begin(), expected.end());
+    for (const Polyline &path : extra_paths)
+        CHECK(unscaled(path.length()) > expected.back());
+    const double volume_of_outer_loop = normal.total_volume() * expected.back() / normal_length;
+    CHECK((normal.total_volume() - volume_of_outer_loop) / filament_area < minimum);
+    for (const Polyline &path : extra_paths)
+        expected.push_back(unscaled(path.length()));
+    std::sort(expected.begin(), expected.end());
+    CHECK(std::adjacent_find(expected.begin(), expected.end()) == expected.end());
+
+    const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+    const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+    Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+    const SkirtLengths planned = planned_skirt_lengths(print);
+    const SkirtToolZ key{print.object(0).layer(0).scaled_print_z(), 0};
+    REQUIRE(planned.size() == 1);
+    REQUIRE(planned.count(key) == 1);
+    REQUIRE(planned.at(key).size() == expected.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        CHECK(planned.at(key)[i] == Approx(expected[i]));
+}
+
+// Change only the units of the extrusion axis. The same nominal linear filament budget must select the same normal loops.
+TEST_CASE("Skirt filament extension is independent of the extrusion axis units", "[plugins][skirt-brim]")
+{
+    struct Scenario { const char *name; int extras; int height; bool full_height; size_t expected_layers; };
+    const Scenario scenario = GENERATE(Scenario{"Bottom normal", 0, 1, false, 1},
+        Scenario{"Bottom with extras", 2, 1, false, 1}, Scenario{"Finite normal", 0, 3, false, 3},
+        Scenario{"Finite with extras", 2, 3, false, 3}, Scenario{"Full-height shield", 0, 3, true, 5});
+    const int extras = scenario.extras;
+    std::map<coord_t, std::vector<double>> baseline;
+    for (const bool volumetric : {false, true}) {
+        CAPTURE(scenario.name, volumetric);
+        DynamicPrintConfig config = skirt_test_config(1, extras, false);
+        config.set_deserialize_strict({{"min_skirt_length", "20"}, {"use_volumetric_e", volumetric ? "1" : "0"},
+            {"skirt_height", std::to_string(scenario.height)}, {"draft_shield", scenario.full_height ? "enabled" : "disabled"},
+            {"extrusion_multiplier", "1"}, {"filament_diameter", "1.75"}});
+        PreparedBrimPrint prepared;
+        run_mesh_until_skirt_brim(prepared, make_cube(5., 5., 1.), config);
+        const ExtrusionEntityCollection &normal = prepared.print.skirt();
+        const double filament_area = PI * 1.75 * 1.75 / 4.;
+        const ArcPolylines normal_paths = normal.as_polylines();
+        REQUIRE(normal_paths.size() > 1);
+        CHECK(normal.total_volume() / filament_area >= 20.);
+        // The nominal flow is uniform, so the outermost normal loop accounts for this fraction of volume.
+        double normal_length = 0.;
+        std::vector<double> lengths;
+        for (const ArcPolyline &path : normal_paths) {
+            lengths.push_back(unscaled(path.length()));
+            normal_length += lengths.back();
+        }
+        CHECK(normal.total_volume() * (1. - lengths.front() / normal_length) / filament_area < 20.);
+        const std::optional<ExtrusionEntityCollection> &first = prepared.print.skirt_first_layer();
+        if (extras != 0) {
+            REQUIRE(first.has_value());
+            const ArcPolylines paths = first->as_polylines();
+            REQUIRE(paths.size() == normal_paths.size() + size_t(extras));
+            for (size_t i = 0; i < size_t(extras); ++i) {
+                const double length = unscaled(paths[i].length());
+                CHECK(length > lengths.front());
+                lengths.push_back(length);
+            }
+        } else {
+            CHECK_FALSE(first.has_value());
+        }
+        REQUIRE(prepared.print.auxiliary_object() != nullptr);
+        std::map<coord_t, std::vector<double>> geometry;
+        for (const Layer &layer : prepared.print.auxiliary_object()->auxiliary_layers()) {
+            if (!layer_is_any_skirt_adhesion(layer))
+                continue;
+            const Polylines paths = brim_layer_paths(layer);
+            CHECK(paths.size() == (layer_is_first_layer_skirt_adhesion(layer) ? size_t(extras) : normal_paths.size()));
+            for (const Polyline &path : paths)
+                geometry[layer.scaled_print_z()].push_back(unscaled(path.length()));
+        }
+        CHECK(geometry.size() == scenario.expected_layers);
+        if (volumetric)
+            CHECK(geometry == baseline);
+        else
+            baseline = std::move(geometry);
+    }
+}
+
+// Compare every generated tool bucket with the plan and emitted loops at every skirt Z.
+TEST_CASE("Skirt loop quotas and filament minimums are assigned to the published tools",
+          "[plugins][skirt-brim][plugin-e2e]")
+{
+    struct SkirtScenario {
+        const char *name;
+        int tools;
+        int skirts;
+        int extras;
+        bool extend;
+        int height;
+    };
+    const SkirtScenario scenario = GENERATE(
+        SkirtScenario{"Bottom minimum on both tools", 2, 2, 2, true, 1},
+        SkirtScenario{"Upper copies for both tools", 2, 2, 2, true, 3},
+        SkirtScenario{"Minimum extends tools with no quota", 3, 1, 1, true, 3},
+        SkirtScenario{"Remainder on two outer tools", 3, 5, 2, false, 3},
+        SkirtScenario{"Remainder on one outer tool", 3, 4, 0, false, 3},
+        SkirtScenario{"Fewer loops than tools", 3, 2, 0, false, 3},
+        SkirtScenario{"Single loop and no extras", 3, 1, 0, false, 3});
+    CAPTURE(scenario.name);
+    DynamicPrintConfig config = skirt_test_config(scenario.skirts, scenario.extras, false);
+    config.set_deserialize_strict({
+        {"nozzle_diameter", scenario.tools == 2 ? "0.4,0.4" : "0.4,0.4,0.4"},
+        {"min_layer_height", scenario.tools == 2 ? "0.05,0.05" : "0.05,0.05,0.05"},
+        {"max_layer_height", scenario.tools == 2 ? "0.3,0.3" : "0.3,0.3,0.3"},
+        {"filament_diameter", scenario.tools == 2 ? "1.75,2.85" : "1.75,2.85,2"},
+        {"extrusion_multiplier", scenario.tools == 2 ? "1,0.8" : "1,0.8,1.1"},
+        {"skirt_height", std::to_string(scenario.height)},
+        {"min_skirt_length", scenario.extend ? "20" : "0"},
+        {"use_volumetric_e", "0"}, {"use_relative_e_distances", "0"}, {"gcode_comments", "1"},
+        {"arc_fitting", "disabled"}, {"step_gcode_plugin", "gcode.printing_plan_file_writer"}});
+    PreparedBrimPrint prepared;
+    Print &print = prepared.print;
+    const TriangleMesh mesh = Test::PluginE2E::stl_round_trip(make_cube(3., 3., 0.8));
+    Test::init_print(std::vector<TriangleMesh>(scenario.tools, mesh), print, prepared.model, config);
+    for (int i = 0; i < scenario.tools; ++i) {
+        ModelObject &object = prepared.model.objects()[i];
+        object.config.set_deserialize_strict("perimeter_extruder", std::to_string(i + 1));
+        object.instances.front()->set_offset(Vec3d(50. + 5. * i, 50., 0.));
+    }
+    print.apply(prepared.model, config);
+    print.process();
+    REQUIRE(print.auxiliary_object() != nullptr);
+    const coord_t first_z = print.object(0).layer(0).scaled_print_z();
+    const std::array<double, 3> diameters{1.75, 2.85, 2.};
+    const std::array<double, 3> multipliers{1., 0.8, 1.1};
+    const int active_tools = scenario.extend ? scenario.tools : std::min(scenario.tools, scenario.skirts);
+    SkirtLengths expected;
+    std::map<SkirtToolZ, double> extra_filament;
+    size_t normal_layers = 0, extra_layers = 0;
+    std::vector<double> extra_lengths, normal_lengths;
+    std::vector<std::vector<double>> bottom_lengths(active_tools);
+    for (const Layer &layer : print.auxiliary_object()->auxiliary_layers()) {
+        if (!layer_is_any_skirt_adhesion(layer))
+            continue;
+        const bool extra = layer_is_first_layer_skirt_adhesion(layer);
+        const coord_t z = layer.scaled_print_z();
+        if (extra)
+            CHECK(z == first_z);
+        else {
+            REQUIRE(normal_layers < size_t(scenario.height));
+            CHECK(z == print.object(0).layer(normal_layers).scaled_print_z());
+        }
+        ++(extra ? extra_layers : normal_layers);
+        int bucket = 0;
+        for (const LayerSliceIsland &island : layer.islands())
+            for (const LayerRegionIsland &region : island.regions_islands()) {
+                const extruder_index_t id = region.extruder_id();
+                REQUIRE(id == bucket++);
+                REQUIRE(id < scenario.tools);
+                REQUIRE(region.has_extrusion(LayerRegionIsland::PERIMETERS));
+                const ExtrusionEntity &root = region.extrusion(LayerRegionIsland::PERIMETERS);
+                const ArcPolylines paths = root.as_polylines();
+                REQUIRE_FALSE(paths.empty());
+                const size_t quota = scenario.skirts / scenario.tools + (id < scenario.skirts % scenario.tools ? 1 : 0);
+                const SkirtToolZ key{z, id};
+                const double filament = root.total_volume() * multipliers[id] / (PI * diameters[id] * diameters[id] / 4.);
+                double total_length = 0.;
+                std::vector<double> own_lengths;
+                for (const ArcPolyline &path : paths) {
+                    CHECK(path.front() == path.back());
+                    const double length = unscaled(path.length());
+                    expected[key].push_back(length);
+                    own_lengths.push_back(length);
+                    if (z == first_z)
+                        (extra ? extra_lengths : normal_lengths).push_back(length);
+                    total_length += length;
+                }
+                if (extra) {
+                    CHECK(paths.size() == size_t(scenario.extras));
+                    extra_filament[key] = filament;
+                } else {
+                    REQUIRE(size_t(id) < bottom_lengths.size());
+                    if (!scenario.extend)
+                        CHECK(paths.size() == quota);
+                    if (z == first_z) {
+                        bottom_lengths[id] = own_lengths;
+                        if (scenario.extend) {
+                            CHECK(paths.size() >= quota);
+                            CHECK(filament >= 20.);
+                            if (paths.size() > quota)
+                                CHECK(filament * (1. - own_lengths.front() / total_length) < 20.);
+                        }
+                    } else {
+                        CHECK(own_lengths == bottom_lengths[id]);
+                    }
+                }
+            }
+        CHECK(bucket == (extra ? 1 : active_tools));
+    }
+    CHECK(normal_layers == size_t(scenario.height));
+    CHECK(extra_layers == (scenario.extras > 0 ? 1 : 0));
+    if (scenario.extras > 0) {
+        REQUIRE_FALSE(extra_lengths.empty());
+        REQUIRE_FALSE(normal_lengths.empty());
+        CHECK(extra_lengths.back() > normal_lengths.front());
+        extra_lengths.insert(extra_lengths.end(), normal_lengths.begin(), normal_lengths.end());
+        CHECK(std::is_sorted(extra_lengths.begin(), extra_lengths.end(), std::greater<double>()));
+        const std::optional<ExtrusionEntityCollection> &first = print.skirt_first_layer();
+        REQUIRE(first.has_value());
+        const ArcPolylines paths = first->as_polylines();
+        REQUIRE(paths.size() == extra_lengths.size());
+        for (size_t i = 0; i < paths.size(); ++i)
+            CHECK(unscaled(paths[i].length()) == Approx(extra_lengths[i]));
+    }
+
+    const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+    const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+    Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+    const SkirtLengths planned = planned_skirt_lengths(print);
+    const GCodeSkirtLoops emitted = read_gcode_skirt_loops(config, output, scenario.tools);
+    REQUIRE(planned.size() == expected.size());
+    REQUIRE(emitted.lengths.size() == expected.size());
+    for (auto &[key, lengths] : expected) {
+        CAPTURE(key.first, key.second);
+        REQUIRE(planned.count(key) == 1);
+        REQUIRE(emitted.lengths.count(key) == 1);
+        std::sort(lengths.begin(), lengths.end());
+        REQUIRE(planned.at(key).size() == lengths.size());
+        REQUIRE(emitted.lengths.at(key).size() == lengths.size());
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            CHECK(planned.at(key)[i] == Approx(lengths[i]));
+            CHECK(emitted.lengths.at(key)[i] == Approx(lengths[i]).margin(0.05));
+        }
+        if (scenario.extend && key.first == first_z)
+            CHECK(emitted.filament_mm.at(key) - extra_filament[key] >= 20. - 0.01);
+    }
+}
+
+// Run three separate scenarios: a generated brim, a generated skirt, or a synthetic unassigned visit before the first object group.
+TEST_CASE("Leading global adhesion inherits the only object tool in by-object export",
+          "[plugins][skirt-brim][brim][plugin-e2e]")
+{
+    const int scenario = GENERATE(0, 1, 2);
+    CAPTURE(scenario);
+    DynamicPrintConfig config = skirt_test_config(scenario == 1 ? 1 : 0, 0, false);
+    config.set_deserialize_strict({
+        {"nozzle_diameter", "0.4,0.8"}, {"print_plan_builder", "ordering.plan_builder.by_object"},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"filament_diameter", "1.75,1.75"},
+        {"complete_objects_step", "0"}, {"complete_objects_one_skirt", "1"},
+        {"brim_per_object", "0"}, {"brim_width", scenario == 0 ? "3" : "0"},
+        {"first_layer_extrusion_width", "110%"}, {"step_gcode_plugin", "gcode.printing_plan_file_writer"}
+    });
+    PreparedBrimPrint prepared;
+    Print &print = prepared.print;
+    Test::init_print({Test::PluginE2E::stl_round_trip(make_cube(5., 5., 0.8))}, print, prepared.model, config);
+    prepared.model.objects().front().config.set_deserialize_strict("extruder", "2");
+    print.apply(prepared.model, config);
+    print.process();
+
+    const LayerRegionIsland *leading_source = nullptr;
+    if (scenario == 2) {
+        const Layer &source = print.object(0).layer(0);
+        PrintObject &auxiliary = print.mutable_auxiliary_object();
+        PluginStorage plugin_storage;
+        print.set_running_step(STEP_SKIRT_BRIM);
+        const ScopeGuard reset_step([&print]() { print.set_running_step(STEP_NONE); });
+        const slic3r_api::AuxiliaryLayerBuildResult built = slic3r_api::build_auxiliary_layer_regions_from_subject(
+            reinterpret_cast<storage_handle *>(&plugin_storage),
+            slic3r_api::Print(reinterpret_cast<const print_handle *>(&print)),
+            slic3r_api::Object(reinterpret_cast<const object_handle *>(&auxiliary)),
+            slic3r_api::ExPolygonCollection(reinterpret_cast<const expolygon_collection_handle *>(&source.lslices())),
+            source.scaled_height(), source.scaled_print_z(), scale_to_layer_coord(source.slice_z));
+        REQUIRE(built.created);
+        LayerSliceIsland &island = auxiliary.auxiliary_layers().front().island(0);
+        LayerRegionIsland &region = island.add_region_island(island.regions(), EXTRUDER_ID_UNKNOWN);
+        region.mutable_extrusion(LayerRegionIsland::PERIMETERS) =
+            source.island(0).regions_island(0).extrusion(LayerRegionIsland::PERIMETERS);
+        REQUIRE(region.has_extrusions());
+        leading_source = &region;
+    } else {
+        REQUIRE(print.auxiliary_object() != nullptr);
+        for (const Layer &layer : print.auxiliary_object()->auxiliary_layers()) {
+            if (scenario == 0 ? !layer_is_brim_adhesion(layer) : !layer_is_normal_skirt_adhesion(layer))
+                continue;
+            for (const LayerSliceIsland &island : layer.islands())
+                for (const LayerRegionIsland &region : island.regions_islands()) {
+                    REQUIRE(region.has_extrusions());
+                    leading_source = &region;
+                    if (scenario == 0)
+                        CHECK(region.extruder_id() == EXTRUDER_ID_UNKNOWN);
+                }
+        }
+    }
+    REQUIRE(leading_source != nullptr);
+    if (scenario == 0)
+        check_extrusion_widths(leading_source->extrusion(LayerRegionIsland::PERIMETERS), 0.88);
+
+    const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+    const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+    Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+    REQUIRE(print.printing_plan() != nullptr);
+    const auto &groups = print.printing_plan()->groups;
+    REQUIRE(groups.size() >= 2);
+    size_t leading_visits = 0;
+    for (const Printing::PrintingGroup &group : groups)
+        for (const Printing::PrintingLayerGroup &layer : group.layers)
+            for (const Printing::PrintingToolGroup &tool : layer.tool_groups) {
+                CHECK(tool.extruder_id == 1);
+                if (&group == &groups.front())
+                    for (const Printing::PrintingExtrusion &extrusion : tool.extrusions) {
+                        CHECK(extrusion.region_island == leading_source);
+                        ++leading_visits;
+                    }
+            }
+    REQUIRE(leading_visits > 0);
+
+    std::set<int> selected_tools;
+    GCodeReader reader;
+    reader.parse_buffer(Test::GCode::read_text_file(output), [&](GCodeReader &, const GCodeReader::GCodeLine &line) {
+        if (line.cmd_is("T0")) selected_tools.insert(0);
+        if (line.cmd_is("T1")) selected_tools.insert(1);
+    });
+    CHECK(selected_tools == std::set<int>{1});
+}
+
+namespace {
+
+void check_extrusion_widths(const ExtrusionEntity &root, double expected_width)
+{
+    size_t paths = 0;
+    const auto inspect = [expected_width, &paths](const auto &self, const ExtrusionEntity &entity) -> void {
+        if (entity.polyline_or_null() != nullptr) {
+            const ExtrusionAttributes *attributes = entity.get_property<ExtrusionAttributes>();
+            REQUIRE(attributes != nullptr);
+            CHECK(attributes->width == Approx(expected_width));
+            ++paths;
+        }
+        for (const ExtrusionEntityUPtr &child : entity.children())
+            self(self, *child);
+    };
+    inspect(inspect, root);
+    REQUIRE(paths > 0);
+}
+
+} // namespace
+
+TEST_CASE("Brim uses the largest nozzle only when lowest-layer nozzle diameters differ",
+          "[plugins][skirt-brim][brim][plugin-e2e]")
+{
+    struct Scenario {
+        const char *name;
+        const char *nozzle_diameters;
+        bool local;
+        bool upper_volume;
+        bool by_object_export;
+        bool trim;
+        bool mixed_at_lowest_z;
+    };
+    const Scenario scenario = GENERATE(
+        Scenario{"equal nozzles", "0.4,0.4", false, false, false, false, false},
+        Scenario{"mixed plate brim", "0.4,0.8", false, false, false, false, true},
+        Scenario{"mixed plate brim with By object export", "0.4,0.8", false, false, true, false, true},
+        Scenario{"mixed object brim", "0.4,0.8", true, false, false, false, true},
+        Scenario{"larger nozzle only above first layer", "0.4,0.8", false, true, false, false, false},
+        Scenario{"trimmed mixed plate brim", "0.4,0.8", false, false, false, true, true},
+        Scenario{"trimmed mixed object brim", "0.4,0.8", true, false, false, true, true});
+    CAPTURE(scenario.name);
+    DynamicPrintConfig config = skirt_test_config(scenario.trim ? 1 : 0, 0, scenario.local);
+    config.set_deserialize_strict({
+        {"nozzle_diameter", scenario.nozzle_diameters},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"filament_diameter", "1.75,1.75"},
+        {"brim_width", "3"}, {"brim_per_object", scenario.local ? "1" : "0"},
+        {"first_layer_extrusion_width", "110%"},
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}, {"gcode_comments", "1"},
+        {"skirt_distance", "1"}, {"draft_shield", scenario.trim ? "enabled" : "disabled"},
+        {"brim_skirt_trim", scenario.trim ? "1" : "0"}
+    });
+    if (scenario.by_object_export)
+        config.set_deserialize_strict({{"print_plan_builder", "ordering.plan_builder.by_object"},
+                                       {"complete_objects_step", "0"}, {"complete_objects_sort", "object"}});
+    const GraphData clearance(0, 2, GraphData::LINEAR, {{0., 0.}, {10., 2.}});
+    config.set_key_value("extruder_clearance", new ConfigOptionGraphs({clearance, clearance}));
+    const TriangleMesh cube = Test::PluginE2E::stl_round_trip(make_cube(5., 5., 0.8));
+    PreparedBrimPrint prepared;
+    Print &print = prepared.print;
+    Test::init_print(std::vector<TriangleMesh>(scenario.local || scenario.upper_volume ? 1 : 2, cube),
+                     print, prepared.model, config);
+    for (size_t i = 0; i < prepared.model.objects().size(); ++i) {
+        ModelObject &object = prepared.model.objects()[i];
+        object.config.set_deserialize_strict("extruder", std::to_string(i + 1));
+        object.instances.front()->set_offset(Vec3d(50. + 20. * i, 50., 0.));
+    }
+    if (scenario.local || scenario.upper_volume) {
+        ModelVolume *volume = prepared.model.objects().front().add_volume(cube);
+        volume->set_offset(scenario.upper_volume ? Vec3d(0., 0., 0.8) : Vec3d(5., 0., 0.));
+        volume->config.set_deserialize_strict("extruder", "2");
+    }
+    print.apply(prepared.model, config);
+    print.process();
+
+    const PrintObject *owner = scenario.local ? &print.object(0) : print.auxiliary_object();
+    REQUIRE(owner != nullptr);
+    std::set<const LayerRegionIsland *> sources;
+    const double expected_width = scenario.mixed_at_lowest_z ? 0.88 : 0.44;
+    const extruder_index_t expected_tool = scenario.mixed_at_lowest_z ? 1 : EXTRUDER_ID_UNKNOWN;
+    for (const Layer &layer : owner->auxiliary_layers())
+        if (layer_is_brim_adhesion(layer))
+            for (const LayerSliceIsland &island : layer.islands())
+                for (const LayerRegionIsland &region : island.regions_islands()) {
+                    CHECK(region.extruder_id() == expected_tool);
+                    sources.insert(&region);
+                    check_extrusion_widths(region.extrusion(LayerRegionIsland::PERIMETERS), expected_width);
+                }
+    REQUIRE_FALSE(sources.empty());
+    if (scenario.trim) {
+        double trimmed_length = 0;
+        for (const LayerRegionIsland *region : sources)
+            trimmed_length += extrusion_tree_length_mm(region->extrusion(LayerRegionIsland::PERIMETERS));
+        DynamicPrintConfig untrimmed_config = config;
+        untrimmed_config.set_deserialize_strict("brim_skirt_trim", "0");
+        Print untrimmed;
+        untrimmed.apply(prepared.model, untrimmed_config);
+        untrimmed.process();
+        const PrintObject *untrimmed_owner = scenario.local ? &untrimmed.object(0) : untrimmed.auxiliary_object();
+        REQUIRE(untrimmed_owner != nullptr);
+        double untrimmed_length = 0;
+        for (const Layer &layer : untrimmed_owner->auxiliary_layers())
+            if (layer_is_brim_adhesion(layer))
+                for (const LayerSliceIsland &island : layer.islands())
+                    for (const LayerRegionIsland &region : island.regions_islands()) {
+                        CHECK(region.extruder_id() == 1);
+                        untrimmed_length += extrusion_tree_length_mm(region.extrusion(LayerRegionIsland::PERIMETERS));
+                    }
+        CHECK(trimmed_length < untrimmed_length);
+    }
+
+    const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+    const ScopeGuard remove_output([&output]() { Test::GCode::remove_output_pair(output); });
+    Steps::StepPipeline::run_gcode(Orchestrator::instance(), print, output.string());
+    REQUIRE(print.printing_plan() != nullptr);
+    size_t planned_brims = 0;
+    for (const Printing::PrintingGroup &group : print.printing_plan()->groups)
+        for (const Printing::PrintingLayerGroup &layer : group.layers)
+            for (const Printing::PrintingToolGroup &tool : layer.tool_groups)
+                for (const Printing::PrintingExtrusion &extrusion : tool.extrusions)
+                    if (sources.count(extrusion.region_island) != 0) {
+                        if (scenario.mixed_at_lowest_z)
+                            CHECK(tool.extruder_id == 1);
+                        ++planned_brims;
+                    }
+    REQUIRE(planned_brims > 0);
+    if (scenario.mixed_at_lowest_z && !scenario.trim) {
+        int current_tool = -1;
+        bool in_brim = false;
+        size_t moves = 0;
+        GCodeReader reader;
+        reader.apply_config(config);
+        reader.parse_buffer(Test::GCode::read_text_file(output), [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+            if (line.cmd_is("T0")) current_tool = 0;
+            if (line.cmd_is("T1")) current_tool = 1;
+            if (line.raw().compare(0, 6, ";TYPE:") == 0)
+                in_brim = line.raw().compare(0, 11, ";TYPE:Skirt") == 0;
+            if (in_brim && line.cmd_is("G1") && line.dist_XY(state) > 0. && line.dist_E(state) > 0.) {
+                CHECK(current_tool == 1);
+                ++moves;
+            }
+        });
+        REQUIRE(moves > 0);
+    }
+}
+
+TEST_CASE("Global brim shares the plate nozzle selection across settings groups and patches",
+          "[plugins][brim][skirt-brim]")
+{
+    DynamicPrintConfig config = skirt_test_config(1, 0, false);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"first_layer_extrusion_width", "110%"}, {"brim_width", "3"},
+        {"draft_shield", "enabled"}, {"skirt_distance", "1"}, {"brim_skirt_trim", "0"}});
+    const TriangleMesh cube = Test::PluginE2E::stl_round_trip(make_cube(5., 5., 0.8));
+    PreparedBrimPrint prepared;
+    Test::init_print({cube, cube}, prepared.print, prepared.model, config);
+    for (size_t i = 0; i < 2; ++i) {
+        ModelObject &object = prepared.model.objects()[i];
+        object.config.set_deserialize_strict("extruder", std::to_string(i + 1));
+        object.instances.front()->set_offset(Vec3d(50. + 30. * i, 50., 0.));
+    }
+    ModelObject &first = prepared.model.objects()[0];
+    first.config.set_deserialize_strict("brim_width", "4");
+    TriangleMesh patch = make_cube(5., 5., 0.2);
+    patch.translate(8., 0., 0.);
+    first.add_volume(patch)->set_type(ModelVolumeType::BRIM_PATCH);
+    prepared.print.apply(prepared.model, config);
+    prepared.print.process();
+    const std::vector<const Layer *> patches = object_brim_auxiliary_layers(prepared.print.object(0));
+    REQUIRE(patches.size() == 1);
+    const LayerInstanceProperty *instance = patches.front()->get_property<LayerInstanceProperty>();
+    REQUIRE(instance != nullptr);
+    CHECK(instance->object_instance_idx == 0);
+    REQUIRE(patches.front()->islands().front().regions_islands().size() == 1);
+    CHECK(patches.front()->islands().front().regions_islands().front().extruder_id() == 1);
+
+    std::vector<bool> untrimmed_order;
+    for (bool trim : {false, true}) {
+        CAPTURE(trim);
+        Print trimmed;
+        const Print *current = &prepared.print;
+        if (trim) {
+            config.set_deserialize_strict("brim_skirt_trim", "1");
+            trimmed.apply(prepared.model, config);
+            trimmed.process();
+            current = &trimmed;
+        }
+        REQUIRE(current->auxiliary_object() != nullptr);
+        const std::vector<const Layer *> layers = object_brim_auxiliary_layers(*current->auxiliary_object());
+        REQUIRE(layers.size() == 2);
+        REQUIRE(layers[0]->scaled_print_z() == layers[1]->scaled_print_z());
+        std::vector<bool> order;
+        for (const Layer *layer : layers) {
+            const Polylines paths = brim_layer_paths(*layer);
+            REQUIRE_FALSE(paths.empty());
+            REQUIRE_FALSE(paths.front().points.empty());
+            order.push_back(paths.front().points.front().x() < scale_i(65.));
+            REQUIRE(layer->islands().front().regions_islands().size() == 1);
+            CHECK(layer->islands().front().regions_islands().front().extruder_id() == 1);
+        }
+        REQUIRE(order[0] != order[1]);
+        if (trim)
+            CHECK(order == untrimmed_order);
+        else
+            untrimmed_order = order;
+    }
+}
+
+TEST_CASE("Brim nozzle scope follows the lowest Z of its plate or object",
+          "[plugins][brim][skirt-brim]")
+{
+    const bool local = GENERATE(false, true);
+    DynamicPrintConfig config = skirt_test_config(0, 0, local);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"first_layer_extrusion_width", "110%"}, {"brim_width", "3"},
+        {"brim_per_object", local ? "1" : "0"}});
+    const TriangleMesh cube = Test::PluginE2E::stl_round_trip(make_cube(5., 5., 0.8));
+    PreparedBrimPrint prepared;
+    Test::init_print({cube, cube}, prepared.print, prepared.model, config);
+    prepared.model.objects()[0].config.set_deserialize_strict("extruder", "2");
+    prepared.model.objects()[0].config.set_deserialize_strict("first_layer_height", "0.3");
+    prepared.model.objects()[0].instances.front()->set_offset(Vec3d(50., 50., 0.));
+    prepared.model.objects()[1].instances.front()->set_offset(Vec3d(80., 50., 0.));
+    prepared.print.apply(prepared.model, config);
+    prepared.print.process();
+    REQUIRE(prepared.print.object(0).layer(0).scaled_print_z() == scale_to_layer_coord(0.3));
+    REQUIRE(prepared.print.object(1).layer(0).scaled_print_z() == scale_to_layer_coord(0.2));
+    for (size_t i = 0; i < (local ? 2 : 1); ++i) {
+        const bool wide = local && i == 0;
+        const PrintObject *owner = local ? &prepared.print.object(i) : prepared.print.auxiliary_object();
+        REQUIRE(owner != nullptr);
+        const std::vector<const Layer *> layers = object_brim_auxiliary_layers(*owner);
+        REQUIRE_FALSE(layers.empty());
+        size_t roots = 0;
+        for (const Layer *layer : layers) {
+            CHECK(layer->scaled_print_z() == scale_to_layer_coord(wide ? 0.3 : 0.2));
+            for (const LayerSliceIsland &island : layer->islands())
+                for (const LayerRegionIsland &region : island.regions_islands()) {
+                    CHECK(region.extruder_id() == EXTRUDER_ID_UNKNOWN);
+                    check_extrusion_widths(region.extrusion(LayerRegionIsland::PERIMETERS), wide ? 0.88 : 0.44);
+                    ++roots;
+                }
+        }
+        REQUIRE(roots > 0);
+    }
+}
+
+TEST_CASE("Brim includes a larger support nozzle at the first object Z",
+          "[plugins][brim][skirt-brim]")
+{
+    DynamicPrintConfig config = skirt_test_config(0, 0, false);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"first_layer_extrusion_width", "110%"}, {"brim_width", "3"},
+        {"support_material", "1"}, {"support_material_auto", "1"},
+        {"support_material_extruder", "2"}, {"support_material_interface_extruder", "2"},
+        {"dont_support_bridges", "0"}});
+    TriangleMesh mesh = make_cube(10., 10., 1.);
+    TriangleMesh pillar = make_cube(2., 10., 1.);
+    pillar.translate(4., 0., 1.);
+    mesh.merge(pillar);
+    TriangleMesh roof = make_cube(14., 10., 1.);
+    roof.translate(0., 0., 2.);
+    mesh.merge(roof);
+    PreparedBrimPrint prepared;
+    Test::init_print({Test::PluginE2E::stl_round_trip(mesh)}, prepared.print, prepared.model, config);
+    prepared.print.process();
+    const PrintObject &object = prepared.print.object(0);
+    const coord_t first_z = object.layer(0).scaled_print_z();
+    bool has_support_tool = false;
+    for (const Layer &layer : object.auxiliary_layers())
+        if (layer.scaled_print_z() == first_z && layer.get_property<LayerSupportProperty>() != nullptr)
+            for (const LayerSliceIsland &island : layer.islands())
+                for (const LayerRegionIsland &region : island.regions_islands())
+                    has_support_tool |= region.has_extrusions() && region.extruder_id() == 1;
+    REQUIRE(has_support_tool);
+    REQUIRE(prepared.print.auxiliary_object() != nullptr);
+    const std::vector<const Layer *> layers = object_brim_auxiliary_layers(*prepared.print.auxiliary_object());
+    REQUIRE_FALSE(layers.empty());
+    size_t roots = 0;
+    for (const Layer *layer : layers)
+        for (const LayerSliceIsland &island : layer->islands())
+            for (const LayerRegionIsland &region : island.regions_islands()) {
+                CHECK(region.extruder_id() == 1);
+                check_extrusion_widths(region.extrusion(LayerRegionIsland::PERIMETERS), 0.88);
+                ++roots;
+            }
+    REQUIRE(roots > 0);
+}
+
+// Generate one local brim around two disconnected mesh components and inspect both printable islands.
+TEST_CASE("A local brim publishes both components of one model", "[plugins][brim][skirt-brim]")
+{
+    DynamicPrintConfig config = brim_test_config(true, true);
+    TriangleMesh mesh = make_cube(5., 5., 0.6);
+    TriangleMesh other = mesh;
+    other.translate(30., 0., 0.);
+    mesh.merge(other);
+    PreparedBrimPrint prepared;
+    run_mesh_until_skirt_brim(prepared, mesh, config);
+    const std::vector<const Layer *> layers = object_brim_auxiliary_layers(prepared.print.object(0));
+    REQUIRE(layers.size() == 1);
+    REQUIRE(layers.front()->islands().size() == 2);
+    check_brim_slice_coverage(*layers.front());
+    for (const LayerSliceIsland &island : layers.front()->islands())
+        CHECK(island.regions_islands().size() == 1);
+}
+
+// Clip lines against a two-loop skirt. A short piece stays printable both when its slice
+// disappears beside other slices and when it is the only survivor.
+TEST_CASE("A multiloop skirt keeps brim fragments after trimming", "[plugins][brim][skirt-brim]")
+{
+    const int scenario = GENERATE(0, 1, 2);
+    CAPTURE(scenario);
+    const bool short_end = scenario != 0;
+    const bool only_short = scenario == 2;
+    DynamicPrintConfig config = skirt_test_config(2, 0, false);
+    config.set_deserialize_strict({{"brim_width", "5"}, {"draft_shield", "enabled"},
+        {"skirt_distance", "1"}, {"brim_skirt_trim", "1"}, {"resolution", "0.0125"}});
+    PreparedBrimPrint prepared;
+    run_until_skirt_brim(prepared, config, false);
+    PrintObject &owner = prepared.print.mutable_auxiliary_object();
+    Layer *brim = nullptr;
+    Polylines skirt;
+    double half_spacing = 0.;
+    for (Layer &layer : owner.auxiliary_layers()) {
+        if (layer_is_brim_adhesion(layer))
+            brim = &layer;
+        if (layer_is_normal_skirt_adhesion(layer)) {
+            skirt = brim_layer_paths(layer);
+            const ExtrusionEntity *path = &layer.island(0).regions_island(0).extrusion(LayerRegionIsland::PERIMETERS);
+            while (!path->has_polyline())
+                path = &path->child(0);
+            const ExtrusionAttributes *flow = path->get_property<ExtrusionAttributes>();
+            REQUIRE(flow != nullptr);
+            half_spacing = 0.5 * (flow->width - flow->height * (1. - 0.25 * PI));
+        }
+    }
+    REQUIRE(brim != nullptr);
+    REQUIRE(brim->islands().size() == 1);
+    REQUIRE(skirt.size() == 2);
+    const BoundingBox outer(skirt.front().points);
+    const BoundingBox inner(skirt.back().points);
+    REQUIRE(outer.min.x() < inner.min.x());
+    REQUIRE(outer.max.x() > inner.max.x());
+    const coord_t y = inner.center().y();
+    const coord_t left = only_short ? outer.max.x() : outer.min.x() - scale_i(2.);
+    const coord_t right = outer.max.x() + scale_i(short_end ? half_spacing + 0.005 : 2.);
+    ExtrusionEntityCollection &source = brim->island(0).regions_island(0).mutable_extrusion(LayerRegionIsland::PERIMETERS);
+    source.clear();
+    ExtrusionEntity path(false, ArcPolyline(Points{{left, y}, {right, y}}));
+    path.set_can_rotate(false);
+    path.add_property(ExtrusionAttributes(ExtrusionRole::Skirt, ExtrusionFlow(0.06, 0.4f, 0.2f)));
+    source.append_child(std::move(path));
+
+    run_brim_trim(prepared.print);
+
+    const std::vector<const Layer *> layers = object_brim_auxiliary_layers(owner);
+    REQUIRE(layers.size() == 1);
+    const size_t islands = layers.front()->islands().size();
+    REQUIRE(islands == (only_short ? 1 : short_end ? 2 : 3));
+    if (islands != 2)
+        check_brim_slice_coverage(*layers.front());
+    std::vector<std::pair<coord_t, coord_t>> endpoints;
+    for (const LayerSliceIsland &island : layers.front()->islands()) {
+        REQUIRE(island.regions_islands().size() == 1);
+        const ExtrusionEntity &bucket = island.regions_islands().front().extrusion(LayerRegionIsland::PERIMETERS);
+        REQUIRE(bucket.child_count() == 1);
+        const ExtrusionEntity &wrapper = bucket.child(0);
+        CHECK_FALSE(wrapper.can_sort());
+        CHECK_FALSE(wrapper.can_reverse());
+        const BoundingBox &box = island.get_bounding_box();
+        const bool middle = box.min.x() > inner.min.x() && box.max.x() < inner.max.x();
+        REQUIRE(wrapper.child_count() == (islands == 2 && middle ? 2 : 1));
+        for (const ExtrusionEntityUPtr &piece : wrapper.children()) {
+            CHECK_FALSE(piece->can_reverse());
+            CHECK_FALSE(piece->can_rotate());
+            check_extrusion_widths(*piece, 0.4);
+            CHECK(piece->first_point().y() == y);
+            CHECK(piece->last_point().y() == y);
+            CHECK(piece->first_point().x() < piece->last_point().x());
+            const Polygons width = piece->polygons_covered_by_width();
+            REQUIRE_FALSE(width.empty());
+            if (only_short)
+                CHECK(diff(width, ExPolygons{island.get_slice()}).empty());
+            if (piece->last_point().x() == right) {
+                CHECK((islands == 2 ? middle : box.min.x() > outer.max.x()));
+                if (islands == 2)
+                    CHECK_FALSE(diff(width, ExPolygons{island.get_slice()}).empty());
+            }
+            endpoints.emplace_back(piece->first_point().x(), piece->last_point().x());
+        }
+    }
+    REQUIRE(endpoints.size() == (only_short ? 1 : 3));
+    std::sort(endpoints.begin(), endpoints.end());
+    if (!only_short) {
+        CHECK(endpoints[0].first == left);
+        CHECK(endpoints[0].second < outer.min.x());
+        CHECK(endpoints[1].first > inner.min.x());
+        CHECK(endpoints[1].second < inner.max.x());
+    }
+    CHECK(endpoints.back().first > outer.max.x());
+    CHECK(endpoints.back().second == right);
+    if (short_end)
+        CHECK(unscaled(endpoints.back().second - endpoints.back().first) == Approx(0.005).margin(0.0002));
+}
+
+// Overlapping paths keep two tool buckets on their shared island; the distant path keeps only its tool.
+TEST_CASE("Trim republishes overlapping brim tool footprints in one layer",
+          "[plugins][brim][skirt-brim]")
+{
+    DynamicPrintConfig config = skirt_test_config(1, 0, false);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"}, {"brim_width", "5"},
+        {"draft_shield", "enabled"}, {"skirt_distance", "1"}, {"brim_skirt_trim", "1"}});
+    PreparedBrimPrint prepared;
+    run_until_skirt_brim(prepared, config, false);
+    PrintObject &owner = prepared.print.mutable_auxiliary_object();
+    Layer *source = nullptr;
+    for (Layer &layer : owner.auxiliary_layers())
+        if (layer_is_brim_adhesion(layer))
+            source = &layer;
+    REQUIRE(source != nullptr);
+    REQUIRE(source->islands().size() == 1);
+    LayerSliceIsland &island = source->island(0);
+    REQUIRE(island.regions_islands().size() == 1);
+    const ExtrusionEntity original = island.regions_island(0).extrusion(LayerRegionIsland::PERIMETERS);
+    REQUIRE_FALSE(original.empty());
+    island.mutable_regions_islands().clear();
+    for (extruder_index_t tool : {0, 1}) {
+        ExtrusionEntity &part = island.add_region_island(island.regions(), tool)
+            .mutable_extrusion(LayerRegionIsland::PERIMETERS);
+        part = original;
+        if (tool == 1) {
+            part.translate(Point::new_scale(0.05, 0.));
+            ExtrusionEntity distant(false, ArcPolyline(Points{Point::new_scale(5., 5.), Point::new_scale(8., 5.)}));
+            distant.add_property(ExtrusionAttributes(ExtrusionRole::Skirt, ExtrusionFlow(0.06, 0.4f, 0.2f)));
+            part.append_child(std::move(distant));
+        }
+    }
+    run_brim_trim(prepared.print);
+
+    const std::vector<const Layer *> layers = object_brim_auxiliary_layers(owner);
+    REQUIRE(layers.size() == 1);
+    REQUIRE(layers.front()->islands().size() == 2);
+    check_brim_slice_coverage(*layers.front());
+    for (const LayerSliceIsland &result : layers.front()->islands()) {
+        std::vector<extruder_index_t> tools;
+        for (const LayerRegionIsland &region : result.regions_islands()) {
+            REQUIRE(region.has_extrusions());
+            tools.push_back(region.extruder_id());
+        }
+        if (result.get_bounding_box().max.x() < scale_i(15.))
+            CHECK(tools == std::vector<extruder_index_t>{1});
+        else
+            CHECK(tools == std::vector<extruder_index_t>{0, 1});
+    }
+}
+
+// Give real brim paths concrete tools before running trim, without relying on generator tool selection.
+TEST_CASE("Object brim trim keeps equal-Z copy order, tools and path permissions",
+          "[plugins][brim][skirt-brim]")
+{
+    const bool shared = GENERATE(false, true);
+    DynamicPrintConfig config = skirt_test_config(1, 0, false);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"}, {"brim_width", "5"}, {"brim_per_object", "1"},
+        {"draft_shield", "enabled"}, {"skirt_distance", "1"}, {"brim_skirt_trim", "1"}});
+    PreparedBrimPrint prepared;
+    Test::init_print({make_cube(5., 5., 0.8)}, prepared.print, prepared.model, config);
+    ModelObject &model = prepared.model.objects().front();
+    model.instances.front()->set_offset(Vec3d(50., 50., 0.));
+    model.add_instance(*model.instances.front())->set_offset(Vec3d(80., 50., 0.));
+    prepared.print.apply(prepared.model, config);
+    run_prepared_print_until_skirt_brim(prepared, false);
+
+    PrintObject &object = prepared.print.object(0);
+    const std::vector<const Layer *> sources = object_brim_auxiliary_layers(object);
+    REQUIRE(sources.size() == 2);
+    const coord_t z = sources.front()->scaled_print_z();
+    std::vector<uint32_t> expected_owners;
+    std::vector<extruder_index_t> expected_tools;
+    std::map<uint32_t, double> source_lengths;
+    for (Layer &layer : object.auxiliary_layers()) {
+        if (!layer_is_brim_adhesion(layer))
+            continue;
+        CHECK(layer.scaled_print_z() == z);
+        const LayerInstanceProperty *owner = layer.get_property<LayerInstanceProperty>();
+        REQUIRE(owner != nullptr);
+        REQUIRE(owner->object_instance_idx < 2);
+        const extruder_index_t tool = extruder_index_t(owner->object_instance_idx);
+        REQUIRE(layer.islands().size() == 1);
+        LayerSliceIsland &island = layer.island(0);
+        REQUIRE(island.regions_islands().size() == 1);
+        const ExtrusionEntity root = island.regions_island(0).extrusion(LayerRegionIsland::PERIMETERS);
+        REQUIRE_FALSE(root.empty());
+        island.mutable_regions_islands().clear();
+        ExtrusionEntity &part = island.add_region_island(island.regions(), tool)
+            .mutable_extrusion(LayerRegionIsland::PERIMETERS);
+        part = root;
+        expected_owners.push_back(owner->object_instance_idx);
+        expected_tools.push_back(tool);
+        source_lengths.emplace(owner->object_instance_idx, extrusion_tree_length_mm(root));
+    }
+    REQUIRE(source_lengths.size() == 2);
+    if (shared) {
+        // An unmarked source projects onto both copies in ascending instance order.
+        remove_auxiliary_layers(object, [source = sources.back()](const Layer &layer) { return &layer == source; });
+        REQUIRE(const_cast<Layer *>(sources.front())->remove_property<LayerInstanceProperty>());
+        const double shared_length = source_lengths.at(expected_owners.front());
+        source_lengths = {{0, shared_length}, {1, shared_length}};
+        expected_owners = {0, 1};
+        expected_tools = {expected_tools.front(), expected_tools.front()};
+    }
+    run_brim_trim(prepared.print);
+
+    const std::vector<const Layer *> trimmed_layers = object_brim_auxiliary_layers(object);
+    REQUIRE(trimmed_layers.size() == expected_owners.size());
+    for (size_t index = 0; index < trimmed_layers.size(); ++index) {
+        const Layer &layer = *trimmed_layers[index];
+        CHECK(layer.scaled_print_z() == z);
+        const LayerInstanceProperty *owner = layer.get_property<LayerInstanceProperty>();
+        REQUIRE(owner != nullptr);
+        CHECK(owner->object_instance_idx == expected_owners[index]);
+        REQUIRE_FALSE(layer.islands().empty());
+        const LayerRegionIslandCRefs regions = layer.island(0).regions_islands();
+        REQUIRE(regions.size() == 1);
+        CHECK(regions.front().extruder_id() == expected_tools[index]);
+        const ExtrusionEntity &published = regions.front().extrusion(LayerRegionIsland::PERIMETERS);
+        REQUIRE(published.children().size() == 1);
+        const ExtrusionEntity &trimmed = published.child(0);
+        CHECK_FALSE(trimmed.can_sort());
+        CHECK_FALSE(trimmed.can_reverse());
+        const double length = extrusion_tree_length_mm(trimmed);
+        CHECK(length > 0.);
+        CHECK(length < source_lengths.at(expected_owners[index]));
+    }
+}
+
+TEST_CASE("By-layer brim trim preserves concrete tools and copy order",
+          "[plugins][brim][skirt-brim]")
+{
+    const bool common_source = GENERATE(false, true);
+    DynamicPrintConfig config = skirt_test_config(1, 0, false);
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.8"},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
+        {"first_layer_extrusion_width", "110%"}, {"brim_width", "5"}, {"brim_per_object", "1"},
+        {"draft_shield", "enabled"}, {"skirt_distance", "1"}, {"brim_skirt_trim", "1"}});
+    const TriangleMesh cube = make_cube(5., 5., 0.8);
+    PreparedBrimPrint prepared;
+    Test::init_print({cube}, prepared.print, prepared.model, config);
+    ModelObject &object = prepared.model.objects().front();
+    object.instances.front()->set_offset(Vec3d(50., 50., 0.));
+    object.add_instance(*object.instances.front())->set_offset(Vec3d(80., 50., 0.));
+    ModelVolume *volume = object.add_volume(cube);
+    volume->set_offset(Vec3d(5., 0., 0.));
+    volume->config.set_deserialize_strict("extruder", "2");
+    prepared.print.apply(prepared.model, config);
+    // Generate both tools' first-layer paths, then run trim independently on that output.
+    Orchestrator &orchestrator = Orchestrator::instance();
+    {
+        REQUIRE(orchestrator.is_plugin_active(DEFAULT_BRIM_SKIRT_TRIM));
+        REQUIRE(orchestrator.set_plugin_active(DEFAULT_BRIM_SKIRT_TRIM, false));
+        const ScopeGuard restore_trim([&orchestrator]() { orchestrator.set_plugin_active(DEFAULT_BRIM_SKIRT_TRIM, true); });
+        prepared.print.process();
+    }
+    PrintObject &owner = prepared.print.object(0);
+    std::vector<const Layer *> layers = object_brim_auxiliary_layers(owner);
+    REQUIRE(layers.size() == 2);
+    std::vector<uint32_t> expected;
+    for (const Layer *layer : layers) {
+        const LayerInstanceProperty *instance = layer->get_property<LayerInstanceProperty>();
+        REQUIRE(instance != nullptr);
+        expected.push_back(instance->object_instance_idx);
+        REQUIRE(layer->island(0).regions_islands().front().extruder_id() == 1);
+    }
+    if (common_source) {
+        // Turn one real pattern into a common pattern to exercise its two projections.
+        remove_auxiliary_layers(owner, [source = layers.back()](const Layer &layer) { return &layer == source; });
+        REQUIRE(object_brim_auxiliary_layers(owner).size() == 1);
+        REQUIRE(const_cast<Layer *>(layers.front())->remove_property<LayerInstanceProperty>());
+        expected = {0, 1};
+    }
+    // The full slice has finished; the isolated trim has no planned progress unit.
+    prepared.print.pipeline_progress().reset();
+    run_brim_trim(prepared.print);
+
+    layers = object_brim_auxiliary_layers(owner);
+    REQUIRE(layers.size() == 2);
+    for (size_t index = 0; index < layers.size(); ++index) {
+        const LayerInstanceProperty *instance = layers[index]->get_property<LayerInstanceProperty>();
+        REQUIRE(instance != nullptr);
+        CHECK(instance->object_instance_idx == expected[index]);
+        REQUIRE(layers[index]->island(0).regions_islands().size() == 1);
+        CHECK(layers[index]->island(0).regions_islands().front().extruder_id() == 1);
+    }
+}
+
+namespace {
+
+void run_brim_trim(Print &print)
+{
+    Orchestrator &orchestrator = Orchestrator::instance();
+    Plugin *plugin = orchestrator.get_plugin(DEFAULT_BRIM_SKIRT_TRIM);
+    REQUIRE(plugin != nullptr);
+    run_ctx_skirt_brim payload{reinterpret_cast<print_handle *>(&print)};
+    print.set_running_step(STEP_SKIRT_BRIM);
+    const ScopeGuard reset_step([&print]() { print.set_running_step(STEP_NONE); });
+    Test::Plugins::run_pipeline_plugin(orchestrator, print, STEP_SKIRT_BRIM, *plugin, &payload);
+}
+
+} // namespace
+
+// Drive failures through the real skirt step. Extra loops alone do not require a filament minimum.
+TEST_CASE("Positive skirt minimum rejects invalid settings only for normal loops", "[plugins][skirt-brim]")
+{
+    struct MinimumScenario { const char *key; const char *value; const char *error; int skirts; };
+    const MinimumScenario scenario = GENERATE(
+        MinimumScenario{"filament_diameter", "0", "filament diameter", 1},
+        MinimumScenario{"filament_diameter", "-1.75", "filament diameter", 1},
+        MinimumScenario{"extrusion_multiplier", "0", "extrusion multiplier", 1},
+        MinimumScenario{"skirt_extrusion_width", "0.01", "non-positive width or spacing", 1},
+        MinimumScenario{"skirt_distance", "-20", "No valid skirt contour remains", 1},
+        MinimumScenario{"extrusion_multiplier", "0", nullptr, 0});
+    CAPTURE(scenario.key, scenario.value, scenario.skirts);
+    DynamicPrintConfig config = skirt_test_config(scenario.skirts, 2, false);
+    const bool invalid_width = std::string_view(scenario.key) == "skirt_extrusion_width";
+    config.set_deserialize_strict("min_skirt_length", "20");
+    if (!invalid_width)
+        config.set_deserialize_strict(scenario.key, scenario.value);
+    PreparedBrimPrint prepared;
+    Test::init_print({make_cube(5., 5., 1.)}, prepared.print, prepared.model, config);
+    Orchestrator &host = Orchestrator::instance();
+    const ScopedActivePlugins active({STANDARD_LAYER_HEIGHT_GENERATOR, SLICE_VOLUME, DEFAULT_SKIRT_GENERATOR,
+        "ordering.plan_builder.by_layer"});
+    Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, prepared.print);
+    Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, prepared.print);
+    // Set the invalid width after the setup steps, right before the skirt step reads it.
+    if (invalid_width)
+        const_cast<PrintConfig &>(prepared.print.config()).skirt_extrusion_width.value = std::stod(scenario.value);
+    (void)host.consume_plugin_messages();
+    if (scenario.error == nullptr) {
+        REQUIRE_NOTHROW(Test::Plugins::run_print_step(Steps::StepSkirtBrim::run_step, host, prepared.print));
+        const std::optional<ExtrusionEntityCollection> &first = prepared.print.skirt_first_layer();
+        REQUIRE(first.has_value());
+        CHECK(first->as_polylines().size() == 2);
+    } else {
+        REQUIRE_THROWS_WITH(Test::Plugins::run_print_step(Steps::StepSkirtBrim::run_step, host, prepared.print),
+                            Catch::Contains("STEP_SKIRT_BRIM stopped after plugin 'skirt_brim.skirt.default'"));
+        const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+        CHECK(std::any_of(messages.begin(), messages.end(), [&scenario](const Orchestrator::PluginMessage &message) {
+            return message.level == Orchestrator::PluginMessageLevel::Error &&
+                message.plugin_id == DEFAULT_SKIRT_GENERATOR && message.message.find(scenario.error) != std::string::npos;
+        }));
+        CHECK_FALSE(prepared.print.skirt_first_layer().has_value());
+    }
+    CHECK(prepared.print.skirt().empty());
 }
 
 TEST_CASE("Default brim/skirt trim setting controls draft-shield brim trimming", "[plugins][skirt-brim]")
 {
+    const char *skirt_height = GENERATE("1", "3");
     DynamicPrintConfig config = skirt_test_config(1, 0, false);
     config.set_deserialize_strict({
+        { "skirt_height", skirt_height },
+        { "first_layer_height", "0.2" },
+        { "layer_height", "0.3" },
         { "brim_width", "5" },
         { "draft_shield", "limited" },
         { "skirt_distance", "1" },

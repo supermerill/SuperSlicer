@@ -13,6 +13,9 @@
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
+#include "libslic3r/Api/internal/LayerAccess.hpp"
+#include "libslic3r/Api/internal/LayerIslandAccess.hpp"
+#include "libslic3r/Api/internal/LayerRegionAccess.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginCall.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -70,7 +73,8 @@ The layer-entry scene prints two layers of the same ring: the second layer's ent
 starts where the first ended, across the hole from its target. A straight entry
 keeps the direct travel; a routed entry starts in piece, on the island ring, when the
 first layer ended on the ring or 1 mm outside it, and from outside when it ended more
-than four nozzle diameters away.
+than four nozzle diameters away. A last skirt path on the first layer must not
+replace the last model copy used to look up that ring.
 The controlled three-island scene toggles contributor activation with either
 advanced or straight travel selected. Advanced travel may detour its inter-island
 gap because of attractors or forbidden tops; layer entry stays straight in every case.
@@ -786,7 +790,7 @@ TEST_CASE("Travel and retraction complete progress on both layers",
 
 // Two layers of a ring; the entry of the second crosses the hole unless it is routed.
 TEST_CASE("Advanced travel routes a layer entry in piece or from outside",
-          "[plugins][layer-extrusion-edit][travel][avoid-crossing-perimeters]")
+          "[plugins][layer-extrusion-edit][travel][avoid-crossing-perimeters][plate-travel]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     const bool routed = GENERATE(false, true);
@@ -826,10 +830,17 @@ TEST_CASE("Advanced travel routes a layer entry in piece or from outside",
     const Point target = box.min + Point(scale_i(25.), scale_i(15.)) + shift;
 
     PrintingPlan &plan = print.mutable_printing_plan();
-    plan.groups.clear();
+    plan = PrintingPlan();
+    PrintObject &plate = print.mutable_auxiliary_object();
+    const uint32_t plate_id = plan.find_or_add_object_instance(plate, 0);
+    REQUIRE(plate_id == 0);
     const PrintingObjectInstanceId catalog_id = plan.find_or_add_object_instance(print.object(0), 0);
     plan.groups.emplace_back();
-    plan.groups.back().printing_catalog_ids.push_back(catalog_id);
+    plan.groups.back().printing_catalog_ids = {plate_id, catalog_id};
+    Layer &plate_layer = plate.add_auxiliary_layer(plate.auxiliary_layers().size(), scale_i(0.2),
+        print.object(0).layer(1).scaled_print_z());
+    ApiInternal::LayerAccess::add_region(plate_layer, print.object(0).layer(1).region(0).region());
+    const LayerRegionIsland skirt_region({&plate_layer.region(0)}, 0);
     for (const uint32_t object_layer : {1u, 2u}) {
         const slic3r_api::LayerRegionIsland region_view = object_view.layer(object_layer).island(0).region_island(0);
         REQUIRE(region_view.valid());
@@ -840,9 +851,12 @@ TEST_CASE("Advanced travel routes a layer entry in piece or from outside",
         plan_layer.tool_groups.emplace_back();
         PrintingToolGroup &tool = plan_layer.tool_groups.back();
         tool.extruder_id = 0;
-        if (object_layer == 1)
-            append_extrusion(tool, make_path(Point(source.x() - scale_i(1.), source.y()), source), region_island, catalog_id);
-        else
+        if (object_layer == 1) {
+            const Point joint = source - Point(scale_i(1.), 0);
+            append_extrusion(tool, make_path(joint - Point(scale_i(1.), 0), joint), region_island, catalog_id);
+            append_extrusion(tool, make_path(joint, source, 0, 0, ExtrusionRole::Skirt), &skirt_region, plate_id);
+            tool.extrusions.back().sregion_island_role = ExtrusionRole::Skirt;
+        } else
             append_extrusion(tool, make_path(target, Point(target.x() + scale_i(1.), target.y())), region_island, catalog_id);
     }
 
@@ -1698,9 +1712,9 @@ TEST_CASE("Prepared travel chronology records snapped sources and layer entry pr
     }
 }
 
-// Check activation and summary flags on controlled gaps with real sliced regional provenance.
+// Check model and skirt endpoints for avoidance and zone contributions.
 TEST_CASE("Compatibility eligibility supplies dated travel activation",
-          "[plugins][layer-extrusion-edit][travel][travel-zones][avoid-crossing-perimeters]")
+          "[plugins][layer-extrusion-edit][travel][travel-zones][avoid-crossing-perimeters][plate-travel]")
 {
     using namespace slic3r_api::LayerExtrusionEdit;
     using namespace TravelConnection;
@@ -1723,22 +1737,49 @@ TEST_CASE("Compatibility eligibility supplies dated travel activation",
     REQUIRE(layer.island_count() > 0);
     const slic3r_api::LayerRegionIsland region = layer.island(0).get_or_create_full_region_island(0);
     REQUIRE(region.region_count() > 0);
+    Layer &model_layer = print.object(0).layer(layer_index);
+    ApiInternal::LayerIslandAccess::perimeter_slices_mutable(model_layer.islands().front()) =
+        {model_layer.islands().front().get_slice()};
     const Point center = get_extents(print.object(0).layer(layer_index).lslices()).center();
     const c_point shift = print_view.object(0).instance_shift(0);
     const Point start = center + Point(shift.x, shift.y);
     PrintingPlan &plan = print.mutable_printing_plan();
+    PrintObject &plate = print.mutable_auxiliary_object();
+    const uint32_t plate_id = plan.find_or_add_object_instance(plate, 0);
+    REQUIRE(plate_id == 0);
     const uint32_t catalog = plan.find_or_add_object_instance(print.object(0), 0);
     plan.groups.resize(1);
+    plan.groups[0].printing_catalog_ids = {plate_id, catalog};
     plan.groups[0].layers.resize(1);
     PrintingLayerGroup &group = plan.groups[0].layers[0];
     group.print_z = print.object(0).layer(layer_index).scaled_print_z();
+    Layer &plate_layer = plate.add_auxiliary_layer(0, layer.height(), group.print_z);
+    ApiInternal::LayerAccess::add_region(plate_layer, print.object(0).layer(layer_index).region(0).region());
+    // Give the auxiliary layer a band of printed width around the skirt, with an empty middle.
+    const Point skirt_center = start + Point(scale_i(16.), 0);
+    ExPolygon band(Polygon(Points{skirt_center + Point(-scale_i(2.), -scale_i(2.)),
+        skirt_center + Point(scale_i(2.), -scale_i(2.)), skirt_center + Point(scale_i(2.), scale_i(2.)),
+        skirt_center + Point(-scale_i(2.), scale_i(2.))}));
+    band.holes.emplace_back(Points{skirt_center + Point(-scale_i(1.), -scale_i(1.)),
+        skirt_center + Point(-scale_i(1.), scale_i(1.)), skirt_center + Point(scale_i(1.), scale_i(1.)),
+        skirt_center + Point(scale_i(1.), -scale_i(1.))});
+    ApiInternal::LayerRegionAccess::slices_mutable(plate_layer.region(0)) = {band};
+    ApiInternal::LayerAccess::recompute_slices_from_layer_regions(plate_layer);
+    plate_layer.add_regions_to_islands();
+    ApiInternal::LayerIslandAccess::perimeter_slices_mutable(plate_layer.islands().front()) = {band};
+    const slic3r_api::Layer skirt_layer(reinterpret_cast<const layer_handle *>(&plate_layer));
+    const slic3r_api::LayerRegionIsland skirt_region =
+        skirt_layer.island(0).get_or_create_full_region_island(0);
     group.tool_groups.resize(1);
     PrintingToolGroup &tool = group.tool_groups[0];
     tool.extruder_id = 0;
     const LayerRegionIsland *core_region = reinterpret_cast<const LayerRegionIsland *>(region.handle());
     append_extrusion(tool, make_path(start, start + Point(scale_i(1.), 0)), core_region, catalog);
     append_extrusion(tool, make_path(start + Point(scale_i(2.), 0), start + Point(scale_i(3.), 0)), core_region, catalog);
-    append_extrusion(tool, make_path(start + Point(scale_i(4.), 0), start + Point(scale_i(5.), 0)));
+    const Point skirt_start = skirt_center - Point(scale_i(1.5), 0);
+    append_extrusion(tool, make_path(skirt_start, skirt_start + Point(0, scale_i(1.)),
+        0, 0, ExtrusionRole::Skirt), reinterpret_cast<const LayerRegionIsland *>(skirt_region.handle()), plate_id);
+    tool.extrusions.back().sregion_island_role = ExtrusionRole::Skirt;
     run_layer_edit_plugins(print, {TRANSITION_SCOPE_PLUGIN, ENTRY_STATE_PLUGIN});
     ScopeTravelConnector connector(scope_property_key(), slic3r_api::printing_layer_entry_position_property_key(
         reinterpret_cast<orchestrator_handle *>(&orchestrator)), uint32_t(plan.groups[0].layers.size()));
@@ -1751,6 +1792,42 @@ TEST_CASE("Compatibility eligibility supplies dated travel activation",
     AvoidCrossing::CompatibilityPlanner planner(print_view, plan_view, {}, reinterpret_cast<storage_handle *>(&storage));
     const bool expected = enabled && !(exclude_first && layer_index == 0);
     CHECK(planner.avoidance_enabled(chronology.travels[0].source, chronology.travels[0].target) == expected);
+    const TravelEndpoint &skirt = chronology.travels[1].target;
+    REQUIRE(skirt.printing_catalog_id == plate_id);
+    REQUIRE(skirt.region_island.region_count() == 1);
+    CHECK(skirt.position.x == skirt_start.x());
+    CHECK(skirt.position.y == skirt_start.y());
+    CHECK_FALSE(planner.endpoint_has_object_instance(skirt));
+    storage_handle *scratch = reinterpret_cast<storage_handle *>(&storage);
+    AvoidCrossing::LayerInputCache cache;
+    // Both endpoints are inside the same skirt band, far enough from its boundaries for the inset.
+    TravelEndpoint skirt_end = skirt;
+    skirt_end.position.y += scale_i(0.5);
+    const std::vector<c_point> skirt_segment{{skirt.position.x, skirt.position.y},
+        {skirt_end.position.x, skirt_end.position.y}};
+    AvoidCrossing::PerimeterCrossing geometry;
+    geometry.prepare(scratch, *cache.get(print_view, skirt_layer, scratch, {}).target,
+        0, scale_i(0.2), {}, false);
+    slic3r_api::PluginCommon::work::Polyline local_segment;
+    for (const c_point point : skirt_segment)
+        local_segment.points.push_back({point.x, point.y});
+    REQUIRE_FALSE(geometry.can_cross_perimeter(local_segment, true));
+    CHECK(planner.crosses(skirt, skirt_end, 0, skirt_segment));
+    TravelEndpoint unregistered_skirt = skirt;
+    unregistered_skirt.printing_catalog_id = SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE;
+    skirt_end.printing_catalog_id = SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE;
+    CHECK(planner.crosses(unregistered_skirt, skirt_end, 0, skirt_segment));
+    const std::vector<PendingTravel> skirt_gap{chronology.travels[1]};
+    const AdvancedTravel::ZoneContributorInput zones_input{print_view, plan_view, scratch, {}, cache, skirt_gap};
+    const AdvancedTravel::DefaultAttractorContributor attractors;
+    std::vector<AdvancedTravel::TravelZone> zones;
+    attractors.contribute(zones_input, zones);
+    REQUIRE_FALSE(zones.empty());
+    for (const AdvancedTravel::TravelZone &zone : zones) {
+        CHECK(zone.scope.printing_catalog_id == catalog);
+        for (const slic3r_api::PluginCommon::polygon_work::ExPolygon &area : zone.area)
+            CHECK_FALSE(area.contains({skirt_center.x(), skirt_center.y()}, true));
+    }
     CHECK_FALSE(planner.avoidance_enabled(chronology.travels[1].source, chronology.travels[1].target));
     CHECK_FALSE(planner.avoidance_enabled(chronology.travels[1].target, chronology.travels[1].source));
     TravelEndpoint invalid_instance = chronology.travels[0].target;

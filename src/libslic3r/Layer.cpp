@@ -15,11 +15,22 @@
 // of a print layer (slices, islands, regions), and the ApiInternal access
 // writers (LayerAccess, LayerIslandAccess) that the data-tree API and the
 // steps use to modify them.
+// Overlap links borrow islands at neighboring Z levels. Island replacement and
+// auxiliary layer removal detach these links while the local and neighboring islands are alive.
+//
+//   Layer::build_up_down_graph()
+//     |-- expolygons_to_zpaths_shrunk(): prepare the two layers for intersection
+//     `-- connect_layer_slices(): store both directions of each overlap
+//   LayerAccess::set_islands()
+//     `-- Layer::detach_overlap_links(): remove references before replacing islands
+//   Layer::detach_overlap_links()
+//     `-- erase reciprocal entries from neighbors, then clear the local links
 #include "Layer.hpp"
 
 #include <boost/log/trivial.hpp>
 #include <clipper/clipper.hpp>
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -46,12 +57,6 @@ namespace Slic3r {
 
 ExPolygons &ApiInternal::LayerAccess::slices_mutable(Layer &layer) { return layer.m_lslices; }
 
-// Replaces the layer slices and rebuilds one island per slice (same order).
-// Precondition: the islands must not be locked (a debug assert checks it).
-// Transactional: every island is built (each one copies its slice) from the
-// still-intact `new_islands` before anything is published. If an allocation
-// fails, the layer is unchanged and `new_islands` is not moved from. The
-// source is moved only on success, by two non-throwing moves.
 void ApiInternal::LayerAccess::set_islands(Layer &layer, ExPolygons &&new_islands) {
     assert(!layer.m_islands_locked);
     LayerSliceIslandUPtrs islands;
@@ -59,7 +64,8 @@ void ApiInternal::LayerAccess::set_islands(Layer &layer, ExPolygons &&new_island
     for (const ExPolygon &slice : new_islands) {
         islands.push_back(std::make_unique<LayerSliceIsland>(slice));
     }
-    // Publish: vector move assignments do not throw; the old islands are destroyed here.
+    // Remove neighbor references before the old islands are destroyed.
+    layer.detach_overlap_links();
     layer.m_lslices = std::move(new_islands);
     layer.m_islands = std::move(islands);
     assert(layer.lslices().size() == layer.m_islands.size());
@@ -876,6 +882,25 @@ void Layer::build_up_down_graph(Layer& below, Layer& above)
         , paths_end
 #endif // NDEBUG
         );
+}
+
+void Layer::detach_overlap_links() noexcept
+{
+    for (LayerSliceIsland &island : islands()) {
+        const auto remove_reciprocal = [&island](std::vector<LayerSliceIsland::Link> &links) {
+            links.erase(std::remove_if(links.begin(), links.end(), [&island](const LayerSliceIsland::Link &link) {
+                return link.to == &island;
+            }), links.end());
+        };
+        for (const LayerSliceIsland::Link &link : island.overlaps_below)
+            if (link.to != nullptr)
+                remove_reciprocal(link.to->overlaps_above);
+        for (const LayerSliceIsland::Link &link : island.overlaps_above)
+            if (link.to != nullptr)
+                remove_reciprocal(link.to->overlaps_below);
+        island.overlaps_below.clear();
+        island.overlaps_above.clear();
+    }
 }
 
 void Layer::restore_untyped_slices() {

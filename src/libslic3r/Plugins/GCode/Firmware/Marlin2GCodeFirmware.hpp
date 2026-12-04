@@ -42,6 +42,7 @@ protected:
     // Encode restoration of the speed override backed up by the firmware.
     std::string encode_restore_speed_ratio() const override;
     std::string encode_object_definitions(const std::vector<ObjectLabel> &objects) const override;
+    // Select the cancellation slot with M486 S and the model copy number.
     std::string encode_object_start(const ObjectLabel &object) const override;
     std::string encode_object_end(const ObjectLabel &object) const override;
 };

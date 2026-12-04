@@ -591,13 +591,18 @@ public:
     }
 };
 
-// One model object with its transform, instances, configuration, sliced layers,
-// volumes, and object-owned auxiliary layers. Print-level auxiliary geometry is
-// instead reached through Print::auxiliary_object().
+// One print object with its transform, instances, configuration and layers.
+// A model part exposes volumes from its source model and can own auxiliary
+// layers of its own. Print::auxiliary_object() returns the object that owns
+// print-level auxiliary layers and has no source model.
 class Object : public ConstDataTreeHandleView<object_handle>
 {
 public:
     using ConstDataTreeHandleView<object_handle>::ConstDataTreeHandleView;
+
+    // Return whether the object has a source model. Return false for the
+    // print-level auxiliary object or an empty view.
+    bool has_model() const { return valid() && object_has_model(handle()) != 0; }
 
     std::string name() const {
         const uint32_t required = object_get_name(handle(), nullptr, 0);

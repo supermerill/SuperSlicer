@@ -44,6 +44,7 @@ protected:
     std::string encode_acceleration(uint32_t acceleration, bool travel) const override;
     std::string encode_firmware_retraction(bool retract) const override;
     std::string encode_object_definitions(const std::vector<ObjectLabel> &objects) const override;
+    // Select the cancellation slot with M486 S and the model copy number, and include the name.
     std::string encode_object_start(const ObjectLabel &object) const override;
     std::string encode_object_end(const ObjectLabel &object) const override;
 

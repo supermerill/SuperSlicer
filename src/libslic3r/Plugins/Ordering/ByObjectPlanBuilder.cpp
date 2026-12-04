@@ -21,6 +21,7 @@
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/GuiRuleHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
+#include "libslic3r/Api/plugin/cpp/properties/DataTreeProperties.hpp"
 #include "libslic3r/Plugins/GCode/CustomGCodePerPrintZRecord.hpp"
 
 /*
@@ -34,20 +35,28 @@ effective record mode (explicit or inferred from rows),
 geometric queries above a tool change include the selected tool's clearance
 profile without changing the source tools. Other modes retain the barriers only.
 All modes use translated plate-wide units and the same stack process. Island mode
-uses one island per unit; otherwise all islands of one copy at a Z form one unit,
-including its selected auxiliary layers. The height lead is capped by the printer
+uses one island per unit; otherwise all islands of one source at a Z form one
+unit, including its selected auxiliary layers. A source is either a placed copy
+or the plate without a model. The height lead is capped by the printer
 clearance height, or uses that height when the step is zero. An optional shared prefix
 contains every copy's object and auxiliary layers up to the highest index-zero object layer.
 That prefix remains unconditional even above a height limit. Other layers at or above
 the limit share a tail in increasing Z using the By layer construction. Each band
-emits its prefix intersection, global work and stacks, then its tail intersection.
-Support and instance-owned auxiliaries join the clearance search; lower links
-remain within their instance. Whole-copy units link to the previous available Z.
-Each stack becomes one group, with several instances when close copies join.
+emits its prefix intersection, clearance stacks, then its tail intersection.
+Without a shared prefix, if there is a printable plate skirt at the lowest Z
+with printable work, only the band containing that Z gains a leading priming
+group. That group contains only the printable plate skirt layers at that Z.
+Earlier bands may still supply layer context without deposits. Later passes
+omit the extracted layers by handle, not other work at that Z.
+Support, copy auxiliaries and the plate join the same clearance search; lower
+links remain within each source instance. Without island mode, a source's units
+link to its previous available Z. Each stack becomes one group and may contain
+work from several sources.
 Global auxiliary geometry inside the shared first-layer prefix joins its band's
 shared group in increasing Z, even above the height limit. Outside that prefix,
-global geometry below the limit precedes the same band's stacks, and geometry at
-or above the limit joins its tail group. Local auxiliary layers
+global geometry left after priming joins the same band's stacks below the
+height limit and its tail group at or above the limit. A scan before the
+first band registers the plate before any copy when it has printable work. Local auxiliary layers
 marked with an owner are included only for that instance; unmarked local layers
 are reproduced for every copy. Sources remain unchanged.
 The provider owns object order, height step, height limit, island and first-layer settings.
@@ -59,11 +68,12 @@ XY orders compare transformed hull edges on the plate, keeping source order on t
         ByObjectPlanBuilder::pipeline_setup() -> allocate an empty session
         ByObjectPlanBuilder::pipeline_run() -> replace the plan
             build_plan_by_object() -> order instances and visit event bands
+                register_plate_if_printing() -> reserve the first source ID before visiting any band
+                select_priming_layers() -> find the lowest printable plate skirts unless other work is lower
+                append_source_group() -> emit only the selected skirts in their band
                 append_shared_band() -> clone prefix and tail intersections by Z
-                    append_by_layer_object_layers() -> merge selected instance layers
-                    append_print_auxiliary_layers_to_group() -> merge global layers
-                append_print_auxiliary_group() -> retain the band's global auxiliaries
-                append_island_groups() -> emit plate-wide stacks with instance filters
+                    append_source_group() -> merge selected copy and plate layers
+                append_island_groups() -> collect remaining plate layers and copies, then emit stacks
                     IslandStacks::separate_islands() -> group and follow source islands
 */
 namespace slic3r_api { namespace Ordering { namespace DefaultOrderingPlugin {
@@ -90,25 +100,39 @@ GCodeGeneration::CustomGCodePerPrintZPlugin::CustomGCodeTable read_barrier_event
 
 // Replace the plan with plate-wide stacks, optionally sharing all copy layers up
 // to the highest first object layer. Height events split all parts into bands;
-// a positive height limit merges the remainder by Z. Invalid records, auxiliary owners, cancellation
-// and allocation failures propagate; the borrowed print is unchanged.
+// a positive height limit merges the remainder by Z. Without the prefix, if a
+// plate skirt is printable at the lowest printable Z, its band alone starts
+// with a group containing just the printable plate skirt layers at that Z.
+// Invalid records, auxiliary owners, cancellation and allocation failures
+// propagate; the borrowed print is unchanged.
 void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall call);
 
-// Clone selected object and global auxiliary layers in one half-open Z band.
-// Scan before appending so an empty band adds no group. Supplied instances retain
-// the configured copy order for shared prefixes; tails use model order. Sources remain borrowed;
-// cancellation, invalid owners and allocation failures propagate.
-void append_shared_band(const Print &print, PrintingPlan &plan, coord_t lo, coord_t hi,
-    PluginCall call, const std::vector<SourceInstance> *instances = nullptr);
+// Find the first printable Z in the sorted plate layers, then reject it if
+// any copy has printable work below it. Return only the skirt handles at that
+// Z and write Z when the result is nonempty. The print keeps the layers alive;
+// cancellation and allocation failures propagate.
+std::set<const layer_handle *> select_priming_layers(
+    const Print &print, const Object &plate, coord_t &priming_z, PluginCall call);
 
-// Build plate-wide stacks from selected layers in a half-open Z band,
-// including each copy's owned auxiliaries, then clone their selected islands into
-// one group per stack. Clearance profiles are copied
-// with the printer radius and height as their final point. Source views remain borrowed;
+// Clone selected object and global auxiliary layers in one half-open Z band.
+// Omit the borrowed layer handles that already printed in the priming group.
+// Empty bands add no group. Sources retain configured copy order for shared
+// prefixes and model order for tails; the plate follows copies in both. Printable
+// plate layers use the ID registered before the band walk. Sources remain borrowed;
 // cancellation, invalid owners and allocation failures propagate.
+void append_shared_band(PrintingPlan &plan, const std::vector<SourceInstance> &sources,
+    uint32_t plate_id, coord_t lo, coord_t hi, PluginCall call, bool copy_first,
+    const std::set<const layer_handle *> *primed_layers = nullptr);
+
+// Collect the copies and the registered plate in a half-open Z band, excluding
+// primed layers and auxiliaries assigned to other copies. Clone each stack into
+// a group. Clearance profiles end at the printer radius and height. The print
+// retains the source layers. Cancellation, invalid copy owners and allocation
+// failures propagate; plate owner metadata is ignored.
 void append_island_groups(const Print &print, PrintingPlan &plan,
-    const std::vector<SourceInstance> &instances, coord_t height_step_range,
-    coord_t lo, coord_t hi, extruder_index_t clearance_tool, PluginCall call);
+    const std::vector<SourceInstance> &instances, const SourceInstance &plate, uint32_t plate_id,
+    const std::set<const layer_handle *> &primed_layers, coord_t height_step_range, coord_t lo,
+    coord_t hi, extruder_index_t clearance_tool, PluginCall call);
 
 void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall call)
 {
@@ -136,9 +160,11 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall cal
         effective_record_mode(events) == Slic3r::CustomGCode::MultiAsSingle;
     /* Do not clear a usable plan after cancellation has already been requested. */
     plan.clear();
+    const uint32_t plate_id = register_plate_if_printing(print, plan, call);
     call.throw_if_cancelled();
-    const std::vector<SourceInstance> instances =
-        ordered_source_instances_for_object_plan(print, call);
+    std::vector<SourceInstance> tail_sources = source_instances(print, call, false);
+    std::vector<SourceInstance> instances = tail_sources;
+    order_source_instances_for_object_plan(print, instances, call);
 
     const double object_step = print.config().float_or_default("complete_objects_step", 0.);
     const double clearance_height = print.config().float_or_default("extruder_clearance_height", 0.);
@@ -152,10 +178,21 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall cal
                 first_group_z = std::max(first_group_z, source.object.layer(0).print_z());
     const double max_z = print.config().float_or_default("complete_objects_step_max_z", 0.);
     const coord_t object_step_max_z = max_z > 0. ? scale_to_layer_coord(max_z) : 0;
+    const std::vector<SourceInstance> plate{plate_source(print)};
+    std::vector<SourceInstance> prefix_sources;
+    if (first_layer_group) {
+        prefix_sources = instances;
+        prefix_sources.push_back(plate.front());
+    }
+    if (object_step_max_z > 0)
+        tail_sources.push_back(plate.front());
     const coord_t minimum = std::numeric_limits<coord_t>::lowest();
     const coord_t maximum = std::numeric_limits<coord_t>::max();
     const coord_t prefix_end = first_layer_group ? first_group_z + 1 : minimum;
     const coord_t stack_end = object_step_max_z > 0 ? object_step_max_z : maximum;
+    coord_t priming_z = minimum;
+    const std::set<const layer_handle *> priming_layers = !first_layer_group && plate_id != SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE ?
+        select_priming_layers(print, plate.front().object, priming_z, call) : std::set<const layer_handle *>{};
     std::vector<coord_t> boundaries{minimum, maximum};
     for (const CustomGCodeRow &row : events.rows)
         boundaries.push_back(scale_to_layer_coord(row.print_z_mm));
@@ -174,75 +211,73 @@ void build_plan_by_object(const Print &print, PrintingPlan &plan, PluginCall cal
                 clearance_tool = extruder_index_t(row.extruder - 1);
         }
         if (first_layer_group)
-            append_shared_band(print, plan, lo, std::min(hi, prefix_end), call, &instances);
-        const coord_t stack_lo = std::max(lo, prefix_end), stack_hi = std::min(hi, stack_end);
-        if (stack_lo < stack_hi) {
+            append_shared_band(plan, prefix_sources, plate_id, lo, std::min(hi, prefix_end), call, true);
+        else if (!priming_layers.empty() && lo <= priming_z && priming_z < hi) {
             LayerExtrusionFilter filter;
-            filter.print_z_interval = std::make_pair(stack_lo, stack_hi);
-            append_print_auxiliary_group(print, plan, call, filter);
-            append_island_groups(print, plan, instances, height_step_range, stack_lo, stack_hi, clearance_tool, call);
+            filter.included_layers = &priming_layers;
+            append_source_group(plan, plate, plate_id, call, filter);
         }
+        const coord_t stack_lo = std::max(lo, prefix_end), stack_hi = std::min(hi, stack_end);
+        if (stack_lo < stack_hi)
+            append_island_groups(print, plan, instances, plate.front(), plate_id, priming_layers,
+                height_step_range, stack_lo, stack_hi, clearance_tool, call);
         if (object_step_max_z > 0)
-            append_shared_band(print, plan, std::max({lo, prefix_end, object_step_max_z}), hi, call);
+            append_shared_band(plan, tail_sources, plate_id, std::max({lo, prefix_end, object_step_max_z}), hi, call, false,
+                &priming_layers);
     }
 }
 
-void append_shared_band(const Print &print, PrintingPlan &plan, coord_t lo, coord_t hi,
-    PluginCall call, const std::vector<SourceInstance> *instances)
+std::set<const layer_handle *> select_priming_layers(
+    const Print &print, const Object &plate, coord_t &priming_z, PluginCall call)
+{
+    coord_t lowest_plate_z = std::numeric_limits<coord_t>::max();
+    std::set<const layer_handle *> layers;
+    for (uint32_t idx = 0; idx < plate.auxiliary_layer_count(); ++idx) {
+        call.throw_if_cancelled();
+        const Layer layer = plate.auxiliary_layer(idx);
+        const coord_t z = layer.print_z();
+        if (z > lowest_plate_z)
+            break;
+        if (!layer_has_printable_extrusions(layer, call))
+            continue;
+        lowest_plate_z = z;
+        if (layer_has_adhesion_kind(layer, RAW_LAYER_ADHESION_KIND_SKIRT))
+            layers.insert(layer.handle());
+    }
+    if (layers.empty())
+        return {};
+
+    // Copies of one source share its layers, so check the source only once.
+    for (uint32_t idx = 0; idx < print.object_count(); ++idx) {
+        const Object object = print.object(idx);
+        if (object.instance_count() == 0)
+            continue;
+        for (bool auxiliary : {false, true}) {
+            const uint32_t count = auxiliary ? object.auxiliary_layer_count() : object.layer_count();
+            for (uint32_t i = 0; i < count; ++i) {
+                call.throw_if_cancelled();
+                const Layer layer = auxiliary ? object.auxiliary_layer(i) : object.layer(i);
+                if (auxiliary && layer.print_z() >= lowest_plate_z)
+                    break;
+                if (layer.print_z() < lowest_plate_z && layer_has_printable_extrusions(layer, call))
+                    return {};
+            }
+        }
+    }
+    priming_z = lowest_plate_z;
+    return layers;
+}
+
+void append_shared_band(PrintingPlan &plan, const std::vector<SourceInstance> &sources,
+    uint32_t plate_id, coord_t lo, coord_t hi, PluginCall call, bool copy_first,
+    const std::set<const layer_handle *> *primed_layers)
 {
     if (lo >= hi)
         return;
-    bool has_layers = false;
-    for (uint32_t idx = 0; idx <= print.object_count(); ++idx) {
-        const Object object = idx == print.object_count() ? print.auxiliary_object() : print.object(idx);
-        for (uint32_t kind = 0; kind < 2; ++kind) {
-            const uint32_t count = kind == 0 ? object.layer_count() : object.auxiliary_layer_count();
-            for (uint32_t layer_idx = 0; layer_idx < count; ++layer_idx) {
-                const Layer layer = kind == 0 ? object.layer(layer_idx) : object.auxiliary_layer(layer_idx);
-                has_layers |= layer.print_z() >= lo && layer.print_z() < hi;
-            }
-        }
-    }
-    if (!has_layers)
-        return;
-    PrintingGroup group = plan.append_group();
-    if (!group.valid())
-        return;
-    std::map<coord_t, uint32_t> indices;
     LayerExtrusionFilter filter;
     filter.print_z_interval = std::make_pair(lo, hi);
-    if (instances) {
-        for (const SourceInstance &source : *instances) {
-            call.throw_if_cancelled();
-            uint32_t catalog_id = UINT32_MAX;
-            bool added_instance = false;
-            for (uint32_t kind = 0; kind < 2; ++kind) {
-                const uint32_t count = kind == 0 ? source.object.layer_count() : source.object.auxiliary_layer_count();
-                for (uint32_t idx = 0; idx < count; ++idx) {
-                    const Layer layer = kind == 0 ? source.object.layer(idx) : source.object.auxiliary_layer(idx);
-                    if (layer.print_z() < lo || layer.print_z() >= hi)
-                        continue;
-                    const std::optional<uint32_t> owner = kind == 0 ? std::nullopt : layer_instance_owner(layer);
-                    if (owner && *owner >= source.object.instance_count())
-                        throw std::out_of_range("Auxiliary layer owner instance index is outside the Object.");
-                    if (owner && *owner != source.object_instance_idx)
-                        continue;
-                    if (!added_instance) {
-                        catalog_id = plan.find_or_add_object_instance(source.object, source.object_instance_idx);
-                        group.append_printing_catalog_id(plan, catalog_id);
-                        added_instance = true;
-                    }
-                    PrintingLayerGroup layer_group = layer_group_for_print_z(group, indices, layer.print_z(), call);
-                    append_layer_once(layer_group, layer, call);
-                    append_layer_instance_extrusions(plan, layer_group, layer, source.shift, catalog_id, call);
-                }
-            }
-        }
-    } else {
-        append_by_layer_object_layers(print, plan, group, indices, call, filter, false);
-    }
-    append_print_auxiliary_layers_to_group(print, plan, group, indices, call, filter);
-    sort_layer_groups_by_print_z(group, call);
+    filter.excluded_layers = primed_layers;
+    append_source_group(plan, sources, plate_id, call, filter, copy_first);
 }
 
 GCodeGeneration::CustomGCodePerPrintZPlugin::CustomGCodeTable read_barrier_events(const Print &print)
@@ -274,8 +309,9 @@ GCodeGeneration::CustomGCodePerPrintZPlugin::CustomGCodeTable read_barrier_event
 }
 
 void append_island_groups(const Print &print, PrintingPlan &plan,
-    const std::vector<SourceInstance> &instances, coord_t height_step_range,
-    coord_t lo, coord_t hi, extruder_index_t clearance_tool, PluginCall call)
+    const std::vector<SourceInstance> &instances, const SourceInstance &plate, uint32_t plate_id,
+    const std::set<const layer_handle *> &primed_layers, coord_t height_step_range, coord_t lo,
+    coord_t hi, extruder_index_t clearance_tool, PluginCall call)
 {
     using IslandStacks::ObjectLayerToPrint;
     using IslandStacks::ObjectsLayerToPrint;
@@ -297,11 +333,14 @@ void append_island_groups(const Print &print, PrintingPlan &plan,
     }
     ObjectsLayerToPrint object_and_support_layers;
     std::map<uint32_t, const SourceInstance *> sources;
-    for (uint32_t rank = 0; rank < instances.size(); ++rank) {
-        const SourceInstance &source = instances[rank];
+    for (uint32_t rank = 0; rank <= instances.size(); ++rank) {
         call.throw_if_cancelled();
+        const bool is_plate = rank == 0;
+        if (is_plate && plate_id == SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE)
+            continue;
+        const SourceInstance &source = is_plate ? plate : instances[rank - 1];
         const Object object = source.object;
-        const uint32_t catalog_id = plan.find_or_add_object_instance(object, source.object_instance_idx);
+        const uint32_t catalog_id = is_plate ? plate_id : plan.find_or_add_object_instance(object, source.object_instance_idx);
         sources.emplace(catalog_id, &source);
         for (uint32_t idx = 0; idx < object.layer_count(); ++idx) {
             const Layer layer = object.layer(idx);
@@ -316,10 +355,21 @@ void append_island_groups(const Print &print, PrintingPlan &plan,
         }
         for (uint32_t idx = 0; idx < object.auxiliary_layer_count(); ++idx) {
             const Layer layer = object.auxiliary_layer(idx);
-            const std::optional<uint32_t> owner = layer_instance_owner(layer);
-            if (owner && *owner >= object.instance_count())
-                throw std::out_of_range("Auxiliary layer owner instance index is outside the Object.");
-            if ((owner && *owner != source.object_instance_idx) || layer.print_z() < lo || layer.print_z() >= hi)
+            if (is_plate) {
+                call.throw_if_cancelled();
+                if (layer.print_z() >= hi)
+                    break;
+                if (primed_layers.count(layer.handle()) != 0)
+                    continue;
+            } else {
+                // Validate copy owners even when their layer is outside this band.
+                const std::optional<uint32_t> owner = layer_instance_owner(layer);
+                if (owner && *owner >= object.instance_count())
+                    throw std::out_of_range("Auxiliary layer owner instance index is outside the Object.");
+                if (owner && *owner != source.object_instance_idx)
+                    continue;
+            }
+            if (layer.print_z() < lo || layer.print_z() >= hi)
                 continue;
             ObjectLayerToPrint selection;
             selection.instance_id = catalog_id;
@@ -343,7 +393,8 @@ void append_island_groups(const Print &print, PrintingPlan &plan,
     }
     const std::vector<ObjectsLayerToPrint> stacks = IslandStacks::separate_islands(
         object_and_support_layers, height_step_range, extruder_clearance,
-        previous_tool, call.storage(), print.config().bool_or_default("complete_islands", false), clearance_tool);
+        previous_tool, call.storage(), print.config().bool_or_default("complete_islands", false), clearance_tool,
+        CancellationToken(call));
     for (const ObjectsLayerToPrint &stack : stacks) {
         call.throw_if_cancelled();
         PrintingGroup group = plan.append_group();

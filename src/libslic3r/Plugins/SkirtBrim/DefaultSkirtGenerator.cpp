@@ -8,8 +8,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -21,11 +23,11 @@
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Api/plugin/cpp/GuiRuleHelpers.hpp"
+#include "libslic3r/Api/plugin/cpp/LayerHeightLimits.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintHelpers.hpp"
 #include "libslic3r/Api/plugin/cpp/SkirtBrimStepViews.hpp"
 #include "libslic3r/ClipperUtils.hpp"
-#include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Layer.hpp"
 
 /*
@@ -37,6 +39,7 @@ the first-layer envelope. The geometry is built in the plugin, while auxiliary
 layer storage and adhesion metadata are published through the shared API
 helper. The skirt is generated after the brim so an option that places the
 skirt relative to the brim can use the brim geometry that was actually built.
+It does not generate final machine G-code or perform general extrusion ordering.
 
 pipeline_setup returns an empty session; the runner passes it to run and
 finalize, and the PluginPipeline helper destroys it after finalize, even on
@@ -45,12 +48,25 @@ published auxiliary layers and extrusion trees. The generator reports rejected
 local skirts to the runner before publishing the accepted skirts.
 
 The hull is object-local for per-object skirts and print-level for shared
-skirts. Draft-shield settings can extend the considered layer range, while
-`min_skirt_length` may request additional loop length. The output roots are
-explicitly non-sortable and non-reversible because their order is part of the
-skirt's behavior. This plugin creates extrusion trees and auxiliary layers,
-but does not generate final machine G-code or perform general extrusion
-ordering.
+skirts. Draft-shield settings can extend the layer range used for the hull.
+`min_skirt_length` extends the normal loops for each printing extruder using
+linear filament length at nominal flow. The lowest-index extruders receive any
+remainder when dividing the configured loop count. Extra skirt-brim loops are
+outside this budget and belong to the outermost extruder. Each extruder's tree
+keeps its loops in outside-to-inside order and cannot be sorted or reversed.
+Normal and extra loops are published separately at the first print Z.
+Shared skirts start at the lowest object first layer; local skirts start at their owner's first layer.
+Only normal loops repeat above this Z. The highest object layer covered by
+skirt_height or a full-height draft shield sets the ceiling. The hull clears
+all covered slices even when only the first skirt layer is published.
+
+Upper skirts use the sorted object layer heights up to that ceiling. The
+extruders' nozzle limits and motor step size determine which gaps to skip or
+subdivide. If the bounds cannot all be met, the smallest maximum takes
+priority, raised to at least two layer-Z grid units. Each upper layer copies
+the normal trees and adjusts their flow to
+its thickness, while retaining their XY coverage and print order. The host
+owns published layers; the temporary patterns remain in plugin storage.
 
 Local skirt hulls use the configured height range and the selected instance's geometry. Their filled
 outer boundaries, including deposited width, must not overlap foreign first-layer
@@ -67,8 +83,7 @@ Operation notes:
 - resolve first-layer flow and distribute loops across extruders
 - keep normal and first-layer-only loops in print order
 - local_skirt_conflict(): reject local loops around foreign first-layer geometry
-- publish_object_skirt() or publish_print_skirt()
-- create tagged auxiliary layers through the common helper
+- publish_skirt_layers(): publish bottom layers and any upper copies
 
 Representative direct calls (branches are not a timeline):
 
@@ -76,9 +91,21 @@ Representative direct calls (branches are not a timeline):
     pipeline_run() [check cancellation and call generate_default_skirt()]
 
     generate_default_skirt()
-        |-- make_skirt()
-        |-- publish_object_skirt()
-        `-- publish_print_skirt()
+        |-- make_skirt(): generate the bottom pattern and retain the extruders
+        |   `-- collect_print_hull() -> skirt_top_print_z(): find the covered slices
+        |-- per-object branch: check each instance before publishing
+        |   |-- prepare_local_skirt_geometry(): calculate coverage for placement checks
+        |   |   `-- adhesion_subject_from_extrusions(): merge the printed coverage of normal and first-layer-only skirts
+        |   `-- local_skirt_conflict(): reject loops that overlap foreign first-layer geometry
+        `-- publish_skirt_layers(): publish the normal and extra bottom layers for either owner
+            |-- upper_skirt_print_zs(): combine object layer grids
+            |   `-- skirt_layer_height_limits(): resolve shared bounds on the motor grid
+            |-- clone_skirt_trees(): save the normal pattern before moving the bottom trees
+            |-- publish_adhesion_extrusions_to_auxiliary_layer(): transfer each bottom layer
+            `-- publish_upper_skirt_layers(): reuse one covered subject at every upper Z
+                |-- clone_skirt_trees(): copy the normal pattern for this Z
+                |-- set_skirt_loop_height(): update the copy's flow
+                `-- publish_adhesion_extrusions_to_auxiliary_layer(): transfer the trees by extruder
 */
 
 namespace slic3r_api { namespace SkirtBrim { namespace DefaultSkirtGeneratorPlugin {
@@ -112,9 +139,11 @@ const raw_used_config_key k_used_config_keys[] = {
     { "extrusion_width", RAW_CO_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
     { "extrusion_spacing", RAW_CO_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
     { "nozzle_diameter", RAW_CO_VECTOR_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { "min_layer_height", RAW_CO_VECTOR_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { "max_layer_height", RAW_CO_VECTOR_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { "z_step", RAW_CO_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
     { "filament_diameter", RAW_CO_VECTOR_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
     { "extrusion_multiplier", RAW_CO_VECTOR_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
-    { "use_volumetric_e", RAW_CO_BOOL, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
     { "perimeters", RAW_CO_INT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
     { "brim_width", RAW_CO_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
     { "brim_width_interior", RAW_CO_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
@@ -142,24 +171,13 @@ void initialize_default_skirt_generator_settings(orchestrator_handle *orchestrat
 // borrowed host copies the rule, and registration failures follow the host API.
 void add_default_skirt_generator_gui_rules(orchestrator_handle *orchestrator);
 
+// Keep normal loops separate from the extra loops printed only on the first layer.
 struct SkirtOutput
 {
-    StoredExtrusionEntity skirt;
-    StoredExtrusionEntity first_layer;
-    StoredPolygonCollection convex_hull_points;
-
-    explicit SkirtOutput(storage_handle *storage) :
-        skirt(storage),
-        first_layer(storage),
-        convex_hull_points(storage)
-    {
-        /*
-        The generated loop order is meaningful: the host should not sort these
-        transport roots before G-code planning sees them.
-        */
-        skirt.disable_sort().disable_reverse();
-        first_layer.disable_sort().disable_reverse();
-    }
+    // Extruders retained for the skirt loops, used to bound the heights of upper layers.
+    std::vector<extruder_index_t> extruders;
+    std::vector<OwnedAdhesionExtrusionPart> skirt;
+    std::vector<OwnedAdhesionExtrusionPart> first_layer;
 };
 
 // A placed area and its box let distant pairs skip polygon intersections.
@@ -177,6 +195,16 @@ struct LocalSkirtGeometry
     SkirtArea body;
     SkirtArea auxiliary;
 };
+
+// Publish shared skirts or accepted local skirts on the borrowed Print.
+// Use the call for temporary storage, cancellation checks and one warning
+// listing all rejected local instances.
+void generate_default_skirt(PluginCall call, const run_ctx_skirt_brim &payload, orchestrator_handle *orchestrator);
+
+// Generate the normal loops of each participating extruder, from outside to inside.
+// Generate the extra loops of the outermost extruder.
+SkirtOutput make_skirt(storage_handle *storage, const SkirtBrimStep &step, const Print &print,
+                       const std::vector<Object> &objects, bool object_local, uint32_t instance_idx = 0);
 
 // Return true when config values request any skirt-like output.
 bool has_skirt_work(const Config &print_config);
@@ -224,13 +252,8 @@ StoredExtrusionEntity make_skirt_loop(storage_handle *storage,
                                       const c_flow &flow,
                                       coord_t min_first_layer_height);
 
-// Generate all skirt and first-layer-only loops around one convex hull.
-SkirtOutput make_skirt(storage_handle *storage,
-                       const SkirtBrimStep &step,
-                       const Print &print,
-                       const std::vector<Object> &objects,
-                        bool object_local,
-                        uint32_t instance_idx = 0);
+// Convert nominal volume per millimeter of path to linear filament length. Reject unusable flow or filament settings.
+double filament_mm_per_path_mm(const Print &print, extruder_index_t extruder_id, double mm3_per_mm);
 
 // Return a conflict reason, or empty for this pass: null eligible checks global geometry and other instances' slices/brim/support.
 // With eligible, check only those other instances' skirts accepted by the first pass.
@@ -240,10 +263,7 @@ std::string local_skirt_conflict(const std::vector<std::vector<LocalSkirtGeometr
 
 // Project slices and auxiliary layers once and cache both filled envelopes and deposited skirt coverage.
 std::vector<std::vector<LocalSkirtGeometry>> prepare_local_skirt_geometry(
-    const Print &print, const std::vector<std::vector<SkirtOutput>> &outputs, SkirtArea &global);
-
-// Collect the deposited width of normal and first-layer-only skirt loops without filling their holes.
-Slic3r::ExPolygons local_skirt_coverage(const SkirtOutput &output);
+    storage_handle *storage, const Print &print, const std::vector<std::vector<SkirtOutput>> &outputs, SkirtArea &global);
 
 // Place and merge owned polygons, optionally fill their holes, and compute the resulting box.
 SkirtArea make_skirt_area(Slic3r::ExPolygons polygons, c_point shift = {}, bool fill_holes = false);
@@ -251,29 +271,134 @@ SkirtArea make_skirt_area(Slic3r::ExPolygons polygons, c_point shift = {}, bool 
 // Test cached polygons only when their defined boxes overlap.
 bool skirt_envelope_overlaps(const SkirtArea &envelope, const SkirtArea &other);
 
-// Publish one skirt tree, optionally limited to a physical instance, using its actual deposited coverage.
-bool publish_skirt_tree(storage_handle *storage, orchestrator_handle *orchestrator, const Print &print,
-                        const Object &object, const Layer &reference_layer, StoredExtrusionEntity &extrusion,
-                        raw_layer_adhesion_flag flags, std::optional<uint32_t> owner_instance = std::nullopt);
-
-// Publish print-owned or object-owned skirt results as tagged auxiliary layers.
-void publish_print_skirt(storage_handle *storage,
-                         orchestrator_handle *orchestrator,
-                         const Print &print,
-                         const std::vector<Object> &objects,
-                         SkirtOutput &output);
-// Publish local skirt trees, optionally limited to one physical instance.
-void publish_object_skirt(storage_handle *storage,
-                          orchestrator_handle *orchestrator,
-                          const Print &print,
-                          const Object &object,
-                          SkirtOutput &output,
+// Move the bottom trees and publish upper copies of the normal pattern.
+// Throw on publish failure, and check for cancellation once per upper layer.
+void publish_skirt_layers(PluginCall call,
+                          orchestrator_handle *orchestrator, const Print &print, const Object &object,
+                          const std::vector<Object> &objects, const Layer &reference_layer, SkirtOutput &output,
                           std::optional<uint32_t> owner_instance = std::nullopt);
 
-// Publish shared skirts or accepted local skirts on the borrowed Print.
-// Use the call for temporary storage, cancellation checks and one warning
-// listing all rejected local instances.
-void generate_default_skirt(PluginCall call, const run_ctx_skirt_brim &payload, orchestrator_handle *orchestrator);
+// Merge the object Z values and keep or subdivide gaps within the skirt extruders' height limits.
+std::vector<coord_t> upper_skirt_print_zs(const Config &config, const std::vector<Object> &objects,
+                                         const std::vector<extruder_index_t> &extruders, coord_t first_print_z);
+
+// Publish one copy per upper Z using a shared XY subject and the gap from the preceding Z as its height.
+void publish_upper_skirt_layers(PluginCall call,
+                                orchestrator_handle *orchestrator, const Print &print, const Object &object,
+                                const std::vector<OwnedAdhesionExtrusionPart> &pattern, coord_t first_print_z,
+                                const std::vector<coord_t> &print_zs, std::optional<uint32_t> owner_instance);
+
+// Copy stored trees, retaining their extruder IDs, path order and reversal settings.
+std::vector<OwnedAdhesionExtrusionPart> clone_skirt_trees(
+    storage_handle *storage, const std::vector<OwnedAdhesionExtrusionPart> &trees);
+
+// Borrow mutable views without moving the storage-owned trees.
+std::vector<AdhesionExtrusionPart> skirt_parts(const std::vector<OwnedAdhesionExtrusionPart> &trees);
+
+// Update path height and flow recursively without changing widths.
+// Throw if the new height, stored width, or rounded spacing is not positive.
+void set_skirt_loop_height(MutableExtrusionEntity entity, double height_mm);
+
+// Return the highest covered object Z, or zero if none of the objects has layers.
+coord_t skirt_top_print_z(const Config &config, const std::vector<Object> &objects);
+
+// Both height bounds, min_motor and max_motor, are in motor steps.
+struct SkirtLayerHeightLimits {
+    coord_t min_motor;
+    coord_t max_motor;
+};
+
+// Get the shared height bounds in layer-Z grid units.
+// Raise the strictest maximum to at least two layer-Z grid units and clamp the minimum to that range.
+SkirtLayerHeightLimits skirt_layer_height_limits(const Config &config, const std::vector<extruder_index_t> &extruders);
+
+// Return a borrowed view of the lowest first layer among the objects, or throw if no object has layers.
+Layer first_print_layer_or_throw(const std::vector<Object> &objects);
+
+void generate_default_skirt(PluginCall call, const run_ctx_skirt_brim &payload, orchestrator_handle *orchestrator)
+{
+    assert(payload.print != nullptr);
+
+    const SkirtBrimStep step(&payload);
+    const Print print = step.print();
+    const Config print_config = print.config();
+    if (!has_skirt_work(print_config))
+        return;
+
+    storage_handle *storage = call.storage();
+    // The API exposes the stored selection. When only one plan builder is active, that selection can differ from the effective one.
+    if (print_config.get("print_plan_builder").serialize() == "ordering.plan_builder.by_object" &&
+        print_config.float_or_default("complete_objects_step", 0.) == 0. &&
+        !print_config.get("complete_objects_one_skirt").get_bool()) {
+        std::vector<std::vector<SkirtOutput>> outputs(print.object_count());
+        for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
+            call.throw_if_cancelled();
+            const Object object = print.object(object_idx);
+            for (uint32_t instance = 0; instance < object.instance_count(); ++instance)
+                outputs[object_idx].push_back(make_skirt(storage, step, print, std::vector<Object>{ object }, true, instance));
+        }
+        // Record all decisions before publication; newly published skirts must not alter later decisions.
+        SkirtArea global;
+        const std::vector<std::vector<LocalSkirtGeometry>> geometry =
+            prepare_local_skirt_geometry(storage, print, outputs, global);
+        std::vector<std::vector<bool>> accepted(print.object_count());
+        std::vector<std::vector<std::string>> reasons(print.object_count());
+        for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx)
+            for (uint32_t instance = 0; instance < print.object(object_idx).instance_count(); ++instance) {
+                call.throw_if_cancelled();
+                reasons[object_idx].push_back(local_skirt_conflict(geometry, global, object_idx, instance));
+                accepted[object_idx].push_back(reasons[object_idx].back().empty());
+            }
+        const std::vector<std::vector<bool>> eligible = accepted;
+        std::string warnings;
+        for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
+            const Object object = print.object(object_idx);
+            for (uint32_t instance = 0; instance < object.instance_count(); ++instance) {
+                call.throw_if_cancelled();
+                const std::string reason = reasons[object_idx][instance].empty() ?
+                    local_skirt_conflict(geometry, global, object_idx, instance, &eligible) : reasons[object_idx][instance];
+                accepted[object_idx][instance] = reason.empty();
+                if (!reason.empty()) {
+                    warnings += "\n'" + object.name() + "', instance " +
+                        std::to_string(instance + 1) + ": " + reason + ".";
+                }
+            }
+        }
+        if (!warnings.empty()) {
+            const std::string message = "Local skirt omitted:" + warnings;
+            call.warning(message.c_str());
+        }
+        for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
+            const Object object = print.object(object_idx);
+            if (object.layer_count() == 0)
+                continue;
+            bool common = std::all_of(accepted[object_idx].begin(), accepted[object_idx].end(), [](bool value) { return value; });
+            for (uint32_t idx = 0; idx < object.auxiliary_layer_count(); ++idx)
+                common = common && !layer_instance_owner(object.auxiliary_layer(idx));
+            for (uint32_t instance = 0; instance < object.instance_count(); ++instance) {
+                if (!accepted[object_idx][instance]) continue;
+                publish_skirt_layers(call, orchestrator, print, object, {object}, object.layer(0),
+                                     outputs[object_idx][instance],
+                                     common ? std::nullopt : std::optional<uint32_t>(instance));
+                if (common) break;
+            }
+        }
+        return;
+    }
+
+    std::vector<Object> objects;
+    objects.reserve(print.object_count());
+    for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
+        call.throw_if_cancelled();
+        objects.push_back(print.object(object_idx));
+    }
+    call.throw_if_cancelled();
+    SkirtOutput output = make_skirt(storage, step, print, objects, false);
+    call.throw_if_cancelled();
+    const Layer reference_layer = first_print_layer_or_throw(objects);
+    publish_skirt_layers(call, orchestrator, print, print.auxiliary_object(), objects, reference_layer, output);
+    call.throw_if_cancelled();
+}
 
 bool has_skirt_work(const Config &print_config)
 {
@@ -511,16 +636,7 @@ StoredPolygon collect_print_hull(storage_handle *storage,
                                  const uint32_t selected_instance)
 {
     const Config print_config = print.config();
-    coord_t skirt_height_z = 0;
-    for (Object object : objects) {
-        if (object.layer_count() == 0)
-            continue;
-        const uint32_t layer_count = has_infinite_skirt(print_config) ?
-            object.layer_count() :
-            std::min<uint32_t>(uint32_t(std::max(1, print_config.get("skirt_height").get_int())),
-                               object.layer_count());
-        skirt_height_z = std::max(skirt_height_z, object.layer(layer_count - 1).print_z());
-    }
+    const coord_t skirt_height_z = skirt_top_print_z(print_config, objects);
 
     std::vector<c_point> points;
     for (Object object : objects) {
@@ -591,6 +707,110 @@ StoredPolygon collect_print_hull(storage_handle *storage,
     return point_cloud.size() < 3 ? StoredPolygon(storage) : convex_hull(storage, point_cloud.readonly());
 }
 
+SkirtOutput make_skirt(storage_handle *storage,
+                       const SkirtBrimStep &step,
+                       const Print &print,
+                       const std::vector<Object> &objects,
+                        const bool object_local,
+                        const uint32_t instance_idx)
+{
+    SkirtOutput output;
+    const Config print_config = print.config();
+    const uint32_t n_skirts = uint32_t(std::max(0, print_config.get("skirts").get_int()));
+    const uint32_t n_skirt_brim = uint32_t(std::max(0, print_config.get("skirt_brim").get_int()));
+    if (n_skirts == 0 && n_skirt_brim == 0)
+        return output;
+    StoredPolygon convex_hull_polygon = collect_print_hull(storage, step, print, objects, object_local, instance_idx);
+    if (convex_hull_polygon.size() < 3)
+        return output;
+
+    std::vector<extruder_index_t> &extruders = output.extruders;
+    const std::set<extruder_index_t> extruder_set = collect_print_extruders_for_skirt(print, objects);
+    extruders.insert(extruders.end(), extruder_set.begin(), extruder_set.end());
+    if (extruders.empty())
+        extruders.push_back(0);
+
+    coord_t distance = scale_i(print_config.get("skirt_distance").get_float());
+    const coord_t min_first_layer_height = get_min_first_layer_height(print);
+    bool has_loop = false;
+    // Advance by half the spacing of each adjacent loop.
+    // Prepend each loop to keep outside-to-inside order.
+    const auto append_loop = [&](StoredExtrusionEntity &tree, const c_flow &flow) -> std::optional<double> {
+        const coord_t centerline = distance + (has_loop ? flow.spacing / 2 : 0);
+        const ClipperContext clipper(storage);
+        StoredPolygonCollection loops =
+            clipper_offset(clipper(convex_hull_polygon.readonly()), double(centerline), CLIPPER_JOIN_ROUND,
+                           double(std::max<coord_t>(SCALED_EPSILON, flow.width / 10)))
+                .to_polygon_collection();
+        for (uint32_t i = 0; i < loops.size(); ++i) {
+            const Polygon loop = loops[i];
+            if (loop.empty() || !loop.is_valid())
+                continue;
+            StoredExtrusionEntity entity = make_skirt_loop(storage, loop, flow, min_first_layer_height);
+            const double length = unscaled(entity.readonly().local_length());
+            if (is_invalid_index(tree.insert_child_move(0, entity.mutable_view())))
+                throw std::runtime_error("Default skirt generator could not add a skirt loop.");
+            tree.disable_sort().disable_reverse();
+            distance = centerline + flow.spacing / 2;
+            has_loop = true;
+            return length;
+        }
+        return std::nullopt;
+    };
+
+    bool offset_failed = false;
+    if (n_skirts > 0) {
+        const uint32_t tool_count = uint32_t(extruders.size());
+        const double minimum = std::max(0., double(print_config.get("min_skirt_length").get_float()));
+        const bool must_meet_minimum = minimum > 0.;
+        // Generate loops from the inside out. Lower-index extruders are outermost and receive any remaining loops.
+        for (uint32_t i = tool_count; i > 0 && !offset_failed; --i) {
+            const uint32_t k = i - 1;
+            const uint32_t quota = n_skirts / tool_count + (k < n_skirts % tool_count ? 1u : 0u);
+            if (quota == 0 && !must_meet_minimum)
+                continue;
+            const extruder_index_t id = extruders[k];
+            const c_flow flow = skirt_flow(print, id);
+            const double filament_ratio = must_meet_minimum ? filament_mm_per_path_mm(print, id, flow.mm3_per_mm) : 0.;
+            OwnedAdhesionExtrusionPart part{id, StoredExtrusionEntity(storage)};
+            double extruded_mm = 0.;
+            for (uint32_t count = 0; count < quota || extruded_mm < minimum; ++count) {
+                const std::optional<double> length = append_loop(part.extrusion, flow);
+                if (!length) {
+                    // No contour remains at this distance. Throw if this tool still lacks
+                    // its minimum or a further tool still needs loops; otherwise stop.
+                    if (must_meet_minimum && (extruded_mm < minimum || k > 0))
+                        throw std::runtime_error("No valid skirt contour remains to meet the minimum filament length for every extruder.");
+                    offset_failed = true;
+                    break;
+                }
+                if (extruded_mm < minimum) {
+                    const double loop_filament_mm = *length * filament_ratio;
+                    if (!std::isfinite(loop_filament_mm) || loop_filament_mm <= 0.)
+                        throw std::runtime_error("A skirt loop could not contribute filament to the requested minimum length.");
+                    extruded_mm += loop_filament_mm;
+                }
+            }
+            if (!part.extrusion.empty())
+                output.skirt.push_back(std::move(part));
+        }
+        std::reverse(output.skirt.begin(), output.skirt.end());
+    }
+
+    // Add the extra loops outside the normal skirt; they do not count toward min_skirt_length.
+    // Skip them when the normal loops already failed.
+    if (n_skirt_brim > 0 && !offset_failed) {
+        OwnedAdhesionExtrusionPart part{extruders.front(), StoredExtrusionEntity(storage)};
+        const c_flow flow = skirt_flow(print, part.extruder_id);
+        for (uint32_t i = 0; i < n_skirt_brim; ++i)
+            if (!append_loop(part.extrusion, flow))
+                break;
+        if (!part.extrusion.empty())
+            output.first_layer.push_back(std::move(part));
+    }
+    return output;
+}
+
 StoredExtrusionEntity make_skirt_loop(storage_handle *storage,
                                       const Polygon &loop,
                                       const c_flow &flow,
@@ -619,258 +839,214 @@ StoredExtrusionEntity make_skirt_loop(storage_handle *storage,
     return out;
 }
 
-SkirtOutput make_skirt(storage_handle *storage,
-                       const SkirtBrimStep &step,
-                       const Print &print,
-                       const std::vector<Object> &objects,
-                        const bool object_local,
-                        const uint32_t instance_idx)
+double filament_mm_per_path_mm(const Print &print, extruder_index_t extruder_id, double mm3_per_mm)
 {
-    SkirtOutput output(storage);
-    const Config print_config = print.config();
-    StoredPolygon convex_hull_polygon = collect_print_hull(storage, step, print, objects, object_local, instance_idx);
-    if (convex_hull_polygon.size() < 3)
-        return output;
+    const Config config = print.config();
+    const double diameter = config.vector_float_or_default("filament_diameter", extruder_id, 1.75);
+    if (!std::isfinite(diameter) || diameter <= 0.)
+        throw std::runtime_error("Minimum skirt length requires a finite positive filament diameter.");
+    const double multiplier = config.vector_float_or_default("extrusion_multiplier", extruder_id, 1.);
+    if (!std::isfinite(multiplier) || multiplier <= 0.)
+        throw std::runtime_error("Minimum skirt length requires a finite positive extrusion multiplier.");
+    const double ratio = mm3_per_mm * multiplier / (PI * diameter * diameter / 4.);
+    if (!std::isfinite(ratio) || ratio <= 0.)
+        throw std::runtime_error("Minimum skirt length requires a finite positive filament length per path millimeter.");
+    return ratio;
+}
 
-    std::vector<extruder_index_t> extruders;
-    const std::set<extruder_index_t> extruder_set = collect_print_extruders_for_skirt(print, objects);
-    extruders.insert(extruders.end(), extruder_set.begin(), extruder_set.end());
-    if (extruders.empty())
-        extruders.push_back(0);
+void publish_skirt_layers(PluginCall call,
+                          orchestrator_handle *orchestrator, const Print &print, const Object &object,
+                          const std::vector<Object> &objects, const Layer &reference_layer, SkirtOutput &output,
+                          std::optional<uint32_t> owner_instance)
+{
+    storage_handle *storage = call.storage();
+    const std::vector<coord_t> upper_zs = output.skirt.empty() ? std::vector<coord_t>{} :
+        upper_skirt_print_zs(print.config(), objects, output.extruders, reference_layer.print_z());
+    const std::vector<OwnedAdhesionExtrusionPart> pattern = upper_zs.empty() ?
+        std::vector<OwnedAdhesionExtrusionPart>{} : clone_skirt_trees(storage, output.skirt);
 
-    uint32_t n_skirts = uint32_t(std::max(0, print_config.get("skirts").get_int()));
-    const uint32_t n_skirts_first_layer = n_skirts + uint32_t(std::max(0, print_config.get("skirt_brim").get_int()));
-    if (has_infinite_skirt(print_config) && n_skirts == 0)
-        n_skirts = 1;
+    for (const std::vector<OwnedAdhesionExtrusionPart> *trees : {&output.skirt, &output.first_layer}) {
+        if (trees->empty())
+            continue;
+        const std::vector<AdhesionExtrusionPart> parts = skirt_parts(*trees);
+        const StoredExPolygonCollection subject = adhesion_subject_from_extrusions(storage, parts);
+        const raw_layer_adhesion_flag flags = trees == &output.first_layer ? RAW_LAYER_ADHESION_FLAG_FIRST_LAYER_ONLY : 0;
+        if (subject.empty() || !publish_adhesion_extrusions_to_auxiliary_layer(
+                storage, orchestrator, print, object, subject.readonly(), reference_layer.height(),
+                reference_layer.print_z(), reference_layer.slice_z(), RAW_LAYER_ADHESION_KIND_SKIRT,
+                flags, parts, owner_instance))
+            throw std::runtime_error(flags == 0 ? "Default skirt generator could not publish normal skirt." :
+                                                 "Default skirt generator could not publish first-layer-only skirt.");
+    }
+    if (!upper_zs.empty())
+        publish_upper_skirt_layers(call, orchestrator, print, object, pattern, reference_layer.print_z(),
+                                   upper_zs, owner_instance);
+}
 
-    const uint32_t max_loop_count = std::max(n_skirts, n_skirts_first_layer);
-    if (max_loop_count == 0)
-        return output;
+std::vector<coord_t> upper_skirt_print_zs(const Config &config, const std::vector<Object> &objects,
+                                         const std::vector<extruder_index_t> &extruders, coord_t first_print_z)
+{
+    if (!has_infinite_skirt(config) && config.get("skirt_height").get_int() <= 1)
+        return {};
 
-    const c_flow last_flow = skirt_flow(print, extruders.back());
-    coord_t distance = scale_i(print_config.get("skirt_distance").get_float()) - last_flow.spacing / 2;
-    const coord_t min_first_layer_height = get_min_first_layer_height(print);
-    const uint32_t lines_per_extruder =
-        uint32_t((n_skirts + uint32_t(extruders.size()) - 1) / uint32_t(extruders.size()));
-    uint32_t current_lines_per_extruder =
-        n_skirts - lines_per_extruder * (uint32_t(extruders.size()) - 1);
-    std::vector<double> extruded_length(extruders.size(), 0.0);
-
-    /*
-    The legacy algorithm walks from the inner line outward, then reverses the
-    output so printing starts at the outermost skirt. Keeping that order makes
-    min_skirt_length and multi-extruder distribution match the classic path.
-    Instead of storing every temporary loop and reversing later, each new loop
-    is inserted at child index zero. The final tree therefore has the same
-    outer-to-inner order without keeping extra storage-owned entities alive.
-    */
-    for (uint32_t remaining = max_loop_count, extruder_idx = 0, nb_skirts = 1; remaining > 0; --remaining) {
-        const bool first_layer_only = remaining <= (n_skirts_first_layer - n_skirts);
-        const extruder_index_t extruder_id = extruders[extruders.size() - (1 + extruder_idx)];
-        const c_flow flow = skirt_flow(print, extruder_id);
-        distance += flow.spacing / 2;
-
-        const ClipperContext clipper(storage);
-        StoredPolygonCollection loops =
-            clipper_offset(clipper(convex_hull_polygon.readonly()), double(distance), CLIPPER_JOIN_ROUND,
-                           double(std::max<coord_t>(SCALED_EPSILON, flow.width / 10)))
-                .to_polygon_collection();
-        uint32_t loop_idx = 0;
-        for (; loop_idx < loops.size(); ++loop_idx) {
-            Polygon candidate = loops[loop_idx];
-            if (!candidate.empty() && candidate.is_valid())
+    const coord_t top_z = skirt_top_print_z(config, objects);
+    std::set<coord_t> candidates;
+    for (const Object &object : objects)
+        for (uint32_t i = 0; i < object.layer_count(); ++i) {
+            const coord_t print_z = object.layer(i).print_z();
+            if (print_z > top_z)
                 break;
+            if (print_z > first_print_z)
+                candidates.insert(print_z);
         }
-        if (loop_idx == loops.size())
-            break;
+    if (candidates.empty())
+        return {};
 
-        Polygon loop = loops[loop_idx];
-        StoredExtrusionEntity entity = make_skirt_loop(storage, loop, flow, min_first_layer_height);
-        distance += flow.spacing / 2;
-
-        if (!entity.empty()) {
-            if (n_skirts_first_layer > n_skirts) {
-                if (first_layer_only) {
-                    const uint32_t inserted_idx = output.first_layer.insert_child_move(0, entity.mutable_view());
-                    if (is_invalid_index(inserted_idx))
-                        throw std::runtime_error("Default skirt generator could not add first-layer skirt loop.");
-                } else {
-                    StoredExtrusionEntity first_layer_entity(storage, entity.readonly());
-                    const uint32_t inserted_idx = output.first_layer.insert_child_move(0, first_layer_entity.mutable_view());
-                    if (is_invalid_index(inserted_idx))
-                        throw std::runtime_error("Default skirt generator could not add first-layer skirt copy.");
-                }
+    const SkirtLayerHeightLimits limits = skirt_layer_height_limits(config, extruders);
+    // Round the comparison limits outward on the grid used to store layer Z.
+    const coord_t min_grid = limits.min_motor / SCALED_LAYER_Z_STEP * SCALED_LAYER_Z_STEP;
+    const coord_t max_grid = (limits.max_motor + SCALED_LAYER_Z_STEP - 1) / SCALED_LAYER_Z_STEP * SCALED_LAYER_Z_STEP;
+    std::vector<coord_t> result;
+    coord_t raw_z = first_print_z;
+    coord_t previous_z = first_print_z;
+    for (coord_t target_z : candidates) {
+        // Advance on the motor grid, not from the rounded height of the last published step.
+        while (target_z - previous_z > max_grid) {
+            raw_z += limits.max_motor;
+            const coord_t step_z = scale_to_layer_coord(unscaled(raw_z));
+            if (step_z >= target_z)
+                break;
+            if (step_z - previous_z > SCALED_LAYER_Z_STEP) {
+                previous_z = step_z;
+                result.push_back(step_z);
             }
-
-            if (!first_layer_only) {
-                const uint32_t inserted_idx = output.skirt.insert_child_move(0, entity.mutable_view());
-                if (is_invalid_index(inserted_idx))
-                    throw std::runtime_error("Default skirt generator could not add skirt loop.");
-            }
-
-            /*
-            The first child insertion turns an empty entity into a generic
-            collection and the host default for such collections is sortable.
-            Skirt loops are intentionally ordered from outside to inside, so
-            reapply the step contract after insertions have created children.
-            */
-            output.skirt.disable_sort().disable_reverse();
-            output.first_layer.disable_sort().disable_reverse();
         }
-
-        if (print_config.get("min_skirt_length").get_float() > 0.0 && !first_layer_only) {
-            extruded_length[extruder_idx] += unscaled(loop.length()) * e_per_mm(print, extruder_id, flow.mm3_per_mm);
-            if (extruded_length[extruder_idx] < print_config.get("min_skirt_length").get_float()) {
-                if (remaining == 1 && extruded_length[extruder_idx] > 0.0)
-                    ++remaining;
-            } else if (extruder_idx + 1 < extruders.size()) {
-                if (nb_skirts < current_lines_per_extruder) {
-                    ++nb_skirts;
-                } else {
-                    current_lines_per_extruder = lines_per_extruder;
-                    nb_skirts = 1;
-                    ++extruder_idx;
-                }
-            }
+        if (target_z - previous_z >= min_grid) {
+            raw_z = previous_z = target_z;
+            result.push_back(target_z);
         }
     }
-
-    const c_flow hull_flow = skirt_flow(print, extruders.back());
-    output.convex_hull_points =
-        clipper_offset(ClipperContext(storage)(convex_hull_polygon.readonly()),
-                       double(distance + hull_flow.spacing / 2), CLIPPER_JOIN_ROUND, double(scale_d(0.1)))
-            .to_polygon_collection();
-    return output;
+    return result;
 }
 
-StoredExPolygonCollection skirt_subject_from_extrusion(storage_handle *storage, const StoredExtrusionEntity &extrusion)
+void publish_upper_skirt_layers(PluginCall call,
+                                orchestrator_handle *orchestrator, const Print &print, const Object &object,
+                                const std::vector<OwnedAdhesionExtrusionPart> &pattern, coord_t first_print_z,
+                                const std::vector<coord_t> &print_zs, std::optional<uint32_t> owner_instance)
 {
-    StoredExPolygonCollection stored_subject(storage);
-    const Slic3r::ExtrusionEntity *native =
-        reinterpret_cast<const Slic3r::ExtrusionEntity *>(extrusion.readonly().handle());
-    if (native == nullptr || native->empty())
-        return stored_subject;
-
-    const Slic3r::Polygons coverage = native->polygons_covered_by_width(float(SCALED_EPSILON));
-    Slic3r::ExPolygons subject = coverage.empty() ? Slic3r::ExPolygons{} : union_ex(coverage);
-    for (const Slic3r::ExPolygon &expolygon : subject)
-        stored_subject.push_back(ExPolygon(reinterpret_cast<const expolygon_handle *>(&expolygon)));
-    return stored_subject;
-}
-
-bool publish_skirt_tree(storage_handle *storage,
-                        orchestrator_handle *orchestrator,
-                        const Print &print,
-                        const Object &object,
-                        const Layer &reference_layer,
-                        StoredExtrusionEntity &extrusion,
-                        raw_layer_adhesion_flag flags,
-                        std::optional<uint32_t> owner_instance)
-{
-    if (extrusion.empty())
-        return true;
-
-    StoredExPolygonCollection subject = skirt_subject_from_extrusion(storage, extrusion);
+    storage_handle *storage = call.storage();
+    const StoredExPolygonCollection subject = adhesion_subject_from_extrusions(storage, skirt_parts(pattern));
     if (subject.empty())
-        return false;
+        throw std::runtime_error("Default skirt generator could not compute upper skirt coverage.");
 
-    return publish_adhesion_extrusion_to_auxiliary_layer(storage,
-                                                         orchestrator,
-                                                         print,
-                                                         object,
-                                                         subject.readonly(),
-                                                         reference_layer.height(),
-                                                         reference_layer.print_z(),
-                                                         reference_layer.slice_z(),
-                                                         RAW_LAYER_ADHESION_KIND_SKIRT,
-                                                         flags,
-                                                          extrusion.mutable_view(), owner_instance);
+    coord_t previous_z = first_print_z;
+    for (coord_t print_z : print_zs) {
+        call.throw_if_cancelled();
+        const coord_t height = print_z - previous_z;
+        const std::vector<OwnedAdhesionExtrusionPart> copies = clone_skirt_trees(storage, pattern);
+        for (const OwnedAdhesionExtrusionPart &copy : copies)
+            set_skirt_loop_height(copy.extrusion.mutable_view(), unscaled(height));
+        // The slice plane lies halfway through the new layer. Odd heights round down by one storage unit.
+        if (!publish_adhesion_extrusions_to_auxiliary_layer(
+                storage, orchestrator, print, object, subject.readonly(), height, print_z, print_z - height / 2,
+                RAW_LAYER_ADHESION_KIND_SKIRT, 0, skirt_parts(copies), owner_instance))
+            throw std::runtime_error("Default skirt generator could not publish an upper skirt layer.");
+        previous_z = print_z;
+    }
+}
+
+std::vector<OwnedAdhesionExtrusionPart> clone_skirt_trees(
+    storage_handle *storage, const std::vector<OwnedAdhesionExtrusionPart> &trees)
+{
+    std::vector<OwnedAdhesionExtrusionPart> copies;
+    copies.reserve(trees.size());
+    for (const OwnedAdhesionExtrusionPart &tree : trees)
+        copies.push_back({tree.extruder_id, StoredExtrusionEntity(storage, tree.extrusion.readonly())});
+    return copies;
+}
+
+std::vector<AdhesionExtrusionPart> skirt_parts(const std::vector<OwnedAdhesionExtrusionPart> &trees)
+{
+    std::vector<AdhesionExtrusionPart> parts;
+    parts.reserve(trees.size());
+    for (const OwnedAdhesionExtrusionPart &tree : trees)
+        parts.push_back({tree.extruder_id, tree.extrusion.mutable_view()});
+    return parts;
+}
+
+void set_skirt_loop_height(MutableExtrusionEntity entity, double height_mm)
+{
+    if (entity.get(EPropertyAttributes::key) != nullptr) {
+        EPropertyAttributes &attributes = entity.get_or_add(EPropertyAttributes::key);
+        const double width_mm = static_cast<const c_extrusion_property_attributes &>(attributes).width;
+        // Subtract the missing corners of the rounded bead to obtain the deposited area.
+        const double spacing_mm = width_mm - height_mm * k_rounding_overlap;
+        if (height_mm <= 0. || width_mm <= 0. || spacing_mm <= 0.)
+            throw std::runtime_error("Skirt flow produced a non-positive height, width, or spacing.");
+        attributes.height(float(height_mm)).mm3_per_mm(height_mm * spacing_mm);
+    }
+    for (uint32_t child = 0; child < entity.child_count(); ++child)
+        set_skirt_loop_height(entity.child_mutable(child), height_mm);
+}
+
+coord_t skirt_top_print_z(const Config &config, const std::vector<Object> &objects)
+{
+    const bool full_height = has_infinite_skirt(config);
+    const uint32_t skirt_height = uint32_t(std::max(1, config.get("skirt_height").get_int()));
+    coord_t top_z = 0;
+    for (const Object &object : objects) {
+        const uint32_t count = full_height ? object.layer_count() : std::min(skirt_height, object.layer_count());
+        if (count != 0)
+            top_z = std::max(top_z, object.layer(count - 1).print_z());
+    }
+    return top_z;
+}
+
+SkirtLayerHeightLimits skirt_layer_height_limits(const Config &config, const std::vector<extruder_index_t> &extruders)
+{
+    const ConfigOption nozzle_opt = config.get("nozzle_diameter");
+    const ConfigOption min_opt = config.get("min_layer_height");
+    const ConfigOption max_opt = config.get("max_layer_height");
+    const coord_t z_step = scale_i(config.get("z_step").get_float());
+    coord_t min_height = 0;
+    coord_t max_height = std::numeric_limits<coord_t>::max();
+    for (extruder_index_t extruder_id : extruders) {
+        const uint32_t idx = uint32_t(extruder_id);
+        const uint32_t nozzle_idx = idx < nozzle_opt.size() ? idx : 0;
+        const uint32_t min_idx = idx < min_opt.size() ? idx : 0;
+        const uint32_t max_idx = idx < max_opt.size() ? idx : 0;
+        const double nozzle = nozzle_opt.get_float(nozzle_idx);
+        const double min_mm = min_layer_height_mm(min_opt.get_effective_value(nozzle, min_idx), nozzle);
+        const double max_mm = max_layer_height_mm(max_opt.get_effective_value(nozzle, max_idx),
+                                                  max_opt.is_enabled(max_idx), nozzle);
+        const coord_t extruder_min = check_z_step(scale_i(min_mm), z_step);
+        const coord_t extruder_max = check_z_step(std::max(extruder_min, scale_i(max_mm)), z_step);
+        min_height = std::max(min_height, extruder_min);
+        max_height = std::min(max_height, extruder_max);
+    }
+    // A gap of one storage grid unit is too small to publish.
+    const coord_t max_motor = std::max<coord_t>(max_height, 2 * SCALED_LAYER_Z_STEP);
+    const coord_t min_motor = std::clamp<coord_t>(min_height, 2 * SCALED_LAYER_Z_STEP, max_motor);
+    return {min_motor, max_motor};
 }
 
 Layer first_print_layer_or_throw(const std::vector<Object> &objects)
 {
-    for (const Object &object : objects)
-        if (object.layer_count() > 0)
-            return object.layer(0);
-    throw std::runtime_error("Default skirt generator could not find a first object layer.");
-}
-
-void publish_print_skirt(storage_handle *storage,
-                         orchestrator_handle *orchestrator,
-                         const Print &print,
-                         const std::vector<Object> &objects,
-                         SkirtOutput &output)
-{
-    const Object auxiliary_object = print.auxiliary_object();
-    const Layer reference_layer = first_print_layer_or_throw(objects);
-    if (!publish_skirt_tree(storage, orchestrator, print, auxiliary_object, reference_layer, output.skirt, 0))
-        throw std::runtime_error("Default skirt generator could not publish print skirt.");
-    if (!publish_skirt_tree(storage,
-                            orchestrator,
-                            print,
-                            auxiliary_object,
-                            reference_layer,
-                            output.first_layer,
-                            RAW_LAYER_ADHESION_FLAG_FIRST_LAYER_ONLY))
-        throw std::runtime_error("Default skirt generator could not publish first-layer skirt.");
-}
-
-void publish_object_skirt(storage_handle *storage,
-                          orchestrator_handle *orchestrator,
-                          const Print &print,
-                          const Object &object,
-                          SkirtOutput &output,
-                          std::optional<uint32_t> owner_instance)
-{
-    if (object.layer_count() == 0)
-        return;
-
-    const Layer reference_layer = object.layer(0);
-    if (!publish_skirt_tree(storage, orchestrator, print, object, reference_layer, output.skirt, 0, owner_instance))
-        throw std::runtime_error("Default skirt generator could not publish object skirt.");
-    if (!publish_skirt_tree(storage,
-                            orchestrator,
-                            print,
-                            object,
-                            reference_layer,
-                            output.first_layer,
-                            RAW_LAYER_ADHESION_FLAG_FIRST_LAYER_ONLY, owner_instance))
-        throw std::runtime_error("Default skirt generator could not publish object first-layer skirt.");
-}
-
-Slic3r::ExPolygons local_skirt_coverage(const SkirtOutput &output)
-{
-    Slic3r::Polygons coverage;
-    for (const StoredExtrusionEntity *tree : {&output.skirt, &output.first_layer}) {
-        const Slic3r::ExtrusionEntity *native =
-            reinterpret_cast<const Slic3r::ExtrusionEntity *>(tree->readonly().handle());
-        if (native == nullptr || native->empty()) continue;
-        Slic3r::Polygons part = native->polygons_covered_by_width(float(SCALED_EPSILON));
-        coverage.insert(coverage.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
+    std::optional<Layer> first;
+    for (const Object &object : objects) {
+        if (object.layer_count() == 0)
+            continue;
+        const Layer layer = object.layer(0);
+        if (!first || layer.print_z() < first->print_z())
+            first = layer;
     }
-    return Slic3r::union_ex(coverage);
-}
-
-SkirtArea make_skirt_area(Slic3r::ExPolygons polygons, const c_point shift, const bool fill_holes)
-{
-    for (Slic3r::ExPolygon &area : polygons) {
-        area.translate(shift.x, shift.y);
-        if (fill_holes) area.holes.clear();
-    }
-    SkirtArea out;
-    out.polygons = Slic3r::union_ex(polygons);
-    for (const Slic3r::ExPolygon &area : out.polygons) out.box.merge(area.contour.points);
-    return out;
-}
-
-bool skirt_envelope_overlaps(const SkirtArea &envelope, const SkirtArea &other)
-{
-    return envelope.box.defined && other.box.defined && envelope.box.overlap(other.box) &&
-        !Slic3r::intersection_ex(envelope.polygons, other.polygons).empty();
+    if (!first)
+        throw std::runtime_error("Default skirt generator could not find a first object layer.");
+    return *first;
 }
 
 std::vector<std::vector<LocalSkirtGeometry>> prepare_local_skirt_geometry(
-    const Print &print, const std::vector<std::vector<SkirtOutput>> &outputs, SkirtArea &global)
+    storage_handle *storage, const Print &print, const std::vector<std::vector<SkirtOutput>> &outputs, SkirtArea &global)
 {
     std::vector<std::vector<LocalSkirtGeometry>> geometry(print.object_count());
     // Global auxiliary geometry has no real-instance owner, even when it surrounds only this object.
@@ -893,7 +1069,15 @@ std::vector<std::vector<LocalSkirtGeometry>> prepare_local_skirt_geometry(
             const c_point placement = object.instance_shift(copy);
             LocalSkirtGeometry &cached = geometry[object_idx][copy];
             cached.body = make_skirt_area(first->lslices(), placement);
-            cached.skirt = make_skirt_area(local_skirt_coverage(outputs[object_idx][copy]), placement);
+            const SkirtOutput &output = outputs[object_idx][copy];
+            std::vector<AdhesionExtrusionPart> parts;
+            parts.reserve(output.skirt.size() + output.first_layer.size());
+            for (const std::vector<OwnedAdhesionExtrusionPart> *trees : {&output.skirt, &output.first_layer})
+                for (const OwnedAdhesionExtrusionPart &tree : *trees)
+                    parts.push_back({tree.extruder_id, tree.extrusion.mutable_view()});
+            StoredExPolygonCollection coverage = adhesion_subject_from_extrusions(storage, parts);
+            cached.skirt = make_skirt_area(
+                std::move(*reinterpret_cast<Slic3r::ExPolygons *>(coverage.mutable_handle())), placement);
             cached.envelope = make_skirt_area(cached.skirt.polygons, {}, true);
         }
         // Enumerate a common layer's K projections once, not again inside each of the K copy comparisons.
@@ -942,84 +1126,22 @@ std::string local_skirt_conflict(const std::vector<std::vector<LocalSkirtGeometr
     return {};
 }
 
-void generate_default_skirt(PluginCall call, const run_ctx_skirt_brim &payload, orchestrator_handle *orchestrator)
+SkirtArea make_skirt_area(Slic3r::ExPolygons polygons, const c_point shift, const bool fill_holes)
 {
-    assert(payload.print != nullptr);
-
-    const SkirtBrimStep step(&payload);
-    const Print print = step.print();
-    const Config print_config = print.config();
-    if (!has_skirt_work(print_config))
-        return;
-
-    storage_handle *storage = call.storage();
-    // The API exposes the stored selection; with one active builder it can differ from the effective selection.
-    if (print_config.get("print_plan_builder").serialize() == "ordering.plan_builder.by_object" &&
-        print_config.float_or_default("complete_objects_step", 0.) == 0. &&
-        !print_config.get("complete_objects_one_skirt").get_bool()) {
-        std::vector<std::vector<SkirtOutput>> outputs(print.object_count());
-        for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
-            call.throw_if_cancelled();
-            const Object object = print.object(object_idx);
-            for (uint32_t instance = 0; instance < object.instance_count(); ++instance)
-                outputs[object_idx].push_back(make_skirt(storage, step, print, std::vector<Object>{ object }, true, instance));
-        }
-        // Record all decisions before publication; newly published skirts must not alter later decisions.
-        SkirtArea global;
-        const std::vector<std::vector<LocalSkirtGeometry>> geometry = prepare_local_skirt_geometry(print, outputs, global);
-        std::vector<std::vector<bool>> accepted(print.object_count());
-        std::vector<std::vector<std::string>> reasons(print.object_count());
-        for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx)
-            for (uint32_t instance = 0; instance < print.object(object_idx).instance_count(); ++instance) {
-                call.throw_if_cancelled();
-                reasons[object_idx].push_back(local_skirt_conflict(geometry, global, object_idx, instance));
-                accepted[object_idx].push_back(reasons[object_idx].back().empty());
-            }
-        const std::vector<std::vector<bool>> eligible = accepted;
-        std::string warnings;
-        for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
-            const Object object = print.object(object_idx);
-            for (uint32_t instance = 0; instance < object.instance_count(); ++instance) {
-                call.throw_if_cancelled();
-                const std::string reason = reasons[object_idx][instance].empty() ?
-                    local_skirt_conflict(geometry, global, object_idx, instance, &eligible) : reasons[object_idx][instance];
-                accepted[object_idx][instance] = reason.empty();
-                if (!reason.empty()) {
-                    warnings += "\n'" + object.name() + "', instance " +
-                        std::to_string(instance + 1) + ": " + reason + ".";
-                }
-            }
-        }
-        if (!warnings.empty()) {
-            const std::string message = "Local skirt omitted:" + warnings;
-            call.warning(message.c_str());
-        }
-        for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
-            const Object object = print.object(object_idx);
-            bool common = std::all_of(accepted[object_idx].begin(), accepted[object_idx].end(), [](bool value) { return value; });
-            for (uint32_t idx = 0; idx < object.auxiliary_layer_count(); ++idx)
-                common = common && !layer_instance_owner(object.auxiliary_layer(idx));
-            for (uint32_t instance = 0; instance < object.instance_count(); ++instance) {
-                if (!accepted[object_idx][instance]) continue;
-                publish_object_skirt(storage, orchestrator, print, object, outputs[object_idx][instance],
-                                     common ? std::nullopt : std::optional<uint32_t>(instance));
-                if (common) break;
-            }
-        }
-        return;
+    for (Slic3r::ExPolygon &area : polygons) {
+        area.translate(shift.x, shift.y);
+        if (fill_holes) area.holes.clear();
     }
+    SkirtArea out;
+    out.polygons = Slic3r::union_ex(polygons);
+    for (const Slic3r::ExPolygon &area : out.polygons) out.box.merge(area.contour.points);
+    return out;
+}
 
-    std::vector<Object> objects;
-    objects.reserve(print.object_count());
-    for (uint32_t object_idx = 0; object_idx < print.object_count(); ++object_idx) {
-        call.throw_if_cancelled();
-        objects.push_back(print.object(object_idx));
-    }
-    call.throw_if_cancelled();
-    SkirtOutput output = make_skirt(storage, step, print, objects, false);
-    call.throw_if_cancelled();
-    publish_print_skirt(storage, orchestrator, print, objects, output);
-    call.throw_if_cancelled();
+bool skirt_envelope_overlaps(const SkirtArea &envelope, const SkirtArea &other)
+{
+    return envelope.box.defined && other.box.defined && envelope.box.overlap(other.box) &&
+        !Slic3r::intersection_ex(envelope.polygons, other.polygons).empty();
 }
 
 void initialize_default_skirt_generator_settings(orchestrator_handle *orchestrator)

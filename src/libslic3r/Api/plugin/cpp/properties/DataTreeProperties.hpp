@@ -20,8 +20,10 @@ and are instantiated only after the caller's concrete layer view is complete.
 
 LayerInstanceProperty marks object-local auxiliary geometry for one physical
 instance; without it, the geometry is a common pattern for every instance.
-The global auxiliary object already uses plate coordinates and does not use
-this marker. Producers initialize reserved to zero before publishing a layer:
+The global auxiliary object already uses plate coordinates. When collecting
+its layers, use just instance 0 with zero shift, without calling either
+helper or reading this marker. Local producers initialize reserved to zero
+before publishing a layer:
 
     LayerInstanceProperty &owner = layer.mutable_properties().get_or_add(LayerInstanceProperty::key);
     owner.object_instance_idx = instance_index;

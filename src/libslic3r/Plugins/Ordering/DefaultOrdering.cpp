@@ -13,7 +13,8 @@
 namespace slic3r_api { namespace Ordering { namespace DefaultOrderingPlugin {
 
 /*
-Default ordering registers five phases and three alternative tree providers.
+Default ordering registers the plan builders, three alternative tree providers
+and the passes that prepare and finish their work.
 
 This file intentionally contains only the aggregate registration entry point
 used by the built-in plugin loader. Each phase lives in its own source file so
@@ -27,7 +28,14 @@ others:
   - AdvancedExtrusionTreeOrdering.cpp prepares parallel seam-aware tree work;
   - XYSerpentineExtrusionTreeOrdering.cpp provides a deterministic spatial S;
   - DefaultExtrusionTreeOrdering.cpp remains the functional fallback that fixes
-    internal trees and replaces estimates with exact endpoints.
+    internal trees and replaces estimates with exact endpoints;
+  - WipeIntoFirstOrdering.cpp moves geometry that can receive purge to the
+    head of its tool visit;
+  - FirstLayerPrimingOrdering.cpp moves the plate skirt to the head of its
+    lowest visits so it prints before the other geometry there.
+
+    register_default_ordering_plugins()
+        calls each file's registration entry point; the host orders them by priority.
 */
 // Register permanent borrowed ordering providers with the orchestrator; registration failures propagate.
 void register_default_ordering_plugins(orchestrator_handle *orch);
@@ -43,6 +51,7 @@ void register_default_ordering_plugins(orchestrator_handle *orch)
     register_advanced_extrusion_tree_ordering_plugin(orch);
     register_xy_serpentine_extrusion_tree_ordering_plugin(orch);
     register_default_extrusion_tree_ordering_plugin(orch);
+    register_first_layer_priming_ordering_plugin(orch);
 }
 
 }}} // namespace slic3r_api::Ordering::DefaultOrderingPlugin

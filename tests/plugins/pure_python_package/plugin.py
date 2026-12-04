@@ -2,13 +2,16 @@
 
 register_plugin returns providers for metadata, initialization, pipeline sessions
 and perimeter hook dispatch. The perimeter providers report tree events
-to a bounded rendezvous exported by the test executable.
+to a bounded rendezvous exported by the test executable. The ordering probe
+registers and reads back entries in a host-owned object instance catalog.
 """
 
 import ctypes
 import weakref
 
-from slic3r_datatree_views import LayerSupportProperty
+from slic3r_datatree_views import LayerSupportProperty, Print
+from slic3r_geometry_views import StoredPolygon
+from slic3r_printing_plan_views import MutablePrintingPlan, model_instance_numbers
 from slic3r_api import (
     STEP_POST_SLICING,
     STEP_ORDERING,
@@ -57,6 +60,50 @@ class FreezeCapabilityPlugin(PluginPipeline):
     def pipeline_run(self, execution, session):
         """Emit a diagnostic so the caller can observe entry into run."""
         execution.call.report_warning("python freeze witness entered run")
+
+
+class PlateCatalogProbe(PluginPipeline):
+    """Register the plate, two model copies and a synthetic tower in the host's plan."""
+
+    def __init__(self, api):
+        """Create a disabled ordering probe that borrows its API from the loader."""
+        super().__init__("python.test.catalog.plate", STEP_ORDERING, exclusive_group="")
+        self.api = api
+
+    def pipeline_setup(self, execution):
+        """Create an empty session; the probe borrows its inputs only during run."""
+        return Session()
+
+    def pipeline_run(self, execution, session):
+        """Register and read back the entries without retaining any borrowed views."""
+        payload = execution.payload
+        plan = MutablePrintingPlan(self.api, payload.plan)
+        print_view = Print(self.api, payload.print)
+        plate = print_view.auxiliary_object()
+        plate_id = plan.find_or_add_object_instance(plate, 0)
+        if plate_id != 0 or plan.find_or_add_object_instance(plate, 0) != plate_id:
+            raise AssertionError("Plate registration did not reuse catalog ID zero")
+        entry = plan.object_instance(plate_id)
+        if (not entry.has_object() or entry.object().c_handle().value != plate.c_handle().value
+                or entry.is_model_backed() or entry.has_projected_outline()
+                or not entry.name() or entry.object_instance_idx() != 0):
+            raise AssertionError("Invalid plate descriptor")
+        try:
+            plan.find_or_add_object_instance(plate, 1)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Plate accepted a second local instance")
+        part = print_view.object(0)
+        for copy in (1, 0):
+            if plan.find_or_add_object_instance(part, copy) != 2 - copy:
+                raise AssertionError("Unexpected model copy ID")
+        with StoredPolygon(self.api, execution.call.execution_storage()) as outline:
+            outline.insert_array(0, [(0, 0), (100, 0), (0, 100)])
+            if plan.add_synthetic_object_instance("Tower", outline) != 3:
+                raise AssertionError("Unexpected synthetic tower ID")
+        if model_instance_numbers(plan) != [None, 0, 1, None]:
+            raise AssertionError("Unexpected model instance numbers")
 
 
 class RegistrationLifetimeProbe(PluginPipeline):
@@ -279,7 +326,7 @@ def register_plugin(api):
     from last_steps_probe import WipeManagerProbe, WriterProbe
 
     # The runtime only activates named production fixtures; these probes stay inactive.
-    return [ExternalPackageRootPlugin(), FreezeCapabilityPlugin(api), RegistrationLifetimeProbe(),
+    return [ExternalPackageRootPlugin(), FreezeCapabilityPlugin(api), PlateCatalogProbe(api), RegistrationLifetimeProbe(),
             PolyholesCancellationProbe(api),
             *(InitializationFailureProbe(suffix) for suffix in ("", ".long", ".unprintable")),
             *(PipelineProbe(case, api) for case in ("success", "skip", "none", "setup_error",

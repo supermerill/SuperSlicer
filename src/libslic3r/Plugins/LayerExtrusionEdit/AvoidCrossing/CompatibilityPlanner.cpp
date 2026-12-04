@@ -23,14 +23,14 @@ avoid_crossing_not_first_layer is enabled, the target's first layer is excluded,
 including layers at the same print Z.
 If either endpoint has no region island or that island has no regions,
 avoidance is disabled.
-Endpoints without a valid object instance, including global skirt and brim,
+Endpoints without a valid model instance, including global skirt and brim,
 never enable avoidance.
 
 crosses() copies the target's geometry, region settings and averaged spacing
 through public API views, then subtracts the target instance shift from the route.
 PerimeterCrossing tests that route against boundaries of prepared interior areas,
-not extrusion centerlines, keeping top surfaces as interior. Missing or different
-object provenance counts as a crossing.
+not extrusion centerlines, keeping top surfaces as interior. Missing, different
+or non-model provenance counts as a crossing.
 
 Each planner owns its copied inputs and one crossing cache per target layer and
 tool. Geometry operations use worker scratch and poll the copied cancellation
@@ -102,7 +102,7 @@ c_point CompatibilityPlanner::local_point(const c_point point, const TravelEndpo
 
 bool CompatibilityPlanner::endpoint_enables_avoidance(const TravelEndpoint &endpoint) const
 {
-    // Global skirt and brim regions have no object instance for local coordinates.
+    // Global skirt and brim are not model parts, even when they have regional settings.
     if (!endpoint_has_object_instance(endpoint))
         return false;
 
@@ -128,11 +128,11 @@ bool CompatibilityPlanner::endpoint_enables_avoidance(const TravelEndpoint &endp
 
 bool CompatibilityPlanner::endpoint_has_object_instance(const TravelEndpoint &endpoint) const
 {
-    if (!endpoint.region_island.valid() || endpoint.region_island.region_count() == 0 ||
-        endpoint.printing_catalog_id == SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE ||
-        endpoint.printing_catalog_id >= m_plan.object_instance_count()) return false;
+    if (!endpoint.region_island.valid() || endpoint.region_island.region_count() == 0)
+        return false;
+    const PrintingObjectInstance instance = m_plan.object_instance(endpoint.printing_catalog_id);
     const Object object = endpoint.region_island.region(0).layer().object();
-    return m_plan.object_instance(endpoint.printing_catalog_id).object_instance_idx() < object.instance_count();
+    return instance.is_model_backed() && instance.object_instance_idx() < object.instance_count();
 }
 
 const AC::Input &CompatibilityPlanner::input_for(const Layer &layer)
@@ -175,7 +175,10 @@ bool CompatibilityPlanner::crosses(const TravelEndpoint &source,
         return true;
     if (target.printing_catalog_id >= m_plan.object_instance_count())
         throw std::runtime_error("A retraction refers to an invalid object instance.");
-    const uint64_t instance = m_plan.object_instance(target.printing_catalog_id).object_instance_idx();
+    const PrintingObjectInstance catalog_entry = m_plan.object_instance(target.printing_catalog_id);
+    if (!catalog_entry.is_model_backed())
+        return true;
+    const uint64_t instance = catalog_entry.object_instance_idx();
     if (instance >= object.instance_count())
         throw std::runtime_error("A retraction refers to an invalid object copy.");
     const c_point shift = object.instance_shift(static_cast<size_t>(instance));

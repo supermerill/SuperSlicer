@@ -2193,6 +2193,10 @@ TEST_CASE("Default firmware exports different object layer heights in the by-lay
 
     // Object labels identify which first positive-E XY movement must follow
     // its own extrusion-height marker within the shared print-Z group.
+    const uint32_t first_id = Test::Plugins::catalog_id_for_source(plan, mixed_layer->layers[0]->object(), 0);
+    const uint32_t second_id = Test::Plugins::catalog_id_for_source(plan, mixed_layer->layers[1]->object(), 0);
+    REQUIRE(plan.object_instance(first_id) != nullptr);
+    REQUIRE(plan.object_instance(second_id) != nullptr);
     GCodeReader object_reader;
     int32_t current_object = -1;
     double current_height = 0.0;
@@ -2200,7 +2204,7 @@ TEST_CASE("Default firmware exports different object layer heights in the by-lay
     bool second_object_height_seen = false;
     bool first_object_extrusion_seen = false;
     bool second_object_extrusion_seen = false;
-    object_reader.parse_buffer(output, [&current_object, &current_height,
+    object_reader.parse_buffer(output, [first_id, second_id, &current_object, &current_height,
                                         &first_object_height_seen,
                                         &second_object_height_seen,
                                         &first_object_extrusion_seen,
@@ -2212,18 +2216,18 @@ TEST_CASE("Default firmware exports different object layer heights in the by-lay
             current_object = std::stoi(comment.substr(object_marker + 26));
         else if (comment.rfind("HEIGHT:", 0) == 0) {
             current_height = std::stod(comment.substr(7));
-            if (current_object == 0 && !first_object_extrusion_seen)
+            if (current_object == int32_t(first_id) && !first_object_extrusion_seen)
                 first_object_height_seen = true;
-            if (current_object == 1 && !second_object_extrusion_seen)
+            if (current_object == int32_t(second_id) && !second_object_extrusion_seen)
                 second_object_height_seen = true;
         }
         if (line.extruding(state) && line.dist_XY(state) > 0.) {
-            if (current_object == 0 && !first_object_extrusion_seen &&
+            if (current_object == int32_t(first_id) && !first_object_extrusion_seen &&
                 state.z() == Approx(0.8)) {
                 CHECK(first_object_height_seen);
                 CHECK(current_height == Approx(0.2));
                 first_object_extrusion_seen = true;
-            } else if (current_object == 1 && !second_object_extrusion_seen &&
+            } else if (current_object == int32_t(second_id) && !second_object_extrusion_seen &&
                        state.z() == Approx(0.8)) {
                 CHECK(second_object_height_seen);
                 CHECK(current_height == Approx(0.3));

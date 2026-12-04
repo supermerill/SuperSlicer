@@ -4,7 +4,8 @@ against the owning Print. Box models distinguish the default, part-override,
 modifier and ignored negative-volume cases at the chosen Z. Tests build auxiliary
 regions and compare their assignments and areas, then check surface transfer and
 native slice/island reconstruction. These checks cover publication as well as
-the geometry that remains owned by the Print.
+the geometry that remains owned by the Print. The mesh-mask error test checks
+that an incomplete auxiliary layer is removed while existing layers remain.
 
 A supported roof is fully processed to obtain object and support islands. Its
 C getter must borrow exactly the native perimeter-slice collection, and the C++
@@ -16,12 +17,21 @@ Test scenes
 |-- box models: check default/override/modifier assignment and that negative volumes
 |   do not further clip the supplied subject
 |-- generic and print-level auxiliary layers: check ownership and region helpers
+|-- mesh-mask error: check exception propagation and removal of only the new layer
 |-- surface publication: check transfer, clearing and rejection on object layers
 |-- layer-height ranges: check every configured range
 |-- native island writes: compare slices, islands, infill areas and bounding boxes
+|-- overlap detachment
+|   |-- build_up_down_graph(): link consecutive auxiliary test layers
+|   |-- detach_overlap_links(): clear only affected neighbor references
+|   |-- set_islands(): replace islands and clear affected neighbor references
+|   |-- object_remove_auxiliary_layer(): remove one layer and clear affected neighbor references
+|   `-- remove_auxiliary_layers(): count selections and verify survivor order
 `-- supported roof: compare C/C++ borrowed perimeter slices with native collections
 */
 #include <catch2/catch.hpp>
+
+#include <array>
 
 #include "plugin_test_helpers.hpp"
 #include "test_data.hpp"
@@ -38,6 +48,7 @@ Test scenes
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/NativeAdhesionLayerHelpers.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/PrintRegion.hpp"
@@ -413,6 +424,32 @@ TEST_CASE("Auxiliary layer helper splits subject into default, part and modifier
     CHECK(has_modifier_region);
 }
 
+// Trigger a mesh slicing error after creating the new layer. Verify only the new layer is removed.
+TEST_CASE("Auxiliary layer helper removes the new layer when region assignment throws",
+          "[plugins][auxiliary-layer][regions]")
+{
+    Model model = make_auxiliary_region_model(true, false, false);
+    Print print;
+    init_print_from_model(model, print);
+
+    PrintObject &object = print.object(0);
+    const slic3r_api::Object view = object_view(object);
+    const slic3r_api::Layer existing = view.add_auxiliary_layer(scale_i(1.), scale_i(1.), scale_i(0.5));
+    REQUIRE(existing.valid());
+    const size_t layer_count = object.auxiliary_layers().size();
+
+    // Only the mesh slicer reads the closing radius; the host still creates the auxiliary layer.
+    const_cast<PrintObjectConfig &>(object.config()).slice_closing_radius.value = -1.;
+    PluginStorage storage;
+    const ExPolygons subject{rectangle_expolygon(-2., -2., 2., 2.)};
+    CHECK_THROWS_WITH(slic3r_api::build_auxiliary_layer_regions_from_subject(
+                          reinterpret_cast<storage_handle *>(&storage), print_view(print), view,
+                          expolygons_view(subject), scale_i(1.), scale_i(2.), scale_i(1.5)),
+                      "The TriangleMesh slicing arguments are invalid.");
+    REQUIRE(object.auxiliary_layers().size() == layer_count);
+    CHECK(object_get_auxiliary_layer(view.handle(), 0) == existing.handle());
+}
+
 TEST_CASE("Auxiliary layer helper ignores negative volumes by default",
           "[plugins][auxiliary-layer][regions]")
 {
@@ -594,6 +631,80 @@ TEST_CASE("Layer native island writes publish consistent slices, islands and inf
     REQUIRE(layer.island(0).infill_areas_bboxes().size() == areas.size());
     for (size_t idx = 0; idx < areas.size(); ++idx)
         CHECK(layer.island(0).infill_areas_bboxes()[idx] == get_extents(areas[idx]));
+}
+
+// Prove that link detachment, island replacement and layer removal clear reciprocal links across layers.
+TEST_CASE("Auxiliary island edits detach reciprocal overlap links", "[plugins][auxiliary-layer][islands]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    PrintObject &object = print.mutable_auxiliary_object();
+    const coord_t height = scale_i(0.2);
+    const ExPolygons slices{rectangle_expolygon(0., 0., 10., 10.)};
+    for (size_t idx = 0; idx < 5; ++idx) {
+        Layer &layer = object.add_auxiliary_layer(idx, height, coord_t(idx + 1) * height);
+        ApiInternal::LayerAccess::set_islands(layer, ExPolygons(slices));
+        if (idx != 0)
+            Layer::build_up_down_graph(object.auxiliary_layer(idx - 1), layer);
+    }
+    Layer &bottom = object.auxiliary_layer(0);
+    Layer &middle = object.auxiliary_layer(1);
+    Layer &above = object.auxiliary_layer(2);
+    const Layer &next = object.auxiliary_layer(3);
+    const Layer &top = object.auxiliary_layer(4);
+    REQUIRE(bottom.island(0).overlaps_above.size() == 1);
+    REQUIRE(middle.island(0).overlaps_below.size() == 1);
+    REQUIRE(middle.island(0).overlaps_above.size() == 1);
+    REQUIRE(above.island(0).overlaps_below.size() == 1);
+    REQUIRE(bottom.island(0).overlaps_above.front().to == &middle.island(0));
+    REQUIRE(middle.island(0).overlaps_below.front().to == &bottom.island(0));
+    REQUIRE(middle.island(0).overlaps_above.front().to == &above.island(0));
+    REQUIRE(above.island(0).overlaps_below.front().to == &middle.island(0));
+
+    SECTION("Clear an island's links without destroying it") {
+        middle.detach_overlap_links();
+        CHECK(middle.island(0).overlaps_below.empty());
+        CHECK(middle.island(0).overlaps_above.empty());
+        CHECK(above.island(0).overlaps_below.empty());
+        CHECK(object.auxiliary_layers().size() == 5);
+    }
+    SECTION("Replace the linked islands") {
+        const ExPolygons replacement{rectangle_expolygon(1., 1., 9., 9.)};
+        ApiInternal::LayerAccess::set_islands(middle, ExPolygons(replacement));
+        REQUIRE(middle.islands().size() == 1);
+        CHECK(middle.island(0).get_slice() == replacement.front());
+        CHECK(middle.island(0).overlaps_below.empty());
+        CHECK(middle.island(0).overlaps_above.empty());
+        CHECK(above.island(0).overlaps_below.empty());
+    }
+    SECTION("Remove a linked layer through the C API") {
+        REQUIRE(object_remove_auxiliary_layer(object_view(object).handle(),
+                                              reinterpret_cast<layer_handle *>(&middle)) != 0);
+        REQUIRE(object.auxiliary_layers().size() == 4);
+        CHECK(&object.auxiliary_layer(1) == &above);
+        CHECK(above.island(0).overlaps_below.empty());
+        const layer_island_handle *above_island = reinterpret_cast<const layer_island_handle *>(&above.island(0));
+        CHECK(layer_island_count_lower_island(above_island) == 0);
+    }
+    SECTION("Remove two linked layers while visiting each original layer once") {
+        std::array<int, 5> visits{};
+        remove_auxiliary_layers(object, [&visits](const Layer &layer) {
+            ++visits.at(layer.id());
+            return layer.id() == 1 || layer.id() == 2;
+        });
+        CHECK(visits == (std::array<int, 5>{1, 1, 1, 1, 1}));
+        REQUIRE(object.auxiliary_layers().size() == 3);
+        CHECK(&object.auxiliary_layer(0) == &bottom);
+        CHECK(&object.auxiliary_layer(1) == &next);
+        CHECK(&object.auxiliary_layer(2) == &top);
+        CHECK(next.island(0).overlaps_below.empty());
+    }
+
+    CHECK(bottom.island(0).overlaps_above.empty());
+    REQUIRE(next.island(0).overlaps_above.size() == 1);
+    REQUIRE(top.island(0).overlaps_below.size() == 1);
+    CHECK(next.island(0).overlaps_above.front().to == &top.island(0));
+    CHECK(top.island(0).overlaps_below.front().to == &next.island(0));
 }
 
 // Slice a supported roof and compare borrowed collections with their owners after perimeter and support publication.

@@ -33,7 +33,7 @@ bool validate_pre(const Print &print, std::string *error = nullptr);
 bool validate_post(const Print &print, std::string *error = nullptr);
 // Run the selected plugins. Keep the Print registered with Orchestrator::register_run
 // while any pipeline plugin can be selected.
-// Normalize paths and rebuild the first-layer hull only after the whole chain succeeds.
+// Normalize paths, link normal skirt levels and rebuild the first-layer hull only after the whole chain succeeds.
 void run_step(Orchestrator &orchestrator, Print &print);
 
 } // namespace Steps::StepSkirtBrim

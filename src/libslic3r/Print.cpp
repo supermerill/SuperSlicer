@@ -52,8 +52,20 @@ Zero scaled height lead remains invalid, with or without a height step.
 Adhesion winding normalization reads stored contours before ordering. It preserves
 entries, properties and ordering permissions, and reports fragmented event phases
 that cannot be reversed under the generation contract.
+After adhesion and finalization, normal skirt layers are linked by overlapping
+islands on successive Z levels. Plate-wide layers, layers shared by copies of
+an object and layers owned by a single copy each form a separate stack.
 
 Representative direct calls (branches are not a timeline):
+
+    Print::skirt()
+        `-- collect_lowest_auxiliary_layer_extrusions(): rebuild the owned cache
+            from global layers of the normal skirt at the lowest print Z
+
+    Print::skirt_first_layer()
+        |-- has_auxiliary_layer(): check for global first-layer-only skirt
+        |-- collect_auxiliary_layer_extrusions(): copy the extra loops
+        `-- collect_lowest_auxiliary_layer_extrusions(): append the lowest normal loops
 
     Print::process()
         |-- slice()
@@ -72,6 +84,11 @@ Representative direct calls (branches are not a timeline):
         |-- visit_matching_auxiliary_layer_extrusions() [select adhesion layers]
         `-- ExtrusionDirectionSetter::default_use()
             `-- normalize_generation_winding() [preserve scopes and report deferred contours]
+
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph()
+        |-- Layer::detach_overlap_links(): clear old links, including those on former skirts
+        `-- link_skirt_level_pair(): merge the links across each adjacent pair of Z levels
+            `-- Layer::build_up_down_graph(): intersect one layer from each level
 */
 #include "Print.hpp"
 #include "WipeTowerFootprint.hpp"
@@ -79,7 +96,9 @@ Representative direct calls (branches are not a timeline):
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -126,6 +145,14 @@ Representative direct calls (branches are not a timeline):
 #include "Utils.hpp"
 
 namespace Slic3r {
+
+namespace {
+
+// Link every layer of one Z level to every layer of the next level.
+// If linking throws, clear the directions already written for that pair so nothing stays half-linked.
+void link_skirt_level_pair(const std::vector<Layer *> &below, const std::vector<Layer *> &above);
+
+} // namespace
 
 // Read the optional object step from borrowed configuration; absent settings mean zero.
 static double object_step_height(const Print &print);
@@ -957,7 +984,7 @@ const ExtrusionEntityCollection &Print::skirt() const
     m_legacy_skirt_cache.clear();
     const PrintObject *auxiliary_object = this->auxiliary_object();
     if (auxiliary_object != nullptr)
-        collect_auxiliary_layer_extrusions(*auxiliary_object, layer_is_normal_skirt_adhesion, m_legacy_skirt_cache);
+        collect_lowest_auxiliary_layer_extrusions(*auxiliary_object, layer_is_normal_skirt_adhesion, m_legacy_skirt_cache);
     return m_legacy_skirt_cache;
 }
 
@@ -969,6 +996,8 @@ const std::optional<ExtrusionEntityCollection> &Print::skirt_first_layer() const
         m_legacy_skirt_first_layer_cache.emplace();
         collect_auxiliary_layer_extrusions(
             *auxiliary_object, layer_is_first_layer_skirt_adhesion, *m_legacy_skirt_first_layer_cache);
+        collect_lowest_auxiliary_layer_extrusions(
+            *auxiliary_object, layer_is_normal_skirt_adhesion, *m_legacy_skirt_first_layer_cache);
     }
     return m_legacy_skirt_first_layer_cache;
 }
@@ -1775,6 +1804,121 @@ void ApiInternal::PrintAccess::normalize_skirt_brim_direction(Print &print)
                 << " contour(s) unchanged: fragmented event phases require an explicit winding contract.";
     }
 }
+
+void ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(Print &print)
+{
+    using Levels = std::map<coord_t, std::vector<Layer *>>;
+    using ObjectStacks = std::map<std::optional<uint32_t>, Levels>;
+    std::vector<ObjectStacks> stacks;
+    std::vector<Layer *> to_detach;
+
+    // Collect and validate every stack first so an invalid layer cannot leave the graph partly rebuilt.
+    const auto collect = [&](PrintObject &object, bool is_global) {
+        ObjectStacks object_stacks;
+        for (Layer &layer : object.auxiliary_layers()) {
+            if (layer.get_property<LayerSupportProperty>() != nullptr)
+                continue;
+            to_detach.push_back(&layer);
+            if (!layer_is_normal_skirt_adhesion(layer))
+                continue;
+            std::optional<uint32_t> owner_index;
+            if (!is_global)
+                if (const LayerInstanceProperty *owner = layer.get_property<LayerInstanceProperty>()) {
+                    if (owner->object_instance_idx >= object.instances().size())
+                        throw std::out_of_range("Auxiliary layer owner instance index is outside the Object.");
+                    owner_index = owner->object_instance_idx;
+                }
+            if (layer.lslices().size() != layer.islands().size())
+                throw std::runtime_error("Normal skirt layer slices and islands are out of sync.");
+            object_stacks[owner_index][layer.scaled_print_z()].push_back(&layer);
+        }
+        if (!object_stacks.empty())
+            stacks.push_back(std::move(object_stacks));
+    };
+    if (print.m_auxiliary_object != nullptr)
+        collect(*print.m_auxiliary_object, true);
+    for (const PrintObjectUPtr &object : print.m_objects)
+        collect(*object, false);
+
+    // A non-support layer whose skirt tag was removed can still have links to clear.
+    for (Layer *layer : to_detach)
+        layer->detach_overlap_links();
+    for (const ObjectStacks &object_stacks : stacks)
+        for (const auto &[owner, levels] : object_stacks)
+            for (Levels::const_iterator prev = levels.begin(), curr = std::next(prev); curr != levels.end(); prev = curr++)
+                link_skirt_level_pair(prev->second, curr->second);
+}
+
+namespace {
+
+void link_skirt_level_pair(const std::vector<Layer *> &below, const std::vector<Layer *> &above)
+{
+    // While building, one direction may exist without its reciprocal, so clear both sides directly.
+    // Scope guard for the two layer lists of one Z pair.
+    // If destroyed before committed is set, it clears overlaps_above on below and overlaps_below on above without allocating or following link pointers.
+    struct PairLinks {
+        const std::vector<Layer *> &below;
+        const std::vector<Layer *> &above;
+        bool committed = false;
+
+        // Clear the unfinished directions on unwind without allocating or following pointers.
+        ~PairLinks() noexcept
+        {
+            if (committed)
+                return;
+            for (Layer *layer : below)
+                for (LayerSliceIsland &island : layer->islands())
+                    island.overlaps_above.clear();
+            for (Layer *layer : above)
+                for (LayerSliceIsland &island : layer->islands())
+                    island.overlaps_below.clear();
+        }
+    } links{below, above};
+    if (below.size() == 1 && above.size() == 1) {
+        Layer::build_up_down_graph(*below.front(), *above.front());
+        links.committed = true;
+        return;
+    }
+
+    using Links = std::vector<LayerSliceIsland::Link>;
+    using LayerLinks = std::vector<Links>;
+    const auto collect = [](Links &accumulated, Links &pair) {
+        accumulated.insert(accumulated.end(), pair.begin(), pair.end());
+        pair.clear();
+    };
+    const auto publish = [](Links &destination, Links &accumulated) {
+        std::sort(accumulated.begin(), accumulated.end(),
+            [](const LayerSliceIsland::Link &a, const LayerSliceIsland::Link &b) {
+                return uint64_t(a.to) < uint64_t(b.to);
+            });
+        destination = std::move(accumulated);
+    };
+
+    // Move each pair's links out of the islands into local accumulators before the next pair runs.
+    // Write the combined links back only after all pairs have been built.
+    std::vector<LayerLinks> accum_above(below.size()), accum_below(above.size());
+    for (size_t b = 0; b < below.size(); ++b)
+        accum_above[b].resize(below[b]->islands().size());
+    for (size_t a = 0; a < above.size(); ++a)
+        accum_below[a].resize(above[a]->islands().size());
+    for (size_t b = 0; b < below.size(); ++b)
+        for (size_t a = 0; a < above.size(); ++a) {
+            Layer::build_up_down_graph(*below[b], *above[a]);
+            for (size_t i = 0; i < accum_above[b].size(); ++i)
+                collect(accum_above[b][i], below[b]->island(i).overlaps_above);
+            for (size_t i = 0; i < accum_below[a].size(); ++i)
+                collect(accum_below[a][i], above[a]->island(i).overlaps_below);
+        }
+    for (size_t b = 0; b < below.size(); ++b)
+        for (size_t i = 0; i < accum_above[b].size(); ++i)
+            publish(below[b]->island(i).overlaps_above, accum_above[b][i]);
+    for (size_t a = 0; a < above.size(); ++a)
+        for (size_t i = 0; i < accum_below[a].size(); ++i)
+            publish(above[a]->island(i).overlaps_below, accum_below[a][i]);
+    links.committed = true;
+}
+
+} // namespace
 
 void ApiInternal::PrintAccess::rebuild_first_layer_convex_hull_after_skirt_brim(Print &print)
 {

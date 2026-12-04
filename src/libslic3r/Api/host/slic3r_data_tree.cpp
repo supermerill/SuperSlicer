@@ -83,6 +83,10 @@ Representative direct calls (branches are not a timeline):
     object_get_convex_hull_bounding_box()
         `-- PrintObject::convex_hull_bounding_box(): copy centered model bounds
 
+    object_remove_auxiliary_layer()
+        |-- Slic3r::data_tree_editable(): check whether the caller may edit the object
+        `-- Layer::detach_overlap_links(): clear neighbor references before destruction
+
     layer_region_island_set_fill_surfaces()
         |-- Slic3r::to_layer_region_island()
         |-- island->regions()
@@ -112,6 +116,11 @@ Representative direct calls (branches are not a timeline):
 
 // Borrow the island-owned perimeter collection without copying; null input returns null, without mutation or exceptions.
 extern "C" const expolygon_collection_handle *layer_island_get_perimeter_slices(const layer_island_handle *me);
+
+// Check the model pointer of a borrowed object without allocation, mutation or
+// ownership transfer. Return 0 for a null handle or absent model, and 1 otherwise.
+// Does not throw.
+extern "C" int32_t object_has_model(const object_handle *me);
 
 namespace Slic3r {
 
@@ -1362,6 +1371,11 @@ plugin_property_container_handle *object_get_properties_mutable(object_handle *m
     return me == nullptr ? nullptr : Slic3r::to_mutable_property_handle(Slic3r::to_object(me));
 }
 
+int32_t object_has_model(const object_handle *me)
+{
+    return me != nullptr && Slic3r::to_object(me)->model_object() != nullptr;
+}
+
 uint32_t object_get_name(const object_handle *me, char *out, uint32_t capacity)
 {
     if (me == nullptr)
@@ -1499,6 +1513,7 @@ int32_t object_remove_auxiliary_layer(const object_handle *me, layer_handle *lay
     });
     if (it == layers.end())
         return 0;
+    target->detach_overlap_links();
     layers.erase(it);
     return 1;
 }

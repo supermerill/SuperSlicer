@@ -3,6 +3,9 @@
 /* The manager enumerates config-only global/instance towers, adds contour visits
    only through each owner's last tool-change layer in the unmodified plan before
    service EDIT, and collects value anchors against the final edited plan.
+   An anchor is a position between extrusions in a tool visit. Only model
+   copies can own instance towers; plate paths and entries without a model
+   cannot. A request without an owner tower uses the global tower if present.
    Pure layout reserves bands and tower layers in print order. Services write
    scaled tower-local roots; maintenance reuses the Monotonic/Grid pattern
    algorithms. All roots are transformed and inserted only after generation.
@@ -21,6 +24,7 @@
        pipeline_run()
            |-- add_contour_visits() [mark visits before service edits]
            |-- edit_wipe(), collect_wipe() [EDIT the plan, then COLLECT anchors]
+           |-- choose_tower() [find the first model copy served by the request]
            |-- tower_layers(), layout_tower() [reserve layers and bands]
            |-- generate_wipe() [GENERATE the reserved bands]
            |-- maintenance_root() [fill tower layers between visits]
@@ -164,7 +168,9 @@ int32_t collect_request(void *context, const c_wipe_tower_request *request);
 void validate_anchor(const ConstPrintingPlan &plan, const c_wipe_tower_anchor &anchor, size_t extruder_count);
 // Find an owner's first extrusion in a layer, or the global layer-start anchor.
 bool first_owner_anchor(const ConstPrintingLayerGroup &layer, const Tower &tower, c_wipe_tower_anchor &anchor);
-// Map the following extrusion to a tower, preferring its instance over the global tower.
+// Find the first model copy in the incoming visit, starting at its beginning. For an empty
+// incoming visit or an outgoing-only request, search from the selected position forward and
+// then backward within the layer group. Return that copy's tower, else the global tower or no_tower.
 uint32_t choose_tower(const ConstPrintingPlan &plan, const c_wipe_tower_request &request,
                       const std::vector<Tower> &towers);
 // Add marked contour visits through the owner's last unmodified tool-change layer before service EDIT.
@@ -246,7 +252,7 @@ void WipeTowerManager::pipeline_run(PluginCall call, run_ctx_generate_wipe_tower
             &footprint.print_object->config(), UINT32_MAX, {}};
         for (uint32_t id = 0; id < source.object_instance_count(); ++id) {
             const PrintingObjectInstance owner = source.object_instance(id);
-            if (!owner.has_object() || owner.object().handle() != reinterpret_cast<const object_handle *>(footprint.print_object))
+            if (!owner.is_model_backed() || owner.object().handle() != reinterpret_cast<const object_handle *>(footprint.print_object))
                 continue;
             const uint64_t index = owner.object_instance_idx();
             if (index < footprint.print_object->instances().size() &&
@@ -493,30 +499,35 @@ bool first_owner_anchor(const ConstPrintingLayerGroup &layer, const Tower &tower
     return false;
 }
 
-// Inspect the incoming visit's first extrusion, or the outgoing anchor's next extrusion across this layer then its previous one; return an instance/global tower index or no_tower without mutating borrowed input.
 uint32_t choose_tower(const ConstPrintingPlan &plan, const c_wipe_tower_request &request, const std::vector<Tower> &towers)
 {
     const c_wipe_tower_anchor &anchor = request.has_incoming ? request.incoming : request.outgoing;
     const ConstPrintingLayerGroup layer = plan.group(anchor.group_idx).layer_group(anchor.layer_group_idx);
     uint32_t owner = UINT32_MAX;
-    bool found = false;
+    const auto model_owner = [&plan](uint32_t id) {
+        return plan.object_instance(id).is_model_backed();
+    };
+    // A nonempty incoming visit must not borrow a model copy from another visit.
+    const bool incoming_only_visit = request.has_incoming && layer.tool_group(anchor.tool_group_idx).extrusion_count() != 0;
+    const uint32_t limit = incoming_only_visit ? anchor.tool_group_idx + 1 : layer.tool_group_count();
     const uint32_t start = request.has_incoming ? 0 : anchor.extrusion_idx;
-    for (uint32_t t = anchor.tool_group_idx; t < layer.tool_group_count() && !found; ++t) {
+    for (uint32_t t = anchor.tool_group_idx; t < limit && owner == UINT32_MAX; ++t) {
         const ConstPrintingToolGroup tool = layer.tool_group(t);
-        const uint32_t e = t == anchor.tool_group_idx ? start : 0;
-        if (e < tool.extrusion_count()) {
-            owner = tool.extrusion(e).printing_catalog_id();
-            found = true;
-        }
+        for (uint32_t e = t == anchor.tool_group_idx ? start : 0; e < tool.extrusion_count(); ++e)
+            if (const uint32_t id = tool.extrusion(e).printing_catalog_id(); model_owner(id)) {
+                owner = id;
+                break;
+            }
     }
-    if (!found)
-        for (uint32_t t = anchor.tool_group_idx + 1; t > 0 && !found; --t) {
+    if (!incoming_only_visit)
+        for (uint32_t t = anchor.tool_group_idx + 1; t > 0 && owner == UINT32_MAX; --t) {
             const ConstPrintingToolGroup tool = layer.tool_group(t - 1);
             const uint32_t end = t - 1 == anchor.tool_group_idx ? start : tool.extrusion_count();
-            if (end > 0) {
-                owner = tool.extrusion(end - 1).printing_catalog_id();
-                found = true;
-            }
+            for (uint32_t e = end; e > 0; --e)
+                if (const uint32_t id = tool.extrusion(e - 1).printing_catalog_id(); model_owner(id)) {
+                    owner = id;
+                    break;
+                }
         }
     uint32_t global = no_tower;
     for (uint32_t t = 0; t < towers.size(); ++t) {

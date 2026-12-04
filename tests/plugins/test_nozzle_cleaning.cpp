@@ -10,7 +10,8 @@ Nozzle cleaning plan-editor tests
 These focused tests build small ordered PrintingPlans and run the production
 STEP_EXTRUSION_EDIT plugin. They inspect typed script properties rather than
 firmware-specific output, covering per-tool state, allowed transition timing,
-retraction-cycle coalescing, and cleanup before a repeated plugin run.
+retraction-cycle coalescing, and cleanup before a repeated plugin run. A skirt
+with or without a plate catalog entry must leave the next object boundary unchanged.
 An export test slices two STL objects and checks that the cleaning command
 appears exactly once in the G-code.
 
@@ -33,15 +34,22 @@ appears exactly once in the G-code.
 #include "test_data.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/internal/LayerAccess.hpp"
+#include "libslic3r/Api/internal/LayerRegionAccess.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Api/plugin/cpp/properties/ExtrusionProperties.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/ExtrusionProperty.hpp"
+#include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/PrintObject.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Steps/StepExtrusionEdition.hpp"
+#include "libslic3r/Steps/StepLayerHeightGeneration.hpp"
+#include "libslic3r/Steps/StepPostSlicing.hpp"
+#include "libslic3r/Steps/StepSlicing.hpp"
 #include "plugins_cpp/NozzleCleaning/NozzleCleaning.hpp"
 
 namespace {
@@ -307,6 +315,94 @@ TEST_CASE("Nozzle cleaning waits for its configured object-level opportunity",
     REQUIRE(scripts.size() == 1);
     CHECK(scripts[0].extruder_id == 0);
     CHECK(scripts[0].text == "; OBJECT CLEAN");
+}
+
+// A skirt between model paths changes neither owner; a real copy change cleans on the arriving path.
+TEST_CASE("Nozzle cleaning tracks model copies across a registered plate skirt",
+          "[plugins][nozzle-cleaning][object-transition][plate-catalog]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool change_copy = GENERATE(false, true);
+    const bool registered_plate = GENERATE(false, true);
+    const char *when = GENERATE("object", "island", "retraction");
+    CAPTURE(change_copy, registered_plate, when);
+    Print print;
+    Model model;
+    prepare_print(print, model);
+    ModelObject &piece = model.objects().front();
+    piece.add_instance()->set_offset(Vec3d(60., 0., 0.));
+    const DynamicPrintConfig config = print.full_print_config();
+    print.apply(model, config);
+    print.reset_printing_plan();
+    configure_nozzle_cleaning(print, "; OBJECT CLEAN", "0", "0.01", "0", "0", when);
+    Orchestrator &host = Orchestrator::instance();
+    Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, host, print);
+    Test::Plugins::run_print_step(Steps::StepSlicing::run_step, host, print);
+    Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, host, print);
+
+    Layer &model_layer = print.object(0).layer(0);
+    const slic3r_api::Layer model_view(reinterpret_cast<const layer_handle *>(&model_layer));
+    const LayerRegionIsland *model_region = reinterpret_cast<const LayerRegionIsland *>(
+        model_view.island(0).get_or_create_full_region_island(0).handle());
+    PrintObject &plate_object = print.mutable_auxiliary_object();
+    Layer &plate_layer = plate_object.add_auxiliary_layer(0, model_layer.scaled_height(), model_layer.scaled_print_z());
+    ApiInternal::LayerAccess::add_region(plate_layer, model_layer.region(0).region());
+    ApiInternal::LayerRegionAccess::slices_mutable(plate_layer.region(0)) = {
+        ExPolygon(Polygon(Points{Point::new_scale(10., -1.), Point::new_scale(20., -1.),
+            Point::new_scale(20., 1.), Point::new_scale(10., 1.)}))};
+    ApiInternal::LayerAccess::recompute_slices_from_layer_regions(plate_layer);
+    plate_layer.add_regions_to_islands();
+    const slic3r_api::Layer plate_view(reinterpret_cast<const layer_handle *>(&plate_layer));
+    const LayerRegionIsland *plate_region = reinterpret_cast<const LayerRegionIsland *>(
+        plate_view.island(0).get_or_create_full_region_island(0).handle());
+
+    PrintingPlan &plan = print.mutable_printing_plan();
+    const uint32_t plate = registered_plate ?
+        plan.find_or_add_object_instance(plate_object, 0) : PRINTING_OBJECT_INSTANCE_ID_NONE;
+    if (registered_plate)
+        REQUIRE(plate == 0);
+    const uint32_t first = plan.find_or_add_object_instance(print.object(0), 0);
+    const uint32_t last = plan.find_or_add_object_instance(print.object(0), size_t(change_copy));
+    PrintingGroup &group = plan.groups.emplace_back();
+    if (registered_plate)
+        group.printing_catalog_ids.push_back(plate);
+    group.printing_catalog_ids.push_back(first);
+    if (change_copy)
+        group.printing_catalog_ids.push_back(last);
+    PrintingLayerGroup &layer = group.layers.emplace_back();
+    layer.print_z = model_layer.scaled_print_z();
+    layer.layers = {&model_layer, &plate_layer};
+    PrintingToolGroup &tool = layer.tool_groups.emplace_back();
+    tool.extruder_id = 0;
+    append_printing_extrusion(tool, make_print_path(0., 10.));
+    tool.extrusions.back().printing_catalog_id = first;
+    tool.extrusions.back().region_island = model_region;
+    std::unique_ptr<ExtrusionPath> skirt = make_print_path(10., 20.);
+    skirt->set_role(ExtrusionRole::Skirt);
+    append_printing_extrusion(tool, std::move(skirt));
+    tool.extrusions.back().printing_catalog_id = plate;
+    tool.extrusions.back().region_island = plate_region;
+    tool.extrusions.back().sregion_island_role = ExtrusionRole::Skirt;
+    append_printing_extrusion(tool, make_print_path(20., 30.));
+    tool.extrusions.back().printing_catalog_id = last;
+    tool.extrusions.back().region_island = model_region;
+
+    run_nozzle_cleaning(print);
+
+    const std::vector<GeneratedScript> scripts = generated_scripts(print);
+    REQUIRE(scripts.size() == size_t(change_copy));
+    if (change_copy) {
+        CHECK(scripts.front().extruder_id == 0);
+        CHECK(scripts.front().text == "; OBJECT CLEAN");
+        using GeneratedKey = slic3r_api::PluginPropertyKey<
+            slic3r_api::NozzleCleaningPlugin::NozzleCleaningGeneratedProperty>;
+        const GeneratedKey key = GeneratedKey::register_dynamic(
+                reinterpret_cast<orchestrator_handle *>(&host), NOZZLE_CLEANING_MARKER,
+                slic3r_api::NozzleCleaningPlugin::k_generated_property_version);
+        std::vector<GeneratedScript> arriving_scripts;
+        collect_generated_scripts(entity_view(*tool.extrusions.back().root).readonly(), key, arriving_scripts);
+        REQUIRE(arriving_scripts.size() == 1);
+    }
 }
 
 TEST_CASE("Nozzle cleaning layers become due only after an active layer",

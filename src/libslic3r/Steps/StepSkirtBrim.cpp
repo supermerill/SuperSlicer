@@ -22,21 +22,23 @@
 #include "libslic3r/Steps/StepRunner.hpp"
 
 /*
-Build first-layer adhesion geometry for the slicing pipeline. Plugins append
+Build skirt and brim geometry for the slicing pipeline. Plugins append
 skirt and brim to the caller's Print. Once all plugins succeed, the step
-normalizes path direction and updates the first-layer convex hull.
+normalizes path direction, links successive Z levels of each normal skirt stack
+and updates the first-layer convex hull.
 
-  clear() [discard earlier skirt and brim]
+  clear() [detach overlap links and discard earlier skirt and brim]
   run_step()
     Select plugins from the Print configuration in priority order.
     run_pipeline_plugin() [lend the Print payload to one session through finalization]
     normalize_skirt_brim_direction() [align the completed paths]
+    rebuild_skirt_overlap_graph() [link islands on successive skirt levels]
     rebuild_first_layer_convex_hull_after_skirt_brim() [include the new paths]
 */
 namespace Slic3r::Steps::StepSkirtBrim {
 
 // Run each selected plugin once on the borrowed Print through its required pipeline
-// table. Normalize paths and rebuild the first-layer hull only if all
+// table. Normalize paths, link normal skirt levels and rebuild the first-layer hull only if all
 // plugins finish without a failure or stop.
 void run_step(Orchestrator &orchestrator, Print &print);
 
@@ -96,6 +98,7 @@ void run_step(Orchestrator &orchestrator, Print &print)
     }
 
     ApiInternal::PrintAccess::normalize_skirt_brim_direction(print);
+    ApiInternal::PrintAccess::rebuild_skirt_overlap_graph(print);
     ApiInternal::PrintAccess::rebuild_first_layer_convex_hull_after_skirt_brim(print);
 }
 

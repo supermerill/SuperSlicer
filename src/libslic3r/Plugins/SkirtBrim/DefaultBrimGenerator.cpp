@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -26,7 +27,6 @@
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Brim.hpp"
 #include "libslic3r/ClipperUtils.hpp"
-#include "libslic3r/ContainerUtils.hpp"
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Flow.hpp"
@@ -59,6 +59,12 @@ output for every instance. Temporary changes to an object's instances are
 restored by TemporaryObjectInstances when its scope ends, including on error.
 Patch brim belongs to its source object even when normal brim is global.
 
+Brim flow uses the tools with generated paths at the lowest print Z of the
+plate or object. Non-adhesion auxiliary layers count toward that Z and tool
+selection. If nozzle diameters differ, both brim and patches use the largest
+of those nozzles. Otherwise the brim tool stays unassigned for ordering.
+All global groups share one plate-wide selection.
+
 The running occupied area prevents new brim from entering object slices,
 negative patches or areas reserved by brim already generated. It is passed
 between computations, so processing a later object must not discard the area
@@ -70,7 +76,7 @@ consumers read its geometry and tag rather than infer its purpose from position.
 
 Generated trees become owned by auxiliary layers. A per-copy brim
 is moved back to object coordinates and marked for that physical instance;
-sequential and parallel modes publish an unmarked shared local pattern.
+the print_by_object() branch publishes an unmarked shared local pattern.
 
 Operation notes:
 - generate_per_object_brim() / generate_global_brim()
@@ -88,6 +94,7 @@ The generation and publication branches are:
     |-- initial_unbrimmable_area() from first-layer slices and negative patches
     `-- walk compatible object groups; skip groups without outer/interior/patch work
         |-- generate_per_object_brim() for each object, when brim_per_object is set
+        |   |-- select_brim_flow() from the object's lowest layers
         |   |-- print_by_object(): the effective builder is By object
         |   |   |-- temporarily select one origin instance and a local occupied area
         |   |   |-- generate_brim_for_objects() into an object-owned temporary tree
@@ -99,14 +106,18 @@ The generation and publication branches are:
         |       |-- make_brim_patch() with that same occupied area
         |       |-- translate_adhesion_tree() back to object coordinates
         |       `-- publish_object_brim() with the original instance index
-        `-- generate_global_brim(), otherwise
+        |-- select_brim_flow() once across the plate, if any group needs global brim
+        `-- generate_global_brim() with that shared selection
             |-- generate_brim_for_objects() for the compatible group
             |-- publish_brim_to_auxiliary_layer() on the print's auxiliary object
-            |   `-- use a first layer from the group as the height/position reference
+            |   `-- use the lowest first layer in the group as the height/position reference
             `-- walk each object's instances for patch brim
                 |-- make_brim_patch() with positioned patches and shared occupied area
                 |-- translate_adhesion_tree() back to object coordinates
                 `-- publish_object_brim() on the patch-owning object with its instance index
+
+    select_brim_flow()
+    `-- collect_lowest_layer_extruders(): read tools with generated paths at the lowest Z
 
     generate_brim_for_objects()
     |-- when outer brim is enabled: make_brim_ears() or make_brim()
@@ -117,9 +128,9 @@ The generation and publication branches are:
     `-- publish_brim_to_auxiliary_layer() using the object's first layer
 
     publish_brim_to_auxiliary_layer()
-    |-- brim_subject_from_extrusion() builds the full-width subject
-    `-- publish_adhesion_extrusion_to_auxiliary_layer()
-        `-- transfer the tree with a BRIM tag and reference-layer height/position
+    |-- adhesion_subject_from_extrusions() builds the full-width subject
+    `-- publish_adhesion_extrusions_to_auxiliary_layer()
+        `-- transfer the tree with its tool, BRIM tag and reference-layer height/position
 */
 
 namespace slic3r_api { namespace SkirtBrim { namespace DefaultBrimGeneratorPlugin {
@@ -238,14 +249,45 @@ bool same_brim_group_settings(const PrintObject &lhs, const PrintObject &rhs);
 ExPolygons initial_unbrimmable_area(const std::vector<std::vector<PrintObject *>> &object_groups,
                                     bool brim_per_object);
 
-// Convert centerline brim extrusions into the 2D subject owned by the auxiliary layer.
-ExPolygons brim_subject_from_extrusion(const Slic3r::ExtrusionEntity &extrusion);
+// EXTRUDER_ID_UNKNOWN leaves the tool choice to ordering.
+struct BrimFlowSelection {
+    Flow flow;
+    extruder_index_t published_extruder;
+};
 
-// Select the extrusion flow used by per-object brim generation.
-Flow brim_flow_for_object(const Slic3r::Print &print, const PrintObject &object);
+// Generate all brim groups, sharing one plate-wide flow and tool selection across global groups.
+void generate_default_brim(storage_handle *storage,
+                           orchestrator_handle *orchestrator,
+                           Slic3r::Print &print);
 
-// Select the extrusion flow used by global brim generation.
-Flow brim_flow_for_print(const Slic3r::Print &print);
+// Use lowest-Z tools from the object's own and non-adhesion auxiliary layers.
+// Publish the brim for each copy or as one shared local pattern.
+// Patch projection uses a real model instance; temporary instance changes are restored if generation throws.
+void generate_per_object_brim(storage_handle *storage,
+                              orchestrator_handle *orchestrator,
+                              Slic3r::Print &print,
+                              PrintObject &object,
+                              ExPolygons &unbrimmable_area);
+
+// Generate one compatible group's brim and patches with the plate-wide flow and tool.
+// Global geometry stays on the auxiliary object; each object patch is localized with its original owner index. Source instances stay unchanged and generation/publication failures propagate.
+void generate_global_brim(storage_handle *storage,
+                          orchestrator_handle *orchestrator,
+                          Slic3r::Print &print,
+                          const std::vector<PrintObject *> &object_group,
+                          const BrimFlowSelection &selection,
+                          ExPolygons &unbrimmable_area);
+
+// Return the largest nozzle's flow and tool when lowest-Z diameters differ by more than EPSILON.
+// Otherwise return the lowest tool's flow and EXTRUDER_ID_UNKNOWN for ordering.
+// Fall back to region 0's perimeter_extruder when no lowest-Z tool is found.
+// Throw InvalidArgument if the fallback or any collected tool index is invalid.
+BrimFlowSelection select_brim_flow(const Slic3r::Print &print, const PrintObjectPtrs &objects,
+                                  const PrintObjectConfig &brim_config, bool include_global_aux);
+
+// Collect concrete tools with generated paths at the lowest object or non-adhesion auxiliary Z.
+std::set<extruder_index_t> collect_lowest_layer_extruders(
+    const Slic3r::Print &print, const PrintObjectPtrs &objects, bool include_global_aux);
 
 // Append configured outer brim or ears, then interior brim, to the borrowed destination.
 // Errors propagate and may leave prior output or forbidden-area updates in place.
@@ -255,43 +297,27 @@ void generate_brim_for_objects(const Slic3r::Print &print,
                                ExPolygons &unbrimmable_area,
                                Slic3r::ExtrusionEntity &out);
 
-// Cover borrowed brim paths in real-object local or global-auxiliary plate coordinates before moving the root into its owner's layer; optional provenance restricts a real instance, empty output returns false and geometry/allocation failures propagate.
+// Move local brim into a layer for the object or one instance, with the selected tool.
+// A missing first layer or rejected publication throws.
+void publish_object_brim(storage_handle *storage,
+                         orchestrator_handle *orchestrator,
+                         Slic3r::Print &print,
+                         PrintObject &object,
+                         Slic3r::ExtrusionEntity &brim,
+                         std::optional<uint32_t> owner_instance,
+                         extruder_index_t extruder_id);
+
+// Cover the brim paths in their own coordinate system, then move the root to the
+// owner's layer with the selected tool. An unassigned tool lets ordering choose.
+// Null storage or empty coverage returns false; geometry and allocation failures propagate.
 bool publish_brim_to_auxiliary_layer(storage_handle *storage,
                                      orchestrator_handle *orchestrator,
                                      Slic3r::Print &print,
                                      const slic3r_api::Object &object,
                                      const Slic3r::Layer &reference_layer,
                                      Slic3r::ExtrusionEntity &brim,
-                                     std::optional<uint32_t> owner_instance = std::nullopt);
-
-// Borrow already-local brim and its source object; publish one layer with optional original instance index, moving extrusion ownership and throwing if the first layer or publication is unavailable.
-void publish_object_brim(storage_handle *storage,
-                         orchestrator_handle *orchestrator,
-                         Slic3r::Print &print,
-                         PrintObject &object,
-                         Slic3r::ExtrusionEntity &brim,
-                         std::optional<uint32_t> owner_instance = std::nullopt);
-
-// Publish brim for each copy, or one shared local pattern in sequential/parallel mode.
-// Patch projection uses a real model instance; temporary instance changes are restored if generation throws.
-void generate_per_object_brim(storage_handle *storage,
-                              orchestrator_handle *orchestrator,
-                              Slic3r::Print &print,
-                              PrintObject &object,
-                              ExPolygons &unbrimmable_area);
-
-// Generate the print-owned branch used when compatible objects share one global brim.
-// Global geometry stays on the auxiliary object; each object patch is localized with its original owner index. Source instances stay unchanged and generation/publication failures propagate.
-void generate_global_brim(storage_handle *storage,
-                          orchestrator_handle *orchestrator,
-                          Slic3r::Print &print,
-                          const std::vector<PrintObject *> &object_group,
-                          ExPolygons &unbrimmable_area);
-
-// Generate all brim groups for one print.
-void generate_default_brim(storage_handle *storage,
-                           orchestrator_handle *orchestrator,
-                           Slic3r::Print &print);
+                                     std::optional<uint32_t> owner_instance,
+                                     extruder_index_t extruder_id);
 
 DefaultBrimSettings read_default_brim_settings(const PrintObject &object)
 {
@@ -622,42 +648,213 @@ ExPolygons initial_unbrimmable_area(const std::vector<std::vector<PrintObject *>
     return brim_area;
 }
 
-ExPolygons brim_subject_from_extrusion(const Slic3r::ExtrusionEntity &extrusion)
+void generate_default_brim(storage_handle *storage,
+                           orchestrator_handle *orchestrator,
+                           Slic3r::Print &print)
 {
+    bool brim_per_object = false;
+    std::vector<std::vector<PrintObject *>> object_groups =
+        group_objects_by_brim_settings(print, brim_per_object);
+    ExPolygons unbrimmable_area = initial_unbrimmable_area(object_groups, brim_per_object);
+    std::optional<BrimFlowSelection> global_selection;
+
+    for (std::vector<PrintObject *> &object_group : object_groups) {
+        assert(!object_group.empty());
+        const PrintObjectConfig &brim_config = object_group.front()->config();
+        const bool has_work =
+            brim_config.brim_width > 0 ||
+            brim_config.brim_width_interior > 0 ||
+            has_brim_patch(object_group, ModelVolumeType::BRIM_PATCH);
+        if (!has_work)
+            continue;
+
+        if (brim_config.brim_per_object) {
+            for (PrintObject *object : object_group) {
+                assert(object != nullptr);
+                if (object != nullptr)
+                    generate_per_object_brim(storage, orchestrator, print, *object, unbrimmable_area);
+            }
+        } else {
+            if (!global_selection) {
+                PrintObjectPtrs plate_objects;
+                for (PrintObject &object : print.objects())
+                    plate_objects.push_back(&object);
+                global_selection = select_brim_flow(print, plate_objects, print.default_object_config(), true);
+            }
+            generate_global_brim(storage, orchestrator, print, object_group, *global_selection, unbrimmable_area);
+        }
+    }
+}
+
+void generate_per_object_brim(storage_handle *storage,
+                              orchestrator_handle *orchestrator,
+                              Slic3r::Print &print,
+                              PrintObject &object,
+                              ExPolygons &unbrimmable_area)
+{
+    const BrimFlowSelection selection = select_brim_flow(print, PrintObjectPtrs{&object}, object.config(), false);
+    const Flow &flow = selection.flow;
+
+    if (print_by_object(print.config())) {
+        // PrintApply.cpp groups instances with identical transforms except for XY translation into one PrintObject.
+        // Project the first real instance, then subtract its shift to obtain the shared local patch.
+        const PrintInstance &first_instance = object.instances().front();
+        Polygons patches = object.get_brim_patch(ModelVolumeType::BRIM_PATCH, &first_instance);
+        for (Slic3r::Polygon &patch : patches)
+            patch.translate(-first_instance.shift.x(), -first_instance.shift.y());
+        /*
+        Complete-object mode prints one full object at a time. The brim stored
+        on the object is therefore a reusable pattern around an origin instance;
+        placement happens later with the object instance transform.
+        */
+        ExPolygons local_unbrimmable_area;
+        Slic3r::ExtrusionEntity object_brim(Slic3r::ExtrusionEntity::Children{}, true, true, false);
+        TemporaryObjectInstances instances_guard(object);
+        instances_guard.set_single_origin_instance();
+        generate_brim_for_objects(print, flow, PrintObjectPtrs{ &object }, local_unbrimmable_area, object_brim);
+        make_brim_patch(print, flow, patches, local_unbrimmable_area, object_brim);
+        publish_object_brim(storage, orchestrator, print, object, object_brim, std::nullopt, selection.published_extruder);
+        return;
+    }
+
+    unbrimmable_area = union_ex(unbrimmable_area);
+    const PrintInstances copies = object.instances();
+    TemporaryObjectInstances instances_guard(object);
+
     /*
-    Brim paths are stored as centerlines, but auxiliary layers own printable
-    area. Inflate every leaf by the width carried in its extrusion attributes,
-    then union the polygons so region/island reconstruction receives a clean
-    subject instead of a set of overlapping path covers.
+    In normal multi-object mode, every copy lives in bed coordinates and must
+    avoid every other occupied area. Generate one temporary tree per copy, then
+    publish it as a local auxiliary brim layer restricted to that physical copy.
     */
-    Polygons coverage = extrusion.polygons_covered_by_width(float(SCALED_EPSILON));
-    return coverage.empty() ? ExPolygons{} : union_ex(coverage);
+    for (uint32_t index = 0; index < copies.size(); ++index) {
+        const PrintInstance &instance = copies[index];
+        const Point shift = instance.shift;
+        instances_guard.set_single_instance(instance);
+        Slic3r::ExtrusionEntity entity_brim(Slic3r::ExtrusionEntity::Children{}, true, true, false);
+        generate_brim_for_objects(print, flow, PrintObjectPtrs{ &object }, unbrimmable_area, entity_brim);
+        make_brim_patch(
+            print, flow, object.get_brim_patch(ModelVolumeType::BRIM_PATCH), unbrimmable_area, entity_brim);
+        Slic3r::translate_adhesion_tree(entity_brim, -shift);
+        publish_object_brim(storage, orchestrator, print, object, entity_brim, index, selection.published_extruder);
+    }
 }
 
-Flow brim_flow_for_object(const Slic3r::Print &print, const PrintObject &object)
+void generate_global_brim(storage_handle *storage,
+                          orchestrator_handle *orchestrator,
+                          Slic3r::Print &print,
+                          const std::vector<PrintObject *> &object_group,
+                          const BrimFlowSelection &selection,
+                          ExPolygons &unbrimmable_area)
 {
-    std::set<extruder_index_t> extruders = print.object_extruders(PrintObjectPtrs{ const_cast<PrintObject *>(&object) });
-    append(extruders, print.support_material_extruders());
-    const int configured_extruder = print.print_region(0).config().perimeter_extruder.value;
-    if (extruders.empty() && (configured_extruder <= 0 ||
-        configured_extruder - 1 > (std::numeric_limits<extruder_index_t>::max)()))
-        throw Slic3r::InvalidArgument("Brim flow resolved an invalid extruder setting");
-    const extruder_index_t extruder_id = extruders.empty() ?
-        static_cast<extruder_index_t>(configured_extruder - 1) : *extruders.begin();
-    return print.brim_flow(extruder_id, object.config());
+    unbrimmable_area = union_ex(unbrimmable_area);
+    const Flow &flow = selection.flow;
+    Slic3r::ExtrusionEntity global_brim(Slic3r::ExtrusionEntity::Children{}, true, true, false);
+    generate_brim_for_objects(print, flow, object_group, unbrimmable_area, global_brim);
+    if (!global_brim.empty()) {
+        const PrintObject *reference_object = nullptr;
+        for (const PrintObject *object : object_group) {
+            if (object != nullptr && object->layer_count() > 0 &&
+                (reference_object == nullptr ||
+                 object->layer(0).scaled_print_z() < reference_object->layer(0).scaled_print_z()))
+                reference_object = object;
+        }
+        if (reference_object == nullptr)
+            throw RuntimeError("Default brim generator could not find a first layer for global brim.");
+
+        const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
+        if (!publish_brim_to_auxiliary_layer(storage,
+                                             orchestrator,
+                                             print,
+                                             print_view.auxiliary_object(),
+                                             reference_object->layer(0),
+                                             global_brim, std::nullopt, selection.published_extruder))
+            throw RuntimeError("Default brim generator could not publish global brim auxiliary layer.");
+    }
+
+    /*
+    Brim patch volumes are object-local features. Even when normal brim is
+    shared globally, patch brim is generated per instance and stored with the
+    object that owns the patch.
+    */
+    for (PrintObject *object : object_group) {
+        assert(object != nullptr);
+        if (object == nullptr)
+            continue;
+        for (uint32_t index = 0; index < object->instances().size(); ++index) {
+            const PrintInstance &instance = object->instances()[index];
+            const Point shift = instance.shift;
+            Slic3r::ExtrusionEntity patch_brim(Slic3r::ExtrusionEntity::Children{}, true, true, false);
+            make_brim_patch(
+                print, flow, object->get_brim_patch(ModelVolumeType::BRIM_PATCH, &instance), unbrimmable_area, patch_brim);
+            Slic3r::translate_adhesion_tree(patch_brim, -shift);
+            publish_object_brim(storage, orchestrator, print, *object, patch_brim, index, selection.published_extruder);
+        }
+    }
 }
 
-Flow brim_flow_for_print(const Slic3r::Print &print)
+BrimFlowSelection select_brim_flow(const Slic3r::Print &print, const PrintObjectPtrs &objects,
+                                  const PrintObjectConfig &brim_config, bool include_global_aux)
 {
-    std::set<extruder_index_t> extruders = print.object_extruders();
-    append(extruders, print.support_material_extruders());
-    const int configured_extruder = print.print_region(0).config().perimeter_extruder.value;
-    if (extruders.empty() && (configured_extruder <= 0 ||
-        configured_extruder - 1 > (std::numeric_limits<extruder_index_t>::max)()))
-        throw Slic3r::InvalidArgument("Brim flow resolved an invalid extruder setting");
-    const extruder_index_t extruder_id = extruders.empty() ?
-        static_cast<extruder_index_t>(configured_extruder - 1) : *extruders.begin();
-    return print.brim_flow(extruder_id, print.default_object_config());
+    std::set<extruder_index_t> extruders = collect_lowest_layer_extruders(print, objects, include_global_aux);
+    if (extruders.empty()) {
+        const int configured = print.print_region(0).config().perimeter_extruder.value;
+        if (configured <= 0 || configured - 1 > (std::numeric_limits<extruder_index_t>::max)())
+            throw Slic3r::InvalidArgument("Brim flow resolved an invalid extruder setting");
+        extruders.insert(static_cast<extruder_index_t>(configured - 1));
+    }
+    const extruder_index_t first = *extruders.begin();
+    const ConfigOptionFloats &nozzles = print.config().nozzle_diameter;
+    extruder_index_t largest_extruder = first;
+    double min_diam = std::numeric_limits<double>::infinity();
+    double max_diam = -min_diam;
+    for (const extruder_index_t id : extruders) {
+        if (id < 0 || size_t(id) >= nozzles.size())
+            throw Slic3r::InvalidArgument("Brim flow resolved an invalid extruder setting");
+        const double diameter = nozzles.get_at(id);
+        min_diam = std::min(min_diam, diameter);
+        if (diameter > max_diam) {
+            max_diam = diameter;
+            largest_extruder = id;
+        }
+    }
+    if (max_diam - min_diam <= EPSILON)
+        return {print.brim_flow(first, brim_config), EXTRUDER_ID_UNKNOWN};
+    return {print.brim_flow(largest_extruder, brim_config), largest_extruder};
+}
+
+std::set<extruder_index_t> collect_lowest_layer_extruders(
+    const Slic3r::Print &print, const PrintObjectPtrs &objects, bool include_global_aux)
+{
+    coord_t lowest_z = (std::numeric_limits<coord_t>::max)();
+    std::set<extruder_index_t> extruders;
+    const auto collect_layer = [&](const Slic3r::Layer &layer) {
+        const coord_t z = layer.scaled_print_z();
+        if (z > lowest_z)
+            return;
+        // A lower layer replaces earlier candidates even if it has no paths.
+        if (z < lowest_z) {
+            lowest_z = z;
+            extruders.clear();
+        }
+        for (const Slic3r::LayerSliceIsland &island : layer.islands())
+            for (const Slic3r::LayerRegionIsland &region : island.regions_islands())
+                if (region.extruder_id() >= 0 && region.has_extrusions())
+                    extruders.insert(region.extruder_id());
+    };
+    const auto collect_auxiliary = [&](const PrintObject &object) {
+        // Earlier skirt or brim layers must not drive the new brim's flow or tool choice.
+        for (const Slic3r::Layer &layer : object.auxiliary_layers())
+            if (!Slic3r::layer_is_any_adhesion(layer))
+                collect_layer(layer);
+    };
+    for (const PrintObject *object : objects) {
+        for (const Slic3r::Layer &layer : object->layers())
+            collect_layer(layer);
+        collect_auxiliary(*object);
+    }
+    if (include_global_aux && print.auxiliary_object() != nullptr)
+        collect_auxiliary(*print.auxiliary_object());
+    return extruders;
 }
 
 void generate_brim_for_objects(const Slic3r::Print &print,
@@ -686,14 +883,16 @@ void publish_object_brim(storage_handle *storage,
                          Slic3r::Print &print,
                          PrintObject &object,
                          Slic3r::ExtrusionEntity &brim,
-                         std::optional<uint32_t> owner_instance)
+                         std::optional<uint32_t> owner_instance,
+                         extruder_index_t extruder_id)
 {
     if (brim.empty())
         return;
 
     const slic3r_api::Object object_view(reinterpret_cast<const object_handle *>(&object));
     if (object.layer_count() == 0 ||
-        !publish_brim_to_auxiliary_layer(storage, orchestrator, print, object_view, object.layer(0), brim, owner_instance))
+        !publish_brim_to_auxiliary_layer(storage, orchestrator, print, object_view, object.layer(0),
+                                         brim, owner_instance, extruder_id))
         throw RuntimeError("Default brim generator could not publish object brim auxiliary layer.");
 }
 
@@ -703,167 +902,23 @@ bool publish_brim_to_auxiliary_layer(storage_handle *storage,
                                      const slic3r_api::Object &object,
                                      const Slic3r::Layer &reference_layer,
                                      Slic3r::ExtrusionEntity &brim,
-                                     std::optional<uint32_t> owner_instance)
+                                     std::optional<uint32_t> owner_instance,
+                                     extruder_index_t extruder_id)
 {
     if (storage == nullptr || brim.empty())
         return false;
 
-    ExPolygons subject = brim_subject_from_extrusion(brim);
+    const std::vector<AdhesionExtrusionPart> parts{
+        {extruder_id, MutableExtrusionEntity(reinterpret_cast<extrusion_entity_handle *>(&brim))}};
+    const StoredExPolygonCollection subject = adhesion_subject_from_extrusions(storage, parts);
     if (subject.empty())
         return false;
 
     const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
-    const slic3r_api::ExPolygonCollection subject_view(
-        reinterpret_cast<const expolygon_collection_handle *>(&subject));
-
-    return publish_adhesion_extrusion_to_auxiliary_layer(
-        storage,
-        orchestrator,
-        print_view,
-        object,
-        subject_view,
-        reference_layer.scaled_height(),
-        reference_layer.scaled_print_z(),
-        scale_to_layer_coord(reference_layer.slice_z),
-        RAW_LAYER_ADHESION_KIND_BRIM,
-        0,
-        slic3r_api::MutableExtrusionEntity(reinterpret_cast<extrusion_entity_handle *>(&brim)), owner_instance);
-}
-
-void generate_per_object_brim(storage_handle *storage,
-                              orchestrator_handle *orchestrator,
-                              Slic3r::Print &print,
-                              PrintObject &object,
-                              ExPolygons &unbrimmable_area)
-{
-    const PrintObjectConfig &brim_config = object.config();
-    const Flow flow = brim_flow_for_object(print, object);
-
-    if (print_by_object(print.config())) {
-        // PrintApply.cpp groups instances with identical transforms except for XY translation into one PrintObject.
-        // Project the first real instance, then subtract its shift to obtain the shared local patch.
-        const PrintInstance &first_instance = object.instances().front();
-        Polygons patches = object.get_brim_patch(ModelVolumeType::BRIM_PATCH, &first_instance);
-        for (Slic3r::Polygon &patch : patches)
-            patch.translate(-first_instance.shift.x(), -first_instance.shift.y());
-        /*
-        Complete-object mode prints one full object at a time. The brim stored
-        on the object is therefore a reusable pattern around an origin instance;
-        placement happens later with the object instance transform.
-        */
-        ExPolygons local_unbrimmable_area;
-        Slic3r::ExtrusionEntity object_brim(Slic3r::ExtrusionEntity::Children{}, true, true, false);
-        TemporaryObjectInstances instances_guard(object);
-        instances_guard.set_single_origin_instance();
-        generate_brim_for_objects(print, flow, PrintObjectPtrs{ &object }, local_unbrimmable_area, object_brim);
-        make_brim_patch(print, flow, patches, local_unbrimmable_area, object_brim);
-        publish_object_brim(storage, orchestrator, print, object, object_brim);
-        return;
-    }
-
-    unbrimmable_area = union_ex(unbrimmable_area);
-    const PrintInstances copies = object.instances();
-    TemporaryObjectInstances instances_guard(object);
-
-    /*
-    In normal multi-object mode, every copy lives in bed coordinates and must
-    avoid every other occupied area. Generate one temporary tree per copy, then
-    publish it as a local auxiliary brim layer restricted to that physical copy.
-    */
-    for (uint32_t index = 0; index < copies.size(); ++index) {
-        const PrintInstance &instance = copies[index];
-        const Point shift = instance.shift;
-        instances_guard.set_single_instance(instance);
-        Slic3r::ExtrusionEntity entity_brim(Slic3r::ExtrusionEntity::Children{}, true, true, false);
-        generate_brim_for_objects(print, flow, PrintObjectPtrs{ &object }, unbrimmable_area, entity_brim);
-        make_brim_patch(
-            print, flow, object.get_brim_patch(ModelVolumeType::BRIM_PATCH), unbrimmable_area, entity_brim);
-        Slic3r::translate_adhesion_tree(entity_brim, -shift);
-        publish_object_brim(storage, orchestrator, print, object, entity_brim, index);
-    }
-}
-
-void generate_global_brim(storage_handle *storage,
-                          orchestrator_handle *orchestrator,
-                          Slic3r::Print &print,
-                          const std::vector<PrintObject *> &object_group,
-                          ExPolygons &unbrimmable_area)
-{
-    unbrimmable_area = union_ex(unbrimmable_area);
-    const Flow flow = brim_flow_for_print(print);
-    Slic3r::ExtrusionEntity global_brim(Slic3r::ExtrusionEntity::Children{}, true, true, false);
-    generate_brim_for_objects(print, flow, object_group, unbrimmable_area, global_brim);
-    if (!global_brim.empty()) {
-        const PrintObject *reference_object = nullptr;
-        for (const PrintObject *object : object_group) {
-            if (object != nullptr && object->layer_count() > 0) {
-                reference_object = object;
-                break;
-            }
-        }
-        if (reference_object == nullptr)
-            throw RuntimeError("Default brim generator could not find a first layer for global brim.");
-
-        const slic3r_api::Print print_view(reinterpret_cast<const print_handle *>(&print));
-        if (!publish_brim_to_auxiliary_layer(storage,
-                                             orchestrator,
-                                             print,
-                                             print_view.auxiliary_object(),
-                                             reference_object->layer(0),
-                                             global_brim))
-            throw RuntimeError("Default brim generator could not publish global brim auxiliary layer.");
-    }
-
-    /*
-    Brim patch volumes are object-local features. Even when normal brim is
-    shared globally, patch brim is generated per instance and stored with the
-    object that owns the patch.
-    */
-    for (PrintObject *object : object_group) {
-        assert(object != nullptr);
-        if (object == nullptr)
-            continue;
-        for (uint32_t index = 0; index < object->instances().size(); ++index) {
-            const PrintInstance &instance = object->instances()[index];
-            const Point shift = instance.shift;
-            Slic3r::ExtrusionEntity patch_brim(Slic3r::ExtrusionEntity::Children{}, true, true, false);
-            make_brim_patch(
-                print, flow, object->get_brim_patch(ModelVolumeType::BRIM_PATCH, &instance), unbrimmable_area, patch_brim);
-            Slic3r::translate_adhesion_tree(patch_brim, -shift);
-            publish_object_brim(storage, orchestrator, print, *object, patch_brim, index);
-        }
-    }
-}
-
-void generate_default_brim(storage_handle *storage,
-                           orchestrator_handle *orchestrator,
-                           Slic3r::Print &print)
-{
-    bool brim_per_object = false;
-    std::vector<std::vector<PrintObject *>> object_groups =
-        group_objects_by_brim_settings(print, brim_per_object);
-    ExPolygons unbrimmable_area = initial_unbrimmable_area(object_groups, brim_per_object);
-
-    for (std::vector<PrintObject *> &object_group : object_groups) {
-        assert(!object_group.empty());
-        const PrintObjectConfig &brim_config = object_group.front()->config();
-        const bool has_work =
-            brim_config.brim_width > 0 ||
-            brim_config.brim_width_interior > 0 ||
-            has_brim_patch(object_group, ModelVolumeType::BRIM_PATCH);
-        if (!has_work)
-            continue;
-
-        if (brim_config.brim_per_object) {
-            for (PrintObject *object : object_group) {
-                assert(object != nullptr);
-                if (object != nullptr)
-                    generate_per_object_brim(storage, orchestrator, print, *object, unbrimmable_area);
-            }
-        } else {
-            generate_global_brim(storage, orchestrator, print, object_group, unbrimmable_area);
-        }
-    }
+    return publish_adhesion_extrusions_to_auxiliary_layer(
+        storage, orchestrator, print_view, object, subject.readonly(), reference_layer.scaled_height(),
+        reference_layer.scaled_print_z(), scale_to_layer_coord(reference_layer.slice_z),
+        RAW_LAYER_ADHESION_KIND_BRIM, 0, parts, owner_instance);
 }
 
 class DefaultBrimGenerator : public PluginPipeline<run_ctx_skirt_brim, EmptySession>

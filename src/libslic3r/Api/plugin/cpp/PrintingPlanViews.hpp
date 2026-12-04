@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_ordering.h"
 #include "libslic3r/Api/plugin/c/slic3r_printing_plan.h"
@@ -70,6 +71,9 @@ SEMM mode against concrete tool visits. Call it after ordering, so tools selecte
 by height markers are included even when their visits contain no extrusion.
 A color replacement on the same tool does not introduce another logical tool.
 
+Use model_instance_numbers(plan) to map catalog IDs to zero-based model instance
+numbers. Entries without a model do not receive a number.
+
 Property guide: [Using Plugin Properties](/doc/plugins/properties.md)
 
 Extrusion guide: [Using Unified Extrusion Entities](/doc/plugins/extrusions.md)
@@ -88,6 +92,8 @@ public:
     explicit PrintingObjectInstance(c_printing_object_instance value) : m_value(value) {}
 
     bool has_object() const { return m_value.object != nullptr; }
+    // Report whether this entry refers to an instance of a model object.
+    bool is_model_backed() const { return has_object() && object().has_model(); }
     Object object() const { return Object(m_value.object); }
     uint64_t object_instance_idx() const { return m_value.object_instance_idx; }
     uint32_t id() const { return m_value.id; }
@@ -692,13 +698,27 @@ inline PrintingExtrusion PrintingToolGroup::append_extrusion_move(
         root.mutable_handle(), printing_catalog_id));
 }
 
-/* Resolve the local Object instance index only when a consumer needs source
-   geometry or settings. PrintingExtrusion itself stores only the stable ID. */
+// Return the zero-based rank of each model instance in catalog order, indexed
+// by catalog ID. Entries without a model have value UINT32_MAX.
+inline std::vector<uint32_t> model_instance_numbers(const ConstPrintingPlan &plan)
+{
+    const uint32_t count = plan.object_instance_count();
+    std::vector<uint32_t> numbers(count, UINT32_MAX);
+    uint32_t next_number = 0;
+    for (uint32_t id = 0; id < count; ++id)
+        if (plan.object_instance(id).is_model_backed())
+            numbers[id] = next_number++;
+    return numbers;
+}
+
+/* Resolve the local Object instance index from the extrusion's catalog ID.
+   NONE resolves no instance. It returns 0 only as a compatibility fallback.
+   A plate entry, by contrast, resolves to its actual local instance index, 0.
+   An out-of-range ID other than NONE returns size_t(-1). */
 inline size_t printing_plan_object_instance_idx(const PrintingPlan &plan,
                                            const PrintingExtrusion &extrusion)
 {
     const uint32_t printing_catalog_id = extrusion.printing_catalog_id();
-    // none -> auxiliary -> only one instance per auxiliary object
     if (printing_catalog_id == SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE)
         return 0;
     if (printing_catalog_id >= plan.object_instance_count())
@@ -706,6 +726,7 @@ inline size_t printing_plan_object_instance_idx(const PrintingPlan &plan,
     return static_cast<size_t>(plan.object_instance(printing_catalog_id).object_instance_idx());
 }
 
+// Resolve the local instance index with the same fallback on a read-only plan.
 inline size_t printing_plan_object_instance_idx(const ConstPrintingPlan &plan,
                                            const ConstPrintingExtrusion &extrusion)
 {

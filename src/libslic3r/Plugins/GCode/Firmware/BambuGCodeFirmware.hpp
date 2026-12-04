@@ -44,12 +44,11 @@ public:
     using Marlin2GCodeFirmwareSession::Marlin2GCodeFirmwareSession;
     std::string reader_plugin_id() const override { return "gcode.reader.bambu"; }
 
-    // Build the object rank table from the plan, call the base, then open the
-    // spaghetti detector after the whole start sequence.
-    // Build ranks before the base can request labels. Borrowed plan filaments supply
-    // activated exhaust speeds for owned output and the completion cache; base failures
-    // propagate. Source ranks schedule second layers and final passes, closing recovery
-    // only when every copy that started recovery has finished.
+    // Count model copies before calling the base to disable cancellation if the mask
+    // cannot represent all copies. Source ranks schedule second layers and final passes,
+    // closing recovery only when every copy that started recovery has finished.
+    // Read exhaust speeds from the borrowed plan for the returned text and completion
+    // cache, then open the spaghetti detector after the start sequence. Base failures propagate.
     std::string begin_print(const Print &print, const ConstPrintingPlan &plan) override;
     // Reset the group's pass cursor before the inherited approach.
     std::string begin_group(const ConstPrintingGroup &group) override;
@@ -106,9 +105,9 @@ protected:
     // Bambu writes no object declaration in the executable G-code.
     std::string encode_object_definitions(const std::vector<ObjectLabel> &objects) const override;
     // `; start printing object, unique label id: <id>` + `M624 <base64 mask>`; nothing
-    // for an object without rank.
+    // if the number of copies exceeds the mask capacity. The comment uses the catalog ID.
     std::string encode_object_start(const ObjectLabel &object) const override;
-    // `; stop printing object, unique label id: <id>` + `M625`; nothing without rank.
+    // Write the catalog ID and M625 if cancellation blocks are enabled.
     std::string encode_object_end(const ObjectLabel &object) const override;
     // A labelled object is closed with M625 followed by `G92 E0` in absolute E.
     bool resets_extrusion_axis_after_object_end(const ObjectLabel &object) const override;
@@ -126,13 +125,8 @@ private:
     // an unretracted tool gets a pair, otherwise at most the complement. No requested
     // action emits nothing; base failures propagate.
     std::string write_second_layer_commands();
-    // Rank of an object in the bitmask, or -1 when the object carries no label
-    // (synthetic, or more than 64 real objects in the plan).
-    int32_t object_rank(uint32_t catalog_id) const;
-
-    // Indexed by plan catalog id: position of that id among the real objects
-    // sorted by id, or -1. Empty when labels are disabled (more than 64 objects).
-    std::vector<int32_t> m_object_ranks;
+    // Set in begin_print() when the model copy count exceeds the mask capacity.
+    bool m_too_many_copies_for_mask = false;
     // retract_length of each tool, copied in setup_firmware().
     std::vector<double> m_retract_lengths;
     // Number of plan groups (set in begin_print) and number of end_group() calls

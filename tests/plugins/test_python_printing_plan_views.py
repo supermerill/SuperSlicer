@@ -1,4 +1,6 @@
-"""Behavior tests for the high-level Python PrintingPlan views."""
+"""Test Python PrintingPlan views with a mock host, including model instance numbering
+from catalog order rather than local copy indices.
+"""
 
 import ctypes
 import importlib
@@ -31,11 +33,12 @@ def address(handle):
 
 
 class PrintingPlanHost:
-    """Small deterministic host exposing one complete printing-plan branch."""
+    """Expose one plan branch and allow tests to supply a custom catalog."""
 
     def __init__(self, generated):
         self.generated = generated
         self.calls = []
+        self.catalog = [(89, 6), (90, 7)]
 
     def printing_plan_get_events(self, _plan):
         return 11
@@ -50,7 +53,7 @@ class PrintingPlanHost:
         return 12
 
     def printing_plan_count_object_instance(self, _plan):
-        return 2
+        return len(self.catalog)
 
     def printing_plan_register_object_instance(
         self, _plan, _object, object_instance_idx, _name, _outline
@@ -63,14 +66,19 @@ class PrintingPlanHost:
         return 1
 
     def printing_plan_get_object_instance_by_printing_catalog_id(self, _plan, printing_catalog_id):
+        source, local_index = self.catalog[printing_catalog_id]
         return self.generated.CPrintingObjectInstance(
-            ctypes.c_void_p(89 + int(printing_catalog_id)),
-            6 + int(printing_catalog_id),
+            ctypes.c_void_p(source),
+            local_index,
             int(printing_catalog_id),
             f"Instance {printing_catalog_id}".encode("utf-8"),
             self.generated.CPoint(9 + int(printing_catalog_id), 19 + int(printing_catalog_id)),
             ctypes.c_void_p(189 + int(printing_catalog_id)),
         )
+
+    def object_has_model(self, object_handle):
+        """Report whether the source is one of the model objects in the mock."""
+        return int(address(object_handle) in (89, 90))
 
     def printing_plan_count_group(self, _plan):
         return 1
@@ -354,6 +362,28 @@ class PythonPrintingPlanViewTests(unittest.TestCase):
     def make_api(self):
         host = PrintingPlanHost(self.generated)
         return types.SimpleNamespace(host=host), host
+
+    def test_model_instance_numbers_follow_catalog_order(self):
+        """Skip the plate and tower, even though the plate has a source."""
+        api, host = self.make_api()
+        plan = self.views.PrintingPlan(api, 10)
+        plate = (88, 0)
+        tower = (0, 0xFFFFFFFFFFFFFFFF)
+        host.catalog = []
+        self.assertEqual(self.views.model_instance_numbers(plan), [])
+        host.catalog = [(89, 1)]
+        self.assertEqual(plan.object_instance(0).id(), 0)
+        self.assertTrue(plan.object_instance(0).is_model_backed())
+        self.assertEqual(self.views.model_instance_numbers(plan), [0])
+        host.catalog = [plate, tower]
+        self.assertEqual(self.views.model_instance_numbers(plan), [None, None])
+        host.catalog = [plate, (89, 1), (89, 0), tower]
+        self.assertEqual(self.views.model_instance_numbers(plan), [None, 0, 1, None])
+        self.assertTrue(plan.object_instance(0).has_object())
+        self.assertEqual(
+            [instance.is_model_backed() for instance in plan.object_instances()],
+            [False, True, True, False],
+        )
 
     def test_fan_property_preserves_exclusive_modes_and_zero_requests(self):
         extrusion = importlib.import_module("slic3r_extrusion_views")

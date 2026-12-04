@@ -67,9 +67,10 @@ each filament's configured conversions, speeds and device offsets.
 At begin_print(), this sharing requires both the configured SEMM setting and
 multiple distinct logical tools in the plan, including height-marker visits.
 
-Cancellation labels cover only catalog entries backed by source objects.
-Synthetic entries, including wipe towers, close any active label and emit no
-start label. Their extrusion role markers remain independent of object labels.
+Cancellation labels cover only model copies. The plate has a source object but
+no model; a synthetic entry such as a wipe tower has no source object.
+Both close any active label without opening one, as does the UINT32_MAX catalog
+ID used for work with no entry. Extrusion role markers remain independent.
 The optional pre-opening hook writes global dialect commands after the preceding
 block is closed and before the next label, so cancelling an object cannot skip
 those commands. A dialect can close the current block with transition_object's
@@ -528,8 +529,9 @@ void DefaultGCodeFirmwareSession::set_reader_state_id(orchestrator_runtime_id re
     m_reader_state_id = reader_state_id;
 }
 // Borrow print/plan views, copy validated catalog metadata and initialize export
-// state; return owned preamble text with definitions for real instances only,
-// retaining their plan IDs. The text holds G-code only: the file header, notes and
+// state; return owned preamble text with definitions for model copies only.
+// Retain catalog IDs for markers and dense copy numbers for cancellation.
+// The text holds G-code only: the file header, notes and
 // thumbnails belong to the exporter. Invalid metadata throws; no ownership of the
 // borrowed views is retained.
 // Cache sorted physical-copy sets and last-group appearances once. Their prefix
@@ -545,14 +547,15 @@ std::string DefaultGCodeFirmwareSession::begin_print(const Print &print, const C
     m_group_cursor = 0;
     m_current_instances.clear();
     m_group_instances.resize(plan.group_count());
+    const std::vector<uint32_t> copy_numbers = model_instance_numbers(plan);
     std::vector<uint32_t> last_group(plan.object_instance_count(), UINT32_MAX);
     for (uint32_t g = 0; g < plan.group_count(); ++g) {
         const ConstPrintingGroup group = plan.group(g);
         std::vector<int32_t> &copies = m_group_instances[g];
         for (uint32_t i = 0; i < group.object_instance_count(); ++i) {
             const uint32_t id = group.printing_catalog_id(i);
-            if (id < plan.object_instance_count() && plan.object_instance(id).has_object()) {
-                copies.push_back(int32_t(id));
+            if (id < copy_numbers.size() && copy_numbers[id] != UINT32_MAX) {
+                copies.push_back(int32_t(copy_numbers[id]));
                 last_group[id] = g;
             }
         }
@@ -571,25 +574,27 @@ std::string DefaultGCodeFirmwareSession::begin_print(const Print &print, const C
     std::vector<ObjectLabel> real_labels;
     for (uint32_t id = 0; id < plan.object_instance_count(); ++id) {
         const PrintingObjectInstance instance = plan.object_instance(id);
+        const bool model_backed = copy_numbers[id] != UINT32_MAX;
         if (instance.id() != id || instance.name().empty() ||
-            !instance.has_projected_outline())
+            ((model_backed || !instance.has_object()) && !instance.has_projected_outline()))
             throw std::invalid_argument("The PrintingPlan contains an invalid canonical object instance.");
         if (instance.has_object()) {
             const Object object = instance.object();
             if (!object.valid() || instance.object_instance_idx() >= object.instance_count())
                 throw std::invalid_argument("The PrintingPlan contains an invalid source object instance.");
         }
-        const Polygon outline = instance.projected_outline();
         ObjectLabel label;
         label.id = id;
-        label.is_synthetic = !instance.has_object();
+        label.copy_number = copy_numbers[id];
         label.name = instance.name();
-        label.projected_outline_center = instance.projected_outline_center();
-        label.projected_outline.reserve(outline.size());
-        for (uint32_t point_idx = 0; point_idx < outline.size(); ++point_idx)
-            label.projected_outline.push_back(outline[point_idx]);
-        if (!label.is_synthetic)
+        if (model_backed) {
+            const Polygon outline = instance.projected_outline();
+            label.projected_outline_center = instance.projected_outline_center();
+            label.projected_outline.reserve(outline.size());
+            for (uint32_t point_idx = 0; point_idx < outline.size(); ++point_idx)
+                label.projected_outline.push_back(outline[point_idx]);
             real_labels.push_back(label);
+        }
         m_object_labels.push_back(std::move(label));
     }
     const bool firmware_labels = m_object_label_style == ObjectLabelStyle::Firmware ||
@@ -734,8 +739,8 @@ std::string DefaultGCodeFirmwareSession::write_extrusion(const ConstPrintingExtr
     if (source_height)
         m_layer_height = *source_height;
     const uint32_t object_id = extrusion.printing_catalog_id();
-    // UINT32_MAX is deliberate for print-level auxiliary work and for any
-    // extrusion that is outside a physical object-instance boundary.
+    // The plate can carry its own catalog ID; resolve it to outside a label.
+    // UINT32_MAX already means there is no catalog entry for the extrusion.
     std::string output = transition_object(object_id);
     return output + write_extrusion_tree(ExtrusionEntity(root_handle), object_id);
 }
@@ -809,7 +814,7 @@ const DefaultGCodeFirmwareSession::ObjectLabel &DefaultGCodeFirmwareSession::obj
 }
 
 // Resolve a catalog ID or UINT32_MAX outside sentinel, close/open enabled labels
-// and update the active ID; synthetic entries resolve to outside. Return owned
+// and update the active ID; entries without a model resolve to outside. Return owned
 // label/marker text, or nothing for disabled/unchanged labels. Unknown IDs and
 // encoder failures throw; catalog metadata remains session-owned.
 // When the dialect asks for it (resets_extrusion_axis_after_object_end) and E is
@@ -829,7 +834,7 @@ std::string DefaultGCodeFirmwareSession::transition_object(const uint32_t printi
     if (m_object_label_style == ObjectLabelStyle::Disabled)
         return {};
     const uint32_t object_id = printing_catalog_id != uint32_t(-1) &&
-        object_label(printing_catalog_id).is_synthetic ? uint32_t(-1) : printing_catalog_id;
+        object_label(printing_catalog_id).copy_number == UINT32_MAX ? uint32_t(-1) : printing_catalog_id;
     if (object_id == m_current_printing_catalog_id)
         return {};
 
@@ -892,7 +897,7 @@ std::string DefaultGCodeFirmwareSession::transition_object(const uint32_t printi
             output += "; printing object " + next.name + "\n";
         output += start_label;
     }
-    // Real IDs stay aligned with the plan; synthetic work uses the explicit
+    // Catalog IDs stay aligned with the plan; work without a model uses the explicit
     // outside-object sentinel instead of a cancellable object identity.
     const int64_t marker_object_id = object_id == uint32_t(-1) ?
         -1 : int64_t(object_id);

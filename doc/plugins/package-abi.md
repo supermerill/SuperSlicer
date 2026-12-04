@@ -199,11 +199,33 @@ Existing 5.x packages remain compatible without reconstruction. The C++
 `Object::default_region_config(print)` and its Python counterpart delegate to the
 host resolver instead of duplicating that rule in each language.
 
+With PrintingPlan 7.0 (`slic3r_printing_plan.h`), the supplied builders register
+the plate first (ID 0) only when it has printable work and assign its auxiliary
+extrusions to that entry. Any builder that includes the plate must register it
+first. A replacement `STEP_ORDERING` builder may leave these roots at `NONE`
+(`SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE`), which consumers must still accept.
+
+In C++ and Python, use `is_model_backed()` instead of `has_object()` to test
+for a model copy. Use `has_object()` only for source or placement access.
+In C, use `object_has_model()` (data-tree 5.7) instead of testing for a
+non-null source. The plate has a non-null source but no model or outline.
+Check for an outline before borrowing it.
+
+Use `model_instance_numbers()` in C++ or Python for a zero-based model copy
+number, and the catalog ID for source lookup and identity. See
+[source lookup and migration examples](extrusions.md#resolving-extrusion-sources)
+and [G-code numbering](gcode-sdk.md#g-code-identity-and-model-numbering).
+
 Data-tree 5.7 adds `object_get_convex_hull_bounding_box()`: the centered XY bounds
 of the transformed printable hull above the bed, without an instance shift. The
 object ordering compares these edges, shifted by each instance, for the XY sort
-modes. A package requiring an earlier 5.x data-tree remains compatible with this
-addition when its other ABI requirements match the host; no layout or signature changes.
+modes. This version also adds `object_has_model()` and the C++ and Python `Object.has_model()`
+methods. For a print object with a source model, the C function returns `1`
+and the methods return `true`. For the print-level auxiliary object, C returns
+`0` and the methods return `false`. A null C handle also returns `0`; an empty
+C++ view returns `false`. A package requiring an earlier 5.x data-tree remains
+compatible with these additions when its other ABI requirements match the host;
+no layout or signature changes.
 
 Clipper 2.1 adds `clipper_variable_offset_inner()` without changing the 2.0
 operand layout. Volume 2.0 retains `c_mesh_slicing_params.extra_offset`; moving
