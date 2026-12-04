@@ -199,6 +199,12 @@ Existing 5.x packages remain compatible without reconstruction. The C++
 `Object::default_region_config(print)` and its Python counterpart delegate to the
 host resolver instead of duplicating that rule in each language.
 
+Data-tree 5.7 adds `object_get_convex_hull_bounding_box()`: the centered XY bounds
+of the transformed printable hull above the bed, without an instance shift. The
+object ordering compares these edges, shifted by each instance, for the XY sort
+modes. A package requiring an earlier 5.x data-tree remains compatible with this
+addition when its other ABI requirements match the host; no layout or signature changes.
+
 Clipper 2.1 adds `clipper_variable_offset_inner()` without changing the 2.0
 operand layout. Volume 2.0 retains `c_mesh_slicing_params.extra_offset`; moving
 FFF compensation to post-slicing does not remove the mesh API's offset field.

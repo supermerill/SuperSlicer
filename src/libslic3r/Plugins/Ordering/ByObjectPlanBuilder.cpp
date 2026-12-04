@@ -52,6 +52,7 @@ marked with an owner are included only for that instance; unmarked local layers
 are reproduced for every copy. Sources remain unchanged.
 The provider owns object order, height step, height limit, island and first-layer settings.
 Their activation rules keep them editable only for the selected By object mode.
+XY orders compare transformed hull edges on the plate, keeping source order on ties.
 
     register_by_object_plan_builder_plugin() -> register the alternative provider
         ByObjectPlanBuilder::initialize_impl() -> define settings and activation rules
@@ -390,8 +391,9 @@ void append_island_groups(const Print &print, PrintingPlan &plan,
 void initialize_by_object_settings(orchestrator_handle *orch)
 {
     const key_value_string_pair_t order_values[] = {
-        { "object", "Right panel" }, { "lowy", "lowest Y" },
-        { "lowz", "lowest Z" }, { "nearest", "Nearest" }
+        { "object", "Right panel" }, { "lowx", "Min X" }, { "highx", "Max X" },
+        { "lowy", "Min Y" }, { "highy", "Max Y" },
+        { "lowz", "Min Z" }, { "nearest", "Nearest" }
     };
     raw_config_option_def def = raw_config_option_def_init();
     def.opt_key = "complete_objects_sort";
@@ -406,10 +408,15 @@ void initialize_by_object_settings(orchestrator_handle *orch)
     def.label = "Object sort";
     def.tooltip = "When printing multiple objects or copies on after another, this will help you to choose how it's ordered."
         "\nObject will sort them by the order of the right panel."
-        "\nLowest Y will sort them by their lowest Y point. Useful for printers with a X-bar."
-        "\nLowest Z will sort them by their height, useful for delta printers."
+        "\nMin X sorts copies by their minimum hull X coordinate, from lowest to highest."
+        " Max X sorts by their maximum hull X coordinate, from highest to lowest."
+        "\nMin Y sorts copies by their minimum hull Y coordinate, from lowest to highest."
+        " Max Y sorts by their maximum hull Y coordinate, from highest to lowest."
+        " Hulls include rotation, scaling and mirroring, and are placed on the plate."
+        " Useful for printers with a X-bar. Equal coordinates keep the object and copy order."
+        "\nMin Z sorts them by their height, useful for delta printers."
         "\nNearest will try to jump to the nearest.";
-    def.enum_def.value_label_pairs = { order_values, 4 };
+    def.enum_def.value_label_pairs = { order_values, 7 };
     def.default_serialized_value = "object";
     orchestrator_create_option_def(orch, &def);
 
