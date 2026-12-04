@@ -115,7 +115,7 @@ TEST_CASE("Property registry checks versions independently of payload layout", "
     REQUIRE(orchestrator_property_version(orch, type, &version));
     CHECK(version == 1);
     REQUIRE(orchestrator_property_version(orch, SLIC3R_PROPERTY_TYPE_BRIDGE_SURFACE, &version));
-    CHECK(version == 1);
+    CHECK(version == SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_SURFACE));
     REQUIRE(orchestrator_property_version(orch, SLIC3R_PROPERTY_TYPE_EXTRUSION_SPEED, &version));
     CHECK(version == SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR);
     REQUIRE(orchestrator_property_version(orch, SLIC3R_PROPERTY_TYPE_LAYER_SUPPORT, &version));
@@ -128,7 +128,8 @@ TEST_CASE("Property registry checks versions independently of payload layout", "
         CHECK(orchestrator_register_property(orch, name, 2, 8, 4) == SLIC3R_PROPERTY_TYPE_INVALID);
     Slic3r::Orchestrator::PluginRegistrationScope scope = host.plugin_registration_scope("build/temp/undeclared_fixture", true);
     CHECK(orchestrator_register_property(orch, "fixture.private", 1, 8, 4) != SLIC3R_PROPERTY_TYPE_INVALID);
-    CHECK_FALSE(host.property_contract_declared("bridge_preparation.surface", 1));
+    CHECK_FALSE(host.property_contract_declared("bridge_preparation.surface",
+        SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_SURFACE)));
     CHECK(orchestrator_register_property(orch, "bridge_preparation.atomic_strand", 1,
         sizeof(c_bridge_strand_property), alignof(c_bridge_strand_property)) == SLIC3R_PROPERTY_TYPE_INVALID);
     CHECK(orchestrator_register_property(orch, "slic3r.extrusion.speed", SLIC3R_PLUGIN_API_EXTRUSION_PROPERTY_MAJOR,
@@ -487,8 +488,9 @@ TEST_CASE("Built-in property conflicts retain an external initializer's identity
     host.clear_active_plugins();
     const char *id = "tests.property.builtin.conflict.external";
     static PropertyConflictProbe probe(host.handle(), id);
+    const uint32_t host_version = SLIC3R_CONTRACT_VERSION(BRIDGE_PREPARATION_SURFACE);
     probe.contract_name = "bridge_preparation.surface";
-    probe.version = 2;
+    probe.version = host_version + 1;
     probe.byte_count = sizeof(c_bridge_surface_property);
     probe.alignment = alignof(c_bridge_surface_property);
     if (host.get_plugin(id) == nullptr) {
@@ -505,11 +507,11 @@ TEST_CASE("Built-in property conflicts retain an external initializer's identity
         if (message.plugin_id != id) continue;
         attributed = true;
         CHECK(message.message.find("bridge_preparation.surface") != std::string::npos);
-        CHECK(message.message.find("version 1 from host") != std::string::npos);
+        CHECK(message.message.find("version " + std::to_string(host_version) + " from host") != std::string::npos);
         CHECK(message.message.find("size " + std::to_string(sizeof(c_bridge_surface_property))) != std::string::npos);
         CHECK(message.message.find("alignment " + std::to_string(alignof(c_bridge_surface_property))) != std::string::npos);
         CHECK(message.message.find("registrant '" + std::string(id) + "'") != std::string::npos);
-        CHECK(message.message.find("requests version 2") != std::string::npos);
+        CHECK(message.message.find("requests version " + std::to_string(host_version + 1)) != std::string::npos);
     }
     CHECK(attributed);
 }

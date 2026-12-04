@@ -36,7 +36,7 @@ class ContractGeneratorTests(unittest.TestCase):
         subprocess.run([sys.executable, str(ROOT / "tools/gen_plugin_contracts.py"), "--check"], check=True)
         contracts = generator.scan(ROOT / "src/libslic3r/Api/plugin",
             ROOT / "src/libslic3r/Api/plugin/c/slic3r_plugin_api_version_entries.inc")
-        self.assertEqual(contracts["bridge_preparation.surface"], 1)
+        self.assertEqual(contracts["bridge_preparation.surface"], 2)
         self.assertEqual(contracts["slic3r.printing_plan.extrusion_scope"], 1)
 
     def test_package_mode_checks_collisions_and_drift(self):

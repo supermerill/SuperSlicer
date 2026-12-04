@@ -390,6 +390,8 @@ set(SLIC3R_SOURCES
 	Plugins/Infill/HilbertCurvePattern.cpp
 	Plugins/Infill/Honeycomb3DPattern.cpp
 	Plugins/Infill/HoneycombPattern.cpp
+	Plugins/Infill/InternalBridgeAnchors.cpp
+	Plugins/Infill/InternalBridgeAnchors.hpp
 	Plugins/Infill/LinePattern.cpp
 	Plugins/Infill/OctagramSpiralPattern.cpp
 	Plugins/Infill/PatternPluginHelpers.hpp
@@ -598,6 +600,8 @@ set(SLIC3R_SOURCES
 	Plugins/Surface/BridgeGeometry.hpp
 	Plugins/Surface/BridgePreparation.cpp
 	Plugins/Surface/BridgePreparation.hpp
+	Plugins/Surface/BridgeRows.cpp
+	Plugins/Surface/BridgeRows.hpp
 	Plugins/Surface/CleanInfillSurfaces.cpp
 	Plugins/Surface/CleanInfillSurfaces.hpp
 	Plugins/Surface/InitialTypedSurfaceBuilder.cpp

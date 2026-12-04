@@ -48,6 +48,10 @@ that share one recipe and reports the groups through
 run_ctx_generate_infill::report_pattern_assignments(). The host turns that into
 one run_ctx_infill_pattern_init payload per pattern plugin.
 
+The multi-object case runs the selected default generator through the step.
+It records the preparation batch and checks that generation visits both objects
+and uses every announced surface.
+
 These tests drive the generator directly with recording callbacks so its
 discovery flow can be observed without a real pattern plugin: grouping,
 per-surface pattern calls, and the cached replay in run().
@@ -985,6 +989,67 @@ TEST_CASE("STEP_INFILL discovery groups surfaces and replays them from the cache
         CHECK(recorder.all_reported_params_used);
         CHECK(recorder.append_calls == 0);
     }
+}
+
+// Both objects use the same pattern, whose single preparation must see them in Print order.
+TEST_CASE("Default infill prepares one pattern session in Print object order", "[plugins][infill][init]")
+{
+    using namespace Test::ProbePatternPlugin;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    PreparedPerimeterPrint prepared;
+    prepare_objects_print(prepared.print, prepared.model, {make_cube(8., 8., 2.), make_cube(6., 6., 2.)},
+                          gyroid_test_config());
+    REQUIRE(prepared.print.objects().size() == 2);
+    ScopedActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER,
+                               "infill.generator.default", probe_pattern_id});
+    prepare_infill_inputs(prepared, host);
+
+    unsigned preparations = 0;
+    const print_handle *batch_print = nullptr;
+    std::vector<const object_handle *> objects;
+    std::vector<bool> has_assignments;
+    size_t announced_surfaces = 0;
+    std::mutex generation_mutex;
+    size_t generated_surfaces = 0;
+    std::set<const object_handle *> generated_objects;
+    const ScopeGuard clear_observers([] {
+        pattern_observe_prepare = nullptr;
+        pattern_observe_fill = nullptr;
+    });
+    // Record handles and counts while the preparation batch is borrowed.
+    pattern_observe_prepare = [&](const run_ctx_infill_pattern_init &batch) {
+        ++preparations;
+        batch_print = batch.print;
+        if (batch.objects != nullptr)
+            for (uint32_t index = 0; index < batch.object_count; ++index) {
+                const raw_infill_pattern_object_init &object = batch.objects[index];
+                objects.push_back(object.object);
+                has_assignments.push_back(object.assignments != nullptr && object.assignment_count > 0);
+                if (object.assignments != nullptr)
+                    for (uint32_t assignment = 0; assignment < object.assignment_count; ++assignment)
+                        announced_surfaces += object.assignments[assignment].surface_count;
+            }
+    };
+    // Parallel fills contribute to the same totals; inspect them only after the step joins.
+    pattern_observe_fill = [&](const run_ctx_infill_pattern &surface) {
+        const std::lock_guard<std::mutex> lock(generation_mutex);
+        ++generated_surfaces;
+        generated_objects.insert(surface.object);
+    };
+
+    Test::Plugins::run_print_step(Steps::StepGenerateInfill::run_step, host, prepared.print);
+    REQUIRE(preparations == 1);
+    CHECK(batch_print == reinterpret_cast<const print_handle *>(&prepared.print));
+    REQUIRE(objects.size() == 2);
+    for (size_t index = 0; index < objects.size(); ++index) {
+        CHECK(objects[index] == reinterpret_cast<const object_handle *>(&prepared.print.object(index)));
+        CHECK(has_assignments[index]);
+    }
+    CHECK(announced_surfaces > 0);
+    CHECK(generated_surfaces == announced_surfaces);
+    const std::set<const object_handle *> expected_objects{objects.begin(), objects.end()};
+    CHECK(generated_objects == expected_objects);
 }
 
 // The same activation path that caches the typed table rejects legacy-only generators.

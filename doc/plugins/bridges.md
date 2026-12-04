@@ -37,11 +37,13 @@ perimeter-shell limit, with the uniform margin applied first.
 
 Internal bridges use neither external margin. `internal_bridge_min_width` uses
 the normal solid-infill spacing as its percentage reference; components narrower
-than that threshold remain ordinary solid. `internal_bridge_expansion` permits
-end extension into this region's eligible internal infill, bounded by one lower
-sparse pitch (normal sparse spacing divided by density). This surface-based reach
-does not locate the phase of a particular sparse line and is not an exact contact
-guarantee for nonuniform patterns. With void below, the reach is one solid spacing.
+than that threshold remain ordinary solid. Preparation never grows an internal
+bridge surface. With `internal_bridge_expansion`, the post-infill plugin
+`infill.post_process.internal_bridge_anchors` extends both ends of each straight
+internal bridge thread along its prepared direction, up to 25 nozzle diameters of
+the bridge tool: into the first extrusion of the same layer, otherwise one nozzle
+diameter past the first extrusion crossed on the layer below when the way stays
+free on the thread's layer, and never outside its island.
 An enabled `bridge_angle`, including zero, is authoritative. If detection
 finds no direction for an external bridge, it follows the layer's configured
 fill direction and the plugin reports a warning. An undetectable
@@ -213,7 +215,7 @@ Compensation and Unknown handling are unchanged for these rows.
 
 All payloads are fixed-size POD values copied by the generic property containers:
 
-- ID 17: `bridge_preparation.surface.v1`, surface identity and reconstruction policy;
+- ID 17: `bridge_preparation.surface` (version 2), surface identity and reconstruction policy;
 - ID 18: `bridge_preparation.volume.v1`, each piece's nominal and effective values,
   confidence, and input/path signatures;
 - ID 19: `bridge_preparation.atomic_strand.v1`, collective strand orientation;
