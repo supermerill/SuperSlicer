@@ -1637,6 +1637,32 @@ TEST_CASE("Surface finalization stays coarse and independent of experimental act
     }
 }
 
+// Without a detected direction, an external bridge takes PrusaSlicer's choice: the lines cross the least hanging edge
+// length, which leaves the fewest line ends in the air, or follow the minor principal axis when no edge hangs.
+TEST_CASE("Bridging direction follows the PrusaSlicer rule","[plugins][bridge-preparation][bridge-direction]")
+{
+    PluginStorage storage;storage_handle *handle=reinterpret_cast<storage_handle *>(&storage);
+    const auto direction=[handle](const ExPolygons &area,const ExPolygons &anchors) {
+        return BridgeGeometry::bridging_direction(handle,view(area),view(anchors));
+    };
+    const auto same_direction=[](double actual,double expected) { return std::abs(std::remainder(actual-expected,PI))<1e-6; };
+    const ExPolygons wide{rectangle_expolygon(-5,-1,5,1)},tall{rectangle_expolygon(-1,-5,1,5)};
+    // In the air, the lines run along the length: fewer of their ends hang.
+    CHECK(same_direction(direction(wide,{}),0.));
+    CHECK(same_direction(direction(tall,{}),PI/2.));
+    // Between two walls, the lines span from one wall to the other.
+    CHECK(same_direction(direction(wide,{rectangle_expolygon(-7,-1,-5,1),rectangle_expolygon(5,-1,7,1)}),0.));
+    CHECK(same_direction(direction(wide,{rectangle_expolygon(-5,-3,5,-1),rectangle_expolygon(-5,1,5,3)}),PI/2.));
+    // Anchored all around: the minor principal axis gives the shortest spans, also on a turned area.
+    ExPolygon frame=rectangle_expolygon(-7,-3,7,3);
+    Polygon opening=rectangle_expolygon(-5,-1,5,1).contour;
+    opening.reverse();frame.holes.push_back(std::move(opening));
+    CHECK(same_direction(direction(wide,{frame}),PI/2.));
+    ExPolygons turned=wide,turned_frame{frame};
+    for (ExPolygon &p : turned) p.rotate(PI/6.);
+    for (ExPolygon &p : turned_frame) p.rotate(PI/6.);
+    CHECK(same_direction(direction(turned,turned_frame),PI/6.+PI/2.));
+}
 TEST_CASE("Bridge axial expansion preserves rows and stops before holes","[plugins][bridge-preparation]")
 {
     PluginStorage storage;storage_handle *handle=reinterpret_cast<storage_handle *>(&storage);
@@ -2806,8 +2832,9 @@ TEST_CASE("Bridge preparation detects its direction and respects explicit zero a
     }
 }
 
-// A lower island that does not overlap the bridge supplies no anchor.
-TEST_CASE("An external bridge without a detectable direction follows the layer fill","[plugins][bridge-preparation][bridge-direction]")
+// A lower island that does not overlap the bridge supplies no anchor: the 4 x 2 mm bridge takes the PrusaSlicer
+// direction along its length, not the 130 degree fill direction of its layer.
+TEST_CASE("An external bridge without a detectable direction takes the PrusaSlicer direction","[plugins][bridge-preparation][bridge-direction]")
 {
     Fixture fixture({{"bridge_angle","!0"},{"fill_angle","30"},{"fill_angle_template",""},
         {"fill_angle_increment","10"},{"fill_angle_cross","1"}});
@@ -2823,9 +2850,16 @@ TEST_CASE("An external bridge without a detectable direction follows the layer f
         island.fill_regions(first);ApiInternal::LayerIslandAccess::set_infill_areas(island,ExPolygons{island.get_slice()});
     }
     Layer::build_up_down_graph(object.layer(0),object.layer(1));
+    Orchestrator &orch=Orchestrator::instance();
+    (void)orch.consume_plugin_messages();
     fixture.prepare();
+    // A direction is always found, so nothing is reported.
+    size_t warnings=0;
+    for (const Orchestrator::PluginMessage &message : orch.consume_plugin_messages())
+        if (message.level==Orchestrator::PluginMessageLevel::Warning) ++warnings;
+    CHECK(warnings==0);
     const Surface &bridge=fixture.bridge();
-    CHECK(std::abs(std::remainder(bridge.bridge_angle-130.*PI/180.,PI))<1e-5);
+    CHECK(std::abs(std::remainder(bridge.bridge_angle,PI))<1e-5);
     REQUIRE(bridge.get_property<slic3r_api::BridgeSurfaceInfo>()!=nullptr);
     CHECK_FALSE(bool(bridge.get_property<slic3r_api::BridgeSurfaceInfo>()->angle_from_user));
 }

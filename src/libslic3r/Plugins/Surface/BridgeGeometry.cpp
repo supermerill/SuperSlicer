@@ -35,6 +35,10 @@
        geometry_less()
            `-- geometry_order() [compare the same normalized geometry sequences]
 
+       bridging_direction()
+           |-- subtract() [the area left without anchors]
+           `-- minor_axis() [only when no edge hangs in the air]
+
    The normalized order makes grouping independent of input contour enumeration;
    it does not discard winding or change coordinates. XY coordinates and margins
    use scaled integer units; angles use radians. Inputs stay unchanged. Temporary
@@ -44,6 +48,8 @@
 #include "BridgeGeometry.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <map>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -63,6 +69,9 @@ using GeometryOrder=std::vector<std::vector<std::pair<coord_t,coord_t>>>;
 GeometryOrder geometry_order(const ExPolygonCollection &areas);
 // Rotate contour and hole edges into s/t coordinates and record every vertex's t.
 void append_edges(const ExPolygonCollection &areas, double c, double s, std::vector<Edge> &edges, std::vector<double> &events);
+// Minor principal axis of the filled area, from the signed moments of each ring's triangle fan, as in PrusaSlicer's
+// compute_principal_components(); zero for an empty or degenerate area.
+std::pair<double,double> minor_axis(const ExPolygonCollection &areas);
 // Pair crossings of normalized polygons at an interior scanline; an odd count
 // throws because it cannot describe disjoint filled intervals.
 std::vector<Interval> intervals_at(const std::vector<Edge> &edges, double t);
@@ -70,6 +79,41 @@ std::vector<Interval> intervals_at(const std::vector<Edge> &edges, double t);
 // but only inside the band from lo to hi.
 void add_crossing(std::vector<double> &events, const Edge &a, double shift, const Edge &b, double lo, double hi);
 
+std::pair<double,double> minor_axis(const ExPolygonCollection &areas)
+{
+    double area=0., mx=0., my=0., sxx=0., syy=0., sxy=0.;
+    for (const ExPolygon expolygon : areas) {
+        std::vector<Polygon> rings{expolygon.contour()};
+        for (const Polygon hole : expolygon.holes())
+            rings.push_back(hole);
+        for (const Polygon ring : rings) {
+            const std::vector<c_point> points=ring.points();
+            if (points.size()<3) continue;
+            const double ax=unscaled(points[0].x), ay=unscaled(points[0].y);
+            for (size_t idx=2; idx<points.size(); ++idx) {
+                const double bx=unscaled(points[idx-1].x), by=unscaled(points[idx-1].y);
+                const double cx=unscaled(points[idx].x), cy=unscaled(points[idx].y);
+                // The fan triangle counts negatively where the ring turns clockwise, so holes are removed.
+                const double sign=(bx-ax)*(cy-by)-(by-ay)*(cx-bx)>0. ? 1. : -1.;
+                const double jacobian=std::abs((bx-ax)*(cy-ay)-(cx-ax)*(by-ay));
+                area+=sign*jacobian*.5;
+                mx+=sign*jacobian*(ax+bx+cx)/6.;
+                my+=sign*jacobian*(ay+by+cy)/6.;
+                sxx+=sign*jacobian*(ax*ax+bx*bx+bx*cx+cx*cx+ax*(bx+cx))/12.;
+                syy+=sign*jacobian*(ay*ay+by*by+by*cy+cy*cy+ay*(by+cy))/12.;
+                sxy+=sign*jacobian*(ay*(bx+cx)+ax*(2.*ay+by+cy)+by*cx+bx*cy+2.*bx*by+2.*cx*cy)/24.;
+            }
+        }
+    }
+    if (area<=0.) return {0.,0.};
+    mx/=area; my/=area;
+    const double vx=sxx/area-mx*mx, vy=syy/area-my*my, covariance=sxy/area-mx*my;
+    if (std::abs(covariance)<EPSILON)
+        return vy>vx ? std::make_pair(vx,0.) : std::make_pair(0.,vy);
+    const double root=std::sqrt((vx-vy)*(vx-vy)+4.*covariance*covariance);
+    const double larger=.5*(vx+vy+root), smaller=.5*(vx+vy-root);
+    return larger>smaller ? std::make_pair((smaller-vy)/covariance,1.) : std::make_pair((larger-vy)/covariance,1.);
+}
 void append_edges(const ExPolygonCollection &areas, double c, double s, std::vector<Edge> &edges, std::vector<double> &events)
 {
     for (const ExPolygon area : areas) {
@@ -260,6 +304,64 @@ StoredExPolygonCollection axial_expand(storage_handle *storage, const ExPolygonC
     return unite(storage,clipped.readonly());
 }
 
+double bridging_direction(storage_handle *storage, const ExPolygonCollection &to_cover, const ExPolygonCollection &anchors,
+    CancellationToken stop)
+{
+    stop.throw_if_cancelled();
+    const StoredExPolygonCollection overhang=subtract(storage,to_cover,anchors);
+    // Closed rings, so that the closing edge of each one may hang too.
+    StoredPolylineCollection rings(storage);
+    for (const ExPolygon area : overhang.readonly()) {
+        stop.throw_if_cancelled();
+        std::vector<Polygon> polygons{area.contour()};
+        for (const Polygon hole : area.holes())
+            polygons.push_back(hole);
+        for (const Polygon ring : polygons) {
+            const std::vector<c_point> points=ring.points();
+            if (points.size()<2) continue;
+            StoredPolyline path(storage);
+            for (const c_point point : points)
+                path.push_back(point);
+            path.push_back(points.front());
+            rings.push_back_move(std::move(path));
+        }
+    }
+    const StoredExPolygonCollection grown=anchors.empty() ? StoredExPolygonCollection(storage) :
+        clipper_offset_ex(storage,anchors,double(SCALED_EPSILON));
+    const StoredPolylineCollection hanging=clipper_diff_polylines_expolygons(storage,rings.readonly(),grown.readonly());
+    std::vector<std::pair<double,double>> edges;
+    for (uint32_t idx=0; idx<hanging.readonly().size(); ++idx) {
+        const Polyline path=hanging.readonly().at(idx);
+        for (uint32_t point_idx=1; point_idx<path.size(); ++point_idx) {
+            const c_point a=path.at(point_idx-1), b=path.at(point_idx);
+            edges.emplace_back(double(b.x-a.x),double(b.y-a.y));
+        }
+    }
+    double dx=1., dy=0.;
+    if (edges.empty()) {
+        const auto [x,y]=minor_axis(overhang.readonly());
+        if (x!=0. || y!=0.) { dx=x; dy=y; }
+    } else {
+        // One candidate per edge normal direction, keyed by its angle in thousandths of a radian. The cost of a
+        // normal is the hanging length it crosses; the lines run across the cheapest normal.
+        std::map<double,std::pair<double,double>> normals;
+        for (const auto &[ex,ey] : edges) {
+            const double length=std::hypot(ex,ey);
+            if (length>0.)
+                normals.emplace(std::ceil(std::atan2(-ex,ey)*1000.),std::make_pair(ey/length,-ex/length));
+        }
+        double best=std::numeric_limits<double>::max();
+        for (const auto &[key,normal] : normals) {
+            stop.throw_if_cancelled();
+            double cost=0.;
+            for (const auto &[ex,ey] : edges)
+                cost+=std::abs(ex*normal.first+ey*normal.second);
+            if (cost<best) { best=cost; dx=normal.second; dy=-normal.first; }
+        }
+    }
+    const double angle=std::fmod(std::atan2(dy,dx),PI);
+    return angle<0. ? angle+PI : angle;
+}
 uint64_t geometry_key(const ExPolygonCollection &areas)
 {
     const GeometryOrder rings=geometry_order(areas);
