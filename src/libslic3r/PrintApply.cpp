@@ -60,7 +60,7 @@ Representative direct calls (branches are not a timeline):
 
 namespace Slic3r {
 
-// Match support, seam and brim helper volumes to model_object_new, in its exact order and with the same IDs.
+// Match non-printing helper volumes to model_object_new, in its exact order and with the same IDs.
 // The destination already contains the printable parts and parameter modifiers in the correct order.
 // Friend to ModelVolume to allow copying.
 // static is not accepted by gcc if declared as a friend of ModelObject.
@@ -84,14 +84,19 @@ namespace Slic3r {
             assert(! it->second); // not consumed yet
             it->second = true;
             ModelVolume *model_volume_dst = const_cast<ModelVolume*>(it->first);
-            // Non-printing support and seam helper volumes may change kind without rebuilding the model part.
+            // Helper volumes may change kind without rebuilding the model part.
             assert((model_volume_dst->is_support_volume() && model_volume_src->is_support_volume()) ||
                    (model_volume_dst->is_seam_position() && model_volume_src->is_seam_position()) ||
+                   (model_volume_dst->is_no_travel() && (model_volume_src->is_support_volume() ||
+                       model_volume_src->is_seam_position() || model_volume_src->is_brim())) ||
+                   (model_volume_src->is_no_travel() && (model_volume_dst->is_support_volume() ||
+                       model_volume_dst->is_seam_position() || model_volume_dst->is_brim())) ||
                    model_volume_dst->type() == model_volume_src->type());
             model_object_dst.volumes.emplace_back(model_volume_dst);
             if (model_volume_dst->is_support_volume() || model_volume_dst->is_seam_position() ||
-                model_volume_dst->is_brim()) {
-                // Copy the helper kind and transform without replacing printable geometry.
+                model_volume_dst->is_brim() || model_volume_dst->is_no_travel()) {
+                // Copy the kind and transform without replacing printable geometry: the engine ID stays
+                // the same when a helper volume changes kind.
                 model_volume_dst->set_type(model_volume_src->type());
                 model_volume_dst->set_transformation(model_volume_src->get_transformation());
             }
@@ -99,7 +104,7 @@ namespace Slic3r {
         } else {
             // The volume was not found in the old list. Create a new copy.
             assert(model_volume_src->is_support_volume() || model_volume_src->is_seam_position() ||
-                   model_volume_src->is_brim());
+                   model_volume_src->is_brim() || model_volume_src->is_no_travel());
             model_object_dst.volumes.emplace_back(new ModelVolume(*model_volume_src));
             model_object_dst.volumes.back()->set_model_object(&model_object_dst);
         }
@@ -1339,6 +1344,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             || model_volume_list_changed(model_object, model_object_new, ModelVolumeType::SEAM_POSITION_INSIDE);
         bool brim_patch_differ          = model_volume_list_changed(model_object, model_object_new, ModelVolumeType::BRIM_PATCH) ||
                                           model_volume_list_changed(model_object, model_object_new, ModelVolumeType::BRIM_NEGATIVE);
+        const bool no_travel_differ = model_volume_list_changed(model_object, model_object_new, ModelVolumeType::NO_TRAVEL);
         // The list actually can be empty if all instances are out of the print bed.
         //assert(print_objects_range.begin() != print_objects_range.end());
         // All PrintObjects in print_objects_range shall point to the same prints_objects_regions
@@ -1367,26 +1373,29 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             model_object.assign_copy(model_object_new);
         } else {
             model_object_status.print_object_regions_status = ModelObjectStatus::PrintObjectRegionsStatus::Valid;
-            if (supports_differ || seam_position_differ || brim_patch_differ || model_custom_supports_data_changed(model_object, model_object_new)) {
+            const bool replay_support = supports_differ || seam_position_differ || brim_patch_differ ||
+                model_custom_supports_data_changed(model_object, model_object_new);
+            if (replay_support || no_travel_differ) {
                 // First stop background processing before shuffling or deleting the ModelVolumes in the ModelObject's list.
                 if (supports_differ) {
                     this->call_cancel_callback();
                     update_apply_status(false);
                 }
-                // Invalidate just the supports step.
-                for (const PrintObjectStatus &print_object_status : print_objects_range) {
-                    update_apply_status(request_replay(Steps::checkpoint_before_step(STEP_SUPPORT)));
+                // A NoTravel-only edit needs the ordered plan replay, not support replay.
+                if (replay_support) {
+                    for (const PrintObjectStatus &print_object_status : print_objects_range) {
+                        update_apply_status(request_replay(Steps::checkpoint_before_step(STEP_SUPPORT)));
+                    }
                 }
                 if (supports_differ) {
                     // Copy just the support volumes.
                     model_volume_list_update_supports_seams(model_object, model_object_new);
-                } else if (seam_position_differ) {
+                } else if (seam_position_differ || no_travel_differ) {
                     // First stop background processing before shuffling or deleting the ModelVolumes in the ModelObject's list.
                     this->call_cancel_callback();
                     update_apply_status(false);
-                    // Seam volumes are read while ordering rotates the plan loops.
+                    // Replay ordering for seam edits and to rebuild the downstream plan after NoTravel edits.
                     update_apply_status(request_replay(Steps::checkpoint_before_step(STEP_ORDERING)));
-                    // Copy just the seam volumes.
                     model_volume_list_update_supports_seams(model_object, model_object_new);
                 } else if (brim_patch_differ) {
                     this->call_cancel_callback();

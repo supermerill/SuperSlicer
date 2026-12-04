@@ -20,9 +20,8 @@ it does no routing. Construction must reproduce
 the core AvoidCrossingPerimeters exactly: tests compare rings, lengths and grid
 cells. Float lengths, operation order and truncated coordinates preserve that equality.
 
-The travel provider in AvoidCrossingPerimetersTravel.cpp keeps one router per layer
-and tool. Each router owns one TravelBoundary and builds either boundary lazily
-when a route first needs it:
+Each TravelRouter owns one TravelBoundary for one layer and tool and builds
+either boundary lazily when a route first needs it:
 - Internal: travels within one object instance use object coordinates. Rings lie
   up to 1.5 perimeter spacings inside each island so detours follow inner perimeters.
 - External: travels between objects or instances use print coordinates. Only holes
@@ -37,15 +36,15 @@ Internal construction prepares the rings in four stages:
    islands for top removal and tool clipping. Where edges are long enough,
    resampling adds vertices offset/2 from corners and splits the intervening span
    at intervals of at most 0.5 mm so the inset can vary locally. The resampled island
-   is kept unless integer truncation pushes part outside the original; intersection
-   is not used because it drops collinear samples. At each vertex, contour_distance
+   is kept directly; intersection is not used because it drops the collinear samples
+   needed for local widths. At each vertex, contour_distance
    measures the nearest edge facing it across the island, capped by a search radius.
    The inset is zero below a width threshold, half the excess above it in between,
    and the full offset in wide areas. Thresholds offset/2, offset and 2*offset+epsilon
    are tried in order. The first single piece with unchanged hole count is accepted.
    After the last try, one piece with changed holes is accepted, otherwise the
-   largest of several pieces, otherwise the pre-inset candidate (original or
-   resampled) is kept. Islands whose bounding box, grown by epsilon, has area below
+   largest of several pieces, otherwise the resampled pre-inset candidate
+   is kept. Islands whose bounding box, grown by epsilon, has area below
    (0.1 mm)^2 skip inset attempts and keep that candidate. Original island/inset pairs
    are saved before any top removal or tool clipping. Routing uses these pairs for
    containment and to find an inset edge when no ring lies within the edge grid's
@@ -65,14 +64,15 @@ Internal construction prepares the rings in four stages:
    passes over the top's edge.
 4. Tool clipping: on layers using several tools, restrict the remaining rings to
    the area printed by the current tool, preparing detours that do not ooze its
-   material onto another tool's area.
+   material onto another tool's area. Perimeter, sparse fill and solid fill areas
+   contribute independently according to each role's tool assignment.
 
 Indexing runs after construction, so grids point at the final ring arrays; those
 arrays, including the contours and holes of to_avoid, must not change afterwards.
 Internal rings are listed contour then holes, with each ring mapped to its island's
 contour index.
-Per-ring boxes identify enclosing holes. A global box, padded by two perimeter
-spacings plus epsilon, limits routing; a 1 mm edge grid finds crossings and nearest
+Per-ring boxes identify enclosing holes. A global box, padded by the construction's
+extra space plus epsilon, limits routing; a 1 mm edge grid finds crossings and nearest
 points. Cumulative float lengths let routing choose the shorter way around a ring.
 Selected-ring grids are created when an island jump first uses the ring: an island's
 contour or the hole enclosing the other island, keyed by its index in boundaries.
@@ -81,11 +81,14 @@ init_layer also insets perimeter slices by half an external perimeter width with
 a prior union, as the core does. Routing only tests whether this result is empty
 to leave travels direct when there is no interior; support bypasses that test.
 
+    build_boundary: index caller-supplied islands without changing their coordinates
+    `-- init_boundary (islands): flatten rings and build boxes, lengths and grids
     TravelBoundary
     |-- init_layer: reset caches and prepare the interior-presence test
     |   `-- offset_ex: inset concatenated perimeter slices without prior union
     |-- build_internal: construct one tool's object-space rings
     |   |-- get_boundary: form insets, use lower slices for support, exclude tops, clip by tool
+    |   |   `-- tool_mask: union the selected tool's regional role areas
     |   |   `-- inner_offset: preserve narrow connections while moving rings inward
     |   |       |-- resample_expolygon: add local width sampling points
     |   |       |   `-- resample_polygon: insert points without changing ring order
@@ -104,8 +107,7 @@ and therefore TravelBoundary cannot be copied or moved, and their owners keep st
 addresses. Clipper calls allocate temporary geometry results in the storage passed
 by the caller. Construction retains no handle to print data and does not retain
 the caller's storage pointer. Each worker,
-the provider thread processing one layer group in AvoidCrossingPerimetersTravel.cpp,
-owns its TravelBoundary. Workers may share allocation storage; the plugin host
+such as the Advanced travel thread processing one layer group, owns its TravelBoundary. Workers may share allocation storage; the plugin host
 synchronizes its allocation bookkeeping.
 */
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace AvoidCrossing {
@@ -211,30 +213,9 @@ ExPolygons get_boundary(storage_handle *storage, const Input &input, int extrude
         boundary = clipper::diff_ex(storage, boundary, tops);
     }
     // Keep this tool over its own printed area so its material does not ooze over another tool's area.
-    bool multiple = false;
-    for (const RegionInput &region : layer.regions) {
-        multiple = region.perimeter_extruder != extruder + 1 || region.infill_extruder != extruder + 1 ||
-                   region.solid_infill_extruder != extruder + 1;
-        if (multiple) break;
-    }
-    if (multiple) {
-        ExPolygons clip;
-        for (const RegionInput &region : layer.regions) {
-            const bool same = region.perimeter_extruder == region.infill_extruder &&
-                              region.infill_extruder == region.solid_infill_extruder;
-            if (same) {
-                if (region.perimeter_extruder == extruder + 1)
-                    clip = clipper::union_ex(storage, clip, region.raw_slices);
-            } else if (region.perimeter_extruder == extruder + 1) {
-                assert(region.infill_extruder != extruder + 1);
-                clip = clipper::union_ex(storage, clip, clipper::diff_ex(storage, region.raw_slices, region.fill_expolygons));
-            } else {
-                assert(region.infill_extruder == extruder + 1);
-                clip = clipper::union_ex(storage, clip, region.fill_expolygons);
-            }
-        }
-        boundary = clipper::intersection_ex(storage, boundary, clipper::offset_ex(storage, clip, SCALED_EPSILON * 10));
-    }
+    const ToolMask mask = tool_mask(storage, layer, extruder);
+    if (mask.multiple_extruders)
+        boundary = clipper::intersection_ex(storage, boundary, clipper::offset_ex(storage, mask.area, SCALED_EPSILON * 10));
     return boundary;
 }
 
@@ -329,22 +310,14 @@ std::vector<std::pair<ExPolygon, ExPolygon>> inner_offset(storage_handle *storag
     for (const ExPolygon &polygon : polygons) {
         result.emplace_back(polygon, polygon);
         resample_expolygon(result.back().second, offset / 2, scale_d(0.5));
-        ExPolygons difference = clipper::diff_ex(storage, result.back().second, result.back().first);
-        // Keep the original if resampling extends outside it. Otherwise keep the resampled ring directly,
-        // because clipping by intersection would remove the collinear samples needed for local widths.
-        if (!difference.empty()) {
-            ++counts.resample_original;
-            result.back().second = result.back().first;
-        } else {
-            ++counts.resample_kept;
-        }
+        // Keep the resampled island directly: intersection would remove the collinear samples needed for local widths.
     }
     for (std::pair<ExPolygon, ExPolygon> &pair : result) {
         ExPolygon &polygon = pair.second;
         BoundingBox bbox = clipper::get_extents(polygon);
         bbox.offset(SCALED_EPSILON);
         const Vec2d size = to_vec2d(bbox.size());
-        // Skip insets when the epsilon-grown bounding box has area below (0.1 mm)^2; keep the original or resampled candidate.
+        // Skip insets when the epsilon-grown bounding box has area below (0.1 mm)^2; keep the resampled candidate.
         if (size.x() * size.y() < scale_d(0.1f) * scale_d(0.1f)) { ++counts.small; continue; }
         // Try thresholds offset/2, offset, then 2*offset+epsilon, increasingly protecting narrow parts.
         for (size_t round = 0; round < widths.size(); ++round) {
@@ -539,6 +512,12 @@ std::vector<float> contour_distance(const EdgeGrid::Grid &grid, const std::vecto
     }
     return out;
 }
+}
+
+void build_boundary(storage_handle *storage, PluginCommon::polygon_work::ExPolygons &&islands,
+                    coord_t extra_space, Boundary &out)
+{
+    init_boundary(storage, out, std::move(islands), extra_space);
 }
 
 void Boundary::clear()

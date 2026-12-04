@@ -17,6 +17,7 @@ These tests exercise the real STEP_SUPPORT dispatcher and API publication.
 Variable-height cantilevers additionally check temporary slab placement and
 the published support tops before a complete G-code export. Raster fixtures
 check the corner count, area and winding before clipping can hide a lost corner.
+Rotated capped frames exercise the complete pipeline.
 
 Representative direct calls (branches are not a timeline):
 
@@ -63,6 +64,40 @@ TEST_CASE("Grid raster contours retain every real corner", "[plugins][support-gr
         }
         CHECK(clockwise == 1);
     }
+}
+
+// Process a rotated capped frame with wide classic perimeters and require printable support geometry.
+TEST_CASE("Grid support completes on a thin capped frame", "[plugins][support-grid][grid-contours]")
+{
+    const int count = GENERATE(1, 2);
+    CAPTURE(count);
+    DynamicPrintConfig config = SG::config();
+    config.set_deserialize_strict({{"step_perimeter_plugin", "perimeter.generator.classic"},
+        {"perimeters", std::to_string(count)}, {"perimeter_extrusion_width", "0.9"}, {"external_perimeter_extrusion_width", "0.9"},
+        {"thin_walls", "1"}, {"gap_fill_enabled", "1"}, {"thin_perimeters", "80%"},
+        {"fill_density", "20%"}, {"top_solid_layers", "1"}, {"bottom_solid_layers", "1"}});
+    TriangleMesh mesh = make_cube(12., 0.8, 0.6);
+    TriangleMesh left = make_cube(0.8, 11.2, 0.6);
+    left.translate(Vec3f(0.f, 0.8f, 0.f));
+    mesh.merge(left);
+    TriangleMesh top = make_cube(11.2, 0.8, 0.6);
+    top.translate(Vec3f(0.8f, 11.2f, 0.f));
+    mesh.merge(top);
+    TriangleMesh right = make_cube(0.8, 10.4, 0.6);
+    right.translate(Vec3f(11.2f, 0.8f, 0.f));
+    mesh.merge(right);
+    TriangleMesh cap = make_cube(12., 12., 0.2);
+    cap.translate(Vec3f(0.f, 0.f, 0.6f));
+    mesh.merge(cap);
+    mesh.rotate_z(float(17. * M_PI / 180.));
+    Print print;
+    Model model;
+    Test::init_print({mesh}, print, model, config);
+    print.process();
+    double area = 0.;
+    for (const Layer &layer : print.object(0).auxiliary_layers())
+        for (const ExPolygon &slice : layer.lslices()) area += slice.area();
+    CHECK(area > 0.);
 }
 
 // Slice four separate cantilevers with borrowed production helpers, inspect their owned slabs, then process and export them.

@@ -71,7 +71,7 @@ global, regionless and auxiliary-layer geometry. All other transitions depend
 on the generated travel. CreateCrossingWipe runs after travel generation and tests
 the actual travel vertices. The target's region identifies the layer and its
 tool group selects the nozzle radius and material areas. All travel vertices
-have the target instance's XY shift removed before testing.
+have the target instance's XY shift removed only for normal object targets.
 The travel phase may be one segmented Travel leaf or an ordered subtree of
 them, such as a travel split for deceleration; its leaves must form one
 continuous path without Wipe geometry, otherwise the gap is skipped. Global
@@ -80,9 +80,12 @@ This is only a gate for adding a wipe; it never routes the gap around objects.
 
 PerimeterCrossing prepares two versions of the target's filled areas. For an
 object it clips to the selected tool's areas, insets one version by 1.5 nozzle
-radii, and removes top surfaces from both. For support it expands the support
-layer's own slices by 1.5 radii, without tool clipping or top removal; it does
-not collect object layers already printed at that height. Both versions are
+radii, and removes top surfaces from both. Off-object targets use each real instance's
+last normal slices below the query Z plus epsilon in current and earlier plan groups,
+expanded by 1.5 radii without tool clipping or top removal. The query Z is the higher
+of the layer group Z and that Z plus the target's inherited offset. Synthetic
+entries contribute no blockers. Classification precedes instance-shift lookup;
+platter queries also handle regionless targets. An empty collection crosses nothing. Both versions are
 simplified with the nozzle radius. The wipe gate queries the offset version's
 boundaries, not extrusion centre lines; a false result does not prove that
 the gap lies inside material.
@@ -111,8 +114,12 @@ Existing departure geometry or a terminal deposit prevents a second-pass wipe.
     `-- prepare_group: publish the first travel's crossing and exact start
     CreateCrossingWipe::edit_group: inspect local travels and the next layer summary
         |-- WipeCrossingChecker::crosses: test generated travel vertices
-        |   |-- LayerInputCache::get: resolve and copy the target layer
-        |   |-- PerimeterCrossing::prepare: prepare target areas for the tool
+        |   |-- is_off_object_layer: classify regional targets before instance-shift lookup
+        |   |-- off-object target (also regionless): target_first_leaf resolves inherited base Z
+        |   |   `-- PerimeterCrossing::prepare_platter: cache blockers at max(group Z, target base Z)
+        |   |       `-- platter_blockers: union normal slices from real instances in eligible groups
+        |   |-- object target: LayerInputCache::get resolves and copies the target layer
+        |   |   `-- PerimeterCrossing::prepare: prepare target-local areas for the tool
         |   `-- PerimeterCrossing::can_cross_perimeter: test the offset boundaries
         `-- add_outgoing_wipe: return to the supplied travel start and distribute retraction
 */
@@ -169,12 +176,16 @@ struct WipePath
 class WipeCrossingChecker
 {
 public:
-    // Borrow the Print, plan, call context and scratch; own the copied inputs for this task.
-    WipeCrossingChecker(Print print, ConstPrintingPlan plan, PluginCall call, storage_handle *scratch);
+    // Copy the Print and plan views and token, borrow scratch, and own this task's copied inputs.
+    // The group index selects the last group whose instances can block an off-object travel.
+    WipeCrossingChecker(Print print, ConstPrintingPlan plan, CancellationToken cancel,
+                        storage_handle *scratch, uint32_t group_idx);
 
-    // Test every travel vertex in target coordinates against offset boundaries; missing target regions or a null layer handle return false.
-    // Copy inputs on first use; an absent layer throws, and exceptions from cancellation or geometry preparation propagate.
-    bool crosses(const ScopeEntity &target_scope, const std::vector<TP::TravelLeaf> &travel);
+    // Test travel vertices against offset boundaries: platter blockers for off-object targets, local material for object targets.
+    // Return false for no travel or an off-object target without a geometric leaf.
+    // Copy inputs on first use; cancellation and geometry failures propagate.
+    bool crosses(const ScopeEntity &target_scope, const std::vector<TP::TravelLeaf> &travel,
+                 const PluginPropertyKey<PrintingExtrusionScopeProperty> &key);
 
 private:
     /* Identify one crossing cache by its target layer and active extruder. */
@@ -194,8 +205,9 @@ private:
     Print m_print;
     Config m_print_config;
     ConstPrintingPlan m_plan;
-    PluginCall m_call;
+    CancellationToken m_cancel;
     storage_handle *m_scratch;
+    uint32_t m_group_idx;
     AC::LayerInputCache m_inputs;
     std::map<Key, AC::PerimeterCrossing> m_crossings;
 };
@@ -957,43 +969,53 @@ double wipe_speed(const Config &print_config, const extruder_index_t extruder_id
 }
 
 WipeCrossingChecker::WipeCrossingChecker(
-    Print print, ConstPrintingPlan plan, PluginCall call, storage_handle *scratch) :
+    Print print, ConstPrintingPlan plan, CancellationToken cancel, storage_handle *scratch, uint32_t group_idx) :
     m_print(print),
     m_print_config(print.config()),
     m_plan(plan),
-    m_call(call),
-    m_scratch(scratch)
+    m_cancel(cancel),
+    m_scratch(scratch),
+    m_group_idx(group_idx)
 {}
 
 bool WipeCrossingChecker::crosses(
     const ScopeEntity &target_scope,
-    const std::vector<TP::TravelLeaf> &travel)
+    const std::vector<TP::TravelLeaf> &travel,
+    const PluginPropertyKey<PrintingExtrusionScopeProperty> &key)
 {
+    m_cancel.throw_if_cancelled();
     const LayerRegionIsland region_island =
         target_scope.printing_extrusion.region_island();
-    if (!region_island.valid() || region_island.region_count() == 0 ||
-        travel.empty())
+    if (travel.empty())
         return false;
-
-    const Layer layer_view = region_island.region(0).layer();
-    if (layer_view.handle() == nullptr)
-        return false;
-
+    const bool regionless = !region_island.valid() || region_island.region_count() == 0;
+    const Layer layer_view = regionless ? Layer() : region_island.region(0).layer();
+    const bool off_object = regionless || AC::is_off_object_layer(layer_view);
     const extruder_index_t extruder_id = target_scope.tool_group.extruder_id();
-    const Key cache_key{layer_view.handle(), extruder_id};
-    // Keep copied geometry stable while the per-tool crossing cache borrows it.
-    const AC::Input &input = m_inputs.get(m_print, layer_view, m_scratch, CancellationToken(m_call));
+    const Key cache_key{regionless ? nullptr : layer_view.handle(), extruder_id};
     AC::PerimeterCrossing &crossing = m_crossings[cache_key];
 
     const double nozzle_diameter = m_print_config.vector_float_or_default(
         "nozzle_diameter", extruder_id, 0.4);
     const coord_t nozzle_radius = std::max<coord_t>(
         1, scale_i(nozzle_diameter * 0.5));
-    crossing.prepare(m_scratch, *input.target, extruder_id,
-        nozzle_radius, [this]() { m_call.throw_if_cancelled(); });
-
-    // Crossing areas use target-local XY; global auxiliary paths have a zero shift.
-    const c_point shift = m_plan.object_instance_shift(target_scope.printing_extrusion);
+    c_point shift{};
+    if (off_object) {
+        const coord_t print_z = target_scope.layer_group.print_z();
+        WipeLeaf target;
+        coord_t phase_base_z = 0;
+        if (!target_first_leaf(target_scope, key, target, phase_base_z))
+            return false;
+        crossing.prepare_platter(m_scratch, m_plan, m_group_idx,
+            std::max(print_z, target.base_z), nozzle_radius, [this]() { m_cancel.throw_if_cancelled(); });
+    } else {
+        // Object queries retain target-local geometry and the selected tool's material area.
+        const AC::Input &input = m_inputs.get(m_print, layer_view, m_scratch, m_cancel);
+        shift = m_plan.object_instance_shift(target_scope.printing_extrusion);
+        crossing.prepare(m_scratch, *input.target, extruder_id,
+            nozzle_radius, [this]() { m_cancel.throw_if_cancelled(); });
+    }
+    m_cancel.throw_if_cancelled();
     PluginCommon::work::Polyline polyline;
     const c_point first = travel.front().entity.segment(0).point_a;
     polyline.points.push_back({first.x - shift.x, first.y - shift.y});
@@ -1291,10 +1313,8 @@ LayerIsland material_island(const ScopeEntity &scope)
     if (!region.valid() || region.region_count() == 0)
         return LayerIsland();
     const Layer layer = region.region(0).layer();
-    const Object object = layer.object();
-    for (uint32_t idx = 0; idx < object.auxiliary_layer_count(); ++idx)
-        if (object.auxiliary_layer(idx).handle() == layer.handle())
-            return LayerIsland();
+    if (AC::is_off_object_layer(layer))
+        return LayerIsland();
     for (uint32_t idx = 0; idx < layer.island_count(); ++idx) {
         const LayerIsland island = layer.island(idx);
         for (uint32_t part = 0; part < island.region_island_count(); ++part)
@@ -1454,8 +1474,8 @@ void CreateCrossingWipe::prepare_group(PluginCall call, LayerEditGroup group, Cr
                 return;
             summary = travel_summary(*next, travel);
             if (enabled) {
-                WipeCrossingChecker checker(group.print, group.plan, call, scratch);
-                summary.crosses = checker.crosses(*next, travel);
+                WipeCrossingChecker checker(group.print, group.plan, CancellationToken(call), scratch, group.group_idx);
+                summary.crosses = checker.crosses(*next, travel, m_scope_property);
             }
         }, MatchingEntityDescendants::Skip);
     traversal.process(group.layer);
@@ -1480,8 +1500,9 @@ void CreateCrossingWipe::edit_group(PluginCall call, LayerEditGroup group, Cross
                 if (travel.empty())
                     return;
                 if (!checker)
-                    checker = std::make_unique<WipeCrossingChecker>(group.print, group.plan, call, scratch);
-                if (checker->crosses(*next, travel)) {
+                    checker = std::make_unique<WipeCrossingChecker>(
+                        group.print, group.plan, CancellationToken(call), scratch, group.group_idx);
+                if (checker->crosses(*next, travel, m_scope_property)) {
                     const FirstTravelSummary start = travel_summary(*next, travel);
                     add_outgoing_wipe(*previous, config, m_scope_property, &start);
                 }

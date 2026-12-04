@@ -275,6 +275,13 @@ borrowed for the synchronous EXPORT call. The host collects any form
 definitions before lending the EXPORT request, and calls the exporter to
 publish only after copying all validated answers into the request configuration.
 
+Volume API 3.0 defines `RAW_VOLUME_TYPE_NO_TRAVEL` at value 14 without changing
+any existing value. Projects write `NoTravel` and also read `NO_TRAVEL`.
+C++ and Python volume views expose `is_no_travel()`. This identifies a
+non-printing helper mesh, not a material modifier or a negative volume.
+Both bundled travel providers use these volumes for best-effort avoidance.
+Native plugins using this type declare `slic3r_volume.h = 3.0`.
+
 Native packages embed a pointer-free, versioned ASCII ABI record through
 `slic3r_plugin_register_version.h`, using the same header-version macros as the
 DLL export. Packaging extracts it without loading the library and fails if it

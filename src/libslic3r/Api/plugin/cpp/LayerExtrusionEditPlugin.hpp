@@ -52,6 +52,9 @@ public:
         }
     }
 
+    // Read the current count without waiting for concurrent advances.
+    uint64_t done() const noexcept { return m_done.load(std::memory_order_relaxed); }
+
 private:
     std::atomic_uint64_t m_done{0};
     std::atomic_int m_published{-1};
