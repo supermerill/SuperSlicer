@@ -75,7 +75,7 @@ External names use the source filename without repeatedly nesting file prefixes.
 Reduced collections keep requested profiles, their parents and selection fallbacks.
 
 Operation notes:
-- Validate stored JSON, normalize settings, then remove misplaced keys
+- Validate stored JSON, remove misplaced keys, then normalize settings
 - preserve_unknown_preset_settings: retain permitted text under its profile type
 - preserve_unknown_project_settings: infer groups from combined project keys
 - external_preset_name: build a file-derived name with a collision number
@@ -87,8 +87,8 @@ Representative direct calls (branches are not a timeline):
     PresetCollection::load_presets()
         |-- config.load_from_ini()
         |-- validate_preset_custom_settings()
-        |-- Preset::normalize()
         |-- Preset::remove_invalid_keys()
+        |-- Preset::normalize()
         |-- preserve_unknown_preset_settings()
         `-- this->select_preset()
 
@@ -890,9 +890,10 @@ void PresetCollection::load_presets(
                     const Preset &default_preset = this->default_preset_for(config);
                     preset.config = default_preset.config;
                     preset.config.apply(std::move(config));
-                    Preset::normalize(preset.config);
-                    // Report configuration fields, which are misplaced into a wrong group.
+                    // Report configuration fields, which are misplaced into a wrong group. They are removed before
+                    // normalization, which would read a misplaced nozzle_diameter as the extruder count of a printer.
                     std::string incorrect_keys = Preset::remove_invalid_keys(preset.config, default_preset.config, &config_substitutions);
+                    Preset::normalize(preset.config);
                     preserve_unknown_preset_settings(preset.config, m_type, config_substitutions);
                     // Preserving unknown text must not open a value-substitution dialog. Keep real known-value changes.
                     config_substitutions.erase(std::remove_if(config_substitutions.begin(), config_substitutions.end(),

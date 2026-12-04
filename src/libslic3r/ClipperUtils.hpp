@@ -461,6 +461,10 @@ Slic3r::ExPolygons diff_ex(const Slic3r::Surfaces &subject, const Slic3r::ExPoly
 Slic3r::ExPolygons diff_ex(const Slic3r::Surfaces &subject, const Slic3r::Surfaces &clip, ApplySafetyOffset do_safety_offset = ApplySafetyOffset::No);
 Slic3r::ExPolygons diff_ex(const Slic3r::SurfacesPtr &subject, const Slic3r::Polygons &clip, ApplySafetyOffset do_safety_offset = ApplySafetyOffset::No);
 Slic3r::ExPolygons diff_ex(const Slic3r::SurfacesPtr &subject, const Slic3r::ExPolygons &clip, ApplySafetyOffset do_safety_offset = ApplySafetyOffset::No);
+// Difference and union keeping the output vertices closer than SCALED_EPSILON, which Clipper otherwise merges.
+// For details smaller than SCALED_EPSILON, such as the notches that heal embossed shapes.
+Slic3r::ExPolygons diff_ex_without_cleanup(const Slic3r::ExPolygons &subject, const Slic3r::Polygons &clip);
+Slic3r::ExPolygons union_ex_without_cleanup(const Slic3r::ExPolygons &subject, const Slic3r::Polygons &subject2);
 Slic3r::Polylines  diff_pl(const Slic3r::Polyline &subject, const Slic3r::Polygon &clip);
 Slic3r::Polylines  diff_pl(const Slic3r::Polyline &subject, const Slic3r::Polygons &clip);
 Slic3r::Polylines  diff_pl(const Slic3r::Polyline &subject, const Slic3r::ExPolygon &clip);

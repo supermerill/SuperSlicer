@@ -1169,7 +1169,7 @@ namespace client
                 	// Resolve dependencies using the "ratio_over" link to a parent value.
                     const ConfigOptionDef  *opt_def = PrintConfigDef::instance().get(opt_key);
 			        assert(opt_def != nullptr);
-			        double v = opt.opt->get_float() * 0.01; // percent to ratio
+			        double v = opt.opt->get_float(); // a percent gives its ratio
                     if (opt_def) for (;;) {
 			        	const ConfigOption *opt_parent = opt_def->ratio_over.empty() ? nullptr : ctx->resolve_symbol(opt_def->ratio_over);
 			        	if (opt_parent == nullptr)

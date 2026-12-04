@@ -1344,6 +1344,15 @@ struct OffsetTest {
     size_t num_inner;
 };
 
+// Build a polygon from millimeter coordinates. They are scaled first: a polygon drops a last point
+// within SCALED_EPSILON / 2 of its first one.
+static Polygon polygon_mm(Points points)
+{
+    for (Point &pt : points)
+        pt *= coord_t(scale_d(1.));
+    return Polygon(std::move(points));
+}
+
 TEST_CASE("Voronoi offset", "[VoronoiOffset]")
 {
   Polygons poly_with_hole = { Polygon {
@@ -1395,9 +1404,8 @@ TEST_CASE("Voronoi offset", "[VoronoiOffset]")
 
 TEST_CASE("Voronoi offset 2", "[VoronoiOffset]")
 {
-    coord_t mm = coord_t(scale_d(1.));
     Polygons poly = {
-        Polygon {
+        polygon_mm({
             { 0, 0 },
             { 1, 0 },
             { 1, 1 },
@@ -1406,8 +1414,8 @@ TEST_CASE("Voronoi offset 2", "[VoronoiOffset]")
             { 3, 0 },
             { 3, 2 },
             { 0, 2 }
-        },
-        Polygon {
+        }),
+        polygon_mm({
             { 0, - 1 - 2 },
             { 3, - 1 - 2 },
             { 3, - 1 - 0 },
@@ -1416,11 +1424,8 @@ TEST_CASE("Voronoi offset 2", "[VoronoiOffset]")
             { 1, - 1 - 1 },
             { 1, - 1 - 0 },
             { 0, - 1 - 0 }
-        },
+        }),
     };
-    for (Polygon &p : poly)
-        for (Point &pt : p.points)
-            pt *= mm;
 
   double area = std::accumulate(poly.begin(), poly.end(), 0., [](double a, auto &poly){ return a + poly.area(); });
   REQUIRE(area > 0.);
@@ -1458,9 +1463,8 @@ TEST_CASE("Voronoi offset 2", "[VoronoiOffset]")
 
 TEST_CASE("Voronoi offset 3", "[VoronoiOffset]")
 {
-    coord_t mm = coord_t(scale_d(1.));
     Polygons poly = {
-        Polygon {
+        polygon_mm({
             { 0, 0 },
             { 2, 0 },
             { 2, 1 },
@@ -1473,8 +1477,8 @@ TEST_CASE("Voronoi offset 3", "[VoronoiOffset]")
             { 1, 3 },
             { 1, 2 },
             { 0, 2 }
-        },
-        Polygon {
+        }),
+        polygon_mm({
             { 0, -1 - 2 },
             { 1, -1 - 2 },
             { 1, -1 - 3 },
@@ -1487,13 +1491,10 @@ TEST_CASE("Voronoi offset 3", "[VoronoiOffset]")
             { 2, -1 - 1 },
             { 2, -1 - 0 },
             { 0, -1 - 0 }
-        },
+        }),
     };
-    for (Polygon &p : poly) {
+    for (Polygon &p : poly)
         REQUIRE(p.area() > 0.);
-        for (Point &pt : p.points)
-            pt *= mm;
-    }
 
   VD vd;
   Lines lines = to_lines(poly);
@@ -1885,9 +1886,8 @@ TEST_CASE("Voronoi offset 5", "[VoronoiOffset5]")
 
 TEST_CASE("Voronoi skeleton", "[VoronoiSkeleton]")
 {
-    coord_t mm = coord_t(scale_d(1.));
     Polygons poly = {
-        Polygon {
+        polygon_mm({
             { 0, 0 },
             { 1, 0 },
             { 1, 1 },
@@ -1896,8 +1896,8 @@ TEST_CASE("Voronoi skeleton", "[VoronoiSkeleton]")
             { 3, 0 },
             { 3, 2 },
             { 0, 2 }
-        },
-        Polygon {
+        }),
+        polygon_mm({
             { 0, - 1 - 2 },
             { 3, - 1 - 2 },
             { 3, - 1 - 0 },
@@ -1906,11 +1906,8 @@ TEST_CASE("Voronoi skeleton", "[VoronoiSkeleton]")
             { 1, - 1 - 1 },
             { 1, - 1 - 0 },
             { 0, - 1 - 0 }
-        },
+        }),
     };
-    for (Polygon &p : poly)
-        for (Point &pt : p.points)
-            pt *= mm;
 
     double area = std::accumulate(poly.begin(), poly.end(), 0., [](double a, auto &poly){ return a + poly.area(); });
     REQUIRE(area > 0.);

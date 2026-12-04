@@ -398,6 +398,18 @@ Points filter_points_by_vectors(const Points &poly, FilterFn filter) {
     return out;
 }
 
+// Check the angle at a vertex between its incoming edge v1 and its outgoing edge v2: PI for collinear
+// edges, near 0 for a spike. The integer grid puts an angle at a threshold slightly on either side of it,
+// so EPSILON radians of difference are accepted.
+static bool vertex_angle_within(const Vec2d &v1, const Vec2d &v2, double min_angle, double max_angle)
+{
+    // A zero-length edge has no direction: its vertex is never within the limits.
+    if (v1.squaredNorm() == 0. || v2.squaredNorm() == 0.)
+        return false;
+    const double angle = PI - std::atan2(std::abs(cross2(v1, v2)), v1.dot(v2));
+    return (min_angle - EPSILON <= angle) && (angle <= max_angle + EPSILON);
+}
+
 template<typename ConvexConcaveFilterFn>
 Points filter_convex_concave_points_by_angle_threshold(const Points &poly,
                                                        double min_angle,
@@ -407,16 +419,13 @@ Points filter_convex_concave_points_by_angle_threshold(const Points &poly,
     assert(max_angle >= 0.);
     assert(max_angle <= PI);
     if (min_angle > EPSILON || max_angle < PI - EPSILON) {
-        double min_dot = -cos(min_angle);
-        double max_dot = -cos(max_angle);
         return filter_points_by_vectors(poly,
-                                        [convex_concave_filter, min_dot, max_dot](const Vec2d &v1, const Vec2d &v2) {
+                                        [convex_concave_filter, min_angle, max_angle](const Vec2d &v1, const Vec2d &v2) {
                                             //first, check if it's the right kind of angle.
                                             bool is_convex = convex_concave_filter(v1, v2);
                                             if (!is_convex)
                                                 return false;
-                                            double dot = v1.normalized().dot(v2.normalized());
-                                            return (min_dot <= dot) && (dot <= max_dot);
+                                            return vertex_angle_within(v1, v2, min_angle, max_angle);
                                         });
     } else {
         return filter_points_by_vectors(poly, [convex_concave_filter](const Vec2d &v1, const Vec2d &v2) {
@@ -479,18 +488,13 @@ std::vector<size_t> filter_convex_concave_points_idx_by_angle_threshold(const Po
     assert(max_angle >= 0.);
     assert(max_angle <= PI);
     if (min_angle > EPSILON || max_angle < PI - EPSILON) {
-        double min_dot = -cos(min_angle);
-        double max_dot = -cos(max_angle);
         return filter_points_idx_by_vectors(poly,
-                                            [convex_concave_filter, min_dot, max_dot](const Vec2d &v1, const Vec2d &v2) {
+                                            [convex_concave_filter, min_angle, max_angle](const Vec2d &v1, const Vec2d &v2) {
                                                 //first, check if it's the right kind of angle.
                                                 bool is_convex = convex_concave_filter(v1, v2);
                                                 if (!is_convex)
                                                     return false;
-                                                double dot = v1.normalized().dot(v2.normalized());
-                                                // if v1 and v2 has same direction = flat angle.
-                                                // if v1.dot(v2) is negative -> sharp angle
-                                                return (min_dot <= dot) && (dot <= max_dot);
+                                                return vertex_angle_within(v1, v2, min_angle, max_angle);
                                             });
     } else {
         return filter_points_idx_by_vectors(poly, [convex_concave_filter](const Vec2d &v1, const Vec2d &v2) {

@@ -214,7 +214,8 @@ SLIC3R_HOST_API c_point polygon_centroid(const polygon_handle *me);
 /*
 Considering CCW orientation of this polygon
 (it means that a ccw contour is mostly convex, while a cw hole is mostly concave),
-find all convex or concave points with the angle at the vertex between two thresholds.
+find all convex or concave points with the angle at the vertex between two thresholds,
+inclusive within EPSILON radians.
 */
 SLIC3R_HOST_API uint32_t polygon_concave_points_idx(
     const polygon_handle *me, double min_angle, double max_angle, uint32_t *out, uint32_t max_size);

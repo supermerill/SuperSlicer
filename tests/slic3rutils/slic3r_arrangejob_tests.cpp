@@ -33,6 +33,7 @@ public:
     explicit RandomArrangeSettings() : m_rng(std::random_device{} ()) {}
 
     float get_distance_from_objects() const override { return m_v.d_obj; }
+    float get_previous_distance_from_objects() const override { return m_v.d_obj_prev; }
     float get_distance_from_bed() const override { return m_v.d_bed; }
     bool  is_rotation_enabled() const override { return m_v.rotations; }
     XLPivots get_xl_alignment() const override { return m_v.xl_align; }
@@ -60,7 +61,14 @@ TEMPLATE_TEST_CASE("Arranging empty bed should do nothing",
 
     w.process_events();
 
-    REQUIRE(m.objects.empty());
+    REQUIRE(m.objects().empty());
+}
+
+// The bounding box in millimeters.
+static Slic3r::BoundingBoxf unscaled_box(const Slic3r::BoundingBox &bb)
+{
+    using namespace Slic3r;
+    return {Vec2d(unscaled(bb.min.x()), unscaled(bb.min.y())), Vec2d(unscaled(bb.max.x()), unscaled(bb.max.y()))};
 }
 
 static void center_first_instance(Slic3r::ModelObject        *mo,
@@ -68,7 +76,7 @@ static void center_first_instance(Slic3r::ModelObject        *mo,
 {
     using namespace Slic3r;
 
-    Vec2d d = unscaled(bedbb).center() -
+    Vec2d d = unscaled_box(bedbb).center() -
               to_2d(mo->instance_bounding_box(0).center());
     auto tr = mo->instances.front()->get_transformation().get_matrix();
     tr.translate(to_3d(d, 0.));
@@ -101,26 +109,26 @@ TEST_CASE("Basic arrange with cube", "[arrangejob]") {
 
         w.process_events();
 
-        REQUIRE(m.objects.size() == 1);
-        REQUIRE(m.objects.front()->instances.size() == 1);
+        REQUIRE(m.objects().size() == 1);
+        REQUIRE(m.objects().front().instances.size() == 1);
 
-        Vec3d c3 = m.objects.front()->bounding_box_exact().center();
-        Point c{scaled(c3.x()), scaled(c3.y())};
+        Vec3d c3 = m.objects().front().bounding_box_exact().center();
+        Point c{scale_i(c3.x()), scale_i(c3.y())};
 
         REQUIRE(c == bounding_box(bed).center());
     }
 
     SECTION("Selected cube needs to go beside existing") {
-        REQUIRE(m.objects.size() == 1);
+        REQUIRE(m.objects().size() == 1);
 
-        ModelObject *mo = m.objects.front();
+        ModelObject *mo = &m.objects().front();
 
         // Center the first instance within the bed
         center_first_instance(mo, bounding_box(bed));
 
-        m.objects.front()->add_instance();
+        m.objects().front().add_instance();
 
-        REQUIRE(m.objects.front()->instances.size() == 2);
+        REQUIRE(m.objects().front().instances.size() == 2);
 
         arr2::FixedSelection sel({ {false, true} });
         arr2::Scene   scene{arr2::SceneBuilder{}
@@ -132,8 +140,8 @@ TEST_CASE("Basic arrange with cube", "[arrangejob]") {
         w.push(std::make_unique<ArrangeJob2>(std::move(scene)));
         w.process_events();
 
-        auto bb0 = m.objects.front()->instance_bounding_box(0);
-        auto bb1 = m.objects.front()->instance_bounding_box(1);
+        auto bb0 = m.objects().front().instance_bounding_box(0);
+        auto bb1 = m.objects().front().instance_bounding_box(1);
 
         REQUIRE(!bb0.contains(bb1));
 
@@ -147,14 +155,14 @@ TEST_CASE("Basic arrange with cube", "[arrangejob]") {
     }
 
     SECTION("Selected cube (different object), needs to go beside existing") {
-        REQUIRE(m.objects.size() == 1);
+        REQUIRE(m.objects().size() == 1);
 
-        ModelObject *mo = m.objects.front();
+        ModelObject *mo = &m.objects().front();
 
         // Center the first instance within the bed
         center_first_instance(mo, bounding_box(bed));
 
-        ModelObject *mosel = m.add_object(*m.objects.front());
+        ModelObject *mosel = m.add_object(m.objects().front());
 
         arr2::FixedSelection sel({ {false}, {true} });
         arr2::Scene   scene{arr2::SceneBuilder{}
@@ -181,12 +189,12 @@ TEST_CASE("Basic arrange with cube", "[arrangejob]") {
     }
 
     SECTION("Four cubes needs to touch each other after arrange") {
-        ModelObject *mo = m.objects.front();
+        ModelObject *mo = &m.objects().front();
         mo->add_instance();
         mo->add_instance();
         mo->add_instance();
 
-        auto bedbb = unscaled<double>(bounding_box(bed));
+        auto bedbb = unscaled_box(bounding_box(bed));
         ModelInstance *mi = mo->instances[0];
 
         Vec2d d = bedbb.min - to_2d(mo->instance_bounding_box(0).center());
@@ -222,9 +230,9 @@ TEST_CASE("Basic arrange with cube", "[arrangejob]") {
         w.push(std::make_unique<ArrangeJob2>(std::move(scene)));
         w.process_events();
 
-        auto pilebb = m.objects.front()->bounding_box_exact();
+        auto pilebb = m.objects().front().bounding_box_exact();
         Vec3d c3 = pilebb.center();
-        Point c{scaled(c3.x()), scaled(c3.y())};
+        Point c{scale_i(c3.x()), scale_i(c3.y())};
 
         REQUIRE(c == bounding_box(bed).center());
 
@@ -288,7 +296,7 @@ TEST_CASE("Test for modifying model during arrangement", "[arrangejob][fillbedjo
         w.push(std::make_unique<ArrangeJob2>(std::move(scene), cbs));
         w.wait_for_current_job();
 
-        REQUIRE(m.objects.empty());
+        REQUIRE(m.objects().empty());
     }
 }
 
