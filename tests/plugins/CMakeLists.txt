@@ -51,6 +51,7 @@ add_executable(${_TEST_NAME}_tests
     test_extrusion_views.cpp
     fan_policy_c_fixture.c
     test_fan_policy.cpp
+    test_fan_speedup_timeline.cpp
     test_fff_print_gui_rules.cpp
     test_plugin_activation_config.cpp
     test_plugin_api_compatibility.cpp
@@ -114,6 +115,7 @@ add_executable(${_TEST_NAME}_tests
     test_infill_pattern_init.cpp
     test_infill_pattern_lists.cpp
     test_layer_extrusion_edit_entry_state.cpp
+    test_layer_extrusion_edit_fan_speedup.cpp
     test_layer_extrusion_edit_lift.cpp
     test_layer_extrusion_edit_retraction.cpp
     test_layer_extrusion_edit_retraction_wipe.cpp

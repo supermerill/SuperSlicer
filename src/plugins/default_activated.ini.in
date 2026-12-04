@@ -116,6 +116,7 @@ layer_extrusion_edit.fan.default = 1
 layer_extrusion_edit.fan.cooling = 1
 layer_extrusion_edit.fan.first_layers = 1
 layer_extrusion_edit.fan.dynamic = 1
+layer_extrusion_edit.fan_timing.default = 1
 layer_extrusion_edit.temperature.default = 1
 skirt_brim.brim.default = 1
 skirt_brim.skirt.default = 1
