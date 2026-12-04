@@ -20,6 +20,8 @@ The new object keeps each source's first-instance placement, volume IDs,
 settings, layer-height ranges and printability; the sources remain owned
 by the same Model until its caller removes them.
 
+Volume creation adds a copied mesh with each volume type and checks the type.
+
 Painting cases query ModelVolume::facets_annotation_keys(), check the
 alphabetical non-empty keys and remove one entry before querying again.
 
@@ -117,6 +119,18 @@ TEST_CASE("Merging objects assigns the single-part extruder after volume sorting
     CHECK(merged->volumes[1]->config.opt_int("extruder") == 3);
     CHECK(merged->volumes[2]->id() == modifier_id);
     CHECK_FALSE(merged->volumes[2]->config.has("extruder"));
+}
+
+TEST_CASE("Adding a volume from a mesh copy keeps the requested type", "[model_edit]")
+{
+    Model model;
+    ModelObject *object = model.add_object();
+    const TriangleMesh mesh = make_cube(2, 2, 2);
+    for (const ModelVolumeType type : {ModelVolumeType::MODEL_PART, ModelVolumeType::NEGATIVE_VOLUME,
+             ModelVolumeType::PARAMETER_MODIFIER, ModelVolumeType::SUPPORT_BLOCKER, ModelVolumeType::SUPPORT_ENFORCER}) {
+        CAPTURE(int(type));
+        CHECK(object->add_volume(mesh, type)->type() == type);
+    }
 }
 
 TEST_CASE("Volumes list their non-empty facet annotation keys", "[model_edit]")

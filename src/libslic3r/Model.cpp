@@ -997,7 +997,7 @@ bool ModelObject::equals(const ModelObject& rhs) {
 
 ModelVolume* ModelObject::add_volume(const TriangleMesh &mesh, ModelVolumeType type /*= ModelVolumeType::MODEL_PART*/, bool centered /*= true*/)
 {
-    ModelVolume* v = new ModelVolume(this, mesh);
+    ModelVolume* v = new ModelVolume(this, mesh, type);
     this->volumes.push_back(v);
     if(centered) v->center_geometry_after_creation();
     this->invalidate_bounding_box();

@@ -422,10 +422,10 @@ TEST_CASE("Surface generation cleans groups before completion and bound append r
     const char *python_id = "python.surface.initial_typed_surface_builder";
     const char *selected = python ? python_id : INITIAL_TYPED_SURFACE_BUILDER;
     const char *ids[] = {INITIAL_TYPED_SURFACE_BUILDER, "surface.solid_shells", "surface.bridge_preparation",
-        "surface.top_surface_expansion", "dense_infill.surface_marker", "surface.clean_infill_surfaces",
+        "surface.top_surface_expansion", "surface.clean_infill_surfaces", "dense_infill.surface_marker",
         "surface.infill_region_compatibility_splitter"};
     const char *prefixes[] = {"Build initial typed surfaces: ", "Build solid shell surfaces: ", nullptr,
-        "Expand top surfaces: ", "Marking dense infill: ", "Clean infill surfaces: ", "Split infill surface regions: "};
+        "Expand top surfaces: ", "Clean infill surfaces: ", "Marking dense infill: ", "Split infill surface regions: "};
     Orchestrator &host = Orchestrator::instance();
     static EmptySurfaceGroupProbe probe(host.handle());
     static const bool registered = host.register_plugin(probe.c_instance());

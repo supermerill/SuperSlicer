@@ -545,7 +545,11 @@ void process_surface_marker_surface(storage_handle *storage,
                     //split
                     // Split mode: create dense surfaces for the dense patches,
                     // then put the leftover sparse area back as surfaces like
-                    // the original. This keeps the island coverage intact.
+                    // the original. The fill surfaces must partition the island:
+                    // each enlarged patch stays inside this piece and outside the
+                    // patches already published, and the sparse leftover is what
+                    // they do not cover.
+                    StoredExPolygonCollection published_dense(storage);
                     for (uint32_t idx_dense = 0; idx_dense < dense_polys.size(); ++idx_dense) {
                         if ((idx_dense & 63u) == 0)
                             throw_if_cancelled(run_ctx);
@@ -560,10 +564,16 @@ void process_surface_marker_surface(storage_handle *storage,
                         coord_t overlap = layer_region.flow(RAW_EXTRUSION_ROLE_INTERNAL_INFILL).width / 4;
                         offseted_dense_polys =
                             clipper_offset(clipper(offseted_dense_polys.readonly()), double(overlap)).to_expolygon_collection();
+                        offseted_dense_polys =
+                            clipper_intersection(clipper(offseted_dense_polys.readonly()), clipper(surf_with_overlap)).to_expolygon_collection();
+                        if (!published_dense.empty())
+                            offseted_dense_polys =
+                                clipper_diff(clipper(offseted_dense_polys.readonly()), clipper(published_dense.readonly())).to_expolygon_collection();
                         const coord_t scaled_resolution = print.config().has(k_resolution_key) ?
                             std::max(SCALED_EPSILON, scale_i(print.config().get(k_resolution_key).get_float())) :
                             SCALED_EPSILON;
                         offseted_dense_polys.ensure_valid(scaled_resolution);
+                        published_dense.append_copy_from(offseted_dense_polys.readonly());
                         const uint32_t first_new_idx = surface_output.size();
                         surface_output.append_move(std::move(offseted_dense_polys), k_dense_surface_type);
                         for (uint32_t idx = first_new_idx; idx < surface_output.size(); ++idx) {
@@ -575,7 +585,8 @@ void process_surface_marker_surface(storage_handle *storage,
                             hint.priority = idx_dense < dense_priority.size() ? dense_priority[idx_dense] : 1;
                         }
                     }
-                    sparse_polys = clipper_union(clipper(sparse_polys.readonly())).to_expolygon_collection();
+                    sparse_polys =
+                        clipper_diff(clipper(surf_with_overlap), clipper(published_dense.readonly())).to_expolygon_collection();
                     const coord_t scaled_resolution = print.config().has(k_resolution_key) ?
                         std::max(SCALED_EPSILON, scale_i(print.config().get(k_resolution_key).get_float())) :
                         SCALED_EPSILON;
@@ -932,9 +943,10 @@ void publish_dense_children_by_priority(const run_ctx_post_infill_generation &ct
     destination_root.disable_sort();
 
     // Each priority bucket is a forced sequence. The destination root may sort
-    // unrelated normal infill before this plugin runs, but once dense buckets
-    // are appended their internal order must stay exactly as the surface pass
-    // computed it: lower priority first, then higher priority.
+    // unrelated normal infill before this plugin runs, but the dense buckets are
+    // inserted before it, in the order the surface pass computed: lower priority
+    // first, then higher priority, then the island's other internal infill.
+    uint32_t insert_idx = 0;
     for (const auto &[priority, dense_children] : work.dense_children_by_priority) {
         call.throw_if_cancelled();
         (void)priority;
@@ -945,7 +957,7 @@ void publish_dense_children_by_priority(const run_ctx_post_infill_generation &ct
         }
         group.disable_sort();
         group.disable_reverse();
-        destination_root.append_child_move(group.mutable_view());
+        destination_root.insert_child_move(insert_idx++, group.mutable_view());
     }
 }
 
@@ -1022,7 +1034,9 @@ const char *DenseInfillSurfaceMarker::description_impl() const noexcept
 }
 slicing_step_t DenseInfillSurfaceMarker::step_impl() const noexcept { return STEP_SURFACE_GENERATION; }
 const char *const *DenseInfillSurfaceMarker::dependencies_impl() const noexcept { return k_no_dependencies; }
-int32_t DenseInfillSurfaceMarker::priority_impl() const noexcept { return 30; }
+// After the infill surface cleanup (100), which rebuilds the surfaces it merges without their hints, and before
+// the compatibility splitter (200), which keeps them on every piece.
+int32_t DenseInfillSurfaceMarker::priority_impl() const noexcept { return 110; }
 int32_t DenseInfillSurfaceMarker::used_config_keys(raw_used_config_key *keys) const noexcept
 {
     if (keys != nullptr)
@@ -1107,7 +1121,7 @@ const char *DenseInfillPostInfillOrder::id_impl() const noexcept { return k_post
 const char *DenseInfillPostInfillOrder::name_impl() const noexcept { return "Dense infill print order"; }
 const char *DenseInfillPostInfillOrder::description_impl() const noexcept
 {
-    return "Groups generated dense infill by priority after normal infill generation.";
+    return "Prints the generated dense infill by priority, before the other internal infill of its island.";
 }
 slicing_step_t DenseInfillPostInfillOrder::step_impl() const noexcept { return STEP_POST_INFILL; }
 const char *const *DenseInfillPostInfillOrder::dependencies_impl() const noexcept { return k_order_dependencies; }
