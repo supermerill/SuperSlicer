@@ -45,7 +45,10 @@
    strips. Typed fill surfaces live in island work regions and supply bridge
    footprints. height_block is the downward Z span used for object collisions,
    independently of printable height; the XY clearance of trim_by_object()
-   covers at least the printed height, so every slab keeps gap_xy. The
+   covers at least the printed height, so every slab keeps gap_xy. In contact
+   mode (SupportParams::contact_mode) the contacts keep only gap_xy_contact, and
+   the cones of the contacts bring the slabs near them from gap_xy_contact back
+   to gap_xy (Common::merge_contact_cones()). The
    no-support zones join the object outline only in that clearance: support
    keeps clear of them like of the object, but never rests on them or gets
    contacts from them.
@@ -72,6 +75,9 @@
         |-- validate contact print-Z order
         |-- select and trim each base slab
         `-- trim_by_object(): enforce the model clearance
+        add_contact_cones(): contact mode only, before carve_interfaces()
+        |-- Common::merge_contact_cones(): merge each shrinking cone slab by slab
+        `-- trim_by_object(): the cones keep gap_xy_contact
 */
 
 namespace slic3r_api::Support::Grid {
@@ -95,10 +101,11 @@ struct Run {
     ClipperContext clipper;
     // The object layers, bottom first.
     std::vector<Layer> layers;
-    // Filled at first trimming use per layer, then read-only; this run's trimming passes execute sequentially.
-    mutable std::vector<std::optional<ExPolys>> grown_outlines;
-    // Bridge pieces share run storage; trimming visits slabs sequentially, so initialization needs no lock.
-    mutable Common::BridgeFootprintCache bridge_cache;
+    // Filled at first trimming use per layer, then read-only; this run's trimming passes execute sequentially. The contact
+    // outlines are grown by p.gap_xy_contact and used only in contact mode.
+    mutable std::vector<std::optional<ExPolys>> grown_outlines, contact_outlines;
+    // Bridge pieces share run storage; trimming visits slabs sequentially, so initialization needs no lock. One cache per gap.
+    mutable Common::BridgeFootprintCache bridge_cache, contact_bridge_cache;
     int32_t threshold, enforce_layers;
     bool synchronize;
     // Build-plate-only support: support may stand only on the bed, so contacts and columns are cut by the area the object covers below.
@@ -139,10 +146,15 @@ void top_contacts(const Run &run, const std::vector<Polys> &covered, Common::Gen
 std::vector<Polys> project_columns(const Run &run, const std::vector<Polys> &covered, Common::GeneratedSupport &out);
 // Place intermediate slabs between contact extremes and assign missing top-contact heights.
 void intermediate_layers(const Run &run, Common::GeneratedSupport &out);
-// Subtract object slices and bridge footprints from slabs with the configured clearance.
-void trim_by_object(const Run &run, Common::GeneratorLayers &layers);
+// Subtract object slices and bridge footprints grown by gap (p.gap_xy, or p.gap_xy_contact for the contacts) from slabs.
+void trim_by_object(const Run &run, Common::GeneratorLayers &layers, coord_t gap);
 // Fill intermediate slabs from projected columns and remove portions inside contacts.
 void base_layers(const Run &run, const std::vector<Polys> &areas, Common::GeneratedSupport &out);
+// The contacts and interfaces of out that a slab must not overlap: those whose Z span holds the slab's.
+Polys contacts_beside(const Common::GeneratedSupport &out, const Common::GeneratorLayer &base);
+// Contact mode: merge the cone of each contact into the base slabs layer by layer, less the contacts beside each slab and the
+// object grown by gap_xy_contact.
+void add_contact_cones(const Run &run, Common::GeneratedSupport &out);
 // Rasterize polygons into a zero-bordered grayscale image using AGG's winding fill.
 std::vector<unsigned char> rasterize(int size_x, int size_y, double pixel, c_point origin, const Polys &polys);
 } // namespace
@@ -158,7 +170,7 @@ void generate_support(CancellationToken context, const Print &print, const Objec
     if (out.top.empty()) return;
     const std::vector<Polys> areas = project_columns(run, covered, out);
     intermediate_layers(run, out);
-    trim_by_object(run, out.top);
+    trim_by_object(run, out.top, params.gap_xy_contact);
     base_layers(run, areas, out);
     for (Common::GeneratorLayer *top : out.top) {
         // Bottom contacts have print_z >= top->print_z, including equality, and bottom_print_z() <= top->bottom_z.
@@ -173,6 +185,9 @@ void generate_support(CancellationToken context, const Print &print, const Objec
                 top->polygons = polygons(clipper_diff(run.clipper(top->polygons), run.clipper(bottom->polygons)));
         }
     }
+    // The cones join the base slabs before the carving, so their part in the interface window becomes interface.
+    if (params.contact_mode)
+        add_contact_cones(run, out);
     Common::carve_interfaces(params, params.style == Common::SupportStyle::Snug, out);
     // The foot of the support is widened, as in every family. The support ignores the brim and the skirt.
     Common::expand_first_layer_foot(run.object, run.layers, params, out);
@@ -196,6 +211,7 @@ Run::Run(CancellationToken context, const Print &print, const Object &object, co
     closing_radius = config.get("support_material_closing_radius").get_float();
     spacing = p.base_spacing_gap;
     grown_outlines.resize(layers.size());
+    contact_outlines.resize(layers.size());
 }
 
 Polys polygons(ClipperOperand &&result)
@@ -267,7 +283,7 @@ void top_contacts(const Run &run, const std::vector<Polys> &covered, Common::Gen
             const coord_t lower_offset = id < size_t(run.enforce_layers) ? 0 :
                 Common::overhang_margin(run.threshold, lower.height(),
                     region.flow(raw_extrusion_role(RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER)).width, false);
-            const float offset = float(std::min(lower_offset, p.gap_xy));
+            const float offset = float(std::min(lower_offset, p.gap_xy_contact));
             if (offset != cached_offset) {
                 cached_offset = offset;
                 if (offset == 0)
@@ -365,7 +381,7 @@ std::vector<Polys> project_columns(const Run &run, const std::vector<Polys> &cov
         }
     }
     std::reverse(out.bottom.begin(), out.bottom.end());
-    trim_by_object(run, out.bottom);
+    trim_by_object(run, out.bottom, p.gap_xy_contact);
     return areas;
 }
 
@@ -389,14 +405,17 @@ void intermediate_layers(const Run &run, Common::GeneratedSupport &out)
 }
 
 // Finds the first layer strictly above the slab's lower gap bound, lazily caches ordered square-join offsets per used layer and copies them with bridge footprints into trimming; borrowed slabs are replaced in place, run storage owns geometry, and cancellation/geometry/allocation failures propagate.
-void trim_by_object(const Run &run, Common::GeneratorLayers &layers)
+void trim_by_object(const Run &run, Common::GeneratorLayers &layers, coord_t gap)
 {
     const Common::SupportParams &p = run.p;
     const ClipperContext &clipper = run.clipper;
+    const bool contact_gap = gap != p.gap_xy;
+    std::vector<std::optional<ExPolys>> &outlines = contact_gap ? run.contact_outlines : run.grown_outlines;
+    Common::BridgeFootprintCache &bridge_cache = contact_gap ? run.contact_bridge_cache : run.bridge_cache;
     for (Common::GeneratorLayer *support : layers) {
         if (support->polygons.empty()) continue;
         ExPolys trimming(run.storage);
-        // gap_xy applies to every support slab: a top contact, whose collision span is zero, still keeps it from the object
+        // The gap applies to every slab it trims: a top contact, whose collision span is zero, still keeps it from the object
         // layers beside its own printed height.
         const coord_t span = std::max(support->height_block, support->height);
         const coord_t lower = support->print_z - span - scale_to_layer_coord(p.gap_below);
@@ -408,16 +427,17 @@ void trim_by_object(const Run &run, Common::GeneratorLayers &layers)
         for (; id < run.layers.size(); ++id) {
             const Layer &layer = run.layers[id];
             if (layer.bottom_z() >= upper) break;
-            if (!run.grown_outlines[id]) {
+            if (!outlines[id]) {
                 run.context.throw_if_cancelled();
-                run.grown_outlines[id].emplace(clipper_offset(Common::support_obstacle(clipper, layer, id, run.no_support_zones),
-                    double(p.gap_xy), join_type, 0.).to_expolygon_collection());
+                outlines[id].emplace(clipper_offset(Common::support_obstacle(clipper, layer, id, run.no_support_zones),
+                    double(gap), join_type, 0.).to_expolygon_collection());
             }
             // Copy the reusable offset, then retain the move insertion's native ring handling and order.
-            ExPolys grown = run.grown_outlines[id]->readonly().clone(run.storage);
+            ExPolys grown = outlines[id]->readonly().clone(run.storage);
             trimming.append_move_from(grown);
         }
-        trimming.append_move_from(Common::bridge_footprint(run.storage, run.layers, run.print_config, p, upper, *support, &run.bridge_cache));
+        trimming.append_move_from(Common::bridge_footprint(run.storage, run.layers, run.print_config, p, upper, *support, gap,
+                                                           &bridge_cache));
         trimming.ensure_valid(p.resolution);
         const ExPolys united = Common::native_expolygons(clipper_union(clipper(trimming)));
         support->polygons = polygons(clipper_diff(clipper(support->polygons), clipper(united)));
@@ -448,7 +468,6 @@ void base_layers(const Run &run, const std::vector<Polys> &areas, Common::Genera
                 const Common::GeneratorLayer *top = *it;
                 if (top->bottom_z >= base->print_z && top->print_z <= run.layers[0].print_z()) polys.append_copy_from(top->polygons);
             }
-        Polys trimming(run.storage);
         // Debug overlap checks cover every contact, including those outside the print-Z search range.
         assert(std::all_of(out.top.begin(), out.top.end(), [base](const Common::GeneratorLayer *top) {
             return !(base->print_z > top->bottom_z + SCALED_EPSILON && base->bottom_z < top->bottom_z - SCALED_EPSILON);
@@ -456,24 +475,54 @@ void base_layers(const Run &run, const std::vector<Polys> &areas, Common::Genera
         assert(std::all_of(out.bottom.begin(), out.bottom.end(), [base](const Common::GeneratorLayer *bottom) {
             return !(base->print_z > bottom->print_z + SCALED_EPSILON && base->bottom_z < bottom->print_z - SCALED_EPSILON);
         }));
-        for (Common::GeneratorLayers::const_iterator it = std::upper_bound(out.top.cbegin(), out.top.cend(), base->bottom_z,
-                 [](coord_t z, const Common::GeneratorLayer *slab) { return z < slab->print_z; }); it != out.top.cend(); ++it) {
-            const Common::GeneratorLayer *top = *it;
-            if (top->bottom_z < base->print_z && top->print_z > base->bottom_z &&
-                base->print_z <= top->print_z && base->bottom_z >= top->bottom_z) trimming.append_copy_from(top->polygons);
-        }
-        for (Common::GeneratorLayers::const_iterator it = std::upper_bound(out.bottom.cbegin(), out.bottom.cend(), base->bottom_print_z(),
-                 [](coord_t z, const Common::GeneratorLayer *slab) { return z < slab->print_z; }); it != out.bottom.cend(); ++it) {
-            const Common::GeneratorLayer *bottom = *it;
-            if (bottom->bottom_print_z() < base->print_z && bottom->print_z > base->bottom_print_z() &&
-                base->print_z <= bottom->print_z && base->bottom_z >= bottom->bottom_print_z()) trimming.append_copy_from(bottom->polygons);
-        }
+        const Polys trimming = contacts_beside(out, *base);
         base->polygons = trimming.empty() ? std::move(polys) :
             polygons(clipper_diff_with_safety_offset(clipper(polys), clipper(trimming)));
         base->polygons.ensure_valid(run.p.resolution);
         base->type = Common::LayerType::Base;
     }
-    trim_by_object(run, out.base);
+    trim_by_object(run, out.base, run.p.gap_xy);
+}
+
+// Searches the print-Z-ordered contacts whose span holds the slab's span and copies their polygons into run storage.
+Polys contacts_beside(const Common::GeneratedSupport &out, const Common::GeneratorLayer &base)
+{
+    Polys trimming(out.storage);
+    for (Common::GeneratorLayers::const_iterator it = std::upper_bound(out.top.cbegin(), out.top.cend(), base.bottom_z,
+             [](coord_t z, const Common::GeneratorLayer *slab) { return z < slab->print_z; }); it != out.top.cend(); ++it) {
+        const Common::GeneratorLayer *top = *it;
+        if (top->bottom_z < base.print_z && top->print_z > base.bottom_z &&
+            base.print_z <= top->print_z && base.bottom_z >= top->bottom_z) trimming.append_copy_from(top->polygons);
+    }
+    for (Common::GeneratorLayers::const_iterator it = std::upper_bound(out.bottom.cbegin(), out.bottom.cend(), base.bottom_print_z(),
+             [](coord_t z, const Common::GeneratorLayer *slab) { return z < slab->print_z; }); it != out.bottom.cend(); ++it) {
+        const Common::GeneratorLayer *bottom = *it;
+        if (bottom->bottom_print_z() < base.print_z && bottom->print_z > base.bottom_print_z() &&
+            base.print_z <= bottom->print_z && base.bottom_z >= bottom->bottom_print_z()) trimming.append_copy_from(bottom->polygons);
+    }
+    return trimming;
+}
+
+// A cone is trimmed like a base slab, with gap_xy_contact for the object, through a probe slab at the base's Z; the base keeps
+// its own polygons, already trimmed with gap_xy, and Common::merge_contact_cones() unites the trimmed cone with them.
+void add_contact_cones(const Run &run, Common::GeneratedSupport &out)
+{
+    const ClipperContext &clipper = run.clipper;
+    Common::merge_contact_cones(run.p.contact_cone_step, run.p.resolution, out, out.base, [&](size_t i, const Polys &cone) {
+        const Common::GeneratorLayer &base = *out.base[i];
+        Common::GeneratorLayer probe(run.storage);
+        probe.type = Common::LayerType::Base;
+        probe.print_z = base.print_z;
+        probe.bottom_z = base.bottom_z;
+        probe.height = base.height;
+        probe.height_block = base.height_block;
+        const Polys trimming = contacts_beside(out, base);
+        probe.polygons = trimming.empty() ? cone.readonly().clone(run.storage) :
+            polygons(clipper_diff_with_safety_offset(clipper(cone), clipper(trimming)));
+        Common::GeneratorLayers probe_layers{&probe};
+        trim_by_object(run, probe_layers, run.p.gap_xy_contact);
+        return std::move(probe.polygons);
+    }, run.context);
 }
 
 // Map scaled polygon coordinates to grayscale pixels; holes follow polygon winding and the returned vector owns the complete raster.

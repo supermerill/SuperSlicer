@@ -6,6 +6,8 @@
 #include <catch2/catch.hpp>
 
 #include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <random>
@@ -27,7 +29,8 @@ FFF print GUI rules tests
 The core rule registry describes which configuration controls are meaningful.
 These tests compare it with an independent imperative model on default settings,
 curated tower combinations and seeded fuzz. Towers distinguish global XY from
-shared object offsets; no GUI implementation is loaded or tested here.
+   shared object offsets. The merged support layout keeps contact controls next
+   to the general XY separation; no GUI implementation is loaded or tested here.
 */
 
 using namespace Slic3r;
@@ -267,10 +270,13 @@ EnabledMap reference_enabled(const DynamicPrintConfig &config)
     const char *const support_keys[] = {
         "support_material_style", "support_material_extrusion_width",
         "support_material_contact_distance_type", "support_material_xy_spacing",
-        "support_material_bottom_interface_layers", "support_material_interface_layers"
+        "support_material_contact_xy_spacing", "support_material_bottom_interface_layers",
+        "support_material_interface_layers"
     };
     for (const char *key : support_keys)
         set(key, have_support);
+    set("support_material_contact_cone_growth", have_support && en("support_material_contact_xy_spacing") &&
+        style != SupportMaterialStyle::smsTree && style != SupportMaterialStyle::smsOrganic);
     set("support_material_threshold", have_support && b("support_material_auto"));
     set("support_material_bottom_contact_distance", have_support && !soluble);
     set("support_material_contact_distance", have_support && !soluble);
@@ -452,6 +458,7 @@ void randomize(DynamicPrintConfig &config, std::mt19937 &rng)
     set_enum("seam_position", coin(rng) ? int(spCost) : int(spAligned));
     config.set_deserialize_strict("top_fill_pattern", coin(rng) ? "smooth" : "rectilinear");
     config.set_deserialize_strict("print_plan_builder", coin(rng) ? "ordering.plan_builder.by_object" : "ordering.plan_builder.by_layer");
+    config.set_deserialize_strict("support_material_contact_xy_spacing", coin(rng) ? "10%" : "!10%");
     config.set_deserialize_strict("bottom_fill_pattern", coin(rng) ? "smooth" : "rectilinear");
     // solid_fill_pattern is a plugin-defined enum storing plugin ids.
     config.set_deserialize_strict("solid_fill_pattern", coin(rng) ? "smooth" : "rectilinear");
@@ -496,6 +503,48 @@ TEST_CASE("FFF print GUI rules match independent activation logic", "[plugins][g
         INFO("key " << entry.first);
         CHECK(found->second == entry.second);
     }
+}
+
+// Check the real layout after every plugin fragment is merged, and the fallback of an older custom layout without a contact row.
+TEST_CASE("Support contact controls stay directly below the general XY separation",
+          "[plugins][gui-rules][support-contact-xy][support-layout]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const Orchestrator &host = Orchestrator::instance();
+    std::ifstream file(std::string(TEST_DATA_DIR) + "/../../resources/ui_layout/default/print.ui");
+    REQUIRE(file.good());
+    const std::string base{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    const std::string merged = host.merged_ui_layout("print.ui", base);
+    const std::string gap_key = ":support_material_xy_spacing\n";
+    const size_t gap = merged.find(gap_key);
+    REQUIRE(gap != std::string::npos);
+    const size_t next_row = merged.find_first_not_of(" \t\r\n", gap + gap_key.size());
+    const size_t contact_row = merged.find("line:Contact XY separation\n");
+    REQUIRE(contact_row != std::string::npos);
+    CHECK(next_row == contact_row);
+    const size_t contact = merged.find(":support_material_contact_xy_spacing\n", contact_row);
+    const size_t row_end = merged.find("end_line", contact_row);
+    REQUIRE(contact != std::string::npos);
+    REQUIRE(row_end != std::string::npos);
+    CHECK(contact < row_end);
+    const size_t growth = merged.find(":support_material_contact_cone_growth\n", contact_row);
+    REQUIRE(growth != std::string::npos);
+    CHECK(contact < growth);
+    CHECK(growth < row_end);
+    CHECK(merged.find(":support_material_contact_cone_growth\n", growth + 1) == std::string::npos);
+    CHECK(merged.find(":support_material_contact_xy_spacing\n", contact + 1) == std::string::npos);
+    const size_t bridge = merged.find(":dont_support_bridges\n");
+    REQUIRE(bridge != std::string::npos);
+    CHECK(bridge > row_end);
+    CHECK(bridge < merged.find("group:", row_end));
+    CHECK(merged.find(":dont_support_bridges\n", bridge + 1) == std::string::npos);
+
+    const std::string old_layout = host.merged_ui_layout("print.ui",
+        "page:Support material\ngroup:Options for support material and raft\n"
+        "setting:support_material_xy_spacing\nsetting:support_material_synchronize_layers\n");
+    const size_t old_bridge = old_layout.find(":dont_support_bridges\n");
+    REQUIRE(old_bridge != std::string::npos);
+    CHECK(old_layout.find(":dont_support_bridges\n", old_bridge + 1) == std::string::npos);
 }
 
 TEST_CASE("FFF print GUI rules match independent activation logic on a seeded fuzz",
@@ -629,6 +678,32 @@ TEST_CASE("Support setting groups follow the support style", "[plugins][gui-rule
         INFO("support " << foot_case.support << " raft " << foot_case.raft << " enforce " << foot_case.enforce);
         CHECK(enabled.at("raft_first_layer_expansion") == foot_case.expected);
         CHECK(enabled.at("raft_first_layer_density") == foot_case.expected);
+    }
+}
+
+// Evaluate the combined GUI rules, including provider preferences, not only the core rule's own clauses.
+TEST_CASE("Contact cone growth is editable only for enabled contacts in supported families",
+          "[plugins][gui-rules][support-contact-xy]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const Orchestrator &host = Orchestrator::instance();
+    for (const char *style : {"grid", "snug", "filled", "tree", "organic"}) {
+        for (const bool support : {false, true}) {
+            for (const bool contact : {false, true}) {
+                CAPTURE(style, support, contact);
+                DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+                config.set_deserialize_strict({{"support_material_style", style}, {"support_material", support ? "1" : "0"},
+                    {"raft_layers", "0"}, {"support_material_contact_xy_spacing", contact ? "10%" : "!10%"}});
+                bool found = false;
+                for (const Orchestrator::GuiRuleApplication &application :
+                     host.gui_rules().evaluate(config, RAW_PRESET_TYPE_FFF_PRINT, -1)) {
+                    if (application.target_key != "support_material_contact_cone_growth") continue;
+                    found = true;
+                    CHECK(application.enabled == (support && contact && std::string(style) != "tree" && std::string(style) != "organic"));
+                }
+                REQUIRE(found);
+            }
+        }
     }
 }
 

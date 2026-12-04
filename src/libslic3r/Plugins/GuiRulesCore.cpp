@@ -371,8 +371,13 @@ void GuiRulesCore::initialize_impl() const
     // ----- support material and raft ------------------------------------
     add_rule({ "support_material_style", "support_material_extrusion_width",
                "support_material_contact_distance_type", "support_material_xy_spacing",
-               "support_material_bottom_interface_layers",
+               "support_material_contact_xy_spacing", "support_material_bottom_interface_layers",
                "support_material_interface_layers" }, have_support);
+
+    add_rule({ "support_material_contact_cone_growth" }, all_of({ have_support,
+        enabled("support_material_contact_xy_spacing"),
+        int_not_equals("support_material_style", int(SupportMaterialStyle::smsTree)),
+        int_not_equals("support_material_style", int(SupportMaterialStyle::smsOrganic)) }));
 
     add_rule({ "support_material_threshold" },
              all_of({ have_support, true_("support_material_auto") }));
