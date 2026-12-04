@@ -106,8 +106,18 @@ the recipe after all modifiers. Finalization also checks actual strands: each is
 straight, planar and monotone along the canonical angle. A row must traverse its
 original core, or, with a positive uniform margin, traverse the uniformly expanded
 core while staying inside its prepared surface. An isolated piece in an axial
-anchor does not satisfy that rule. An incompatible recipe or path stops processing
-before export.
+anchor does not satisfy that rule. An incompatible recipe stops processing before
+export. When the finalizer refuses a row, its whole infill group keeps its incoming
+flow. Rows of a refused prepared surface are skipped. The finalizer reports the
+counts together in one warning per object. A refused batch leaves the whole
+object unchanged. Broken invariants assert in debug builds. If the host does
+not provide access to support requests, the finalizer otherwise warns and
+leaves the object unchanged. Cancellation and the host's checks of finalized
+bridge records can still stop slicing.
+
+An island whose preparation fails keeps its unprepared surfaces. Other islands
+can still be prepared, and one warning per object counts the islands that were
+skipped. Cancellation still stops preparation.
 
 ### Default: excess volume from surfaces
 
