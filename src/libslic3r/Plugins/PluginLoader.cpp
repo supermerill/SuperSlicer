@@ -43,7 +43,8 @@ Operation notes:
 - scan the plugins repository
 - validate each package description
 - load native libraries and call register_plugin()
-- leave pure Python packages to PythonPluginLoader
+- leave pure Python packages to PythonPluginLoader, and skip dot-prefixed directories in both the
+  native package loading loop and the unattempted Python diagnostic pass
 - record package associations for successfully registered plugins
 - activate the configured plugin IDs
 - build dynamic choices for infill patterns and exclusive step groups
@@ -254,6 +255,13 @@ void report_plugin_package_issue(Orchestrator &orchestrator,
 // A pure Python package is loaded by the Python runtime package rather than by
 // the native dynamic-library branch.
 bool is_python_plugin_package(const boost::filesystem::path &package_root);
+// Load native packages and report non-dot-prefixed Python packages the Python runtime did not
+// attempt.
+// The caller owns the orchestrator and optional map of exact system packages.
+void load_plugins_from_repository_impl(
+    const boost::filesystem::path &repository,
+    orchestrator_handle *orchestrator,
+    const std::map<std::string, PluginInstalledVersion> *bundled_exact_packages);
 
 #ifdef _WIN32
 // Convert a Windows loader code to the text shown by the operating system.
@@ -785,16 +793,16 @@ void load_plugins_from_repository_impl(
         }
     }
 
-    // The Python runtime reports each package it attempted. Anything still
-    // absent after native loading could not reach that runtime at all.
+    // Report only non-dot-prefixed Python packages that did not reach the Python runtime.
     const PluginPackageLoadReport *python_runtime = host.plugin_package_load_report("python");
     for (boost::filesystem::directory_iterator it(repository), end; it != end; ++it) {
         const boost::filesystem::path package_root = it->path();
-        if (!boost::filesystem::is_directory(package_root) ||
+        const std::string package_id = package_root.filename().string();
+        if (package_id.empty() || package_id.front() == '.' ||
+            !boost::filesystem::is_directory(package_root) ||
             boost::filesystem::is_regular_file(package_root / plugin_package_library_filename()) ||
             !is_python_plugin_package(package_root))
             continue;
-        const std::string package_id = package_root.filename().string();
         if (host.plugin_package_load_report(package_id) != nullptr)
             continue;
         PluginPackageMetadata metadata;
@@ -1390,6 +1398,12 @@ void load_plugins()
             for (const std::string &diagnostic : exact_diagnostics)
                 BOOST_LOG_TRIVIAL(error) << diagnostic;
         }
+        // packages_applied is false when cache preparation fails or user configuration is
+        // unavailable; reconciliation is not called in those cases.
+        // A false reconciliation result means partial changes were published, or the previous set
+        // is intact or restored.
+        // Loading continues whenever packages_applied is false.
+        // Incomplete rollback throws and stops loading.
         const bool packages_applied = packages_prepared && user_configuration_available &&
             reconcile_installed_plugin_packages(config_dir, plugin_config, plugin_config_error);
         if (!packages_applied)

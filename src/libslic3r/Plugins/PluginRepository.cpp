@@ -10,19 +10,36 @@ Plugin repository and package transactions
 This file implements the durable on-disk protocol used to cache, validate,
 install, and remove plugin packages. A package is never copied directly into
 the live plugin directory from an unvalidated archive or cache entry.
+The live repository is `data_directory/plugins`; a live package is a
+directory under it. PluginLoader.cpp loads native packages; PythonPluginLoader.cpp
+loads Python packages. Neither loads directories with names starting with `.`.
+A selected package is an entry in `config.installed`. Cache preparation uses
+the selection it receives, before startup adjusts it for exact system
+packages (`bundled_exact`). General reconciliation uses the adjusted selection.
+A staging copy is a temporary sibling of the live destination, so a rename
+can publish it in one operation.
 
 The normal execution flows are:
 
     cache_plugin_package_archive()
     |-- prepare the cache layout
     |-- extract the archive into a temporary package directory
-    `-- validate its description, versions, and native/Python entry point
+    `-- validate its description, versions and entry point
+
+    prepare_plugin_bundle_cache()
+    |-- prepare the cache layout and publish embedded archives by package and version
+    `-- after a cache purge, recover entries from live packages in the selection received
+
+    reconcile_bundled_exact_plugin_packages()
+    |-- find and validate the exact cached versions specified by the shipped configuration
+    |-- stage validated copies or schedule removal if a supplied version cannot be validated or staged
+    `-- publish these changes in a transaction separate from general reconciliation
 
     reconcile_installed_plugin_packages()
-    |-- build the complete desired package transaction
-    |-- stage every replacement beside the live package directory
-    |-- validate each staged copy independently
-    `-- commit all replacements and removals as one transaction
+    |-- build_plugin_package_transaction(): validate cache entries, then match selected names to live directories
+    |-- stage_plugin_package_transaction(): copy and validate each replacement beside its live destination
+    |-- commit accepted replacements and removals as one transaction
+    `-- remove old hidden transaction directories only if there are no package diagnostics
 
     request_plugin_install() / request_plugin_uninstall()
     |-- validate the requested package identity
@@ -31,26 +48,41 @@ The normal execution flows are:
 
 Validation checks package names and semantic versions, verifies that
 `description.ini` identifies the expected package type and ID, checks
-`version.ini`, and requires either the platform plugin library or one
-unambiguous Python entry point. The live directory is modified only after all
-desired replacements have been copied and validated. A failure restores the
-previous live repository, while cleanup failures are reported separately so a
-successful installation is not confused with a cleanup warning.
+`version.ini`, and requires an entry point: the native plugin library for the
+platform or one unambiguous Python script. A live package needs no replacement
+if its identity and versions match, it has an entry point, and its directory name
+exactly matches the package ID. On Windows, a case-only difference triggers
+replacement only if both names designate the same filesystem entry.
+Otherwise, the package is skipped with a diagnostic.
+Payload bytes are not compared with the cache. During general reconciliation,
+cache and copy failures are reported per package and leave its live directory
+in place while other changes proceed. The loader may still reject a kept older
+package.
+A publication failure restores the previous live repository or raises an error
+if restoration is incomplete. On Windows, if the transaction was repairing a
+directory's casing, rollback restores the old package under the selected
+name, so its contents are restored but its directory casing may differ.
+The package name in the restored manifest may retain its previous casing, so
+the loader can reject the package until a later reconciliation replaces it.
+Cleanup failures are logged separately from publication failures.
 
-The cache is also the boundary between downloaded content and executable
-content. Startup may republish embedded bundles into it; runtime cache
-operations do not unexpectedly republish those resources. Package directories
-not present in the desired installed set are removed from the live repository,
-but the activation file is managed by the separate activation-configuration
-module.
+The cache separates downloaded content from executable content. Only startup
+republishes embedded bundles into it. Startup merges valid exact system
+packages (`bundled_exact`) into the installed set and synchronizes them
+separately. This phase does not validate the contents of the live package and
+can remove it if the supplied version fails validation or staging. If cache preparation
+fails or the user configuration is unusable, startup skips general
+reconciliation. Otherwise, general reconciliation removes unselected live
+directories unless their paths are ambiguous. PluginActivationConfig manages
+the activation file.
 */
 
 #include "PluginRepository.hpp"
 
-#include <algorithm>
 #include <exception>
 #include <iterator>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -117,31 +149,38 @@ bool validate_plugin_package(const boost::filesystem::path &package_root,
                              const std::string &package_name,
                              const PluginInstalledVersion &version,
                              std::string &error_message);
+// Read live metadata and check identity, versions and the entry point without comparing payload bytes with the cache.
 bool installed_package_matches(const boost::filesystem::path &package_root,
                                const std::string &package_name,
                                const PluginInstalledVersion &version);
-// Build a deterministic transaction after validating every desired cache
-// entry. The function does not modify any live package.
+// Return the directory lookup key: fold ASCII case and strip trailing dots and spaces on Windows.
+// Other platforms use the name exactly as given.
+std::string plugin_package_path_key(const std::string &name);
+// Collect replacements, removals and package diagnostics without replacing or removing live packages.
+// Create the plugins root if needed.
+// Return false for a root preparation or enumeration error and keep any diagnostics collected.
 bool build_plugin_package_transaction(const boost::filesystem::path &data_directory,
-                                      const PluginActivationConfig &config,
+                                       const PluginActivationConfig &config,
+                                       std::vector<PluginPackageTransactionEntry> &entries,
+                                       std::vector<std::string> &diagnostics,
+                                       std::string &error_message);
+// Copy and validate each replacement beside its live directory, then transfer the copy to the transaction.
+// Attempt to remove failed staging copies, log cleanup failures and erase the failed entries with a diagnostic.
+void stage_plugin_package_transaction(FilesystemTransaction &transaction,
                                       std::vector<PluginPackageTransactionEntry> &entries,
-                                      std::string &error_message);
-// Copy every replacement beside the live packages and validate the copies.
-// Failure here leaves the complete live repository untouched.
-bool stage_plugin_package_transaction(std::vector<PluginPackageTransactionEntry> &entries,
-                                      std::string &error_message);
+                                      std::vector<std::string> &diagnostics);
 // Log disposable artifacts which could not be removed after a stable commit or
 // rollback without turning those warnings into a package failure.
 void log_plugin_transaction_cleanup_warnings(const FilesystemTransactionResult &result);
 // Remove hidden transaction directories left by an interrupted older process
-// only after the desired live set has been committed successfully.
+// only after a successful commit with no package diagnostics.
 void cleanup_stale_plugin_transaction_directories(const boost::filesystem::path &plugin_directory);
 // Best-effort removal is used only for hidden transaction artifacts; failures
 // are logged because the loader never treats those paths as packages.
 void remove_plugin_transaction_path(const boost::filesystem::path &path, const char *purpose);
 #ifdef SLIC3R_PLUGIN_REPOSITORY_TESTING
-// Invoke the package-specific seam before staging copies. Commit and rollback
-// failures use the generic FilesystemTransaction test seam.
+// Invoke the test hook before or after copying a package and let injected exceptions propagate.
+// FilesystemTransactionTest.hpp declares the publication and rollback hook.
 void invoke_plugin_package_transaction_test_hook(PluginPackageTransactionTestPoint point,
                                                  const std::string &package_name);
 #endif
@@ -361,101 +400,225 @@ bool installed_package_matches(const boost::filesystem::path &package_root,
            validate_plugin_package(package_root, package_name, version, ignored_error);
 }
 
+std::string plugin_package_path_key(const std::string &name)
+{
+#ifdef _WIN32
+    const size_t last = name.find_last_not_of(". ");
+    std::string key = last == std::string::npos ? std::string() : name.substr(0, last + 1);
+    for (char &ch : key)
+        if (ch >= 'A' && ch <= 'Z')
+            ch = char(ch + ('a' - 'A'));
+    return key;
+#else
+    return name;
+#endif
+}
+
 bool build_plugin_package_transaction(const boost::filesystem::path &data_directory,
                                       const PluginActivationConfig &config,
                                       std::vector<PluginPackageTransactionEntry> &entries,
+                                      std::vector<std::string> &diagnostics,
                                       std::string &error_message)
 {
     entries.clear();
+    diagnostics.clear();
 
-    // Validate the complete desired set before even creating the live plugin
-    // directory. Cache problems therefore cannot start a filesystem commit.
+    std::map<std::string, size_t> selected_keys;
+    for (const auto &selected : config.installed)
+        ++selected_keys[plugin_package_path_key(selected.first)];
+
+    struct ValidSelection {
+        std::string name;
+        PluginInstalledVersion version;
+        boost::filesystem::path source;
+    };
+    std::vector<ValidSelection> valid_selections;
+
+    // Give cache and live inspection failures the same package and version context.
+    const auto report_install_error = [&](const std::string &name, const PluginInstalledVersion &version,
+                                          const std::string &reason) {
+        diagnostics.emplace_back("Cannot install plugin package '" + name + "' version '" +
+                                 version.package_version + "' for slicer '" + version.slicer_version +
+                                 "': " + reason);
+    };
+
+    // Two selected names with the same normalized key are ambiguous. Ambiguous names,
+    // Windows-invalid names, cache failures and exceptions skip only the affected entries.
     for (const auto &[package_name, version] : config.installed) {
-        if (!plugin_package_cache_is_valid(data_directory, package_name, version, error_message))
-            return false;
-        if (!plugin_package_is_compatible(repository_package_cache_path(data_directory,
-                RepositoryPackageType::Plugin, package_name, version.package_version, version.slicer_version), error_message))
-            return false;
+        const std::string key = plugin_package_path_key(package_name);
+        if (selected_keys.at(key) > 1) {
+            diagnostics.emplace_back("Cannot install plugin package '" + package_name +
+                                     "': the selected name is ambiguous on this platform.");
+            continue;
+        }
+#ifdef _WIN32
+        // Windows drops trailing dots and spaces. Reject such names for installation but strip
+        // those characters from the lookup key to protect the matching live directory.
+        if (!package_name.empty() && (package_name.back() == '.' || package_name.back() == ' ')) {
+            diagnostics.emplace_back("Cannot install plugin package '" + package_name +
+                                     "': the name is not representable as a Windows directory name.");
+            continue;
+        }
+#endif
+        std::string package_error;
+        try {
+            if (plugin_package_cache_is_valid(data_directory, package_name, version, package_error)) {
+                boost::filesystem::path source = repository_package_cache_path(
+                    data_directory, RepositoryPackageType::Plugin, package_name,
+                    version.package_version, version.slicer_version);
+                if (plugin_package_is_compatible(source, package_error)) {
+                    valid_selections.push_back({package_name, version, std::move(source)});
+                    continue;
+                }
+            }
+        } catch (const std::exception &error) {
+            package_error = error.what();
+        } catch (...) {
+            package_error = "unknown package validation failure";
+        }
+        report_install_error(package_name, version, package_error);
     }
 
     const boost::filesystem::path plugin_directory = data_directory / PLUGIN_DIRECTORY;
+    std::map<std::string, boost::filesystem::path> selected_live;
+    std::map<std::string, boost::filesystem::path> removal_candidates;
+    std::set<std::string> ambiguous_live_keys;
     try {
         boost::filesystem::create_directories(plugin_directory);
-
-        // Only packages whose complete live payload differs need staging. A
-        // matching directory may contain local markers which must be retained.
-        for (const auto &[package_name, version] : config.installed) {
-            const boost::filesystem::path destination = plugin_directory / package_name;
-            if (installed_package_matches(destination, package_name, version))
-                continue;
-
-            PluginPackageTransactionEntry entry;
-            entry.action = PluginPackageTransactionAction::Replace;
-            entry.package_name = package_name;
-            entry.version = version;
-            entry.source = repository_package_cache_path(
-                data_directory, RepositoryPackageType::Plugin, package_name,
-                version.package_version, version.slicer_version);
-            entry.destination = destination;
-            entry.staging = plugin_directory /
-                boost::filesystem::unique_path("." + package_name + ".install-%%%%-%%%%");
-            entries.emplace_back(std::move(entry));
-        }
-
-        // Enumerate removals before committing. Sorting them makes error and
-        // rollback order deterministic on every supported filesystem.
-        std::vector<boost::filesystem::path> removals;
         for (boost::filesystem::directory_iterator it(plugin_directory), end; it != end; ++it) {
-            if (!boost::filesystem::is_directory(it->path()))
+            const boost::filesystem::path &live_path = it->path();
+            const std::string name = live_path.filename().string();
+            if (name.empty() || name.front() == '.')
                 continue;
-            const std::string package_name = it->path().filename().string();
-            if (package_name.empty() || package_name.front() == '.' || config.installed.count(package_name) != 0)
-                continue;
-            removals.emplace_back(it->path());
-        }
-        std::sort(removals.begin(), removals.end());
-        for (const boost::filesystem::path &destination : removals) {
-            PluginPackageTransactionEntry entry;
-            entry.action = PluginPackageTransactionAction::Remove;
-            entry.package_name = destination.filename().string();
-            entry.destination = destination;
-            entries.emplace_back(std::move(entry));
+            const std::string key = plugin_package_path_key(name);
+            // Keep selected paths out of removals even if the casing differs.
+            // Defer their inspection so a read error affects only that package.
+            if (selected_keys.count(key) != 0) {
+                if (!selected_live.emplace(key, live_path).second)
+                    ambiguous_live_keys.insert(key);
+            } else if (boost::filesystem::is_directory(live_path) &&
+                       !removal_candidates.emplace(key, live_path).second) {
+                ambiguous_live_keys.insert(key);
+            }
         }
     } catch (const boost::filesystem::filesystem_error &error) {
         error_message = "Cannot prepare plugin package transaction: " + std::string(error.what());
         return false;
     }
+
+    // Report when multiple live directories share a lookup key, even if a selected package already
+    // has a cache diagnostic.
+    for (const auto &selected : config.installed) {
+        if (ambiguous_live_keys.count(plugin_package_path_key(selected.first)) != 0)
+            diagnostics.emplace_back("Cannot install plugin package '" + selected.first +
+                                     "': multiple live directories match this name.");
+    }
+    for (const ValidSelection &selection : valid_selections) {
+        const std::string key = plugin_package_path_key(selection.name);
+        if (ambiguous_live_keys.count(key) != 0)
+            continue;
+        try {
+            const std::map<std::string, boost::filesystem::path>::const_iterator live = selected_live.find(key);
+            const boost::filesystem::path destination = plugin_directory / selection.name;
+            if (live != selected_live.end()) {
+                // Preserve packages with unreadable manifests; missing manifests are handled as mismatches below.
+                std::string manifest_error;
+                for (const char *filename : {DESCRIPTION_FILENAME, VERSION_FILENAME}) {
+                    const boost::filesystem::path path = live->second / filename;
+                    if (boost::filesystem::is_regular_file(path)) {
+                        boost::nowide::ifstream stream(path.string());
+                        if (!stream) {
+                            manifest_error = "Cannot read live manifest '" + path.string() + "'.";
+                            break;
+                        }
+                    }
+                }
+                if (!manifest_error.empty()) {
+                    report_install_error(selection.name, selection.version,
+                                         manifest_error + " The existing live package is kept.");
+                    continue;
+                }
+
+                const bool exact_name = live->second.filename().string() == selection.name;
+                // Keep the existing live package when its exact name and metadata already match.
+                if (exact_name && installed_package_matches(live->second, selection.name, selection.version))
+                    continue;
+
+                if (!exact_name && (!boost::filesystem::exists(destination) ||
+                                    !boost::filesystem::equivalent(live->second, destination))) {
+                    diagnostics.emplace_back("Cannot install plugin package '" + selection.name +
+                        "': the live directory name differs by case on a case-sensitive filesystem.");
+                    continue;
+                }
+            }
+            // The dot hides the copy from loaders; .install- makes stale copies eligible for cleanup.
+            const boost::filesystem::path staging = plugin_directory /
+                boost::filesystem::unique_path("." + selection.name + ".install-%%%%-%%%%");
+            entries.push_back({PluginPackageTransactionAction::Replace, selection.name,
+                               selection.version, selection.source, destination, staging});
+        } catch (const std::exception &error) {
+            report_install_error(selection.name, selection.version, error.what());
+        } catch (...) {
+            report_install_error(selection.name, selection.version, "unknown package validation failure");
+        }
+    }
+
+    for (const auto &[key, live_path] : removal_candidates) {
+        const std::string name = live_path.filename().string();
+        if (ambiguous_live_keys.count(key) != 0) {
+            diagnostics.emplace_back("Cannot remove plugin package '" + name +
+                                     "': multiple live directories match this name.");
+            continue;
+        }
+        PluginPackageTransactionEntry entry;
+        entry.action = PluginPackageTransactionAction::Remove;
+        entry.package_name = name;
+        entry.destination = live_path;
+        entries.emplace_back(std::move(entry));
+    }
     return true;
 }
 
-bool stage_plugin_package_transaction(std::vector<PluginPackageTransactionEntry> &entries,
-                                      std::string &error_message)
+void stage_plugin_package_transaction(FilesystemTransaction &transaction,
+                                      std::vector<PluginPackageTransactionEntry> &entries,
+                                      std::vector<std::string> &diagnostics)
 {
-    for (PluginPackageTransactionEntry &entry : entries) {
-        if (entry.action != PluginPackageTransactionAction::Replace)
+    for (std::vector<PluginPackageTransactionEntry>::iterator it = entries.begin(); it != entries.end();) {
+        const PluginPackageTransactionEntry &entry = *it;
+        if (entry.action != PluginPackageTransactionAction::Replace) {
+            ++it;
             continue;
+        }
 
-        // Copy every replacement before touching live directories. Validating
-        // the copy catches incomplete reads independently from cache validity.
+        std::string error_message;
         try {
 #ifdef SLIC3R_PLUGIN_REPOSITORY_TESTING
             invoke_plugin_package_transaction_test_hook(
                 PluginPackageTransactionTestPoint::BeforeStageCopy, entry.package_name);
 #endif
-            if (copy_directory_tree(entry.source, entry.staging, error_message) &&
-                validate_plugin_package(entry.staging, entry.package_name, entry.version, error_message) &&
-                plugin_package_is_compatible(entry.staging, error_message))
-                continue;
+            if (copy_directory_tree(entry.source, entry.staging, error_message)) {
+#ifdef SLIC3R_PLUGIN_REPOSITORY_TESTING
+                invoke_plugin_package_transaction_test_hook(
+                    PluginPackageTransactionTestPoint::AfterStageCopy, entry.package_name);
+#endif
+                // Recheck the copy so only complete, compatible packages can be published.
+                if (validate_plugin_package(entry.staging, entry.package_name, entry.version, error_message) &&
+                    plugin_package_is_compatible(entry.staging, error_message)) {
+                    transaction.add_replacement(entry.staging, entry.destination);
+                    ++it;
+                    continue;
+                }
+            }
         } catch (const std::exception &error) {
             error_message = error.what();
         } catch (...) {
             error_message = "unknown staging failure";
         }
 
-        error_message = "Cannot stage plugin package '" + entry.package_name + "': " + error_message;
-        return false;
+        remove_plugin_transaction_path(entry.staging, "failed staging");
+        diagnostics.emplace_back("Cannot stage plugin package '" + entry.package_name + "': " + error_message);
+        it = entries.erase(it);
     }
-    return true;
 }
 
 void log_plugin_transaction_cleanup_warnings(const FilesystemTransactionResult &result)
@@ -795,31 +958,39 @@ bool reconcile_installed_plugin_packages(const boost::filesystem::path &data_dir
 {
     error_message.clear();
     std::vector<PluginPackageTransactionEntry> entries;
+    std::vector<std::string> diagnostics;
 
-    // Register all paths before staging so the transaction owns every partial
-    // copy if preparation returns early or throws.
-    if (!build_plugin_package_transaction(data_directory, config, entries, error_message))
+    // Keep the global failure first, followed by the reasons individual packages were skipped.
+    const auto append_diagnostics = [&]() {
+        for (const std::string &diagnostic : diagnostics) {
+            if (!error_message.empty())
+                error_message += '\n';
+            error_message += diagnostic;
+        }
+    };
+    if (!build_plugin_package_transaction(data_directory, config, entries, diagnostics, error_message)) {
+        append_diagnostics();
         return false;
+    }
     FilesystemTransaction transaction;
     for (const PluginPackageTransactionEntry &entry : entries) {
-        if (entry.action == PluginPackageTransactionAction::Replace)
-            transaction.add_replacement(entry.staging, entry.destination);
-        else
+        if (entry.action == PluginPackageTransactionAction::Remove)
             transaction.add_removal(entry.destination);
     }
-    if (!stage_plugin_package_transaction(entries, error_message))
-        return false;
+    stage_plugin_package_transaction(transaction, entries, diagnostics);
 
-    // A single content-neutral commit preserves the complete previous package
-    // set until every desired replacement and removal succeeds.
+    // Commit publishes the accepted changes and rolls them back together on failure.
     const FilesystemTransactionResult result = transaction.commit();
     log_plugin_transaction_cleanup_warnings(result);
-    if (result.status == FilesystemTransactionStatus::RollbackFailed)
-        throw RuntimeError("Plugin package transaction could not restore the live repository: " +
-                           format_filesystem_transaction_error(result));
     if (result.status != FilesystemTransactionStatus::Committed) {
-        error_message = "Cannot reconcile installed plugin packages: " +
-                        format_filesystem_transaction_error(result);
+        const bool rollback_failed = result.status == FilesystemTransactionStatus::RollbackFailed;
+        error_message = rollback_failed ? "Plugin package transaction could not restore the live repository: " :
+                                          "Cannot reconcile installed plugin packages: ";
+        error_message += format_filesystem_transaction_error(result);
+        append_diagnostics();
+        // An incomplete rollback leaves the live set uncertain, so startup must not load it.
+        if (rollback_failed)
+            throw RuntimeError(error_message);
         return false;
     }
 
@@ -832,12 +1003,11 @@ bool reconcile_installed_plugin_packages(const boost::filesystem::path &data_dir
             BOOST_LOG_TRIVIAL(info) << "Removed plugin package '" << entry.package_name << "'.";
     }
 
-    // A successful commit makes any hidden transaction directories left by a
-    // previously interrupted process obsolete. activated.ini is a regular
-    // file and is never considered part of this package transaction.
-    const boost::filesystem::path plugin_directory = data_directory / PLUGIN_DIRECTORY;
-    cleanup_stale_plugin_transaction_directories(plugin_directory);
-    return true;
+    // Keep old hidden transaction directories if any package has a diagnostic: one may be its last live copy.
+    if (diagnostics.empty())
+        cleanup_stale_plugin_transaction_directories(data_directory / PLUGIN_DIRECTORY);
+    append_diagnostics();
+    return diagnostics.empty();
 }
 
 bool plugin_package_is_compatible(const boost::filesystem::path &package_root, std::string &error_message)

@@ -7,6 +7,9 @@
 // plugin repositories. description.ini carries stable repository identity;
 // package versions and cache/install operations remain separate from the
 // activated.ini integrity rules defined by PluginActivationConfig.
+// At startup, call the prepare_plugin_bundle_cache overload that takes PluginActivationConfig.
+// Reconcile exact system packages separately, then pass the merged selections
+// to reconcile_installed_plugin_packages before scanning for plugins.
 
 #ifndef plugins_pluginrepository_hpp_
 #define plugins_pluginrepository_hpp_
@@ -159,24 +162,31 @@ bool reconcile_bundled_exact_plugin_packages(
     std::vector<std::string> &diagnostics,
     std::string &error_message);
 
-// Reconcile data/plugins with the complete desired package set from
-// activated.ini before loading any DLL. False guarantees that the live tree
-// was never changed or was fully restored. An incomplete rollback throws
-// RuntimeError so startup cannot load a mixed package set.
+// Reconcile data_directory/plugins before loading, using config.installed as the desired package set.
+// One FilesystemTransaction (FilesystemTransaction.hpp) publishes all accepted changes.
+// True means complete reconciliation and an empty error_message.
+// Partial reconciliation returns false after publishing the accepted changes and keeping the skipped packages' live directories.
+// A global failure returns false with the previous live set intact or restored.
+// error_message lists any global error before the package diagnostics. Cleanup warnings are only logged.
+// An incomplete rollback throws Slic3r::RuntimeError with the global and rollback errors and package diagnostics.
 bool reconcile_installed_plugin_packages(const boost::filesystem::path &data_directory,
                                          const PluginActivationConfig &config,
                                          std::string &error_message);
 
 #ifdef SLIC3R_PLUGIN_REPOSITORY_TESTING
-// The package-specific seam covers staging-copy failures. Publication and
-// rollback tests use the neutral FilesystemTransaction seam.
+// This seam exists only in test builds. stage_plugin_package_transaction fires these points
+// before copying or after a successful copy but before validation.
+// FilesystemTransactionTest.hpp declares the publication and rollback hook.
 enum class PluginPackageTransactionTestPoint {
-    BeforeStageCopy
+    BeforeStageCopy,
+    AfterStageCopy
 };
 
+// Receive the test point and the package name. Throw to simulate a staging failure.
 using PluginPackageTransactionTestHook = std::function<void(
     PluginPackageTransactionTestPoint, const std::string &)>;
 
+// Replace the process-wide staging hook or pass an empty function to clear it. This setter is not thread-safe.
 void set_plugin_package_transaction_test_hook(PluginPackageTransactionTestHook hook);
 #endif
 
