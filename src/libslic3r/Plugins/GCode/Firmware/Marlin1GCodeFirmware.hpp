@@ -28,10 +28,14 @@ public:
     std::string reader_plugin_id() const override { return "gcode.reader.marlin1"; }
 
 protected:
+    // Fan commands without a P parameter target the same part fan on every tool.
+    bool shares_unindexed_part_fan() const override { return true; }
     std::string resolve_empty_script(gcode_script_type script_type,
                                      const Config *producer_config) const override;
     std::string encode_machine_envelope(const MachineEnvelope &envelope) const override;
-    // Carry shared part-cooling fan runtime across logical tool selections.
+    // Do nothing without a previous tool. With a shared fan and separate extruders, copy only the
+    // requested fan speed so the selected tool keeps its last sent speed for commands with P.
+    // Otherwise, copy both the requested fan speed and the last sent speed.
     void synchronize_selected_extruder_state(const DefaultExtruder *previous,
                                               DefaultExtruder &selected) override;
     // Encode heating/cooling requests for a physical heater or the shared SEMM heater.

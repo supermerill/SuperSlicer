@@ -10,6 +10,7 @@
 ///|/
 #include "PlaceholderParser.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <iomanip>
@@ -1333,6 +1334,7 @@ namespace client
             default:
                 ctx->throw_exception("Unsupported output scalar variable type", lhs.it_range);
             }
+            trace_assignment(ctx, lhs, true);
         }
 
         static void vector_variable_element_assign_scalar(const MyContext *ctx, OptWithPos &lhs, const expr &rhs)
@@ -1386,6 +1388,7 @@ namespace client
             default:
                 ctx->throw_exception("Unsupported output vector variable type", lhs.it_range);
             }
+            trace_assignment(ctx, lhs, false);
         }
 
         static void vector_variable_assign_expr_with_count(const MyContext *ctx, OptWithPos &lhs, const expr &rhs_count, const expr &rhs_value)
@@ -1427,6 +1430,7 @@ namespace client
             }
             default: assert(false);
             }
+            trace_assignment(ctx, lhs, true);
         }
 
         static void variable_value(const MyContext *ctx, OptWithPos &opt, expr &output)
@@ -1534,7 +1538,22 @@ namespace client
             out.it_range = it_range;
         }
 
-        // Decoding a scalar variable symbol "opt", assigning it a value of "param".
+        // Mark a successful write to a tracked output, including writes that leave the value unchanged.
+        static void trace_assignment(const MyContext *ctx, const OptWithPos &lhs, bool whole_option)
+        {
+            if (ctx->skipping() || !ctx->context_data || !ctx->context_data->output_assignments)
+                return;
+            auto &assignments = *ctx->context_data->output_assignments;
+            const auto found = assignments.find(lhs.opt);
+            if (found == assignments.end())
+                return;
+            if (whole_option)
+                std::fill(found->second.begin(), found->second.end(), 1);
+            else if (size_t(lhs.index) < found->second.size())
+                found->second[lhs.index] = 1;
+        }
+
+        // Assign a scalar value to a scalar variable or one element of a vector.
         static void scalar_variable_assign_scalar_expression(const MyContext *ctx, OptWithPos &opt, const expr &param)
         {
             if (! ctx->skipping()) {
@@ -1689,6 +1708,7 @@ namespace client
             }
             default: assert(false);
             }
+            trace_assignment(ctx, lhs, true);
         }
 
         static void vector_variable_new_from_initializer_list(
@@ -1776,6 +1796,7 @@ namespace client
                 }
             }
             const_cast<ConfigOption*>(lhs.opt)->set(*rhs.opt);
+            trace_assignment(ctx, lhs, true);
         }
 
         static bool vector_variable_new_from_copy(

@@ -33,13 +33,15 @@ lost until a complete X/Y/Z position is read again.
                           |-- process_M106_M107(): P1 / no P, P2 and P3 fans
                           `-- probe_impl(): Bambu-only marker in the top comments
 
-Fans: `M106 P1 S..`, `M106 S..` and `M107` set the part cooling fan of the active
-tool (FAN_SPEED, target = the active tool). While no tool is known, the Marlin 2
-meaning applies (P1: the fan of the tool 1; no P: the fan of the tool 0).
-`M106 P2` is the auxiliary (platter) fan and `M106 P3` the exhaust fan: they are
-published as the items of BambuGCodeReaderItems.hpp, never as FAN_SPEED, so they
-cannot be read as the fans of the tools 2 and 3. `M107 P2` / `M107 P3` set them to
-zero. Any other P (P0, P4...) keeps the Marlin 2 meaning: the fan of the tool P.
+Fans: `M106` without S leaves every fan unchanged, regardless of the target.
+For `M106` with S or `M107`, P1 or no P selects the part cooling fan of the
+active tool, published as the portable FAN_SPEED item targeting that tool. A
+non-integer P is treated like no P. If no tool is known, Marlin 2 handles those
+targets (P1 selects the fan of tool 1; no P selects tool 0's fan). P2 selects
+the auxiliary (platter) fan and P3 selects the exhaust fan. The Reader uses the
+items of BambuGCodeReaderItems.hpp for those two fans, not FAN_SPEED, so they
+are not mistaken for the fans of tools 2 and 3. `M107` sets the selected fan to
+zero. Marlin 2 handles any other P (P0, P4...) as the fan of tool P.
 
 Two mechanisms are needed because the common parser reads a command number
 with a strict integer parse:
@@ -83,7 +85,8 @@ protected:
     // The Marlin 2 neutral commands plus the Bambu integer commands.
     bool is_neutral_command(char letter, uint32_t number) const override;
     // Publish P2 / P3 as the platter / exhaust fan items and P1 or no P as the
-    // fan of the active tool; any other P is handled by the Marlin 2 parser.
+    // part fan of the active tool when known. Delegate other targets to Marlin 2.
+    // M106 without S is not delegated and publishes no fan update.
     void process_M106_M107(PluginCall run_context,
                            const run_ctx_gcode_reader &context,
                            GCodeStateTracker &state,

@@ -17,6 +17,7 @@ set(_sdk_sources
     cpp/gcode/ExtrusionAxisState.cpp
     cpp/gcode/FanState.cpp
     cpp/gcode/Gantry.cpp
+    cpp/gcode/GCodeExporterPlugin.cpp
     cpp/gcode/GCodeFormatter.cpp
     cpp/gcode/GCodeLineParser.cpp
     cpp/gcode/GCodePreamble.cpp

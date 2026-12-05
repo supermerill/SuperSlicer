@@ -26,6 +26,8 @@ public:
     std::string reader_plugin_id() const override { return "gcode.reader.reprap"; }
 
 protected:
+    // Do not assume full speed for M106 without S. The Reader may invalidate the speed.
+    bool script_fan_omitted_speed_sets_full() const override { return false; }
     void setup_firmware(const Config &config) override;
     void append_reader_private_state(
         std::vector<raw_gcode_reader_event_item> &items) const override;

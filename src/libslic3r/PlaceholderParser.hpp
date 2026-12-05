@@ -35,6 +35,10 @@ public:
         // If defined, then this dictionary is used by the scripts to define user variables and persist them
         // between PlaceholderParser evaluations.
         std::unique_ptr<DynamicConfig>  global_config;
+        // Optional caller-owned masks for output options (nullptr disables tracking). Keys are
+        // borrowed pointers valid during evaluation; vectors have one entry per option element
+        // and are never resized. Successful writes set entries to 1 even if unchanged.
+        std::map<const ConfigOption *, std::vector<int>> *output_assignments = nullptr;
     };
     
     PlaceholderParser(const DynamicConfig *external_config = nullptr);

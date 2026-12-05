@@ -5,6 +5,7 @@
 #ifndef slic3r_Api_plugin_cpp_gcode_DefaultGCodeFirmwareSession_hpp_
 #define slic3r_Api_plugin_cpp_gcode_DefaultGCodeFirmwareSession_hpp_
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -34,12 +35,12 @@ object index, per-filament usage, current layer and z-hop; producer-frozen
 layer values remain authoritative.
 
 The traversal and state transition algorithm is deliberately non-virtual. A
-derived firmware changes syntax by overriding one small protected encoder, for
-example encode_fan(), without having to duplicate inheritance, extrusion
-accounting or command de-duplication.
+derived firmware overrides protected encoders such as encode_fan() for syntax
+and uses protected hooks to choose when tools are selected and how scripts
+are reconciled, without duplicating extrusion accounting or command de-duplication.
 
 The class lives in the public C++ plugin API so another firmware provider may
-derive from it and replace only the encoders whose syntax differs. It does not
+derive from it and replace only the encoders and hooks that differ. It does not
 register a plugin by itself. PrintingPlanFileWriter remains responsible for the
 output artifact and writes each returned string in plan order.
 
@@ -59,13 +60,11 @@ inline constexpr double SUPPORT_DEPOSIT_MIN_STEP_FRACTION = 0.5;
 // for this many milliseconds; may be tuned.
 inline constexpr double SUPPORT_DEPOSIT_PAUSE_MS = 20.0;
 
-// Owns every state needed to serialize one PrintingPlan export. The session
-// interprets extrusion trees, updates the generic machine-state objects and
-// delegates only command syntax to its protected encode_* methods. Derived
-// firmware classes may replace those encoders, but must leave traversal,
-// requested/encoded state transitions and extrusion accounting to this class.
 class GCodePreamble;
 
+// Generate G-code for one printing plan. This session walks extrusion trees and tracks what
+// the printer has received. Derived firmware classes can choose command syntax
+// and when to select tools. GCodeReaderService.hpp interprets custom commands.
 class DefaultGCodeFirmwareSession : public GCodeFirmwareSession
 {
 public:
@@ -102,11 +101,12 @@ public:
     // Clear the extrusion-height marker so the first printable extrusion writes
     // ;HEIGHT: again; script height uses the first source extrusion or the Z gap.
     std::string begin_layer(const ConstPrintingLayerGroup &layer) override;
-    // Set script height to the first source extrusion for this tool when one exists.
+    // Set script height from the first source extrusion and remember the group tool if its script runs before selection.
     std::string begin_tool_group(const ConstPrintingToolGroup &tool_group) override;
-    // Set script height from the extrusion's source layer before visiting its tree.
+    // Set script height and select any still-pending group tool before visiting the extrusion tree.
     std::string write_extrusion(const ConstPrintingExtrusion &extrusion) override;
     std::string write_event(const ExtrusionEntity &event_root) override;
+    // Discard any pending group tool selection without writing a command.
     std::string end_tool_group() override;
     std::string end_layer() override;
     // Clear the current copy set and close the current object label.
@@ -204,10 +204,30 @@ protected:
     virtual void append_reader_private_state(
         std::vector<raw_gcode_reader_event_item> &items) const;
     virtual void synchronize_reader_private_state(const GCodeStateTracker &state);
+    // In the local interpreter, treat M106 without S as a request for full fan speed.
+    // The local interpreter parses script text to update session state; if a Reader
+    // replays the script afterward, the Reader's final state wins.
+    virtual bool script_fan_omitted_speed_sets_full() const { return true; }
+    // Report whether fan commands without P address the same part fan on every tool.
+    virtual bool shares_unindexed_part_fan() const { return false; }
+    // Include fan speeds for unselected tools in the initial state passed to the Reader.
+    virtual bool reader_initial_state_includes_inactive_tool_fans() const { return true; }
+    // Return true to run a tool change script before the session selects the group tool.
+    // Follow any valid tool selection observed in the script, even if it differs from the group tool.
+    // If none is observed, select the group tool logically without writing T. The script must
+    // have selected that tool physically.
+    // With one shared extruder and no Reader, selecting the group tool copies the outgoing tool's
+    // state, as any tool selection does: raw commands the script addressed to the incoming tool
+    // beforehand are not kept, only assigned E fields are.
+    virtual bool defers_tool_selection_for_toolchange_script() const { return false; }
+    // In the local interpreter, use the tool supplied for placeholder expansion if no tool is selected.
+    virtual bool script_fan_uses_processing_tool_fallback() const { return true; }
+    // Forget a tool's fan speed on selection unless a later script command sets it.
+    virtual bool reconciles_fan_per_tool_activation() const { return false; }
     // Name the tool whose part-cooling fan a script line `M106` / `M107` addresses.
     // `fan_index` is the value of the P parameter when the line has one;
-    // `selected_tool` is the tool selected where the script runs (the current tool,
-    // else the tool the script was processed for), empty when none is known. The
+    // `selected_tool` is the current tool. Only the local interpreter can fall back to
+    // the tool supplied for placeholder expansion. The argument is empty if neither is known. The
     // answer is not range checked: the caller ignores a tool the print does not
     // have. An empty answer means the command is not a tool fan. The neutral
     // session reads P as the tool index, and a line without P addresses the
@@ -344,7 +364,9 @@ private:
     class GCodeStateInterpreter;
 
     // Select a tool, transfer SEMM runtime, settle filament usage and reset absolute E after emitted selections.
-    std::string select_extruder(extruder_index_t tool_id, bool emit_command = true);
+    // If wrote_e_reset is not null, set *wrote_e_reset to true when the tool selection writes
+    // a new E origin, and false otherwise.
+    std::string select_extruder(extruder_index_t tool_id, bool emit_command = true, bool *wrote_e_reset = nullptr);
     // Find the first geometric leaf of a borrowed group. The first non-empty group
     // establishes the sequence; later groups without explicit Travel geometry rise
     // vertically to bounded running-height clearance, then move XY at that height.
@@ -361,7 +383,7 @@ private:
     std::string write_printable_markers(const EPropertyAttributes &attributes, bool fixed_e = false);
     std::string write_seam_marker(const ExtrusionEntity &loop) const;
     std::string transition_wipe_marker(bool wipe);
-    // Emit required state commands and a prepared move, restoring a zero E origin when unknown.
+    // Emit required state commands and a prepared move. Prepare the E origin before calculating E.
     std::string write_lines(const PreparedMove &move);
     // Emit planar segments with flow-derived E, a fixed filament delta, or semantic retraction.
     std::string write_leaf_geometry(const ExtrusionEntity &leaf, const RequestedState &state);
@@ -407,19 +429,32 @@ private:
     // Look up session-owned object metadata, rejecting unknown catalog IDs.
     const ObjectLabel &object_label(uint32_t printing_catalog_id) const;
 
-    // Reconcile custom G-code after it was interpreted. Replace each cached
-    // value with the reader's final known value; the retraction state stays
-    // whatever the explicit retraction operations and declarations set,
-    // because the reader cannot prove it. Unknown reader values deliberately
-    // invalidate the corresponding cache so later generated commands establish
-    // a safe, explicit state. This does not emit G-code, settles filament usage
-    // after a reported tool change, and is a no-op when no reader service is available.
-    void synchronize_after_custom_gcode(const std::string &text);
+    // Use GCodeReaderService.hpp to replay text and adopt known values. A move annotated
+    // with "; retraction" or "; unretraction" changes the amount still retracted.
+    // Missing values clear caches; tool changes settle filament usage. Without a Reader,
+    // this function does not replay the text. A Reader error or cancellation aborts export.
+    // Set script_selected_tool when the script selects a valid tool.
+    // T-1 deselects the tool; it does not count as a selection.
+    // If assigned_axes is supplied, merge its explicit XYZ assignments with the replayed position.
+    void synchronize_after_custom_gcode(const std::string &text,
+        const std::vector<raw_gcode_reader_event_item> *initial_items = nullptr,
+        bool *script_selected_tool = nullptr,
+        const std::array<std::optional<double>, 3> *assigned_axes = nullptr);
+    // Return any mode and origin commands needed before calculating the next E move.
+    std::string prepare_extrusion_axis_for_move();
+    // Collect the known machine values the Reader needs before replaying text.
+    std::vector<raw_gcode_reader_event_item> build_reader_initial_state() const;
+    // Replace each coordinate supplied in axes. When the gantry position is unknown, do nothing
+    // unless all three coordinates are supplied.
+    void apply_script_position(const std::array<std::optional<double>, 3> &axes);
     // Close the current per-tool filament interval and start measuring the selected tool's axis; call immediately after every m_current_extruder_idx change outside setup so m_usage_tool follows, and SEMM state copying does not alter the departing tool's axis.
     void settle_filament_usage();
     // Return per-tool filament lengths, including the currently open interval, without changing session counters.
     std::vector<double> filament_used_mm() const;
     void apply_requested_state(const RequestedState &state);
+    // Emit the active tool's requested fan speed if it differs from the known speed. Throw
+    // std::invalid_argument when no tool is active. Remember the emitted speed for the shared fan
+    // when shares_unindexed_part_fan() is true, or for the active tool otherwise.
     std::string write_requested_fan();
     c_vec3d machine_position(c_point point, coord_t z_offset) const;
     double segment_length_mm(const c_extrusion_segment &segment) const;
@@ -429,7 +464,13 @@ private:
     Gantry m_gantry;
     Printer m_printer;
     std::vector<DefaultExtruder> m_extruders;
+    // Last known speed of the part fan addressed by commands without P.
+    std::optional<double> m_shared_part_fan;
     std::optional<extruder_index_t> m_current_extruder_idx;
+    // The tool to select for a group when its script has no explicit tool selection.
+    std::optional<extruder_index_t> m_pending_custom_toolchange_tool;
+    // Last logical tool holding the shared extrusion and retraction state.
+    std::optional<extruder_index_t> m_semm_retraction_owner;
     std::unique_ptr<GCodeFormatter> m_formatter;
     coord_t m_layer_print_z = 0;
     std::optional<std::string> m_marker_role;
@@ -458,11 +499,17 @@ private:
     coord_t m_layer_height = 0;
     std::optional<extruder_index_t> m_script_processing_tool;
     bool m_xyz_relative_mode = false;
+    bool m_xyz_mode_known = true;
     bool m_units_in_mm = true;
+    // When false, m_units_in_mm is not known.
+    bool m_units_known = true;
     bool m_e_relative_mode = false;
-    // Cleared when external G-code invalidates E. The next generated extrusion
-    // establishes a fresh E origin instead of continuing a stale coordinate.
+    // Send M82 or M83 before the next extrusion move if the printer's E mode is unknown.
+    bool m_e_mode_known = true;
+    // If the absolute E coordinate is unknown, set a new origin before generating extrusion.
     bool m_e_position_known = true;
+    // Whether the printer's E coordinate is known, including in relative mode.
+    bool m_machine_e_origin_known = false;
     bool m_seen_print_group = false;
     // Per-print clearance state in print coordinates before machine correction:
     // running maximum Z is scaled; entry clearance, tool-indexed retract lifts,

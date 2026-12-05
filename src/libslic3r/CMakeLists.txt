@@ -192,7 +192,6 @@ set(SLIC3R_SOURCES
 	Api/plugin/cpp/properties/ExtrusionProperties.hpp
 	Api/plugin/cpp/properties/PrintingExtrusionScopeProperty.hpp
 	Api/plugin/cpp/gcode/EncodableState.hpp
-	Api/plugin/cpp/gcode/GCodeExporterPlugin.cpp
 	Api/plugin/cpp/gcode/GCodeExporterPlugin.hpp
 	Api/plugin/cpp/gcode/GCodeExportMetadataViews.hpp
 	Api/plugin/cpp/gcode/GCodeFilePublisher.cpp

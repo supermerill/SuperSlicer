@@ -7,6 +7,10 @@ add_executable(${_TEST_NAME}_tests
     ../../src/plugins_cpp/FlatAreaLayerHeight/FlatAreaLayerHeight.cpp
     ../../src/plugins_cpp/NozzleCleaning/NozzleCleaning.cpp
     ../../src/plugins_cpp/Polyholes/Polyholes.cpp
+    ../../src/plugins_cpp/Snapmaker/SnapmakerGCodeExporter.cpp
+    ../../src/plugins_cpp/Snapmaker/SnapmakerGCodeFirmware.cpp
+    ../../src/plugins_cpp/Snapmaker/SnapmakerGCodeReader.cpp
+    ../../src/plugins_cpp/Snapmaker/SnapmakerPlugin.cpp
     clipper_offset_test_helpers.cpp
     gcode_test_helpers.cpp
     perimeter_test_helpers.cpp
@@ -103,6 +107,7 @@ add_executable(${_TEST_NAME}_tests
     test_gcode_layer_height_slider.cpp
     test_gcode_reader_compatibility.cpp
     test_gcode_reader.cpp
+    test_snapmaker.cpp
     test_gcode_post_process.cpp
     test_gcode_printing_plan_file_writer.cpp
     test_gcode_script_processor.cpp
@@ -372,6 +377,8 @@ if(MSVC)
 endif()
 
 target_link_libraries(${_TEST_NAME}_tests test_common test_common_data libslic3r)
+set_source_files_properties(test_snapmaker.cpp PROPERTIES COMPILE_DEFINITIONS
+    "SLIC3R_TEST_DEFAULT_ACTIVATED_INI=R\"(${CMAKE_BINARY_DIR}/src/generated-resources/plugins/default_activated.ini)\"")
 if (SLIC3R_PCH AND NOT SLIC3R_SYNTAXONLY)
     # Catch's implementation macros must be set before its first include.
     set_source_files_properties(${_TEST_NAME}_tests.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
@@ -398,7 +405,7 @@ set_target_properties(${_TEST_NAME}_tests PROPERTIES ENABLE_EXPORTS ON)
 target_compile_definitions(${_TEST_NAME}_tests PRIVATE
     SLIC3R_TEST_BUILD_SLICER_VERSION=R"\(${SLIC3R_VERSION_FULL}\)")
 
-add_executable(plugins_external_tests plugins_external_tests.cpp test_external_polyholes.cpp)
+add_executable(plugins_external_tests plugins_external_tests.cpp test_external_polyholes.cpp test_external_snapmaker.cpp)
 target_link_libraries(plugins_external_tests test_common libslic3r)
 set_target_properties(plugins_external_tests PROPERTIES FOLDER "tests")
 target_compile_definitions(plugins_external_tests PRIVATE
@@ -422,6 +429,35 @@ if (TARGET polyholes_plugin)
     )
 endif()
 
+if (TARGET snapmaker_plugin)
+    add_dependencies(plugins_external_tests snapmaker_plugin)
+    get_target_property(_snapmaker_package_version snapmaker_plugin SLIC3R_PLUGIN_PACKAGE_VERSION)
+    get_target_property(_snapmaker_slicer_version snapmaker_plugin SLIC3R_PLUGIN_SLICER_VERSION)
+    target_compile_definitions(plugins_external_tests PRIVATE
+        SLIC3R_TEST_SNAPMAKER_PLUGIN_DLL=R"\($<TARGET_FILE:snapmaker_plugin>\)"
+        SLIC3R_TEST_SNAPMAKER_PACKAGE_VERSION=R"\(${_snapmaker_package_version}\)"
+        SLIC3R_TEST_SNAPMAKER_SLICER_VERSION=R"\(${_snapmaker_slicer_version}\)"
+        SLIC3R_TEST_SNAPMAKER_ARCHIVE=R"\(${SLIC3R_BUILD_RESOURCES_DIR}/plugins/snapmaker_${_snapmaker_package_version}_${_snapmaker_slicer_version}.zip\)")
+    add_test(NAME plugins_external_snapmaker_repository
+        COMMAND plugins_external_tests "[plugins][external][repository][snapmaker]" ${CATCH_EXTRA_ARGS})
+    set_tests_properties(plugins_external_snapmaker_repository PROPERTIES
+        LABELS "plugins;plugins-external" TIMEOUT 120 FAIL_REGULAR_EXPRESSION "No tests ran")
+    if (WIN32 AND TARGET Slic3r_app_console)
+        add_dependencies(plugins_external_tests Slic3r_app_console)
+        if (TARGET slic3rDllsCopy)
+            add_dependencies(plugins_external_tests slic3rDllsCopy)
+        endif()
+        target_compile_definitions(plugins_external_tests PRIVATE
+            SLIC3R_TEST_EXTERNAL_SNAPMAKER_CLI=1
+            SLIC3R_TEST_SNAPMAKER_DEFAULT_ACTIVATED_INI=R"\(${CMAKE_BINARY_DIR}/src/generated-resources/plugins/default_activated.ini\)"
+            SLIC3R_TEST_SNAPMAKER_CLI_EXECUTABLE=R"\($<TARGET_FILE:Slic3r_app_console>\)")
+        add_test(NAME plugins_external_snapmaker_cli
+            COMMAND plugins_external_tests "[plugins][external][snapmaker][cli]" ${CATCH_EXTRA_ARGS})
+        set_tests_properties(plugins_external_snapmaker_cli PROPERTIES
+            LABELS "plugins;plugins-external" TIMEOUT 120 FAIL_REGULAR_EXPRESSION "No tests ran")
+    endif()
+endif()
+
 set(_plugins_external_cli_available FALSE)
 if (WIN32 AND TARGET polyholes_plugin AND TARGET Slic3r_app_console
     AND TARGET python_plugin_loader AND TARGET python_polyholes_package)
@@ -439,7 +475,7 @@ else()
 endif()
 
 add_test(NAME plugins_external_metadata
-    COMMAND plugins_external_tests "[plugins][external][repository]" ${CATCH_EXTRA_ARGS})
+    COMMAND plugins_external_tests "[plugins][external][repository]~[snapmaker]" ${CATCH_EXTRA_ARGS})
 set_tests_properties(plugins_external_metadata PROPERTIES
     LABELS "plugins;plugins-external"
     TIMEOUT 120

@@ -57,6 +57,17 @@ published back only after the complete script succeeds.
 Export-wide globals are set once in the constructor, machine options remain
 read-write, and execution options are read-only values filled by the firmware.
 
+After successful processing, the prepared Config retains up to five reserved
+results until the next preparation. position_inferred_from_gcode means all
+three axes could be inferred without an assignment. Inference can keep the
+initial XYZ, even for empty text, so the flag does not imply motion.
+position_assigned records one flag per axis. e_position_assigned,
+e_retracted_assigned and e_restart_extra_assigned record one flag per configured
+tool. e_position_assigned exists only for absolute E. Writing the existing
+value sets a flag. A skipped branch sets none. Standard firmware treats a
+missing inference flag as false. It compares values for elements without flags
+and ignores excess flags.
+
 Representative direct calls (branches are not a timeline):
 
     GCodeScriptProcessor::Impl::prepare()
@@ -69,8 +80,11 @@ Representative direct calls (branches are not a timeline):
         |-- resolve_object_names()
         |-- m_parser.process()
         |-- validate_outputs()
-        |-- infer_position_from_gcode()
-        `-- publish_outputs()
+        |-- infer_position_from_gcode(): if position_assigned has no set bits, use
+        |   position_after_gcode() to infer XYZ. Set position_inferred_from_gcode
+        |   so GCodePreamble.cpp does not treat the result as an assignment.
+        |-- publish_outputs()
+        `-- store assignment flags in the prepared Config
 */
 
 namespace Slic3r {
@@ -314,9 +328,12 @@ private:
     // groups, and reject any other unknown index without changing the source names.
     void resolve_object_names();
     void validate_outputs(const DynamicConfig &outputs) const;
+    // process() calls this only when the script assigned no position axis.
+    // If the position values are unchanged, infer XYZ from the initial XYZ with position_after_gcode().
+    // When all three axes are known, store them in the outputs and set position_inferred_from_gcode in the public Config.
     void infer_position_from_gcode(const DynamicConfig &before,
                                    DynamicConfig &outputs,
-                                   const std::string &gcode) const;
+                                   const std::string &gcode);
     void publish_outputs(const DynamicConfig &outputs);
 
     PlaceholderParser m_parser;
@@ -492,6 +509,7 @@ config_handle *GCodeScriptProcessor::Impl::prepare(
     // A fresh Config prevents values supplied for one script kind from leaking
     // into the next call, while parser globals intentionally stay persistent.
     m_public_config.clear();
+    m_public_config.set_key_value("position_inferred_from_gcode", new ConfigOptionBool(false));
     m_specific_keys.clear();
     m_output.clear();
     m_error.clear();
@@ -573,16 +591,34 @@ std::string GCodeScriptProcessor::Impl::process(
         // settings, while [current_extruder] is a regular named option. Keep
         // both representations synchronized for every script invocation.
         m_parser.set("current_extruder", new ConfigOptionInt(current_extruder));
+        std::map<const ConfigOption *, std::vector<int>> assignments;
+        const char *tracked_outputs[] = {"position", "e_position", "e_retracted", "e_restart_extra"};
+        for (const char *key : tracked_outputs)
+            if (const ConfigOptionFloats *option = outputs.option<ConfigOptionFloats>(key))
+                assignments.emplace(option, std::vector<int>(option->get_values().size(), 0));
+        m_context.output_assignments = &assignments;
         std::string result = m_parser.process(script, current_extruder, &specific, &outputs, &m_context);
+        m_context.output_assignments = nullptr;
         validate_outputs(outputs);
-        infer_position_from_gcode(before, outputs, result);
+        m_public_config.option<ConfigOptionBool>("position_inferred_from_gcode")->value = false;
+        const std::vector<int> &position_mask = assignments.at(position);
+        if (std::none_of(position_mask.begin(), position_mask.end(), [](int assigned) { return assigned != 0; }))
+            infer_position_from_gcode(before, outputs, result);
         validate_outputs(outputs);
         publish_outputs(outputs);
+        for (const char *key : tracked_outputs) {
+            if (const ConfigOption *option = outputs.option(key)) {
+                auto mask = std::make_unique<ConfigOptionInts>();
+                mask->set(assignments.at(option));
+                m_public_config.set_key_value(std::string(key) + "_assigned", mask.release());
+            }
+        }
 
         m_processing = false;
         m_prepared = false;
         return result;
     } catch (...) {
+        m_context.output_assignments = nullptr;
         m_processing = false;
         m_prepared = false;
         throw;
@@ -673,7 +709,9 @@ void GCodeScriptProcessor::Impl::merge_producer_config(
     // The producer Config is borrowed only for this call. Clone every option
     // immediately so the firmware may reuse its scratch Config after prepare().
     for (const std::string &key : producer_config->keys()) {
-        if (is_machine_option_key(key))
+        if (is_machine_option_key(key) || key == "position_inferred_from_gcode" ||
+            key == "position_assigned" || key == "e_position_assigned" ||
+            key == "e_retracted_assigned" || key == "e_restart_extra_assigned")
             throw std::invalid_argument("A script producer cannot replace runtime machine option: " + key);
 
         const ConfigOption *producer_option = producer_config->option(key);
@@ -700,7 +738,7 @@ void GCodeScriptProcessor::Impl::validate_outputs(const DynamicConfig &outputs) 
 void GCodeScriptProcessor::Impl::infer_position_from_gcode(
     const DynamicConfig &before,
     DynamicConfig &outputs,
-    const std::string &gcode) const
+    const std::string &gcode)
 {
     const ConfigOptionFloats *old_position = before.option<ConfigOptionFloats>("position");
     ConfigOptionFloats *new_position = outputs.option<ConfigOptionFloats>("position");
@@ -709,14 +747,16 @@ void GCodeScriptProcessor::Impl::infer_position_from_gcode(
 
     const std::array<std::optional<double>, 3> inferred =
         position_after_gcode(old_position->get_values(), gcode);
-    if (inferred[0] && inferred[1] && inferred[2])
+    if (inferred[0] && inferred[1] && inferred[2]) {
         new_position->set({*inferred[0], *inferred[1], *inferred[2]});
+        m_public_config.option<ConfigOptionBool>("position_inferred_from_gcode")->value = true;
+    }
 }
 
 void GCodeScriptProcessor::Impl::publish_outputs(const DynamicConfig &outputs)
 {
-    // Copy all validated values only now. A parser or validation exception
-    // therefore leaves the public in/out Config byte-for-byte unchanged.
+    // Copy the validated machine values. A parser or validation failure leaves
+    // those values unchanged, but inference can already have set its flag.
     for (const char *key : k_machine_option_keys) {
         const ConfigOption *source = outputs.option(key);
         ConfigOption *destination = m_public_config.option(key);

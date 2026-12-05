@@ -7,6 +7,10 @@ add_executable(${_TEST_NAME}_tests
 	../../src/plugins_cpp/FlatAreaLayerHeight/FlatAreaLayerHeight.cpp
 	../../src/plugins_cpp/NozzleCleaning/NozzleCleaning.cpp
 	../../src/plugins_cpp/Polyholes/Polyholes.cpp
+	../../src/plugins_cpp/Snapmaker/SnapmakerGCodeExporter.cpp
+	../../src/plugins_cpp/Snapmaker/SnapmakerGCodeFirmware.cpp
+	../../src/plugins_cpp/Snapmaker/SnapmakerGCodeReader.cpp
+	../../src/plugins_cpp/Snapmaker/SnapmakerPlugin.cpp
 	../plugins/gcode_test_helpers.cpp
 	../plugins/perimeter_test_helpers.cpp
 	../plugins/plugin_test_helpers.cpp

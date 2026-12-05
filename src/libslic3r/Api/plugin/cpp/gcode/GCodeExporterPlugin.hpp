@@ -67,12 +67,14 @@ such as output_path and output_path_suggestion. QUERY may inspect service
 capabilities without opening a session, rendering or writing. It runs on the calling
 thread, often the GUI thread, so it must be fast and free of side effects.
 
-export_impl() reads the generated reference and publishes the output itself.
-It reads its destination from config's output_path (gcode_export_output_path())
-and reports what it wrote through GCodeExportResultReporter. A file exporter
-calls publish_gcode_file() (GCodeFilePublisher.hpp), which writes next to the
-destination and replaces it only when the write succeeds. input_definitions()
-lets the exporter ask the requester for values before exporting; the answers
+export_impl() reads the generated reference and reports the outcome through
+GCodeExportResultReporter. An exporter that writes no local file can report a
+label alone. A file exporter reads its destination from config's output_path
+(gcode_export_output_path()) and reports the path after publishing the complete
+file. Exporters built into the host can use publish_gcode_file()
+(GCodeFilePublisher.hpp) to write next to the destination and replace it only
+when the write succeeds. The external SDK does not link that helper.
+input_definitions() lets the exporter ask the requester for values before exporting; the answers
 are then in config. The reference path, Print, configuration, renderer and
 metadata are borrowed only for their call; implementations do not retain them.
 The metadata view checks its size prefix and exposes read-only entries.

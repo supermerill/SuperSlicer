@@ -1344,7 +1344,8 @@ void register_gcode_exporter_test_providers(orchestrator_handle *orchestrator_ha
 
 } // namespace Slic3r::Test::Plugins
 
-// Initialize the process-owned plugin runtime, inspect its active built-in exporters by ID without relying on order, then check selection and printer-layout wiring; Catch reports mismatches and the runtime remains initialized.
+// Check the active exporter IDs, default selection and printer layout without relying
+// on registration order.
 TEST_CASE("G-code exporter is the visible FFF profile service", "[plugins][gcode][exporter]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -1360,11 +1361,13 @@ TEST_CASE("G-code exporter is the visible FFF profile service", "[plugins][gcode
     CHECK(selector->default_value->serialize() == "gcode.exporter.simple");
 
     const std::vector<Plugin *> active = orchestrator.get_active_plugins_for_step(STEP_EXPORT);
-    REQUIRE(active.size() == 3);
+    REQUIRE(active.size() == 4);
     for (const Plugin *plugin : active) {
         CHECK(plugin->get_priority() == 0);
         if (plugin->get_id() == "gcode.exporter.bambu3mf")
             CHECK(plugin->get_exclusive_group_priority() == 110);
+        if (plugin->get_id() == "gcode.exporter.snapmaker")
+            CHECK(plugin->get_exclusive_group_priority() == 120);
     }
     CHECK(std::any_of(active.begin(), active.end(), [](const Plugin *plugin) {
         return plugin->get_id() == "gcode.exporter.bambu3mf";
@@ -1374,6 +1377,9 @@ TEST_CASE("G-code exporter is the visible FFF profile service", "[plugins][gcode
     }));
     CHECK(std::any_of(active.begin(), active.end(), [](const Plugin *plugin) {
         return plugin->get_id() == "gcode.exporter.bgcode";
+    }));
+    CHECK(std::any_of(active.begin(), active.end(), [](const Plugin *plugin) {
+        return plugin->get_id() == "gcode.exporter.snapmaker";
     }));
     Print print;
     const Orchestrator::GCodeExporterSelection selection = orchestrator.select_gcode_exporter(print, print.full_print_config());
@@ -6677,6 +6683,18 @@ void register_text_only_png_capability_provider(orchestrator_handle *host)
     if (!registry.register_plugin(provider.c_instance()))
         throw std::runtime_error("Cannot register the isolated text-only PNG provider.");
 }
+}
+
+namespace Slic3r::Test::Plugins {
+
+// Read the number of sessions opened by the process-owned text-only PNG test provider.
+unsigned text_only_png_open_count(orchestrator_handle *host);
+
+unsigned text_only_png_open_count(orchestrator_handle *host)
+{
+    return text_only_png_provider(host).opened;
+}
+
 }
 
 // Run an isolated registry with an active, text-only PNG service; QUERY must report ordinary incompatibility and EXPORT must refuse before creating a private archive or changing files. The parent waits without terminating its child.
