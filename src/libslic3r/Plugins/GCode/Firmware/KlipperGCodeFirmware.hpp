@@ -30,6 +30,8 @@ public:
     std::string reader_plugin_id() const override { return "gcode.reader.klipper"; }
 
 protected:
+    // Allow tool recovery after Reader invalidation without delaying group selection.
+    bool recovers_tool_selection_after_toolchange_script() const override { return true; }
     // Fan commands without a P parameter target the same part fan on every tool.
     bool shares_unindexed_part_fan() const override { return true; }
     std::string resolve_empty_script(gcode_script_type script_type,

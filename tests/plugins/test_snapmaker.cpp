@@ -52,6 +52,7 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/host/PluginCallContext.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_reader.h"
+#include "libslic3r/Api/plugin/cpp/gcode/GCodeLineParser.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeScriptProcessorViews.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeStateTracker.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
@@ -1240,7 +1241,7 @@ TEST_CASE("Snapmaker restores E mode and preserves coordinates supplied by scrip
     // Cover script changes to tool selection, position, extrusion mode, retraction and cooling.
     const int scenario = GENERATE(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
                                   16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
-                                  34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45);
+                                  34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46);
     CAPTURE(scenario);
     const bool toolchange = scenario <= 2 || (scenario >= 9 && scenario <= 12);
     const std::string marker = "; SNAPMAKER_COORDINATES\n";
@@ -1270,7 +1271,8 @@ TEST_CASE("Snapmaker restores E mode and preserves coordinates supplied by scrip
         "UNKNOWN_MACRO\nT0\n{position[0]=1}",
         "M106 S255\nM107 P0\n", "M106 P0\n",
         "UNKNOWN_MACRO\nG21\nG90\nG92 X10 Y20\n{position[2]=0.2}T0",
-        "M106 P1 S102\nM107\n", "M106 P1 S255\nM106 S102\n"
+        "M106 P1 S102\nM107\n", "M106 P1 S255\nM106 S102\n",
+        "T-1\nUNKNOWN_LAYER_MACRO\n"
     };
     Print print;
     configure_standard_firmware(print, 2);
@@ -1352,7 +1354,7 @@ TEST_CASE("Snapmaker restores E mode and preserves coordinates supplied by scrip
         add_path(layer.tool_groups.back(), x, x + 1., scenario == 32 || scenario == 33 ? 100.f : 40.f);
     add_path(layer.tool_groups.back(), x + 1., x + 2.);
 
-    if (scenario == 12 || scenario == 22 || scenario == 27) {
+    if (scenario == 12 || scenario == 22 || scenario == 27 || scenario == 46) {
         Orchestrator &host = Orchestrator::instance();
         host.consume_plugin_messages();
         CHECK_THROWS_WITH(export_with_firmware(print, "snapmaker"),
@@ -1360,7 +1362,7 @@ TEST_CASE("Snapmaker restores E mode and preserves coordinates supplied by scrip
                           "after plugin 'snapmaker' reported an error.");
         const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
         CHECK(std::any_of(messages.begin(), messages.end(), [scenario](const Orchestrator::PluginMessage &message) {
-            return message.message.find(scenario == 12 ? "An extrusion movement has no active tool." :
+            return message.message.find(scenario == 12 || scenario == 46 ? "An extrusion movement has no active tool." :
                 "Cannot reconcile a declared retraction or unretraction while G-code units are unknown; emit G21 or G20 first.") != std::string::npos;
         }));
         return;
@@ -1792,6 +1794,199 @@ TEST_CASE("Snapmaker slices a small STL across its declared setting domains",
         CHECK(print.full_print_config().optptr("snapmaker_slicer_identity")->serialize() ==
             (test.name == "snapmaker_slicer_identity" ? "superslicer" : "snapmaker_orca"));
     }
+}
+
+// Check that the generator uses T1 and preserves machine modes after the unknown U1 macro.
+TEST_CASE("Snapmaker resumes extrusion after the U1 pre-extrude macro", "[plugins][gcode][snapmaker][firmware][script]")
+{
+    ensure_plugin_test_runtime_initialized();
+    Print print;
+    configure_standard_firmware(print, 2);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.start_gcode_manual.value = true;
+    config.use_relative_e_distances.value = false;
+    config.single_extruder_multi_material.value = false;
+    config.extruder_offset.set(std::vector<Vec2d>{Vec2d(0., 0.), Vec2d(5., 0.)});
+    PrintingPlan &plan = print.mutable_printing_plan();
+    plan.groups.emplace_back();
+    plan.groups.back().layers.emplace_back();
+    PrintingLayerGroup &layer = plan.groups.back().layers.back();
+    layer.print_z = scale_i(0.2);
+    const std::string script = "T1\nSM_PRINT_PREEXTRUDE_FILAMENT INDEX=1\n; U1_TOOLCHANGE_END\n";
+    const slic3r_api::GCodeStateTracker read_state = read_fans("gcode.reader.snapmaker", script, 0);
+    CHECK(read_state.active_tool() == 1u);
+    for (int tool = 0; tool < 2; ++tool) {
+        layer.tool_groups.emplace_back();
+        PrintingToolGroup &group = layer.tool_groups.back();
+        group.extruder_id = tool;
+        if (tool == 1)
+            group.events.append_before(ExtrusionNop(ExtrusionPropertyCustomGcodeText(
+                ExtrusionPropertyCustomGcodeText::Code::SCRIPT, script, GCODE_SCRIPT_TYPE_TOOLCHANGE_GCODE)));
+        append_path_extrusion(group, make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(10. * tool, 0.), Point::new_scale(10. * tool + 1., 0.)}),
+            20.f, 500.f));
+    }
+    const std::string output = export_with_firmware(print, "snapmaker");
+    INFO(output);
+    const size_t script_at = output.find("\n" + script);
+    REQUIRE(script_at != std::string::npos);
+    CHECK(count_command_lines(output, "T1") == 1);
+    const std::string tail = output.substr(script_at + 1 + script.size());
+    const size_t move = tail.find("G1 X6 E.03326");
+    REQUIRE(move != std::string::npos);
+    CHECK(tail.find("G21\n") == std::string::npos);
+    CHECK(tail.find("M82\n") == std::string::npos);
+    const size_t e_origin = tail.find("G92 E0\n");
+    REQUIRE(e_origin != std::string::npos);
+    CHECK(e_origin < move);
+    CHECK(tail.find("G90\n") == std::string::npos);
+}
+
+// Check recovery after heater invalidation and tool retention when the Reader ignores a name.
+// Deselection or invalidation by a named activation prevents recovery from an earlier choice.
+// Without a Reader, even a valid ACTIVATE_EXTRUDER name cannot be resolved.
+TEST_CASE("Toolchange scripts distinguish deselection from heater invalidation",
+          "[plugins][gcode][snapmaker][firmware][script]")
+{
+    ensure_plugin_test_runtime_initialized();
+    const std::string firmware = GENERATE("klipper", "snapmaker", "snapmaker without reader", "reprapfirmware");
+    const int scenario = GENERATE(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17);
+    const bool local = firmware == "snapmaker without reader";
+    if ((firmware == "reprapfirmware") != (scenario == 15) ||
+        (local && (scenario == 3 || scenario == 4 || scenario == 7 || scenario == 14)) ||
+        (!local && ((scenario >= 9 && scenario <= 13) || scenario >= 16)))
+        return;
+    CAPTURE(firmware, scenario);
+    const std::string scripts[] = {
+        "T1\nT-1\n",
+        "T1\nT-1\nSET_HEATER_TEMPERATURE HEATER=unknown_hotend TARGET=210\n",
+        "T1\nT-1\nT1\n",
+        "T1\nT0\nSET_HEATER_TEMPERATURE HEATER=unknown_hotend TARGET=210\n",
+        "SET_HEATER_TEMPERATURE HEATER=unknown_hotend TARGET=210\n",
+        "T1\nT-1\n\nACTIVATE_EXTRUDER EXTRUDER=extruder1\n",
+        "T1\nACTIVATE_EXTRUDER EXTRUDER=unknown_head\n",
+        "T1\nACTIVATE_EXTRUDER EXTRUDER=extruder1\nSET_HEATER_TEMPERATURE HEATER=unknown_hotend TARGET=210\n",
+        "T1\nT-1\nACTIVATE_EXTRUDER EXTRUDER=unknown_head\n",
+        "T1\nM83\nT-1\nG1 E-1 ; retraction\nT1\n",
+        "T1\nT-1\nM106 S102\nT1\n",
+        "T-1\nT0\n",
+        "M83\nT-1\n",
+        "T0\rT1\n",
+        "T0\rT1\nSET_HEATER_TEMPERATURE HEATER=unknown_hotend TARGET=210\n",
+        "T1\nACTIVATE_EXTRUDER EXTRUDER=extruder1\n",
+        "T0\nM83\nACTIVATE_EXTRUDER EXTRUDER=extruder1\nM104 S210\nG1 E-1 ; retraction\nT0\n",
+        "T0\nM83\nACTIVATE_EXTRUDER EXTRUDER=extruder1\n"
+    };
+    Print print;
+    configure_standard_firmware(print, 2);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.start_gcode_manual.value = true;
+    config.single_extruder_multi_material.value = false;
+    config.extruder_offset.set(std::vector<Vec2d>{Vec2d(0., 0.), Vec2d(5., 0.)});
+    PrintingPlan &plan = print.mutable_printing_plan();
+    plan.groups.emplace_back();
+    plan.groups.back().layers.emplace_back();
+    PrintingLayerGroup &layer = plan.groups.back().layers.back();
+    layer.print_z = scale_i(0.2);
+    const std::string marker = "; TOOL_SCRIPT_END\n";
+    for (int tool = 0; tool < 2; ++tool) {
+        layer.tool_groups.emplace_back();
+        PrintingToolGroup &group = layer.tool_groups.back();
+        group.extruder_id = tool;
+        if (tool == 1)
+            group.events.append_before(ExtrusionNop(ExtrusionPropertyCustomGcodeText(
+                ExtrusionPropertyCustomGcodeText::Code::SCRIPT, scripts[scenario] + marker,
+                GCODE_SCRIPT_TYPE_TOOLCHANGE_GCODE)));
+        if (tool == 1 && (scenario == 12 || scenario == 17)) {
+            ExtrusionNop filament;
+            filament.add_property(ExtrusionPropertyCustomGcodeText(
+                ExtrusionPropertyCustomGcodeText::Code::SCRIPT,
+                scenario == 12 ? "G1 E-1 ; retraction\nT1\n; FILAMENT_SCRIPT_END\n" :
+                    "M104 S210\nG1 E-1 ; retraction\nT0\n; FILAMENT_SCRIPT_END\n",
+                GCODE_SCRIPT_TYPE_START_FILAMENT_GCODE)).processing_extruder_id = scenario == 12 ? 1 : 0;
+            group.events.append_before(std::move(filament));
+        }
+        if (tool == 1 && (scenario == 9 || scenario == 12 || scenario >= 16))
+            append_path_extrusion(group, make_axis_event(false, 0.));
+        append_path_extrusion(group, make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(10. * tool, 0.), Point::new_scale(10. * tool + 1., 0.)}),
+            20.f, 500.f, -1.f, (scenario == 10 && tool == 1) || scenario == 11 ? 40.f : -1.f,
+            scenario >= 16 ? (tool == 0 ? 200.f : 210.f) : -1.f));
+    }
+    const char *no_tool = "An extrusion movement has no active tool.";
+    if (scenario < 2 || scenario == 6 || scenario == 8 || (local && scenario == 5)) {
+        if (local) {
+            CHECK_THROWS_WITH(write_snapmaker_without_reader(print, plan), Catch::Matchers::Contains(no_tool));
+        } else {
+            Orchestrator &host = Orchestrator::instance();
+            host.consume_plugin_messages();
+            CHECK_THROWS_WITH(export_with_firmware(print, firmware),
+                              "STEP_GCODE stopped during run of plugin 'gcode.printing_plan_file_writer' "
+                              "after plugin '" + firmware + "' reported an error.");
+            const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+            CHECK(std::any_of(messages.begin(), messages.end(), [no_tool](const Orchestrator::PluginMessage &message) {
+                return message.message.find(no_tool) != std::string::npos;
+            }));
+        }
+        return;
+    }
+    const std::string output = local ? write_snapmaker_without_reader(print, plan) : export_with_firmware(print, firmware);
+    INFO(output);
+    const size_t script = output.find("\n" + scripts[scenario] + marker);
+    REQUIRE(script != std::string::npos);
+    if (scenario == 11)
+        REQUIRE(output.find("M106 S102\n") < script);
+    const std::string end_marker = scenario == 12 || scenario == 17 ? "; FILAMENT_SCRIPT_END\n" : marker;
+    const size_t end = output.find(end_marker, script);
+    REQUIRE(end != std::string::npos);
+    const std::string tail = output.substr(end + end_marker.size());
+    const size_t move = tail.find(scenario == 3 || scenario == 11 || scenario == 14 || scenario >= 16 ? "G1 X11 " : "G1 X6 ");
+    REQUIRE(move != std::string::npos);
+    CHECK(tail.find(" E", move) < tail.find('\n', move));
+    CHECK(count_command_lines(tail, "T1") == 0);
+    if (scenario == 14)
+        CHECK(tail.find("G21\n") < move);
+    if (scenario == 9 || scenario == 12 || scenario >= 16) {
+        CHECK(tail.find("G1 E") == std::string::npos);
+        CHECK(tail.find(" E.03326", move) < tail.find('\n', move));
+    }
+    if (scenario >= 16)
+        CHECK(tail.find("M104 S210") < move);
+    if (scenario == 10 || scenario == 11)
+        CHECK(tail.find("M106 S102\n") < move);
+}
+
+// Verify that automatic startup selection follows a RepRap deselection and precedes priming.
+TEST_CASE("RepRap primes on the automatically selected tool after startup deselection",
+          "[plugins][gcode][firmware][script]")
+{
+    ensure_plugin_test_runtime_initialized();
+    Print print;
+    configure_standard_firmware(print, 1);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.start_gcode_manual.value = false;
+    PrintingPlan &plan = print.mutable_printing_plan();
+    plan.events.append_before(ExtrusionNop(ExtrusionPropertyCustomGcodeText(
+        ExtrusionPropertyCustomGcodeText::Code::SCRIPT, "T-1\n", GCODE_SCRIPT_TYPE_START_GCODE)));
+    plan.events.append_before(*make_firmware_path(
+        ArcPolyline(Points{Point::new_scale(0., 0.), Point::new_scale(1., 0.)}), 20.f, 500.f));
+    plan.groups.emplace_back();
+    plan.groups.back().layers.emplace_back();
+    PrintingLayerGroup &layer = plan.groups.back().layers.back();
+    layer.print_z = scale_i(0.2);
+    PrintingToolGroup &group = layer.tool_groups.emplace_back();
+    group.extruder_id = 0;
+    append_path_extrusion(group, make_firmware_path(
+        ArcPolyline(Points{Point::new_scale(1., 0.), Point::new_scale(2., 0.)}), 20.f, 500.f));
+    const std::string output = export_with_firmware(print, "reprapfirmware");
+    INFO(output);
+    const size_t deselection = output.find("T-1\n");
+    REQUIRE(deselection != std::string::npos);
+    const size_t selection = output.find("\nT0\n", deselection);
+    REQUIRE(selection != std::string::npos);
+    const size_t prime = output.find("G1 X1 ", selection);
+    REQUIRE(prime != std::string::npos);
+    CHECK(output.find(" E", prime) < output.find('\n', prime));
 }
 
 TEST_CASE("Snapmaker keeps shared SEMM state across scripts",
@@ -2680,7 +2875,7 @@ TEST_CASE("Snapmaker checks cancellation within large thumbnails", "[plugins][sn
     CHECK(std::distance(fs::directory_iterator(parent), fs::directory_iterator()) == 2);
 }
 
-// Slice with four tools across the exporter's settings and reload the merged colors.
+// Slice with four tools across the exporter's settings and check commands and merged colors.
 TEST_CASE("Snapmaker slices and exports four colored tools", "[plugins][snapmaker][exporter][plugin-e2e]")
 {
     namespace E2E = Slic3r::Test::PluginE2E;
@@ -2709,6 +2904,8 @@ TEST_CASE("Snapmaker slices and exports four colored tools", "[plugins][snapmake
         {{"filament_density"}, {{"density", {{"filament_density", "1.2,1.24,1.28,1.32"}}}}},
         {{"filament_diameter"}, {{"diameter", {{"filament_diameter", "1.72,1.74,1.76,1.78"}}}}},
         {{"notes"}, {{"notes", {{"notes", "Four-tool STL"}}}}},
+        {{"toolchange_gcode"}, {{"toolchange-script", {{"toolchange_gcode",
+            "T{next_extruder}\\nSM_PRINT_PREEXTRUDE_FILAMENT INDEX={next_extruder}\\n"}}}}},
         {{"thumbnail_background", "thumbnail_background_color", "thumbnail_color_mode", "thumbnails",
           "thumbnails_color", "thumbnails_with_bed", "thumbnails_with_support"},
          {{"thumbnail-appearance", {{"thumbnail_background", "solid"}, {"thumbnail_background_color", "#101010"},
@@ -2750,6 +2947,58 @@ TEST_CASE("Snapmaker slices and exports four colored tools", "[plugins][snapmake
         CHECK(commands.find("\nM106 P2 S") != std::string::npos);
         CHECK(commands.find("\nM104 ") != std::string::npos);
         CHECK(commands.find("\nM109 ") != std::string::npos);
+        if (test.name == "toolchange-script") {
+            // Check that each expanded macro immediately follows its matching tool command.
+            const std::string macro = "\nSM_PRINT_PREEXTRUDE_FILAMENT INDEX=";
+            size_t macro_at = commands.find(macro);
+            REQUIRE(macro_at != std::string::npos);
+            while (macro_at != std::string::npos) {
+                const size_t index = macro_at + macro.size();
+                REQUIRE(index + 1 < commands.size());
+                REQUIRE(commands[index] >= '0');
+                REQUIRE(commands[index] <= '3');
+                REQUIRE(commands[index + 1] == '\n');
+                const std::string select = "\nT" + commands.substr(index, 1);
+                REQUIRE(macro_at >= select.size());
+                CHECK(commands.compare(macro_at - select.size(), select.size(), select) == 0);
+                macro_at = commands.find(macro, index);
+            }
+            // Track E from the start so each macro is judged in the mode in effect after it.
+            bool relative_e = config.opt_bool("use_relative_e_distances");
+            std::optional<float> e_position;
+            bool needs_deposit = false;
+            using slic3r_api::GCodeGeneration::GCodeLineParser;
+            GCodeLineParser parser;
+            parser.parse_buffer(commands, [&](GCodeLineParser &, const GCodeLineParser::GCodeLine &line) {
+                const std::string_view command = line.command();
+                if (command == "SM_PRINT_PREEXTRUDE_FILAMENT") {
+                    CHECK_FALSE(needs_deposit);
+                    needs_deposit = true;
+                    e_position.reset();
+                } else if ((command.size() > 1 && command.front() == 'T' &&
+                            command[1] >= '0' && command[1] <= '9') || command == "T-1" ||
+                           command == "ACTIVATE_EXTRUDER") {
+                    CHECK_FALSE(needs_deposit);
+                    needs_deposit = false;
+                } else if (command == "M82" || command == "M83") {
+                    relative_e = command == "M83";
+                } else if (command == "G92") {
+                    if (const std::optional<float> e = line.parameter_value('E'))
+                        e_position = *e;
+                } else if (command == "G0" || command == "G1") {
+                    if (const std::optional<float> e = line.parameter_value('E')) {
+                        const bool advances = relative_e ? *e > 0 : e_position && *e > *e_position;
+                        if (command == "G1" && advances && (line.has_parameter('X') || line.has_parameter('Y')))
+                            needs_deposit = false;
+                        if (!relative_e)
+                            e_position = *e;
+                        else if (e_position)
+                            *e_position += *e;
+                    }
+                }
+            });
+            CHECK_FALSE(needs_deposit);
+        }
         const std::string tail = output.substr(exec_end);
         const std::string merged = "#C00000;#00A000;#0000C0;#A0A000";
         CHECK(tail.find("\n; Slic3r_config = begin\n") != std::string::npos);

@@ -45,10 +45,16 @@ public:
         std::vector<std::optional<double>> retracted;
         // Explicit extra distance to extrude on restart, by tool.
         std::vector<std::optional<double>> restart_extra;
-        // The interpreter accepted a selection; the final tool can still be unknown.
-        bool tool_selected = false;
-        // Call the startup hook after replay and assignments, even for manual startup.
+        // Ask the caller to run the startup hook after replay and assignments.
+        // This includes manual startup, for which the base hook adds no commands.
         bool defer_startup_suffix = false;
+        // The last explicit tool choice, whether or not the Reader can resolve it.
+        enum class ToolChoice { None, Select, Deselect, NamedSelect };
+        ToolChoice tool_choice = ToolChoice::None;
+        // The numeric tool index for Select.
+        extruder_index_t selected_tool = 0;
+        // Zero-based source line for comparison with Reader replay; zero without replay.
+        uint32_t tool_choice_line = 0;
     };
     explicit GCodePreamble(DefaultGCodeFirmwareSession &session) : m_session(session) {}
     // Compose the borrowed plan's startup modes and start events, rejecting unresolved tools and clearing borrowed state afterward.
@@ -62,7 +68,9 @@ public:
     // Expand a script and report assignments through optional overrides. For the preamble's
     // start script, append the startup hook's output, or defer the hook when both a Reader
     // and overrides are present.
-    // When a Reader replays the script, return XYZ assignments and leave E moves and resets to it.
+    // With replay, report XYZ assignments in overrides and leave E moves and resets to the Reader.
+    // For toolchanges, overrides also report the last explicit tool choice.
+    // Borrow producer values for the call; expansion and state errors propagate.
     std::string process_script(gcode_script_type type, const std::string &script,
         const Config *producer_config, extruder_index_t processing_tool, ScriptOverrides *overrides = nullptr);
 private:

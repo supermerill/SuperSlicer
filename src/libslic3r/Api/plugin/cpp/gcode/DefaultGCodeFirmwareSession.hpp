@@ -101,7 +101,11 @@ public:
     // Clear the extrusion-height marker so the first printable extrusion writes
     // ;HEIGHT: again; script height uses the first source extrusion or the Z gap.
     std::string begin_layer(const ConstPrintingLayerGroup &layer) override;
-    // Set script height from the first source extrusion and remember the group tool if its script runs before selection.
+    // Update script height only if an extrusion supplies a source height.
+    // Remember the group tool only for a toolchange script with deferral or recovery enabled.
+    // Select now unless deferred or handled by an ordered event. A toolchange script supplies
+    // its own selection command; returned text can still include the end of an object block.
+    // An uninitialized session, invalid tool or encoder failure throws. Do not retain the group.
     std::string begin_tool_group(const ConstPrintingToolGroup &tool_group) override;
     // Set script height and select any still-pending group tool before visiting the extrusion tree.
     std::string write_extrusion(const ConstPrintingExtrusion &extrusion) override;
@@ -213,13 +217,15 @@ protected:
     // Include fan speeds for unselected tools in the initial state passed to the Reader.
     virtual bool reader_initial_state_includes_inactive_tool_fans() const { return true; }
     // Return true to run a tool change script before the session selects the group tool.
-    // Follow any valid tool selection observed in the script, even if it differs from the group tool.
-    // If none is observed, select the group tool logically without writing T. The script must
-    // have selected that tool physically.
+    // Recovery alone does not delay selection.
+    // If the script makes no explicit choice, the session can select the group tool
+    // logically without writing T. The script must have selected that tool physically.
     // With one shared extruder and no Reader, selecting the group tool copies the outgoing tool's
     // state, as any tool selection does: raw commands the script addressed to the incoming tool
     // beforehand are not kept, only assigned E fields are.
     virtual bool defers_tool_selection_for_toolchange_script() const { return false; }
+    // Allow recovery after Reader invalidation without delaying group selection.
+    virtual bool recovers_tool_selection_after_toolchange_script() const { return false; }
     // In the local interpreter, use the tool supplied for placeholder expansion if no tool is selected.
     virtual bool script_fan_uses_processing_tool_fallback() const { return true; }
     // Forget a tool's fan speed on selection unless a later script command sets it.
@@ -363,7 +369,10 @@ private:
     class ExtrusionWriterVisitor;
     class GCodeStateInterpreter;
 
-    // Select a tool, transfer SEMM state, settle usage, and reset E on emitted absolute changes.
+    // Select a tool, transfer shared extrusion state and settle usage.
+    // Return any object-block ending, even without emitting a selection command.
+    // Reset absolute E on emitted changes and clear per-activation fan encoding after deselection.
+    // The current tool needs no change; an invalid tool or encoder failure throws.
     std::string select_extruder(extruder_index_t tool_id, bool emit_command = true);
     // Find the first geometric leaf of a borrowed group. The first non-empty group
     // establishes the sequence; later groups without explicit Travel geometry rise
@@ -419,9 +428,11 @@ private:
     // Emit an entry command, rejecting DEPOSIT because it requires a one-point leaf.
     std::string write_special_command(const EPropertySpecialCommand &command,
                                       const RequestedState &state);
-    // Emit a script, reconcile machine state and establish its post-toolchange E origin.
-    // The entity only borrows the script
-    // data; this session never takes ownership of it.
+    // Emit borrowed script text, reconcile machine state and recover the tool before resetting E.
+    // A later numeric selection can end deselection through local interpretation.
+    // Only the Reader can resolve a named activation. If it ignores the name, keep its tool state.
+    // E resets preserve retraction and restart extras.
+    // Script metadata, processing and Reader errors propagate; no script data is retained.
     std::string write_custom_gcode(const ExtrusionEntity &entity,
                                    const EPropertyCustomGcode &custom_gcode);
     // Look up session-owned object metadata, rejecting unknown catalog IDs.
@@ -431,12 +442,13 @@ private:
     // with "; retraction" or "; unretraction" changes the amount still retracted.
     // Missing values clear caches; tool changes settle filament usage. Without a Reader,
     // this function does not replay the text. A Reader error or cancellation aborts export.
-    // Set script_selected_tool when the script selects a valid tool.
-    // T-1 deselects the tool; it does not count as a selection.
+    // With both outputs supplied, record the last valid tool update and its zero-based line.
+    // Invalidation does not erase the recorded update.
     // If assigned_axes is supplied, merge its explicit XYZ assignments with the replayed position.
     void synchronize_after_custom_gcode(const std::string &text,
         const std::vector<raw_gcode_reader_event_item> *initial_items = nullptr,
-        bool *script_selected_tool = nullptr,
+        std::optional<extruder_index_t> *last_script_tool = nullptr,
+        uint32_t *last_script_tool_line = nullptr,
         const std::array<std::optional<double>, 3> *assigned_axes = nullptr);
     // Return any mode and origin commands needed before calculating the next E move.
     std::string prepare_extrusion_axis_for_move();
@@ -465,7 +477,12 @@ private:
     // Last known speed of the part fan addressed by commands without P.
     std::optional<double> m_shared_part_fan;
     std::optional<extruder_index_t> m_current_extruder_idx;
-    // The tool to select for a group when its script has no explicit tool selection.
+    // Set when a toolchange script contains T-1 or ACTIVATE_EXTRUDER without Reader replay.
+    // While set, commands without an explicit tool selector do not fall back to the script's tool.
+    // Cleared by tool selection, a valid tool in the Reader's final state, or setup().
+    bool m_tool_deselected = false;
+    // Fall back to the group tool if its script made no explicit choice.
+    // Recovery honors the last explicit tool update and emits no selection command.
     std::optional<extruder_index_t> m_pending_custom_toolchange_tool;
     // Last logical tool holding the shared extrusion and retraction state.
     std::optional<extruder_index_t> m_semm_retraction_owner;

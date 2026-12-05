@@ -75,6 +75,8 @@ comments separate callback output from geometry to check deferred fan placement.
 Script tests drive either the local interpreter or the firmware's event path,
 which also reads the emitted text back. A Reader that returns only a final
 snapshot checks that the session does not use a contradicted E coordinate.
+A test Reader reports a tool selection after deselection, then loses that selection.
+The test checks that recovery keeps the selected tool and writes the end of the object block.
 Startup tests compare script output, the automatic suffix and commands
 generated for later moves, in the order the printer receives them. A manual
 startup test checks that firmware can still supply its own ending.
@@ -92,6 +94,8 @@ Representative direct calls (branches are not a timeline):
         |-- session.begin_print(): check startup output after scripts, including a manual hook
         |-- write_layer_script()
         |   `-- session.write_event(): expand and replay the script
+        |-- session.write_extrusion(): replay a toolchange inside an open object
+        |   `-- RecoveryReader::read_impl(): report the selection and its loss
         `-- run_fan_script(): use process_script() alone or write the event,
             then check what the session knows about the fans
 */
@@ -790,6 +794,111 @@ TEST_CASE("Built-in firmware resets absolute E immediately after every emitted t
         CHECK(encoded_e[idx] == Approx(requested_e[idx]));
 }
 
+// Check that extrusion uses the last explicit tool after Reader invalidation, or the planned tool.
+TEST_CASE("Toolchange scripts retain their last explicit tool", "[plugins][gcode][firmware][script]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    class DeferredToolProbe : public DefaultGCodeFirmwareSession {
+    public:
+        using DefaultGCodeFirmwareSession::DefaultGCodeFirmwareSession;
+        using DefaultGCodeFirmwareSession::current_extruder_id;
+    private:
+        // Use the Reader that recognizes the named heater command exercised here.
+        std::string reader_plugin_id() const override { return "gcode.reader.klipper"; }
+        // Wait for the toolchange script before selecting the tool planned for the group.
+        bool defers_tool_selection_for_toolchange_script() const override { return true; }
+    };
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const std::string firmware = GENERATE("deferred", "klipper");
+    const int scenario = GENERATE(0, 1, 2, 3, 4);
+    CAPTURE(firmware, scenario);
+    const bool invalidated = scenario != 0;
+    const bool use_tool_one = scenario == 1 || scenario == 4;
+    const bool return_to_active = scenario == 3;
+    Print print;
+    configure_standard_firmware(print, 2);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.start_gcode_manual.value = true;
+    config.use_relative_e_distances.value = false;
+    config.single_extruder_multi_material.value = false;
+    config.extruder_offset.set(std::vector<Vec2d>{Vec2d(0., 0.), Vec2d(5., 0.)});
+    PrintingPlan &plan = print.mutable_printing_plan();
+    plan.groups.emplace_back();
+    plan.groups.back().layers.emplace_back();
+    PrintingLayerGroup &layer = plan.groups.back().layers.back();
+    layer.print_z = scale_i(0.2);
+    const std::string invalidating_command = "SET_HEATER_TEMPERATURE HEATER=unknown_hotend TARGET=210\n";
+    const std::string script = std::string(scenario == 4 ? "" : use_tool_one ? "T1\n" : "T1\nT0\n") +
+        (invalidated ? invalidating_command : "UNKNOWN_PURGE_MACRO\n");
+    const std::string marker = "; TOOLCHANGE_END\n";
+    const std::string return_script = "T0\n" + invalidating_command + "; RETURN_TOOLCHANGE_END\n";
+    const uint32_t group_count = return_to_active ? 3 : 2;
+    for (uint32_t i = 0; i < group_count; ++i) {
+        layer.tool_groups.emplace_back();
+        PrintingToolGroup &group = layer.tool_groups.back();
+        group.extruder_id = i % 2;
+        if (i != 0)
+            group.events.append_before(ExtrusionNop(ExtrusionPropertyCustomGcodeText(
+                ExtrusionPropertyCustomGcodeText::Code::SCRIPT, i == 1 ? script + marker : return_script,
+                GCODE_SCRIPT_TYPE_TOOLCHANGE_GCODE)));
+        append_path_extrusion(group, make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(10. * i, 0.), Point::new_scale(10. * i + 1., 0.)}),
+            20.f, 500.f));
+    }
+    std::string output;
+    if (firmware == "klipper") {
+        output = export_with_firmware(print, firmware);
+    } else {
+        Orchestrator &host = Orchestrator::instance();
+        GCodeScriptProcessor scripts(print, host);
+        DeferredToolProbe session(GCodeScriptProcessorView(scripts.c_processor()), nullptr);
+        const auto *print_ptr = reinterpret_cast<const print_handle *>(&print);
+        session.set_gcode_reader_context(host.handle(), print_ptr);
+        const slic3r_api::ConstPrintingPlan view(reinterpret_cast<const printing_plan_handle *>(&plan));
+        output = session.begin_print(slic3r_api::Print(print_ptr), view);
+        output += session.begin_group(view.group(0));
+        const slic3r_api::ConstPrintingLayerGroup layer_view = view.group(0).layer_group(0);
+        output += session.begin_layer(layer_view);
+        for (uint32_t i = 0; i < group_count; ++i) {
+            const slic3r_api::ConstPrintingToolGroup group = layer_view.tool_group(i);
+            output += session.begin_tool_group(group);
+            if (group.events().has_before()) {
+                output += session.write_event(group.events().before());
+                CHECK(session.current_extruder_id() == (i == 1 && use_tool_one ? 1 : 0));
+            }
+            output += session.write_extrusion(group.extrusion(0));
+            output += session.end_tool_group();
+        }
+    }
+    INFO(output);
+    const size_t script_at = output.find("\n" + script + marker);
+    REQUIRE(script_at != std::string::npos);
+    CHECK(count_command_lines(output, "T1") == (scenario == 4 ? 0 : 1));
+    CHECK(output.find("ACTIVATE_EXTRUDER EXTRUDER=extruder1\n") == std::string::npos);
+    const std::string tail = output.substr(script_at + 1 + script.size() + marker.size());
+    const size_t move = tail.find(use_tool_one ? "G1 X6 " : "G1 X11 ");
+    REQUIRE(move != std::string::npos);
+    const size_t e = tail.find(" E", move);
+    REQUIRE(e < tail.find('\n', move));
+    if (invalidated) {
+        CHECK(tail.find("G21\n") < move);
+        CHECK(tail.find("G90\n") < move);
+        CHECK(tail.find("M82\n") < move);
+    } else {
+        CHECK(tail.find("G21\n") == std::string::npos);
+        CHECK(tail.find("G90\n") == std::string::npos);
+        CHECK(tail.find("M82\n") == std::string::npos);
+    }
+    if (return_to_active) {
+        const size_t resumed = tail.find(return_script);
+        REQUIRE(resumed != std::string::npos);
+        const size_t return_move = tail.find("G1 X21 ", resumed + return_script.size());
+        REQUIRE(return_move != std::string::npos);
+        CHECK(tail.find(" E", return_move) < tail.find('\n', return_move));
+        CHECK(count_command_lines(tail, "T0") == 1);
+    }
+}
+
 // Each built-in provider explicitly declares the typed setting used by its shared-extruder model.
 TEST_CASE("Built-in firmware providers declare their SEMM dependency",
           "[plugins][gcode][firmware][semm]")
@@ -1218,6 +1327,99 @@ PrintingPlan build_label_catalog(Print &print, const std::vector<bool> &real_ins
         plan.object_instances.push_back(std::move(instance));
     }
     return plan;
+}
+
+// Recover the tool reported after deselection and keep the object ending in the output.
+TEST_CASE("Tool recovery after deselection closes the open object block",
+          "[plugins][gcode][firmware][custom-gcode][toolchange]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    static constexpr const char *script = "T-1\n\nREADER_SELECT_TOOL\nREADER_FORGET_TOOL\n";
+    static constexpr const char *reader_id = "gcode.reader.test.tool_recovery";
+    class RecoveryReader final : public slic3r_api::GCodeReaderPluginBase {
+    public:
+        // Borrow the plugin host for registration and replay.
+        explicit RecoveryReader(orchestrator_handle *host) : GCodeReaderPluginBase(host) {}
+    private:
+        // Identify the Reader that recognizes the test script and emits fixed events.
+        const char *id_impl() const noexcept override { return reader_id; }
+        // Describe the Reader in the plugin registry.
+        const char *name_impl() const noexcept override { return "Tool recovery test Reader"; }
+        // This Reader has no dependencies.
+        const char *const *dependencies_impl() const noexcept override
+        {
+            static const char *const none[] = {nullptr};
+            return none;
+        }
+        // Rank below built-in Readers; the test chooses this Reader by ID.
+        int32_t priority_impl() const noexcept override { return 1000; }
+        // Emit deselection, later tool choice and loss of the active tool in order.
+        void read_impl(slic3r_api::PluginCall call, const run_ctx_gcode_reader &input,
+                       slic3r_api::GCodeStateTracker &state) const override
+        {
+            std::string_view text;
+            if (!next_chunk(call, input, text) || text != script || next_chunk(call, input, text))
+                throw std::logic_error("Expected the tool recovery script.");
+            const raw_gcode_reader_event_item items[][2] = {
+                {{RAW_GCODE_READER_ITEM_ACTIVE_TOOL, 0, 0.}, {RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 0.}},
+                {{RAW_GCODE_READER_ITEM_ACTIVE_TOOL, 0, 1.}, {RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 2.}},
+                {{RAW_GCODE_READER_ITEM_ACTIVE_TOOL, 0, 0.}, {RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 3.}},
+            };
+            publish(call, input, state, {RAW_GCODE_READER_EVENT_INVALIDATE, items[0], 2});
+            publish(call, input, state, {RAW_GCODE_READER_EVENT_STATE_UPDATE, items[1], 2});
+            publish(call, input, state, {RAW_GCODE_READER_EVENT_INVALIDATE, items[2], 2});
+            state.set_line_number(4);
+        }
+    };
+    class LabelledFirmware final : public DefaultGCodeFirmwareSession {
+    public:
+        using DefaultGCodeFirmwareSession::DefaultGCodeFirmwareSession;
+        using DefaultGCodeFirmwareSession::current_extruder_id;
+    private:
+        // Replay the test script with the Reader that emits its fixed events.
+        std::string reader_plugin_id() const override { return reader_id; }
+        // Close the active object before recording a tool selection.
+        bool closes_object_block_before_tool_change() const override { return true; }
+        // Mark the start of the cancellable object.
+        std::string encode_object_start(const ObjectLabel &) const override { return "; OPEN\n"; }
+        // Mark the end so the test can check where it was emitted.
+        std::string encode_object_end(const ObjectLabel &) const override { return "; CLOSE\n"; }
+    };
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static RecoveryReader reader(host.handle());
+    if (host.get_plugin(reader_id) == nullptr)
+        REQUIRE(host.register_plugin(reader.c_instance()));
+    REQUIRE(host.set_plugin_active(reader_id, true));
+
+    Model model;
+    Print print;
+    Test::init_print({Test::TestMesh::cube_20x20x20}, print, model);
+    configure_standard_firmware(print, 2);
+    const_cast<PrintConfig &>(print.config()).gcode_label_objects.value = LabelObjectsStyle::Firmware;
+    PrintingPlan plan = build_label_catalog(print, {true});
+    PrintingToolGroup tool;
+    tool.extruder_id = 0;
+    auto root = std::make_unique<ExtrusionEntity>(true);
+    root->append_child(std::make_unique<ExtrusionNop>(ExtrusionPropertyCustomGcodeText(
+        ExtrusionPropertyCustomGcodeText::Code::SCRIPT, script, GCODE_SCRIPT_TYPE_TOOLCHANGE_GCODE)));
+    append_path_extrusion(tool, std::move(root));
+    tool.extrusions.back().printing_catalog_id = 0;
+
+    GCodeScriptProcessor scripts(print, host);
+    LabelledFirmware session{GCodeScriptProcessorView(scripts.c_processor()), nullptr};
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    session.begin_print(view, slic3r_api::ConstPrintingPlan(reinterpret_cast<const printing_plan_handle *>(&plan)));
+    session.set_gcode_reader_context(host.handle(), view.handle());
+    session.begin_tool_group(slic3r_api::ConstPrintingToolGroup(
+        reinterpret_cast<const printing_tool_group_handle *>(&tool)));
+    const std::string output = session.write_extrusion(slic3r_api::ConstPrintingExtrusion(
+        reinterpret_cast<const printing_extrusion_handle *>(&tool.extrusions.front())));
+    INFO(output);
+    CHECK(session.current_extruder_id() == 1);
+    CHECK(output.find(std::string(script) + "; CLOSE\n") != std::string::npos);
+    CHECK(count_command_lines(output, "T1") == 0);
+    CHECK(output.find("; OPEN\n") < output.find(script));
 }
 
 // Create an owned support deposit at (1.25, 2.5), the only printed point at that Y, with printable process values.
@@ -2077,6 +2279,41 @@ protected:
     // Keep the departing tool selected until the toolchange script runs.
     bool defers_tool_selection_for_toolchange_script() const override { return true; }
 };
+
+// Check that later layer commands do not change the expansion tool's caches after deselection.
+TEST_CASE("Local toolchange deselection blocks the next layer script's tool fallback",
+          "[plugins][gcode][firmware][custom-gcode][toolchange]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    configure_standard_firmware(print, 2);
+    GCodeScriptProcessor scripts(print, Orchestrator::instance());
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    DeferredScriptFirmware session{GCodeScriptProcessorView(scripts.c_processor()), nullptr};
+    session.setup(view.config());
+    PrintingToolGroup first;
+    first.extruder_id = 0;
+    session.begin_tool_group(slic3r_api::ConstPrintingToolGroup(
+        reinterpret_cast<const printing_tool_group_handle *>(&first)));
+    const ExtrusionNop deselect(ExtrusionPropertyCustomGcodeText(
+        ExtrusionPropertyCustomGcodeText::Code::SCRIPT, "M83\nT-1\n",
+        GCODE_SCRIPT_TYPE_TOOLCHANGE_GCODE));
+    session.write_event(slic3r_api::ExtrusionEntity(
+        reinterpret_cast<const extrusion_entity_handle *>(&deselect)));
+    CHECK_FALSE(session.current_extruder_id());
+
+    DefaultExtruder &tool = session.extruders().at(0);
+    const auto temperature = tool.heater().encoded_temperature();
+    const auto fan = tool.fan().encoded_speed_percent();
+    const double retracted = tool.extrusion_axis().retracted();
+    const std::string layer = "M104 S210\nM106 S102\nG1 E-1 ; retraction\n";
+    CHECK(write_layer_script(session, layer) == layer);
+    CHECK_FALSE(session.current_extruder_id());
+    CHECK(tool.heater().encoded_temperature() == temperature);
+    CHECK(tool.fan().encoded_speed_percent() == fan);
+    CHECK(tool.extrusion_axis().retracted() == retracted);
+}
 
 TEST_CASE("Deferred toolchange scripts keep a valid T or use the group tool",
           "[plugins][gcode][firmware][custom-gcode][toolchange]")

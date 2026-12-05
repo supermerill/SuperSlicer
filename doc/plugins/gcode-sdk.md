@@ -52,6 +52,17 @@ different. In particular, `encode_extrusion_axis_reset()` only changes syntax:
 the default traversal still decides when it resets its E accounting to zero.
 Returning empty text from that encoder does **not** suppress the accounting reset.
 
+### Named tool activation in toolchange scripts
+
+- **RepRap:** Its Reader ignores `ACTIVATE_EXTRUDER` regardless of the name.
+  The session may use the planned group tool while the printer stays on the
+  previous tool.
+- **Without a Reader:** After an unresolved named activation, the E origin,
+  cached heater values, and the state of a declared retraction may be unknown
+  or stale.
+
+The Snapmaker U1 is unaffected because its Reader resolves named activations.
+
 ## G-code Identity And Model Numbering
 
 A catalog ID identifies an entry in one printing plan. Catalog entries can
