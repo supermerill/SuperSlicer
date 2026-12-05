@@ -62,9 +62,13 @@
    purge print with, and in a multi-nozzle printer the rest of the visit keeps
    it.
 
-   Wipe into infill/objects measures what the incoming tool prints first: for
-   every change A->B, COLLECT walks the printable leaves at the start of B's
-   visit in print order and adds the volume of the consecutive eligible ones,
+   COLLECT uses the incoming nozzle's minimum prime volume for independent
+   nozzles. A change with no purge volume and no outgoing part reports nothing,
+   but its visit still becomes the previous concrete visit.
+   With a shared nozzle COLLECT computes the purge from the tool pair and
+   applies wipe into infill/objects: for every change A->B, it walks the
+   printable leaves at the start of B's visit in print order and adds the
+   volume of the consecutive eligible ones,
    stopping at the first printable leaf that is not eligible. A leaf is eligible
    when its object has wipe_into_objects, or when a region of its island has
    wipe_into_infill and the leaf is sparse infill (INTERNAL_INFILL) whose
@@ -211,11 +215,23 @@ double consecutive_wiped_volume(const ConstPrintingLayerGroup &layer, uint32_t v
 // Add the volume of the consecutive eligible leaves of a borrowed tree in print order.
 bool measure_eligible_leaves(const Slic3r::ExtrusionEntity &entity, const Slic3r::ExtrusionAttributes *inherited,
                              bool eligible_all, bool eligible_sparse, double &volume);
-// Report one request per real tool change, plus the final SEMM unload.
+// Walk the borrowed plan in print order, skipping unresolved visits but counting empty visits and
+// changes across group boundaries. Anchor the incoming prime or purge at the start of the new visit.
+// If the old visit directly precedes it in the same layer group and needs an outgoing part, anchor
+// that part at the old visit's end and add its ramming volume. Only in SEMM, subtract eligible
+// object volume down to the incoming minimum, unless either filament is soluble. Report nothing
+// for a change with no purge volume and no outgoing part, but keep its visit as the previous
+// concrete visit. In SEMM, report a final floating unload only if a change was reported, so the
+// tower need not reach the unload height.
+// Check for cancellation between layers. Stop on a zero reporter result; the manager rethrows
+// any allocation failure it saved in the callback.
 void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
                       void *report_context, wipe_tower_report_request_fn report_request, PluginCall call);
-// Resolve a pair's matrix/component/minimum purge volume.
-double purge_volume(const Slic3r::PrintConfig &config, extruder_index_t from, extruder_index_t to);
+// Read the borrowed SEMM configuration for two concrete tools. Use wiping_volumes_matrix if it
+// is square with one row per nozzle. Otherwise use the outgoing unload plus the incoming load
+// from wiping_volumes_extruders, or the outgoing filament_minimal_purge_on_wipe_tower if either
+// component is absent. Floor the result at the incoming minimum. Invalid volumes throw.
+double semm_purge_volume(const Slic3r::PrintConfig &config, extruder_index_t from, extruder_index_t to);
 // Return the factor applied to the purge speed of the incoming filament on the tower.
 double purge_speed_factor(const Slic3r::PrintConfig &config, extruder_index_t tool, double print_z);
 // Return the ramming profile of a tool leaving the nozzle; empty when it is not rammed.
@@ -488,16 +504,6 @@ bool measure_eligible_leaves(const Slic3r::ExtrusionEntity &entity, const Slic3r
     return true;
 }
 
-// Walk the borrowed plan in print order and report, for every real change A->B between consecutive concrete visits
-// (across layer and printing groups, empty visits included), one request anchored at the start of B's visit. When A
-// needs an outgoing part and A's visit directly precedes B's in the same layer group, the request also anchors the
-// outgoing part at the end of A's visit and adds A's ramming volume to the purge volume. The volume of the eligible
-// object geometry that B prints first is removed from the purge, down to the minimal purge of B; nothing is measured
-// when either filament is soluble. With SEMM and at least one reported change, a last outgoing-only floating request
-// unloads the filament left in the nozzle at the end of the plan, so a tower that stopped lower does not grow to reach
-// it; a print without any change reports nothing and lets the end G-code unload. Unresolved visits are skipped;
-// a zero reporter result ends the whole collection, including final unload, without another request or error:
-// these calls supply valid arguments, so the manager holds the allocation exception and rethrows it after COLLECT.
 void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
                       void *report_context, wipe_tower_report_request_fn report_request, PluginCall call)
 {
@@ -522,28 +528,32 @@ void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan
                     continue;
                 }
                 if (previous != EXTRUDER_ID_UNKNOWN && previous != tool) {
-                    double volume = purge_volume(config, previous, tool);
-                    // WipeTower v1 never wipes into an object with a soluble filament.
-                    if (!config.filament_soluble.get_at(size_t(previous)) &&
+                    const double minimum = config.filament_minimal_purge_on_wipe_tower.get_at(size_t(tool));
+                    // The minimum primes the incoming nozzle. Only a shared nozzle flushes the
+                    // old material. Outgoing ramming is added separately in either mode.
+                    double volume = semm ? semm_purge_volume(config, previous, tool) : minimum;
+                    if (semm && !config.filament_soluble.get_at(size_t(previous)) &&
                         !config.filament_soluble.get_at(size_t(tool)))
                         volume = std::max(volume - consecutive_wiped_volume(layer, t, tool),
-                                          config.filament_minimal_purge_on_wipe_tower.get_at(size_t(tool)));
-                    c_wipe_tower_request request{++id, {g, l, t, 0}, {}, 1, 0, volume, 0};
+                                          minimum);
+                    c_wipe_tower_request request{id + 1, {g, l, t, 0}, {}, 1, 0, volume, 0};
                     if (previous_adjacent && needs_outgoing(config, previous, semm)) {
                         request.outgoing = previous_end;
                         request.has_outgoing = 1;
                         request.purge_volume += ramming_volume(ramming_steps(config, previous, semm));
                     }
-                    if (!report_request(report_context, &request))
-                        return;
+                    if (request.purge_volume != 0. || request.has_outgoing) {
+                        ++id;
+                        if (!report_request(report_context, &request))
+                            return;
+                    }
                 }
                 previous = tool;
                 previous_end = {g, l, t, visit.extrusion_count()};
                 previous_adjacent = true;
             }
         }
-    // No reported change means nothing was purged, so no tower grows and no final unload is
-    // reported; the end G-code unloads the filament, like the legacy tower.
+    // Without a reported change, there is no tower for the final unload; leave it to end G-code.
     if (semm && id > 0) {
         // The final unload is floating: it may be printed above a tower that stopped lower.
         const c_wipe_tower_request request{++id, {}, previous_end, 0, 1,
@@ -553,8 +563,7 @@ void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan
     }
 }
 
-// Read borrowed vectors for concrete configured indices, use a printer-sized square matrix or paired components and floor by incoming minimum; absent sources use both minima, invalid volumes throw and no state changes.
-double purge_volume(const Slic3r::PrintConfig &config, const extruder_index_t from, const extruder_index_t to)
+double semm_purge_volume(const Slic3r::PrintConfig &config, const extruder_index_t from, const extruder_index_t to)
 {
     const std::vector<double> &matrix = config.wiping_volumes_matrix.get_values();
     const size_t side = size_t(std::sqrt(double(matrix.size())));

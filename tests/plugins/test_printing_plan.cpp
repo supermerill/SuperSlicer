@@ -2948,7 +2948,7 @@ TEST_CASE("Plate skirt primes its lowest visits with every tree provider",
     }
 }
 
-// Check the last two ordering passes on a real incoming visit that can purge into its model.
+// Check which ordering pass wins when a shared nozzle can purge into the incoming tool's model.
 TEST_CASE("Plate priming takes precedence over wipe into the incoming model",
           "[plugins][printing-plan][print-sequence][first-layer-priming]")
 {
@@ -2971,9 +2971,11 @@ TEST_CASE("Plate priming takes precedence over wipe into the incoming model",
         {"skirt_height", "1"}, {"skirt_per_object", "0"}, {"brim_width", "0"},
         {"wipe_tower", "1"}, {"wipe_tower_x", "45"}, {"wipe_tower_y", "45"},
         {"wipe_into_objects", "0"}, {"wipe_into_infill", "0"},
-        {"single_extruder_multi_material", "0"}, {"filament_soluble", "0,0"},
+        {"single_extruder_multi_material", "1"}, {"single_extruder_multi_material_priming", "0"},
+        {"filament_soluble", "0,0"},
         {"filament_multitool_ramming", "0,0"}, {"wiping_volumes_matrix", "0,100,100,0"},
         {"filament_minimal_purge_on_wipe_tower", "10,10"}});
+    config.option<ConfigOptionStrings>("filament_ramming_parameters")->set(std::vector<std::string>{"", ""});
     Model model;
     Print print;
     Test::init_print({make_cube(4., 4., 0.8), make_cube(4., 4., 0.8)}, print, model, config);
@@ -3052,7 +3054,8 @@ TEST_CASE("Plate priming takes precedence over wipe into the incoming model",
         REQUIRE_FALSE(requests.empty());
         const c_wipe_tower_request &change = requests.front();
         REQUIRE(change.has_incoming == 1);
-        CHECK(change.has_outgoing == 0);
+        CHECK(change.has_outgoing == 1);
+        CHECK(change.outgoing.tool_group_idx == 0);
         CHECK(change.incoming.group_idx == 0);
         CHECK(change.incoming.layer_group_idx == 0);
         CHECK(change.incoming.tool_group_idx == 1);

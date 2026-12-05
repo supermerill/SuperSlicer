@@ -541,8 +541,9 @@ TEST_CASE("Tool-change wipe skips unresolved tool visits", "[plugins][wipe-tower
     CHECK(requests[0].incoming.extrusion_idx == 0);
 }
 
-// Exercise asymmetric pair/component volumes and incoming/both-tool minimum floors on an owned two-visit plan; each branch preserves its exact expected volume.
-TEST_CASE("Tool-change wipe uses matrix components and minimum purge fallbacks", "[plugins][wipe-tower][toolchange]")
+// Check both A->B and B->A tool changes in each nozzle mode. A shared nozzle uses the matrix or
+// component volumes, while independent nozzles use only the incoming minimum.
+TEST_CASE("Only SEMM uses matrix or component volumes above the incoming minimum", "[plugins][wipe-tower][toolchange]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     Print print;
@@ -550,14 +551,16 @@ TEST_CASE("Tool-change wipe uses matrix components and minimum purge fallbacks",
     configure_print(print, model);
     append_layer(print, Test::GCode::printing_plan_view(print).append_group(), 0.2, {0, 1, 0});
     PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.single_extruder_multi_material.value = true;
+    config.filament_ramming_parameters.set(std::vector<std::string>{"", ""});
     config.filament_minimal_purge_on_wipe_tower.set(std::vector<double>{30., 15.});
     config.wiping_volumes_matrix.set(std::vector<double>{0., 50., 5., 0.});
+    config.wiping_volumes_extruders.set(std::vector<double>{10., 40., 20., 25.});
     double incoming = 50.;
     double returning = 30.;
     SECTION("asymmetric matrix and incoming minimum") {}
     SECTION("empty matrix uses unload plus load") {
         config.wiping_volumes_matrix.set(std::vector<double>{});
-        config.wiping_volumes_extruders.set(std::vector<double>{10., 40., 20., 25.});
         incoming = 35.;
         returning = 60.;
     }
@@ -571,10 +574,131 @@ TEST_CASE("Tool-change wipe uses matrix components and minimum purge fallbacks",
         config.wiping_volumes_extruders.set(std::vector<double>{});
         incoming = 30.;
     }
+    SECTION("independent nozzles ignore both the matrix and components") {
+        config.single_extruder_multi_material.value = false;
+        const bool has_matrix = GENERATE(false, true);
+        if (!has_matrix)
+            config.wiping_volumes_matrix.set(std::vector<double>{});
+        incoming = 15.;
+    }
     const std::vector<c_wipe_tower_request> requests = collect(print);
-    REQUIRE(requests.size() == 2);
+    REQUIRE(requests.size() == (config.single_extruder_multi_material.value ? 3 : 2));
     CHECK(requests[0].purge_volume == incoming);
     CHECK(requests[1].purge_volume == returning);
+    if (config.single_extruder_multi_material.value)
+        CHECK(requests.back().floating == 1);
+}
+
+// Run the production service and manager on two tool visits that need no tower extrusion.
+TEST_CASE("Independent nozzles with zero minimum make no wipe tower",
+          "[plugins][wipe-tower][toolchange]")
+{
+    Print print;
+    Model model;
+    configure_print(print, model);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.single_extruder_multi_material.value = false;
+    config.filament_multitool_ramming.set(std::vector<unsigned char>{0, 0});
+    config.filament_minimal_purge_on_wipe_tower.set(std::vector<double>{0., 0.});
+    config.wiping_volumes_matrix.set(std::vector<double>{0., 50., 50., 0.});
+    append_layer(print, Test::GCode::printing_plan_view(print).append_group(), 0.2, {0, 1}, true);
+
+    CHECK(collect(print).empty());
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
+    const Printing::PrintingLayerGroup &layer = print.printing_plan()->groups.at(0).layers.at(0);
+    REQUIRE(layer.tool_groups.size() == 2);
+    for (const Printing::PrintingToolGroup &visit : layer.tool_groups) {
+        REQUIRE(visit.extrusions.size() == 1);
+        CHECK_FALSE(visit.extrusions.front().sregion_island_role.is_wipetower());
+    }
+}
+
+// Keep an invalid minimum from the print configuration so the manager can reject it.
+TEST_CASE("Independent nozzles report a negative minimum for validation",
+          "[plugins][wipe-tower][toolchange]")
+{
+    Print print;
+    Model model;
+    configure_print(print, model);
+    DynamicPrintConfig config = print.full_print_config();
+    config.set_deserialize_strict({{"single_extruder_multi_material", "0"},
+        {"filament_multitool_ramming", "0,0"}, {"filament_minimal_purge_on_wipe_tower", "0,-1"}});
+    print.apply(model, config);
+    REQUIRE(print.config().filament_minimal_purge_on_wipe_tower.get_at(1) == -1.);
+    append_layer(print, Test::GCode::printing_plan_view(print).append_group(), 0.2, {0, 1});
+    const std::vector<c_wipe_tower_request> requests = collect(print);
+    REQUIRE(requests.size() == 1);
+    CHECK(requests.front().purge_volume == -1.);
+    CHECK(requests.front().has_outgoing == 0);
+}
+
+// A change across layer groups reports nothing without purge. An adjacent change in the same
+// group still needs its outgoing part, so it is sent and followed by the final SEMM unload.
+TEST_CASE("Shared-nozzle collection keeps zero-volume changes with an outgoing part",
+          "[plugins][wipe-tower][toolchange]")
+{
+    Print print;
+    Model model;
+    configure_print(print, model);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.single_extruder_multi_material.value = true;
+    config.filament_minimal_purge_on_wipe_tower.set(std::vector<double>{0., 0.});
+    config.wiping_volumes_matrix.set(std::vector<double>{0., 0., 0., 0.});
+    config.filament_ramming_parameters.set(std::vector<std::string>{"", ""});
+    slic3r_api::PrintingGroup group = Test::GCode::printing_plan_view(print).append_group();
+    append_layer(print, group, 0.2, {0});
+    append_layer(print, group, 0.4, {1});
+    CHECK(collect(print).empty());
+    group.layer_group(1).append_tool_group(0);
+
+    const std::vector<c_wipe_tower_request> requests = collect(print);
+    REQUIRE(requests.size() == 2);
+    CHECK(requests[0].private_id == 1);
+    CHECK(requests[0].purge_volume == 0.);
+    CHECK(requests[0].has_outgoing == 1);
+    CHECK(requests[0].outgoing.layer_group_idx == 1);
+    CHECK(requests[0].outgoing.tool_group_idx == 0);
+    CHECK(requests[0].has_incoming == 1);
+    CHECK(requests[0].incoming.tool_group_idx == 1);
+    CHECK(requests[1].private_id == 2);
+    CHECK(requests[1].has_incoming == 0);
+    CHECK(requests[1].has_outgoing == 1);
+    CHECK(requests[1].floating == 1);
+}
+
+// Check that only the change away from a ramming nozzle anchors an outgoing part and adds its
+// ramming volume to the incoming prime.
+TEST_CASE("Independent nozzle ramming adds to the incoming prime",
+          "[plugins][wipe-tower][toolchange]")
+{
+    Print print;
+    Model model;
+    configure_print(print, model);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.single_extruder_multi_material.value = false;
+    config.filament_minimal_purge_on_wipe_tower.set(std::vector<double>{30., 15.});
+    config.filament_multitool_ramming.set(std::vector<unsigned char>{1, 0});
+    config.filament_multitool_ramming_volume.set(std::vector<double>{10., 10.});
+    config.filament_multitool_ramming_flow.set(std::vector<double>{8., 8.});
+    append_layer(print, Test::GCode::printing_plan_view(print).append_group(), 0.2, {0, 1, 0}, true);
+
+    const std::vector<c_wipe_tower_request> requests = collect(print);
+    REQUIRE(requests.size() == 2);
+    CHECK(requests[0].private_id == 1);
+    REQUIRE(requests[0].has_outgoing == 1);
+    CHECK(requests[0].outgoing.group_idx == 0);
+    CHECK(requests[0].outgoing.layer_group_idx == 0);
+    CHECK(requests[0].outgoing.tool_group_idx == 0);
+    CHECK(requests[0].outgoing.extrusion_idx == 1);
+    CHECK(requests[0].has_incoming == 1);
+    CHECK(requests[0].incoming.tool_group_idx == 1);
+    CHECK(requests[0].purge_volume == 25.);
+    CHECK(requests[1].private_id == 2);
+    CHECK(requests[1].has_incoming == 1);
+    CHECK(requests[1].incoming.tool_group_idx == 2);
+    CHECK(requests[1].has_outgoing == 0);
+    CHECK(requests[1].purge_volume == 30.);
+    CHECK(requests[1].floating == 0);
 }
 
 // Generate a long owned incoming purge at either band entry side, checking exact rounded flow/pitch, connected local geometry, volume within one row and the explicit four-line ramp scaled by the filament purge factor.
@@ -2011,10 +2135,10 @@ TEST_CASE("Two overlapping model parts export both tools and a wipe tower", "[pl
     CHECK(tower_travels > 0);
 }
 
-// The user-visible requirement on the mmu.3mf-equivalent print: in the tower layer with the
-// largest used depth, at most 10 % of that depth is sparse. The tower rectangle and the purge
-// bands are measured from the final plan geometry in platter Y; the last layer of a tie is
-// used, so the first layer's brim never enlarges the rectangle.
+// Only a shared nozzle uses the matrix to size the tower, so this print uses shared-nozzle mode.
+// At most 10 % of the depth is sparse on the tower layer with the largest used depth.
+// Measure along the bed's Y axis in the final plan. The rectangle spans all tower lines.
+// In a tie, use the last layer so the first layer's brim does not enlarge the rectangle.
 TEST_CASE("Two overlapping model parts keep the tower sparse share below ten percent",
           "[plugins][wipe-tower][sparse-share]")
 {
@@ -2030,7 +2154,8 @@ TEST_CASE("Two overlapping model parts keep the tower sparse share below ten per
     REQUIRE(host.set_plugin_active(travel, true));
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_num_extruders(2);
-    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"single_extruder_multi_material", "0"},
+    config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"single_extruder_multi_material", "1"},
+        {"single_extruder_multi_material_priming", "0"},
         {"wipe_tower", "1"}, {"wipe_tower_x", "57.75"}, {"wipe_tower_y", "107.48"}, {"wipe_tower_width", "60"},
         {"wiping_volumes_matrix", "0,140,140,0"}, {"filament_minimal_purge_on_wipe_tower", "15,15"},
         {"wipe_tower_speed", "80"}, {"wipe_tower_wipe_starting_speed", "33%"}, {"first_layer_speed", "30"},
@@ -2039,6 +2164,7 @@ TEST_CASE("Two overlapping model parts keep the tower sparse share below ten per
         {"solid_infill_extruder", "1"}, {"support_material_extruder", "0"},
         {"step_perimeter_plugin", "perimeter.generator.simple"},
         {"gcode_flavor", "marlin"}});
+    config.option<ConfigOptionStrings>("filament_ramming_parameters")->set(std::vector<std::string>{"", ""});
     Print print;
     Model model;
     ModelObject *object = model.add_object();
@@ -2387,6 +2513,7 @@ TEST_CASE("Wipe into infill measures the sparse infill printed after the change"
         config.set_num_extruders(2);
         config.set_deserialize_strict({{"wipe_tower", "1"}, {"wipe_tower_x", "40"}, {"wipe_tower_y", "60"},
             {"wipe_tower_width", "20"}, {"wipe_tower_rotation_angle", "0"}, {"wipe_tower_brim_width", "0"},
+            {"single_extruder_multi_material", "1"}, {"single_extruder_multi_material_priming", "0"},
             {"wiping_volumes_matrix", "0,140,140,0"}, {"filament_minimal_purge_on_wipe_tower", "15,15"},
             {"filament_diameter", "1.75,1.75"}, {"extrusion_multiplier", "1,1"},
             {"perimeter_extruder", "1"}, {"infill_extruder", "2"}, {"solid_infill_extruder", "1"},
@@ -2455,6 +2582,8 @@ TEST_CASE("Wipe into infill and objects measures the printed prefix",
     print.apply(model, config);
     REQUIRE_NOTHROW(print.process());
     PrintConfig &print_config = const_cast<PrintConfig &>(print.config());
+    print_config.single_extruder_multi_material.value = true;
+    print_config.filament_ramming_parameters.set(std::vector<std::string>{"", ""});
     print_config.wiping_volumes_matrix.set(std::vector<double>{0., 100., 100., 0.});
     print_config.filament_minimal_purge_on_wipe_tower.set(std::vector<double>{10., 10.});
     const LayerRegionIsland &island0 = print.object(0).layer(0).islands().front().regions_islands().front();
@@ -2642,7 +2771,9 @@ TEST_CASE("Plate priming changes only the purge earned by the printed prefix",
     native_config.wiping_volumes_matrix.set(std::vector<double>{0., 50., 50., 0.});
     native_config.filament_minimal_purge_on_wipe_tower.set(std::vector<double>{minimum, minimum});
     native_config.filament_soluble.set(std::vector<unsigned char>{0, static_cast<unsigned char>(soluble)});
-    native_config.single_extruder_multi_material.value = false;
+    native_config.single_extruder_multi_material.value = true;
+    native_config.single_extruder_multi_material_priming.value = false;
+    native_config.filament_ramming_parameters.set(std::vector<std::string>{"", ""});
     native_config.filament_multitool_ramming.set(std::vector<unsigned char>{0, 0});
 
     Printing::PrintingPlan &plan = print.mutable_printing_plan();
@@ -2664,7 +2795,8 @@ TEST_CASE("Plate priming changes only the purge earned by the printed prefix",
     append(1, model_source, ExtrusionRole::Perimeter, 100.);
     append(1, skirt_source, ExtrusionRole::Skirt, 50.);
     const std::vector<c_wipe_tower_request> before = collect(print);
-    REQUIRE(before.size() == 1);
+    REQUIRE(before.size() == 2);
+    CHECK(before.back().floating == 1);
     CHECK(before.front().purge_volume == Approx(std::max(50. - before_credit, minimum)));
 
     // Run only priming; in particular, wipe-into-first cannot move eligible roots in this call.
@@ -2673,15 +2805,16 @@ TEST_CASE("Plate priming changes only the purge earned by the printed prefix",
 
     const double incoming_purge = std::max(50. - after_credit, minimum);
     const std::vector<c_wipe_tower_request> after = collect(print);
-    REQUIRE(after.size() == 1);
+    REQUIRE(after.size() == 2);
+    CHECK(after.back().floating == 1);
     CHECK(after.front().has_incoming == 1);
-    CHECK(after.front().has_outgoing == 0);
+    CHECK(after.front().has_outgoing == 1);
+    CHECK(after.front().outgoing.tool_group_idx == 0);
     CHECK(after.front().purge_volume == Approx(incoming_purge));
     CHECK(after.front().purge_volume + after_credit >= 50.);
 
     // Shared-nozzle priming puts an empty T1 before the original T0 and T1. A four mm³
     // ramming profile (two quarter-second steps at 8 mm³/s) applies to both changes.
-    native_config.single_extruder_multi_material.value = true;
     native_config.single_extruder_multi_material_priming.value = true;
     native_config.filament_ramming_parameters.set(std::vector<std::string>{"100 100 8 8|", "100 100 8 8|"});
     run_service(print, [&](const raw_wipe_tower_wipe_interface &table, const plugin_call_context *call,
