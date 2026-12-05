@@ -493,9 +493,7 @@ void GCodeReaderResultBuilder::process_linear_move(
 {
     if (!m_previous_state.x() || !m_previous_state.y() || !m_previous_state.z() ||
         !state.x() || !state.y() || !state.z()) {
-        // TODO: add a Reader discontinuity event carrying a trusted restart
-        // position. After an unknown command, partial coordinates cannot be
-        // turned into an honest viewer segment.
+        // Skip creating a viewer segment when any start or end coordinate is unknown.
         return;
     }
     const std::optional<uint32_t> active_tool = state.active_tool();

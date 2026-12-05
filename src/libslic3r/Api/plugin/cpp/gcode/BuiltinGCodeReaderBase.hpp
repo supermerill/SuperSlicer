@@ -24,11 +24,14 @@ Every derived dispatcher calls
 its parent first, then handles only commands introduced at its own level:
 
     chunks -> complete physical line -> textual dialect hook
+                                     -> T-1: invalidate active tool only
                                      -> chained numeric dispatchers
                                           +-> common virtual process_*()
                                           `-> dialect virtual process_*()
                                      -> marker/neutral classification
-                                     -> conservative state invalidation
+                                     -> unrecognized: diagnostic only
+
+    Recognized commands can explicitly invalidate values they cannot resolve.
 
 The textual hook is for commands such as Klipper's NAME=value syntax. A numeric
 dispatcher returns true only after calling a process_*() handler. To add a new
@@ -40,9 +43,9 @@ have no portable Reader state item.
 
 Returning true from a command hook means that the derived Reader has completely
 handled the command and published the required event. Returning false delegates
-to the next stage. Unknown commands ultimately invalidate portable and private
-state so a later writer never relies on values an unsupported command may have
-changed.
+to the next stage. Unrecognized commands emit a diagnostic but preserve
+recorded state, since their actual effects cannot be inferred. A recognized
+command with unresolved effects can explicitly invalidate recorded values.
 
 Plugin instances contain no stream state. Each read creates its own tracker and
 line buffer, so immutable provider instances may be executed concurrently.
@@ -216,8 +219,8 @@ protected:
     void publish_state_update(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state) const;
-    // Report why the command cannot be represented, then discard every known
-    // portable and provider-private value while preserving identity and line.
+    // Diagnose unresolved effects and invalidate all known values except Reader identity and
+    // line number.
     void publish_unknown(PluginCall run_context,
                          const run_ctx_gcode_reader &context,
                          GCodeStateTracker &state,
@@ -248,8 +251,8 @@ private:
                                 GCodeStateTracker &state,
                                 const GCodeLineParser::GCodeLine &line,
                                 std::optional<raw_gcode_reader_marker_type> &pending_action) const;
-    // Parse one physical line and publish events carrying the tracker's current
-    // zero-based line number. The text excludes CR/LF terminators.
+    // Publish events for one line using the tracker's current zero-based line number.
+    // The caller must strip CR/LF terminators before calling.
     void consume_line(PluginCall run_context,
                       const run_ctx_gcode_reader &context,
                       GCodeStateTracker &state,

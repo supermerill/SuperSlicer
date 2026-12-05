@@ -20,9 +20,8 @@ recovery (`M1003`), first-layer scan (`M976`), and so on.
 
 None of those commands changes a value the Reader models (position, extrusion,
 temperature, fan speed, tool...). Without this Reader, the Marlin 2 parser does
-not know them: every one of them publishes an UNKNOWN_COMMAND diagnostic and
-invalidates all the known state, so the segments following the command are
-lost until a complete X/Y/Z position is read again.
+not know them: it publishes an UNKNOWN_COMMAND diagnostic without changing
+the recorded state or breaking the viewer path.
 
     BuiltinGCodeReaderBase
         `-- MarlinGCodeReaderBase
@@ -48,14 +47,14 @@ with a strict integer parse:
   - `M624`, `M1002 gcode_claim_action : 1`... have an integer number, so they
     reach is_neutral_command() (the text after the command word is ignored);
   - `M620.1`, `G29.2`... are not numbers, so the parser offers them to
-    consume_text_command() first. This Reader recognizes an exact list of those
-    sub-codes there and publishes them like any other neutral command.
+    consume_text_command() first. Neutral forms such as `G29.2` and `M620.1`
+    without X, Y or Z publish an unchanged state.
 
-Deliberately left unknown (they do change the state, or its effect is not
-known): `G29` (probing, final position unknown), `G29.1` (Z offset), `M620.1`
-with an X, Y or Z parameter (toolhead path during an AMS filament change),
-`M1020` and anything else not listed in the .cpp file. `T255`, `T1000` and
-`T65535` stay plain tool selections, as in the Marlin 2 Reader.
+The Reader reports UNSUPPORTED_STATE_EFFECT and invalidates state for `G29`
+(probing, final position unknown), `G29.1` (Z offset), and `M620.1` with an
+X, Y or Z parameter (toolhead path during an AMS filament change). Unrecognized
+commands such as `M1020` produce only a diagnostic. `T255`, `T1000` and `T65535`
+stay plain tool selections, as in the Marlin 2 Reader.
 
 The detection probe returns 0 unless a comment line before the first
 executable command contains a marker only Bambu printers produce
@@ -75,9 +74,8 @@ public:
     explicit BambuGCodeReader(orchestrator_handle *orchestrator);
 
 protected:
-    // Chain the parent text dispatch, then consume the Bambu dotted sub-codes
-    // (M620.1 without X/Y/Z, G29.2...) as neutral commands. True means the
-    // command was published here.
+    // When Marlin 2 text hooks decline a command, publish neutral Bambu commands or invalidate all
+    // known values for unmodeled moves and offsets, preserving Reader identity and line number.
     bool consume_text_command(PluginCall run_context,
                               const run_ctx_gcode_reader &context,
                               GCodeStateTracker &state,

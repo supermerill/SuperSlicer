@@ -32,7 +32,7 @@ another Reader. The Bambu schema has only these two keys and no state class.
 
 Reading an item after a script: a present item is the final speed the Reader knows.
 An absent item means that no final value is known: the script set none, or the
-Reader lost it (an unknown command discards every private value). The presence or
+Reader invalidated it (for example, when probing leaves the state unknown). The presence or
 absence of a command is not deduced from it. The session compares the item with the
 value it exported before the script: an equal value has no effect.
 */

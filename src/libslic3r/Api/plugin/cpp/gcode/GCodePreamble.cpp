@@ -34,15 +34,28 @@ A custom G-code E move changes the retraction state only when its own line
 declares it: a negative E move retracts with the comment "; retraction" and a
 positive E move restores with "; unretraction", ignoring case and surrounding
 spaces. Every other E move is raw.
+Without replay, T-1 or a named activation in a toolchange clears the active
+tool and blocks attribution to the script's tool until the next selection,
+even across scripts. Named activation needs a Reader to resolve the name.
+Without replay, T-1 in an automatic start script clears the active tool
+before the startup hook chooses the initial tool.
 
 Direct process_script() calls interpret supported commands locally, even with a
 Reader installed. The interpreter keeps separate XYZ values while reading the
 script and forgets the homed axes after G28. It rejects a declared retraction if
-the units are unknown. When replay follows, the interpreter still estimates
-the state needed to assemble startup commands, but the Reader determines the
-state after text execution. The caller applies explicit script assignments to
-that state. RepRap may discard a known fan speed during replay of M106 without
-S; the local interpreter does not change the speed for this command.
+the units are unknown. When replay follows, the Reader determines the state
+after text execution. The caller applies explicit script assignments to that
+state. For SEMM, e_position, e_retracted, and e_restart_extra apply only when
+an active tool or an owner of the shared E axis is known. Otherwise, those
+assignments are ignored. The session's post-start hook runs for every startup,
+after replay and assignments when deferred, or here when no replay follows.
+The base hook adds automatic commands only when start_gcode_manual is false.
+An E reset in the
+automatic suffix takes precedence over an E assignment.
+Script expansion borrows the producer config for the call. Missing processor
+options, expansion errors and state errors propagate to the caller.
+RepRap may discard a known fan speed during replay of M106 without S; the
+local interpreter leaves that speed alone.
 
 Copy IDs and the finished-copy count come from the session's current group,
 independently of object-label activation. Previous/next arrays remain producer
@@ -61,12 +74,18 @@ Representative direct calls (branches are not a timeline):
         |-- context.process()
         |-- m_session.write_pre_start(): emit missing modes before a start script
         |-- GCodeStateInterpreter::apply(): interpret the resolved commands locally;
-        |   leave E moves and resets to the Reader when the caller will replay the text
+        |   leave E moves and resets to the Reader when the caller will replay the text;
+        |   record the last explicit tool choice in a toolchange script, counting its line
+        |   like the Reader with replay and recording zero without replay
         |-- apply XYZ locally or return it for the caller to merge during reconciliation
         |-- apply extrusion assignments locally or return them for the caller to apply
         |   after any pending tool selection
-        `-- m_session.write_post_start(): emit startup suffix, whose E reset
-            takes precedence over an E assignment
+        `-- m_session.write_post_start(): for a start script, call the hook if no replay follows
+
+    DefaultGCodeFirmwareSession::write_custom_gcode()
+        |-- synchronize_after_custom_gcode(): replay script text with the Reader
+        |-- apply assigned extrusion values
+        `-- write_post_start(): call the startup hook if defer_startup_suffix is set
 */
 namespace slic3r_api { namespace GCodeGeneration {
 namespace {
@@ -123,15 +142,33 @@ public:
     explicit GCodeStateInterpreter(DefaultGCodeFirmwareSession &session, bool defer_to_reader = false) :
         m_session(session), m_defer_to_reader(defer_to_reader) {}
 
-    // Apply the script in order and record accepted tool selections when requested.
-    void apply(const std::string &gcode, GCodePreamble::ScriptOverrides *overrides = nullptr)
+    // Apply commands in order, matching Reader line numbers when replay tracks tool changes.
+    // Without replay, T-1 clears the active tool before automatic startup chooses the initial tool.
+    void apply(const std::string &gcode, GCodePreamble::ScriptOverrides *overrides = nullptr,
+               bool toolchange = false, bool automatic_startup = false)
     {
         if (const auto position = m_session.m_gantry.position())
             m_axes = {position->x, position->y, position->z};
         GCodeLineParser parser;
-        parser.parse_buffer(gcode, [this, overrides](GCodeLineParser &, const GCodeLineParser::GCodeLine &line) {
-            apply_line(line, overrides);
-        });
+        if (!m_defer_to_reader || !toolchange) {
+            parser.parse_buffer(gcode, [&](GCodeLineParser &, const GCodeLineParser::GCodeLine &line) {
+                apply_line(line, 0, overrides, toolchange, automatic_startup);
+            });
+            return;
+        }
+        // The Reader counts LF-delimited lines, including blank lines.
+        const std::string_view text(gcode);
+        uint32_t line_number = 0;
+        for (size_t start = 0; start < text.size(); ++line_number) {
+            const size_t end = text.find('\n', start);
+            parser.parse_line(text.substr(start, end == text.npos ? end : end - start),
+                [&](GCodeLineParser &, const GCodeLineParser::GCodeLine &line) {
+                    apply_line(line, line_number, overrides, toolchange, automatic_startup);
+                });
+            if (end == text.npos)
+                break;
+            start = end + 1;
+        }
     }
 
     // Return the axes known after interpretation, including any still valid from the initial position.
@@ -155,16 +192,46 @@ private:
             m_session.m_gantry.set_position({*m_axes[0], *m_axes[1], *m_axes[2]});
     }
 
-    // Update the session for a recognized command, reporting a successful T selection.
-    void apply_line(const GCodeLineParser::GCodeLine &line, GCodePreamble::ScriptOverrides *overrides)
+    // Stop using the active tool; a toolchange also blocks fallback to the script's tool.
+    void clear_active_tool(bool toolchange)
     {
+        m_session.m_current_extruder_idx.reset();
+        m_session.settle_filament_usage();
+        if (toolchange)
+            m_session.m_tool_deselected = true;
+    }
+
+    // Apply recognized effects and record the source line of each explicit tool choice.
+    void apply_line(const GCodeLineParser::GCodeLine &line, uint32_t line_number,
+                    GCodePreamble::ScriptOverrides *overrides, bool toolchange, bool automatic_startup)
+    {
+        using ToolChoice = GCodePreamble::ScriptOverrides::ToolChoice;
         const std::string_view command = line.command();
+        if (toolchange && command == "ACTIVATE_EXTRUDER") {
+            if (!m_defer_to_reader)
+                clear_active_tool(true);
+            if (overrides != nullptr) {
+                overrides->tool_choice = ToolChoice::NamedSelect;
+                overrides->tool_choice_line = line_number;
+            }
+            return;
+        }
         int32_t code = 0;
         if (command_code(command, 'T', &code)) {
-            if (code >= 0 && code <= int32_t(std::numeric_limits<extruder_index_t>::max())) {
+            if (code < 0) {
+                if (command == "T-1" && !m_defer_to_reader && (toolchange || automatic_startup))
+                    clear_active_tool(toolchange);
+                if (toolchange && command == "T-1" && overrides != nullptr) {
+                    overrides->tool_choice = ToolChoice::Deselect;
+                    overrides->tool_choice_line = line_number;
+                }
+            } else if (code <= int32_t(std::numeric_limits<extruder_index_t>::max())) {
                 (void)m_session.select_extruder(static_cast<extruder_index_t>(code), false);
-                if (overrides != nullptr)
-                    overrides->tool_selected = true;
+                if (toolchange && overrides != nullptr) {
+                    overrides->tool_choice = ToolChoice::Select;
+                    overrides->selected_tool = static_cast<extruder_index_t>(code);
+                    overrides->tool_choice_line = line_number;
+                }
             }
             return;
         }
@@ -242,7 +309,8 @@ private:
     // Convert known inches to millimetres; otherwise use a scale of one.
     double unit_scale() const { return m_session.m_units_known && !m_session.m_units_in_mm ? 25.4 : 1.0; }
 
-    // Resolve an explicit or current/script tool selector, returning no tool for missing, negative, or out-of-range IDs.
+    // Use an explicit selector first, then the active tool. Fall back to the script's
+    // expansion tool only if no toolchange script deselected the tool.
     std::optional<extruder_index_t> addressed_tool(const GCodeLineParser::GCodeLine &line,
                                                    char selector) const
     {
@@ -256,12 +324,11 @@ private:
         }
         if (m_session.m_current_extruder_idx)
             return m_session.m_current_extruder_idx;
-        return m_session.m_script_processing_tool;
+        return m_session.m_tool_deselected ? std::nullopt : m_session.m_script_processing_tool;
     }
 
     // Record the named XYZ coordinates and, without replay, reset the addressed tool's E
-    // coordinate. That tool is the line's T selector, else the current tool, else the
-    // expansion tool.
+    // coordinate if the tool can be identified.
     void apply_coordinate_reset(const GCodeLineParser::GCodeLine &line)
     {
         const double scale = unit_scale();
@@ -320,7 +387,7 @@ private:
             apply_heater(line, m_session.extruder(*tool_id).heater(), waited);
     }
 
-    // Update the part-cooling fan of the tool a script M106/M107 addresses. The
+    // Update the part-cooling fan without assuming a tool after deselection. The
     // session decides how P maps to a tool (script_fan_tool()), so a dialect whose
     // P is a fan number is not read as a tool; a tool the print does not have is
     // ignored. M107 stops the fan. M106 without S uses full speed only on dialects
@@ -334,7 +401,7 @@ private:
         else if (line.has_parameter('P'))
             return;
         std::optional<extruder_index_t> selected_tool = m_session.m_current_extruder_idx;
-        if (!selected_tool && m_session.script_fan_uses_processing_tool_fallback())
+        if (!m_session.m_tool_deselected && !selected_tool && m_session.script_fan_uses_processing_tool_fallback())
             selected_tool = m_session.m_script_processing_tool;
         const std::optional<int32_t> tool_id = m_session.script_fan_tool(fan_index, selected_tool);
         const bool shared = m_session.shares_unindexed_part_fan() && (!fan_index || *fan_index == 0);
@@ -425,22 +492,28 @@ std::string GCodePreamble::pre_start(const std::string &resolved)
     return output;
 }
 
-// Restore startup modes, select the initial tool, and emit first-layer fan state; the no-argument result owns only these commands, while startup heater targets are appended by the temperature plugin after start_gcode and no input state is retained.
 std::string GCodePreamble::post_start()
 {
-    m_post_start_wrote_e_reset = false;
     if (!m_config || m_config->bool_or_default("start_gcode_manual", false)) return {};
     std::string output;
     const bool relative_e = m_config->bool_or_default("use_relative_e_distances", false);
     if (!m_session.m_units_known || !m_session.m_units_in_mm) output += "G21\n";
     const bool reset_xyz = !m_session.m_xyz_mode_known || m_session.m_xyz_relative_mode;
     if (reset_xyz) output += "G90\n";
-    if (reset_xyz || m_session.m_e_relative_mode != relative_e) output += relative_e ? "M83\n" : "M82\n";
+    const bool write_e_mode = reset_xyz || !m_session.m_e_mode_known ||
+        m_session.m_e_relative_mode != relative_e;
+    if (write_e_mode) output += relative_e ? "M83\n" : "M82\n";
     DefaultGCodeFirmwareSession::GCodeStateInterpreter(m_session).apply(output);
+    // A confirmed E origin makes the E position usable in absolute E mode, not in relative E mode.
+    // A G92 can establish the E origin even if the E mode is set later in the script.
+    // If the E mode is still unknown after replay, the E origin is not confirmed.
+    // The next generated absolute E move resets E unless a later command establishes an E origin.
+    if (write_e_mode && m_session.m_current_extruder_idx && m_session.m_machine_e_origin_known)
+        m_session.m_e_position_known = !relative_e;
     const std::optional<MachineEnvelope> envelope = configured_machine_envelope(*m_config);
     if (envelope) output += m_session.encode_machine_envelope(*envelope);
     if (m_initial_tool == EXTRUDER_ID_UNKNOWN) return output;
-    output += m_session.select_extruder(m_initial_tool, true, &m_post_start_wrote_e_reset);
+    output += m_session.select_extruder(m_initial_tool, true);
     DefaultExtruder &tool = m_session.extruder(m_initial_tool);
     if (m_config->vector_int_or_default("disable_fan_first_layers", m_initial_tool, 0) > 0) {
         tool.fan().request_speed_percent(0.0);
@@ -454,7 +527,6 @@ std::string GCodePreamble::post_start()
     return output;
 }
 
-// Prepare and execute one script with borrowed producer values, firmware execution state and writable machine outputs; the returned text is owned by the caller, while missing host options, parser errors and state failures propagate without retaining producer ownership.
 std::string GCodePreamble::process_script(
     gcode_script_type script_type,
     const std::string &script,
@@ -580,11 +652,12 @@ std::string GCodePreamble::process_script(
         config.set("e_position", old_e_positions);
 
     const bool defer_to_reader = overrides != nullptr && m_session.m_gcode_reader_service != nullptr;
+    const bool startup = m_in_preamble && script_type == GCODE_SCRIPT_TYPE_START_GCODE;
+    const bool automatic_startup = startup && !m_config->bool_or_default("start_gcode_manual", false);
     DefaultGCodeFirmwareSession::GCodeStateInterpreter interpreter(m_session, defer_to_reader);
     m_session.m_script_processing_tool = processing_tool;
     std::string prefix;
     std::string output;
-    const bool startup = m_in_preamble && script_type == GCODE_SCRIPT_TYPE_START_GCODE;
     try {
         output = context.process(resolved_script, processing_tool);
         if (startup) {
@@ -592,9 +665,13 @@ std::string GCodePreamble::process_script(
             m_start_written = true;
             prefix = m_session.write_pre_start(output);
         }
-        if (overrides != nullptr)
-            overrides->tool_selected = false;
-        interpreter.apply(output, overrides);
+        // A reused overrides object must not keep a tool choice from a previous script.
+        if (overrides != nullptr) {
+            overrides->tool_choice = ScriptOverrides::ToolChoice::None;
+            overrides->tool_choice_line = 0;
+        }
+        interpreter.apply(output, overrides, script_type == GCODE_SCRIPT_TYPE_TOOLCHANGE_GCODE,
+            automatic_startup);
         m_session.m_script_processing_tool.reset();
     } catch (...) {
         m_session.m_script_processing_tool.reset();
@@ -692,15 +769,13 @@ std::string GCodePreamble::process_script(
         output.pop_back();
     if (!output.empty())
         output += '\n';
-    m_post_start_wrote_e_reset = false;
-    const std::string suffix = startup ? m_session.write_post_start() : std::string();
-    if (m_post_start_wrote_e_reset && overrides != nullptr) {
-        // The emitted reset also supersedes assignments from a previous owner of a shared E axis.
-        if (m_session.m_single_extruder_multi_material)
-            std::fill(overrides->e_positions.begin(), overrides->e_positions.end(), std::nullopt);
-        else
-            overrides->e_positions[m_initial_tool].reset();
-    }
+    // A firmware override of write_post_start() can add a startup ending even in manual startup.
+    // Call it, or defer it for replay, on every startup script regardless of start_gcode_manual.
+    const bool defer_suffix = startup && defer_to_reader;
+    if (overrides != nullptr)
+        overrides->defer_startup_suffix = defer_suffix;
+    const std::string suffix = startup && !defer_suffix ?
+        m_session.write_post_start() : std::string();
     return prefix + output + suffix;
 }
 

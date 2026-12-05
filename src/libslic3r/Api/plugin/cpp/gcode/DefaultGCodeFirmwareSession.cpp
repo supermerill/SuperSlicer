@@ -92,9 +92,10 @@ scripts through these events. A comment event does not enter the Reader.
         |   |-- GCodeReaderService::read(): replay from the saved coordinates;
         |   |   events establish retraction deltas and the final state confirms cached values
         |   `-- synchronize_reader_private_state(): import dialect-specific values
-        |-- select_extruder(): choose a pending group tool if the script did not
-        |   select one and the tool is still unknown or unchanged
-        `-- apply assigned extrusion values after moving the shared state to its owner
+        |-- select_extruder(): recover a tool logically before applying script assignments
+        |-- apply assigned extrusion values after moving the shared state to its owner
+        `-- write_post_start(): call the startup hook only if defer_startup_suffix is set;
+            the base hook emits automatic commands only when start_gcode_manual is false
 
     write_leaf_geometry() / write_deposit()
         |-- prepare_extrusion_axis_for_move(): restore units, E mode and absolute E origin
@@ -103,10 +104,17 @@ scripts through these events. A comment event does not enter the Reader.
 
 Without a Reader, script events use the local interpreter in GCodePreamble.cpp.
 A direct SDK call to process_script() uses that interpreter without replay.
-Unknown values clear their caches so the next generated command can establish
-them. The final state returned by the Reader is not enough to reconstruct
+The session clears its caches for values absent from the final state so the
+next generated command can establish them. An unknown-command diagnostic alone
+changes no state. The final state returned by the Reader is not enough to reconstruct
 retractions or the order of E changes on a shared axis. A Reader error or
 cancellation aborts export; the session does not roll back its changes.
+
+When recovery is enabled, an invalidation can hide the last explicit tool choice.
+The session restores that tool without emitting a selection command, or falls
+back to the group tool if the script made no explicit choice. Deselection leaves
+the tool unknown unless a later Reader event identifies a tool. A named activation
+needs the Reader to resolve the name.
 
 Every output fragment is generated before its corresponding state is marked as
 encoded. If an encoder throws, the caller receives an error and the session
@@ -478,6 +486,7 @@ void DefaultGCodeFirmwareSession::setup(const Config &config)
     const int32_t e_precision = std::clamp(config.int_or_default("gcode_precision_e", 5), 0, max_precision);
     m_formatter.reset(new GCodeFormatter(uint16_t(xyz_precision), uint16_t(e_precision)));
     m_current_extruder_idx.reset();
+    m_tool_deselected = false;
     m_semm_retraction_owner.reset();
     m_pending_custom_toolchange_tool.reset();
     m_layer_print_z = 0;
@@ -723,11 +732,6 @@ std::string DefaultGCodeFirmwareSession::write_seam_marker(const ExtrusionEntity
         format_number(serialized_start.y, precision) + "\n";
 }
 
-// Borrow a valid tool group, select its tool or leave it for the ordered script,
-// and return owned selection text. A source height replaces script height only when an ordered extrusion
-// has one. Uninitialized state, an invalid tool or encoder failure propagates;
-// selection failure follows the height update, and the borrowed group is not
-// retained.
 std::string DefaultGCodeFirmwareSession::begin_tool_group(const ConstPrintingToolGroup &tool_group)
 {
     m_pending_custom_toolchange_tool.reset();
@@ -738,11 +742,16 @@ std::string DefaultGCodeFirmwareSession::begin_tool_group(const ConstPrintingToo
         m_layer_height = *source_height;
     const bool custom_toolchange = has_toolchange_script(tool_group.events().before());
     const bool ordered_toolchange = tool_group_has_semantic_toolchange(tool_group);
-    if (!ordered_toolchange && custom_toolchange && defers_tool_selection_for_toolchange_script() &&
-        (!m_current_extruder_idx || *m_current_extruder_idx != tool_group.extruder_id())) {
+    const bool defer_selection = defers_tool_selection_for_toolchange_script();
+    // Keep the planned tool for the script only when no ordered command already owns selection.
+    if (!ordered_toolchange && custom_toolchange &&
+        ((defer_selection && m_current_extruder_idx != tool_group.extruder_id()) ||
+         (m_gcode_reader_service != nullptr &&
+          (defer_selection || recovers_tool_selection_after_toolchange_script())))) {
         (void)extruder(tool_group.extruder_id());
         m_pending_custom_toolchange_tool = tool_group.extruder_id();
-        return {};
+        if (defer_selection)
+            return {};
     }
     const std::string output = ordered_toolchange ? std::string() :
         select_extruder(tool_group.extruder_id(), !custom_toolchange);
@@ -1098,14 +1107,8 @@ std::vector<double> DefaultGCodeFirmwareSession::filament_used_mm() const
     return used;
 }
 
-// Resolve a configured tool, optionally emit its selection, transfer shared SEMM
-// state and settle its filament interval. An opt-in in-tree block closure requests
-// reopening before the next geometry. Invalid IDs or encoders throw; absolute-E
-// output resets only E coordinates, and selecting the current tool writes nothing.
-std::string DefaultGCodeFirmwareSession::select_extruder(extruder_index_t tool_id, bool emit_command, bool *wrote_e_reset)
+std::string DefaultGCodeFirmwareSession::select_extruder(extruder_index_t tool_id, bool emit_command)
 {
-    if (wrote_e_reset != nullptr)
-        *wrote_e_reset = false;
     DefaultExtruder &selected = extruder(tool_id);
     if (m_current_extruder_idx && *m_current_extruder_idx == tool_id)
         return {};
@@ -1129,12 +1132,8 @@ std::string DefaultGCodeFirmwareSession::select_extruder(extruder_index_t tool_i
     // derived encoder may throw without leaving the session on a fictive tool.
     std::string output = emit_command ? encode_tool_change(selected.id()) : std::string();
     const bool reset_e = !output.empty() && m_e_mode_known && !m_e_relative_mode;
-    if (reset_e) {
-        const std::string reset = encode_extrusion_axis_reset();
-        output += reset;
-        if (wrote_e_reset != nullptr)
-            *wrote_e_reset = !reset.empty();
-    }
+    if (reset_e)
+        output += encode_extrusion_axis_reset();
     if (m_single_extruder_multi_material && previous != nullptr) {
         selected.synchronize_runtime_from(*previous);
         // Native G10/G11 has one binary physical state in addition to the E
@@ -1150,6 +1149,9 @@ std::string DefaultGCodeFirmwareSession::select_extruder(extruder_index_t tool_i
     if (m_single_extruder_multi_material)
         m_semm_retraction_owner = tool_id;
     synchronize_selected_extruder_state(previous, selected);
+    // A local deselection can hide a return to the same tool.
+    if (m_tool_deselected && reconciles_fan_per_tool_activation())
+        selected.fan().clear_encoded();
     if (reset_e) {
         // Reset after SEMM state transfer so the copied coordinate cannot
         // replace the zero just emitted. Retraction and restart extras survive.
@@ -1157,6 +1159,7 @@ std::string DefaultGCodeFirmwareSession::select_extruder(extruder_index_t tool_i
         m_e_position_known = true;
     }
     m_current_extruder_idx = tool_id;
+    m_tool_deselected = false;
     if (!m_single_extruder_multi_material)
         m_machine_e_origin_known = false;
     settle_filament_usage();
@@ -1932,10 +1935,6 @@ std::string DefaultGCodeFirmwareSession::write_special_command(
     throw std::invalid_argument("An extrusion tree contains an unknown special command.");
 }
 
-// Borrow stored script/text, process and reconcile its machine effects, then
-// return emitted text. Toolchange scripts establish an absolute E origin before
-// later E preparation; coordinate resets preserve debt/extras. Invalid script
-// metadata, processing or Reader reconciliation throws without taking ownership.
 std::string DefaultGCodeFirmwareSession::write_custom_gcode(
     const ExtrusionEntity &entity,
     const EPropertyCustomGcode &custom_gcode)
@@ -1974,17 +1973,45 @@ std::string DefaultGCodeFirmwareSession::write_custom_gcode(
             (replay_with_reader || toolchange_script) ? &overrides : nullptr);
         if (!output.empty() && output.back() != '\n')
             output += '\n';
-        bool script_selected_tool = !replay_with_reader && overrides.tool_selected;
+        std::optional<extruder_index_t> last_script_tool;
+        uint32_t last_script_tool_line = 0;
         synchronize_after_custom_gcode(output, &initial_items,
-            toolchange_script && m_pending_custom_toolchange_tool ? &script_selected_tool : nullptr,
+            toolchange_script ? &last_script_tool : nullptr,
+            toolchange_script ? &last_script_tool_line : nullptr,
             &overrides.position_axes);
         if (output.empty())
             apply_script_position(overrides.position_axes);
-        if (toolchange_script && m_pending_custom_toolchange_tool) {
-            const extruder_index_t pending_tool = *m_pending_custom_toolchange_tool;
+        if (toolchange_script) {
+            using ToolChoice = GCodePreamble::ScriptOverrides::ToolChoice;
+            const std::optional<extruder_index_t> pending_tool = m_pending_custom_toolchange_tool;
             m_pending_custom_toolchange_tool.reset();
-            if (!script_selected_tool && (!m_current_extruder_idx || m_current_extruder_idx == pre_script_tool))
-                output += select_extruder(pending_tool, false);
+            // An earlier selection cannot undo deselection or recover an unresolved name.
+            switch (overrides.tool_choice) {
+            case ToolChoice::Deselect:
+            case ToolChoice::NamedSelect:
+                if (last_script_tool && (last_script_tool_line > overrides.tool_choice_line ||
+                    (overrides.tool_choice == ToolChoice::NamedSelect &&
+                     last_script_tool_line == overrides.tool_choice_line))) {
+                    if (!m_current_extruder_idx)
+                        output += select_extruder(*last_script_tool, false);
+                } else if (overrides.tool_choice == ToolChoice::Deselect || !replay_with_reader) {
+                    // Explicit deselection (T-1) with no following tool leaves the tool unknown.
+                    // Without Reader replay, ACTIVATE_EXTRUDER cannot be resolved.
+                    // In both cases, no tool is established.
+                    m_current_extruder_idx.reset();
+                    settle_filament_usage();
+                }
+                break;
+            case ToolChoice::Select:
+                if (pending_tool && !m_current_extruder_idx)
+                    output += select_extruder(overrides.selected_tool, false);
+                break;
+            case ToolChoice::None:
+                if (pending_tool && (!m_current_extruder_idx ||
+                    (!last_script_tool && m_current_extruder_idx == pre_script_tool)))
+                    output += select_extruder(*pending_tool, false);
+                break;
+            }
         }
         // Apply each assigned field after any transfer of shared extrusion state.
         if (replay_with_reader)
@@ -2021,6 +2048,10 @@ std::string DefaultGCodeFirmwareSession::write_custom_gcode(
         }
         if (!overrides.e_positions.empty())
             m_usage_start_mm = m_usage_tool ? extruder(*m_usage_tool).extrusion_axis().used_filament() : 0.0;
+        // write_post_start() sees the replayed state. Any G92 it emits overrides the script's
+        // E assignments above.
+        if (overrides.defer_startup_suffix)
+            output += write_post_start();
         if (toolchange_script && m_current_extruder_idx) {
             // Always establish a fresh origin after an absolute tool change script.
             m_e_position_known = false;
@@ -2121,7 +2152,8 @@ std::vector<raw_gcode_reader_event_item> DefaultGCodeFirmwareSession::build_read
 }
 
 void DefaultGCodeFirmwareSession::synchronize_after_custom_gcode(const std::string &text,
-    const std::vector<raw_gcode_reader_event_item> *initial_items, bool *script_selected_tool,
+    const std::vector<raw_gcode_reader_event_item> *initial_items, std::optional<extruder_index_t> *last_script_tool,
+    uint32_t *last_script_tool_line,
     const std::array<std::optional<double>, 3> *assigned_axes)
 {
     if (text.empty() || m_gcode_reader_service == nullptr)
@@ -2250,7 +2282,7 @@ void DefaultGCodeFirmwareSession::synchronize_after_custom_gcode(const std::stri
             }
         }
         // Inspect events in replay order to measure E deltas and track shared
-        // hardware, tool selection and values invalidated by the script.
+        // hardware, tool selection and values explicitly invalidated by the script.
         observer = [&](const raw_gcode_reader_event &event) {
             const bool invalidate = event.kind == RAW_GCODE_READER_EVENT_INVALIDATE;
             const bool move = event.kind == RAW_GCODE_READER_EVENT_LINEAR_MOVE ||
@@ -2260,38 +2292,27 @@ void DefaultGCodeFirmwareSession::synchronize_after_custom_gcode(const std::stri
             uint32_t heater_items = 0;
             std::optional<uint32_t> event_heater_target;
             bool identifies_heater_target = false;
+            // Each Reader event lists state items first and the line number last.
+            // Read the line number first so recorded tool updates get their event's line.
+            for (uint32_t i = 0; i < event.item_count; ++i) {
+                if (event.items[i].type == RAW_GCODE_READER_ITEM_LINE_NUMBER)
+                    line = static_cast<uint32_t>(event.items[i].value);
+            }
             for (uint32_t i = 0; i < event.item_count; ++i) {
                 const raw_gcode_reader_event_item &item = event.items[i];
-                if (event.kind == RAW_GCODE_READER_EVENT_DIAGNOSTIC &&
-                    item.type == RAW_GCODE_READER_ITEM_DIAGNOSTIC_TYPE &&
-                    item.value == RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND) {
-                    observed_tool.reset();
-                    observed_units_known = false;
-                    std::fill(fan_reemit_required.begin(), fan_reemit_required.end(), 1);
-                    semm_e.reset();
-                    semm_e_written = false;
-                    std::fill(prior_e.begin(), prior_e.end(), std::nullopt);
-                    std::fill(reported_e.begin(), reported_e.end(), std::nullopt);
-                    std::fill(written_e.begin(), written_e.end(), 0);
-                    observed_xyz_absolute.reset();
-                    observed_e_absolute.reset();
-                    return;
-                }
                 if (item.type == RAW_GCODE_READER_ITEM_ACTIVE_TOOL) {
                     const std::optional<extruder_index_t> next = invalidate ?
                         std::nullopt : valid_tool(item.value);
-                    if (next && script_selected_tool != nullptr)
-                        *script_selected_tool = true;
-                    if (!next)
-                        std::fill(fan_reemit_required.begin(), fan_reemit_required.end(), 1);
-                    else if (next != observed_tool && !fan_reemit_required.empty())
+                    if (next && last_script_tool != nullptr && last_script_tool_line != nullptr) {
+                        *last_script_tool = next;
+                        *last_script_tool_line = line;
+                    }
+                    if (next && next != observed_tool && !fan_reemit_required.empty())
                         fan_reemit_required[*next] = 1;
                     observed_tool = next;
                     if (m_single_extruder_multi_material && next)
                         last_semm_tool = next;
                 }
-                if (item.type == RAW_GCODE_READER_ITEM_LINE_NUMBER)
-                    line = static_cast<uint32_t>(item.value);
                 if (item.type == RAW_GCODE_READER_ITEM_UNITS_MM) {
                     observed_units_known = !invalidate;
                     if (!invalidate)
@@ -2490,6 +2511,9 @@ void DefaultGCodeFirmwareSession::synchronize_after_custom_gcode(const std::stri
     // A reader may report a tool identifier that this print does not own.
     // Treat it as unknown instead of indexing outside m_extruders.
     m_current_extruder_idx = active_tool ? valid_tool(*active_tool) : std::nullopt;
+    // A confirmed tool supersedes deselection recorded during local script interpretation.
+    if (m_current_extruder_idx)
+        m_tool_deselected = false;
     if (m_single_extruder_multi_material && m_current_extruder_idx != observed_tool)
         missed_semm_e = true;
     if (m_single_extruder_multi_material && m_current_extruder_idx)

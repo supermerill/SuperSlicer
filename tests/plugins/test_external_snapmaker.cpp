@@ -246,11 +246,12 @@ TEST_CASE("CLI slices and exports with the packaged Snapmaker providers",
         next_layer == std::string::npos ? std::string::npos : next_layer - layer_end);
     std::smatch xyz_move;
     REQUIRE(std::regex_search(after_layer_script, xyz_move, xyz_command));
-    // WAIT_CHAMBER_TEMP is unknown to the reader. T0 restores the tool, not the units or XYZ mode.
+    // The unknown macro leaves the unit mode (G21) and XYZ positioning (G90) unchanged.
+    // Neither command is emitted again.
     const std::string before_xyz = after_layer_script.substr(0, xyz_move.position() + 1);
-    CHECK(before_xyz.find("\nG21\n") != std::string::npos);
-    CHECK(before_xyz.find("\nG90\n") != std::string::npos);
-    // Check that the selected firmware mirrors the part fan and emits the configured acceleration limits.
+    CHECK(before_xyz.find("\nG21\n") == std::string::npos);
+    CHECK(before_xyz.find("\nG90\n") == std::string::npos);
+    // Check that the firmware mirrors the part fan and emits the configured acceleration limits.
     CHECK(std::regex_search(gcode, std::regex(R"(\nM106 S([0-9]+)\nM106 P2 S\1\n)")));
     CHECK(gcode.find("\nM204 P1234 T2345 ; sets the initial shared acceleration") != std::string::npos);
 }
