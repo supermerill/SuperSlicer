@@ -3,10 +3,23 @@
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 
-// PluginUpdater discovers repository descriptions, downloads GitHub tags and
-// places selected archives in the core cache. Installation is deliberately
-// scheduled for the next launch because the current process may hold plugin
-// DLLs open.
+// PluginUpdater gives the package manager a view of repository and local plugin versions.
+// It discovers repository descriptions, downloads GitHub tags and caches selected archives.
+// Local folders and ZIPs enter the same version cache without a download.
+// Import makes a version available for selection; it does not schedule installation.
+// A separate selection schedules installation for the next launch because the current
+// process may still hold plugin libraries open.
+//
+// cache_plugin_directory() / cache_plugin_archive()
+//     start_plugin_change() reserves the package change until completion.
+//     enqueue_operation() runs the import on the updater worker.
+//         cache_plugin_directory_files() / cache_plugin_archive_files()
+//             prepare_plugin_cache() prepares the cache layout before publication.
+//             RepositoryPackageCache (RepositoryPackageCache.hpp) inspects and publishes
+//             the package with normalized description.ini and version.ini files.
+//             ZIPs are inspected at the top level, or in the sole top-level directory.
+//         reload_all_plugins() refreshes the available versions after a successful import.
+//     Completion releases the reservation and reports the result to the caller.
 
 #include "libslic3r/Updater/PluginUpdater.hpp"
 
@@ -925,6 +938,27 @@ void PluginUpdater::cache_plugin_directory(const boost::filesystem::path &packag
             "The plugin updater is shutting down."));
 }
 
+void PluginUpdater::cache_plugin_archive(const boost::filesystem::path &package_archive,
+                                         std::function<void(UpdaterError)> callback_result)
+{
+    std::function<void(UpdaterError)> complete;
+    if (!start_plugin_change("Plugin package import", std::move(callback_result), complete))
+        return;
+
+    const bool accepted = enqueue_operation(
+        [this, package_archive] {
+            UpdaterError result = cache_plugin_archive_files(package_archive);
+            if (result.succeeded())
+                reload_all_plugins();
+            return result;
+        },
+        complete);
+    if (!accepted)
+        complete(make_updater_error(
+            UpdaterError::Code::PreparationRejected,
+            "The plugin updater is shutting down."));
+}
+
 UpdaterError PluginUpdater::cache_plugin_directory_files(const boost::filesystem::path &package_directory)
 {
     if (!boost::filesystem::is_directory(package_directory))
@@ -937,6 +971,22 @@ UpdaterError PluginUpdater::cache_plugin_directory_files(const boost::filesystem
     if (!prepare_plugin_cache(boost::filesystem::path(data_dir()), error_message))
         return make_updater_error(UpdaterError::Code::Filesystem, std::move(error_message));
     if (!cache.cache_simple(package_directory, cached, error_message))
+        return make_updater_error(UpdaterError::Code::InvalidArchive, std::move(error_message));
+    return UpdaterError();
+}
+
+UpdaterError PluginUpdater::cache_plugin_archive_files(const boost::filesystem::path &package_archive)
+{
+    if (!boost::filesystem::is_regular_file(package_archive))
+        return make_updater_error(UpdaterError::Code::ArchiveUnavailable,
+                                  "The selected plugin package archive does not exist.");
+
+    RepositoryPackageCache cache(boost::filesystem::path(data_dir()), plugin_repository_cache_adapter());
+    std::string error_message;
+    RepositoryCachedVersion cached;
+    if (!prepare_plugin_cache(boost::filesystem::path(data_dir()), error_message))
+        return make_updater_error(UpdaterError::Code::Filesystem, std::move(error_message));
+    if (!cache.cache_archive(package_archive, std::nullopt, cached, error_message))
         return make_updater_error(UpdaterError::Code::InvalidArchive, std::move(error_message));
     return UpdaterError();
 }

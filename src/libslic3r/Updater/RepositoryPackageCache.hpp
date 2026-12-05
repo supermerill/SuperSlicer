@@ -118,8 +118,9 @@ public:
                       RepositoryCachedVersion &cached,
                       std::string &error_message) const;
 
-    // Import an archive. expected may identify the repository tag that caused
-    // the download; local archive imports omit it and use package metadata.
+    // Import an archive; expected gives the type, ID and versions from a download's repository tag
+    // or a bundled archive's name. Manual imports omit it. A flat local plugin without
+    // description.ini uses the sanitized archive stem as its package ID.
     bool cache_archive(const boost::filesystem::path &archive_path,
                        const std::optional<RepositoryPackageExpectation> &expected,
                        RepositoryCachedVersion &cached,

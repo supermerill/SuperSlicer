@@ -8,6 +8,12 @@
 // complete vendor workflow exposed to the preset-selection dialog. Functional
 // scenarios use isolated resource/data directories and real package archives,
 // so no test can modify the developer's installed presets.
+//
+// PluginUpdater local ZIP import tests
+//     write_test_zip() builds packages with files at the top level or in one or two directories.
+//     cache_plugin_archive() submits valid, invalid and missing archives.
+//     wait_for_pending_operations() lets the worker report the result before the
+//     test checks the result, cache contents, extraction cleanup and installation state.
 
 #include <catch2/catch.hpp>
 
@@ -3501,6 +3507,116 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     CHECK(plugin->available_packages.front().slicer_version == "1.0.0.0");
     CHECK_FALSE(plugin->available_packages.front().local_directory.empty());
     CHECK(http.pending_count() == 0);
+}
+
+TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
+                 "PluginUpdater imports a local package archive",
+                 "[plugins][updater][plugin-functional]")
+{
+    const std::string version = "1.0.0.0";
+    const auto entries = [&](const std::string &prefix) {
+        return std::vector<ZipEntry>{
+            {prefix + "description.ini", plugin_description_contents(plugin_id, version, slicer_version, false)},
+            {prefix + "version.ini", "[plugin]\npackage_version=" + version + "\nslicer_version=" + slicer_version +
+                "\n[abi]\nslic3r_plugin_types.h=" +
+                std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR) + "." +
+                std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR) + "\n"},
+            {prefix + plugin_library_filename(), "local archive library"}};
+    };
+
+    const std::string root = GENERATE(std::string(), std::string("local_archive_plugin/"));
+    CAPTURE(root);
+    const boost::filesystem::path archive = temporary.path() / "local_archive_plugin.zip";
+    REQUIRE(write_test_zip(archive, entries(root)));
+
+    std::optional<Slic3r::UpdaterError> import_error;
+    updater.cache_plugin_archive(archive, [&import_error](Slic3r::UpdaterError error) {
+        import_error = std::move(error);
+    });
+    updater.wait_for_pending_operations();
+    REQUIRE(import_error.has_value());
+    REQUIRE(import_error->succeeded());
+
+    const std::optional<Slic3r::PluginSync> plugin = updater.plugin(plugin_id);
+    REQUIRE(plugin.has_value());
+    REQUIRE(plugin->available_packages.size() == 1);
+    CHECK(plugin->available_packages.front().package_version == version);
+    CHECK(plugin->available_packages.front().slicer_version == slicer_version);
+    CHECK_FALSE(plugin->available_packages.front().local_directory.empty());
+    CHECK_FALSE(plugin->is_installed);
+    CHECK(read_activation_config().installed.count(plugin_id) == 0);
+    CHECK_FALSE(boost::filesystem::exists(data_directory / "plugins" / plugin_id));
+    const Slic3r::RepositoryPackageCache cache(data_directory,
+                                             Slic3r::plugin_repository_cache_adapter());
+    for (const boost::filesystem::directory_entry &entry :
+         boost::filesystem::directory_iterator(cache.type_directory()))
+        CHECK(entry.path().filename().string().find(".extract-") != 0);
+    CHECK(http.pending_count() == 0);
+}
+
+TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
+                 "PluginUpdater derives a stable package ID when the archive description is missing",
+                 "[plugins][updater][plugin-functional]")
+{
+    const boost::filesystem::path archive = temporary.path() / "my_plugin.zip";
+    const bool rooted = GENERATE(false, true);
+    const std::string expected_id = rooted ? "root_plugin" : "my_plugin";
+    const std::string prefix = rooted ? expected_id + "/" : "";
+    REQUIRE(write_test_zip(archive, {{prefix + plugin_library_filename(), "local archive library"}}));
+    const Slic3r::RepositoryPackageCache cache(data_directory,
+                                             Slic3r::plugin_repository_cache_adapter());
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        CAPTURE(attempt);
+        std::optional<Slic3r::UpdaterError> import_error;
+        updater.cache_plugin_archive(archive, [&import_error](Slic3r::UpdaterError error) {
+            import_error = std::move(error);
+        });
+        updater.wait_for_pending_operations();
+        REQUIRE(import_error.has_value());
+        REQUIRE(import_error->succeeded());
+
+        const std::optional<Slic3r::PluginSync> plugin = updater.plugin(expected_id);
+        REQUIRE(plugin.has_value());
+        CHECK(plugin->description.id == expected_id);
+        CHECK(plugin->available_packages.size() == 1);
+        CHECK(cache.scan().size() == 1);
+    }
+}
+
+TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
+                 "PluginUpdater rejects invalid or missing local package archives",
+                 "[plugins][updater][plugin-functional]")
+{
+    const boost::filesystem::path archive = temporary.path() / "unusable.zip";
+    Slic3r::UpdaterError::Code expected = Slic3r::UpdaterError::Code::InvalidArchive;
+    SECTION("The file is not a ZIP") {
+        write_test_file(archive, "not a ZIP archive");
+    }
+    SECTION("The ZIP has two root directories") {
+        REQUIRE(write_test_zip(archive, {
+            {std::string("first/") + plugin_library_filename(), "first library"},
+            {std::string("second/") + plugin_library_filename(), "second library"}}));
+    }
+    SECTION("The ZIP is missing") {
+        expected = Slic3r::UpdaterError::Code::ArchiveUnavailable;
+    }
+
+    std::optional<Slic3r::UpdaterError> import_error;
+    updater.cache_plugin_archive(archive, [&import_error](Slic3r::UpdaterError error) {
+        import_error = std::move(error);
+    });
+    updater.wait_for_pending_operations();
+    REQUIRE(import_error.has_value());
+    CHECK(import_error->code == expected);
+    CHECK_FALSE(updater.plugin(plugin_id).has_value());
+    const Slic3r::RepositoryPackageCache cache(data_directory,
+                                             Slic3r::plugin_repository_cache_adapter());
+    CHECK(cache.scan().empty());
+    if (boost::filesystem::exists(cache.type_directory())) {
+        for (const boost::filesystem::directory_entry &entry :
+             boost::filesystem::directory_iterator(cache.type_directory()))
+            CHECK(entry.path().filename().string().find(".extract-") != 0);
+    }
 }
 
 TEST_CASE("PluginUpdater exposes exact bundled Python runtime read-only",

@@ -143,6 +143,12 @@ public:
     // callers must marshal it to their owner thread.
     void cache_plugin_directory(const boost::filesystem::path &package_directory,
                                 std::function<void(UpdaterError)> callback_result);
+    // Cache a flat or single-root plugin ZIP with normalized metadata.
+    // Then try to refresh the version list.
+    // Completion runs on the worker for accepted work or immediately on the calling thread if busy
+    // or stopping; GUI callers must dispatch it to the GUI thread.
+    void cache_plugin_archive(const boost::filesystem::path &package_archive,
+                              std::function<void(UpdaterError)> callback_result);
     void install_plugin(const std::string &plugin_id,
                         const PluginAvailable &version,
                         std::function<void(UpdaterError)> callback_result);
@@ -172,6 +178,8 @@ private:
                              std::function<void(UpdaterError)> callback_result,
                              std::function<void(UpdaterError)> &complete);
     UpdaterError cache_plugin_directory_files(const boost::filesystem::path &package_directory);
+    // Import a plugin ZIP into the version cache after extraction and validation.
+    UpdaterError cache_plugin_archive_files(const boost::filesystem::path &package_archive);
     void schedule_cached_plugin_install_async(const std::string &plugin_id,
                                               const PluginAvailable &version,
                                               std::function<void(UpdaterError)> callback_result);
