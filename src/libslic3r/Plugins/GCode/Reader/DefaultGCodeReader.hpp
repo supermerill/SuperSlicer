@@ -13,8 +13,9 @@ Built-in G-code reader registration
 
 The default provider supplies the conservative fallback used when probing does
 not identify a firmware dialect. It inherits all supported commands from the
-common parser and deliberately adds none: an extension it cannot model must
-invalidate portable state instead of being guessed harmless.
+common parser and adds none. An unrecognized command reports a diagnostic
+without changing recorded state. The diagnostic does not mean the command
+has no effect on the machine.
 
     PluginLoader -> register_builtin_gcode_reader_plugins()
                  -> Orchestrator stores all eight providers

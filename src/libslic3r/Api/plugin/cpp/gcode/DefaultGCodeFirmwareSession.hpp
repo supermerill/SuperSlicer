@@ -363,10 +363,8 @@ private:
     class ExtrusionWriterVisitor;
     class GCodeStateInterpreter;
 
-    // Select a tool, transfer SEMM runtime, settle filament usage and reset absolute E after emitted selections.
-    // If wrote_e_reset is not null, set *wrote_e_reset to true when the tool selection writes
-    // a new E origin, and false otherwise.
-    std::string select_extruder(extruder_index_t tool_id, bool emit_command = true, bool *wrote_e_reset = nullptr);
+    // Select a tool, transfer SEMM state, settle usage, and reset E on emitted absolute changes.
+    std::string select_extruder(extruder_index_t tool_id, bool emit_command = true);
     // Find the first geometric leaf of a borrowed group. The first non-empty group
     // establishes the sequence; later groups without explicit Travel geometry rise
     // vertically to bounded running-height clearance, then move XY at that height.

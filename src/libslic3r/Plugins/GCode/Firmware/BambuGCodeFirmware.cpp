@@ -179,7 +179,7 @@ it, synchronize_reader_private_state() adopts the speed the Reader reports, so t
 next change is compared with the real fan. The speed becomes unknown (and is
 written again at the next point outside any block) when the script changed it
 inside an object block, as a cancelled object skips the block, or when the Reader
-lost it (an unknown command discards the exported item). A pending speed is never
+invalidated it (for example, after an unmodeled probing move). A pending speed is never
 written from inside a block: it waits for the next object opening or tool group.
 This includes the speed of a new filament after a TOOLCHANGE inside the tree of a
 labelled object: the tool change closes the block, and the new speed is written
@@ -467,7 +467,7 @@ void BambuGCodeFirmwareSession::append_reader_private_state(
 //    block: the script may be skipped with a cancelled object, so the real speed
 //    is unknown and the wanted speed is written again outside any block;
 //  - the item is absent although a speed was exported: no final value is known
-//    (the Reader lost it, for instance after an unknown command), so the real
+//    (the Reader invalidated it, for instance after an unmodeled probing move), so the real
 //    speed is unknown.
 // An item absent when nothing was exported leaves the cache unknown as it was. The
 // exhaust fan has no state to follow, and a disabled platter fan is not tracked.

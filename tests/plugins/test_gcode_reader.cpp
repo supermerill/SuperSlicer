@@ -59,6 +59,8 @@ real run payload and capture the same callbacks that the host implements.
 Viewer material tests use Print settings to distinguish single-extruder
 multi-material (SEMM) shared retraction debt from independent tool debts,
 and compare role/tool volumes with the existing length and mass totals.
+Unknown-command cases compare the recorded values before and after a diagnostic.
+Explicit invalidation cases check which values the Reader discards.
 
 Representative direct calls (branches are not a timeline):
 
@@ -69,6 +71,7 @@ Representative direct calls (branches are not a timeline):
         |-- print.config()
         |-- config.nozzle_diameter.set()
         `-- execute_reader()
+            `-- check_same_machine_state(): compare all values except the line number
 
 The C++ client observer tests copy borrowed events before callbacks return,
 compare them with direct provider execution, and replay their deltas. RepRap
@@ -1422,26 +1425,103 @@ TEST_CASE("Legacy custom markers and matching commands produce one semantic acti
     CHECK(klipper_probe.observed.front().line_number == 0);
 }
 
-TEST_CASE("G-code reader invalidates stale state after an unknown command",
+TEST_CASE("G-code reader preserves machine state after an unknown command",
           "[plugins][gcode][reader]")
 {
     ensure_plugin_test_runtime_initialized();
     std::vector<raw_gcode_reader_event_item> initial_items;
-    const raw_gcode_reader_state initial = initial_state(initial_items);
+    raw_gcode_reader_state initial = initial_state(initial_items);
+    initial_items.push_back({RAW_GCODE_READER_ITEM_FAN_SPEED, 0, 42.0});
+    initial_items.push_back({RAW_GCODE_READER_ITEM_CUSTOM_BEGIN + 0x700001u, 12, 3.5});
+    initial.items = initial_items.data();
+    initial.item_count = static_cast<uint32_t>(initial_items.size());
     ReaderProbe probe;
     probe.chunks = {"M900 K0.05\n"};
     REQUIRE(execute_default_reader(probe, initial) == RAW_PLUGIN_EXECUTION_SUCCESS);
     REQUIRE(probe.final_state);
     const slic3r_api::GCodeStateTracker &state = *probe.final_state;
 
-    CHECK_FALSE(state.x().has_value());
-    CHECK_FALSE(state.active_tool().has_value());
+    check_same_machine_state(slic3r_api::GCodeStateTracker(initial), state);
     CHECK(state.line_number() == 1u);
-    REQUIRE(probe.observed.size() == 2);
+    REQUIRE(probe.observed.size() == 1);
     CHECK(probe.observed[0].kind == RAW_GCODE_READER_EVENT_DIAGNOSTIC);
     CHECK(probe.observed[0].diagnostic ==
           RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
-    CHECK(probe.observed[1].kind == RAW_GCODE_READER_EVENT_INVALIDATE);
+}
+
+TEST_CASE("T-1 deselects only the active tool in RepRap, Klipper and Snapmaker Readers",
+          "[plugins][gcode][reader]")
+{
+    ensure_plugin_test_runtime_initialized();
+    const std::string reader = GENERATE(std::string("gcode.reader.reprap"),
+        std::string("gcode.reader.klipper"), std::string("gcode.reader.snapmaker"));
+    CAPTURE(reader);
+    std::vector<raw_gcode_reader_event_item> items;
+    raw_gcode_reader_state initial = initial_state(items,
+        reader == "gcode.reader.reprap" ? reprap_reader_state_id() : GCODE_READER_STATE_ID_PORTABLE);
+    items.push_back({RAW_GCODE_READER_ITEM_FAN_SPEED, 1, 40.0});
+    initial.items = items.data();
+    initial.item_count = static_cast<uint32_t>(items.size());
+    ReaderProbe probe;
+    probe.chunks = {"T1\n"};
+    REQUIRE(execute_reader(reader.c_str(), probe, initial) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE(probe.final_state);
+    REQUIRE(probe.final_state->active_tool() == 1u);
+    REQUIRE(probe.final_state->fan_speed(1) == Approx(40.0));
+
+    ReaderProbe deselect;
+    deselect.chunks = {"T-1\n"};
+    REQUIRE(execute_reader(reader.c_str(), deselect, probe.final_state->state()) ==
+            RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE(deselect.final_state);
+    CHECK_FALSE(deselect.final_state->active_tool());
+    REQUIRE(deselect.observed.size() == 1);
+    CHECK(deselect.observed.front().kind == RAW_GCODE_READER_EVENT_INVALIDATE);
+    CHECK_FALSE(deselect.observed.front().diagnostic);
+    std::map<std::pair<uint32_t, uint32_t>, double> expected = machine_items(*probe.final_state);
+    expected.erase({RAW_GCODE_READER_ITEM_ACTIVE_TOOL, 0});
+    CHECK(machine_items(*deselect.final_state) == expected);
+}
+
+TEST_CASE("Unknown heater names still invalidate Klipper and Snapmaker Reader state",
+          "[plugins][gcode][reader][snapmaker][heater]")
+{
+    ensure_plugin_test_runtime_initialized();
+    const char *reader = GENERATE("gcode.reader.klipper", "gcode.reader.snapmaker");
+    CAPTURE(reader);
+    Print print;
+    std::vector<raw_gcode_reader_event_item> items;
+    const raw_gcode_reader_state initial = initial_state(items);
+    ReaderProbe probe;
+    probe.chunks = {"SET_HEATER_TEMPERATURE HEATER=unknown_hotend TARGET=210\n"};
+    REQUIRE(execute_reader(reader, probe, initial, &print) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE(probe.final_state);
+    REQUIRE(probe.observed.size() == 2);
+    CHECK(probe.observed.front().diagnostic == RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_TOOL);
+    CHECK(probe.observed.back().kind == RAW_GCODE_READER_EVENT_INVALIDATE);
+    CHECK_FALSE(probe.final_state->active_tool());
+    CHECK_FALSE(probe.final_state->x());
+    CHECK_FALSE(probe.final_state->e(0));
+}
+
+TEST_CASE("Unknown macros preserve tool 1 in Klipper and Snapmaker Readers",
+          "[plugins][gcode][reader][snapmaker]")
+{
+    ensure_plugin_test_runtime_initialized();
+    const char *reader = GENERATE("gcode.reader.klipper", "gcode.reader.snapmaker");
+    CAPTURE(reader);
+    std::vector<raw_gcode_reader_event_item> items;
+    const raw_gcode_reader_state initial = initial_state(items);
+    ReaderProbe probe;
+    probe.chunks = {"T1\nCUSTOM_STATUS_MACRO\nG1 X4 E2\n"};
+    REQUIRE(execute_reader(reader, probe, initial) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE(probe.final_state);
+    CHECK(probe.final_state->active_tool() == 1u);
+    CHECK(probe.final_state->e(1) == Approx(2.0));
+    CHECK(probe.final_state->e(0) == Approx(0.0));
+    REQUIRE(probe.observed.size() == 3);
+    CHECK(probe.observed[1].diagnostic == RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
+    CHECK(observed_event_count(probe, RAW_GCODE_READER_EVENT_INVALIDATE) == 0);
 }
 
 TEST_CASE("Built-in readers recognize homing and motor commands",
@@ -1622,7 +1702,7 @@ TEST_CASE("Bambu G-code reader keeps state across Bambu-only commands",
         CHECK(state.active_tool() == 0u);
     }
 
-    SECTION("the Marlin 2 reader reports each of them and invalidates the state") {
+    SECTION("the Marlin 2 reader reports each of them without invalidating state") {
         ReaderProbe probe;
         probe.chunks = {source};
         REQUIRE(execute_reader("gcode.reader.marlin2", probe, initial) ==
@@ -1632,11 +1712,11 @@ TEST_CASE("Bambu G-code reader keeps state across Bambu-only commands",
             if (event.diagnostic == RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND)
                 ++unknown_commands;
         CHECK(unknown_commands == bambu_only_commands);
-        CHECK(observed_event_count(probe, RAW_GCODE_READER_EVENT_INVALIDATE) ==
-              bambu_only_commands);
+        CHECK(observed_event_count(probe, RAW_GCODE_READER_EVENT_INVALIDATE) == 0);
+        CHECK(observed_event_count(probe, RAW_GCODE_READER_EVENT_LINEAR_MOVE) == 4);
     }
 
-    SECTION("the viewer keeps every segment only with the Bambu reader") {
+    SECTION("both readers keep every viewer segment, but only Marlin warns") {
         GCodeReaderService service(Orchestrator::instance(), nullptr);
         const GCodeProcessorResult bambu = service.read_for_viewer(
             "gcode.reader.bambu", source);
@@ -1645,7 +1725,7 @@ TEST_CASE("Bambu G-code reader keeps state across Bambu-only commands",
         const GCodeProcessorResult marlin = service.read_for_viewer(
             "gcode.reader.marlin2", source);
         CHECK_FALSE(marlin.reader_diagnostics.empty());
-        CHECK(marlin.moves.size() < 4);
+        CHECK(marlin.moves.size() == bambu.moves.size());
     }
 }
 
@@ -1988,8 +2068,9 @@ TEST_CASE("Bambu G-code reader treats the listed commands as neutral",
         check_same_machine_state(before, *probe.final_state);
     }
 
-    // Probing, the Z offset and a toolhead path move or change the frame: they stay unknown. The
-    // neighbours M620.12 and M622.2 of listed sub-codes show that the comparison is exact.
+    // Known commands that move the head or change the Z offset report a diagnostic and
+    // invalidate state. Unrecognized commands that resemble listed Bambu sub-codes
+    // report only an unknown-command diagnostic.
     for (const char *command : {"G29", "G29.1 Z0.1", "M620.1 X54 Y0 F21000 P0",
                                 "M620.1 X54", "M620.1 Y0", "M620.1 Z2",
                                 "M620.12 A0", "M622.2 S1"}) {
@@ -2000,11 +2081,18 @@ TEST_CASE("Bambu G-code reader treats the listed commands as neutral",
         REQUIRE(execute_reader("gcode.reader.bambu", probe, initial) ==
                 RAW_PLUGIN_EXECUTION_SUCCESS);
         REQUIRE(probe.final_state);
-        REQUIRE(probe.observed.size() == 2);
+        const bool invalidates = std::string_view(command) != "M620.12 A0" &&
+                                 std::string_view(command) != "M622.2 S1";
+        REQUIRE(probe.observed.size() == (invalidates ? 2u : 1u));
         CHECK(probe.observed[0].diagnostic ==
-              RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
-        CHECK(probe.observed[1].kind == RAW_GCODE_READER_EVENT_INVALIDATE);
-        CHECK_FALSE(probe.final_state->x());
+              (invalidates ? RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT :
+                             RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND));
+        if (invalidates) {
+            CHECK(probe.observed[1].kind == RAW_GCODE_READER_EVENT_INVALIDATE);
+            CHECK_FALSE(probe.final_state->x());
+        } else {
+            check_same_machine_state(before, *probe.final_state);
+        }
     }
 }
 
@@ -2483,7 +2571,7 @@ TEST_CASE("Dialect G-code readers preserve state across recognized control comma
 
     const slic3r_api::GCodeStateTracker unknown_marlin = read_gcode(
         orchestrator, nullptr, "gcode.reader.marlin2", initial, "M9999\n");
-    CHECK_FALSE(unknown_marlin.x());
+    check_same_machine_state(slic3r_api::GCodeStateTracker(initial), unknown_marlin);
 }
 
 TEST_CASE("G-code reader detection uses confidence priority and stable identifiers",
@@ -2663,7 +2751,7 @@ TEST_CASE("C++ Reader observers match provider events and replay the final state
     std::vector<raw_gcode_reader_event_item> initial_items;
     const raw_gcode_reader_state initial = initial_state(initial_items);
     // End with an event-producing command and no final newline so replay also matches LINE_NUMBER.
-    const std::string text = "G1 X5 F600\nM9999\nG92 X1 Y2 Z3 E0\nG1 X9 E1";
+    const std::string text = "G1 X5 F600\nM9999\nG92 X1 Y2 Z3 E0\nG1 X9 E1\nT-1";
     ReaderProbe oracle;
     oracle.chunks = {text};
     REQUIRE(execute_default_reader(oracle, initial) == RAW_PLUGIN_EXECUTION_SUCCESS);
@@ -2698,6 +2786,7 @@ TEST_CASE("C++ Reader observers match provider events and replay the final state
     REQUIRE(observed.observed.size() == oracle.observed.size());
     bool diagnostic_seen = false;
     bool invalidation_seen = false;
+    bool unknown_invalidated = false;
     slic3r_api::GCodeStateTracker replay(initial);
     for (size_t index = 0; index < oracle.observed.size(); ++index) {
         CAPTURE(index);
@@ -2708,14 +2797,23 @@ TEST_CASE("C++ Reader observers match provider events and replay the final state
         check_reader_items(actual.items.data(), static_cast<uint32_t>(actual.items.size()),
                            expected.items.data(), static_cast<uint32_t>(expected.items.size()));
         diagnostic_seen |= actual.kind == RAW_GCODE_READER_EVENT_DIAGNOSTIC && actual.line_number == 1;
-        invalidation_seen |= actual.kind == RAW_GCODE_READER_EVENT_INVALIDATE && actual.line_number == 1;
+        invalidation_seen |= actual.kind == RAW_GCODE_READER_EVENT_INVALIDATE && actual.line_number == 4;
+        unknown_invalidated |= actual.kind == RAW_GCODE_READER_EVENT_INVALIDATE && actual.line_number == 1;
         const raw_gcode_reader_event event = {
             actual.kind, actual.items.data(), static_cast<uint32_t>(actual.items.size())
         };
-        replay.apply(event);
+        if (actual.kind == RAW_GCODE_READER_EVENT_DIAGNOSTIC && actual.line_number == 1) {
+            const slic3r_api::GCodeStateTracker before(replay);
+            replay.apply(event);
+            check_same_machine_state(before, replay);
+        } else {
+            replay.apply(event);
+        }
     }
     CHECK(diagnostic_seen);
+    CHECK_FALSE(unknown_invalidated);
     CHECK(invalidation_seen);
+    CHECK_FALSE(final->active_tool());
     check_reader_items(final->state().items, final->state().item_count,
                        oracle.final_state->state().items, oracle.final_state->state().item_count);
     check_reader_items(replay.state().items, replay.state().item_count,
@@ -4168,8 +4266,11 @@ TEST_CASE("Host G-code reader forwards diagnostics to the active Print step",
 
     GCodeReaderService service(Orchestrator::instance(), &print);
     const GCodeProcessorResult result = service.read_for_viewer(
-        "gcode.reader.default", "M9999\n");
+        "gcode.reader.default", "G1 X5 Y5 Z0.2 F600\nM9999\nG1 X10\n");
     REQUIRE(result.reader_diagnostics.size() == 1);
+    REQUIRE(result.moves.size() == 2);
+    CHECK(result.moves.back().position.x() == Approx(10.0));
+    CHECK(result.moves.back().position.y() == Approx(5.0));
 
     const PrintStateBase::StateWithWarnings step =
         print.step_state_with_warnings(STEP_GCODE);
@@ -4178,7 +4279,7 @@ TEST_CASE("Host G-code reader forwards diagnostics to the active Print step",
           PrintStateBase::WarningLevel::NON_CRITICAL);
     CHECK(step.warnings.front().message.find("gcode.reader.default") !=
           std::string::npos);
-    CHECK(step.warnings.front().message.find("line 1") != std::string::npos);
+    CHECK(step.warnings.front().message.find("line 2") != std::string::npos);
     CHECK(step.timestamp > started);
     CHECK(warning_events == 1);
     CHECK(step.state == PrintStateBase::State::Started);
@@ -4757,7 +4858,7 @@ TEST_CASE("Klipper Reader chains textual and numeric virtual handlers",
     CHECK(probe.final_state->value(RAW_GCODE_READER_ITEM_SPEED_FACTOR) == 701.0);
 }
 
-TEST_CASE("G-code readers preserve opaque state only while commands stay understood",
+TEST_CASE("G-code readers preserve opaque state through unrecognized commands",
           "[plugins][gcode][reader][state]")
 {
     ensure_plugin_test_runtime_initialized();
@@ -4773,10 +4874,9 @@ TEST_CASE("G-code readers preserve opaque state only while commands stay underst
         orchestrator, nullptr, "gcode.reader.default", initial, "G1 X2\n");
     CHECK(transported.value(private_type, 12u) == 3.5);
 
-    const slic3r_api::GCodeStateTracker invalidated = read_gcode(
+    const slic3r_api::GCodeStateTracker after_unknown = read_gcode(
         orchestrator, nullptr, "gcode.reader.default", initial, "M9999\n");
-    CHECK_FALSE(invalidated.known(private_type, 12u));
-    CHECK(invalidated.reader_id() == 0u);
+    check_same_machine_state(slic3r_api::GCodeStateTracker(initial), after_unknown);
 
     // Klipper keeps its textual object registry outside the tracker. Object
     // identities use the same zero-based convention as the plan; UINT32_MAX

@@ -94,7 +94,9 @@ scripts through these events. A comment event does not enter the Reader.
         |   `-- synchronize_reader_private_state(): import dialect-specific values
         |-- select_extruder(): choose a pending group tool if the script did not
         |   select one and the tool is still unknown or unchanged
-        `-- apply assigned extrusion values after moving the shared state to its owner
+        |-- apply assigned extrusion values after moving the shared state to its owner
+        `-- write_post_start(): call the startup hook only if defer_startup_suffix is set;
+            the base hook emits automatic commands only when start_gcode_manual is false
 
     write_leaf_geometry() / write_deposit()
         |-- prepare_extrusion_axis_for_move(): restore units, E mode and absolute E origin
@@ -103,8 +105,9 @@ scripts through these events. A comment event does not enter the Reader.
 
 Without a Reader, script events use the local interpreter in GCodePreamble.cpp.
 A direct SDK call to process_script() uses that interpreter without replay.
-Unknown values clear their caches so the next generated command can establish
-them. The final state returned by the Reader is not enough to reconstruct
+The session clears its caches for values absent from the final state so the
+next generated command can establish them. An unknown-command diagnostic alone
+changes no state. The final state returned by the Reader is not enough to reconstruct
 retractions or the order of E changes on a shared axis. A Reader error or
 cancellation aborts export; the session does not roll back its changes.
 
@@ -1102,10 +1105,8 @@ std::vector<double> DefaultGCodeFirmwareSession::filament_used_mm() const
 // state and settle its filament interval. An opt-in in-tree block closure requests
 // reopening before the next geometry. Invalid IDs or encoders throw; absolute-E
 // output resets only E coordinates, and selecting the current tool writes nothing.
-std::string DefaultGCodeFirmwareSession::select_extruder(extruder_index_t tool_id, bool emit_command, bool *wrote_e_reset)
+std::string DefaultGCodeFirmwareSession::select_extruder(extruder_index_t tool_id, bool emit_command)
 {
-    if (wrote_e_reset != nullptr)
-        *wrote_e_reset = false;
     DefaultExtruder &selected = extruder(tool_id);
     if (m_current_extruder_idx && *m_current_extruder_idx == tool_id)
         return {};
@@ -1129,12 +1130,8 @@ std::string DefaultGCodeFirmwareSession::select_extruder(extruder_index_t tool_i
     // derived encoder may throw without leaving the session on a fictive tool.
     std::string output = emit_command ? encode_tool_change(selected.id()) : std::string();
     const bool reset_e = !output.empty() && m_e_mode_known && !m_e_relative_mode;
-    if (reset_e) {
-        const std::string reset = encode_extrusion_axis_reset();
-        output += reset;
-        if (wrote_e_reset != nullptr)
-            *wrote_e_reset = !reset.empty();
-    }
+    if (reset_e)
+        output += encode_extrusion_axis_reset();
     if (m_single_extruder_multi_material && previous != nullptr) {
         selected.synchronize_runtime_from(*previous);
         // Native G10/G11 has one binary physical state in addition to the E
@@ -2021,6 +2018,10 @@ std::string DefaultGCodeFirmwareSession::write_custom_gcode(
         }
         if (!overrides.e_positions.empty())
             m_usage_start_mm = m_usage_tool ? extruder(*m_usage_tool).extrusion_axis().used_filament() : 0.0;
+        // write_post_start() sees the replayed state. Any G92 it emits overrides the script's
+        // E assignments above.
+        if (overrides.defer_startup_suffix)
+            output += write_post_start();
         if (toolchange_script && m_current_extruder_idx) {
             // Always establish a fresh origin after an absolute tool change script.
             m_e_position_known = false;
@@ -2250,7 +2251,7 @@ void DefaultGCodeFirmwareSession::synchronize_after_custom_gcode(const std::stri
             }
         }
         // Inspect events in replay order to measure E deltas and track shared
-        // hardware, tool selection and values invalidated by the script.
+        // hardware, tool selection and values explicitly invalidated by the script.
         observer = [&](const raw_gcode_reader_event &event) {
             const bool invalidate = event.kind == RAW_GCODE_READER_EVENT_INVALIDATE;
             const bool move = event.kind == RAW_GCODE_READER_EVENT_LINEAR_MOVE ||
@@ -2262,29 +2263,12 @@ void DefaultGCodeFirmwareSession::synchronize_after_custom_gcode(const std::stri
             bool identifies_heater_target = false;
             for (uint32_t i = 0; i < event.item_count; ++i) {
                 const raw_gcode_reader_event_item &item = event.items[i];
-                if (event.kind == RAW_GCODE_READER_EVENT_DIAGNOSTIC &&
-                    item.type == RAW_GCODE_READER_ITEM_DIAGNOSTIC_TYPE &&
-                    item.value == RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND) {
-                    observed_tool.reset();
-                    observed_units_known = false;
-                    std::fill(fan_reemit_required.begin(), fan_reemit_required.end(), 1);
-                    semm_e.reset();
-                    semm_e_written = false;
-                    std::fill(prior_e.begin(), prior_e.end(), std::nullopt);
-                    std::fill(reported_e.begin(), reported_e.end(), std::nullopt);
-                    std::fill(written_e.begin(), written_e.end(), 0);
-                    observed_xyz_absolute.reset();
-                    observed_e_absolute.reset();
-                    return;
-                }
                 if (item.type == RAW_GCODE_READER_ITEM_ACTIVE_TOOL) {
                     const std::optional<extruder_index_t> next = invalidate ?
                         std::nullopt : valid_tool(item.value);
                     if (next && script_selected_tool != nullptr)
                         *script_selected_tool = true;
-                    if (!next)
-                        std::fill(fan_reemit_required.begin(), fan_reemit_required.end(), 1);
-                    else if (next != observed_tool && !fan_reemit_required.empty())
+                    if (next && next != observed_tool && !fan_reemit_required.empty())
                         fan_reemit_required[*next] = 1;
                     observed_tool = next;
                     if (m_single_extruder_multi_material && next)

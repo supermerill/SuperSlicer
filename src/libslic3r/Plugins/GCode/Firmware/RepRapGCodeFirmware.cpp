@@ -25,19 +25,23 @@ The specialization flow is:
     |-- emit `M226` for a pause-print event
     `-- delegate other script types to the common session
 
-    encode_machine_envelope()
-    |-- emit acceleration limits with `M201`
-    |-- convert feedrates and minimum extruding feedrate to mm/min for `M203`
-    |-- emit print/travel acceleration with `M204`
-    `-- emit jerk limits with `M566`, also in mm/min
+    write_post_start()
+    |-- when `machine_limits_usage` is `emit_to_gcode`, inherited suffix calls
+    |   encode_machine_envelope()
+    |   |-- emit acceleration limits with `M201`
+    |   |-- convert feedrates and minimum extruding feedrate to mm/min for `M203`
+    |   |-- emit `M204` and record print/travel acceleration in the session's RepRap Reader state
+    |   `-- emit jerk limits with `M566`, also in mm/min
+    `-- copy the recorded print/travel values to the gantry registers
 
     encode fan and pressure-advance changes
     `-- use RepRapFirmware's tool-oriented command parameters
 
 The neutral `MachineEnvelope` remains in mm/sec-based units until this class
 performs the dialect-boundary conversion. State transitions, extrusion values,
-and script processing stay in the inherited session. This class only supplies
-RepRapFirmware encodings and is instantiated by the common firmware provider.
+and script processing stay in the inherited session. This class supplies
+RepRapFirmware encodings and imports the state tracked by the RepRap Reader:
+print and travel accelerations, pressure advance, and fan speeds.
 */
 
 namespace slic3r_api { namespace GCodeGeneration { namespace Firmware {
@@ -54,7 +58,7 @@ std::optional<uint32_t> acceleration_register(const std::optional<double> &value
     if (!std::isfinite(*value) || *value < 0.0 ||
         *value > double(std::numeric_limits<uint32_t>::max()))
         throw std::invalid_argument("RepRapFirmware returned an invalid acceleration register.");
-    return static_cast<uint32_t>(std::lround(*value));
+    return static_cast<uint32_t>(std::llround(*value));
 }
 
 } // namespace
@@ -152,6 +156,17 @@ std::string RepRapGCodeFirmwareSession::resolve_empty_script(
     if (script_type == GCODE_SCRIPT_TYPE_PAUSE_PRINT_GCODE)
         return "M226\n";
     return DefaultGCodeFirmwareSession::resolve_empty_script(script_type, producer_config);
+}
+
+std::string RepRapGCodeFirmwareSession::write_post_start()
+{
+    std::string output = DefaultGCodeFirmwareSession::write_post_start();
+    // Later moves compare their requested acceleration with the values the suffix emitted.
+    gantry().synchronize_encoded_print_acceleration(
+        acceleration_register(m_reader_state.print_acceleration));
+    gantry().synchronize_encoded_travel_acceleration(
+        acceleration_register(m_reader_state.travel_acceleration));
+    return output;
 }
 
 std::string RepRapGCodeFirmwareSession::encode_machine_envelope(

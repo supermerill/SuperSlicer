@@ -156,21 +156,6 @@ uint32_t RepRapGCodeReader::probe_impl(std::string_view prefix) const
     return probe_marker(prefix, "reprap");
 }
 
-bool RepRapGCodeReader::consume_text_command(
-    PluginCall run_context,
-    const run_ctx_gcode_reader &context,
-    GCodeStateTracker &state,
-    const GCodeLineParser::GCodeLine &line) const
-{
-    if (BuiltinGCodeReaderBase::consume_text_command(
-            run_context, context, state, line))
-        return true;
-    if (line.command() != "T-1")
-        return false;
-    process_T_minus_1(run_context, context, state);
-    return true;
-}
-
 bool RepRapGCodeReader::consume_numeric_command(
     PluginCall run_context,
     const run_ctx_gcode_reader &context,
@@ -540,17 +525,6 @@ void RepRapGCodeReader::process_M572(
     private_state.pressure_advance[static_cast<uint32_t>(drive)] = *pressure;
     commit_private_state(private_state, state, m_reader_state_id);
     publish_state_update(run_context, context, state);
-}
-
-void RepRapGCodeReader::process_T_minus_1(
-    PluginCall run_context,
-    const run_ctx_gcode_reader &context,
-    GCodeStateTracker &state) const
-{
-    const raw_gcode_reader_event_item active_tool = {
-        RAW_GCODE_READER_ITEM_ACTIVE_TOOL, 0, 0.0
-    };
-    publish_items(run_context, context, state, RAW_GCODE_READER_EVENT_INVALIDATE, {active_tool});
 }
 
 bool RepRapGCodeReader::is_neutral_command(char letter, uint32_t number) const

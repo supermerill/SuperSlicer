@@ -21,15 +21,16 @@ Command coverage
 
 Fully parsed into portable and/or private state:
   G10/G11, M106/M107, M116, M201, M203, M204, M205, M563, M566,
-  M568, M572 and T-1, plus the common movement and modal commands.
+  M568 and M572, plus the common movement and modal commands.
 
 Recognized without a represented state change:
   G4, M900 and M906.
 
 Not parsed:
   RepRapFirmware expressions, macros, text-valued peripheral configuration,
-  remote-board dotted device identifiers and commands not listed above. Such
-  commands invalidate known state because their effects cannot be bounded.
+  remote-board dotted device identifiers and other commands. Unrecognized
+  commands report a diagnostic without invalidating recorded state. A recognized
+  command with unresolved effects can still explicitly invalidate recorded values.
 */
 
 namespace slic3r_api { namespace GCodeGeneration { namespace Reader {
@@ -42,11 +43,6 @@ public:
     explicit RepRapGCodeReader(orchestrator_handle *orchestrator);
 
 protected:
-    // Chain the parent textual dispatcher before adding RepRapFirmware T-1.
-    bool consume_text_command(PluginCall run_context,
-                              const run_ctx_gcode_reader &context,
-                              GCodeStateTracker &state,
-                              const GCodeLineParser::GCodeLine &line) const override;
     // Chain all portable commands first, then load private RRF state only for
     // an additional command which this class is about to process.
     bool consume_numeric_command(PluginCall run_context,
@@ -132,11 +128,6 @@ protected:
                               GCodeStateTracker &state,
                               RepRapGCodeReaderState &private_state,
                               const GCodeLineParser::GCodeLine &line) const;
-    // Represent T-1 by invalidating active-tool knowledge; zero would mean T0
-    // and therefore cannot encode the deselected state.
-    virtual void process_T_minus_1(PluginCall run_context,
-                                  const run_ctx_gcode_reader &context,
-                                  GCodeStateTracker &state) const;
 
 private:
     const char *id_impl() const noexcept override;

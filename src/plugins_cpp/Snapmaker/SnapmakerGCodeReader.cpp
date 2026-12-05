@@ -31,6 +31,8 @@ Each read owns its object name lookup. A mutex protects access to the lookups,
 not the parser or callbacks. The provider borrows the call and input for one
 read. Publishing an event updates that read's state and lends the event to the
 host callback; callback failure or cancellation aborts the read.
+Unrecognized commands produce a diagnostic without changing recorded machine
+state; recognized commands can invalidate state explicitly.
 
     probe_impl()
         Inspect model and slicer evidence before executable commands.

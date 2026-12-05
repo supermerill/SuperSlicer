@@ -32,6 +32,8 @@ protected:
     void append_reader_private_state(
         std::vector<raw_gcode_reader_event_item> &items) const override;
     void synchronize_reader_private_state(const GCodeStateTracker &state) override;
+    // Emit the startup suffix and synchronize the encoded acceleration registers.
+    std::string write_post_start() override;
     std::string resolve_empty_script(gcode_script_type script_type,
                                      const Config *producer_config) const override;
     std::string encode_machine_envelope(const MachineEnvelope &envelope) const override;

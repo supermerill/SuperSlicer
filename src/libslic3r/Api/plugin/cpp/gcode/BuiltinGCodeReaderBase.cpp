@@ -44,9 +44,9 @@ the plugin singleton.
 
 Input may arrive in arbitrary chunks. The parser retains only an unfinished
 last line during run(), assigns line numbers while complete lines are consumed,
-then emits a normalized event for each command. Unknown commands invalidate
-portable and private machine state instead of letting a later host-generated
-command reuse a value which arbitrary dialect G-code may have changed.
+then emits normalized events for commands. Unknown commands produce diagnostics
+without changing the recorded state. Their actual machine effects are not
+inferred.
 
     arbitrary chunks
           |
@@ -57,13 +57,14 @@ command reuse a value which arbitrary dialect G-code may have changed.
     GCodeLineParser
           |
           +-- chained consume_*() -> virtual process_*() -> semantic event
+          +-- T-1               -> invalidate the active tool only
           +-- marker or neutral  -> timeline/state event
-          `-- no handler         -> INVALIDATE currently known portable state
+          `-- no handler         -> UNKNOWN_COMMAND diagnostic only
 
-Each implementation intentionally recognizes a conservative subset. A command
-is only treated as harmless when the dialect guarantees that it cannot alter a
-portable state item; otherwise an unsupported command invalidates known state
-so the firmware writer cannot continue from guessed coordinates, modes or tools.
+Each implementation recognizes a subset of the dialect. After a recognized
+command, the implementation can explicitly invalidate values when it cannot
+determine their new state. For example, deselection with T-1 invalidates
+only the active tool.
 */
 
 namespace slic3r_api { namespace GCodeGeneration { namespace Reader {
@@ -495,11 +496,11 @@ void BuiltinGCodeReaderBase::publish_unknown(PluginCall run_context,
                                              raw_gcode_reader_diagnostic_type diagnostic) const
 {
     publish_diagnostic(run_context, context, state, diagnostic);
-    // One unsupported command may have changed any portable or private value. Send
-    // an INVALIDATE item for every currently known value so downstream writers
+    // A recognized command with unresolved effects may have changed any portable
+    // or private value. Send an INVALIDATE item for each so downstream writers
     // re-establish state explicitly instead of continuing from stale data.
-    // Use the exact current keys, including dynamically discovered tool and
-    // fan targets. A future extension is therefore invalidated safely too.
+    // Use the keys in the current state snapshot so discovered tool and fan targets are also
+    // invalidated.
     const raw_gcode_reader_state &snapshot = state.state();
     std::vector<raw_gcode_reader_event_item> items;
     for (uint32_t index = 0; index < snapshot.item_count; ++index) {
@@ -735,9 +736,6 @@ void BuiltinGCodeReaderBase::consume_line(PluginCall run_context,
     // Empty/comment-only lines do not publish an event, so the outer line
     // splitter cannot rely on publish() to observe cancellation for them.
     run_context.throw_if_cancelled();
-    // Convert one parsed command into the shared event vocabulary. Commands
-    // outside the common subset and the derived dialect hooks invalidate
-    // portable state so later output never relies on guessed machine values.
     GCodeLineParser parser;
     parser.parse_line(text,
                       [this, &run_context, &context, &state, &pending_action](
@@ -789,9 +787,13 @@ void BuiltinGCodeReaderBase::consume_line(PluginCall run_context,
         if (consume_text_command(run_context, context, state, line))
             return;
 
+        // Deselection leaves the other machine values usable.
+        if (command == "T-1")
+            return publish_items(run_context, context, state, RAW_GCODE_READER_EVENT_INVALIDATE,
+                                 {{RAW_GCODE_READER_ITEM_ACTIVE_TOOL, 0, 0.0}});
         if (!number)
-            return publish_unknown(run_context, context, state,
-                                   RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
+            return publish_diagnostic(run_context, context, state,
+                                      RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
         if (consume_numeric_command(run_context, context, state, line,
                                     letter, *number))
             return;
@@ -810,8 +812,8 @@ void BuiltinGCodeReaderBase::consume_line(PluginCall run_context,
                           {{RAW_GCODE_READER_ITEM_MARKER, 0, double(*command_action)}});
             return;
         } else {
-            publish_unknown(run_context, context, state,
-                            RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
+            publish_diagnostic(run_context, context, state,
+                               RAW_GCODE_READER_DIAGNOSTIC_UNKNOWN_COMMAND);
             return;
         }
         publish_state_update(run_context, context, state);

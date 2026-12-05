@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Readers derived from `BuiltinGCodeReaderBase` keep recorded state for
+  unrecognized commands and report a diagnostic. For a recognized command
+  with unresolved effects, `publish_unknown()` invalidates all known values;
+  Readers can also emit targeted invalidations. Native firmware sessions use
+  `ScriptOverrides::defer_startup_suffix` to emit the suffix after replay and
+  script assignments. The C ABI is unchanged; rebuild native Reader and
+  firmware plugins against the SDK.
+
 - The C++ plugin SDK now provides `GCodeExporterPluginBase` for external
   G-code exporters using the export service 5.0.
 

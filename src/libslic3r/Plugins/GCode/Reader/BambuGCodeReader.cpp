@@ -69,12 +69,9 @@ Meaning of the dotted sub-codes:
   G29.2        automatic bed leveling on/off
 
 `M620.1` also exists with X, Y and/or Z: during an AMS filament change it moves
-the toolhead along a path. A move the Reader does not model must not be read as
-harmless, so that form is not neutral and invalidates the state like any
-unknown command.
-
-Not listed on purpose: G29 (probing; the end position is not known) and G29.1
-(Z offset). They stay unknown, so they invalidate the state.
+the toolhead along a path. The Reader warns and invalidates state for that
+form. It does the same for G29 (probing with an unknown end position) and for
+G29.1 (Z offset).
 
 Detection: every Bambu file is also valid Marlin 2 text, so this Reader scores 0
 by default. It scores 100 only when a comment line before the first executable
@@ -99,6 +96,7 @@ Representative direct calls (branches are not a timeline):
         |-- Marlin2GCodeReader::consume_text_command()
         |-- line.command()
         |-- line.has_parameter()
+        |-- publish_unknown(): warn and invalidate state for unmodeled moves
         `-- publish_state_update()
 
     BambuGCodeReader::probe_impl()
@@ -187,10 +185,6 @@ uint32_t BambuGCodeReader::probe_impl(std::string_view prefix) const
     return 0;
 }
 
-// Let the parents handle their text commands, then accept a Bambu dotted
-// sub-code as a known command which publishes an unchanged state. M620.1 with
-// X, Y or Z is a toolhead path: it is left unconsumed, so it is reported as
-// unknown.
 bool BambuGCodeReader::consume_text_command(
     PluginCall run_context,
     const run_ctx_gcode_reader &context,
@@ -202,10 +196,17 @@ bool BambuGCodeReader::consume_text_command(
         return true;
     const std::string_view command = line.command();
     if (command == "M620.1") {
+        // Only the form with coordinates describes a toolhead path.
         if (line.has_parameter('X') || line.has_parameter('Y') ||
             line.has_parameter('Z'))
-            return false;
-        publish_state_update(run_context, context, state);
+            publish_unknown(run_context, context, state, RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT);
+        else
+            publish_state_update(run_context, context, state);
+        return true;
+    }
+    // Probing and Z offset changes can leave the recorded coordinates stale.
+    if (command == "G29" || command == "G29.1") {
+        publish_unknown(run_context, context, state, RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT);
         return true;
     }
     for (const std::string_view subcode : k_neutral_subcodes) {

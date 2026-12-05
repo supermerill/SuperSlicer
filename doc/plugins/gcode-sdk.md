@@ -111,8 +111,34 @@ Include `libslic3r/Api/plugin/cpp/gcode/BuiltinGCodeReaderBase.hpp` and derive f
 `slic3r_api::GCodeGeneration::Reader::BuiltinGCodeReaderBase`.
 
 The base reassembles arbitrary chunks, owns run-local state, dispatches common
-commands, recognizes preview comments and conservatively invalidates unknown
-state. The built-in readers use this same base, not a second implementation.
+commands and recognizes preview comments. The built-in readers use this same
+base, not a second implementation.
+
+Unrecognized commands, including text macros, produce an `UNKNOWN_COMMAND`
+diagnostic without invalidating recorded state. This does not establish that
+the command has no effect on a real machine: the Reader cannot infer that
+effect. For recognized commands with unresolved effects, `publish_unknown()`
+reports a diagnostic and invalidates only keys still known to the Reader,
+preserving Reader identity and line number. Readers can also emit targeted
+`INVALIDATE` events. The firmware session uses invalidations, not diagnostics
+alone, to discard state.
+The Reader-based viewer retains diagnostics and reports them as warnings when
+called with a `Print`. This policy does not change the legacy standalone
+`GCodeProcessor::process_file` path.
+
+The Readers for these dialects do not recognize the listed probing commands.
+They emit only an `UNKNOWN_COMMAND` diagnostic and do not call `publish_unknown()`.
+The recorded position may therefore be stale:
+
+- Marlin 1 and Marlin 2: `G29`, `G29.1`.
+- Prusa and Sprinter: `G80`, `G81`.
+- Klipper and Snapmaker: `BED_MESH_CALIBRATE`, `PROBE`, `QUAD_GANTRY_LEVEL`.
+
+With single-extruder multi-material (SEMM) and Reader replay, assignments to
+`e_position`, `e_retracted` and `e_restart_extra` are ignored if neither an
+active tool nor an owner of the shared E axis is known when they are applied.
+Select the tool in `start_gcode` to apply the assignments before the startup
+suffix.
 
 - Override a `process_*` handler to change an existing command's semantics.
 - Override `consume_numeric_command`, delegating to the parent first, to add
