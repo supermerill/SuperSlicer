@@ -4529,15 +4529,22 @@ void Plater::priv::on_select_preset(wxCommandEvent &evt)
 
     auto idx = combo->get_extruder_idx();
 
-    //! Because of The MSW and GTK version of wxBitmapComboBox derived from wxComboBox,
-    //! but the OSX version derived from wxOwnerDrawnCombo.
-    //! So, to get selected string we do
-    //!     combo->GetString(combo->GetSelection())
-    //! instead of
-    //!     combo->GetStringSelection().ToUTF8().data());
-
-    std::string preset_name = wxGetApp().preset_bundle->get_preset_name_by_alias(preset_type, 
-        Preset::remove_suffix_modified(into_u8(combo->GetString(selection))), idx);
+    std::string preset_name;
+    if (preset_type == Preset::TYPE_FFF_FILAMENT) {
+        const std::string *name = combo->filament_preset_name(selection);
+        if (name == nullptr)
+            return;
+        preset_name = *name;
+    } else {
+        //! Because of The MSW and GTK version of wxBitmapComboBox derived from wxComboBox,
+        //! but the OSX version derived from wxOwnerDrawnCombo.
+        //! So, to get selected string we do
+        //!     combo->GetString(combo->GetSelection())
+        //! instead of
+        //!     combo->GetStringSelection().ToUTF8().data());
+        preset_name = wxGetApp().preset_bundle->get_preset_name_by_alias(preset_type,
+            Preset::remove_suffix_modified(into_u8(combo->GetString(selection))), idx);
+    }
 
     std::string last_selected_ph_printer_name = combo->get_selected_ph_printer_name();
 

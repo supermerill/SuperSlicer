@@ -8,6 +8,8 @@
 #ifndef slic3r_PresetComboBoxes_hpp_
 #define slic3r_PresetComboBoxes_hpp_
 
+#include <map>
+
 #include <wx/bmpbndl.h>
 #include <wx/gdicmn.h>
 
@@ -176,9 +178,16 @@ public:
     void OnSelect(wxCommandEvent& evt) override;
 
     std::string get_selected_ph_printer_name() const;
+    // Return a pointer to the exact filament preset name stored for the row.
+    // The pointer is borrowed until the next update(). Return nullptr for rows without a
+    // filament preset, such as separators and action rows.
+    const std::string *filament_preset_name(int row) const;
 
 private:
     extruder_index_t m_extruder_idx = EXTRUDER_ID_UNKNOWN;
+    // update() rebuilds this map from each filament preset row's Append() index to its exact name.
+    // Separators and action rows have no entry.
+    std::map<int, std::string> m_filament_preset_names;
 };
 
 

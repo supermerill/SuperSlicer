@@ -768,6 +768,12 @@ std::string PlaterPresetComboBox::get_selected_ph_printer_name() const
     return {};
 }
 
+const std::string *PlaterPresetComboBox::filament_preset_name(int row) const
+{
+    const auto it = m_filament_preset_names.find(row);
+    return it == m_filament_preset_names.end() ? nullptr : &it->second;
+}
+
 void PlaterPresetComboBox::switch_to_tab()
 {
     Tab* tab = wxGetApp().get_tab(m_type);
@@ -908,6 +914,7 @@ void PlaterPresetComboBox::update()
     // Otherwise fill in the list from scratch.
     this->Freeze();
     this->Clear();
+    m_filament_preset_names.clear();
     invalidate_selection();
 
     const ExtruderFilaments &extruder_filaments =
@@ -939,6 +946,8 @@ void PlaterPresetComboBox::update()
         wxString        name;
         wxString        lower_name;
         wxBitmapBundle* bitmap;
+        const Preset*   preset;
+        bool            selected;
     };
     std::vector<PresetData> system_presets;
     std::vector<PresetData>  nonsys_presets;
@@ -946,7 +955,6 @@ void PlaterPresetComboBox::update()
 
     const bool allow_templates = !wxGetApp().app_config->get_bool("no_templates");
 
-    wxString selected_user_preset;
     wxString tooltip;
     const std::deque<Preset>& presets = m_collection->get_presets();
 
@@ -977,6 +985,9 @@ void PlaterPresetComboBox::update()
             filament_rgb = is_selected ? selected_filament_preset->config.opt_string("filament_colour", 0) : 
                                          preset.config.opt_string("filament_colour", 0);
             extruder_rgb = (is_selected && !extruder_color.empty()) ? extruder_color : filament_rgb;
+            // A defined extruder color still gets a full swatch when the filament has no color.
+            if (filament_rgb.empty())
+                filament_rgb = extruder_rgb;
             single_bar = filament_rgb == extruder_rgb;
 
             bitmap_key += single_bar ? filament_rgb : filament_rgb + extruder_rgb;
@@ -992,46 +1003,47 @@ void PlaterPresetComboBox::update()
                                 single_bar, filament_rgb, extruder_rgb, material_rgb);
         assert(bmp);
 
-        const std::string name = preset.alias.empty() ? preset.name : preset.alias;
+        const wxString preset_label = get_preset_name(preset);
+        const PresetData data{preset_label, preset_label.Lower(), bmp, &preset, is_selected};
         if (preset.is_default || preset.is_system) {
             if (preset.vendor && preset.vendor->templates_profile) {
                 if (allow_templates) {
-                    template_presets.push_back({get_preset_name(preset), get_preset_name(preset).Lower(), bmp});
-                    if (is_selected) {
-                        selected_user_preset = get_preset_name(preset);
+                    template_presets.push_back(data);
+                    if (is_selected)
                         tooltip = from_u8(preset.name);
-                    }
                 }
             } else {
-                system_presets.push_back({ get_preset_name(preset), get_preset_name(preset).Lower(), bmp });
-                if (is_selected) {
-                    selected_user_preset = get_preset_name(preset);
+                system_presets.push_back(data);
+                if (is_selected)
                     tooltip = from_u8(preset.name);
-                }
             }
         }
         else
         {
-            nonsys_presets.push_back({ get_preset_name(preset), get_preset_name(preset).Lower(), bmp });
-            if (is_selected) {
-                selected_user_preset = get_preset_name(preset);
+            nonsys_presets.push_back(data);
+            if (is_selected)
                 tooltip = from_u8(preset.name);
-            }
         }
         if (i + 1 == m_collection->num_default_presets())
             set_label_marker(Append(separator(L("System presets")), NullBitmapBndl()));
     }
     
+    // Two presets can share a displayed name, so each row selects and reports its exact preset.
+    const auto append_preset = [this](const PresetData &data) {
+        const int row = Append(data.name, *data.bitmap);
+        if (m_type == Preset::TYPE_FFF_FILAMENT)
+            m_filament_preset_names.emplace(row, data.preset->name);
+        validate_selection(data.selected);
+    };
+
     if(!system_presets.empty())
     {
         std::sort(system_presets.begin(), system_presets.end(), [](const PresetData& a, const PresetData& b) {
             return a.lower_name < b.lower_name;
             });
         
-        for (std::vector<PresetData>::iterator it = system_presets.begin(); it != system_presets.end(); ++it) {
-            Append(it->name, *it->bitmap);
-            validate_selection(it->name == selected_user_preset);
-        }
+        for (const PresetData &data : system_presets)
+            append_preset(data);
     }
     
     if (!nonsys_presets.empty())
@@ -1041,10 +1053,8 @@ void PlaterPresetComboBox::update()
             });
 
         set_label_marker(Append(separator(L("User presets")), NullBitmapBndl()));
-        for (std::vector<PresetData>::iterator it = nonsys_presets.begin(); it != nonsys_presets.end(); ++it) {
-            Append(it->name, *it->bitmap);
-            validate_selection(it->name == selected_user_preset);
-        }
+        for (const PresetData &data : nonsys_presets)
+            append_preset(data);
     }
 
     if (!template_presets.empty()) {
@@ -1053,10 +1063,8 @@ void PlaterPresetComboBox::update()
             });
 
         set_label_marker(Append(separator(L("Template presets")), wxNullBitmap));
-        for (std::vector<PresetData>::iterator it = template_presets.begin(); it != template_presets.end(); ++it) {
-            Append(it->name, *it->bitmap);
-            validate_selection(it->name == selected_user_preset);
-        }
+        for (const PresetData &data : template_presets)
+            append_preset(data);
     }
 
     if (m_type == Preset::TYPE_PRINTER)

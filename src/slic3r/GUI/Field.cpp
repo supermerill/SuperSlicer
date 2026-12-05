@@ -2208,7 +2208,8 @@ void ColourPicker::set_internal_any_value(const boost::any &value, bool change_e
         } else {
             str_value = this->m_opt.get_default_value<ConfigOptionStrings>()->get_at(size_t(-1));
         }
-    } else if (this->m_opt.type == coGraph || this->m_opt.type == coGraphs) {
+    } else if (this->m_opt.type == coString || this->m_opt.type == coStrings ||
+               this->m_opt.type == coGraph || this->m_opt.type == coGraphs) {
         str_value = boost::any_cast<std::string>(value);
     }
     // can be ConfigOptionDef::GUIType::color
