@@ -554,7 +554,7 @@ if (TARGET python_plugin_loader)
     string(REGEX REPLACE "^.* ([0-9]+)u$" "\\1" _plugin_types_major "${_plugin_types_major}")
     string(REGEX REPLACE "^.* ([0-9]+)u$" "\\1" _plugin_types_minor "${_plugin_types_minor}")
     set(TEST_PLUGIN_TYPES_VERSION "${_plugin_types_major}.${_plugin_types_minor}")
-    foreach(_package pure_python_package python_priority_low_package python_priority_high_package)
+    foreach(_package hidden_python_package pure_python_package python_priority_low_package python_priority_high_package)
         configure_file("${_package}/version.ini.in" "${_package}/version.ini" @ONLY)
     endforeach()
 
@@ -624,6 +624,14 @@ steps/slic3r_step_wipe_tower_wipe.h = 3.0
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${CMAKE_CURRENT_BINARY_DIR}/pure_python_package/version.ini"
             "${_python_test_runtime_directory}/plugins/python.external.package_root/version.ini"
+        COMMAND "${CMAKE_COMMAND}" -E remove_directory
+            "${_python_test_runtime_directory}/plugins/.python.hidden.transaction"
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/hidden_python_package"
+            "${_python_test_runtime_directory}/plugins/.python.hidden.transaction"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_BINARY_DIR}/hidden_python_package/version.ini"
+            "${_python_test_runtime_directory}/plugins/.python.hidden.transaction/version.ini"
         ${_python_plugin_copy_commands}
         ${_python_payload_fixture_commands}
         ${_python_service_admission_commands}

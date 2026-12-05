@@ -46,7 +46,10 @@ private:
     void rebuild();
     void add_plugin_row(const PluginSync &plugin, wxFlexGridSizer &grid);
     void add_repository();
+    // Ask for a local plugin folder and submit it to the updater for import.
     void load_package_directory();
+    // Ask for a local plugin ZIP and submit it to the updater for import.
+    void load_package_archive();
     void check_updates();
     void choose_version(const std::string &plugin_id);
     void install_latest(const std::string &plugin_id);

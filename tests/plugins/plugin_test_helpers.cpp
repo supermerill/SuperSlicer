@@ -7,6 +7,8 @@ Selectors are settings that choose a provider; layout fragments describe pieces 
 Initialization registers providers and settings, applies activation choices, then copies
 provider ids, selector keys and layout fragment ids before individual tests run.
 The copied sets remain unchanged when later tests register or activate providers.
+The test helper saves some Python package reports and records whether a report
+exists for the hidden test package, before tests can clear the host's reports.
 The configuration/activation helpers run inside the function-local static
 initializer lambda, once per process. The startup query only ensures that
 initialization has finished before returning the copied sets.
@@ -30,6 +32,9 @@ Representative direct calls (branches are not a timeline):
 
     plugin_test_startup_sets()
         `-- ensure_plugin_test_runtime_initialized()
+
+    python_hidden_package_reported_at_startup()
+        `-- ensure_plugin_test_runtime_initialized() [load Python and save report presence]
 
     run_ordering_plugin()
         |-- ensure_plugin_test_runtime_initialized()
@@ -345,6 +350,9 @@ const PluginTestStartupSets &plugin_test_startup_sets();
 // Complete shared startup and borrow its saved report for the lower or upper signed-32-bit priority error.
 // Reports outlive clearing application reports; plugin state is unchanged, and startup failures propagate.
 const PluginPackageLoadReport &python_priority_package_report(bool upper);
+// Finish shared startup and return whether Python reported the hidden package, even after reports are cleared.
+// Without a Python runtime, return false. Startup failures propagate.
+bool python_hidden_package_reported_at_startup();
 // Complete shared startup and borrow immutable saved log text for obsolete Python attributes; startup/allocation failures propagate.
 const std::string &python_metadata_warnings();
 // Borrow the startup admission report even after a test clears the host's reports.
@@ -497,6 +505,7 @@ bool g_empty_option_list_error_reported = false;
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
 
 bool g_python_plugins_loaded = false;
+bool g_python_hidden_package_reported = false;
 Slic3r::PluginPackageLoadReport g_python_service_admission_report;
 Slic3r::PluginPackageLoadReport g_python_priority_low_report;
 Slic3r::PluginPackageLoadReport g_python_priority_high_report;
@@ -600,6 +609,8 @@ bool load_python_plugins_for_tests(orchestrator_handle *orchestrator)
     sink->flush();
     boost::log::core::get()->remove_sink(sink);
     g_python_metadata_warnings = messages->str();
+    g_python_hidden_package_reported =
+        Slic3r::Orchestrator::instance().plugin_package_load_report(".python.hidden.transaction") != nullptr;
     const Slic3r::PluginPackageLoadReport *report = Slic3r::Orchestrator::instance().plugin_package_load_report("python.test.service_admission.missing");
     if (report == nullptr)
         throw std::runtime_error("Python service admission package was not discovered.");
@@ -1501,6 +1512,16 @@ bool python_plugin_test_runtime_available()
     ensure_plugin_test_runtime_initialized();
 #ifdef SLIC3R_TEST_PYTHON_PLUGINS
     return g_python_plugins_loaded;
+#else
+    return false;
+#endif
+}
+
+bool python_hidden_package_reported_at_startup()
+{
+    ensure_plugin_test_runtime_initialized();
+#ifdef SLIC3R_TEST_PYTHON_PLUGINS
+    return g_python_hidden_package_reported;
 #else
     return false;
 #endif

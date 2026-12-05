@@ -5,10 +5,19 @@
 
 // The dialog exposes the same repository lifecycle as vendor updates: add a
 // description, fetch compatible tags, cache an archive, then select it for a
-// later install. It never touches a plugin DLL owned by this running process.
+// later install. A local folder or ZIP can supply a cached version instead.
+// It never touches a plugin DLL owned by this running process.
 // Package buttons open the version selector. In the overview, ABI icons refer
 // to the displayed version; coloured backgrounds refer only to a selection
 // and distinguish its live identity from an installation pending restart.
+//
+// rebuild() binds the import buttons and registers them as repository controls.
+//     load_package_directory() / load_package_archive() ask for a local package.
+//         begin_plugin_operation() disables repository controls while the import runs.
+//         PluginUpdater caches the selection without installing it.
+//         repository_operation_callback() returns to the GUI thread.
+//             finish_plugin_operation() recalculates which controls are enabled.
+//             The callback then reports any error and rebuilds the package list.
 
 #include "PluginUpdateDialog.hpp"
 
@@ -23,6 +32,7 @@
 #include <wx/button.h>
 #include <wx/checkbox.h>
 #include <wx/dirdlg.h>
+#include <wx/filedlg.h>
 #include <wx/gbsizer.h>
 #include <wx/msgdlg.h>
 #include <wx/notebook.h>
@@ -374,10 +384,12 @@ void PluginUpdateDialog::rebuild()
     m_repository_url = new wxTextCtrl(m_content, wxID_ANY);
     wxButton *add_button = new wxButton(m_content, wxID_ANY, _L("Add repository"));
     wxButton *load_button = new wxButton(m_content, wxID_ANY, _L("Load plugin folder"));
+    wxButton *load_zip_button = new wxButton(m_content, wxID_ANY, _L("Load plugin ZIP"));
     wxButton *check_button = new wxButton(m_content, wxID_ANY, _L("Check for updates"));
     repository_sizer->Add(m_repository_url, 1, wxRIGHT, 6);
     repository_sizer->Add(add_button, 0, wxRIGHT, 6);
     repository_sizer->Add(load_button, 0, wxRIGHT, 6);
+    repository_sizer->Add(load_zip_button, 0, wxRIGHT, 6);
     repository_sizer->Add(check_button, 0);
     m_main_sizer->Add(repository_sizer, 0, wxEXPAND | wxALL, 10);
     bind_repository_action(*add_button, [this](wxCommandEvent &) {
@@ -386,12 +398,16 @@ void PluginUpdateDialog::rebuild()
     bind_repository_action(*load_button, [this](wxCommandEvent &) {
         load_package_directory();
     });
+    bind_repository_action(*load_zip_button, [this](wxCommandEvent &) {
+        load_package_archive();
+    });
     bind_repository_action(*check_button, [this](wxCommandEvent &) {
         check_updates();
     });
     m_repository_action_controls.emplace_back(m_repository_url);
     m_repository_action_controls.emplace_back(add_button);
     m_repository_action_controls.emplace_back(load_button);
+    m_repository_action_controls.emplace_back(load_zip_button);
     m_repository_action_controls.emplace_back(check_button);
 
     wxFlexGridSizer *grid = new wxFlexGridSizer(7, 8, 10);
@@ -716,6 +732,25 @@ void PluginUpdateDialog::load_package_directory()
 
     begin_plugin_operation(_L("Loading the plugin package, please wait"));
     m_updater.cache_plugin_directory(
+        boost::filesystem::path(dialog.GetPath().utf8_string()),
+        repository_operation_callback<UpdaterError>(
+            *this, [](PluginUpdateDialog &dialog, UpdaterError error) {
+                dialog.finish_plugin_operation();
+                if (!error.succeeded())
+                    dialog.show_repository_error(format_updater_error(error));
+                dialog.rebuild();
+            }));
+}
+
+void PluginUpdateDialog::load_package_archive()
+{
+    wxFileDialog dialog(this, _L("Choose a plugin package ZIP"), wxEmptyString, wxEmptyString,
+                        _L("Plugin packages (*.zip)|*.zip"), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+    if (dialog.ShowModal() != wxID_OK)
+        return;
+
+    begin_plugin_operation(_L("Loading the plugin package, please wait"));
+    m_updater.cache_plugin_archive(
         boost::filesystem::path(dialog.GetPath().utf8_string()),
         repository_operation_callback<UpdaterError>(
             *this, [](PluginUpdateDialog &dialog, UpdaterError error) {

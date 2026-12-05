@@ -1087,7 +1087,11 @@ bool RepositoryPackageCache::cache_archive(const boost::filesystem::path &archiv
     const boost::filesystem::path extraction = type_directory() /
         boost::filesystem::unique_path(".extract-%%%%-%%%%");
     try {
-        if (!extract_repository_archive(archive_path, extraction, error_message)) {
+        // Only flat local plugins without description.ini use the sanitized archive stem as ID.
+        // Presets use the profile ID.
+        const boost::filesystem::path root =
+            expected ? extraction : extraction / safe_id(archive_path.stem().string());
+        if (!extract_repository_archive(archive_path, root, error_message)) {
             boost::filesystem::remove_all(extraction);
             return false;
         }
@@ -1095,10 +1099,10 @@ bool RepositoryPackageCache::cache_archive(const boost::filesystem::path &archiv
         RepositoryDescription ignored_description;
         RepositoryPackageVersion ignored_version;
         std::string direct_error;
-        boost::filesystem::path package_root = extraction;
+        boost::filesystem::path package_root = root;
         if (!m_adapter.inspect(package_root, RepositoryPackageSource::Package, expected,
                                ignored_description, ignored_version, direct_error)) {
-            boost::filesystem::directory_iterator it(extraction), end;
+            boost::filesystem::directory_iterator it(root), end;
             if (it == end || !boost::filesystem::is_directory(it->path())) {
                 boost::filesystem::remove_all(extraction);
                 error_message = std::move(direct_error);

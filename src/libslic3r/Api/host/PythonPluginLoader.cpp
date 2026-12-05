@@ -10,6 +10,7 @@
    The exported register_plugin() calls load_python_plugins(). It loads bundled
    scripts and scans neighboring installed package directories for description.ini,
    a compatible version.ini and a Python entry file, without a native plugin library.
+   Dot-prefixed directories are not packages and may hold copies kept for recovery.
    PythonPackageLoadScope identifies the package directory while
    load_python_plugin_from_path() loads its script under a unique module name.
 
@@ -175,7 +176,9 @@ struct OrchestratorFunctions
 OrchestratorSendLogFn s_send_log = nullptr;
 orchestrator_handle *s_log_orchestrator = nullptr;
 
-// Load bundled and compatible installed Python packages through borrowed application functions, keeping registered adapters alive.
+// Load bundled scripts and non-dot-prefixed, compatible installed Python packages through borrowed
+// application functions.
+// Keep registered adapters alive and report installed package failures to the application.
 // Missing loader location logs and returns; runtime/API failures throw, while package failures become diagnostics.
 void load_python_plugins(orchestrator_handle *orchestrator);
 // Find application functions from the borrowed library path and keep loaded libraries alive; missing functions log and return false.
@@ -2017,10 +2020,14 @@ void load_python_plugins(orchestrator_handle *orchestrator)
         // Pure Python packages are siblings of native packages. A missing ABI
         // manifest is reported below, while absence of a library avoids double loading a
         // native package that also ships helper scripts.
+        // Skip any dot-prefixed directory, including copies kept for recovery, before checking
+        // package files.
         const boost::filesystem::path installed_packages = plugin_repository.parent_path();
         for (boost::filesystem::directory_iterator it(installed_packages), end; it != end; ++it) {
             const boost::filesystem::path package_root = it->path();
-            if (!boost::filesystem::is_directory(package_root) || package_root == plugin_repository ||
+            const std::string package_name = package_root.filename().string();
+            if (package_name.empty() || package_name.front() == '.' ||
+                !boost::filesystem::is_directory(package_root) || package_root == plugin_repository ||
                 boost::filesystem::is_regular_file(package_root / native_plugin_filename()) ||
                 !boost::filesystem::is_regular_file(package_root / "description.ini"))
                 continue;
