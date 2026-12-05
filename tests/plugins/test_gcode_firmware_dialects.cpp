@@ -303,7 +303,8 @@ TEST_CASE("G-code firmware service exposes its printer selector and standard ses
         "reprapfirmware",
         "sprinter",
         "klipper",
-        "bambu"
+        "bambu",
+        "snapmaker"
     };
     std::set<std::string> registered_firmwares;
     for (Plugin *plugin : orchestrator.get_active_plugins_for_step(GCODE_FIRMWARE))

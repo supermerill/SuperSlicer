@@ -199,6 +199,7 @@ Representative direct calls (branches are not a timeline):
 #include "plugins_cpp/ExtraPerimeterOverhangWave/ExtraPerimeterOverhangWave.hpp"
 #include "plugins_cpp/NozzleCleaning/NozzleCleaning.hpp"
 #include "plugins_cpp/Polyholes/Polyholes.hpp"
+#include "plugins_cpp/Snapmaker/SnapmakerPlugin.hpp"
 
 namespace Slic3r::Test::Plugins {
 
@@ -1009,6 +1010,7 @@ void ensure_plugin_test_runtime_initialized()
             orchestrator_handle_value);
         slic3r_api::GCodeGeneration::Firmware::register_builtin_gcode_firmware_plugins(
             orchestrator_handle_value);
+        slic3r_api::SnapmakerPlugin::register_snapmaker_plugins(orchestrator_handle_value);
         slic3r_api::GCodeGeneration::Thumbnail::register_builtin_gcode_thumbnail_plugins(
             orchestrator_handle_value);
         // Set this variable only in the dedicated [flat-area-dll] process.
@@ -1202,6 +1204,7 @@ void ensure_plugin_test_runtime_initialized()
         activate_plugin_or_fail(orchestrator, "gcode.feature_gcode");
         activate_plugin_or_fail(orchestrator, "gcode.reader.default");
         activate_plugin_or_fail(orchestrator, "gcode.reader.bambu");
+        activate_plugin_or_fail(orchestrator, "gcode.reader.snapmaker");
         activate_plugin_or_fail(orchestrator, "gcode.reader.klipper");
         activate_plugin_or_fail(orchestrator, "gcode.reader.marlin1");
         activate_plugin_or_fail(orchestrator, "gcode.reader.marlin2");
@@ -1224,6 +1227,7 @@ void ensure_plugin_test_runtime_initialized()
         activate_plugin_or_fail(orchestrator, "sprinter");
         activate_plugin_or_fail(orchestrator, "klipper");
         activate_plugin_or_fail(orchestrator, "bambu");
+        activate_plugin_or_fail(orchestrator, "snapmaker");
         activate_plugin_or_fail(orchestrator, "PNG");
         activate_plugin_or_fail(orchestrator, "JPG");
         activate_plugin_or_fail(orchestrator, "QOI");
