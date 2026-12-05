@@ -46,9 +46,11 @@ The main specialization flow is:
 Klipper uses one shared acceleration setting for the initial machine envelope,
 while later movement-specific changes use `M204 S`. Tool names come from the
 `tool_name` configuration and fall back to `extruder`, `extruder1`, and so on.
-The selected tool's fan runtime is synchronized from the previous tool because
-the emitted fan command is global. Outside SEMM, heater histories remain per
-tool; SEMM shares all extruder runtime state through the base session.
+Klipper sends fan commands without P to one shared fan. Outside
+single-extruder multi-material (SEMM), tool selection copies the requested fan
+speed but keeps each tool's last sent speed for commands with P. Heater
+histories stay per tool. In SEMM, the base session shares the extruder state,
+including the requested fan speed and last sent speed.
 This class does not own plan traversal or script placeholder expansion; those
 responsibilities remain in the base session and the firmware output writer.
 */
@@ -93,8 +95,6 @@ void KlipperGCodeFirmwareSession::setup_firmware(const Config &config)
     }
 }
 
-// Borrow two tools and copy only fan runtime when a previous tool exists;
-// destination settings remain owned and unchanged, with no output or failure.
 void KlipperGCodeFirmwareSession::synchronize_selected_extruder_state(
     const DefaultExtruder *previous,
     DefaultExtruder &selected)
@@ -102,7 +102,9 @@ void KlipperGCodeFirmwareSession::synchronize_selected_extruder_state(
     // The current Klipper encoder emits one global M106 fan command. Heater
     // commands retain per-tool histories, and non-active targets use named
     // Klipper heater commands outside SEMM.
-    if (previous != nullptr)
+    if (previous != nullptr && shares_unindexed_part_fan() && !single_extruder_multi_material())
+        selected.fan().request_speed_percent(previous->fan().requested_speed_percent());
+    else if (previous != nullptr)
         selected.fan().synchronize_runtime_from(previous->fan());
 }
 

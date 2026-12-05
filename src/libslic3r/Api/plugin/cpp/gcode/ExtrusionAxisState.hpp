@@ -116,6 +116,9 @@ public:
     double used_filament() const;
 
     double position() const { return m_E; }
+    // Return the tracked machine E coordinate. In relative mode, this includes any remainder not
+    // yet emitted; switching modes resets it to the last emitted coordinate.
+    double machine_position() const { return m_machine_E; }
     double extruded_dE_left() const { return m_dE_left; }
     double retracted() const { return m_retracted; }
     double restart_extra() const { return m_restart_extra; }
@@ -143,12 +146,16 @@ public:
     */
     void observe_external_move(double e_value, bool relative_mode,
                                ExternalMoveRetraction declared = ExternalMoveRetraction::None);
+    // On a mode change, keep the last E coordinate sent to the printer and discard the unsent remainder.
+    // Keep filament use and retraction unchanged. Setting the same mode does nothing.
     void set_relative_mode(bool relative_mode);
 
     double filament_diameter() const { return m_filament_diameter; }
     // Return the configured filament area in mm2 without depending on host geometry constants.
     double filament_crossection() const;
     bool uses_relative_e_distances() const { return m_use_relative_e_distances; }
+    // Report whether E coordinates measure volume rather than filament length.
+    bool uses_volumetric_e() const { return m_use_volumetric_e; }
     double retract_speed() const { return m_retract_speed; }
     double deretract_speed() const { return m_deretract_speed; }
 

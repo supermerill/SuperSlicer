@@ -92,6 +92,7 @@ void ExtrusionAxisState::set_relative_mode(bool relative_mode)
 {
     if (m_use_relative_e_distances == relative_mode)
         return;
+    m_machine_E -= m_dE_left;
     m_use_relative_e_distances = relative_mode;
     // The formatting remainder belongs to the previous addressing mode.
     // Relative output starts from a local zero. Absolute output resumes from

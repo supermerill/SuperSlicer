@@ -38,6 +38,24 @@ extruded_weight, extruded_volume_total, extruded_weight_total, layer_num,
 layer_z, layer_current_height and zhop. Firmware fills both families before
 process(); standard firmware preserves producer values for layer_num, layer_z
 and layer_current_height when the producer Config already contains them.
+
+After successful process(), the prepared Config contains runtime results for
+firmware consumers. They are reserved and cannot be supplied by a producer.
+position_inferred_from_gcode is true when no axis was assigned and the host
+could infer all three coordinates. Inference starts from the initial XYZ.
+It can keep those coordinates, including when the expanded text is empty.
+The flag does not indicate whether the script moved the printer.
+position_assigned is an integer vector with one flag per axis (X, Y, Z).
+e_position_assigned, e_retracted_assigned and e_restart_extra_assigned are
+integer vectors with one flag per configured tool. e_position_assigned is
+absent when e_position is absent. Writing an element sets its flag to 1, even
+if the value does not change. A skipped branch sets no flags. These results
+belong to the prepared Config and expire at the next prepare(). If process()
+fails, these results may be partial and must not be trusted before the next
+prepare(). They are not print settings or script placeholders.
+Firmware using an older processor treats an absent inference flag as false.
+For a missing or too-short assignment vector, standard firmware detects writes
+to elements without flags by comparing values. Extra flags are ignored.
 */
 
 typedef enum raw_gcode_script_status {

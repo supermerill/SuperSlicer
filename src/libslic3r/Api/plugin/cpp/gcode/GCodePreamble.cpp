@@ -35,6 +35,15 @@ declares it: a negative E move retracts with the comment "; retraction" and a
 positive E move restores with "; unretraction", ignoring case and surrounding
 spaces. Every other E move is raw.
 
+Direct process_script() calls interpret supported commands locally, even with a
+Reader installed. The interpreter keeps separate XYZ values while reading the
+script and forgets the homed axes after G28. It rejects a declared retraction if
+the units are unknown. When replay follows, the interpreter still estimates
+the state needed to assemble startup commands, but the Reader determines the
+state after text execution. The caller applies explicit script assignments to
+that state. RepRap may discard a known fan speed during replay of M106 without
+S; the local interpreter does not change the speed for this command.
+
 Copy IDs and the finished-copy count come from the session's current group,
 independently of object-label activation. Previous/next arrays remain producer
 snapshots, while the current array is resized for each script's group.
@@ -50,8 +59,14 @@ Representative direct calls (branches are not a timeline):
         |-- m_session.m_scripts.prepare()
         |-- m_session.complete_script_context()
         |-- context.process()
-        |-- apply()
-        `-- synchronize_after_external_gcode()
+        |-- m_session.write_pre_start(): emit missing modes before a start script
+        |-- GCodeStateInterpreter::apply(): interpret the resolved commands locally;
+        |   leave E moves and resets to the Reader when the caller will replay the text
+        |-- apply XYZ locally or return it for the caller to merge during reconciliation
+        |-- apply extrusion assignments locally or return them for the caller to apply
+        |   after any pending tool selection
+        `-- m_session.write_post_start(): emit startup suffix, whose E reset
+            takes precedence over an E assignment
 */
 namespace slic3r_api { namespace GCodeGeneration {
 namespace {
@@ -77,11 +92,8 @@ size_t start_script_count(const ExtrusionEntity &root)
         count += start_script_count(root.child(idx));
     return count;
 }
+}
 
-// Classify the retraction declared by the comment of one external E move.
-// Matching ignores case and surrounding spaces: "; retraction" declares a
-// retraction and "; unretraction" declares its restore. Every other comment
-// leaves the move raw, so it changes no retraction state.
 ExternalMoveRetraction declared_retraction(const std::string_view comment)
 {
     const auto matches = [comment](const std::string_view word) {
@@ -104,46 +116,93 @@ ExternalMoveRetraction declared_retraction(const std::string_view comment)
         return ExternalMoveRetraction::Unretraction;
     return ExternalMoveRetraction::None;
 }
-}
 class DefaultGCodeFirmwareSession::GCodeStateInterpreter
 {
 public:
-    explicit GCodeStateInterpreter(DefaultGCodeFirmwareSession &session) : m_session(session) {}
+    // Borrow the session and leave E moves and resets to the Reader only when replay follows.
+    explicit GCodeStateInterpreter(DefaultGCodeFirmwareSession &session, bool defer_to_reader = false) :
+        m_session(session), m_defer_to_reader(defer_to_reader) {}
 
-    void apply(const std::string &gcode)
+    // Apply the script in order and record accepted tool selections when requested.
+    void apply(const std::string &gcode, GCodePreamble::ScriptOverrides *overrides = nullptr)
     {
+        if (const auto position = m_session.m_gantry.position())
+            m_axes = {position->x, position->y, position->z};
         GCodeLineParser parser;
-        parser.parse_buffer(gcode, [this](GCodeLineParser &, const GCodeLineParser::GCodeLine &line) {
-            apply_line(line);
+        parser.parse_buffer(gcode, [this, overrides](GCodeLineParser &, const GCodeLineParser::GCodeLine &line) {
+            apply_line(line, overrides);
         });
     }
 
+    // Return the axes known after interpretation, including any still valid from the initial position.
+    const std::array<std::optional<double>, 3> &axes() const { return m_axes; }
+
 private:
-    void apply_line(const GCodeLineParser::GCodeLine &line)
+    // Update each axis only when its coordinate or relative base is known.
+    void apply_xyz(const GCodeLineParser::GCodeLine &line, bool reset)
+    {
+        if (!m_session.m_units_known || (!reset && !m_session.m_xyz_mode_known))
+            return;
+        const bool relative = !reset && m_session.m_xyz_relative_mode;
+        const char words[] = {'X', 'Y', 'Z'};
+        for (size_t axis = 0; axis < m_axes.size(); ++axis) {
+            if (const std::optional<float> value = line.parameter_value(words[axis])) {
+                if (!relative || m_axes[axis])
+                    m_axes[axis] = m_axes[axis].value_or(0.) * (relative ? 1. : 0.) + *value * unit_scale();
+            }
+        }
+        if (m_axes[0] && m_axes[1] && m_axes[2])
+            m_session.m_gantry.set_position({*m_axes[0], *m_axes[1], *m_axes[2]});
+    }
+
+    // Update the session for a recognized command, reporting a successful T selection.
+    void apply_line(const GCodeLineParser::GCodeLine &line, GCodePreamble::ScriptOverrides *overrides)
     {
         const std::string_view command = line.command();
         int32_t code = 0;
         if (command_code(command, 'T', &code)) {
-            if (code >= 0 && code <= int32_t(std::numeric_limits<extruder_index_t>::max()))
+            if (code >= 0 && code <= int32_t(std::numeric_limits<extruder_index_t>::max())) {
                 (void)m_session.select_extruder(static_cast<extruder_index_t>(code), false);
+                if (overrides != nullptr)
+                    overrides->tool_selected = true;
+            }
             return;
         }
 
         if (command_code(command, 'G', &code)) {
+            if (code == 28 && !m_defer_to_reader) {
+                // Homing changes the selected axes without giving their new coordinates.
+                const bool x = line.has_parameter('X');
+                const bool y = line.has_parameter('Y');
+                const bool z = line.has_parameter('Z');
+                if (!x && !y && !z)
+                    m_axes = {};
+                else {
+                    if (x) m_axes[0].reset();
+                    if (y) m_axes[1].reset();
+                    if (z) m_axes[2].reset();
+                }
+                m_session.m_gantry.invalidate_position();
+                return;
+            }
             if (code == 20) {
                 m_session.m_units_in_mm = false;
+                m_session.m_units_known = true;
                 return;
             }
             if (code == 21) {
                 m_session.m_units_in_mm = true;
+                m_session.m_units_known = true;
                 return;
             }
             if (code == 90) {
                 m_session.m_xyz_relative_mode = false;
+                m_session.m_xyz_mode_known = true;
                 return;
             }
             if (code == 91) {
                 m_session.m_xyz_relative_mode = true;
+                m_session.m_xyz_mode_known = true;
                 return;
             }
             if (code == 92) {
@@ -159,6 +218,7 @@ private:
             return;
         if (code == 82 || code == 83) {
             m_session.m_e_relative_mode = code == 83;
+            m_session.m_e_mode_known = true;
             for (DefaultExtruder &tool : m_session.m_extruders)
                 tool.extrusion_axis().set_relative_mode(m_session.m_e_relative_mode);
             return;
@@ -179,7 +239,8 @@ private:
             apply_fan(line, code == 107);
     }
 
-    double unit_scale() const { return m_session.m_units_in_mm ? 1.0 : 25.4; }
+    // Convert known inches to millimetres; otherwise use a scale of one.
+    double unit_scale() const { return m_session.m_units_known && !m_session.m_units_in_mm ? 25.4 : 1.0; }
 
     // Resolve an explicit or current/script tool selector, returning no tool for missing, negative, or out-of-range IDs.
     std::optional<extruder_index_t> addressed_tool(const GCodeLineParser::GCodeLine &line,
@@ -198,31 +259,31 @@ private:
         return m_session.m_script_processing_tool;
     }
 
+    // Record the named XYZ coordinates and, without replay, reset the addressed tool's E
+    // coordinate. That tool is the line's T selector, else the current tool, else the
+    // expansion tool.
     void apply_coordinate_reset(const GCodeLineParser::GCodeLine &line)
     {
         const double scale = unit_scale();
         const std::optional<float> e = line.parameter_value('E');
-        if (e) {
+        if (e && !m_defer_to_reader) {
             const std::optional<extruder_index_t> tool_id = addressed_tool(line, 'T');
             if (tool_id)
                 m_session.extruder(*tool_id).extrusion_axis().set_position(*e * scale);
         }
 
-        const std::optional<float> x = line.parameter_value('X');
-        const std::optional<float> y = line.parameter_value('Y');
-        const std::optional<float> z = line.parameter_value('Z');
-        const std::optional<c_vec3d> old_position = m_session.m_gantry.position();
-        if (!old_position && !(x && y && z))
-            return;
-        c_vec3d position = old_position.value_or(c_vec3d{});
-        if (x) position.x = *x * scale;
-        if (y) position.y = *y * scale;
-        if (z) position.z = *z * scale;
-        m_session.m_gantry.set_position(position);
+        apply_xyz(line, true);
     }
 
+    // Apply feedrate and XYZ locally. When a Reader will replay the script (overrides supplied),
+    // defer E accounting and validation to replay.
     void apply_move(const GCodeLineParser::GCodeLine &line)
     {
+        const std::optional<float> e = line.parameter_value('E');
+        const ExternalMoveRetraction declared = e && !m_defer_to_reader ?
+            declared_retraction(line.comment()) : ExternalMoveRetraction::None;
+        if (declared != ExternalMoveRetraction::None && !m_session.m_units_known)
+            throw std::runtime_error("Cannot reconcile a declared retraction or unretraction while G-code units are unknown; emit G21 or G20 first.");
         const double scale = unit_scale();
         const std::optional<float> feedrate = line.parameter_value('F');
         if (feedrate) {
@@ -230,28 +291,14 @@ private:
             m_session.m_gantry.mark_speed_encoded();
         }
 
-        const std::optional<float> x = line.parameter_value('X');
-        const std::optional<float> y = line.parameter_value('Y');
-        const std::optional<float> z = line.parameter_value('Z');
-        const std::optional<c_vec3d> old_position = m_session.m_gantry.position();
-        if (old_position || (x && y && z)) {
-            c_vec3d position = old_position.value_or(c_vec3d{});
-            if (x)
-                position.x = m_session.m_xyz_relative_mode ? position.x + *x * scale : *x * scale;
-            if (y)
-                position.y = m_session.m_xyz_relative_mode ? position.y + *y * scale : *y * scale;
-            if (z)
-                position.z = m_session.m_xyz_relative_mode ? position.z + *z * scale : *z * scale;
-            m_session.m_gantry.set_position(position);
-        }
+        apply_xyz(line, false);
 
-        const std::optional<float> e = line.parameter_value('E');
-        if (e) {
+        if (e && !m_defer_to_reader) {
             const std::optional<extruder_index_t> tool_id = addressed_tool(line, 'T');
             if (tool_id)
                 m_session.extruder(*tool_id).extrusion_axis().observe_external_move(
                     *e * scale, m_session.m_e_relative_mode,
-                    declared_retraction(line.comment()));
+                    declared);
         }
     }
 
@@ -276,24 +323,44 @@ private:
     // Update the part-cooling fan of the tool a script M106/M107 addresses. The
     // session decides how P maps to a tool (script_fan_tool()), so a dialect whose
     // P is a fan number is not read as a tool; a tool the print does not have is
-    // ignored.
+    // ignored. M107 stops the fan. M106 without S uses full speed only on dialects
+    // that specify this behavior. When replay follows, leave shared fan state to the Reader.
     void apply_fan(const GCodeLineParser::GCodeLine &line, bool stopped)
     {
         std::optional<int32_t> fan_index;
         int32_t parsed_index = 0;
         if (line.parameter_value('P', parsed_index))
             fan_index = parsed_index;
-        const std::optional<int32_t> tool_id = m_session.script_fan_tool(
-            fan_index, m_session.m_current_extruder_idx ?
-                m_session.m_current_extruder_idx : m_session.m_script_processing_tool);
-        if (!tool_id || *tool_id < 0 || *tool_id >= int32_t(m_session.m_extruders.size()))
+        else if (line.has_parameter('P'))
             return;
-        const float pwm = stopped ? 0.f : line.parameter_value('S').value_or(255.f);
-        m_session.extruder(static_cast<extruder_index_t>(*tool_id)).fan().synchronize_after_external_gcode(
-            std::clamp(double(pwm) * 100.0 / 255.0, 0.0, 100.0));
+        std::optional<extruder_index_t> selected_tool = m_session.m_current_extruder_idx;
+        if (!selected_tool && m_session.script_fan_uses_processing_tool_fallback())
+            selected_tool = m_session.m_script_processing_tool;
+        const std::optional<int32_t> tool_id = m_session.script_fan_tool(fan_index, selected_tool);
+        const bool shared = m_session.shares_unindexed_part_fan() && (!fan_index || *fan_index == 0);
+        if (!shared && (!tool_id || *tool_id < 0 || *tool_id >= int32_t(m_session.m_extruders.size())))
+            return;
+        float pwm = 0.f;
+        if (!stopped) {
+            const std::optional<float> parsed_speed = line.parameter_value('S');
+            if (!parsed_speed && (line.has_parameter('S') || !m_session.script_fan_omitted_speed_sets_full()))
+                return;
+            pwm = parsed_speed.value_or(255.f);
+        }
+        const double speed = std::clamp(double(pwm) * 100.0 / 255.0, 0.0, 100.0);
+        if (shared) {
+            if (!m_defer_to_reader)
+                m_session.m_shared_part_fan = speed;
+        } else {
+            m_session.extruder(static_cast<extruder_index_t>(*tool_id)).fan().synchronize_after_external_gcode(speed);
+        }
     }
 
     DefaultGCodeFirmwareSession &m_session;
+    // True when a Reader will replay the script; defers E moves, E resets, and shared fan state.
+    bool m_defer_to_reader;
+    // Known X, Y, and Z values while reading the script; empty means unknown.
+    std::array<std::optional<double>, 3> m_axes{};
 };
 
 
@@ -361,22 +428,25 @@ std::string GCodePreamble::pre_start(const std::string &resolved)
 // Restore startup modes, select the initial tool, and emit first-layer fan state; the no-argument result owns only these commands, while startup heater targets are appended by the temperature plugin after start_gcode and no input state is retained.
 std::string GCodePreamble::post_start()
 {
+    m_post_start_wrote_e_reset = false;
     if (!m_config || m_config->bool_or_default("start_gcode_manual", false)) return {};
     std::string output;
     const bool relative_e = m_config->bool_or_default("use_relative_e_distances", false);
-    if (!m_session.m_units_in_mm) output += "G21\n";
-    const bool reset_xyz = m_session.m_xyz_relative_mode;
+    if (!m_session.m_units_known || !m_session.m_units_in_mm) output += "G21\n";
+    const bool reset_xyz = !m_session.m_xyz_mode_known || m_session.m_xyz_relative_mode;
     if (reset_xyz) output += "G90\n";
     if (reset_xyz || m_session.m_e_relative_mode != relative_e) output += relative_e ? "M83\n" : "M82\n";
     DefaultGCodeFirmwareSession::GCodeStateInterpreter(m_session).apply(output);
     const std::optional<MachineEnvelope> envelope = configured_machine_envelope(*m_config);
     if (envelope) output += m_session.encode_machine_envelope(*envelope);
     if (m_initial_tool == EXTRUDER_ID_UNKNOWN) return output;
-    output += m_session.select_extruder(m_initial_tool);
+    output += m_session.select_extruder(m_initial_tool, true, &m_post_start_wrote_e_reset);
     DefaultExtruder &tool = m_session.extruder(m_initial_tool);
     if (m_config->vector_int_or_default("disable_fan_first_layers", m_initial_tool, 0) > 0) {
         tool.fan().request_speed_percent(0.0);
-        if (tool.fan().needs_encoding()) {
+        if (m_session.shares_unindexed_part_fan()) {
+            output += m_session.write_requested_fan();
+        } else if (tool.fan().needs_encoding()) {
             output += m_session.encode_fan(m_initial_tool, tool.fan().effective_speed_percent());
             tool.fan().mark_encoded();
         }
@@ -389,7 +459,8 @@ std::string GCodePreamble::process_script(
     gcode_script_type script_type,
     const std::string &script,
     const Config *producer_config,
-    extruder_index_t processing_extruder_id)
+    extruder_index_t processing_extruder_id,
+    ScriptOverrides *overrides)
 {
     if (!m_session.m_scripts.valid())
         throw std::invalid_argument(
@@ -508,6 +579,8 @@ std::string GCodePreamble::process_script(
     if (config.has("e_position"))
         config.set("e_position", old_e_positions);
 
+    const bool defer_to_reader = overrides != nullptr && m_session.m_gcode_reader_service != nullptr;
+    DefaultGCodeFirmwareSession::GCodeStateInterpreter interpreter(m_session, defer_to_reader);
     m_session.m_script_processing_tool = processing_tool;
     std::string prefix;
     std::string output;
@@ -519,15 +592,16 @@ std::string GCodePreamble::process_script(
             m_start_written = true;
             prefix = m_session.write_pre_start(output);
         }
-        DefaultGCodeFirmwareSession::GCodeStateInterpreter(m_session).apply(output);
+        if (overrides != nullptr)
+            overrides->tool_selected = false;
+        interpreter.apply(output, overrides);
         m_session.m_script_processing_tool.reset();
     } catch (...) {
         m_session.m_script_processing_tool.reset();
         throw;
     }
 
-    // Read and validate every output before mutating any session component.
-    // This keeps script application atomic even when the last vector is bad.
+    // Validate all variable outputs before applying any of them to the session.
     const std::vector<double> new_position = config.get_floats("position");
     const std::vector<double> new_retracted = config.get_floats("e_retracted");
     const std::vector<double> new_restart_extra = config.get_floats("e_restart_extra");
@@ -550,22 +624,65 @@ std::string GCodePreamble::process_script(
             throw std::invalid_argument("A G-code script returned an invalid extrusion state.");
     }
 
-    // A script which leaves the placeholder position untouched must not turn
-    // an unknown Gantry position into an invented origin.
-    if (new_position != position)
-        m_session.m_gantry.set_position(c_vec3d{new_position[0], new_position[1], new_position[2]});
+    if (overrides != nullptr) {
+        overrides->position_axes = {};
+        overrides->e_positions.assign(m_session.m_extruders.size(), std::nullopt);
+        overrides->retracted.assign(m_session.m_extruders.size(), std::nullopt);
+        overrides->restart_extra.assign(m_session.m_extruders.size(), std::nullopt);
+    }
+    const bool position_inferred = config.has("position_inferred_from_gcode") &&
+        config.get_bool("position_inferred_from_gcode");
+    const std::vector<int32_t> xyz_assigned = config.has("position_assigned") ?
+        config.get_ints("position_assigned") : std::vector<int32_t>();
+    // Use only assigned axes here. The interpreter or Reader processes motion in the text.
+    std::array<std::optional<double>, 3> position_axes{};
+    if (!position_inferred) {
+        for (size_t axis = 0; axis < position_axes.size(); ++axis)
+            if (axis < xyz_assigned.size() ? xyz_assigned[axis] != 0 : new_position[axis] != position[axis])
+                position_axes[axis] = new_position[axis];
+    }
+    if (!defer_to_reader) {
+        m_session.settle_filament_usage();
+        for (size_t axis = 0; axis < position_axes.size(); ++axis)
+            if (!position_axes[axis])
+                position_axes[axis] = interpreter.axes()[axis];
+        m_session.apply_script_position(position_axes);
+    } else {
+        overrides->position_axes = position_axes;
+    }
+    const std::vector<int32_t> e_assigned = config.has("e_position_assigned") ?
+        config.get_ints("e_position_assigned") : std::vector<int32_t>();
+    const std::vector<int32_t> debt_assigned = config.has("e_retracted_assigned") ?
+        config.get_ints("e_retracted_assigned") : std::vector<int32_t>();
+    const std::vector<int32_t> extra_assigned = config.has("e_restart_extra_assigned") ?
+        config.get_ints("e_restart_extra_assigned") : std::vector<int32_t>();
     for (size_t tool_idx = 0; tool_idx < m_session.m_extruders.size(); ++tool_idx) {
-        const bool e_position_changed = !new_e_positions.empty() &&
-                                        new_e_positions[tool_idx] != old_e_positions[tool_idx];
-        const bool retraction_changed = new_retracted[tool_idx] != old_retracted[tool_idx] ||
-                                        new_restart_extra[tool_idx] != old_restart_extra[tool_idx];
-        if (e_position_changed || retraction_changed) {
+        const bool e_position_changed = !new_e_positions.empty() && (tool_idx < e_assigned.size() ?
+            e_assigned[tool_idx] != 0 : new_e_positions[tool_idx] != old_e_positions[tool_idx]);
+        const bool retracted_changed = tool_idx < debt_assigned.size() ?
+            debt_assigned[tool_idx] != 0 : new_retracted[tool_idx] != old_retracted[tool_idx];
+        const bool extra_changed = tool_idx < extra_assigned.size() ?
+            extra_assigned[tool_idx] != 0 : new_restart_extra[tool_idx] != old_restart_extra[tool_idx];
+        if (e_position_changed || retracted_changed || extra_changed) {
             const std::optional<double> e_position = e_position_changed ?
                 std::optional<double>(new_e_positions[tool_idx]) : std::optional<double>();
-            m_session.m_extruders[tool_idx].extrusion_axis().synchronize_after_external_gcode(
-                e_position, new_retracted[tool_idx], new_restart_extra[tool_idx]);
+            if (overrides != nullptr) {
+                overrides->e_positions[tool_idx] = e_position;
+                if (retracted_changed)
+                    overrides->retracted[tool_idx] = new_retracted[tool_idx];
+                if (extra_changed)
+                    overrides->restart_extra[tool_idx] = new_restart_extra[tool_idx];
+            } else {
+                ExtrusionAxisState &axis = m_session.m_extruders[tool_idx].extrusion_axis();
+                axis.synchronize_after_external_gcode(e_position,
+                    retracted_changed ? new_retracted[tool_idx] : axis.retracted(),
+                    extra_changed ? new_restart_extra[tool_idx] : axis.restart_extra());
+            }
         }
     }
+    if (!defer_to_reader)
+        m_session.m_usage_start_mm = m_session.m_usage_tool ?
+            m_session.extruder(*m_session.m_usage_tool).extrusion_axis().used_filament() : 0.0;
     if (!used_filament_snapshot.empty())
         m_session.m_last_layer_used_filament = std::move(used_filament_snapshot);
     // Event chunks are concatenated directly by the plan writer. Collapse all
@@ -575,7 +692,16 @@ std::string GCodePreamble::process_script(
         output.pop_back();
     if (!output.empty())
         output += '\n';
-    return prefix + output + (startup ? m_session.write_post_start() : std::string());
+    m_post_start_wrote_e_reset = false;
+    const std::string suffix = startup ? m_session.write_post_start() : std::string();
+    if (m_post_start_wrote_e_reset && overrides != nullptr) {
+        // The emitted reset also supersedes assignments from a previous owner of a shared E axis.
+        if (m_session.m_single_extruder_multi_material)
+            std::fill(overrides->e_positions.begin(), overrides->e_positions.end(), std::nullopt);
+        else
+            overrides->e_positions[m_initial_tool].reset();
+    }
+    return prefix + output + suffix;
 }
 
 

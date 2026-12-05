@@ -26,6 +26,7 @@
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode.h"
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
+#include "libslic3r/Api/plugin/cpp/gcode/GCodeReaderPlugin.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/DefaultGCodeFirmwareSession.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeFirmwareViews.hpp"
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeScriptProcessorViews.hpp"
@@ -71,6 +72,9 @@ Firmware dialect tests keep cross-dialect command matrices together so protocol 
 Shared plan construction and output helpers live in gcode_test_helpers so this file keeps only component-specific behavior.
 Chamber fan tests drive the session's real callbacks with a small plan; boundary
 comments separate callback output from geometry to check deferred fan placement.
+Script tests drive either the local interpreter or the firmware's event path,
+which also reads the emitted text back. A Reader that returns only a final
+snapshot checks that the session does not use a contradicted E coordinate.
 
 Representative direct calls (branches are not a timeline):
 
@@ -81,13 +85,20 @@ Representative direct calls (branches are not a timeline):
         |-- Test::Plugins::run_print_step() [bind the Print's context]
         |   `-- Steps::StepExtrusionEdition::run_step()
         |-- events.append_after()
-        `-- export_with_firmware()
+        |-- export_with_firmware()
+        |-- write_layer_script()
+        |   `-- session.write_event(): expand and replay the script
+        `-- run_fan_script(): use process_script() alone or write the event,
+            then check what the session knows about the fans
 */
 
 namespace {
 using namespace Slic3r;
 using namespace Slic3r::Printing;
 using namespace Slic3r::Test::GCode;
+
+// Split generated G-code into owned lines without their line breaks.
+std::vector<std::string> split_lines(const std::string &text);
 
 // Run two sequential groups with three configured filaments (only 0 and 1 used).
 // Owned text includes callback boundaries; an ordered TOOLCHANGE inside a tree
@@ -1374,6 +1385,675 @@ std::unique_ptr<ExtrusionNop> make_axis_event(bool retract, double value)
     return event;
 }
 
+TEST_CASE("Changing E mode discards only the unprinted coordinate remainder",
+          "[plugins][gcode][firmware][script]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    const bool relative = GENERATE(false, true);
+    const double delta = GENERATE(0.004, 0.006);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict("gcode_precision_e", "2");
+    DefaultExtruder tool(0);
+    tool.setup(slic3r_api::Config(ApiHost::to_config_handle(&config)));
+    ExtrusionAxisState &axis = tool.extrusion_axis();
+    axis.set_relative_mode(relative);
+    axis.set_position(5.);
+    (void)axis.extrude(delta);
+    const double emitted = axis.machine_position() - axis.extruded_dE_left();
+    const double used = axis.used_filament();
+    REQUIRE(std::abs(axis.extruded_dE_left()) > 0.003);
+    axis.set_relative_mode(!relative);
+    CHECK(axis.machine_position() == Approx(emitted));
+    CHECK(axis.extruded_dE_left() == 0.);
+    CHECK(axis.used_filament() == Approx(used));
+    axis.observe_external_move(relative ? emitted - .02 : -.02, !relative, ExternalMoveRetraction::Retraction);
+    CHECK(axis.retracted() == Approx(.02));
+    CHECK(axis.used_filament() == Approx(used));
+}
+
+// A caller can expand a script directly without taking the Reader replay path.
+TEST_CASE("Direct firmware scripts apply machine outputs with a Reader installed",
+          "[plugins][gcode][firmware][script]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    class DirectScriptProbe : public DefaultGCodeFirmwareSession {
+    public:
+        using DefaultGCodeFirmwareSession::DefaultGCodeFirmwareSession;
+        using DefaultGCodeFirmwareSession::process_script;
+        using DefaultGCodeFirmwareSession::extruders;
+        using DefaultGCodeFirmwareSession::gantry;
+    };
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    configure_standard_firmware(print, 2);
+    Orchestrator &host = Orchestrator::instance();
+    GCodeScriptProcessor scripts(print, host);
+    DirectScriptProbe session(GCodeScriptProcessorView(scripts.c_processor()), nullptr);
+    const auto *print_handle_ptr = reinterpret_cast<const print_handle *>(&print);
+    session.set_gcode_reader_context(host.handle(), print_handle_ptr);
+    session.setup(slic3r_api::Print(print_handle_ptr).config());
+    CHECK(session.process_script(GCODE_SCRIPT_TYPE_LAYER_GCODE, "T0\n", nullptr, 0) == "T0\n");
+    CHECK(session.process_script(GCODE_SCRIPT_TYPE_LAYER_GCODE, "{e_retracted[0]=1}M400\n", nullptr, 0) == "M400\n");
+    CHECK(session.extruders().at(0).extrusion_axis().retracted() == Approx(1.0));
+    CHECK(session.process_script(GCODE_SCRIPT_TYPE_LAYER_GCODE,
+        "{if extruded_volume[0] == 0}M117 unchanged{endif}", nullptr, 0) == "M117 unchanged\n");
+    const auto context = GCodeScriptProcessorView(scripts.c_processor()).prepare(GCODE_SCRIPT_TYPE_LAYER_GCODE);
+    CHECK(context.process("{e_retracted[0]=(0.5,0.75)}", 0).empty());
+    CHECK((context.config().get_ints("e_retracted_assigned") == std::vector<int32_t>{1, 1}));
+    session.gantry().invalidate_position();
+    session.process_script(GCODE_SCRIPT_TYPE_LAYER_GCODE, "G1 X1\nG1 Y2\nG1 Z3\n", nullptr, 0);
+    REQUIRE(session.gantry().position());
+    CHECK(session.gantry().position()->x == 1.);
+    CHECK(session.gantry().position()->y == 2.);
+    CHECK(session.gantry().position()->z == 3.);
+    session.gantry().invalidate_position();
+    session.process_script(GCODE_SCRIPT_TYPE_LAYER_GCODE, "G92 X10 Y20\n{position[2]=0.2}", nullptr, 0);
+    REQUIRE(session.gantry().position());
+    CHECK(session.gantry().position()->x == 10.);
+    CHECK(session.gantry().position()->y == 20.);
+    CHECK(session.gantry().position()->z == Approx(.2));
+    session.gantry().invalidate_position();
+    session.process_script(GCODE_SCRIPT_TYPE_LAYER_GCODE, "G92 X10 Y20\nG28\nG92 Z0.2\n", nullptr, 0);
+    CHECK_FALSE(session.gantry().position());
+    for (const std::string home : {"G28 X\n", "G28 X0\n"}) {
+        session.gantry().invalidate_position();
+        session.process_script(GCODE_SCRIPT_TYPE_LAYER_GCODE,
+            "G21\nG90\nG1 X5\n" + home + "G1 Y2\nG1 Z3\n", nullptr, 0);
+        CHECK_FALSE(session.gantry().position());
+        session.process_script(GCODE_SCRIPT_TYPE_LAYER_GCODE,
+            "G21\nG90\nG1 X5\n" + home + "G1 Y2\nG1 Z3\nG92 X7\n", nullptr, 0);
+        REQUIRE(session.gantry().position());
+        CHECK(session.gantry().position()->x == 7.);
+        CHECK(session.gantry().position()->y == 2.);
+        CHECK(session.gantry().position()->z == 3.);
+    }
+}
+
+// Send a layer script through the same event path as an export.
+std::string write_layer_script(slic3r_api::GCodeGeneration::DefaultGCodeFirmwareSession &session,
+                               const std::string &text);
+
+std::string write_layer_script(slic3r_api::GCodeGeneration::DefaultGCodeFirmwareSession &session,
+                               const std::string &text)
+{
+    const ExtrusionNop event(ExtrusionPropertyCustomGcodeText(
+        ExtrusionPropertyCustomGcodeText::Code::SCRIPT, text, GCODE_SCRIPT_TYPE_LAYER_GCODE));
+    return session.write_event(slic3r_api::ExtrusionEntity(
+        reinterpret_cast<const extrusion_entity_handle *>(&event)));
+}
+
+TEST_CASE("Reader replay advances relative XYZ once and merges assigned axes",
+          "[plugins][gcode][firmware][custom-gcode]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    configure_standard_firmware(print);
+    Orchestrator &host = Orchestrator::instance();
+    GCodeScriptProcessor scripts(print, host);
+    ScriptStateFirmwareProbe session{GCodeScriptProcessorView(scripts.c_processor())};
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    session.setup(view.config());
+    session.set_gcode_reader_context(host.handle(), view.handle());
+    write_layer_script(session, "T0\nG92 X10 Y20 Z4\n");
+    write_layer_script(session, "G91\nG1 Z2\nG90\n");
+    REQUIRE(session.machine_gantry().position());
+    CHECK(session.machine_gantry().position()->z == Approx(6.));
+
+    write_layer_script(session, "G92 X12 Z9\n{position[2]=position[2]}");
+    REQUIRE(session.machine_gantry().position());
+    CHECK(session.machine_gantry().position()->x == Approx(12.));
+    CHECK(session.machine_gantry().position()->y == Approx(20.));
+    CHECK(session.machine_gantry().position()->z == Approx(6.));
+
+    write_layer_script(session, "{position[2]=7}");
+    REQUIRE(session.machine_gantry().position());
+    CHECK(session.machine_gantry().position()->x == Approx(12.));
+    CHECK(session.machine_gantry().position()->y == Approx(20.));
+    CHECK(session.machine_gantry().position()->z == Approx(7.));
+
+    write_layer_script(session, "G92 Z8\n{if false}{position[2]=20}{endif}");
+    REQUIRE(session.machine_gantry().position());
+    CHECK(session.machine_gantry().position()->z == Approx(8.));
+}
+
+TEST_CASE("Generated extrusion restores units, modes and a lost E origin after scripts",
+          "[plugins][gcode][firmware][custom-gcode]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    configure_standard_firmware(print);
+    const_cast<PrintConfig &>(print.config()).use_relative_e_distances.value = false;
+    Orchestrator &host = Orchestrator::instance();
+    GCodeScriptProcessor scripts(print, host);
+    ScriptStateFirmwareProbe session{GCodeScriptProcessorView(scripts.c_processor())};
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    session.setup(view.config());
+    session.set_gcode_reader_context(host.handle(), view.handle());
+    write_layer_script(session, "T0\nG92 X0 Y0 Z0 E4\n");
+    const auto deposit = special_command_entity(ExtrusionPropertySpecialCommand::Code::EXTRUSION, 1.25);
+    deposit->add_property(ExtrusionPropertySpeed(20.f, 500.f));
+    const slic3r_api::ExtrusionEntity deposit_view(reinterpret_cast<const extrusion_entity_handle *>(deposit.get()));
+
+    SECTION("Restore absolute E before calculating a delta from the new origin") {
+        // M9999 is unknown to the Reader and makes it discard the prior machine state.
+        write_layer_script(session, "M9999\nT0\n");
+        const std::string text = session.write_event(deposit_view);
+        INFO(text);
+        const size_t units = text.find("G21\n");
+        const size_t mode = text.find("M82\n");
+        const size_t reset = text.find("G92 E0\n");
+        const size_t move = text.find("G1 E1.25 ");
+        REQUIRE(move != std::string::npos);
+        CHECK(units < reset);
+        CHECK(mode < reset);
+        CHECK(reset < move);
+    }
+
+    SECTION("Respect the script's E mode and reissue it after restoring absolute XYZ") {
+        write_layer_script(session, "G20\nG91\nM83\n");
+        const auto path = make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(0., 0.), Point::new_scale(1., 0.)}), 20.f, 500.f);
+        const std::string text = session.write_event(slic3r_api::ExtrusionEntity(
+            reinterpret_cast<const extrusion_entity_handle *>(path.get())));
+        INFO(text);
+        const size_t units = text.find("G21\n");
+        const size_t modes = text.find("G90\nM83\n");
+        const size_t move = text.find("G1 X1 E.03326");
+        REQUIRE(move != std::string::npos);
+        CHECK(units < modes);
+        CHECK(modes < move);
+        CHECK(text.find("G92 E") == std::string::npos);
+        write_layer_script(session, "M9999\nT0\n");
+        const std::string next = session.write_event(deposit_view);
+        REQUIRE(next.find("G1 E1.25 ") != std::string::npos);
+        CHECK(next.find("M83\n") < next.find("G1 E1.25 "));
+    }
+}
+
+TEST_CASE("Reader replay uses the declared E addressing mode for retraction",
+          "[plugins][gcode][firmware][custom-gcode][retraction]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool relative = GENERATE(false, true);
+    Print print;
+    configure_standard_firmware(print);
+    Orchestrator &host = Orchestrator::instance();
+    GCodeScriptProcessor scripts(print, host);
+    ScriptStateFirmwareProbe session{GCodeScriptProcessorView(scripts.c_processor())};
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    session.setup(view.config());
+    session.set_gcode_reader_context(host.handle(), view.handle());
+    write_layer_script(session, relative ? "T0\nM83\nG92 E4\n" : "T0\nM82\nG92 E4\n");
+    const ExtrusionAxisState &axis = session.machine_extruder(0).extrusion_axis();
+    write_layer_script(session, relative ? "G1 E-2 ; retraction\n" : "G1 E2 ; retraction\n");
+    CHECK(axis.retracted() == Approx(2.));
+    write_layer_script(session, relative ? "G1 E.5 ; unretraction\n" : "G1 E2.5 ; unretraction\n");
+    CHECK(axis.retracted() == Approx(1.5));
+    CHECK(write_layer_script(session,
+        "{if extruded_volume[0] == 0}M117 No material deposited{endif}") == "M117 No material deposited\n");
+}
+
+TEST_CASE("Export rejects a declared retraction without the state needed to measure it",
+          "[plugins][gcode][firmware][exporter][custom-gcode][retraction]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const int missing = GENERATE(0, 1, 2, 3);
+    CAPTURE(missing);
+    const std::string context[] = {"T0\nM83\n", "G21\nT0\n", "G21\nM83\n", "G21\nT0\nM82\n"};
+    const char *reason[] = {"G-code units are unknown", "E mode is unknown",
+                            "the active tool is unknown", "without a known E origin"};
+    Print print;
+    configure_standard_firmware(print);
+    PrintingLayerGroup &layer = print.mutable_printing_plan().groups.emplace_back().layers.emplace_back();
+    layer.print_z = scale_i(.2);
+    PrintingToolGroup &tool = layer.tool_groups.emplace_back();
+    tool.extruder_id = 0;
+    tool.events.append_before(ExtrusionNop(ExtrusionPropertyCustomGcodeText(
+        ExtrusionPropertyCustomGcodeText::Code::SCRIPT,
+        "M9999\n" + context[missing] + "G1 E-1 ; retraction\n", GCODE_SCRIPT_TYPE_LAYER_GCODE)));
+    append_path_extrusion(tool, make_firmware_path(
+        ArcPolyline(Points{Point::new_scale(0., 0.), Point::new_scale(1., 0.)}), 20.f, 500.f));
+    Orchestrator &host = Orchestrator::instance();
+    host.consume_plugin_messages();
+    CHECK_THROWS_WITH(export_with_firmware(print, "marlin2"),
+        Catch::Matchers::Contains("STEP_GCODE stopped during run") &&
+        Catch::Matchers::Contains("after plugin 'marlin2' reported an error."));
+    const std::vector<Orchestrator::PluginMessage> messages = host.consume_plugin_messages();
+    CHECK(std::any_of(messages.begin(), messages.end(), [&](const Orchestrator::PluginMessage &message) {
+        return message.message.find(reason[missing]) != std::string::npos;
+    }));
+}
+
+TEST_CASE("SEMM scripts transfer extrusion state from the last selected tool",
+          "[plugins][gcode][firmware][custom-gcode]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    configure_standard_firmware(print, 2);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.single_extruder_multi_material.value = true;
+    config.use_relative_e_distances.value = false;
+    config.start_gcode_manual.value = true;
+    PrintingLayerGroup &layer = print.mutable_printing_plan().groups.emplace_back().layers.emplace_back();
+    layer.tool_groups.emplace_back().extruder_id = 0;
+    layer.tool_groups.emplace_back().extruder_id = 1;
+    Orchestrator &host = Orchestrator::instance();
+    GCodeScriptProcessor scripts(print, host);
+    ScriptStateFirmwareProbe session{GCodeScriptProcessorView(scripts.c_processor())};
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    session.set_gcode_reader_context(host.handle(), view.handle());
+    session.begin_print(view, printing_plan_view(print));
+    write_layer_script(session, "T0\nG92 E4\nG1 E2 ; retraction\n");
+    REQUIRE(session.machine_extruder(0).extrusion_axis().retracted() == Approx(2.));
+    write_layer_script(session, "M9999\n");
+    write_layer_script(session, "{e_position[0]=6}{e_restart_extra[0]=0.1}"
+        "{e_restart_extra[1]=0.25}\nG21\nM82\nT1\nM109 S205\n");
+    const DefaultExtruder &tool = session.machine_extruder(1);
+    CHECK(tool.extrusion_axis().retracted() == Approx(2.));
+    CHECK(tool.extrusion_axis().position() == Approx(6.));
+    CHECK(tool.extrusion_axis().restart_extra() == Approx(.25));
+    CHECK(tool.heater().encoded_temperature() == 205);
+    CHECK(tool.heater().encoded_temperature_with_wait() == 205);
+
+    write_layer_script(session, "T0\n");
+    CHECK(session.machine_extruder(0).extrusion_axis().retracted() == Approx(2.));
+    CHECK(session.machine_extruder(0).extrusion_axis().position() == Approx(6.));
+    CHECK(session.machine_extruder(0).heater().encoded_temperature() == 205);
+    CHECK(session.machine_extruder(0).heater().encoded_temperature_with_wait() == 205);
+
+    SECTION("Returning to the same temperature without a wait clears the old wait") {
+        write_layer_script(session, "M104 S180\nG4 P1000\nM104 S205\n");
+        CHECK(session.machine_extruder(0).heater().encoded_temperature() == 205);
+        CHECK_FALSE(session.machine_extruder(0).heater().encoded_temperature_with_wait());
+    }
+
+    SECTION("Unknown temperature cannot reissue an older request") {
+        write_layer_script(session, "M9999\nT0\n");
+        CHECK_FALSE(session.machine_extruder(0).heater().requested_temperature());
+        CHECK_FALSE(session.machine_extruder(0).heater().encoded_temperature());
+        CHECK_FALSE(session.machine_extruder(0).heater().encoded_temperature_with_wait());
+        const auto path = make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(0., 0.), Point::new_scale(1., 0.)}), 20.f, 500.f);
+        const std::string next = session.write_event(slic3r_api::ExtrusionEntity(
+            reinterpret_cast<const extrusion_entity_handle *>(path.get())));
+        CHECK(next.find("M104 S205") == std::string::npos);
+    }
+}
+
+TEST_CASE("RepRap waits reconcile the shared SEMM heater target",
+          "[plugins][gcode][firmware][reader][custom-gcode]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    class Firmware final : public slic3r_api::GCodeGeneration::Firmware::RepRapGCodeFirmwareSession {
+    public:
+        using RepRapGCodeFirmwareSession::RepRapGCodeFirmwareSession;
+        using RepRapGCodeFirmwareSession::extruders;
+    };
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Print print;
+    configure_standard_firmware(print, 2);
+    const_cast<PrintConfig &>(print.config()).single_extruder_multi_material.value = true;
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    GCodeScriptProcessor scripts(print, host);
+    Firmware session{GCodeScriptProcessorView(scripts.c_processor()), nullptr};
+    session.set_reader_state_id(orchestrator_register_runtime_id(
+        host.handle(), GCODE_READER_STATE_ID_TYPE, Reader::REPRAP_READER_STATE_NAME));
+    session.set_gcode_reader_context(host.handle(), view.handle());
+    session.setup(view.config());
+
+    const HeaterState &heater = session.extruders().at(0).heater();
+    SECTION("A group wait keeps the last target") {
+        write_layer_script(session, "T1\nM104 S215\nT0\nM104 S200\nM116\n");
+        CHECK(heater.requested_temperature() == 200);
+        CHECK(heater.encoded_temperature() == 200);
+        CHECK(heater.encoded_temperature_with_wait() == 200);
+    }
+    SECTION("A wait on the other tool leaves the shared target unknown") {
+        write_layer_script(session, "T1\nM104 S215\nT0\nM104 S200\nM116 P1\n");
+        CHECK_FALSE(heater.requested_temperature());
+        CHECK_FALSE(heater.encoded_temperature());
+        CHECK_FALSE(heater.encoded_temperature_with_wait());
+        const auto path = make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(0., 0.), Point::new_scale(1., 0.)}), 20.f, 500.f);
+        const std::string next = session.write_event(slic3r_api::ExtrusionEntity(
+            reinterpret_cast<const extrusion_entity_handle *>(path.get())));
+        CHECK(next.find("G10 P") == std::string::npos);
+    }
+    SECTION("A later wait with a changed setpoint establishes the target again") {
+        write_layer_script(session, "T1\nM104 S215\nT0\nM104 S200\nM116 P1\nM109 T1 S220\n");
+        CHECK(heater.requested_temperature() == 220);
+        CHECK(heater.encoded_temperature() == 220);
+        CHECK(heater.encoded_temperature_with_wait() == 220);
+    }
+}
+
+TEST_CASE("A Klipper wait on another SEMM tool leaves the shared target unknown",
+          "[plugins][gcode][firmware][reader][custom-gcode]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    class Firmware final : public slic3r_api::GCodeGeneration::Firmware::KlipperGCodeFirmwareSession {
+    public:
+        using KlipperGCodeFirmwareSession::KlipperGCodeFirmwareSession;
+        using KlipperGCodeFirmwareSession::extruders;
+    };
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Print print;
+    configure_standard_firmware(print, 2);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.single_extruder_multi_material.value = true;
+    config.tool_name.set(std::vector<std::string>{"extruder", "extruder1"});
+    config.tool_name.set_enabled(true);
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    GCodeScriptProcessor scripts(print, host);
+    Firmware session{GCodeScriptProcessorView(scripts.c_processor()), nullptr};
+    session.set_gcode_reader_context(host.handle(), view.handle());
+    session.setup(view.config());
+
+    write_layer_script(session,
+        "T0\nM104 T1 S215\nM104 S200\nTEMPERATURE_WAIT SENSOR=extruder1 MINIMUM=215\n");
+    const HeaterState &heater = session.extruders().at(0).heater();
+    CHECK_FALSE(heater.requested_temperature());
+    CHECK_FALSE(heater.encoded_temperature());
+    CHECK_FALSE(heater.encoded_temperature_with_wait());
+}
+
+TEST_CASE("The startup E reset supersedes an assignment by the start script",
+          "[plugins][gcode][firmware][custom-gcode]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    configure_standard_firmware(print);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.start_gcode_manual.value = false;
+    config.use_relative_e_distances.value = false;
+    PrintingPlan &plan = print.mutable_printing_plan();
+    plan.groups.emplace_back().layers.emplace_back().tool_groups.emplace_back().extruder_id = 0;
+    plan.events.append_before(ExtrusionNop(ExtrusionPropertyCustomGcodeText(
+        ExtrusionPropertyCustomGcodeText::Code::SCRIPT, "{e_position[0]=12}{e_retracted[0]=0.5}",
+        GCODE_SCRIPT_TYPE_START_GCODE)));
+    Orchestrator &host = Orchestrator::instance();
+    GCodeScriptProcessor scripts(print, host);
+    ScriptStateFirmwareProbe session{GCodeScriptProcessorView(scripts.c_processor())};
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    session.set_gcode_reader_context(host.handle(), view.handle());
+    const std::string start = session.begin_print(view, printing_plan_view(print));
+    INFO(start);
+    REQUIRE(count_command_lines(start, "G92 E0") == 1);
+    CHECK(session.machine_extruder(0).extrusion_axis().position() == Approx(0.));
+    CHECK(session.machine_extruder(0).extrusion_axis().retracted() == Approx(.5));
+    const auto deposit = special_command_entity(ExtrusionPropertySpecialCommand::Code::EXTRUSION, 1.25);
+    deposit->add_property(ExtrusionPropertySpeed(20.f, 500.f));
+    const std::string next = session.write_event(slic3r_api::ExtrusionEntity(
+        reinterpret_cast<const extrusion_entity_handle *>(deposit.get())));
+    CHECK(next.find("G1 E1.25 ") != std::string::npos);
+}
+
+// Supply final machine values without publishing any events to the caller.
+class FinalOnlyScriptReader final : public slic3r_api::GCodeReaderPluginBase
+{
+public:
+    static constexpr const char *id = "gcode.reader.test.final_only_script";
+    // Borrow the plugin host for registration and use.
+    explicit FinalOnlyScriptReader(orchestrator_handle *host) : GCodeReaderPluginBase(host) {}
+
+private:
+    // Name the provider selected explicitly by the session below.
+    const char *id_impl() const noexcept override { return id; }
+    // Describe the provider in the plugin registry.
+    const char *name_impl() const noexcept override { return "Final-only script Reader"; }
+    // The test Reader has no dependencies.
+    const char *const *dependencies_impl() const noexcept override
+    {
+        static const char *const no_dependencies[] = {nullptr};
+        return no_dependencies;
+    }
+    // Rank below the built-in Readers; the test selects this provider by ID.
+    int32_t priority_impl() const noexcept override { return 1000; }
+    // Verify the script and initial state, then update only the final state.
+    void read_impl(slic3r_api::PluginCall call, const run_ctx_gcode_reader &input,
+                   slic3r_api::GCodeStateTracker &state) const override
+    {
+        std::string_view bytes;
+        if (!next_chunk(call, input, bytes))
+            throw std::logic_error("Expected script text.");
+        const bool reset = bytes == "G92 E10\n";
+        const bool changed_tool = bytes == "M106 S102\nM104 T1 S215\n";
+        const bool same_setpoint = bytes == "M106 S102\nM104 S205\n";
+        const bool changed_setpoint = bytes == "M106 S102\nM104 S210\n";
+        const bool changed_and_new = bytes == "M106 S102\nM104 S210\nM104 T1 S215\n";
+        const bool two_new = bytes == "M106 S102\nM104 T1 S215\nM104 T2 S220\n";
+        const bool peripherals = changed_tool || same_setpoint || changed_setpoint || changed_and_new || two_new;
+        if ((!reset && !peripherals) || next_chunk(call, input, bytes) ||
+            (reset && state.e(0) != 4.) || (peripherals && state.tool_temperature(0) != 205.))
+            throw std::logic_error("Unexpected script text or initial state.");
+        const raw_gcode_reader_event_item line = {RAW_GCODE_READER_ITEM_LINE_NUMBER, 0, 0.};
+        const raw_gcode_reader_event_item origin[] = {line, {RAW_GCODE_READER_ITEM_E, 0, 10.}};
+        const raw_gcode_reader_event_item heater[] = {line,
+            {RAW_GCODE_READER_ITEM_TOOL_TEMPERATURE, changed_tool || two_new ? 1u : 0u,
+                changed_tool || two_new ? 215. : same_setpoint ? 205. : 210.},
+            {RAW_GCODE_READER_ITEM_TOOL_TEMPERATURE, two_new ? 2u : 1u, two_new ? 220. : 215.}
+        };
+        const raw_gcode_reader_event_item fan[] = {line, {RAW_GCODE_READER_ITEM_FAN_SPEED, 0, 40.}};
+        if (reset) {
+            state.apply({RAW_GCODE_READER_EVENT_SET_POSITION, origin, 2});
+        } else {
+            state.apply({RAW_GCODE_READER_EVENT_SET_TEMPERATURE, heater, changed_and_new || two_new ? 3u : 2u});
+            state.apply({RAW_GCODE_READER_EVENT_STATE_UPDATE, fan, 2});
+        }
+        state.set_line_number(reset ? 1 : changed_and_new || two_new ? 3 : 2);
+    }
+};
+
+TEST_CASE("An unreported script E reset cannot keep the old absolute origin",
+          "[plugins][gcode][firmware][reader][custom-gcode]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    class Firmware final : public DefaultGCodeFirmwareSession {
+    public:
+        using DefaultGCodeFirmwareSession::DefaultGCodeFirmwareSession;
+        using DefaultGCodeFirmwareSession::extruders;
+        // Use the test provider for all script reads.
+        std::string reader_plugin_id() const override { return FinalOnlyScriptReader::id; }
+    };
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static FinalOnlyScriptReader reader(host.handle());
+    if (host.get_plugin(FinalOnlyScriptReader::id) == nullptr)
+        REQUIRE(host.register_plugin(reader.c_instance()));
+    REQUIRE(host.set_plugin_active(FinalOnlyScriptReader::id, true));
+
+    Print print;
+    configure_standard_firmware(print);
+    const_cast<PrintConfig &>(print.config()).use_relative_e_distances.value = false;
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    GCodeScriptProcessor scripts(print, host);
+    Firmware session{GCodeScriptProcessorView(scripts.c_processor()), nullptr};
+    session.setup(view.config());
+    session.set_gcode_reader_context(host.handle(), view.handle());
+    PrintingToolGroup tool;
+    tool.extruder_id = 0;
+    session.begin_tool_group(slic3r_api::ConstPrintingToolGroup(
+        reinterpret_cast<const printing_tool_group_handle *>(&tool)));
+    session.extruders().at(0).extrusion_axis().set_position(4.);
+    CHECK(write_layer_script(session, "G92 E10\n") == "G92 E10\n");
+    const auto deposit = special_command_entity(ExtrusionPropertySpecialCommand::Code::EXTRUSION, 1.25);
+    deposit->add_property(ExtrusionPropertySpeed(20.f, 500.f));
+    const std::string output = session.write_event(slic3r_api::ExtrusionEntity(
+        reinterpret_cast<const extrusion_entity_handle *>(deposit.get())));
+    INFO(output);
+    // Adopting E=10 or resetting the origin is safe; continuing from E=4 is not.
+    if (output.find("G92 E0\n") == std::string::npos) {
+        CHECK(output.find("G1 E11.25 ") != std::string::npos);
+    } else {
+        REQUIRE(output.find("G1 E1.25 ") != std::string::npos);
+        CHECK(output.find("G92 E0\n") < output.find("G1 E1.25 "));
+    }
+}
+
+TEST_CASE("A final-only Reader provides the shared fan speed and SEMM temperature",
+          "[plugins][gcode][firmware][reader][custom-gcode][fans]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    const int scenario = GENERATE(0, 1, 2, 3, 4);
+    const char *const script[] = {
+        "M106 S102\nM104 S205\n",
+        "M106 S102\nM104 T1 S215\n",
+        "M106 S102\nM104 S210\n",
+        "M106 S102\nM104 S210\nM104 T1 S215\n",
+        "M106 S102\nM104 T1 S215\nM104 T2 S220\n"
+    };
+    const std::optional<int16_t> expected[] = {205, 215, 210, std::nullopt, std::nullopt};
+    CAPTURE(script[scenario]);
+    class Firmware final : public slic3r_api::GCodeGeneration::Firmware::Marlin2GCodeFirmwareSession {
+    public:
+        using Marlin2GCodeFirmwareSession::Marlin2GCodeFirmwareSession;
+        using Marlin2GCodeFirmwareSession::extruders;
+        // Use the test provider for all script reads.
+        std::string reader_plugin_id() const override { return FinalOnlyScriptReader::id; }
+    };
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    static FinalOnlyScriptReader reader(host.handle());
+    if (host.get_plugin(FinalOnlyScriptReader::id) == nullptr)
+        REQUIRE(host.register_plugin(reader.c_instance()));
+    REQUIRE(host.set_plugin_active(FinalOnlyScriptReader::id, true));
+
+    Print print;
+    configure_standard_firmware(print, 3);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.nozzle_diameter.set(std::vector<double>(3, 0.4));
+    config.filament_diameter.set(std::vector<double>(3, 1.75));
+    config.extrusion_multiplier.set(std::vector<double>(3, 1.0));
+    config.single_extruder_multi_material.value = true;
+    config.start_gcode_manual.value = true;
+    PrintingLayerGroup &layer = print.mutable_printing_plan().groups.emplace_back().layers.emplace_back();
+    layer.tool_groups.emplace_back().extruder_id = 0;
+    layer.tool_groups.emplace_back().extruder_id = 1;
+    layer.tool_groups.emplace_back().extruder_id = 2;
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    GCodeScriptProcessor scripts(print, host);
+    Firmware session{GCodeScriptProcessorView(scripts.c_processor()), nullptr};
+    session.set_gcode_reader_context(host.handle(), view.handle());
+    session.begin_print(view, printing_plan_view(print));
+    session.begin_tool_group(slic3r_api::ConstPrintingToolGroup(
+        reinterpret_cast<const printing_tool_group_handle *>(&layer.tool_groups.front())));
+    DefaultExtruder &tool = session.extruders().at(0);
+    tool.heater().synchronize_after_external_gcode(205, true);
+    // At the same temperature the local interpreter retains the old wait;
+    // only the final Reader state establishes that it no longer applies.
+    write_layer_script(session, script[scenario]);
+    REQUIRE(tool.fan().encoded_speed_percent());
+    CHECK(*tool.fan().encoded_speed_percent() == Approx(40.));
+    CHECK(tool.heater().requested_temperature() == expected[scenario]);
+    CHECK(tool.heater().encoded_temperature() == expected[scenario]);
+    CHECK_FALSE(tool.heater().encoded_temperature_with_wait());
+
+    const auto path = make_firmware_path(
+        ArcPolyline(Points{Point::new_scale(0., 0.), Point::new_scale(1., 0.)}), 20.f, 500.f, 0.f, 40.f);
+    const std::string next = session.write_event(slic3r_api::ExtrusionEntity(
+        reinterpret_cast<const extrusion_entity_handle *>(path.get())));
+    CHECK(next.find("M106") == std::string::npos);
+    CHECK(next.find("M104 S205") == std::string::npos);
+}
+
+class DeferredScriptFirmware final : public slic3r_api::GCodeGeneration::DefaultGCodeFirmwareSession {
+public:
+    using DefaultGCodeFirmwareSession::DefaultGCodeFirmwareSession;
+    using DefaultGCodeFirmwareSession::current_extruder_id;
+    using DefaultGCodeFirmwareSession::extruders;
+protected:
+    // Keep the departing tool selected until the toolchange script runs.
+    bool defers_tool_selection_for_toolchange_script() const override { return true; }
+};
+
+TEST_CASE("Deferred toolchange scripts keep a valid T or use the group tool",
+          "[plugins][gcode][firmware][custom-gcode][toolchange]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool reader = GENERATE(false, true);
+    const bool selects = GENERATE(false, true);
+    CAPTURE(reader, selects);
+    Print print;
+    configure_standard_firmware(print, 2);
+    Orchestrator &host = Orchestrator::instance();
+    GCodeScriptProcessor scripts(print, host);
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    DeferredScriptFirmware session{GCodeScriptProcessorView(scripts.c_processor()), nullptr};
+    session.setup(view.config());
+    if (reader)
+        session.set_gcode_reader_context(host.handle(), view.handle());
+    PrintingToolGroup first;
+    first.extruder_id = 0;
+    PrintingToolGroup next;
+    next.extruder_id = 1;
+    next.events.append_before(ExtrusionNop(ExtrusionPropertyCustomGcodeText(
+        ExtrusionPropertyCustomGcodeText::Code::SCRIPT, selects ? "T0\n" : "M400\n",
+        GCODE_SCRIPT_TYPE_TOOLCHANGE_GCODE)));
+    session.begin_tool_group(slic3r_api::ConstPrintingToolGroup(
+        reinterpret_cast<const printing_tool_group_handle *>(&first)));
+    const slic3r_api::ConstPrintingToolGroup group(
+        reinterpret_cast<const printing_tool_group_handle *>(&next));
+    REQUIRE(session.begin_tool_group(group).empty());
+    CHECK(session.current_extruder_id() == 0);
+    const std::string script = session.write_event(group.events().before());
+    const auto tool_command = [](const std::string &line) { return !line.empty() && line.front() == 'T'; };
+    const std::vector<std::string> script_lines = split_lines(script);
+    CHECK(std::count_if(script_lines.begin(), script_lines.end(), tool_command) == (selects ? 1 : 0));
+    CHECK(count_command_lines(script, "T0") == (selects ? 1u : 0u));
+    const extruder_index_t selected = selects ? 0 : 1;
+    REQUIRE(session.current_extruder_id() == selected);
+    const auto deposit = special_command_entity(ExtrusionPropertySpecialCommand::Code::EXTRUSION, 1.25);
+    deposit->add_property(ExtrusionPropertySpeed(20.f, 500.f));
+    const std::vector<std::string> deposit_lines = split_lines(session.write_event(
+        slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(deposit.get()))));
+    CHECK(std::none_of(deposit_lines.begin(), deposit_lines.end(), tool_command));
+    CHECK(session.extruders().at(selected).extrusion_axis().used_filament() == Approx(1.25));
+    CHECK(session.extruders().at(1 - selected).extrusion_axis().used_filament() == Approx(0.));
+}
+
+TEST_CASE("Deferred SEMM toolchanges apply assigned retraction after local selection",
+          "[plugins][gcode][firmware][custom-gcode][toolchange]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool selects = GENERATE(false, true);
+    Print print;
+    configure_standard_firmware(print, 2);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.single_extruder_multi_material.value = true;
+    config.start_gcode_manual.value = true;
+    PrintingLayerGroup &layer = print.mutable_printing_plan().groups.emplace_back().layers.emplace_back();
+    layer.tool_groups.emplace_back().extruder_id = 0;
+    layer.tool_groups.emplace_back().extruder_id = 1;
+    layer.tool_groups.back().events.append_before(ExtrusionNop(ExtrusionPropertyCustomGcodeText(
+        ExtrusionPropertyCustomGcodeText::Code::SCRIPT,
+        selects ? "{e_retracted[0]=1.25}T1\n" : "{e_retracted[1]=1.25}",
+        GCODE_SCRIPT_TYPE_TOOLCHANGE_GCODE)));
+
+    GCodeScriptProcessor scripts(print, Orchestrator::instance());
+    DeferredScriptFirmware session{GCodeScriptProcessorView(scripts.c_processor()), nullptr};
+    const slic3r_api::Print view(reinterpret_cast<const print_handle *>(&print));
+    session.begin_print(view, printing_plan_view(print));
+    session.begin_tool_group(slic3r_api::ConstPrintingToolGroup(
+        reinterpret_cast<const printing_tool_group_handle *>(&layer.tool_groups.front())));
+    const slic3r_api::ConstPrintingToolGroup next(
+        reinterpret_cast<const printing_tool_group_handle *>(&layer.tool_groups.back()));
+    REQUIRE(session.begin_tool_group(next).empty());
+    REQUIRE(session.current_extruder_id() == 0);
+    session.write_event(next.events().before());
+    REQUIRE(session.current_extruder_id() == 1);
+    CHECK(session.extruders().at(1).extrusion_axis().retracted() == Approx(1.25));
+    CHECK(session.extruders().at(0).extrusion_axis().retracted() == 0.);
+}
+
 // Options of run_bambu_second_layer().
 struct SecondLayerRun
 {
@@ -1472,7 +2152,6 @@ std::string run_bambu_second_layer(const SecondLayerRun &run)
     return output + session.end_print();
 }
 
-// Lines of a text, without their line break.
 std::vector<std::string> split_lines(const std::string &text)
 {
     std::vector<std::string> lines;
@@ -2047,6 +2726,10 @@ void run_fan_script(uint16_t tools, uint16_t tool, const std::string &script, bo
     Probe session(slic3r_api::GCodeGeneration::GCodeScriptProcessorView(scripts.c_processor()));
     if (session.reader_plugin_id() == "gcode.reader.bambu")
         session.set_reader_state_id(bambu_reader_state_id());
+    if (session.reader_plugin_id() == "gcode.reader.reprap")
+        session.set_reader_state_id(orchestrator_register_runtime_id(
+            Orchestrator::instance().handle(), GCODE_READER_STATE_ID_TYPE,
+            slic3r_api::GCodeGeneration::Reader::REPRAP_READER_STATE_NAME));
     session.set_gcode_reader_context(
         reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()),
         reinterpret_cast<const print_handle *>(&print));
@@ -2697,6 +3380,126 @@ TEST_CASE("A Bambu script M106 changes only the part fan of the selected tool",
         check_script_fans<BambuFanProbe>(2, "M106 P0 S255\nM106 P4 S255\n", Fans{100.0, none, none, none});
     }
 }
+TEMPLATE_TEST_CASE("An unindexed full-speed script fan is shared across tool changes",
+                   "[plugins][gcode][firmware][custom-gcode][fans]",
+                   slic3r_api::GCodeGeneration::Firmware::Marlin1GCodeFirmwareSession,
+                   slic3r_api::GCodeGeneration::Firmware::Marlin2GCodeFirmwareSession,
+                   slic3r_api::GCodeGeneration::Firmware::PrusaGCodeFirmwareSession,
+                   slic3r_api::GCodeGeneration::Firmware::KlipperGCodeFirmwareSession,
+                   slic3r_api::GCodeGeneration::Firmware::SprinterGCodeFirmwareSession)
+{
+    using Probe = FanScriptProbe<TestType>;
+    const bool reader = GENERATE(false, true);
+    run_fan_script<Probe>(2, 0, "M106 S102\nM106\n", reader, [](Probe &session) {
+        const ExtrusionNop select(ExtrusionPropertySpecialCommand(
+            ExtrusionPropertySpecialCommand::Code::TOOLCHANGE, 1.));
+        session.write_event(slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(&select)));
+        const auto path = make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(0., 0.), Point::new_scale(1., 0.)}), 20.f, 500.f, 0.f, 100.f);
+        const std::string text = session.write_event(slic3r_api::ExtrusionEntity(
+            reinterpret_cast<const extrusion_entity_handle *>(path.get())));
+        INFO(text);
+        CHECK(text.find("M106") == std::string::npos);
+        const auto slower = make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(1., 0.), Point::new_scale(2., 0.)}), 20.f, 500.f, 0.f, 40.f);
+        const std::string slowed = session.write_event(slic3r_api::ExtrusionEntity(
+            reinterpret_cast<const extrusion_entity_handle *>(slower.get())));
+        CHECK(count_command_lines(slowed, "M106 S102") == 1);
+    });
+}
+
+TEST_CASE("Bambu and RepRap do not treat an omitted script fan speed as full speed",
+          "[plugins][gcode][firmware][custom-gcode][fans]")
+{
+    using RepRapFanProbe = FanScriptProbe<slic3r_api::GCodeGeneration::Firmware::RepRapGCodeFirmwareSession>;
+    const bool reader = GENERATE(false, true);
+    SECTION("Bambu preserves the selected fan through both paths without updating the other tool") {
+        run_fan_script<BambuFanProbe>(2, 0, "M106 S102\nM106\n", reader, [](BambuFanProbe &session) {
+            REQUIRE(session.machine_extruder(0).fan().encoded_speed_percent());
+            CHECK(*session.machine_extruder(0).fan().encoded_speed_percent() == Approx(40.));
+            CHECK_FALSE(session.machine_extruder(1).fan().encoded_speed_percent());
+        });
+    }
+    SECTION("RepRap preserves the fan locally but reissues it after Reader invalidation") {
+        run_fan_script<RepRapFanProbe>(2, 0, "M106 P0 S0.5\n", reader, [reader](RepRapFanProbe &session) {
+            const std::optional<double> before = session.machine_extruder(0).fan().encoded_speed_percent();
+            REQUIRE(before);
+            CHECK(*before < 100.);
+            CHECK_FALSE(session.machine_extruder(1).fan().encoded_speed_percent());
+            if (!reader) {
+                session.process_script(GCODE_SCRIPT_TYPE_LAYER_GCODE, "M106\n");
+                CHECK(session.machine_extruder(0).fan().encoded_speed_percent() == before);
+                return;
+            }
+            CHECK(*before == Approx(50.));
+            write_layer_script(session, "M106\n");
+            CHECK_FALSE(session.machine_extruder(0).fan().encoded_speed_percent());
+            const ExtrusionNop select(ExtrusionPropertySpecialCommand(
+                ExtrusionPropertySpecialCommand::Code::TOOLCHANGE, 0.));
+            session.write_event(slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(&select)));
+            const auto path = make_firmware_path(
+                ArcPolyline(Points{Point::new_scale(0., 0.), Point::new_scale(1., 0.)}), 20.f, 500.f, 0.f, 50.f);
+            const std::string text = session.write_event(slic3r_api::ExtrusionEntity(
+                reinterpret_cast<const extrusion_entity_handle *>(path.get())));
+            INFO(text);
+            CHECK(count_command_lines(text, "M106 P0 S.5") + count_command_lines(text, "M106 P0 S0.5") == 1);
+        });
+    }
+}
+
+// Observe the indexed fan after an unindexed command and a subsequent readback.
+TEST_CASE("Marlin 2 keeps the shared part fan separate from P1",
+          "[plugins][gcode][firmware][script]")
+{
+    const bool reader = GENERATE(false, true);
+    const std::string script = reader ? "M106 P1 S255\n" : "M106 P1 S255\nM106 S102\n";
+    run_fan_script<Marlin2FanProbe>(2, 1, script, reader, [reader](Marlin2FanProbe &session) {
+        const auto path = make_firmware_path(
+            ArcPolyline(Points{Point::new_scale(0., 0.), Point::new_scale(1., 0.)}),
+            20.f, 500.f, 0.f, 40.f);
+        const std::string first = session.write_event(slic3r_api::ExtrusionEntity(
+            reinterpret_cast<const extrusion_entity_handle *>(path.get())));
+        if (reader)
+            CHECK(count_command_lines(first, "M106 S102") == 1);
+        else
+            CHECK(count_command_lines(first, "M106 S102") == 0);
+        const ExtrusionNop neutral(ExtrusionPropertyCustomGcodeText(
+            ExtrusionPropertyCustomGcodeText::Code::SCRIPT, "M117 Fan readback\n", GCODE_SCRIPT_TYPE_LAYER_GCODE));
+        session.write_event(slic3r_api::ExtrusionEntity(
+            reinterpret_cast<const extrusion_entity_handle *>(&neutral)));
+        const auto indexed = session.machine_extruder(1).fan().encoded_speed_percent();
+        const auto shared = session.machine_extruder(0).fan().encoded_speed_percent();
+        REQUIRE(indexed);
+        REQUIRE(shared);
+        CHECK(*indexed == Approx(100.));
+        CHECK(*shared == Approx(40.));
+    });
+}
+
+// A generated tool selection must not replace the observation of an indexed fan.
+TEST_CASE("Marlin 2 keeps P1 after selecting tool 1",
+          "[plugins][gcode][firmware][script]")
+{
+    run_fan_script<Marlin2FanProbe>(2, 0, "M106 S102\nM106 P1 S255\n", true,
+        [](Marlin2FanProbe &session) {
+            const ExtrusionNop select(ExtrusionPropertySpecialCommand(
+                ExtrusionPropertySpecialCommand::Code::TOOLCHANGE, 1.));
+            const std::string output = session.write_event(slic3r_api::ExtrusionEntity(
+                reinterpret_cast<const extrusion_entity_handle *>(&select)));
+            REQUIRE(count_command_lines(output, "T1") == 1);
+            const ExtrusionNop neutral(ExtrusionPropertyCustomGcodeText(
+                ExtrusionPropertyCustomGcodeText::Code::SCRIPT, "M117 Fan readback\n", GCODE_SCRIPT_TYPE_LAYER_GCODE));
+            session.write_event(slic3r_api::ExtrusionEntity(
+                reinterpret_cast<const extrusion_entity_handle *>(&neutral)));
+            const auto indexed = session.machine_extruder(1).fan().encoded_speed_percent();
+            const auto shared = session.machine_extruder(0).fan().encoded_speed_percent();
+            REQUIRE(indexed);
+            REQUIRE(shared);
+            CHECK(*indexed == Approx(100.));
+            CHECK(*shared == Approx(40.));
+        });
+}
+
 // The platter speed a script set is the speed of the fan: the firmware compares
 // the speed it wants with it, so it writes a changed speed again and does not
 // repeat an unchanged one. The exhaust fan is only published, never followed. The

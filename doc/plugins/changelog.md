@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The C++ firmware session adds protected hooks for script fan commands and
+  deferred tool selection. The session reconciles custom G-code with the
+  Reader before applying explicit script assignments. The C ABI is unchanged;
+  rebuild native firmware plugins against the SDK to use the new hooks.
+
 - Data-tree 5.7 adds `object_get_convex_hull_bounding_box()` and its C++ and
   Python views. Add each instance's shift to the centered XY bounds to obtain
   the printable hull edges used for object ordering. It also adds

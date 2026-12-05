@@ -70,6 +70,10 @@ public:
     std::string end_print() override;
 
 protected:
+    // Fan commands without a P parameter target the currently selected tool.
+    bool shares_unindexed_part_fan() const override { return false; }
+    // Leave the fan speed unchanged when a script's M106 has no S parameter.
+    bool script_fan_omitted_speed_sets_full() const override { return false; }
     // Copy per-tool retraction and fan settings without retaining the Config.
     void setup_firmware(const Config &config) override;
     // Preserve shared part cooling state and remember the selected filament.

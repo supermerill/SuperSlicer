@@ -84,15 +84,15 @@ std::string SprinterGCodeFirmwareSession::encode_machine_envelope(
     return output;
 }
 
-// Borrow two tools and copy only fan runtime when a previous tool exists;
-// destination settings remain owned and unchanged, with no output or failure.
 void SprinterGCodeFirmwareSession::synchronize_selected_extruder_state(
     const DefaultExtruder *previous,
     DefaultExtruder &selected)
 {
     // Sprinter's M106 command controls one shared part-cooling fan. Its T
     // parameter keeps temperature encoding history per tool outside SEMM.
-    if (previous != nullptr)
+    if (previous != nullptr && shares_unindexed_part_fan() && !single_extruder_multi_material())
+        selected.fan().request_speed_percent(previous->fan().requested_speed_percent());
+    else if (previous != nullptr)
         selected.fan().synchronize_runtime_from(previous->fan());
 }
 

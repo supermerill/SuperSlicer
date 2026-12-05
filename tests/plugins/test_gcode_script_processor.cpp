@@ -57,6 +57,13 @@
 /*
 G-code script processor tests cover the host PlaceholderParser bridge, stored Config snapshots and machine-state import.
 Shared plan construction and output helpers live in gcode_test_helpers so this file keeps only component-specific behavior.
+Assignment tests call prepare() and process() through GCodeScriptProcessorView,
+then inspect the borrowed Config for the flags that describe script writes.
+
+    TEST_CASE
+        |-- scripts.prepare(): prepare writable machine values and script inputs
+        |-- context.process(): apply the script and report validated outputs
+        `-- context.config(): inspect the outputs before preparing another script
 */
 
 namespace {
@@ -96,6 +103,52 @@ private:
 };
 
 } // namespace
+
+// Verify output masks, position inference, and reserved result names in the prepared Config:
+// masks track writes (not value changes or untaken branches), and XYZ writes disable inference.
+TEST_CASE("Script output masks describe writes rather than value changes",
+          "[plugins][gcode][firmware][custom-gcode]")
+{
+    using namespace slic3r_api::GCodeGeneration;
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    configure_standard_firmware(print, 2);
+    const_cast<PrintConfig &>(print.config()).use_relative_e_distances.value = false;
+    GCodeScriptProcessor processor(print, Orchestrator::instance());
+    const GCodeScriptProcessorView scripts(processor.c_processor());
+    {
+        const GCodeScriptContext context = scripts.prepare(GCODE_SCRIPT_TYPE_LAYER_GCODE);
+        CHECK(context.process("{position[2]=position[2]}{e_position[1]=e_position[1]}"
+            "{e_retracted=(0.5,0.75)}{if false}{e_restart_extra[0]=1}{endif}", 0).empty());
+        CHECK((context.config().get_ints("position_assigned") == std::vector<int32_t>{0, 0, 1}));
+        CHECK((context.config().get_ints("e_position_assigned") == std::vector<int32_t>{0, 1}));
+        CHECK((context.config().get_ints("e_retracted_assigned") == std::vector<int32_t>{1, 1}));
+        CHECK((context.config().get_ints("e_restart_extra_assigned") == std::vector<int32_t>{0, 0}));
+        CHECK_FALSE(context.config().get_bool("position_inferred_from_gcode"));
+    }
+    {
+        const GCodeScriptContext context = scripts.prepare(GCODE_SCRIPT_TYPE_LAYER_GCODE);
+        for (const char *key : {"position_assigned", "e_position_assigned",
+                                "e_retracted_assigned", "e_restart_extra_assigned"})
+            CHECK_FALSE(context.config().has(key));
+        CHECK_FALSE(context.config().get_bool("position_inferred_from_gcode"));
+        CHECK(context.process("{if false}{position[2]=20}{endif}G1 Z8\n", 0) == "G1 Z8\n");
+        CHECK((context.config().get_ints("position_assigned") == std::vector<int32_t>{0, 0, 0}));
+        CHECK((context.config().get_ints("e_position_assigned") == std::vector<int32_t>{0, 0}));
+        CHECK((context.config().get_ints("e_retracted_assigned") == std::vector<int32_t>{0, 0}));
+        CHECK((context.config().get_ints("e_restart_extra_assigned") == std::vector<int32_t>{0, 0}));
+        CHECK(context.config().get_bool("position_inferred_from_gcode"));
+        CHECK(context.config().get_floats("position").at(2) == Approx(8.));
+    }
+    for (const char *key : {"position_inferred_from_gcode", "position_assigned", "e_position_assigned",
+                            "e_retracted_assigned", "e_restart_extra_assigned"}) {
+        INFO(key);
+        DynamicConfig producer;
+        producer.set_key_value(key, new ConfigOptionBool(false));
+        const slic3r_api::Config config(ApiHost::to_config_handle(&producer));
+        CHECK_THROWS(scripts.prepare(GCODE_SCRIPT_TYPE_LAYER_GCODE, config));
+    }
+}
 
 TEST_CASE("Host G-code script processor prepares typed isolated contexts",
           "[plugins][gcode][firmware][custom-gcode]")
