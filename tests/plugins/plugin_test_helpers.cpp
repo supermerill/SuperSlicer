@@ -1205,6 +1205,7 @@ void ensure_plugin_test_runtime_initialized()
         activate_plugin_or_fail(orchestrator, "gcode.reader.default");
         activate_plugin_or_fail(orchestrator, "gcode.reader.bambu");
         activate_plugin_or_fail(orchestrator, "gcode.reader.snapmaker");
+        activate_plugin_or_fail(orchestrator, "gcode.exporter.snapmaker");
         activate_plugin_or_fail(orchestrator, "gcode.reader.klipper");
         activate_plugin_or_fail(orchestrator, "gcode.reader.marlin1");
         activate_plugin_or_fail(orchestrator, "gcode.reader.marlin2");

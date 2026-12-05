@@ -2,7 +2,7 @@
   "format_version": 1,
   "versions": {
     "1.0.0": [
-      "Read Snapmaker U1 G-code and generate commands for its firmware."
+      "Read Snapmaker U1 G-code, generate commands for its firmware and export U1 G-code files."
     ]
   }
 }

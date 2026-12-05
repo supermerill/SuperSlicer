@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The C++ plugin SDK now provides `GCodeExporterPluginBase` for external
+  G-code exporters using the export service 5.0.
+
 - The C++ firmware session adds protected hooks for script fan commands and
   deferred tool selection. The session reconciles custom G-code with the
   Reader before applying explicit script assignments. The C ABI is unchanged;

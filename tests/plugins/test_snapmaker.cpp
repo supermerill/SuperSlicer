@@ -3,8 +3,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <locale>
 #include <map>
 #include <memory>
@@ -18,14 +22,32 @@
 #include <utility>
 #include <vector>
 
+#include <boost/archive/iterators/binary_from_base64.hpp>
+#include <boost/archive/iterators/transform_width.hpp>
 #include <boost/filesystem.hpp>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "plugin_test_helpers.hpp"
 #include "plugin_e2e_test_helpers.hpp"
 #include "gcode_test_helpers.hpp"
 
+#include "libslic3r/Api/host/ApiHostUtils.hpp"
 #include "libslic3r/Api/host/GCodeReaderService.hpp"
 #include "libslic3r/Api/host/GCodeScriptProcessor.hpp"
+#include "libslic3r/Api/host/GCodeThumbnailEncoder.hpp"
+#include "libslic3r/Api/host/GCodeThumbnailRenderer.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/host/Plugin.hpp"
 #include "libslic3r/Api/host/PluginCallContext.hpp"
@@ -44,24 +66,41 @@
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/Utils.hpp"
+#include "plugins_cpp/Snapmaker/SnapmakerGCodeExporter.hpp"
 #include "plugins_cpp/Snapmaker/SnapmakerGCodeFirmware.hpp"
 #include "test_data.hpp"
 
 /*
-Check the Snapmaker U1 reader, viewer, firmware, and configuration. Reader
+Check the Snapmaker U1 reader, viewer, firmware, exporter and configuration. Reader
 callbacks copy borrowed events so tests can inspect state after reading.
 Viewer tests check tool selection, extrusion and fan state. Firmware tests
 write small ordered plans or, under [plugin-e2e], slice a small STL across
 the declared settings. Configuration tests check the printer controls, provider
-dependency and default activation.
+dependency and default activation. Exporter tests call the typed export service
+on small files and slice four objects to exercise the full export.
 
     Reader cases -> registered reader -> copied events and final state.
     Viewer cases -> GCodeProcessor -> check tool, extrusion and fan state.
     Firmware cases -> session or export -> compare literal G-code commands.
     [plugin-e2e] -> build setting variations -> slice and export -> check commands.
     Configuration case -> initialized host -> check option definitions, rules and dependency.
-    Activation case -> default_activated.ini -> verify both IDs and their package.
+    Exporter cases -> SnapmakerExportProbe -> typed export service -> observe file and results.
+    Four-tool case -> linear_cases() (plugin_e2e_test_helpers.hpp) -> slice and export
+        -> inspect G-code and reload settings.
+    Activation case -> default_activated.ini -> verify all provider IDs and their package.
 */
+
+namespace slic3r_api::SnapmakerPlugin::detail {
+// Borrow a test callback and its data at the exporter's cancellation checks.
+extern thread_local void (*before_cancellation_check)(void *);
+extern thread_local void *cancellation_check_context;
+}
+
+namespace Slic3r::Test::Plugins {
+// Read the session-open counter from the text-only PNG provider in test_gcode_exporter.cpp.
+unsigned text_only_png_open_count(orchestrator_handle *host);
+}
 
 namespace {
 using namespace Slic3r;
@@ -69,7 +108,8 @@ using namespace Slic3r::Printing;
 using namespace Slic3r::Test::GCode;
 using Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized;
 
-// Write a one-layer Snapmaker plan with the local interpreter but no Reader.
+// Write a one-layer Snapmaker plan using the local interpreter in GCodePreamble.cpp
+// instead of a registered G-code Reader.
 std::string write_snapmaker_without_reader(Print &print, const PrintingPlan &plan);
 
 std::string write_snapmaker_without_reader(Print &print, const PrintingPlan &plan)
@@ -1744,7 +1784,7 @@ TEST_CASE("Snapmaker is installed but not activated by default",
     INFO(error);
     REQUIRE(loaded);
     CHECK(config.installed.count("snapmaker") == 1);
-    for (const char *id : {"gcode.reader.snapmaker", "snapmaker"}) {
+    for (const char *id : {"gcode.reader.snapmaker", "snapmaker", "gcode.exporter.snapmaker"}) {
         CAPTURE(id);
         CHECK(config.activated.count(id) == 0);
         CHECK(config.plugin_packages.count(id) == 0);
@@ -1770,6 +1810,757 @@ public:
 private:
     std::locale m_previous;
 };
+
+// Own a directory inside the build tree so all publication files can be counted.
+struct SnapmakerExportDirectory
+{
+    // Create a unique directory next to SLIC3R_TEST_DEFAULT_ACTIVATED_INI.
+    SnapmakerExportDirectory();
+    // Remove the test directory and its files without throwing.
+    ~SnapmakerExportDirectory();
+    const boost::filesystem::path path;
+};
+
+// Call the exporter through its C table. The test keeps the path and metadata
+// arrays alive until publish() returns. publish() owns the temporary context
+// it lends to the encoder for that call.
+struct SnapmakerExportProbe
+{
+    DynamicPrintConfig config;
+    Print print;
+    raw_gcode_export_metadata metadata{};
+    raw_gcode_export_request request{};
+    raw_gcode_thumbnail_renderer renderer{};
+    std::vector<uint8_t> pixels;
+    unsigned renders = 0;
+    std::vector<raw_gcode_thumbnail_render_request> requests;
+    // Inspect intermediate files and request a stop when the test reaches its condition.
+    std::function<bool()> check_cancellation;
+    // Render deterministic noise to exercise long PNG and Base64 output.
+    bool noisy_pixels = false;
+    // Without a custom check, stop at this checkpoint number; zero never stops.
+    unsigned cancel_after = 0;
+    // Count checkpoints when cancel_after is enabled.
+    unsigned cancellation_checks = 0;
+    // When true, return SKIPPED status without producing an image.
+    bool skip_render = false;
+    unsigned input_calls = 0;
+    // Record whether the single form field matches the expected save-path definition.
+    bool valid_path_input = false;
+    std::string suggested;
+    std::string report;
+    unsigned reports = 0;
+    std::string error;
+    slic3r_api::GCodeExportQuery query_result;
+
+    // Set the metadata size before lending it at the C boundary.
+    SnapmakerExportProbe();
+    // Set up a query and copy its result text during the callback.
+    void query(const char *firmware);
+    // Set up an export and lend the renderer, reference and metadata.
+    void prepare_export(const std::string &reference);
+    // Ask the provider for form fields and copy the path suggestion if present.
+    void describe_inputs();
+    // Run publication with a fresh host execution and collect its diagnostics.
+    raw_gcode_export_status publish();
+    // Borrow the active exporter and require that its typed table was admitted.
+    Plugin &provider() const;
+};
+
+SnapmakerExportDirectory::SnapmakerExportDirectory()
+    : path(boost::filesystem::path(SLIC3R_TEST_DEFAULT_ACTIVATED_INI).parent_path() /
+           boost::filesystem::unique_path("snapmaker-export-%%%%-%%%%"))
+{
+    REQUIRE(boost::filesystem::create_directory(path));
+}
+
+SnapmakerExportDirectory::~SnapmakerExportDirectory()
+{
+    boost::system::error_code ignored;
+    boost::filesystem::remove_all(path, ignored);
+}
+
+SnapmakerExportProbe::SnapmakerExportProbe()
+{
+    metadata.struct_size = sizeof(metadata);
+}
+
+void SnapmakerExportProbe::query(const char *firmware)
+{
+    raw_gcode_export_query query{};
+    query.print = reinterpret_cast<const print_handle *>(&print);
+    query.config = ApiHost::to_config_handle(&config);
+    query.firmware_plugin_id = firmware;
+    query.result_context = &query_result;
+    query.emit_result = [](void *opaque, const raw_gcode_export_query_result *answer) {
+        slic3r_api::GCodeExportQuery &copy = *static_cast<slic3r_api::GCodeExportQuery *>(opaque);
+        copy = {answer->status, answer->extension ? answer->extension : "",
+                answer->message ? answer->message : "", answer->action_label ? answer->action_label : "",
+                answer->supports_removable_media != 0};
+    };
+    query_result = {};
+    Plugin &plugin = provider();
+    Orchestrator &host = Orchestrator::instance();
+    Orchestrator::RunContext run;
+    PluginExecution execution(host, plugin, &print, STEP_EXPORT, run, ServiceFailurePolicy::Local, nullptr, &error);
+    const raw_gcode_export_interface &table = *plugin.gcode_export_interface();
+    REQUIRE(table.query(table.header.ctx, execution.handle(), &query) == RAW_GCODE_EXPORT_OK);
+    REQUIRE(error.empty());
+}
+
+void SnapmakerExportProbe::prepare_export(const std::string &reference)
+{
+    request = {};
+    request.print = reinterpret_cast<const print_handle *>(&print);
+    request.config = ApiHost::to_config_handle(&config);
+    request.reference_path = reference.c_str();
+    request.metadata = &metadata;
+    renderer.struct_size = sizeof(renderer);
+    renderer.context = this;
+    renderer.render = [](void *opaque, const raw_gcode_thumbnail_render_request *size,
+                         raw_gcode_thumbnail_render_result *answer) {
+            SnapmakerExportProbe &probe = *static_cast<SnapmakerExportProbe *>(opaque);
+            ++probe.renders;
+            probe.requests.push_back(*size);
+            if (probe.skip_render) {
+                answer->status = RAW_GCODE_THUMBNAIL_STATUS_SKIPPED;
+                return;
+            }
+            probe.pixels.assign(size_t(size->width) * size->height * 4, 255);
+            if (probe.noisy_pixels) {
+                uint32_t state = 1;
+                for (uint8_t &pixel : probe.pixels) {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    pixel = uint8_t(state);
+                }
+            }
+            answer->status = RAW_GCODE_THUMBNAIL_STATUS_SUCCESS;
+            answer->image.width = size->width;
+            answer->image.height = size->height;
+            answer->image.stride_bytes = size->width * 4;
+            answer->image.pixel_format = RAW_GCODE_THUMBNAIL_PIXEL_FORMAT_RGBA8;
+            answer->image.pixels = probe.pixels.data();
+            answer->image.pixels_size = probe.pixels.size();
+    };
+    request.thumbnail_renderer = &renderer;
+    request.result_context = this;
+    request.report_result = [](void *opaque, const char *path, const char *) -> int32_t {
+        SnapmakerExportProbe &probe = *static_cast<SnapmakerExportProbe *>(opaque);
+        probe.report = path;
+        ++probe.reports;
+        return 1;
+    };
+}
+
+void SnapmakerExportProbe::describe_inputs()
+{
+    raw_gcode_export_inputs inputs{};
+    inputs.config = ApiHost::to_config_handle(&config);
+    inputs.definitions_context = this;
+    inputs.emit_definitions = [](void *opaque, const raw_config_option_def *defs, size_t count) -> int32_t {
+        SnapmakerExportProbe &probe = *static_cast<SnapmakerExportProbe *>(opaque);
+        ++probe.input_calls;
+        probe.valid_path_input = count == 1 && std::string_view(defs[0].opt_key) == "output_path" &&
+            defs[0].type == RAW_CO_STRING && defs[0].container_type == RAW_CONTAINER_TYPE_PLATER &&
+            defs[0].option_preset_type == RAW_PRESET_TYPE_FFF_PRINTER && defs[0].printer_technology == RAW_PT_FFF &&
+            defs[0].category == RAW_OPTION_CATEGORY_OUTPUT && defs[0].gui_type == RAW_GUI_TYPE_SAVE_PATH &&
+            std::string_view(defs[0].label) == "Output path" &&
+            std::string_view(defs[0].tooltip) == "Where the Snapmaker G-code file is written." &&
+            std::string_view(defs[0].sidetext) == "Snapmaker G-code (*.gcode)|*.gcode";
+        if (count == 1)
+            probe.suggested = defs[0].default_serialized_value;
+        return 1;
+    };
+    Plugin &plugin = provider();
+    Orchestrator &host = Orchestrator::instance();
+    Orchestrator::RunContext run;
+    PluginExecution execution(host, plugin, &print, STEP_EXPORT, run, ServiceFailurePolicy::Local, nullptr, &error);
+    const raw_gcode_export_interface &table = *plugin.gcode_export_interface();
+    REQUIRE(table.describe_inputs(table.header.ctx, execution.handle(), &inputs) == RAW_GCODE_EXPORT_OK);
+}
+
+raw_gcode_export_status SnapmakerExportProbe::publish()
+{
+    Plugin &plugin = provider();
+    Orchestrator &host = Orchestrator::instance();
+    Orchestrator::RunContext run;
+    PluginExecution execution(host, plugin, &print, STEP_EXPORT, run, ServiceFailurePolicy::Local, nullptr, &error);
+    struct Context {
+        SnapmakerExportProbe &probe;
+        const PluginExecution &execution;
+    } context{*this, execution};
+
+    // Lend the real encoder the same parent execution and renderer as a host export.
+    request.thumbnail_context = &context;
+    request.encode_thumbnail = [](void *opaque, const orchestrator_plugin_handle *encoder,
+                                 const raw_gcode_thumbnail_render_request *size, int32_t raw_image,
+                                 void *sink, gcode_exporter_emit_thumbnail_fn emit) {
+        Context &data = *static_cast<Context *>(opaque);
+        return encode_export_thumbnail(Orchestrator::instance(), encoder, data.probe.print,
+            data.probe.request.thumbnail_renderer, data.execution, size, raw_image, sink, emit);
+    };
+
+    // Stop the real run at deterministic exporter checkpoints without throwing across a C callback.
+    using namespace slic3r_api::SnapmakerPlugin::detail;
+    cancellation_check_context = &context;
+    before_cancellation_check = [](void *opaque) {
+        Context &data = *static_cast<Context *>(opaque);
+        SnapmakerExportProbe &probe = data.probe;
+        if (probe.check_cancellation ? probe.check_cancellation() :
+            probe.cancel_after != 0 && ++probe.cancellation_checks >= probe.cancel_after)
+            data.execution.run_context().request_plugin_cancel();
+    };
+    error.clear();
+    const raw_gcode_export_interface &table = *plugin.gcode_export_interface();
+    const raw_gcode_export_status status = table.export_gcode(table.header.ctx, execution.handle(), &request);
+    before_cancellation_check = nullptr;
+    cancellation_check_context = nullptr;
+    request.thumbnail_context = nullptr;
+    return status;
+}
+
+Plugin &SnapmakerExportProbe::provider() const
+{
+    Plugin *plugin = Orchestrator::instance().get_plugin("gcode.exporter.snapmaker");
+    REQUIRE(plugin != nullptr);
+    REQUIRE(plugin->gcode_export_interface() != nullptr);
+    return *plugin;
+}
+
+// Check compatibility without rendering, then verify the exact save-path definition.
+TEST_CASE("Snapmaker checks exporter compatibility and requests a path", "[plugins][snapmaker][exporter]")
+{
+    ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    const Plugin *exporter = host.get_plugin("gcode.exporter.snapmaker");
+    REQUIRE(exporter != nullptr);
+    REQUIRE(exporter->gcode_export_interface() != nullptr);
+    CHECK(host.is_plugin_active(exporter));
+    CHECK(exporter->get_priority() == 0);
+    CHECK(exporter->get_exclusive_group_priority() == 120);
+    SnapmakerExportProbe probe;
+    const bool text_only = std::getenv("SLIC3R_TEST_BAMBU_TEXT_ONLY_PNG") != nullptr;
+    const unsigned opened_before = text_only ? Slic3r::Test::Plugins::text_only_png_open_count(host.handle()) : 0;
+    probe.query("klipper");
+    CHECK(probe.query_result.status == RAW_GCODE_EXPORT_QUERY_INCOMPATIBLE);
+    CHECK_FALSE(probe.query_result.message.empty());
+    probe.query("snapmaker");
+    CHECK(probe.query_result.status == RAW_GCODE_EXPORT_QUERY_COMPATIBLE);
+    CHECK(probe.query_result.extension == ".gcode");
+    CHECK(probe.query_result.action_label == "Export Snapmaker G-code");
+    CHECK(probe.query_result.supports_removable_media);
+    probe.config.set_deserialize_strict("thumbnails", "48x48,300x300");
+    probe.query("snapmaker");
+    CHECK(probe.query_result.status == (text_only ? RAW_GCODE_EXPORT_QUERY_INCOMPATIBLE : RAW_GCODE_EXPORT_QUERY_COMPATIBLE));
+    if (text_only)
+        CHECK(probe.query_result.message == "Thumbnail provider 'PNG' does not support raw images.");
+    REQUIRE(host.set_plugin_active("PNG", false));
+    probe.query("snapmaker");
+    CHECK(probe.query_result.status == RAW_GCODE_EXPORT_QUERY_INCOMPATIBLE);
+    CHECK(probe.query_result.message.find("PNG") != std::string::npos);
+    probe.config.set_deserialize_strict("thumbnails", "");
+    probe.query("snapmaker");
+    CHECK(probe.query_result.status == RAW_GCODE_EXPORT_QUERY_COMPATIBLE);
+    REQUIRE(host.set_plugin_active("PNG", true));
+    probe.config.set_deserialize_strict("thumbnails", "2049x48");
+    probe.query("snapmaker");
+    CHECK(probe.query_result.status == RAW_GCODE_EXPORT_QUERY_INCOMPATIBLE);
+    CHECK(probe.query_result.message.find("2048") != std::string::npos);
+    CHECK(probe.renders == 0);
+    if (text_only)
+        CHECK(Slic3r::Test::Plugins::text_only_png_open_count(host.handle()) == opened_before);
+
+    const std::string reference = "reference.gcode";
+    probe.prepare_export(reference);
+    probe.config.set_key_value("output_path_suggestion", new ConfigOptionString("C:\\Print jobs\\cube.gcode"));
+    probe.describe_inputs();
+    CHECK(probe.input_calls == 1);
+    CHECK(probe.valid_path_input);
+    CHECK(probe.suggested == R"(C:\\Print jobs\\cube.gcode)");
+    probe.config.set_key_value("output_path", new ConfigOptionString("output.gcode"));
+    probe.describe_inputs();
+    CHECK(probe.input_calls == 1);
+    CHECK(probe.error.empty());
+}
+
+// Check block order and contents with a working, skipping or absent renderer.
+TEST_CASE("Snapmaker wraps commands, colors and optional PNG images", "[plugins][snapmaker][exporter]")
+{
+    ensure_plugin_test_runtime_initialized();
+    const int scenario = GENERATE(0, 1, 2);
+    CAPTURE(scenario);
+    SnapmakerExportDirectory directory;
+    const boost::filesystem::path reference = directory.path / "reference.gcode";
+    const boost::filesystem::path published = directory.path / "published.gcode";
+    const std::string reference_path = reference.string();
+    write_text_file(reference, "G1 X1");
+    write_text_file(published, "previous output");
+    SnapmakerExportProbe probe;
+    probe.prepare_export(reference_path);
+    probe.skip_render = scenario == 1;
+    probe.config.set_key_value("output_path", new ConfigOptionString((directory.path / "published").string()));
+    probe.config.set_key_value("notes", new ConfigOptionString("First\r\nSecond\rG1 X99"));
+    probe.config.set_deserialize_strict("thumbnails", "48x48,300x300");
+    const GCodeThumbnailRenderer no_graphical_renderer(probe.print, nullptr);
+    if (scenario == 0)
+        probe.config.set_deserialize_strict({
+            {"filament_density", "1.24,1.32"}, {"filament_diameter", "1.75,2.85"},
+            {"thumbnail_background", "solid"}, {"thumbnail_background_color", "#102030"},
+            {"thumbnail_color_mode", "uniform"}, {"thumbnails_color", "#405060"},
+            {"thumbnails_with_bed", "0"}, {"thumbnails_with_support", "1"}, {"thumbnails_tag_format", "1"}
+        });
+    if (scenario == 2)
+        probe.request.thumbnail_renderer = no_graphical_renderer.c_renderer();
+    if (scenario == 1)
+        probe.config.set_deserialize_strict("snapmaker_slicer_identity", "superslicer");
+    const raw_gcode_export_entry config[] = {
+        {"extruder_colour", "#123456;;#334455"}, {"filament_colour", "#111111;#222222;;#444444"},
+        {"filament_multi_colors", "#ABCDEF"}
+    };
+    const raw_gcode_export_entry widths[] = {{"external perimeter extrusion width", "0.40mm"}, {"", ""}};
+    const raw_gcode_export_entry statistics[] = {{"total layers count", "7"}};
+    probe.metadata.configuration = {config, scenario == 1 ? 3u : 2u};
+    probe.metadata.extrusion_widths = {widths, 2};
+    probe.metadata.statistics = {statistics, 1};
+    probe.metadata.layer_count = 7;
+    probe.metadata.max_print_z = 1.25;
+
+    const bool previously_dated = header_slic3r_generated().find(" on ") != std::string::npos;
+    struct RestoreDate {
+        // Whether the host included a date before this test changed the setting.
+        bool dated;
+        // Restore date generation even if the export fails.
+        ~RestoreDate() { set_header_generate_with_date(dated); }
+    } restore_date{previously_dated};
+    set_header_generate_with_date(scenario == 0);
+    const std::string host_producer = header_slic3r_generated();
+    {
+        const ScopedDecimalComma comma;
+        REQUIRE(probe.publish() == RAW_GCODE_EXPORT_OK);
+    }
+    INFO(probe.error);
+    REQUIRE(probe.error.empty());
+    CHECK(probe.report == published.string());
+    CHECK(std::distance(boost::filesystem::directory_iterator(directory.path), boost::filesystem::directory_iterator()) == 2);
+    const std::string output = read_text_file(published);
+    const std::string producer = scenario == 1 ? host_producer.substr(0, host_producer.size() - 3) :
+        std::string("generated by Snapmaker Orca 2.3.6") + (scenario == 0 ? " on " : "");
+    CHECK(output.find("; HEADER_BLOCK_START\n; " + producer) == 0);
+    const std::string filament = scenario == 0 ?
+        "1.24,1.32\n; filament_diameter: 1.75,2.85\n" : "1.24\n; filament_diameter: 1.75\n";
+    CHECK(output.find("\n; total layer number: 7\n; filament_density: " + filament +
+                      "; max_z_height: 1.25\n; HEADER_BLOCK_END\n\n") != std::string::npos);
+    CHECK(output.find("; First\n; Second\n; G1 X99\n\n; external perimeter extrusion width = 0.40mm\n\n"
+                      "; EXECUTABLE_BLOCK_START\nG1 X1\n; EXECUTABLE_BLOCK_END\n; total layers count = 7\n") != std::string::npos);
+    const std::string merged = "#123456;#222222;#334455;#444444";
+    CHECK(output.find("\n; Slic3r_config = begin\n; extruder_colour = " + merged +
+                      "\n; filament_colour = " + merged + "\n; filament_multi_colors = " + merged +
+                      "\n; Slic3r_config = end\n") != std::string::npos);
+
+    if (scenario != 0) {
+        CHECK(probe.renders == (scenario == 1 ? 2u : 0u));
+        CHECK(output.find("THUMBNAIL_BLOCK") == std::string::npos);
+    } else {
+        CHECK(probe.renders == 2);
+        REQUIRE(probe.requests.size() == 2);
+        for (size_t i = 0; i < probe.requests.size(); ++i) {
+            const raw_gcode_thumbnail_render_request &render = probe.requests[i];
+            CHECK(render.width == (i == 0 ? 48u : 300u));
+            CHECK(render.height == render.width);
+            CHECK(render.color_mode == RAW_GCODE_THUMBNAIL_COLOR_UNIFORM);
+            CHECK(render.background == RAW_GCODE_THUMBNAIL_BACKGROUND_SOLID);
+            CHECK(render.uniform_color.red == 0x40);
+            CHECK(render.uniform_color.green == 0x50);
+            CHECK(render.uniform_color.blue == 0x60);
+            CHECK(render.uniform_color.alpha == 255);
+            CHECK(render.background_color.red == 0x10);
+            CHECK(render.background_color.green == 0x20);
+            CHECK(render.background_color.blue == 0x30);
+            CHECK(render.background_color.alpha == 255);
+            CHECK(render.show_bed == 0);
+            CHECK(render.parts_only == 0);
+            CHECK(render.with_format_tag == 0);
+        }
+        const std::string marker = "; THUMBNAIL_BLOCK_START\n\n;\n; thumbnail begin ";
+        size_t next = output.find(marker);
+        for (const std::string_view dimensions : {"48x48", "300x300"}) {
+            REQUIRE(next != std::string::npos);
+            std::istringstream block(output.substr(next + marker.size()));
+            std::string size, line, encoded;
+            size_t count = 0;
+            REQUIRE(bool(block >> size >> count));
+            CHECK(size == dimensions);
+            std::getline(block, line);
+            while (std::getline(block, line) && line != "; thumbnail end") {
+                REQUIRE(line.compare(0, 2, "; ") == 0);
+                CHECK(line.size() <= 80);
+                encoded += line.substr(2);
+            }
+            CHECK(line == "; thumbnail end");
+            REQUIRE(bool(std::getline(block, line)));
+            CHECK(line == "; THUMBNAIL_BLOCK_END");
+            CHECK(encoded.size() == count);
+            const size_t padding = encoded.size() - encoded.find_last_not_of('=') - 1;
+            encoded.resize(encoded.size() - padding);
+            using namespace boost::archive::iterators;
+            using Decoder = transform_width<binary_from_base64<std::string::const_iterator>, 8, 6>;
+            std::string png(Decoder(encoded.cbegin()), Decoder(encoded.cend()));
+            CHECK(png.size() == (count / 4 * 3 - padding));
+            CHECK(png.compare(0, 8, "\x89PNG\r\n\x1a\n") == 0);
+            next = output.find(marker, next + marker.size());
+        }
+        CHECK(next == std::string::npos);
+    }
+}
+
+// Reject unsafe paths and keep both existing files intact when writing fails or stops.
+TEST_CASE("Snapmaker refuses unsafe destinations and cleans an interrupted export", "[plugins][snapmaker][exporter]")
+{
+    ensure_plugin_test_runtime_initialized();
+    const int scenario = GENERATE(0, 1, 2, 3);
+    CAPTURE(scenario);
+    SnapmakerExportDirectory directory;
+    const boost::filesystem::path source = directory.path / "reference.gcode";
+    const boost::filesystem::path target = directory.path / "published.gcode";
+    write_text_file(source, "G1 X1");
+    write_text_file(target, "previous output");
+    const std::string reference = (scenario == 2 ? directory.path / "missing.gcode" : source).string();
+    const std::string destination = (scenario == 0 ? source : scenario == 1 ? directory.path : target).string();
+    SnapmakerExportProbe probe;
+    probe.prepare_export(reference);
+    probe.config.set_key_value("output_path", new ConfigOptionString(destination));
+    if (scenario <= 1)
+        probe.config.set_deserialize_strict("thumbnails", "48x48");
+    if (scenario == 3)
+        probe.cancel_after = 5;
+    CHECK(probe.publish() == (scenario == 3 ? RAW_GCODE_EXPORT_CANCELLED : RAW_GCODE_EXPORT_ERROR));
+    CHECK(probe.report.empty());
+    if (scenario == 3)
+        CHECK(probe.cancellation_checks >= probe.cancel_after);
+    else
+        CHECK(probe.error.find(scenario == 0 ? "reference" : scenario == 1 ? "directory" : "Cannot open") != std::string::npos);
+    CHECK(probe.renders == 0);
+    CHECK(read_text_file(source) == "G1 X1");
+    CHECK(read_text_file(target) == "previous output");
+    CHECK(std::distance(boost::filesystem::directory_iterator(directory.path), boost::filesystem::directory_iterator()) == 2);
+}
+
+namespace {
+// Return the Snapmaker staging file (.snapmaker-*) whose last line is "; Slic3r_config = end",
+// or an empty path if none has that line yet.
+std::filesystem::path closed_snapmaker_sibling(const std::filesystem::path &directory);
+
+std::filesystem::path closed_snapmaker_sibling(const std::filesystem::path &directory)
+{
+    const std::string footer = "; Slic3r_config = end\n";
+    for (const std::filesystem::directory_entry &entry : std::filesystem::directory_iterator(directory)) {
+        if (entry.path().filename().u8string().find(".snapmaker-") != 0 ||
+            entry.file_size() < footer.size())
+            continue;
+        std::ifstream input(entry.path(), std::ios::binary);
+        input.seekg(-std::streamoff(footer.size()), std::ios::end);
+        std::string end(footer.size(), '\0');
+        if (input.read(end.data(), std::streamsize(end.size())) && end == footer)
+            return entry.path();
+    }
+    return {};
+}
+}
+
+// Exercise UTF-8 paths and detect a byte change that does not alter the staged file's size.
+TEST_CASE("Snapmaker verifies streamed UTF-8 publication", "[plugins][snapmaker][exporter]")
+{
+    namespace fs = std::filesystem;
+    ensure_plugin_test_runtime_initialized();
+    const bool corrupt = GENERATE(false, true);
+    const SnapmakerExportDirectory directory;
+    const fs::path parent = fs::u8path(directory.path.string());
+    const fs::path reference = parent / fs::u8path(u8"référence.gcode");
+    const fs::path destination = parent / fs::u8path(u8"résultat.gcode");
+    const std::string body = std::string(65535, 'a') + "XY\nG1 X1";
+    REQUIRE(bool(std::ofstream(reference, std::ios::binary) << body));
+    REQUIRE(bool(std::ofstream(destination, std::ios::binary) << "previous output"));
+    const std::string path = reference.u8string();
+    SnapmakerExportProbe probe;
+    probe.prepare_export(path);
+    probe.config.set_key_value("output_path", new ConfigOptionString(destination.u8string()));
+    bool mutated = false;
+    if (corrupt)
+        probe.check_cancellation = [&] {
+            if (mutated)
+                return false;
+            const fs::path sibling = closed_snapmaker_sibling(parent);
+            if (sibling.empty())
+                return false;
+            const uintmax_t size = fs::file_size(sibling);
+            std::fstream file(sibling, std::ios::binary | std::ios::in | std::ios::out);
+            const int byte = file.get();
+            file.seekp(0);
+            file.put(char(byte ^ 1));
+            file.close();
+            std::ifstream verify(sibling, std::ios::binary);
+            mutated = byte != EOF && file.good() && verify.get() == (byte ^ 1) &&
+                fs::file_size(sibling) == size;
+            return false;
+        };
+    CHECK(probe.publish() == (corrupt ? RAW_GCODE_EXPORT_ERROR : RAW_GCODE_EXPORT_OK));
+    std::ifstream input(destination, std::ios::binary);
+    REQUIRE(input.good());
+    const std::string output(std::istreambuf_iterator<char>(input), {});
+    if (corrupt) {
+        CHECK(mutated);
+        CHECK(probe.error == "Snapmaker G-code verification failed.");
+        CHECK(probe.reports == 0);
+        CHECK(output == "previous output");
+    } else {
+        CHECK(probe.error.empty());
+        CHECK(probe.reports == 1);
+        CHECK(probe.report == destination.u8string());
+        CHECK(output.find("; EXECUTABLE_BLOCK_START\n" + body + "\n; EXECUTABLE_BLOCK_END\n") != std::string::npos);
+    }
+    CHECK(std::distance(fs::directory_iterator(parent), fs::directory_iterator()) == 2);
+}
+
+#ifdef _WIN32
+// Lock the existing name before replacement and verify the original bytes survive.
+TEST_CASE("Snapmaker preserves a destination that Windows refuses to replace", "[plugins][snapmaker][exporter]")
+{
+    namespace fs = std::filesystem;
+    ensure_plugin_test_runtime_initialized();
+    const SnapmakerExportDirectory directory;
+    const boost::filesystem::path source = directory.path / "reference.gcode";
+    const boost::filesystem::path target = directory.path / "published.gcode";
+    write_text_file(source, "G1 X1");
+    write_text_file(target, "previous output");
+    const std::string path = source.string();
+    const fs::path parent = fs::u8path(directory.path.string());
+    const fs::path destination = fs::u8path(target.string());
+    SnapmakerExportProbe probe;
+    probe.prepare_export(path);
+    probe.config.set_key_value("output_path", new ConfigOptionString(target.string()));
+    struct DestinationLock {
+        // Deny deletion of the existing destination while publication is attempted.
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        // Release the lock before the enclosing directory is removed.
+        ~DestinationLock() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    } lock;
+    probe.check_cancellation = [&] {
+        if (lock.handle == INVALID_HANDLE_VALUE && !closed_snapmaker_sibling(parent).empty())
+            lock.handle = CreateFileW(destination.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        return false;
+    };
+    CHECK(probe.publish() == RAW_GCODE_EXPORT_ERROR);
+    REQUIRE(lock.handle != INVALID_HANDLE_VALUE);
+    CHECK(probe.error.find("Cannot publish Snapmaker G-code") != std::string::npos);
+    CHECK(probe.reports == 0);
+    CHECK(read_text_file(target) == "previous output");
+    CHECK(std::distance(fs::directory_iterator(parent), fs::directory_iterator()) == 2);
+}
+#endif
+
+// Place another writer's output after the destination lookup and verify it survives.
+TEST_CASE("Snapmaker does not overwrite a destination created just before publication", "[plugins][snapmaker][exporter]")
+{
+    namespace fs = std::filesystem;
+    ensure_plugin_test_runtime_initialized();
+    const SnapmakerExportDirectory directory;
+    const boost::filesystem::path source = directory.path / "reference.gcode";
+    const boost::filesystem::path target = directory.path / "published.gcode";
+    const std::string sentinel = "Another writer's output\n";
+    write_text_file(source, "G1 X1");
+    REQUIRE_FALSE(boost::filesystem::exists(target));
+    const std::string path = source.string();
+    const fs::path parent = fs::u8path(directory.path.string());
+    SnapmakerExportProbe probe;
+    probe.prepare_export(path);
+    probe.config.set_key_value("output_path", new ConfigOptionString(target.string()));
+    unsigned complete_checks = 0;
+    bool created = false;
+    probe.check_cancellation = [&] {
+        // Closing, rereading and verifying precede the fourth check, after the destination lookup.
+        if (!closed_snapmaker_sibling(parent).empty() && ++complete_checks == 4) {
+            std::ofstream output(fs::u8path(target.string()), std::ios::binary);
+            output << sentinel;
+            output.close();
+            created = output.good();
+        }
+        return false;
+    };
+    CHECK(probe.publish() == RAW_GCODE_EXPORT_ERROR);
+    REQUIRE(created);
+    CHECK(probe.error.find("Snapmaker G-code destination already exists: ") == 0);
+    CHECK(read_text_file(target) == sentinel);
+    CHECK(probe.reports == 0);
+    CHECK(std::distance(fs::directory_iterator(parent), fs::directory_iterator()) == 2);
+}
+
+// Stop inside Base64 conversion or comment writing and verify no partial file is published.
+TEST_CASE("Snapmaker checks cancellation within large thumbnails", "[plugins][snapmaker][exporter]")
+{
+    namespace fs = std::filesystem;
+    ensure_plugin_test_runtime_initialized();
+    const bool during_base64 = GENERATE(true, false);
+    const SnapmakerExportDirectory directory;
+    const boost::filesystem::path source = directory.path / "reference.gcode";
+    const boost::filesystem::path target = directory.path / "published.gcode";
+    write_text_file(source, "G1 X1");
+    write_text_file(target, "previous output");
+    const std::string path = source.string();
+    const fs::path parent = fs::u8path(directory.path.string());
+    SnapmakerExportProbe probe;
+    probe.prepare_export(path);
+    probe.config.set_key_value("output_path", new ConfigOptionString(target.string()));
+    probe.config.set_deserialize_strict("thumbnails", "512x512");
+    probe.noisy_pixels = true;
+    const std::string block_start = "; THUMBNAIL_BLOCK_START\n";
+    const std::string block_end = "; THUMBNAIL_BLOCK_END\n";
+    const std::string image_start = "; thumbnail begin ";
+    size_t writing_limit = 0;
+    if (!during_base64) {
+        REQUIRE(probe.publish() == RAW_GCODE_EXPORT_OK);
+        REQUIRE(probe.error.empty());
+        REQUIRE(probe.reports == 1);
+        const std::string witness = read_text_file(target);
+        const size_t begin = witness.find(image_start);
+        const size_t end = witness.find(block_end);
+        REQUIRE(begin != std::string::npos);
+        REQUIRE(end != std::string::npos);
+        REQUIRE(end > begin + 4 * 65536);
+        writing_limit = (end - begin) / 2;
+        write_text_file(target, "previous output");
+        probe.reports = 0;
+        probe.report.clear();
+    }
+    unsigned staged_checks = 0;
+    bool interrupted = false;
+    fs::path work;
+    probe.check_cancellation = [&] {
+        if (work.empty()) {
+            for (const fs::directory_entry &entry : fs::directory_iterator(parent)) {
+                if (entry.path().filename().u8string().find(".snapmaker-") == 0) {
+                    work = entry.path();
+                    break;
+                }
+            }
+        }
+        std::ifstream staged(work, std::ios::binary);
+        if (!staged)
+            return false;
+        const std::string bytes(std::istreambuf_iterator<char>(staged), {});
+        if (during_base64) {
+            // Count polls after staging opens and before the thumbnail start marker is written.
+            // The thumbnail loop and first two Base64 polls account for three checks.
+            // A fourth shows that cancellation is still checked deeper into conversion.
+            interrupted = bytes.find(block_start) == std::string::npos && ++staged_checks >= 4;
+        } else {
+            // Require 64 KiB of thumbnail data below halfway through the complete image.
+            // The staging stream can buffer the last line, so do not require a block end.
+            const size_t marker = bytes.find(image_start);
+            const size_t data = marker == std::string::npos ? marker : bytes.find('\n', marker);
+            interrupted = data != std::string::npos && bytes.size() - data - 1 >= 65536 &&
+                bytes.size() - marker < writing_limit && bytes.find(block_end) == std::string::npos;
+        }
+        return interrupted;
+    };
+    CHECK(probe.publish() == RAW_GCODE_EXPORT_CANCELLED);
+    CHECK(interrupted);
+    CHECK(probe.error.empty());
+    CHECK(probe.reports == 0);
+    CHECK(read_text_file(target) == "previous output");
+    CHECK(std::distance(fs::directory_iterator(parent), fs::directory_iterator()) == 2);
+}
+
+// Slice with four tools across the exporter's settings and reload the merged colors.
+TEST_CASE("Snapmaker slices and exports four colored tools", "[plugins][snapmaker][exporter][plugin-e2e]")
+{
+    namespace E2E = Slic3r::Test::PluginE2E;
+    ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    DynamicPrintConfig baseline = DynamicPrintConfig::full_print_config();
+    baseline.set_num_extruders(4);
+    baseline.set_deserialize_strict({
+        {"gcode_flavor", "snapmaker"}, {"gcode_exporter_plugin", "gcode.exporter.snapmaker"},
+        {"snapmaker_slicer_identity", "superslicer"}, {"snapmaker_auxiliary_fan_mirror", "1"},
+        {"extruder_colour", "#C00000;;#0000C0;"}, {"filament_colour", "#A00000;#00A000;#0000A0;#A0A000"},
+        {"nozzle_diameter", "0.4,0.4,0.4,0.4"}, {"filament_diameter", "1.75,1.75,1.75,1.75"},
+        {"filament_density", "1.24,1.24,1.24,1.24"},
+        {"temperature", "200,205,210,215"}, {"first_layer_temperature", "200,205,210,215"},
+        {"default_fan_speed", "40,40,40,40"}, {"max_fan_speed", "40,40,40,40"},
+        {"disable_fan_first_layers", "0,0,0,0"}, {"full_fan_speed_layer", "0,0,0,0"},
+        {"start_gcode", ""}, {"end_gcode", ""}, {"start_gcode_manual", "0"}, {"autoemit_temperature_commands", "1"},
+        {"single_extruder_multi_material", "0"}, {"wipe_tower", "0"}, {"skirts", "0"}, {"brim_width", "0"},
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"perimeters", "1"},
+        {"fill_density", "0%"}, {"top_solid_layers", "0"}, {"bottom_solid_layers", "0"},
+        {"thumbnail_background", "transparent"}, {"thumbnail_background_color", "#ffffff"},
+        {"thumbnail_color_mode", "filament"}, {"thumbnails", ""}, {"thumbnails_color", "#018aff"},
+        {"thumbnails_with_bed", "1"}, {"thumbnails_with_support", "0"}
+    });
+    const std::vector<E2E::Domain> domains = {
+        {{"filament_density"}, {{"density", {{"filament_density", "1.2,1.24,1.28,1.32"}}}}},
+        {{"filament_diameter"}, {{"diameter", {{"filament_diameter", "1.72,1.74,1.76,1.78"}}}}},
+        {{"notes"}, {{"notes", {{"notes", "Four-tool STL"}}}}},
+        {{"thumbnail_background", "thumbnail_background_color", "thumbnail_color_mode", "thumbnails",
+          "thumbnails_color", "thumbnails_with_bed", "thumbnails_with_support"},
+         {{"thumbnail-appearance", {{"thumbnail_background", "solid"}, {"thumbnail_background_color", "#101010"},
+           {"thumbnail_color_mode", "uniform"}, {"thumbnails", "48x48"}, {"thumbnails_color", "#123456"},
+           {"thumbnails_with_bed", "0"}, {"thumbnails_with_support", "1"}}}}}
+    };
+    const std::vector<E2E::Case> cases = E2E::linear_cases(host, {"gcode.exporter.snapmaker"}, baseline, domains);
+    const TriangleMesh mesh = E2E::stl_fixture(false);
+    const SnapmakerExportDirectory directory;
+    for (const E2E::Case &test : cases) {
+        CAPTURE(test.name);
+        DynamicPrintConfig config = E2E::apply_case(baseline, test);
+        Model model;
+        for (int tool = 0; tool < 4; ++tool) {
+            ModelObject *object = model.add_object("tool sample", "", mesh);
+            object->config.set("perimeter_extruder", tool + 1);
+            object->add_instance()->set_offset(Vec3d(30. + 20. * tool, 30., 0.));
+        }
+        Print print;
+        print.apply(model, config);
+        print.set_status_silent();
+        print.process();
+        const boost::filesystem::path path = (directory.path / "four-tools.gcode").make_preferred();
+        REQUIRE(host.export_gcode_cli(print, path.string()) == path.string());
+        const std::string output = read_text_file(path);
+        CHECK(output.find("; HEADER_BLOCK_START\n") == 0);
+        const size_t header_end = output.find("\n; HEADER_BLOCK_END\n");
+        const size_t exec_begin = output.find("\n; EXECUTABLE_BLOCK_START\n");
+        const size_t exec_end = output.find("\n; EXECUTABLE_BLOCK_END\n");
+        const std::string header = output.substr(0, header_end);
+        CHECK(header.find("\n; filament_density: " + config.opt_serialize("filament_density") + "\n") != std::string::npos);
+        CHECK(header.find("\n; filament_diameter: " + config.opt_serialize("filament_diameter") + "\n") != std::string::npos);
+        REQUIRE(header_end < exec_begin);
+        REQUIRE(exec_begin < exec_end);
+        REQUIRE(exec_end != std::string::npos);
+        const std::string commands = output.substr(exec_begin, exec_end - exec_begin);
+        for (int tool = 0; tool < 4; ++tool)
+            CHECK(count_command_lines(commands, "T" + std::to_string(tool)) > 0);
+        CHECK(commands.find("\nM106 P2 S") != std::string::npos);
+        CHECK(commands.find("\nM104 ") != std::string::npos);
+        CHECK(commands.find("\nM109 ") != std::string::npos);
+        const std::string tail = output.substr(exec_end);
+        const std::string merged = "#C00000;#00A000;#0000C0;#A0A000";
+        CHECK(tail.find("\n; Slic3r_config = begin\n") != std::string::npos);
+        for (const std::string key : {"extruder_colour", "filament_colour", "filament_multi_colors"})
+            CHECK(tail.find("\n; " + key + " = " + merged + "\n") != std::string::npos);
+        CHECK(tail.find("\n; Slic3r_config = end\n") != std::string::npos);
+        CHECK(output.find("THUMBNAIL_BLOCK") == std::string::npos);
+        if (test.name == "notes")
+            CHECK(output.find("\n; Four-tool STL\n\n") != std::string::npos);
+        DynamicPrintConfig imported;
+        imported.load_from_gcode_file(path.string(), ForwardCompatibilitySubstitutionRule::EnableSilent);
+        REQUIRE(imported.has("extruder_colour"));
+        REQUIRE(imported.has("filament_colour"));
+        CHECK(imported.optptr("extruder_colour")->serialize() == merged);
+        CHECK(imported.optptr("filament_colour")->serialize() == merged);
+    }
+}
+
 TEST_CASE("Snapmaker exclusion commands share unique names after sanitization",
           "[plugins][snapmaker][firmware][object-instance-catalog][plate-catalog]")
 {

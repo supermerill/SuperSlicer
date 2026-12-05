@@ -32,11 +32,14 @@
 #endif
 
 /*
-Check the built Snapmaker package without linking either Snapmaker provider.
+Check the built Snapmaker package without linking its providers.
 The repository test imports the archive, then compares its manifest with the
 versions embedded in the library. The Windows test installs the same archive
 in a separate profile and runs the application to slice a generated cube.
 Each test owns its files under the build tree and removes them on exit.
+The CMake compile macro SLIC3R_TEST_SNAPMAKER_PLUGIN_DLL supplies the native
+library path and enables the repository test. The CMake macro
+SLIC3R_TEST_EXTERNAL_SNAPMAKER_CLI also enables the CLI test.
 
     Both cases -> SnapmakerScratch() -> make_snapmaker_scratch_path()
         Configure UTF-8 filesystem paths once, then create a directory for this case.
@@ -45,7 +48,7 @@ Each test owns its files under the build tree and removes them on exit.
     Repository case -> read_ini()
         Check the manifest, then recover versions from the DLL and reject a conflicting INI.
     CLI case
-        Read the defaults with read_ini(), then activate the two providers
+        Read the defaults with read_ini(), then activate all three providers
         and write the profile and cube.
         Start the CLI, then read the log and output with read_text() to check activation and generated commands.
 */
@@ -76,6 +79,7 @@ std::string read_text(const fs::path &path);
 #endif
 }
 
+// Check the installed archive's manifest and compare it with metadata exported by the native library.
 TEST_CASE("Snapmaker archive matches its native package metadata",
           "[plugins][external][repository][snapmaker]")
 {
@@ -91,7 +95,10 @@ TEST_CASE("Snapmaker archive matches its native package metadata",
     for (const std::pair<const char *, const char *> &abi :
          {std::pair<const char *, const char *>{"slic3r_plugin_types.h", "7.0"},
           {"steps/slic3r_step_gcode_reader.h", "4.0"},
-          {"steps/slic3r_step_gcode_firmware.h", "7.0"}}) {
+          {"steps/slic3r_step_gcode_firmware.h", "7.0"},
+          {"steps/slic3r_step_gcode_export.h", "5.0"},
+          {"steps/slic3r_step_gcode_thumbnail.h", "2.0"},
+          {"slic3r_gcode_thumbnail.h", "3.0"}}) {
         CAPTURE(abi.first);
         CHECK(version.get_child("abi").count(abi.first) == 1);
         // Keep dots in header filenames from being treated as path separators.
@@ -115,6 +122,7 @@ TEST_CASE("Snapmaker archive matches its native package metadata",
     CHECK(inferred.version.package_version == SLIC3R_TEST_SNAPMAKER_PACKAGE_VERSION);
     CHECK(inferred.version.slicer_version == SLIC3R_TEST_SNAPMAKER_SLICER_VERSION);
     {
+        // A manifest must not replace the version embedded in the native library.
         ptree conflicting = version;
         conflicting.put("plugin.package_version", "999.999.999.999");
         boost::nowide::ofstream out((source / "version.ini").string());
@@ -129,7 +137,8 @@ TEST_CASE("Snapmaker archive matches its native package metadata",
 }
 
 #ifdef SLIC3R_TEST_EXTERNAL_SNAPMAKER_CLI
-TEST_CASE("CLI slices with the packaged Snapmaker reader and firmware",
+// Slice in an isolated CLI profile and check that all three providers take effect.
+TEST_CASE("CLI slices and exports with the packaged Snapmaker providers",
           "[plugins][external][snapmaker][cli]")
 {
     namespace bp = boost::process;
@@ -149,7 +158,7 @@ TEST_CASE("CLI slices with the packaged Snapmaker reader and firmware",
         // The loader merges absent defaults; explicitly disable unrelated external providers.
         for (const auto &entry : defaults.get_child("plugin_packages"))
             active.put(ptree::path_type(entry.first, separator), 0);
-        for (const char *id : {"gcode.reader.snapmaker", "snapmaker"}) {
+        for (const char *id : {"gcode.reader.snapmaker", "snapmaker", "gcode.exporter.snapmaker"}) {
             active.put(ptree::path_type(id, separator), 1);
             packages.put(ptree::path_type(id, separator), "snapmaker");
         }
@@ -165,6 +174,7 @@ TEST_CASE("CLI slices with the packaged Snapmaker reader and firmware",
                "perimeter_generator = classic\nperimeters = 1\nfill_density = 0%\n"
                "top_solid_layers = 0\nbottom_solid_layers = 0\nskirts = 0\nbrim_width = 0\n"
                "gcode_flavor = snapmaker\nsnapmaker_auxiliary_fan_mirror = 1\n"
+               "gcode_exporter_plugin = gcode.exporter.snapmaker\nfilament_colour = #123456\n"
                "default_fan_speed = 50\ndisable_fan_first_layers = 0\n"
                "machine_limits_usage = emit_to_gcode\n"
                "machine_max_acceleration_extruding = 1234\nmachine_max_acceleration_travel = 2345\n"
@@ -201,12 +211,19 @@ TEST_CASE("CLI slices with the packaged Snapmaker reader and firmware",
     for (const char *bad : {"[error]", "failed to load", "initialization failed",
                             "is listed in activated.ini but is not loaded"})
         CHECK(log.find(bad) == std::string::npos);
+    // Require the DLL from the package installed under the child's Windows working directory.
     CHECK(log.find("Loaded plugin DLL 'data\\plugins\\snapmaker\\") != std::string::npos);
-    for (const std::string id : {"gcode.reader.snapmaker", "snapmaker"}) {
+    for (const std::string id : {"gcode.reader.snapmaker", "snapmaker", "gcode.exporter.snapmaker"}) {
         CHECK(log.find("Registered plugin '" + id + "'") != std::string::npos);
         CHECK(log.find("Activated plugin '" + id + "'.") != std::string::npos);
     }
     const std::string gcode = read_text(output);
+    CHECK(gcode.find("; HEADER_BLOCK_START\n") == 0);
+    CHECK(gcode.find("\n; HEADER_BLOCK_END\n") != std::string::npos);
+    CHECK(gcode.find("\n; EXECUTABLE_BLOCK_START\n") != std::string::npos);
+    CHECK(gcode.find("\n; EXECUTABLE_BLOCK_END\n") != std::string::npos);
+    CHECK(gcode.find("\n; filament_multi_colors = #123456\n") != std::string::npos);
+    // Match the script starting at a line break so an embedded command fragment cannot satisfy it.
     const std::string script = "\nG21\nG90\nM106 P2 S128\nSET_PRINT_STATS_INFO TOTAL_LAYER=1\n; SNAPMAKER_START_SCRIPT_END\n";
     const size_t start = gcode.find(script);
     REQUIRE(start != std::string::npos);

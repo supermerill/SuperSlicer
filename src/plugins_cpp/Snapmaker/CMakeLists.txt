@@ -4,6 +4,8 @@
 #/|/
 
 add_library(snapmaker_plugin SHARED
+    SnapmakerGCodeExporter.cpp
+    SnapmakerGCodeExporter.hpp
     SnapmakerGCodeFirmware.cpp
     SnapmakerGCodeFirmware.hpp
     SnapmakerGCodeReader.cpp
@@ -29,5 +31,5 @@ slic3r_package_plugin(snapmaker_plugin snapmaker VERSION 1.0.0
     CHANGELOG changelog.json
     NAME "Snapmaker"
     FULL_NAME "Snapmaker U1"
-    DESCRIPTION "Snapmaker U1 G-code reader and firmware dialect."
+    DESCRIPTION "Snapmaker U1 G-code reader, firmware dialect and exporter."
 )

@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "SnapmakerGCodeExporter.hpp"
 #include "SnapmakerGCodeFirmware.hpp"
 #include "SnapmakerGCodeReader.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_config_def.h"
@@ -20,6 +21,7 @@
 #include "libslic3r/Api/plugin/cpp/gcode/GCodeFirmwareViews.hpp"
 
 #ifdef SNAPMAKER_PLUGIN_DLL
+#include "libslic3r/Api/plugin/c/steps/slic3r_step_gcode_thumbnail.h"
 #include "libslic3r/Api/plugin/c/slic3r_plugin_register_version.h"
 #endif
 
@@ -28,9 +30,11 @@ Expose the Snapmaker U1 providers to the host. Registration gives the host
 handles to static providers, which remain alive for the life of the package.
 Initialization copies printer options and their settings-panel markup to the
 host. Each export gets a new firmware session with portable reader state.
+The exporter wraps the commands and optional thumbnails in a U1 file.
 
     register_plugin() -> register_snapmaker_plugins()
         Register the reader before its dependent firmware.
+        register_snapmaker_gcode_exporter_plugin(): register the U1 exporter.
     SnapmakerGCodeFirmwarePlugin::initialize_impl()
         create_snapmaker_settings(): define options and place them in the panel.
     SnapmakerGCodeFirmwarePlugin::get_interface_impl()
@@ -124,7 +128,8 @@ const FirmwareSettingDefinition k_snapmaker_settings[] = {
      nullptr, 0, RAW_OPTION_CATEGORY_COOLING},
     {"snapmaker_slicer_identity", RAW_CO_ENUM, RAW_CONTAINER_TYPE_PROJECT, RAW_PRESET_TYPE_FFF_PRINTER,
      "snapmaker_orca", "Snapmaker slicer identity",
-     "Software identity written in the header by the Snapmaker exporter. This setting has no effect on standard G-code export.",
+     "Software identity written in the header by the Snapmaker exporter. This setting has no effect on standard G-code export. "
+     "Choose SuperSlicer to re-import settings from the exported G-code into SuperSlicer.",
      k_snapmaker_identity_values, uint32_t(std::size(k_snapmaker_identity_values)), RAW_OPTION_CATEGORY_GENERAL}
 };
 
@@ -274,12 +279,13 @@ void register_snapmaker_plugins(orchestrator_handle *orchestrator)
     static SnapmakerGCodeFirmwarePlugin firmware(orchestrator);
     orchestrator_register_plugin(orchestrator, reader.c_instance());
     orchestrator_register_plugin(orchestrator, firmware.c_instance());
+    register_snapmaker_gcode_exporter_plugin(orchestrator);
 }
 
 }
 
 #ifdef SNAPMAKER_PLUGIN_DLL
-// Give the borrowed host both provider handles without transferring ownership.
+// Lend all three provider handles to the host without transferring ownership.
 // The loader catches registration exceptions and reports them for this package.
 extern "C" SLIC3R_PLUGIN_API void register_plugin(orchestrator_handle *orchestrator);
 
