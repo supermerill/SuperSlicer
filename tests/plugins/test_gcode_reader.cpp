@@ -1750,10 +1750,23 @@ TEST_CASE("Bambu G-code reader reads M106 P as a fan number",
         CHECK(*stopped.value(BAMBU_ITEM_PLATTER_FAN_SPEED) == Approx(0.0));
         REQUIRE(stopped.value(BAMBU_ITEM_EXHAUST_FAN_SPEED));
         CHECK(*stopped.value(BAMBU_ITEM_EXHAUST_FAN_SPEED) == Approx(0.0));
-        // A command without S sets nothing, as in the Marlin 2 parser.
         const slic3r_api::GCodeStateTracker unchanged =
             read_fans("gcode.reader.bambu", "M106 P2\n", 3u);
         CHECK_FALSE(unchanged.value(BAMBU_ITEM_PLATTER_FAN_SPEED));
+    }
+
+    SECTION("M106 without S leaves both Bambu and delegated targets unchanged") {
+        const slic3r_api::GCodeStateTracker before = read_fans("gcode.reader.bambu",
+            "M106 S128\nM106 P2 S178\nM106 P3 S153\nM106 P4 S64\n", 2u);
+        const slic3r_api::GCodeStateTracker after = read_fans("gcode.reader.bambu",
+            "M106 S128\nM106 P2 S178\nM106 P3 S153\nM106 P4 S64\n"
+            "M106\nM106 P1\nM106 P2\nM106 P3\nM106 P4\nM106 P0\n", 2u);
+        check_same_machine_state(before, after);
+
+        const slic3r_api::GCodeStateTracker no_tool =
+            read_fans("gcode.reader.bambu", "M106\nM106 P1\n", std::nullopt);
+        CHECK_FALSE(no_tool.fan_speed(0));
+        CHECK_FALSE(no_tool.fan_speed(1));
     }
 
     SECTION("P0 and P4 keep the Marlin 2 meaning") {
@@ -1777,6 +1790,17 @@ TEST_CASE("Bambu G-code reader reads M106 P as a fan number",
         CHECK(*state.fan_speed(1) == Approx(percent(128.0)));
     }
 
+    SECTION("delegated P4 ignores an invalid speed and stops on M107") {
+        const slic3r_api::GCodeStateTracker unchanged = read_fans("gcode.reader.bambu",
+            "M106 P4 S128\nM106 P4 Sbad\n", 2u);
+        REQUIRE(unchanged.fan_speed(4));
+        CHECK(*unchanged.fan_speed(4) == Approx(percent(128.0)));
+        const slic3r_api::GCodeStateTracker stopped =
+            read_fans("gcode.reader.bambu", "M106 P4 S128\nM107 P4\n", 2u);
+        REQUIRE(stopped.fan_speed(4));
+        CHECK(*stopped.fan_speed(4) == Approx(0.0));
+    }
+
     SECTION("the Marlin 2 reader keeps P as a tool") {
         const slic3r_api::GCodeStateTracker state = read_fans("gcode.reader.marlin2",
             "M106 P2 S178\nM106 S255\n", 3u);
@@ -1786,6 +1810,61 @@ TEST_CASE("Bambu G-code reader reads M106 P as a fan number",
         CHECK(*state.fan_speed(0) == Approx(100.0));
         CHECK_FALSE(state.value(BAMBU_ITEM_PLATTER_FAN_SPEED));
     }
+}
+
+// Check the full-speed default on fan zero and on an explicitly addressed fan.
+TEST_CASE("Common G-code readers set full fan speed for M106 without S",
+          "[plugins][gcode][reader][fan]")
+{
+    ensure_plugin_test_runtime_initialized();
+    for (const char *reader : {"gcode.reader.default", "gcode.reader.marlin1",
+                              "gcode.reader.marlin2", "gcode.reader.prusa",
+                              "gcode.reader.sprinter", "gcode.reader.klipper"}) {
+        CAPTURE(reader);
+        const slic3r_api::GCodeStateTracker state =
+            read_fans(reader, "M106\nM106 P2\n", 3u);
+        REQUIRE(state.fan_speed(0));
+        CHECK(*state.fan_speed(0) == Approx(100.0));
+        REQUIRE(state.fan_speed(2));
+        CHECK(*state.fan_speed(2) == Approx(100.0));
+        CHECK_FALSE(state.fan_speed(3));
+
+        const slic3r_api::GCodeStateTracker invalid_speed =
+            read_fans(reader, "M106 S128\nM106 Sbad\n", 3u);
+        REQUIRE(invalid_speed.fan_speed(0));
+        CHECK(*invalid_speed.fan_speed(0) == Approx(128.0 * 100.0 / 255.0));
+
+        const slic3r_api::GCodeStateTracker before_negative_target =
+            read_fans(reader, "M106 S128\n", 3u);
+        const slic3r_api::GCodeStateTracker after_negative_target =
+            read_fans(reader, "M106 S128\nM106 P-1\n", 3u);
+        check_same_machine_state(before_negative_target, after_negative_target);
+    }
+}
+
+// In RepRapFirmware, M106 without S can configure a fan, for example to run
+// when a heater reaches a set temperature. The Reader cannot know the resulting
+// speed, so it reports invalid parameters and invalidates all known state.
+TEST_CASE("RepRap G-code reader invalidates state for M106 without S",
+          "[plugins][gcode][reader][reprap][fan]")
+{
+    ensure_plugin_test_runtime_initialized();
+    std::vector<raw_gcode_reader_event_item> initial_items;
+    const raw_gcode_reader_state initial = initial_state(initial_items, reprap_reader_state_id());
+    ReaderProbe probe;
+    // RepRapFirmware expresses S as a fraction from 0 to 1.
+    probe.chunks = {"M106 P0 S0.5\nM106 P0\n"};
+    REQUIRE(execute_reader("gcode.reader.reprap", probe, initial) == RAW_PLUGIN_EXECUTION_SUCCESS);
+    REQUIRE(probe.final_state);
+    REQUIRE(probe.observed.size() == 3);
+    CHECK(probe.observed[0].kind == RAW_GCODE_READER_EVENT_STATE_UPDATE);
+    CHECK(observed_item_value(probe.observed[0], RAW_GCODE_READER_ITEM_FAN_SPEED) == 50.0);
+    CHECK(probe.observed[1].kind == RAW_GCODE_READER_EVENT_DIAGNOSTIC);
+    CHECK(probe.observed[1].diagnostic == RAW_GCODE_READER_DIAGNOSTIC_INVALID_COMMAND_PARAMETERS);
+    CHECK(probe.observed[2].kind == RAW_GCODE_READER_EVENT_INVALIDATE);
+    CHECK_FALSE(probe.final_state->fan_speed(0));
+    CHECK_FALSE(probe.final_state->x());
+    CHECK_FALSE(probe.final_state->active_tool());
 }
 
 // The viewer shows the part fan of the tool of each move: P2 and P3 must not

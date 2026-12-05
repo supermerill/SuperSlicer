@@ -160,8 +160,11 @@ protected:
                                    GCodeStateTracker &state,
                                    const GCodeLineParser::GCodeLine &line,
                                    uint32_t number) const;
-    // Convert the conventional 0..255 M106 speed to percent, or stop the
-    // selected fan for M107. Dialects with other units override this handler.
+    // The default implementation targets fan zero if P is absent or not an integer.
+    // A negative P leaves all fans unchanged. M107 sets that fan's speed to zero.
+    // M106 sets 100% if S is absent and leaves that fan's speed unchanged if S is not a number.
+    // A numeric S is converted from the 0..255 scale and clamped to 0..100%.
+    // Dialects that use a different speed scale override this handler.
     virtual void process_M106_M107(PluginCall run_context,
                                    const run_ctx_gcode_reader &context,
                                    GCodeStateTracker &state,

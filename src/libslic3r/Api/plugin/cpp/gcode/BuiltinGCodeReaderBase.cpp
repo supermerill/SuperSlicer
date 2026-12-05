@@ -34,6 +34,10 @@ parent before trying additional commands. Common commands therefore reach this
 class once and are routed through virtual handlers, allowing a dialect to
 replace one interpretation without copying the dispatcher.
 
+The common fan handler interprets M106 without S as full speed. Bambu leaves
+all fans unchanged, while RepRapFirmware reports invalid parameters and
+invalidates all known state.
+
 One run owns one local GCodeStateTracker, so the same provider can serve a
 visible file or a firmware script without retaining input or parser state in
 the plugin singleton.
@@ -1054,8 +1058,10 @@ void BuiltinGCodeReaderBase::process_M106_M107(
     int32_t fan = 0;
     line.parameter_value('P', fan);
     if (fan >= 0) {
-        const std::optional<float> raw_speed = number == 107 ?
+        std::optional<float> raw_speed = number == 107 ?
             std::optional<float>(0.0f) : line.parameter_value('S');
+        if (number == 106 && !line.has_parameter('S'))
+            raw_speed = 255.0f;
         if (raw_speed)
             items.push_back({RAW_GCODE_READER_ITEM_FAN_SPEED, uint32_t(fan),
                              std::clamp(double(*raw_speed) * 100.0 / 255.0,

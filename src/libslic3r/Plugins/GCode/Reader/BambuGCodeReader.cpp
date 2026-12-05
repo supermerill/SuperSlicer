@@ -17,17 +17,20 @@ Bambu Lab Reader provider
 =========================
 
 This file lists the Bambu-only commands the Reader must accept without losing
-its state, and decides when a file is recognized as a Bambu file. The class
-inherits every Marlin 2 behavior and adds:
+its state, and decides when a file is recognized as a Bambu file. It extends
+the Marlin 2 reader in these places:
 
   - k_neutral_commands: M numbers which are plain integers. They are matched in
   - k_neutral_subcodes: dotted words such as `M622.1`. The common parser cannot
     turn them into a number, so they are matched as whole words in
   - `M620.1`, a dotted word handled separately in consume_text_command(): it
     is neutral only without an X, Y or Z parameter (see below).
-  - process_M106_M107(): Bambu fans. P1 or no P is the part fan of the active
-    tool, P2 the platter fan and P3 the exhaust fan; the last two have their own
-    items (BambuGCodeReaderItems.hpp) because FAN_SPEED targets a tool.
+  - process_M106_M107(): M106 without S leaves all fans unchanged. For M106
+    with S or M107, P1 or no P selects the part fan of the active tool. A
+    non-integer P is treated like no P. If no tool is known, Marlin 2 handles
+    those targets. P2 and P3 select the platter and exhaust fans, which have
+    their own items (BambuGCodeReaderItems.hpp) because FAN_SPEED targets a
+    tool. Marlin 2 handles any other P.
   - probe_impl(): detection from the comment lines at the top of the file.
 
 AMS (Automatic Material System) is the Bambu Lab multi-spool filament feeder;
@@ -214,11 +217,6 @@ bool BambuGCodeReader::consume_text_command(
     return false;
 }
 
-// Bambu reads P as a fan number. P1 or no P is the part fan of the active tool
-// (FAN_SPEED of that tool), P2 the platter fan and P3 the exhaust fan (their own
-// items, never FAN_SPEED, whose target is a tool). M107 is a speed of zero. The
-// Marlin 2 parser keeps every other case: P0, P4..., or a part fan command while
-// no tool is known. As in the Marlin 2 parser, a command without S sets nothing.
 void BambuGCodeReader::process_M106_M107(
     PluginCall run_context,
     const run_ctx_gcode_reader &context,
@@ -232,7 +230,8 @@ void BambuGCodeReader::process_M106_M107(
     const bool platter = has_fan && fan == 2;
     const bool exhaust = has_fan && fan == 3;
     const bool part_fan = tool && (!has_fan || fan == 1);
-    if (!platter && !exhaust && !part_fan) {
+    // Do not delegate M106 without S, or Marlin 2 would apply its 100% default speed.
+    if (!platter && !exhaust && !part_fan && (number == 107 || line.has_parameter('S'))) {
         Marlin2GCodeReader::process_M106_M107(run_context, context, state, line, number);
         return;
     }
