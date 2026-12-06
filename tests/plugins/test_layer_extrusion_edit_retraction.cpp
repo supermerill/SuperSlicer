@@ -12,8 +12,12 @@ after, while the target owns Unretract in before. Physical tool selection is
 tested separately through CreateToolChange because it belongs to the target
 PrintingToolGroup rather than to a compact scope. Plan-terminal retraction is
 checked separately because it belongs to STEP_EXTRUSION_EDIT.
+Start-filament scripts belong after incoming travel, before the final
+approach or unretraction when present. Without a scope the tool group owns them.
 Crossing suppression tests the direct gap whatever travel provider is selected,
 including gaps that advanced travel routes with its zone planner.
+The settings checks also require CreateRetraction and CreateRetractionLift
+to declare wipe_tower_disable_internal_retract_wipe_lift.
 Fixture replacements acquire canonical nodes when they enter the plan, before
 the production stage validates them; plugin execution never repairs these trees.
 */
@@ -61,6 +65,22 @@ TEST_CASE("CreateRetraction declares the settings used by crossing decisions",
         CHECK(std::any_of(keys.begin(), keys.end(), [name](const Plugin::UsedConfigKey &key) {
             return key.key == name;
         }));
+    }
+}
+
+// Check the host's read-only list of settings declared by each tower travel provider.
+TEST_CASE("Retraction and lift declare the internal tower travel setting",
+          "[plugins][layer-extrusion-edit][retraction][tower-travel-key]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    for (const char *id : {RETRACTION_PLUGIN, "layer_extrusion_edit.lift.default"}) {
+        CAPTURE(id);
+        const Plugin *plugin = Orchestrator::instance().get_plugin(id);
+        CHECK((plugin != nullptr && std::any_of(
+            plugin->get_used_config_keys().begin(), plugin->get_used_config_keys().end(),
+            [](const Plugin::UsedConfigKey &key) {
+                return key.key == "wipe_tower_disable_internal_retract_wipe_lift";
+            })));
     }
 }
 
@@ -702,10 +722,14 @@ TEST_CASE("Terminal retraction belongs to PrintingPlan after events",
     CHECK(events == std::vector<std::string>{"retract"});
 }
 
+// Keep start-filament in the before phase when a scope exists, ahead of the
+// approach or unretraction. Without an incoming scope, use the tool group.
 TEST_CASE("Configured tool and filament scripts keep separate ordered owners",
           "[plugins][layer-extrusion-edit][retraction][settings-scripts]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const int mode = GENERATE(0, 1, 2, 3);
+    CAPTURE(mode);
     Print print;
     Model model;
     prepare_print(print, model);
@@ -723,24 +747,105 @@ TEST_CASE("Configured tool and filament scripts keep separate ordered owners",
     layer.tool_groups.back().extruder_id = 1;
     layer.tool_groups.back().extrusions.push_back(std::move(moved));
 
-    run_layer_plugins(print, {
-        TOOLCHANGE_PLUGIN, TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN});
-    run_plan_plugins(print, {SETTINGS_SCRIPTS_PLUGIN});
+    if (mode == 3)
+        run_layer_plugins(print, {TOOLCHANGE_PLUGIN});
+    else if (mode == 2)
+        run_layer_plugins(print, {TOOLCHANGE_PLUGIN, TRANSITION_SCOPE_PLUGIN});
+    else
+        run_layer_plugins(print, {TOOLCHANGE_PLUGIN, TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN});
 
     slic3r_api::MutableExtrusionEntity target_root = find_scope(entity_view(
         *layer.tool_groups.back().extrusions.front().root));
-    OrderedExtrusionScope target(target_root, scope_property_key());
+    if (mode != 3) {
+        REQUIRE(target_root.valid());
+        const OrderedExtrusionScope target(target_root, scope_property_key());
+        REQUIRE(target.travel().set_points(std::vector<c_point>{{0, 0}, {scale_i(3.), 0}}));
+        target.travel().get_or_add(slic3r_api::EPropertyAttributes::key)
+            .extrusion_role(RAW_EXTRUSION_ROLE_TRAVEL);
+        if (mode == 1) {
+            slic3r_api::MutableExtrusionEntity approach = target.before().emplace_ordered_leaf(
+                slic3r_api::OrderedLeafPosition::Before,
+                slic3r_api::ExistingPropertyPlacement::MoveWithExistingContent);
+            REQUIRE(approach.valid());
+            REQUIRE(approach.set_points(std::vector<c_point>{{scale_i(3.), 0}, {scale_i(3.), 0}}));
+            REQUIRE(approach.set_z_offset(0, 0));
+            REQUIRE(approach.set_z_offset(1, 0));
+            approach.get_or_add(slic3r_api::EPropertyAttributes::key)
+                .extrusion_role(RAW_EXTRUSION_ROLE_TRAVEL);
+        }
+        if (mode == 2) {
+            // The unlift modifier makes the empty-phase shortcut inapplicable.
+            target.before().get_or_add(slic3r_api::EPropertyModifier::key).set_enforce_unlift();
+        } else {
+            // A non-anchor event before the approach or unretraction must stay before the script.
+            slic3r_api::MutableExtrusionEntity prefix = target.before().emplace_ordered_leaf(
+                slic3r_api::OrderedLeafPosition::Before,
+                slic3r_api::ExistingPropertyPlacement::MoveWithExistingContent);
+            REQUIRE(prefix.valid());
+            prefix.get_or_add(slic3r_api::EPropertyModifier::key).set_enforce_unlift();
+        }
+    } else {
+        REQUIRE_FALSE(target_root.valid());
+    }
+    run_plan_plugins(print, {SETTINGS_SCRIPTS_PLUGIN});
+
     std::vector<std::string> tool_events;
     const slic3r_api::PrintingToolGroup target_tool(
         reinterpret_cast<printing_tool_group_handle *>(
             &layer.tool_groups.back()));
     collect_transition_events(target_tool.events().before(), tool_events);
+    if (mode == 3) {
+        CHECK(tool_events == std::vector<std::string>{"toolchange_script", "start_filament_script"});
+        return;
+    }
     CHECK(tool_events == std::vector<std::string>{"toolchange_script"});
 
+    const OrderedExtrusionScope target(target_root, scope_property_key());
+    REQUIRE(target.travel().segment_count() == 1);
+    std::vector<std::string> travel_events;
+    collect_transition_events(target.travel().readonly(), travel_events);
+    CHECK(travel_events.empty());
     std::vector<std::string> events;
-    collect_transition_events(target.before().readonly(), events);
-    CHECK(events == std::vector<std::string>{
-        "start_filament_script", "unretract"});
+    const auto collect_before = [&events](
+        const auto &self, const slic3r_api::ExtrusionEntity &node) -> void {
+        if (node.child_count() != 0) {
+            for (uint32_t idx = 0; idx < node.child_count(); ++idx)
+                self(self, node.child(idx));
+            return;
+        }
+        if (const slic3r_api::EPropertyCustomGcode *script =
+                node.get(slic3r_api::EPropertyCustomGcode::key)) {
+            CHECK(script->script_type == GCODE_SCRIPT_TYPE_START_FILAMENT_GCODE);
+            CHECK(node.segment_count() == 0);
+            events.push_back("start_filament_script");
+        } else if (const slic3r_api::EPropertyModifier *modifier =
+                       node.get(slic3r_api::EPropertyModifier::key)) {
+            CHECK(modifier->enforce_unlift != 0);
+            events.push_back("unlift");
+        } else if (const slic3r_api::EPropertyAttributes *attributes =
+                       node.get(slic3r_api::EPropertyAttributes::key);
+                   attributes != nullptr &&
+                   attributes->extrusion_role() == RAW_EXTRUSION_ROLE_TRAVEL) {
+            REQUIRE(node.segment_count() == 1);
+            CHECK(node.point(0).x == scale_i(3.));
+            CHECK(node.point(1).x == scale_i(3.));
+            events.push_back("approach");
+        } else if (const slic3r_api::EPropertyExtrusionAxis *axis =
+                       node.get(slic3r_api::EPropertyExtrusionAxis::key)) {
+            CHECK(axis->operation == C_EXTRUSION_AXIS_OPERATION_UNRETRACT);
+            events.push_back("unretract");
+        } else {
+            FAIL("Unexpected leaf in the before phase");
+        }
+    };
+    collect_before(collect_before, target.before().readonly());
+    if (mode == 2)
+        CHECK(events == std::vector<std::string>{"start_filament_script", "unlift"});
+    else if (mode == 1)
+        CHECK(events == std::vector<std::string>{
+            "unlift", "start_filament_script", "approach", "unretract"});
+    else
+        CHECK(events == std::vector<std::string>{"unlift", "start_filament_script", "unretract"});
 }
 
 } // namespace

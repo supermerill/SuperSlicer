@@ -46,6 +46,8 @@ move at the filament speed of a line with their inherited flow and print speed.
 The first generated approach uses lift_min, capped at max_print_height and
 transformed by the gantry and tool Z corrections, as an absolute Z floor reached
 vertically before XY movement, and descends only at the first path's start.
+A leaf whose effective modifier enforces travel is approached with X, Y and Z
+written, even at the known position, because a script may have moved the tool.
 Later non-empty groups without materialized entry travel receive a vertical
 clearance move before XY. Its floor is the maximum preceding plan-layer Z plus
 tool lift, or lift_min if greater, capped at max_print_height. All plan layers
@@ -322,6 +324,7 @@ struct DefaultGCodeFirmwareSession::RequestedState
     std::optional<EPropertyAttributes> attributes;
     std::optional<EPropertyExtrusionAxis> extrusion_axis;
     coord_t z_offset = 0;
+    bool enforce_travel = false;
 };
 
 // Resolves inherited properties and visits leaves in geometric output order
@@ -376,6 +379,8 @@ protected:
             m_state.z_offset = z_offset->get();
         if (const EPropertyExtrusionAxis *axis = entity.get(EPropertyExtrusionAxis::key))
             m_state.extrusion_axis = *axis;
+        if (const EPropertyModifier *modifier = entity.get(EPropertyModifier::key))
+            m_state.enforce_travel = modifier->enforce_travel != 0;
 
         // Direct event properties describe one position in the ordered tree.
         // Process them once on node entry instead of repeating them for every
@@ -1486,7 +1491,8 @@ std::string DefaultGCodeFirmwareSession::write_leaf_geometry(const ExtrusionEnti
     if (is_printable_role(state.attributes->extrusion_role()))
         output += write_printable_markers(*state.attributes, fixed_e);
     const c_extrusion_segment first_segment = leaf.segment(0);
-    output += approach_leaf_point(first_segment.point_a, state.z_offset + first_segment.z_offset_a);
+    output += approach_leaf_point(first_segment.point_a, state.z_offset + first_segment.z_offset_a,
+                                  state.enforce_travel);
 
     // The first deposited geometry of a block opened with a retraction depth is
     // preceded by an explicit unretraction when a debt remains, so the extrusion
@@ -1598,7 +1604,8 @@ std::string DefaultGCodeFirmwareSession::write_leaf_geometry(const ExtrusionEnti
     return output;
 }
 
-std::string DefaultGCodeFirmwareSession::approach_leaf_point(c_point point, coord_t z_offset)
+std::string DefaultGCodeFirmwareSession::approach_leaf_point(c_point point, coord_t z_offset,
+                                                             const bool full_position)
 {
     const c_vec3d position = machine_position(point, z_offset);
     const c_vec3d quantized = m_formatter->quantize(position);
@@ -1609,7 +1616,8 @@ std::string DefaultGCodeFirmwareSession::approach_leaf_point(c_point point, coor
     const bool group_xy_correction = group_clearance && (!m_gantry.position() ||
         m_gantry.position()->x != quantized.x || m_gantry.position()->y != quantized.y);
     const bool protected_approach = (first && m_lift_min > 0.0) || group_xy_correction;
-    if (!protected_approach && m_gantry.position() && !coordinates_differ(*m_gantry.position(), quantized))
+    if (!full_position && !protected_approach && m_gantry.position() &&
+        !coordinates_differ(*m_gantry.position(), quantized))
         return {};
     const std::optional<double> print_speed = m_gantry.requested_speed();
     m_gantry.request_speed(m_gantry.travel_speed());
@@ -1649,6 +1657,7 @@ std::string DefaultGCodeFirmwareSession::approach_leaf_point(c_point point, coor
         output += write_lines(travel);
     }
     travel.destination = position;
+    travel.full_position = full_position;
     output += write_lines(travel);
     m_gantry.request_speed(print_speed);
     return output;
@@ -2809,24 +2818,25 @@ std::string DefaultGCodeFirmwareSession::write_lines(const PreparedMove &prepare
     output += write_acceleration(prepared_move.kind);
 
     PreparedMove quantized_move = prepared_move;
-    bool xyz_changed = false;
+    bool write_xyz = false;
     if (quantized_move.destination) {
         quantized_move.destination = m_formatter->quantize(*quantized_move.destination);
-        xyz_changed = !m_gantry.position() || coordinates_differ(*m_gantry.position(), *quantized_move.destination);
-        if (!xyz_changed)
+        write_xyz = quantized_move.full_position || !m_gantry.position() ||
+            coordinates_differ(*m_gantry.position(), *quantized_move.destination);
+        if (!write_xyz)
             quantized_move.destination.reset();
     }
     const bool e_changed = quantized_move.extrusion.has_value();
 
     // A sub-precision E delta still updates the extruder rounding remainder,
     // but no empty G-code line is produced until a later delta becomes visible.
-    if (xyz_changed || e_changed) {
+    if (write_xyz || e_changed) {
         if (!m_gantry.requested_speed() || !std::isfinite(*m_gantry.requested_speed()) ||
             *m_gantry.requested_speed() <= 0.0)
             throw std::invalid_argument("A movement requires a finite positive requested speed.");
         const bool include_speed = m_gantry.needs_speed_encoding();
         output += encode_move(quantized_move, include_speed);
-        if (xyz_changed)
+        if (write_xyz)
             m_gantry.set_position(*quantized_move.destination);
         if (include_speed)
             m_gantry.mark_speed_encoded();
@@ -2910,14 +2920,15 @@ std::string DefaultGCodeFirmwareSession::encode_move(const PreparedMove &move,
     }
 
     // Only axes that differ from the known physical position are emitted. If
-    // position is unknown, all destination axes establish it explicitly.
+    // position is unknown or must be confirmed, all destination axes are written.
     if (move.destination) {
         const std::optional<c_vec3d> current = m_gantry.position();
-        if (!current || current->x != move.destination->x)
+        const bool all_axes = move.full_position || !current;
+        if (all_axes || current->x != move.destination->x)
             formatter.emit_axis('X', move.destination->x, formatter.m_gcode_precision_xyz);
-        if (!current || current->y != move.destination->y)
+        if (all_axes || current->y != move.destination->y)
             formatter.emit_axis('Y', move.destination->y, formatter.m_gcode_precision_xyz);
-        if (!current || current->z != move.destination->z)
+        if (all_axes || current->z != move.destination->z)
             formatter.emit_axis('Z', move.destination->z, formatter.m_gcode_precision_xyz);
         if (arc)
             formatter.emit_axis('R', move.radius_mm, formatter.m_gcode_precision_xyz);

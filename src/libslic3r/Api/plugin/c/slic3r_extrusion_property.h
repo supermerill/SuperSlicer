@@ -379,6 +379,8 @@ typedef struct c_extrusion_property_fan {
 
 /* Property type: EXTRUSION_PROPERTY_TYPE_MODIFIER. */
 typedef struct c_extrusion_property_modifier {
+    /* When non-zero, sessions derived from DefaultGCodeFirmwareSession write the
+       move to a geometric leaf's start with X, Y and Z, even at the known position. */
     uint8_t enforce_travel;
     uint8_t enforce_retraction;
     uint8_t enforce_unlift;

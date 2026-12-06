@@ -12,6 +12,10 @@ CreateRetractionLift.hpp: the print_retract_lift option definition and its
 activation rule, the two passes that turn the requested lift into wipe and
 travel geometry, and the registration entry point. The header describes the
 pass contract and the prerequisites on transition scopes.
+When the print setting suppresses travel effects between paths of the same
+wipe tower catalog entry, it suppresses both ordinary lift and the lift_min
+floor, including at a tool change. A missing catalog entry does not match.
+Travel into another printing group retains its collision clearance.
 */
 
 #include "CreateRetractionLift.hpp"
@@ -163,6 +167,7 @@ struct SourceLiftState
     bool source_is_top = false;
     extruder_index_t extruder_id = EXTRUDER_ID_UNKNOWN;
     uint32_t printing_catalog_id = uint32_t(-1);
+    uint32_t wipe_tower_id = SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE;
     const layer_island_handle *island = nullptr;
     double requested_lift_mm = 0.0;
     coord_t unlifted_end_z = 0;
@@ -367,11 +372,13 @@ coord_t travel_start_z(
 Apply one source scope's lift policy to the following scope's travel.
 
 The function first verifies that the source and target describe the same
-transition. Ordinary lift requires a semantic retraction; the lift_min floor
-does not. Both require a materialized target travel. Ordinary lift applies the
-source role, modifier, toolchange, layer-height, minimum-travel and printer-Z
-limits, combines the requested lift with any Z already left by a lifted wipe,
-and writes the resulting vertical or ramped profile into target.travel.
+transition. Internal wipe tower travel can opt out of both ordinary lift and
+the lift_min floor. Otherwise ordinary lift requires a semantic retraction;
+the lift_min floor does not. Both require a materialized target travel.
+Ordinary lift applies the source role, modifier, toolchange, layer-height,
+minimum-travel and printer-Z limits, combines the requested lift with any Z
+already left by a lifted wipe, and writes the vertical or ramped profile into
+target.travel.
 
 The source state and printable content are read-only. Only the target travel
 geometry is modified, and its final Z remains the original destination Z.
@@ -612,6 +619,7 @@ SourceLiftState describe_source(
     result.outgoing_toolchange = scope.has_outgoing_toolchange();
     result.extruder_id = source.tool_group.extruder_id();
     result.printing_catalog_id = source.printing_extrusion.printing_catalog_id();
+    result.wipe_tower_id = ExtrusionScope::wipe_tower_catalog_id(source.printing_extrusion);
     if (print_config.float_or_default("lift_min", 0.0) > 0.0)
         result.island = source_island(source, parents, key, run_ctx);
     if (!result.outgoing_transition)
@@ -962,6 +970,11 @@ void apply_transition_lift(
         throw std::runtime_error(
             "Adjacent scopes disagree about their lift tool change.");
 
+    // Keep the collision clearance when entering another printing group.
+    if (!previous_max_z && ExtrusionScope::suppress_internal_tower_travel_effects(
+            print_config, source.wipe_tower_id, ExtrusionScope::wipe_tower_catalog_id(target.printing_extrusion)))
+        return;
+
     MutableExtrusionEntity travel = target_scope.travel();
     const double configured_minimum = print_config.float_or_default("lift_min", 0.0);
     if ((!source.retracted && configured_minimum <= 0.0 && !previous_max_z) || !travel.valid() ||
@@ -1131,7 +1144,8 @@ int32_t CreateRetractionLift::used_config_keys(
         {"travel_slope", RAW_CO_VECTOR_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
         {"wipe_lift", RAW_CO_VECTOR_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
         {"wipe_lift_length", RAW_CO_VECTOR_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
-        {"max_print_height", RAW_CO_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE}
+        {"max_print_height", RAW_CO_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
+        {ExtrusionScope::k_suppress_internal_tower_travel_key, RAW_CO_BOOL, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE}
     };
     if (keys != nullptr)
         std::copy(std::begin(used_keys), std::end(used_keys), keys);

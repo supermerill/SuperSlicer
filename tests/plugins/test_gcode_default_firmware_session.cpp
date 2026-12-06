@@ -21,6 +21,8 @@ verify the writer's first extrusion and marker. Fixed closed sequences and their
 canonical copies keep their entry even when a child remains rotatable.
 Group-entry probes inspect both fallback and explicit travel across tool frames;
 XY corrections must retain clearance before a separate descent to printing Z.
+Enforced approaches restate all axes after that clearance or at a known position.
+A sibling outside the flagged subtree must not repeat a known position.
 SEMM startup probes count concrete plan tools, not configured tool slots, while
 retaining the rejection of inactive-tool heater events in multi-filament plans.
 
@@ -3637,7 +3639,9 @@ TEST_CASE("First approach transforms and clamps the absolute travel floor",
     const double z_offset = GENERATE(-1.0, 1.0);
     const double tool_offset = GENERATE(-0.5, 0.5);
     const double minimum = GENERATE(5.0, 12.0);
-    CAPTURE(known, z_offset, tool_offset, minimum);
+    const bool enforced = GENERATE(false, true);
+    const double local_z = enforced ? 0.125 : 0.;
+    CAPTURE(known, z_offset, tool_offset, minimum, enforced);
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({{"lift_min", std::to_string(minimum)}, {"max_print_height", "10"},
         {"z_offset", std::to_string(z_offset)}});
@@ -3657,11 +3661,16 @@ TEST_CASE("First approach transforms and clamps the absolute travel floor",
         const_cast<slic3r_api::GCodeGeneration::Gantry &>(firmware.machine_gantry()).set_position({0.0, 0.0, correction});
     std::unique_ptr<ExtrusionPath> path = make_firmware_path(ArcPolyline(Points{
         Point(scale_i(20.), 0), Point(scale_i(21.), 0)}), 20.f, 500.f);
+    if (enforced) {
+        path->add_property(ExtrusionPropertyZOffset(scale_i(local_z)));
+        path->get_or_add_property<ExtrusionPropertyModifier>().set_enforce_travel();
+    }
     const std::string output = firmware.write_event(slic3r_api::ExtrusionEntity(
         reinterpret_cast<const extrusion_entity_handle *>(path.get())));
     const double expected = std::min(minimum, 10.0) + correction;
     double z = correction, x = 0.0;
     bool approached = false;
+    bool descended = false;
     std::istringstream lines(output);
     std::string line;
     while (std::getline(lines, line)) {
@@ -3680,9 +3689,19 @@ TEST_CASE("First approach transforms and clamps the absolute travel floor",
             CHECK(next_z == Approx(expected));
             approached = true;
         }
+        if (enforced && approached && !descended && next_z < z) {
+            CHECK(x == Approx(20.));
+            CHECK(next_x == Approx(x));
+            CHECK(z == Approx(expected));
+            CHECK(next_z == Approx(correction + local_z));
+            CHECK(line.rfind("G0 X20 Y0 Z", 0) == 0);
+            descended = true;
+        }
         z = next_z; x = next_x;
     }
     CHECK(approached);
+    if (enforced)
+        CHECK(descended);
 }
 
 // Coordinate resets never repay the physical retraction or consume its pending restart extras.
@@ -4307,6 +4326,49 @@ TEST_CASE("A derived firmware may extend extrusion traversal without replacing i
     }
     remove_output_pair(output_path);
 }
+// Repeat a known position only for the leaf inside the parent that enforces travel.
+TEST_CASE("Default firmware restates XYZ for an enforced approach without leaking it",
+          "[plugins][gcode][firmware][enforced-approach]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool enforced = GENERATE(false, true);
+    Print print;
+    configure_standard_firmware(print);
+    ScriptStateFirmwareProbe firmware;
+    firmware.setup(slic3r_api::Print(reinterpret_cast<const print_handle *>(&print)).config());
+    const std::unique_ptr<ExtrusionEntity> select =
+        special_command_entity(ExtrusionPropertySpecialCommand::Code::TOOLCHANGE, 0.);
+    firmware.write_event(slic3r_api::ExtrusionEntity(
+        reinterpret_cast<const extrusion_entity_handle *>(select.get())));
+    const Point target = Point::new_scale(12., 3.);
+    ArcPolyline incoming_path(Points{Point::new_scale(11., 3.), target});
+    ArcPolyline stationary_path(Points{target, target});
+    for (size_t idx = 0; idx < 2; ++idx) {
+        incoming_path.set_z_offset(idx, scale_i(0.125));
+        stationary_path.set_z_offset(idx, scale_i(0.125));
+    }
+    const std::unique_ptr<ExtrusionPath> incoming = make_firmware_travel(
+        incoming_path, 20.f, 500.f);
+    REQUIRE_FALSE(firmware.write_event(slic3r_api::ExtrusionEntity(
+        reinterpret_cast<const extrusion_entity_handle *>(incoming.get()))).empty());
+
+    ExtrusionEntity::Children inner;
+    inner.push_back(make_firmware_travel(stationary_path, 20.f, 500.f));
+    auto parent = std::make_unique<ExtrusionEntity>(std::move(inner), false, true, true);
+    if (enforced)
+        parent->get_or_add_property<ExtrusionPropertyModifier>().set_enforce_travel();
+    ExtrusionEntity::Children siblings;
+    siblings.push_back(std::move(parent));
+    siblings.push_back(make_firmware_travel(stationary_path, 20.f, 500.f));
+    const ExtrusionEntity root(std::move(siblings), false, true, true);
+    const std::string output = firmware.write_event(slic3r_api::ExtrusionEntity(
+        reinterpret_cast<const extrusion_entity_handle *>(&root)));
+    INFO(output);
+    CHECK(count_occurrences(output, "G0 X12 Y3 Z.125") == (enforced ? 1 : 0));
+    CHECK(count_occurrences(output, "G0 ") == (enforced ? 1 : 0));
+    CHECK(count_occurrences(output, "G1 ") == 0);
+}
+
 TEST_CASE("Default firmware restores inherited requests between sibling nodes",
           "[plugins][gcode][firmware]")
 {

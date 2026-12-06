@@ -36,7 +36,9 @@ Retraction-wipe implementation
 CreateRetractionWipe distributes the part of a retraction remaining after the
 stationary amount configured by retract_before_wipe over recently printed
 motion. It runs in the ordered layer-edit step after retraction requests have
-been created.
+been created. The wipe_min setting gives the requested base length. A percentage
+uses the travel needed for the remaining retraction, at the same filament per
+millimetre of travel used to distribute retraction along the wipe.
 
 ExtrusionScopeHelpers.hpp defines a scope as printable content with optional
 transition phases: travel moves to the scope, before holds its approach events,
@@ -47,9 +49,12 @@ target means the later scope.
 Incoming work may turn the target's unretract request into an inside-start
 approach. Outgoing work may keep part of the source's retraction stationary
 and distribute the rest over a wipe, with a final stationary request if the
-wipe is too short. When the last printed leaf is not a loop, the wipe walks
-source content backwards and stops before a bridge, a discontinuity or a leaf
-without role attributes; only that connected tail is kept.
+wipe is too short. The wipe tower manager gives each physical tower its own
+plan catalog entry. A tower source keeps the full retract request stationary unless the
+next scope in the same layer has a different catalog entry. When the last printed leaf
+is not a loop, the wipe walks source content backwards and stops before a
+bridge, a discontinuity or a leaf without role attributes. Only that
+connected tail is kept.
 A final loop first joins its seam from the printed tip if a gap remains, then
 continues forward without visiting older leaves. The gap is a non-extruding
 wipe and counts in each repeated turn and its return length. A loop parent retains its ordered
@@ -98,7 +103,8 @@ borrowed for the task; inputs outlive the crossing caches that refer to them. No
 between workers or refreshed after print edits. Cancellation propagates.
 The second provider publishes plain first-travel summaries during preparation. After
 the host barrier, each source worker uses the next non-empty layer's summary
-without borrowing that layer's geometry. Return wipes end at their source start,
+without borrowing that layer's geometry. The summary cannot authorize a wipe from
+a tower because its target is in a later layer. Return wipes end at their source start,
 accepted only within SCALED_EPSILON of the travel start in XY distance and absolute
 Z. Short loops round up to whole turns, while other paths go out and back.
 Existing departure geometry or a terminal deposit prevents a second-pass wipe.
@@ -408,6 +414,9 @@ double wipe_speed(const Config &print_config, extruder_index_t extruder_id);
 LayerIsland material_island(const ScopeEntity &scope);
 
 /* Convert an eligible source Retract into initial E motion, a wipe and residual E.
+   The target is the next scope in this layer, or null for a transition to a later layer.
+   A tower keeps its full retract stationary if target is absent, has no plan catalog entry,
+   or has the source's entry.
    Crossing mode returns to its source start, accepted within SCALED_EPSILON of the
    supplied travel start in XY distance and absolute Z. Certain local crossings
    use normal wipe geometry. Ineligible transitions return unchanged; failed
@@ -1036,6 +1045,14 @@ void add_outgoing_wipe(
     const ExtrusionScope::OrderedExtrusionScope scope(source.entity, key);
     if (!scope.has_outgoing_transition())
         return;
+    // Keep a tower retract stationary unless the next scope has a different plan catalog entry.
+    if (RAW_EXTRUSION_ROLE_HAS(source.printing_extrusion.role(), RAW_EXTRUSION_ROLE_WIPE_TOWER)) {
+        const uint32_t target_id = target == nullptr ? SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE :
+            target->printing_extrusion.printing_catalog_id();
+        if (target_id == SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE ||
+            target_id == source.printing_extrusion.printing_catalog_id())
+            return;
+    }
     const extruder_index_t extruder_id = source.tool_group.extruder_id();
     if (!print_config.vector_bool_or_default("wipe", extruder_id, false))
         return;
@@ -1098,7 +1115,14 @@ void add_outgoing_wipe(
             return;
     }
 
-    const double base_length_mm = total_retraction / retraction_per_mm;
+    const double before_percent = print_config.vector_percent_or_default(
+        "retract_before_wipe", extruder_id, 0.0);
+    const double initial_retraction = std::clamp(
+        total_retraction * before_percent, 0.0, total_retraction);
+    const double movable_retraction =
+        std::max(0.0, total_retraction - initial_retraction);
+    // A percentage wipe_min uses the travel needed for the remaining retraction.
+    const double base_length_mm = movable_retraction / retraction_per_mm;
     double wipe_length_mm =
         print_config.vector_effective_float_or_percent_or_default(
             "wipe_min", extruder_id, base_length_mm, base_length_mm);
@@ -1165,14 +1189,8 @@ void add_outgoing_wipe(
         retract.get_mutable(EPropertyExtrusionAxis::key);
     if (mutable_axis == nullptr)
         throw std::runtime_error("The source Retract lost its E-axis request.");
-    const double before_percent = print_config.vector_percent_or_default(
-        "retract_before_wipe", extruder_id, 0.0);
-    const double initial_retraction = std::clamp(
-        total_retraction * before_percent, 0.0, total_retraction);
     mutable_axis->value = initial_retraction;
 
-    const double movable_retraction =
-        std::max(0.0, total_retraction - initial_retraction);
     const distf_t retracting_distance = scale_d(
         movable_retraction / retraction_per_mm);
     const distf_t total_wipe_length = wipe.local_length();
@@ -1496,7 +1514,7 @@ void CreateCrossingWipe::edit_group(PluginCall call, LayerEditGroup group, Cross
                         group.print, group.plan, CancellationToken(call), scratch, group.group_idx);
                 if (checker->crosses(*next, travel, m_scope_property)) {
                     const FirstTravelSummary start = travel_summary(*next, travel);
-                    add_outgoing_wipe(*previous, config, m_scope_property, &start);
+                    add_outgoing_wipe(*previous, config, m_scope_property, &start, next);
                 }
             } else {
                 for (size_t idx = size_t(group.index) + 1; idx < layers.size(); ++idx) {

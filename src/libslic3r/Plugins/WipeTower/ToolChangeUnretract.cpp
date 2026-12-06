@@ -22,17 +22,25 @@
 #include "libslic3r/Plugins/PrintingPlan/PrintingExtrusionScopeProperty.h"
 
 /*
-Rewrite the start-of-tower unretraction on a return visit, where a return
-means that a different tool was selected after the incoming tool's last visit.
-The session records return flags in print order and borrows configuration
-from the Print through the joined editing pass. The flags are read-only during
-editing. Workers alter only the unretraction and wipe path of their own layer.
+This layer editing plugin prepares incoming tower tool changes before the
+travel providers run. It records return visits, when a different tool was
+selected after the incoming tool's last visit. The session owns these flags
+and borrows configuration from the Print through the joined editing pass.
+Workers read the flags and edit only their own layer.
 
-    prepare() records the tool history and reads the print's retraction mode
+The main travel aims at the first tower point. A separate enforced travel at that
+same point follows the scripts and precedes all unretraction. The writer restates
+X, Y and the unlifted Z there, even when it believes the tool has not moved.
+
+    prepare() records return flags by batch group and disables editing for SEMM
     edit_group() walks the marked extrusion scopes of one layer
-    `-- edit_scope() converts the incoming unretraction to an in-place portion and a wipe
-        |-- tower_speed_cap() reads the tower's speed settings
-        `-- round_trip_path() follows the start of the tower path and returns to its origin
+    `-- edit_scope() finds the incoming tower unretraction
+        |-- rewrite_wipe() moves part or all of the explicit E on a return visit
+        |   |-- tower_speed_cap() reads the tower's speed settings
+        |   `-- round_trip_path() follows the tower path and returns to its start
+        `-- insert the enforced Travel before the unretraction event
+
+With firmware retraction, the approach still precedes the stationary G11.
 */
 namespace slic3r_api { namespace WipeTower { namespace ToolChangeUnretractPlugin {
 namespace {
@@ -100,15 +108,17 @@ public:
 private:
     const char *id_impl() const noexcept override;
     const char *name_impl() const noexcept override;
+    // Describe the approach and optional wipe in the plugin list.
     const char *description_impl() const noexcept override;
     const char *exclusive_group_impl() const noexcept override;
     const char *const *dependencies_impl() const noexcept override;
     int32_t priority_impl() const noexcept override;
     int32_t used_config_keys(raw_used_config_key *keys) const noexcept override;
-    // Record return visits in plan order and borrow this Print's stable configuration.
+    // Record return visits in plan order and borrow this Print's configuration.
+    // Disable editing for single-extruder multi-material (SEMM) plans.
     std::unique_ptr<UnretractSession> prepare(PluginCall call, const LayerEditBatch &batch) const override;
 
-    // Rewrite only returning tools' tower unretractions in the current layer.
+    // Insert the approaches and any return-visit wipe in this layer.
     void edit_group(PluginCall call, LayerEditGroup group, UnretractSession &session, storage_handle *) const override;
 
     PluginPropertyKey<PrintingExtrusionScopeProperty> m_scope_property;
@@ -139,6 +149,9 @@ bool target_first_leaf(const ScopeEntity &scope,
 /* Locate one semantic E-axis event inside a small ordered phase. */
 MutableExtrusionEntity find_axis_event(MutableExtrusionEntity entity, raw_extrusion_role role);
 
+/* Express a leaf point's Z relative to the before phase. */
+coord_t rebase_z(const WipeLeaf &leaf, coord_t phase_base_z, coord_t local_z);
+
 /* Reverse line and arc segments without changing their represented geometry. */
 std::vector<c_extrusion_segment> reversed_segments(
     const std::vector<c_extrusion_segment> &segments);
@@ -154,8 +167,8 @@ std::vector<c_extrusion_segment> clip_path(const std::vector<c_extrusion_segment
 std::vector<c_extrusion_segment> round_trip_path(
     const std::vector<c_extrusion_segment> &forward, distf_t requested_length);
 
-/* Assign process attributes shared by the mechanical wipe leaves. */
-void set_wipe_attributes(MutableExtrusionEntity entity, raw_extrusion_role role);
+/* Set a movement role without adding printable flow. */
+void set_motion_attributes(MutableExtrusionEntity entity, raw_extrusion_role role);
 
 /* Resolve one speed option over a fallback base, keeping the base when it is missing or zero. */
 double resolved_ratio_value(const Config &config, const char *key, double ratio);
@@ -165,12 +178,21 @@ double tower_speed_cap(const ConstPrintingPlan &plan, const PrintingToolGroup &t
                        const PrintingExtrusion &tower_extrusion,
                        const Config &default_region_config, const Config &print_config);
 
-/* Rewrite a borrowed tower scope's tool-change unretraction wipe in place; invalid geometry may return or throw, cancellation propagates, and no scope ownership is transferred. */
+/* Insert the enforced Travel before an eligible tower unretraction. Keep the
+   unretraction stationary unless an explicit-E return visit supports a wipe.
+   Propagate cancellation, coordinate errors and failures to edit the tree. */
 void edit_scope(const ScopeEntity &scope, const PrintingLayerGroup &layer,
                 const std::vector<bool> &return_flags, const Config &print_config,
                 const Config &default_region_config, const ConstPrintingPlan &plan,
                 const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
                 PluginCall call);
+
+/* Move part or all of the explicit E onto a round trip along the tower path.
+   Leave the event unchanged if the settings or geometry yield no usable wipe.
+   Propagate coordinate errors and failures to edit the tree. */
+void rewrite_wipe(MutableExtrusionEntity unretract, const WipeLeaf &leaf, coord_t phase_base_z,
+                  double pct, const Config &print_config, const Config &default_region_config,
+                  const ConstPrintingPlan &plan, const ScopeEntity &scope);
 
 coord_t checked_add(const coord_t lhs, const coord_t rhs)
 {
@@ -286,19 +308,20 @@ std::vector<c_extrusion_segment> rebased_segments(const WipeLeaf &leaf,
                                                   const coord_t phase_base_z)
 {
     std::vector<c_extrusion_segment> result = leaf.entity.segments();
-    const int64_t shift = int64_t(leaf.base_z) - int64_t(phase_base_z);
     for (c_extrusion_segment &segment : result) {
-        const int64_t z_a = int64_t(segment.z_offset_a) + shift;
-        const int64_t z_b = int64_t(segment.z_offset_b) + shift;
-        if (z_a < int64_t((std::numeric_limits<coord_t>::min)()) ||
-            z_a > int64_t((std::numeric_limits<coord_t>::max)()) ||
-            z_b < int64_t((std::numeric_limits<coord_t>::min)()) ||
-            z_b > int64_t((std::numeric_limits<coord_t>::max)()))
-            throw std::overflow_error("A rebased wipe Z offset exceeds coord_t.");
-        segment.z_offset_a = coord_t(z_a);
-        segment.z_offset_b = coord_t(z_b);
+        segment.z_offset_a = rebase_z(leaf, phase_base_z, segment.z_offset_a);
+        segment.z_offset_b = rebase_z(leaf, phase_base_z, segment.z_offset_b);
     }
     return result;
+}
+
+coord_t rebase_z(const WipeLeaf &leaf, const coord_t phase_base_z, const coord_t local_z)
+{
+    const coord_t z = checked_add(leaf.base_z, local_z);
+    if ((phase_base_z > 0 && z < (std::numeric_limits<coord_t>::min)() + phase_base_z) ||
+        (phase_base_z < 0 && z > (std::numeric_limits<coord_t>::max)() + phase_base_z))
+        throw std::overflow_error("A rebased wipe Z offset exceeds coord_t.");
+    return z - phase_base_z;
 }
 
 /* Truncate a segment path to at most length, interpolating the last point. */
@@ -378,7 +401,7 @@ std::vector<c_extrusion_segment> round_trip_path(
     return path;
 }
 
-void set_wipe_attributes(MutableExtrusionEntity entity, const raw_extrusion_role role)
+void set_motion_attributes(MutableExtrusionEntity entity, const raw_extrusion_role role)
 {
     entity.get_or_add(EPropertyAttributes::key)
         .extrusion_role(role)
@@ -438,20 +461,6 @@ void edit_scope(const ScopeEntity &scope, const PrintingLayerGroup &layer,
     if (tool < 0)
         return;
 
-    // The visit flag was cached by setup; locate this scope's visit in its layer.
-    uint32_t visit_index = 0;
-    while (visit_index < layer.tool_group_count() &&
-           layer.tool_group(visit_index).handle() != scope.tool_group.handle())
-        ++visit_index;
-    if (visit_index >= return_flags.size() || !return_flags[visit_index])
-        return;
-
-    // The ABI returns percent options normalized (20% -> 0.2).
-    const double pct = print_config.vector_percent_or_default(
-        "retract_restart_wipe_toolchange", uint32_t(tool), 0.0);
-    if (!(pct > 0.0))
-        return;
-
     WipeLeaf leaf;
     coord_t phase_base_z = 0;
     if (!target_first_leaf(scope, key, leaf, phase_base_z) ||
@@ -467,13 +476,43 @@ void edit_scope(const ScopeEntity &scope, const PrintingLayerGroup &layer,
         axis->toolchange == 0 || axis->value != 0.0)
         return;
 
-    const double restart_extra = axis->restart_extra;
+    // Only return visits with explicit E can use the moving part of the wipe.
+    uint32_t visit_index = 0;
+    while (visit_index < layer.tool_group_count() &&
+           layer.tool_group(visit_index).handle() != scope.tool_group.handle())
+        ++visit_index;
+    const double pct = print_config.vector_percent_or_default(
+        "retract_restart_wipe_toolchange", uint32_t(tool), 0.0);
+    if (visit_index < return_flags.size() && return_flags[visit_index] && pct > 0.0 &&
+        !print_config.bool_or_default("use_firmware_retraction", false))
+        rewrite_wipe(unretract, leaf, phase_base_z, pct, print_config, default_region_config, plan, scope);
+
+    // The main travel already aims at this point. The tool-change and filament
+    // scripts may move the tool, so the writer must restate X, Y and the
+    // unlifted Z here before any E is restored.
+    const c_point start = leaf.entity.point(0);
+    const coord_t z = rebase_z(leaf, phase_base_z, leaf.entity.z_offset(0));
+    MutableExtrusionEntity travel = unretract.emplace_ordered_leaf(OrderedLeafPosition::Before,
+        ExistingPropertyPlacement::MoveWithExistingContent);
+    const c_point points[] = {start, start};
+    if (!travel.valid() || !travel.set_points(points, 2) ||
+        !travel.set_z_offset(0, z) || !travel.set_z_offset(1, z))
+        throw std::runtime_error("Unable to define the tower approach before unretraction.");
+    set_motion_attributes(travel, RAW_EXTRUSION_ROLE_TRAVEL);
+    travel.get_or_add(EPropertyModifier::key).set_enforce_travel();
+}
+
+void rewrite_wipe(MutableExtrusionEntity unretract, const WipeLeaf &leaf, const coord_t phase_base_z,
+                  const double pct, const Config &print_config, const Config &default_region_config,
+                  const ConstPrintingPlan &plan, const ScopeEntity &scope)
+{
+    const extruder_index_t tool = scope.tool_group.extruder_id();
+    const double restart_extra = unretract.get(EPropertyExtrusionAxis::key)->restart_extra;
     const double retract_length = print_config.vector_float_or_default(
         "retract_length_toolchange", uint32_t(tool), 0.0);
     const double filament_diameter = print_config.vector_float_or_default(
         "filament_diameter", uint32_t(tool), 0.0);
-    if (!(retract_length >= 0.0) || !(filament_diameter > 0.0) ||
-        !(leaf.mm3_per_mm > 0.0) || leaf.entity.segment_count() == 0)
+    if (!(retract_length >= 0.0) || !(filament_diameter > 0.0) || !(leaf.mm3_per_mm > 0.0))
         return;
 
     // Wiped filament and the path length that carries it at the followed leaf's flow.
@@ -509,11 +548,7 @@ void edit_scope(const ScopeEntity &scope, const PrintingLayerGroup &layer,
     const double partial_filament = (1.0 - pct) * retract_length;
     MutableExtrusionEntity wipe;
     if (partial_filament > 0.0) {
-        EPropertyExtrusionAxis *mutable_axis =
-            unretract.get_mutable(EPropertyExtrusionAxis::key);
-        if (mutable_axis == nullptr)
-            return;
-        mutable_axis->unretract_partial(partial_filament, true);
+        unretract.get_or_add(EPropertyExtrusionAxis::key).unretract_partial(partial_filament, true);
         wipe = unretract.emplace_ordered_leaf(
             OrderedLeafPosition::After, ExistingPropertyPlacement::MoveWithExistingContent);
         if (!wipe.valid())
@@ -524,7 +559,7 @@ void edit_scope(const ScopeEntity &scope, const PrintingLayerGroup &layer,
 
     if (!wipe.set_segments(path))
         throw std::runtime_error("Unable to define the tool-change unretraction wipe path.");
-    set_wipe_attributes(
+    set_motion_attributes(
         wipe, RAW_EXTRUSION_ROLE_TRAVEL | RAW_EXTRUSION_ROLE_WIPE |
         RAW_EXTRUSION_ROLE_UNRETRACT);
     wipe.get_or_add(EPropertySpeed::key)
@@ -558,7 +593,8 @@ const char *ToolChangeUnretract::name_impl() const noexcept
 
 const char *ToolChangeUnretract::description_impl() const noexcept
 {
-    return "Wipes the tool-change unretraction over the start of the wipe tower path.";
+    return "Places the tower approach before tool-change unretraction. "
+           "On return visits, the plugin can restore filament while wiping along the tower start.";
 }
 
 const char *ToolChangeUnretract::exclusive_group_impl() const noexcept
@@ -613,11 +649,9 @@ std::unique_ptr<UnretractSession> ToolChangeUnretract::prepare(PluginCall call, 
             previous = tool;
         }
     }
-    // Firmware retraction does not support partial restoration, and SEMM has no
-    // tool-change unretraction at this boundary.
+    // A SEMM swap has no independent tool-change unretraction at this boundary.
     session->enabled = !first.plan.uses_single_extruder_multi_material(
-        session->print_config.bool_or_default("single_extruder_multi_material", false)) &&
-        !session->print_config.bool_or_default("use_firmware_retraction", false);
+        session->print_config.bool_or_default("single_extruder_multi_material", false));
     return session;
 }
 

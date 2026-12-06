@@ -43,12 +43,31 @@ scope, travel, retraction, lift and layer-entry consumers.
 
 Phase views are borrowed. A caller may edit a returned phase subtree, but must
 not restructure the scope root while retaining any of its child views.
+For travel policy, copy each endpoint's wipe_tower_catalog_id while its owner
+is available, then pass both ids to suppress_internal_tower_travel_effects.
 */
 
 #include "libslic3r/Api/plugin/cpp/ExtrusionViews.hpp"
 #include "libslic3r/Plugins/PrintingPlan/PrintingExtrusionScopeProperty.h"
 
-namespace slic3r_api { namespace LayerExtrusionEdit { namespace ExtrusionScope {
+namespace slic3r_api {
+
+class Config;
+class PrintingExtrusion;
+
+namespace LayerExtrusionEdit { namespace ExtrusionScope {
+
+// Print setting that suppresses ordinary retraction and lift within a wipe tower.
+inline constexpr char k_suppress_internal_tower_travel_key[] =
+    "wipe_tower_disable_internal_retract_wipe_lift";
+
+// Return the tower's catalog id, or NONE for a non-tower path or a tower without a catalog entry.
+uint32_t wipe_tower_catalog_id(const PrintingExtrusion &extrusion);
+
+// Return true if the tower ids match, are not SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE,
+// and the print setting is enabled. A missing setting counts as enabled.
+bool suppress_internal_tower_travel_effects(
+    const Config &config, uint32_t source_tower, uint32_t target_tower);
 
 // Local endpoints of a segmented leaf or a stationary deposit, before inherited Z offsets.
 struct LeafEndpoints

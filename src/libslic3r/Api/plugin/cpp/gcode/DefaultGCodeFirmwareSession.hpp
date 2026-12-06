@@ -147,6 +147,8 @@ protected:
         std::optional<double> extrusion;
         float radius_mm = 0.f;
         raw_extrusion_arc_orientation arc_orientation = RAW_EXTRUSION_ARC_ORIENTATION_UNKNOWN;
+        // When true, write every destination axis, even when the known position already matches.
+        bool full_position = false;
     };
 
     Gantry &gantry() { return m_gantry; }
@@ -287,6 +289,7 @@ protected:
     virtual std::string encode_pressure_advance(extruder_index_t tool_id,
                                                 double pressure_advance) const;
     virtual std::string encode_acceleration(uint32_t acceleration, bool travel) const;
+    // Encode changed axes, or the complete destination when required, without changing state.
     virtual std::string encode_move(const PreparedMove &move, bool include_speed) const;
     virtual std::string encode_custom_gcode(c_extrusion_custom_gcode_kind kind,
                                             const std::string &text) const;
@@ -390,19 +393,21 @@ private:
     std::string write_printable_markers(const EPropertyAttributes &attributes, bool fixed_e = false);
     std::string write_seam_marker(const ExtrusionEntity &loop) const;
     std::string transition_wipe_marker(bool wipe);
-    // Emit required state commands and a prepared move. Prepare the E origin before calculating E.
+    // Emit needed state commands and movement, keeping an enforced XYZ destination.
+    // Update the recorded position after encoding the destination.
     std::string write_lines(const PreparedMove &move);
-    // Emit planar segments with flow-derived E, a fixed filament delta, or semantic retraction.
+    // Approach the leaf, then emit segments with flow-derived E, a fixed delta, or semantic retraction.
     std::string write_leaf_geometry(const ExtrusionEntity &leaf, const RequestedState &state);
     // Convert a scaled point and Z offset to machine coordinates and return approach
-    // commands only when the quantized position differs; owned gantry state advances,
+    // commands when position changes or the approach is required; owned gantry state advances,
     // inherited speed is restored, and encoding failures propagate. The first approach
     // raises vertically to lift_min before moving XY, then descends at the destination.
     // An unknown start position uses a Z-only absolute-mm move. Floor and ceiling use
     // the requested path's gantry and tool corrections from print Z to machine Z.
     // Consume pending group-entry clearance for XY corrections after tool selection,
     // including explicit travel starts; matching XY leaves that travel responsible for lift.
-    std::string approach_leaf_point(c_point point, coord_t z_offset);
+    // With full_position, the final move is written with all axes even at the known position.
+    std::string approach_leaf_point(c_point point, coord_t z_offset, bool full_position = false);
     // Emit a stationary volume, forcing swallowed support steps or dwelling for sub-step deposits.
     std::string write_deposit(const ExtrusionEntity &leaf, const RequestedState &state);
     // Retract the active tool of a labelled block down to `depth` mm. Does nothing

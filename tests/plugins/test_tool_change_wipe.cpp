@@ -6,7 +6,8 @@ platter positions and tower Z offsets without replacing downstream plugins.
 An independent-nozzle print varies tower width, cone angle, line spacing and the
 purge matrix separately. It checks rounded purge volume and clearance from the
 printed contour after export, and checks that the cone on a low tower does not
-change the XY bounds of its maintenance paths.
+change the XY bounds of its maintenance paths. It also checks for stationary
+retraction and Z lift on ordinary travel inside the tower.
 Reader-derived statistics are checked against role/tool volumes and an
 explicit post-export CLI read, preserving source-layer areas and metadata.
 Overlapping model parts exercise typed surfaces and closed overhang fragments;
@@ -28,7 +29,8 @@ Representative direct calls (branches are not a timeline):
     Contour clearance print
         |-- linear_cases(), stl_fixture() [vary one setting on a small STL print]
         |-- process(), export_gcode() [produce tower paths and check the output type marker]
-        `-- inspect the plan's contour, purge and ramming paths
+        |-- inspect the plan's contour, purge and ramming paths
+        `-- find_last_scope(), find_scope() [pair the source's final scope with the target's first]
     Plate skirt purge test
         |-- run the skirt ordering plugin on the two original visits
         |-- collect() reads their incoming purge
@@ -47,6 +49,7 @@ Representative direct calls (branches are not a timeline):
 #include <boost/filesystem/operations.hpp>
 #include <boost/scope_exit.hpp>
 #include "gcode_test_helpers.hpp"
+#include "layer_extrusion_edit_transition_test_helpers.hpp"
 #include "plugin_e2e_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
 #include "test_data.hpp"
@@ -64,6 +67,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/PrintObject.hpp"
 #include "libslic3r/PrintRegion.hpp"
 #include "libslic3r/PluginProperty.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/TravelPhaseHelpers.hpp"
 #include "libslic3r/Plugins/WipeTower/WipeTowerLayout.hpp"
 #include "libslic3r/Steps/StepGenerateWipeTower.hpp"
 #include "libslic3r/Steps/StepPipeline.hpp"
@@ -91,6 +95,9 @@ void generate_band(Print &print, const c_wipe_tower_request &request, const c_wi
 std::vector<c_wipe_tower_request> collect(Print &print);
 // Sum the volume of the leaves of a tree whose stored attribute role equals raw_role.
 double raw_role_volume(const ExtrusionEntity &entity, uint16_t raw_role);
+// Search children in reverse print order without entering a marked scope.
+// Return a borrowed view of the last scope, or an empty view; do not edit the tree.
+slic3r_api::MutableExtrusionEntity find_last_scope(slic3r_api::MutableExtrusionEntity entity);
 // Extend the platter Y extent of a tower tree's leaves, and separately the maximum Y of its
 // purge and ramming leaves, in millimeters.
 void tower_leaf_y_extent(const ExtrusionEntity &entity, double &min_y, double &max_y, double &purge_max);
@@ -296,6 +303,18 @@ void tower_leaf_y_extent(const ExtrusionEntity &entity, double &min_y, double &m
     }
     for (size_t idx = 0; idx < entity.child_count(); ++idx)
         tower_leaf_y_extent(entity.child(idx), min_y, max_y, purge_max);
+}
+
+slic3r_api::MutableExtrusionEntity find_last_scope(slic3r_api::MutableExtrusionEntity entity)
+{
+    if (entity.get(Test::TransitionPipeline::scope_property_key()) != nullptr)
+        return entity;
+    for (uint32_t i = entity.child_count(); i > 0; --i) {
+        const slic3r_api::MutableExtrusionEntity scope = find_last_scope(entity.child_mutable(i - 1));
+        if (scope.valid())
+            return scope;
+    }
+    return {};
 }
 
 // Search the tree depth first and compare the stored attribute role without converting it to
@@ -2189,9 +2208,25 @@ TEST_CASE("Independent-nozzle purge fits inside the configured contour without t
           "[plugins][plugin-e2e][wipe-tower][tower-clearance-e2e]")
 {
     namespace E2E = Test::PluginE2E;
+    namespace Transition = Test::TransitionPipeline;
+    namespace TravelPhase = slic3r_api::LayerExtrusionEdit::TravelPhase;
+    using slic3r_api::LayerExtrusionEdit::ExtrusionScope::OrderedExtrusionScope;
     const tbb::global_control concurrency(tbb::global_control::max_allowed_parallelism, 1);
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
+    std::vector<Plugin *> enabled_here;
+    BOOST_SCOPE_EXIT((&host)(&enabled_here)) {
+        for (Plugin *plugin : enabled_here)
+            host.set_plugin_active(plugin, false);
+    } BOOST_SCOPE_EXIT_END
+    for (const char *id : {"layer_extrusion_edit.travel.default", "layer_extrusion_edit.wipe.default"}) {
+        Plugin *plugin = host.get_plugin(id);
+        REQUIRE(plugin != nullptr);
+        if (host.active_plugins().count(plugin) == 0) {
+            enabled_here.push_back(plugin);
+            REQUIRE(host.set_plugin_active(plugin, true));
+        }
+    }
     DynamicPrintConfig baseline = DynamicPrintConfig::full_print_config();
     baseline.set_num_extruders(2);
     baseline.set_deserialize_strict({{"nozzle_diameter", "0.2,0.2"}, {"single_extruder_multi_material", "0"},
@@ -2202,12 +2237,19 @@ TEST_CASE("Independent-nozzle purge fits inside the configured contour without t
         {"wiping_volumes_matrix", "0,140,140,0"}, {"filament_minimal_purge_on_wipe_tower", "15,15"},
         {"filament_multitool_ramming", "1,1"}, {"filament_multitool_ramming_volume", "1,1"},
         {"filament_multitool_ramming_flow", "2,2"}, {"layer_height", "0.1"}, {"first_layer_height", "0.14"},
+        {"retract_before_travel", "0,0"}, {"retract_lift", "0.4,0.4"}, {"wipe", "1,1"},
         {"step_wipetower_plugin", "wipe_tower.manager.default"}});
+    baseline.set_deserialize_strict(
+        Steps::plugin_exclusive_group_option_key(host, STEP_LAYER_EXTRUSION_EDIT, "layer_extrusion_edit.travel"),
+        "layer_extrusion_edit.travel.default");
+    constexpr const char *internal_travel_key = "wipe_tower_disable_internal_retract_wipe_lift";
+    REQUIRE(baseline.get_bool(internal_travel_key));
     const std::vector<E2E::Domain> domains{
         {{"wiping_volumes_matrix"}, {{"small-matrix", {{"wiping_volumes_matrix", "0,15,15,0"}}}}},
         {{"wipe_tower_width"}, {{"narrower-tower", {{"wipe_tower_width", "10"}}}}},
         {{"wipe_tower_cone_angle"}, {{"cone-on-low-tower", {{"wipe_tower_cone_angle", "60"}}}}},
-        {{"wipe_tower_extra_spacing"}, {{"closer-lines", {{"wipe_tower_extra_spacing", "100%"}}}}}};
+        {{"wipe_tower_extra_spacing"}, {{"closer-lines", {{"wipe_tower_extra_spacing", "100%"}}}}},
+        {{internal_travel_key}, {{"allow-internal-retract-and-lift", {{internal_travel_key, "0"}}}}}};
     const TriangleMesh mesh = E2E::stl_fixture(false);
     double baseline_volume = 0.;
     double baseline_depth = 0.;
@@ -2236,13 +2278,17 @@ TEST_CASE("Independent-nozzle purge fits inside the configured contour without t
         size_t purges = 0;
         size_t rammed = 0;
         size_t contours = 0;
+        size_t internal_travels = 0;
+        size_t internal_retracts_with_lift = 0;
+        const bool suppress_internal_travel = config.get_bool(internal_travel_key);
         std::vector<BoundingBox> maintenance_bounds;
         for (const Printing::PrintingGroup &group : print.printing_plan()->groups)
             for (const Printing::PrintingLayerGroup &layer : group.layers) {
                 const ExtrusionEntity *outline = nullptr;
                 std::vector<const ExtrusionEntity *> paths;
-                for (const Printing::PrintingToolGroup &tool : layer.tool_groups)
-                    for (const Printing::PrintingExtrusion &extrusion : tool.extrusions) {
+                for (const Printing::PrintingToolGroup &tool : layer.tool_groups) {
+                    for (size_t i = 0; i < tool.extrusions.size(); ++i) {
+                        const Printing::PrintingExtrusion &extrusion = tool.extrusions[i];
                         if (!extrusion.root || !extrusion.sregion_island_role.is_wipetower())
                             continue;
                         const ExtrusionEntity &root = *extrusion.root;
@@ -2261,7 +2307,66 @@ TEST_CASE("Independent-nozzle purge fits inside the configured contour without t
                             first_leaf_with_raw_role(root, RAW_EXTRUSION_ROLE_WIPE_TOWER, 0, z_offset);
                         if (contour_leaf != nullptr)
                             outline = contour_leaf;
+
+                        // Compare consecutive tower paths in the same layer and tool visit.
+                        if (i == 0 ||
+                            extrusion.printing_catalog_id == SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE)
+                            continue;
+                        const Printing::PrintingExtrusion &previous = tool.extrusions[i - 1];
+                        if (!previous.root || !previous.sregion_island_role.is_wipetower() ||
+                            previous.printing_catalog_id != extrusion.printing_catalog_id)
+                            continue;
+                        const slic3r_api::MutableExtrusionEntity source_root =
+                            find_last_scope(Transition::entity_view(*previous.root));
+                        const slic3r_api::MutableExtrusionEntity target_root =
+                            Transition::find_scope(Transition::entity_view(*extrusion.root));
+                        if (!source_root.valid() || !target_root.valid())
+                            continue;
+                        const OrderedExtrusionScope source(source_root, Transition::scope_property_key());
+                        const OrderedExtrusionScope target(target_root, Transition::scope_property_key());
+                        if (!source.has_outgoing_transition() || !target.has_incoming_transition() ||
+                            target.has_incoming_toolchange() || !target.travel().valid())
+                            continue;
+                        std::vector<TravelPhase::TravelLeaf> travel;
+                        REQUIRE(TravelPhase::collect_travel_leaves(target.travel(), 0, travel));
+                        if (travel.empty())
+                            continue;
+                        const TravelPhase::TravelLeaf &last = travel.back();
+                        const coord_t end_z = last.z_offset +
+                            last.entity.segment(last.entity.segment_count() - 1).z_offset_b;
+                        bool planar_motion = false;
+                        bool lifted = false;
+                        for (const TravelPhase::TravelLeaf &leaf : travel)
+                            for (const c_extrusion_segment &segment : leaf.entity.segments()) {
+                                planar_motion |= segment.point_a.x != segment.point_b.x ||
+                                    segment.point_a.y != segment.point_b.y;
+                                lifted |= leaf.z_offset +
+                                    std::max(segment.z_offset_a, segment.z_offset_b) > end_z;
+                            }
+                        if (!planar_motion)
+                            continue;
+                        ++internal_travels;
+                        bool stationary_retract = false;
+                        std::vector<slic3r_api::ExtrusionEntity> pending{source.after()};
+                        while (!pending.empty()) {
+                            const slic3r_api::ExtrusionEntity phase = pending.back();
+                            pending.pop_back();
+                            if (const slic3r_api::EPropertyExtrusionAxis *axis =
+                                    phase.get(slic3r_api::EPropertyExtrusionAxis::key))
+                                stationary_retract |= axis->operation == C_EXTRUSION_AXIS_OPERATION_RETRACT_TO &&
+                                    axis->value > 0. && axis->toolchange == 0 && phase.segment_count() == 0 &&
+                                    phase.child_count() == 0;
+                            for (uint32_t j = 0; j < phase.child_count(); ++j)
+                                pending.push_back(phase.child(j));
+                        }
+                        if (suppress_internal_travel) {
+                            CHECK_FALSE(stationary_retract);
+                            CHECK_FALSE(lifted);
+                        } else if (stationary_retract && lifted) {
+                            ++internal_retracts_with_lift;
+                        }
                     }
+                }
                 if (paths.empty())
                     continue;
                 REQUIRE(outline != nullptr);
@@ -2309,12 +2414,16 @@ TEST_CASE("Independent-nozzle purge fits inside the configured contour without t
         CHECK(rammed > 0);
         CHECK(contours > 0);
         CHECK(depth > 0.);
+        REQUIRE(internal_travels > 0);
+        if (!suppress_internal_travel)
+            CHECK(internal_retracts_with_lift > 0);
         if (baseline_volume == 0.) {
             baseline_volume = volume;
             baseline_depth = depth;
             baseline_maintenance_bounds = std::move(maintenance_bounds);
             CHECK(depth < 12.);
-        } else if (test.name == "small-matrix" || test.name == "cone-on-low-tower") {
+        } else if (test.name == "small-matrix" || test.name == "cone-on-low-tower" ||
+                   test.name == "allow-internal-retract-and-lift") {
             CHECK(volume == Approx(baseline_volume));
             CHECK(depth == Approx(baseline_depth));
         }

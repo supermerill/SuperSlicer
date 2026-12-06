@@ -5,7 +5,8 @@
    repeated tool visits, and the speed ceiling is resolved from the print defaults or from a
    sliced object region. Generated fixture paths are copied into canonical nodes
    when they enter the plan, matching the production stage boundary. One export
-   test checks the Marlin 2 sequence around a tool change. */
+   test checks that Marlin 2 reaches the tower again after a filament script
+   lifts or parks, before restoring E or emitting G11. */
 #include <catch2/catch.hpp>
 
 #include <algorithm>
@@ -54,6 +55,7 @@ using namespace Slic3r::Printing;
 using namespace Slic3r::Test::TransitionPipeline;
 using slic3r_api::EPropertyAttributes;
 using slic3r_api::EPropertyExtrusionAxis;
+using slic3r_api::EPropertyModifier;
 using slic3r_api::EPropertySpeed;
 using slic3r_api::MutableExtrusionEntity;
 using slic3r_api::LayerExtrusionEdit::ExtrusionScope::OrderedExtrusionScope;
@@ -210,7 +212,7 @@ MutableExtrusionEntity visit_scope(Print &print, const uint32_t visit_index)
     return find_scope(entity_view(*visit.extrusions.front().root));
 }
 
-/* Return the direct ordered events of one phase; a leaf phase is its own single event. */
+/* Return the ordered leaves of one phase, including events wrapped as a sequence. */
 std::vector<MutableExtrusionEntity> phase_events(MutableExtrusionEntity phase)
 {
     std::vector<MutableExtrusionEntity> events;
@@ -221,8 +223,10 @@ std::vector<MutableExtrusionEntity> phase_events(MutableExtrusionEntity phase)
             events.push_back(phase);
         return events;
     }
-    for (uint32_t idx = 0; idx < phase.child_count(); ++idx)
-        events.push_back(phase.child_mutable(idx));
+    for (uint32_t idx = 0; idx < phase.child_count(); ++idx) {
+        const std::vector<MutableExtrusionEntity> children = phase_events(phase.child_mutable(idx));
+        events.insert(events.end(), children.begin(), children.end());
+    }
     return events;
 }
 
@@ -411,32 +415,46 @@ TEST_CASE("Tool-change unretraction wipes the tower start after a return change"
     {
         const OrderedExtrusionScope scope(visit_scope(print, 1), scope_property_key());
         const std::vector<MutableExtrusionEntity> events = phase_events(scope.before());
-        REQUIRE(events.size() == 1);
-        const EPropertyExtrusionAxis *axis = events.front().get(EPropertyExtrusionAxis::key);
+        REQUIRE(events.size() == 2);
+        CHECK(find_role(events[0], RAW_EXTRUSION_ROLE_TRAVEL).valid());
+        const EPropertyExtrusionAxis *axis = events[1].get(EPropertyExtrusionAxis::key);
         REQUIRE(axis != nullptr);
         CHECK(axis->operation == C_EXTRUSION_AXIS_OPERATION_UNRETRACT);
         CHECK(axis->value == Approx(0.0));
         CHECK(axis->toolchange == 1);
-        CHECK(events.front().segment_count() == 0);
+        CHECK(events[1].point_count() == 0);
         CHECK_FALSE(find_role(scope.before(), RAW_EXTRUSION_ROLE_WIPE).valid());
     }
 
-    // Second visit of tool 1 is a return: the partial in place, then the wipe round trip.
+    // On the return, the approach precedes the partial in place and the wipe.
     const OrderedExtrusionScope scope(visit_scope(print, 3), scope_property_key());
     const std::vector<MutableExtrusionEntity> events = phase_events(scope.before());
-    REQUIRE(events.size() == 2);
-    const EPropertyExtrusionAxis *partial = events[0].get(EPropertyExtrusionAxis::key);
+    REQUIRE(events.size() == 3);
+    const MutableExtrusionEntity &approach = events[0];
+    const EPropertyAttributes *travel_attributes = approach.get(EPropertyAttributes::key);
+    REQUIRE(travel_attributes != nullptr);
+    CHECK(travel_attributes->extrusion_role() == RAW_EXTRUSION_ROLE_TRAVEL);
+    CHECK(approach.get(EPropertyExtrusionAxis::key) == nullptr);
+    const EPropertyModifier *modifier = approach.get(EPropertyModifier::key);
+    REQUIRE(modifier != nullptr);
+    CHECK(modifier->enforce_travel != 0);
+    REQUIRE(approach.segment_count() == 1);
+    const c_extrusion_segment travel = approach.segment(0);
+    CHECK(travel.point_a.x == travel.point_b.x);
+    CHECK(travel.point_a.y == travel.point_b.y);
+    CHECK(travel.z_offset_a == travel.z_offset_b);
+    const EPropertyExtrusionAxis *partial = events[1].get(EPropertyExtrusionAxis::key);
     REQUIRE(partial != nullptr);
     CHECK(partial->operation == C_EXTRUSION_AXIS_OPERATION_UNRETRACT);
     CHECK(partial->value == Approx(8.0));
     CHECK(partial->restart_extra == Approx(0.0));
     CHECK(partial->toolchange == 1);
-    CHECK(events[0].segment_count() == 0);
-    const EPropertyAttributes *wipe_attributes = events[1].get(EPropertyAttributes::key);
+    CHECK(events[1].point_count() == 0);
+    const EPropertyAttributes *wipe_attributes = events[2].get(EPropertyAttributes::key);
     REQUIRE(wipe_attributes != nullptr);
     CHECK(RAW_EXTRUSION_ROLE_IS_WIPE(wipe_attributes->extrusion_role()));
     CHECK(RAW_EXTRUSION_ROLE_IS_UNRETRACT(wipe_attributes->extrusion_role()));
-    const EPropertyExtrusionAxis *wipe_axis = events[1].get(EPropertyExtrusionAxis::key);
+    const EPropertyExtrusionAxis *wipe_axis = events[2].get(EPropertyExtrusionAxis::key);
     REQUIRE(wipe_axis != nullptr);
     CHECK(wipe_axis->operation == C_EXTRUSION_AXIS_OPERATION_UNRETRACT);
     CHECK(wipe_axis->value == Approx(0.0));
@@ -446,21 +464,70 @@ TEST_CASE("Tool-change unretraction wipes the tower start after a return change"
                     .valid());
 
     const ExpectedWipe expected = expected_wipe(0.2, 10.0, 0.2, 1.75, 0.1, 5.0);
-    const double length = unscaled(events[1].local_length());
+    const double length = unscaled(events[2].local_length());
     // The path is out and back over the short leaf until exactly the requested length is covered.
     CHECK(length == Approx(expected.length).margin(1e-6));
-    const std::vector<c_extrusion_segment> segments = events[1].segments();
+    const std::vector<c_extrusion_segment> segments = events[2].segments();
     REQUIRE_FALSE(segments.empty());
+    CHECK(travel.point_b.x == segments.front().point_a.x);
+    CHECK(travel.point_b.y == segments.front().point_a.y);
+    CHECK(travel.z_offset_b == segments.front().z_offset_a);
     CHECK(segments.front().point_a.x == segments.back().point_b.x);
     CHECK(segments.front().point_a.y == segments.back().point_b.y);
-    const EPropertySpeed *speed = events[1].get(EPropertySpeed::key);
+    const EPropertySpeed *speed = events[2].get(EPropertySpeed::key);
     REQUIRE(speed != nullptr);
     // infill_speed and support_material_speed are zero, so the cap is wipe_tower_speed.
     CHECK(speed->speed_mm_per_s == Approx(80.f));
 }
 
-// A leaf longer than half the requested length is followed out for half the length and back on
-// the same path, for an open line and for a closed perimeter loop.
+// Keep the tower departure stationary but allow the incoming return visit to wipe.
+TEST_CASE("An internal tower tool change keeps its retraction and approach",
+          "[plugins][wipe-tower][retraction][enforced-approach]")
+{
+    const tbb::global_control concurrency(tbb::global_control::max_allowed_parallelism, 1);
+    Print print;
+    Model model;
+    prepare_print(print, model, {
+        {"wipe_tower_disable_internal_retract_wipe_lift", "1"},
+        {"wipe", "1,1"}, {"wipe_speed", "80"}, {"wipe_only_crossing", "0,0"},
+        {"retract_before_wipe", "0%,0%"}});
+    build_plan(print, {0, 1, 0, 1}, {0, 1}, 5.0, "Wipe tower");
+    PrintingLayerGroup &layer = print.mutable_printing_plan().groups.front().layers.front();
+    layer.tool_groups[2].extrusions.pop_back();
+    const uint32_t tower_id = layer.tool_groups[2].extrusions.front().printing_catalog_id;
+    REQUIRE(tower_id != SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE);
+    REQUIRE(layer.tool_groups[3].extrusions.front().printing_catalog_id == tower_id);
+
+    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN,
+        "layer_extrusion_edit.wipe.default", UNRETRACT_PLUGIN});
+
+    const OrderedExtrusionScope departure(visit_scope(print, 2), scope_property_key());
+    const OrderedExtrusionScope arrival(visit_scope(print, 3), scope_property_key());
+    REQUIRE(departure.has_outgoing_toolchange());
+    REQUIRE(arrival.has_incoming_toolchange());
+    CHECK(find_axis_target(departure.after(), C_EXTRUSION_AXIS_OPERATION_RETRACT_TO, 10.0, true).valid());
+    for (const MutableExtrusionEntity &event : phase_events(departure.after()))
+        CHECK(event.segment_count() == 0);
+    const std::vector<MutableExtrusionEntity> events = phase_events(arrival.before());
+    REQUIRE(events.size() == 3);
+    const EPropertyModifier *modifier = events[0].get(EPropertyModifier::key);
+    REQUIRE(modifier != nullptr);
+    CHECK(modifier->enforce_travel != 0);
+    REQUIRE(events[0].segment_count() == 1);
+    std::vector<c_extrusion_segment> content;
+    REQUIRE(first_leaf_segments(arrival.content(), content));
+    const c_extrusion_segment approach = events[0].segment(0);
+    CHECK(approach.point_a.x == content.front().point_a.x);
+    CHECK(approach.point_b.x == content.front().point_a.x);
+    CHECK(approach.point_a.y == content.front().point_a.y);
+    CHECK(approach.point_b.y == content.front().point_a.y);
+    REQUIRE(find_axis_target(events[1], C_EXTRUSION_AXIS_OPERATION_UNRETRACT, 8.0, true).valid());
+    CHECK(find_role(events[2], RAW_EXTRUSION_ROLE_WIPE).valid());
+    CHECK(events[2].segment_count() > 0);
+}
+
+// Follow a long enough leaf out for half the requested length, then back on the same path.
+// Check both an open line and a closed perimeter loop.
 TEST_CASE("Tool-change unretraction wipe turns at half its length",
           "[plugins][wipe-tower][retraction]")
 {
@@ -509,18 +576,22 @@ TEST_CASE("Tool-change unretraction wipe turns at half its length",
     }
 }
 
-// Every guard leaves the original semantic unretraction untouched.
+// No guard turns a stationary unretraction into a wipe, but a real tower
+// tool-change unretraction still needs the approach.
 TEST_CASE("Tool-change unretraction wipe keeps its no-op cases",
           "[plugins][wipe-tower][retraction]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     const tbb::global_control concurrency(tbb::global_control::max_allowed_parallelism, 1);
     const auto require_untouched = [](Print &print, const uint32_t visit_index,
-                                      const bool toolchange) {
+                                      const bool toolchange, const bool approach) {
         const OrderedExtrusionScope scope(visit_scope(print, visit_index), scope_property_key());
         CHECK_FALSE(find_role(scope.before(), RAW_EXTRUSION_ROLE_WIPE).valid());
-        CHECK(find_axis_target(scope.before(), C_EXTRUSION_AXIS_OPERATION_UNRETRACT, 0.0, toolchange)
-                  .valid());
+        CHECK(find_role(scope.before(), RAW_EXTRUSION_ROLE_TRAVEL).valid() == approach);
+        const MutableExtrusionEntity unretract = find_axis_target(
+            scope.before(), C_EXTRUSION_AXIS_OPERATION_UNRETRACT, 0.0, toolchange);
+        REQUIRE(unretract.valid());
+        CHECK(unretract.point_count() == 0);
     };
 
     // A zero percentage.
@@ -530,7 +601,7 @@ TEST_CASE("Tool-change unretraction wipe keeps its no-op cases",
         prepare_print(print, model, {{"retract_restart_wipe_toolchange", "0,0"}});
         build_plan(print, {0, 1, 0, 1}, {1}, 5.0, "Wipe tower");
         run_pipeline(print);
-        require_untouched(print, 3, true);
+        require_untouched(print, 3, true, true);
     }
 
     // The first content of the incoming visit is not the tower.
@@ -540,7 +611,7 @@ TEST_CASE("Tool-change unretraction wipe keeps its no-op cases",
         prepare_print(print, model, {});
         build_plan(print, {0, 1, 0, 1}, {}, 5.0, "Wipe tower");
         run_pipeline(print);
-        require_untouched(print, 3, true);
+        require_untouched(print, 3, true, false);
     }
 
     // Single-extruder multi-material.
@@ -550,17 +621,17 @@ TEST_CASE("Tool-change unretraction wipe keeps its no-op cases",
         prepare_print(print, model, {{"single_extruder_multi_material", "1"}});
         build_plan(print, {0, 1, 0, 1}, {1}, 5.0, "Wipe tower");
         run_pipeline(print);
-        require_untouched(print, 3, true);
+        require_untouched(print, 3, true, false);
     }
 
-    // Firmware retraction keeps the in-place unretraction for G11.
+    // Firmware retraction keeps the in-place unretraction for G11 after the approach.
     {
         Print print;
         Model model;
         prepare_print(print, model, {{"use_firmware_retraction", "1"}});
         build_plan(print, {0, 1, 0, 1}, {1}, 5.0, "Wipe tower");
         run_pipeline(print);
-        require_untouched(print, 3, true);
+        require_untouched(print, 3, true, true);
     }
 
     // A non-toolchange unretraction at a tool-change boundary.
@@ -578,11 +649,12 @@ TEST_CASE("Tool-change unretraction wipe keeps its no-op cases",
         REQUIRE(axis != nullptr);
         axis->toolchange = 0;
         run_single_plugin(print, UNRETRACT_PLUGIN);
-        require_untouched(print, 3, false);
+        require_untouched(print, 3, false, false);
     }
 }
 
-// A full percentage leaves no in-place event: the original event itself becomes the wipe leaf.
+// A full percentage leaves no in-place event: the original event itself becomes the wipe leaf,
+// still preceded by the enforced approach.
 TEST_CASE("Tool-change unretraction wipe at one hundred percent is only the wipe",
           "[plugins][wipe-tower][retraction]")
 {
@@ -596,18 +668,23 @@ TEST_CASE("Tool-change unretraction wipe at one hundred percent is only the wipe
 
     const OrderedExtrusionScope scope(visit_scope(print, 3), scope_property_key());
     const std::vector<MutableExtrusionEntity> events = phase_events(scope.before());
-    REQUIRE(events.size() == 1);
-    const EPropertyAttributes *attributes = events.front().get(EPropertyAttributes::key);
+    REQUIRE(events.size() == 2);
+    const EPropertyModifier *modifier = events[0].get(EPropertyModifier::key);
+    REQUIRE(modifier != nullptr);
+    CHECK(modifier->enforce_travel != 0);
+    const EPropertyAttributes *attributes = events[1].get(EPropertyAttributes::key);
     REQUIRE(attributes != nullptr);
     CHECK(RAW_EXTRUSION_ROLE_IS_WIPE(attributes->extrusion_role()));
     CHECK(RAW_EXTRUSION_ROLE_IS_UNRETRACT(attributes->extrusion_role()));
-    const EPropertyExtrusionAxis *axis = events.front().get(EPropertyExtrusionAxis::key);
+    const EPropertyExtrusionAxis *axis = events[1].get(EPropertyExtrusionAxis::key);
     REQUIRE(axis != nullptr);
     CHECK(axis->restart_extra == Approx(0.2));
     CHECK(axis->toolchange == 1);
-    CHECK(events.front().segment_count() > 0);
+    CHECK(events[1].segment_count() > 0);
+    CHECK(events[0].segment(0).point_b.x == events[1].segment(0).point_a.x);
+    CHECK(events[0].segment(0).point_b.y == events[1].segment(0).point_a.y);
     const ExpectedWipe expected = expected_wipe(1.0, 10.0, 0.2, 1.75, 0.1, 5.0);
-    CHECK(unscaled(events.front().local_length()) >= expected.length - 1e-6);
+    CHECK(unscaled(events[1].local_length()) >= expected.length - 1e-6);
 }
 
 // A first leaf shorter than half the requested length is traversed by several round trips, and
@@ -625,12 +702,13 @@ TEST_CASE("Tool-change unretraction wipe repeats a short tower leaf",
 
     const OrderedExtrusionScope scope(visit_scope(print, 3), scope_property_key());
     const std::vector<MutableExtrusionEntity> events = phase_events(scope.before());
-    REQUIRE(events.size() == 1);
+    // The enforced approach precedes the wipe.
+    REQUIRE(events.size() == 2);
     const ExpectedWipe expected = expected_wipe(1.0, 10.0, 0.2, 1.75, 0.1, 0.5);
     // 245 whole out-and-back trips plus a partial one still total the requested length.
     CHECK(expected.length / (2. * 0.5) > 100.);
-    CHECK(unscaled(events.front().local_length()) == Approx(expected.length).margin(1e-6));
-    const std::vector<c_extrusion_segment> segments = events.front().segments();
+    CHECK(unscaled(events[1].local_length()) == Approx(expected.length).margin(1e-6));
+    const std::vector<c_extrusion_segment> segments = events[1].segments();
     REQUIRE(segments.size() > 100);
     CHECK(segments.front().point_a.x == segments.back().point_b.x);
     CHECK(segments.front().point_a.y == segments.back().point_b.y);
@@ -721,10 +799,9 @@ TEST_CASE("Tool-change unretraction wipe resolves an instance tower ceiling",
     CHECK(double(speed->speed_mm_per_s) == Approx(10.0));
 }
 
-// Export two cubes, each printed by its own tool: between the T of a return change and the tower
-// content, the filament is restored in place and then wiped back and forth to the first tower
-// point. Firmware retraction keeps its in-place G11 instead.
-TEST_CASE("Tool-change unretraction exports the partial then the tower wipe",
+// The filament script lifts or parks after main travel. The approach must return to the
+// tower point before explicit E or G11, without promising a new clearance path from the park.
+TEST_CASE("Tool-change unretraction follows the descent to the tower",
           "[plugins][wipe-tower][retraction][export]")
 {
     const tbb::global_control concurrency(tbb::global_control::max_allowed_parallelism, 1);
@@ -742,7 +819,8 @@ TEST_CASE("Tool-change unretraction exports the partial then the tower wipe",
     REQUIRE(host.set_plugin_active(travel, true));
     const bool relative_e = GENERATE(false, true);
     const bool firmware = GENERATE(false, true);
-    CAPTURE(relative_e, firmware);
+    const bool park_xy = GENERATE(false, true);
+    CAPTURE(relative_e, firmware, park_xy);
 
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_num_extruders(2);
@@ -766,8 +844,9 @@ TEST_CASE("Tool-change unretraction exports the partial then the tower wipe",
         {"use_firmware_retraction", firmware ? "1" : "0"},
         {"use_relative_e_distances", relative_e ? "1" : "0"},
         {"single_extruder_multi_material", "0"}});
-    config.option<ConfigOptionStrings>("start_filament_gcode")
-        ->set(std::vector<std::string>{";START_FILAMENT", ";START_FILAMENT"});
+    config.option<ConfigOptionStrings>("start_filament_gcode")->set(std::vector<std::string>(2,
+        std::string("{if previous_extruder >= 0}G1 ") + (park_xy ? "X5 Y5 " : "") +
+        "Z{position[2] + 1.5} F1800 ;START_FILAMENT\n{endif}"));
 
     Print print;
     Model model;
@@ -781,7 +860,7 @@ TEST_CASE("Tool-change unretraction exports the partial then the tower wipe",
         boost::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
     const std::string path = (checkout / "build" / "temp" /
         (std::string("toolchange_unretract_") + (firmware ? "firmware" : "explicit") +
-         (relative_e ? "_relative" : "_absolute") + ".gcode")).string();
+         (relative_e ? "_relative" : "_absolute") + (park_xy ? "_park" : "") + ".gcode")).string();
     GCodeProcessorResult result;
     REQUIRE_NOTHROW(Orchestrator::instance().export_gcode(print, path, &result));
 
@@ -793,9 +872,104 @@ TEST_CASE("Tool-change unretraction exports the partial then the tower wipe",
                 return idx;
         return lines.size();
     };
+    const auto line_axis = [&lines](const size_t idx, const char axis) {
+        const size_t pos = lines[idx].find(axis);
+        if (pos == std::string::npos)
+            return std::optional<double>();
+        try {
+            return std::optional<double>(std::stod(lines[idx].substr(pos + 1)));
+        } catch (...) {
+            return std::optional<double>();
+        }
+    };
+    const auto is_tool_selection = [](const std::string &line) {
+        return (line.rfind("T0", 0) == 0 || line.rfind("T1", 0) == 0) &&
+            (line.size() == 2 || line[2] == ' ' || line[2] == ';');
+    };
+    // At the identified tool change, main travel reaches the tower point before the
+    // script. Exactly one rapid move restores that position before unretraction.
+    const auto check_approach = [&](const size_t script, const size_t unretract) {
+        REQUIRE(script < unretract);
+        const std::optional<double> script_z = line_axis(script, 'Z');
+        REQUIRE(script_z.has_value());
+        size_t travel = not_found;
+        size_t change = not_found;
+        for (size_t idx = script; idx > 0; --idx) {
+            const std::string &line = lines[idx - 1];
+            if (travel == not_found && line.rfind("G0 ", 0) == 0)
+                travel = idx - 1;
+            if (is_tool_selection(line)) {
+                change = idx - 1;
+                break;
+            }
+        }
+        REQUIRE(change < travel);
+        REQUIRE(travel < script);
+        const std::optional<double> travel_x = line_axis(travel, 'X');
+        const std::optional<double> travel_y = line_axis(travel, 'Y');
+        REQUIRE(travel_x.has_value());
+        REQUIRE(travel_y.has_value());
+        CHECK(*travel_x == Approx(40.0));
+        CHECK(*travel_y == Approx(60.0));
+        CHECK_FALSE(line_e(lines[travel]).has_value());
+
+        size_t approach = not_found;
+        for (size_t idx = script + 1; idx < unretract; ++idx)
+            if (lines[idx].rfind("G0 ", 0) == 0 || lines[idx].rfind("G1 ", 0) == 0) {
+                CHECK(approach == not_found);
+                approach = idx;
+            }
+        REQUIRE(approach != not_found);
+        CHECK(lines[approach].rfind("G0 ", 0) == 0);
+        const std::optional<double> x = line_axis(approach, 'X');
+        const std::optional<double> y = line_axis(approach, 'Y');
+        REQUIRE(x.has_value());
+        REQUIRE(y.has_value());
+        CHECK(*x == Approx(*travel_x));
+        CHECK(*y == Approx(*travel_y));
+        CHECK_FALSE(line_axis(approach, 'E').has_value());
+        const std::optional<double> z = line_axis(approach, 'Z');
+        REQUIRE(z.has_value());
+        CHECK(*z == Approx(*script_z - 1.5).margin(0.001));
+        for (size_t idx = travel + 1; idx < unretract; ++idx)
+            CHECK(!(line_e(lines[idx]).has_value() &&
+                    lines[idx].find('X') == std::string::npos &&
+                    lines[idx].find('Y') == std::string::npos));
+        return travel;
+    };
     if (firmware) {
-        // The semantic unretraction stays in place and the firmware writes G11.
-        CHECK(find_line(0, "G11") != not_found);
+        // Identify the incoming tower change from its tool selection and main travel alone.
+        size_t change = not_found;
+        size_t travel = not_found;
+        char previous_tool = '\0';
+        for (size_t idx = 0; idx < lines.size(); ++idx) {
+            if (is_tool_selection(lines[idx])) {
+                const char tool = lines[idx][1];
+                change = previous_tool != '\0' && previous_tool != tool ? idx : not_found;
+                previous_tool = tool;
+            } else if (line_e(lines[idx])) {
+                change = not_found;
+            } else if (change != not_found && lines[idx].rfind("G0 ", 0) == 0 &&
+                       line_axis(idx, 'X') == 40.0 && line_axis(idx, 'Y') == 60.0) {
+                travel = idx;
+                break;
+            }
+        }
+        REQUIRE(travel != not_found);
+        size_t end = travel + 1;
+        while (end < lines.size() && !is_tool_selection(lines[end]))
+            ++end;
+        const size_t script = find_line(travel + 1, ";START_FILAMENT");
+        REQUIRE(script < end);
+        size_t unretract = change + 1;
+        // Search from the selection so a premature G11 fails the ordering check.
+        while (unretract < end && !line_e(lines[unretract]) &&
+               lines[unretract].rfind("G11", 0) != 0)
+            ++unretract;
+        REQUIRE(unretract < end);
+        REQUIRE(lines[unretract].rfind("G11", 0) == 0);
+        REQUIRE(script < unretract);
+        CHECK(check_approach(script, unretract) == travel);
         CHECK(find_line(0, ";WIPE_START") == not_found);
         return;
     }
@@ -807,57 +981,23 @@ TEST_CASE("Tool-change unretraction exports the partial then the tower wipe",
     // The wipe keeps the capped speed instead of a DefaultSpeed value.
     CHECK(lines[wipe_start + 1].find("F4800") != std::string::npos);
 
-    // The in-place part is the only E-only move before the wipe, and the start script is before it.
     size_t partial = not_found;
+    size_t script_line = not_found;
     for (size_t idx = wipe_start; idx > 0; --idx) {
-        const std::optional<double> e = line_e(lines[idx - 1]);
-        if (e && lines[idx - 1].find('X') == std::string::npos &&
-            lines[idx - 1].find('Y') == std::string::npos) {
-            partial = idx - 1;
+        if (lines[idx - 1].find(";START_FILAMENT") != std::string::npos) {
+            script_line = idx - 1;
             break;
+        }
+        if (line_e(lines[idx - 1]) && lines[idx - 1].find('X') == std::string::npos &&
+            lines[idx - 1].find('Y') == std::string::npos) {
+            CHECK(partial == not_found);
+            partial = idx - 1;
         }
     }
+    REQUIRE(script_line != not_found);
     REQUIRE(partial != not_found);
     CHECK(lines[partial].find("F1800") != std::string::npos);
-
-    // The travel provider moves to the first tower point before the start script and the
-    // in-place part, and no other unretraction runs between the tool change and the content.
-    const auto line_axis = [&lines](const size_t idx, const char axis) {
-        const size_t pos = lines[idx].find(axis);
-        if (pos == std::string::npos)
-            return std::optional<double>();
-        try {
-            return std::optional<double>(std::stod(lines[idx].substr(pos + 1)));
-        } catch (...) {
-            return std::optional<double>();
-        }
-    };
-    size_t travel_line = not_found;
-    for (size_t idx = partial; idx > 0; --idx)
-        if (lines[idx - 1].rfind("G0 ", 0) == 0) {
-            travel_line = idx - 1;
-            break;
-        }
-    REQUIRE(travel_line != not_found);
-    REQUIRE(line_axis(travel_line, 'X').has_value());
-    REQUIRE(line_axis(travel_line, 'Y').has_value());
-    CHECK(*line_axis(travel_line, 'X') == Approx(40.0));
-    CHECK(*line_axis(travel_line, 'Y') == Approx(60.0));
-    size_t change_line = not_found;
-    for (size_t idx = travel_line; idx > 0; --idx)
-        if (lines[idx - 1].rfind("T0", 0) == 0 || lines[idx - 1].rfind("T1", 0) == 0) {
-            change_line = idx - 1;
-            break;
-        }
-    REQUIRE(change_line != not_found);
-    const size_t script_line = find_line(travel_line, ";START_FILAMENT");
-    CHECK(change_line < travel_line);
-    CHECK(travel_line < script_line);
-    CHECK(script_line < partial);
-    for (size_t idx = travel_line + 1; idx < partial; ++idx)
-        CHECK(!(line_e(lines[idx]).has_value() &&
-                lines[idx].find('X') == std::string::npos &&
-                lines[idx].find('Y') == std::string::npos));
+    check_approach(script_line, partial);
 
     // E restored in place and during the wipe; relative mode already reports the deltas.
     double last_e = 0.;
