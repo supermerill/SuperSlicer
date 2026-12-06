@@ -15,6 +15,9 @@ They check returning geometry, exact joins and stationary or residual retraction
 targets for open paths and loops, including an empty intermediate layer group.
 Percent cases check stationary and moving retraction targets and nozzle-relative
 inside depths through the same ordered step.
+Tower cases keep the full retract request stationary between paths of the same
+tower, before a path without a plan catalog entry, or before the next layer.
+They allow a moving retraction toward a different plan catalog entry in the same layer.
 
 The crossing cases slice cubes, obtain region and instance identities from the
 ordered result, then replace the printing plan with controlled printable paths.
@@ -531,7 +534,7 @@ TEST_CASE("Off-object wipes use inherited Z and printed per-object groups", "[pl
         (gap != Gap::Void && gap != Gap::LaterInstance));
 }
 
-// Exercise both wipe passes on controlled plans with sliced identities and masks, checking normal departures for certain crossings and returning departures otherwise.
+// Check both wipe passes and verify that the full tower retract stays stationary across layers.
 TEST_CASE("Crossing wipes preserve generated travel starts and absolute retraction targets",
           "[plugins][layer-extrusion-edit][wipe][crossing]")
 {
@@ -540,14 +543,15 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
         RoutedDetour, LimitedDetour, Instances, ZOffsets, WrongZ, ExtraLoop,
         Islands, SupportToObject, ObjectToSupport, BrimPair, SkirtPair,
         OutsideSupports, OutsideBrims, GlobalToSupport, RegionlessPair,
-        SplitTravel, SplitDetour, BrokenSplit, SupportVoid, OtherSupport };
+        SplitTravel, SplitDetour, BrokenSplit, SupportVoid, OtherSupport, TowerInterLayer };
     const Shape shape = GENERATE(Shape::Open, Shape::LongLoop, Shape::EqualLoop, Shape::ShortLoop,
         Shape::Fragmented, Shape::Residual, Shape::InterLayer, Shape::Deposit, Shape::OccupiedAfter,
         Shape::Detour, Shape::Blocked, Shape::Lift, Shape::Toolchange, Shape::Support,
         Shape::RoutedDetour, Shape::LimitedDetour, Shape::Instances, Shape::ZOffsets, Shape::WrongZ, Shape::ExtraLoop,
         Shape::Islands, Shape::SupportToObject, Shape::ObjectToSupport, Shape::BrimPair, Shape::SkirtPair,
         Shape::OutsideSupports, Shape::OutsideBrims, Shape::GlobalToSupport, Shape::RegionlessPair,
-        Shape::SplitTravel, Shape::SplitDetour, Shape::BrokenSplit, Shape::SupportVoid, Shape::OtherSupport);
+        Shape::SplitTravel, Shape::SplitDetour, Shape::BrokenSplit, Shape::SupportVoid, Shape::OtherSupport,
+        Shape::TowerInterLayer);
     // Split shapes cut the generated travel in two ordered leaves, as the deceleration provider does.
     const bool split = shape == Shape::SplitTravel || shape == Shape::SplitDetour || shape == Shape::BrokenSplit;
     const bool detour = shape == Shape::Detour || shape == Shape::SplitDetour;
@@ -843,7 +847,22 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
         entity_view(*source_tool.extrusions.back().root).get_or_add(slic3r_api::EPropertyZOffset::key).set(scale_i(0.03));
     source_tool.extrusions.back().region_island = source_region;
     source_tool.extrusions.back().printing_catalog_id = source_catalog;
-    if (shape == Shape::InterLayer) {
+    if (shape == Shape::TowerInterLayer) {
+        const coord_t margin = scale_i(1.);
+        const Polygon outline({start + Point(-margin, -scale_i(6.)),
+                               start + Point(margin, -scale_i(6.)),
+                               start + Point(margin, margin), start + Point(-margin, margin)});
+        const uint32_t tower = plan.add_synthetic_object_instance("Wipe tower", outline);
+        REQUIRE(tower != PRINTING_OBJECT_INSTANCE_ID_NONE);
+        plan.groups.front().printing_catalog_ids.push_back(tower);
+        PrintingExtrusion &extrusion = source_tool.extrusions.back();
+        extrusion.printing_catalog_id = tower;
+        extrusion.region_island = nullptr;
+        extrusion.sregion_island_role = ExtrusionRole::WipeTower;
+        entity_view(*extrusion.root).get_or_add(slic3r_api::EPropertyAttributes::key)
+            .extrusion_role(RAW_EXTRUSION_ROLE_WIPE_TOWER);
+    }
+    if (shape == Shape::InterLayer || shape == Shape::TowerInterLayer) {
         // An empty intermediate group must not hide the next printable scope.
         plan.groups.front().layers.emplace_back();
         plan.groups.front().layers.back().print_z = mask->scaled_print_z() + scale_i(0.1);
@@ -966,6 +985,12 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
     } else
         run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, WIPE_PLUGIN, CROSSING_WIPE_PLUGIN});
     const slic3r_api::MutableExtrusionEntity wipe = find_role(source_root, RAW_EXTRUSION_ROLE_WIPE);
+    if (shape == Shape::TowerInterLayer) {
+        CHECK_FALSE(wipe.valid());
+        CHECK(find_axis_target(source_scope.after(), C_EXTRUSION_AXIS_OPERATION_RETRACT_TO,
+                               2., false).valid());
+        return;
+    }
     if (shape == Shape::Deposit || shape == Shape::OccupiedAfter || detour ||
         shape == Shape::RoutedDetour || shape == Shape::Blocked || shape == Shape::WrongZ ||
         shape == Shape::BrokenSplit || shape == Shape::SupportVoid) {
@@ -1712,6 +1737,56 @@ TEST_CASE("Retraction wipe preserves the semantic tool-change request",
     CHECK(retracting->extrusion_axis->operation ==
           C_EXTRUSION_AXIS_OPERATION_RETRACT_TO);
     CHECK(retracting->extrusion_axis->toolchange == 1);
+}
+
+// Check the retract target before paths with the same, a different or no plan catalog entry.
+TEST_CASE("Retraction wipe keeps tower-internal retractions stationary",
+          "[plugins][layer-extrusion-edit][retraction][wipe][wipe-tower]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Print print;
+    Model model;
+    prepare_wipe_print(print, model, "2");
+    enum class Destination { SameTower, Unowned, OtherOwner };
+    const Destination owner = GENERATE(Destination::SameTower, Destination::Unowned, Destination::OtherOwner);
+    const bool leaving_tower = owner == Destination::OtherOwner;
+    const bool same_tower = owner == Destination::SameTower;
+    CAPTURE(static_cast<int>(owner));
+
+    PrintingPlan &plan = print.mutable_printing_plan();
+    const coord_t right = scale_i(same_tower ? 32. : 12.);
+    const Polygon outline({Point(-scale_i(1.), -scale_i(1.)), Point(right, -scale_i(1.)),
+                           Point(right, scale_i(1.)), Point(-scale_i(1.), scale_i(1.))});
+    const uint32_t tower = plan.add_synthetic_object_instance("Wipe tower", outline);
+    REQUIRE(tower != PRINTING_OBJECT_INSTANCE_ID_NONE);
+    PrintingGroup &group = plan.groups.front();
+    group.printing_catalog_ids.push_back(tower);
+    PrintingToolGroup &tool = group.layers.front().tool_groups.front();
+    if (leaving_tower) {
+        const Polygon destination_outline({Point(scale_i(19.), -scale_i(1.)), Point(scale_i(32.), -scale_i(1.)),
+                                           Point(scale_i(32.), scale_i(1.)), Point(scale_i(19.), scale_i(1.))});
+        const uint32_t destination = plan.add_synthetic_object_instance("Destination", destination_outline);
+        REQUIRE(destination != PRINTING_OBJECT_INSTANCE_ID_NONE);
+        group.printing_catalog_ids.push_back(destination);
+        tool.extrusions.back().printing_catalog_id = destination;
+    }
+    if (owner == Destination::Unowned)
+        tool.extrusions.back().printing_catalog_id = PRINTING_OBJECT_INSTANCE_ID_NONE;
+    for (size_t i = 0; i < (same_tower ? tool.extrusions.size() : 1); ++i) {
+        PrintingExtrusion &extrusion = tool.extrusions[i];
+        extrusion.printing_catalog_id = tower;
+        extrusion.sregion_island_role = ExtrusionRole::WipeTower;
+        entity_view(*extrusion.root).get_or_add(slic3r_api::EPropertyAttributes::key)
+            .extrusion_role(RAW_EXTRUSION_ROLE_WIPE_TOWER);
+    }
+
+    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, WIPE_PLUGIN});
+
+    const OrderedExtrusionScope source(find_scope(entity_view(*tool.extrusions.front().root)), scope_property_key());
+    REQUIRE(source.after().valid());
+    CHECK(find_role(source.after(), RAW_EXTRUSION_ROLE_WIPE).valid() == leaving_tower);
+    CHECK(find_axis_target(source.after(), C_EXTRUSION_AXIS_OPERATION_RETRACT_TO,
+                           leaving_tower ? 0.4 : 2., false).valid());
 }
 
 TEST_CASE("Retraction wipe reverses arcs and interpolates their Z offsets",

@@ -1074,8 +1074,11 @@ material on different instances or slice islands, use the normal outgoing
 wipe with `wipe_return` and inside-end settings. Regions and tools sharing one
 slice island do not establish a certain crossing. Object material excludes
 global, regionless and auxiliary-layer geometry, including support, brim and
-skirt. All other transitions, including those between two auxiliary paths and
-inter-layer gaps, depend on the generated travel in the second pass. The independent
+skirt. Other eligible transitions, including those between two auxiliary paths and
+inter-layer gaps, depend on the generated travel in the second pass. A wipe tower
+source can wipe only toward a different plan catalog entry in the same layer. Its
+full retract request stays stationary before a path of the same tower, a path
+without a catalog entry, or a later layer. The independent
 `layer_extrusion_edit.wipe.crossing` (-45) depends on that first pass and runs
 after built-in travels (-50), before lift (-40). It adds a wipe only for a
 travel phase whose Travel leaves, without Wipe, form one continuous path, with a

@@ -106,9 +106,10 @@ translated normal object slices independently classify their straight travel cho
 A support-to-tower chord with positive lengths both inside and outside the
 expanded printed areas crosses a contour and must wipe, including when its source
 is inside. This check does not classify crossings from endpoint containment.
-A long tower-to-tower chord over
-void must not. The corresponding scope in the unconditional-wipe run must wipe,
-so the void witness is not explained by an ineligible source. A third run places
+Neither wipe mode allows a wipe between scopes of the same tower.
+A tower departure can wipe only if the next scope has a different catalog entry.
+Both modes must show at least one such wipe and one long internal gap over empty space.
+A third run places
 the tower to the left at (-25,4), making a support-to-tower chord cross original
 part material rather than only the crossing detector's expanded margin. It enables
 advanced routing and requires outside-part tower gaps crossing a non-containing
@@ -162,15 +163,14 @@ struct Result {
     size_t published_bridges = 0;
     // Extruded volume read back from the published G-code, in mm³.
     double volume = 0.;
-    // Observations for the real two-tool tower scene; scope ordinals identify the same gaps in both wipe modes.
+    // Observations for the two-tool tower scene.
     size_t tower_scopes = 0;
     size_t tower_part_wipes = 0;
     size_t tower_routed_crossings = 0;
     size_t tower_void_without_wipe = 0;
-    size_t tower_void_with_wipe = 0;
+    size_t tower_internal_wipes = 0;
+    size_t tower_departure_wipes = 0;
     uint32_t tower_object_tools = 0;
-    std::vector<size_t> tower_void_scope_ids;
-    std::vector<size_t> tower_wiped_scope_ids;
 };
 // Restore the saved active plugin set, including the exporter, after the case-local Prints are destroyed.
 struct TravelActivation {
@@ -197,7 +197,7 @@ struct TravelActivation {
     }
 };
 // Slice and process the selected scene, checking the stored provider or implicit advanced default; publish text G-code under file names built from name,
-// and return copied routes, support/tower crossing-wipe witnesses, published detour matches and deposited volume.
+// and return copied routes, support and tower wipe counts, published detour matches and deposited volume.
 // Pipeline or export errors remain failures; remove both output pairs only on the normal return path, ignoring removal errors.
 Result run_case(const DynamicPrintConfig &config, const std::string &name, Scene scene = Scene::Ring);
 // Require the one-perimeter ring scene with top avoidance and support disabled; replay without writing travels and compare XY paths, source provenance and fallback counts.
@@ -419,7 +419,8 @@ TEST_CASE("Support crossing settings reach production G-code", "[plugins][plugin
     }
 }
 
-// Compare crossing-only/unconditional wipes and advanced platter avoidance in one real two-tool tower scene, preserving volume.
+// In both wipe modes, check unwiped internal gaps and wiped departures to other catalog entries.
+// Also check advanced routing and deposited volume in the same two-tool scene.
 TEST_CASE("Off-object tower gaps reach production crossing wipes", "[plugins][plugin-e2e][off-object-tower-e2e]")
 {
     Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -453,12 +454,14 @@ TEST_CASE("Off-object tower gaps reach production crossing wipes", "[plugins][pl
     CHECK(crossing.tower_object_tools == 3);
     CHECK(crossing.tower_part_wipes > 0);
     CHECK(crossing.tower_void_without_wipe > 0);
+    CHECK(crossing.tower_internal_wipes == 0);
+    CHECK(crossing.tower_departure_wipes > 0);
     config.set_deserialize_strict("wipe_only_crossing", "0,0");
     const Result all = run_case(config, "off-object-tower-all", Scene::Tower);
     CHECK(all.tower_scopes == crossing.tower_scopes);
-    CHECK(all.tower_void_with_wipe > 0);
-    CHECK(std::any_of(crossing.tower_void_scope_ids.begin(), crossing.tower_void_scope_ids.end(),
-        [&all](size_t id) { return std::find(all.tower_wiped_scope_ids.begin(), all.tower_wiped_scope_ids.end(), id) != all.tower_wiped_scope_ids.end(); }));
+    CHECK(all.tower_internal_wipes == 0);
+    CHECK(all.tower_void_without_wipe > 0);
+    CHECK(all.tower_departure_wipes > 0);
     CHECK(all.volume == Approx(crossing.volume).margin(0.01));
     config.set_deserialize_strict(Steps::plugin_exclusive_group_option_key(host, STEP_LAYER_EXTRUSION_EDIT,
         "layer_extrusion_edit.travel"), "layer_extrusion_edit.travel.advanced");
@@ -853,7 +856,7 @@ Result run_case(const DynamicPrintConfig &config, const std::string &name, const
     slic3r_api::MutableExtrusionEntity previous_off_scope;
     const Printing::PrintingLayerGroup *previous_off_layer = nullptr;
     std::string previous_off_kind;
-    size_t tower_scope_id = 0;
+    uint32_t previous_off_catalog = SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE;
     slic3r_api::MutableExtrusionEntity previous_support;
     const Printing::PrintingLayerGroup *previous_support_layer = nullptr;
     uint32_t previous_support_catalog = SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE;
@@ -878,7 +881,6 @@ Result run_case(const DynamicPrintConfig &config, const std::string &name, const
                             reinterpret_cast<extrusion_entity_handle *>(extrusion.root.get())), scopes);
                         const auto key = slic3r_api::printing_extrusion_scope_property_key(reinterpret_cast<orchestrator_handle *>(&host));
                         for (slic3r_api::MutableExtrusionEntity entity : scopes) {
-                            ++tower_scope_id;
                             const slic3r_api::LayerExtrusionEdit::ExtrusionScope::OrderedExtrusionScope target(entity, key);
                             if (tower) ++result.tower_scopes;
                             if (off_object && previous_off_scope.valid() && previous_off_layer == &layer &&
@@ -928,14 +930,15 @@ Result run_case(const DynamicPrintConfig &config, const std::string &name, const
                                 bool inside = false;
                                 for (const ExPolygon &area : printed) inside |= area.contains(path.front()) || area.contains(path.back());
                                 const bool wiped = source.after().valid() && count_wipes(source.after().readonly()) > 0;
-                                if (wiped) result.tower_wiped_scope_ids.push_back(tower_scope_id);
                                 if (tower && previous_off_kind == "support" && crosses && wiped)
                                     ++result.tower_part_wipes;
-                                if (tower && previous_off_kind == "tower" && !touches && path.length() > scale_i(2.)) {
-                                    if (wiped) ++result.tower_void_with_wipe;
-                                    else {
-                                        ++result.tower_void_without_wipe;
-                                        result.tower_void_scope_ids.push_back(tower_scope_id);
+                                if (previous_off_kind == "tower") {
+                                    if (tower && previous_off_catalog == extrusion.printing_catalog_id) {
+                                        if (wiped) ++result.tower_internal_wipes;
+                                        else if (!touches && path.length() > scale_i(2.))
+                                            ++result.tower_void_without_wipe;
+                                    } else if (wiped) {
+                                        ++result.tower_departure_wipes;
                                     }
                                 }
                                 std::cout << "tower gap " << previous_off_kind << " -> " << kind << " z=" << unscaled(layer.print_z)
@@ -945,6 +948,7 @@ Result run_case(const DynamicPrintConfig &config, const std::string &name, const
                             }
                             previous_off_scope = off_object ? entity : slic3r_api::MutableExtrusionEntity();
                             previous_off_kind = kind;
+                            previous_off_catalog = extrusion.printing_catalog_id;
                             previous_off_layer = &layer;
                         }
                     }
