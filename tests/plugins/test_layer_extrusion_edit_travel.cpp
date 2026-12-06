@@ -1162,10 +1162,19 @@ TEST_CASE("Existing travels remain ordinary connected leaves",
     CHECK(ordered_scope(*tool.extrusions[2].root).travel().segment_count() == 0);
 }
 
+// Connect process geometry in the scope phases, but do not snap an enforced approach.
 TEST_CASE("Travel connector uses source after and target before phases",
-          "[plugins][layer-extrusion-edit][travel][scope-phases]")
+          "[plugins][layer-extrusion-edit][travel][scope-phases][enforced-approach-snap]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const int mode = GENERATE(0, 1, 2);
+    CAPTURE(mode);
+    const coord_t source_x = scale_i(1.5);
+    const coord_t small_gap = SCALED_EPSILON / 4;
+    const c_point planned = mode == 0 ? c_point{scale_i(2.5), 0} :
+        c_point{source_x + small_gap, small_gap};
+    const c_point destination{scale_i(3.), 0};
+    const coord_t planned_z = mode == 0 ? 0 : small_gap;
 
     Print print;
     PrintingPlan &plan = print.mutable_printing_plan();
@@ -1189,22 +1198,40 @@ TEST_CASE("Travel connector uses source after and target before phases",
     REQUIRE(source.after().valid());
     REQUIRE(target.before().valid());
     REQUIRE(source.after().set_points(std::vector<c_point>{
-        c_point{scale_i(1.), 0}, c_point{scale_i(1.5), 0}}));
+        c_point{scale_i(1.), 0}, c_point{source_x, 0}}));
     REQUIRE(target.before().set_points(std::vector<c_point>{
-        c_point{scale_i(2.5), 0}, c_point{scale_i(3.), 0}}));
+        planned, destination}));
+    REQUIRE(target.before().set_z_offset(0, planned_z));
+    REQUIRE(target.before().set_z_offset(1, planned_z));
     source.after().get_or_add(slic3r_api::EPropertyAttributes::key)
         .extrusion_role(RAW_EXTRUSION_ROLE_TRAVEL | RAW_EXTRUSION_ROLE_WIPE)
         .mm3_per_mm(0.).width(0.f).height(0.f);
     target.before().get_or_add(slic3r_api::EPropertyAttributes::key)
-        .extrusion_role(RAW_EXTRUSION_ROLE_TRAVEL | RAW_EXTRUSION_ROLE_WIPE)
+        .extrusion_role(mode == 0 ? RAW_EXTRUSION_ROLE_TRAVEL | RAW_EXTRUSION_ROLE_WIPE :
+                                  RAW_EXTRUSION_ROLE_TRAVEL)
         .mm3_per_mm(0.).width(0.f).height(0.f);
+    if (mode == 2)
+        target.before().get_or_add(slic3r_api::EPropertyModifier::key).set_enforce_travel();
 
     run_layer_edit_plugins(print, {ENTRY_STATE_PLUGIN, TRAVEL_PLUGIN});
 
     target = ordered_scope(*tool.extrusions[1].root);
-    REQUIRE(target.travel().point_count() == 2);
-    CHECK(target.travel().point(0).x == scale_i(1.5));
-    CHECK(target.travel().point(1).x == scale_i(2.5));
+    if (mode == 0) {
+        REQUIRE(target.travel().point_count() == 2);
+        CHECK(target.travel().point(0).x == source_x);
+        CHECK(target.travel().point(1).x == planned.x);
+    } else {
+        CHECK(target.travel().segment_count() == 0);
+        REQUIRE(target.before().point_count() == 2);
+        const c_point start = mode == 2 ? planned : c_point{source_x, 0};
+        const coord_t start_z = mode == 2 ? planned_z : 0;
+        CHECK(target.before().point(0).x == start.x);
+        CHECK(target.before().point(0).y == start.y);
+        CHECK(target.before().z_offset(0) == start_z);
+        CHECK(target.before().point(1).x == destination.x);
+        CHECK(target.before().point(1).y == destination.y);
+        CHECK(target.before().z_offset(1) == planned_z);
+    }
 }
 
 TEST_CASE("Semantic continuous transitions keep the travel slot empty",

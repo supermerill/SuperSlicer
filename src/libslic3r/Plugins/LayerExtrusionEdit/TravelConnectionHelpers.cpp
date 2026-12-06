@@ -10,7 +10,8 @@ Compact-scope travel connection implementation
 CreateTransitionScope has already marked maximal printable scopes and reserved
 a travel phase before each real incoming transition. collect() streams those
 roots and records real gaps without calling a planner. It snaps nearby seams
-immediately because a closed seam can also be the next pair's source. apply()
+immediately because a closed seam can also be the next pair's source. A leaf
+with its own enforce_travel modifier keeps its planned start instead. apply()
 plans the recorded paths, fills reserved phases and publishes materialized flags.
 Each traversed pair also records its target PrintingExtrusion and tool, including
 continuous pairs and materialized travels, so summaries need not infer printed
@@ -141,7 +142,8 @@ GeometricLeaf target_geometry(const ScopeEntity &target,
 
 /* Use the layer entry when source is null. Return true for a stored or marked
    travel, or append a gap and its inherited target Z and return true.
-   Return false when no travel is needed, snapping nearby seams in place.
+   Return false below the gap threshold, snapping the target start in place
+   unless that leaf directly enforces travel.
    Invalid geometry, travel phases or transition flags throw. */
 bool prepare_to_scope(ScopeEntity *source, ScopeEntity &target,
     const PlannedPosition &layer_entry,
@@ -492,7 +494,10 @@ bool prepare_to_scope(ScopeEntity *source, ScopeEntity &target,
 
     const long double gap = scaled_distance(source_endpoint.position, target_endpoint.position);
     if (gap < static_cast<long double>(SCALED_EPSILON)) {
-        snap_leaf_start(target_leaf, source_endpoint.position, target.layer_group.print_z());
+        // An enforced travel restates its planned destination after scripts.
+        const EPropertyModifier *modifier = target_leaf.entity.get(EPropertyModifier::key);
+        if (modifier == nullptr || modifier->enforce_travel == 0)
+            snap_leaf_start(target_leaf, source_endpoint.position, target.layer_group.print_z());
         return false;
     }
     if (!incoming)

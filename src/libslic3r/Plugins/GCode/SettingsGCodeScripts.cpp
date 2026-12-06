@@ -71,11 +71,10 @@ Thus a raft can precede the first object layer, which may receive layer_gcode.
 Global-only passes use their rank among distinct plan heights.
 
 Each event is stored in the fixed scope that owns its boundary. Start-filament
-scripts are inserted immediately before the semantic Unretract event when an
-incoming tool-change scope contains one; otherwise they are placed at the
-beginning of that scope, or in the tool group's before-events when no scope is
-available. This preserves the required order relative to tool selection and
-the restoration of extrusion state.
+scripts follow the main incoming travel but precede the first geometric Travel
+or Unretract event in the before phase. Without either event they are placed
+at the start of that phase, or in the tool group's before-events when no
+incoming scope is available.
 
 Each event snapshots only values that its producer fixes. Start, before-layer,
 and layer scripts snapshot layer number, Z, and source height; start-filament
@@ -186,10 +185,12 @@ MutableExtrusionEntity first_toolchange_scope(
     PrintingToolGroup tool_group,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
     PluginCall call);
-// Find the semantic Unretract event in one phase subtree.
-MutableExtrusionEntity find_unretract(MutableExtrusionEntity entity,
-                                      PluginCall call);
-// Insert start-filament immediately before Unretract, or first in before.
+// Return the first geometric Travel or Unretract event in the phase, or an empty view.
+// Propagate cancellation while searching the tree.
+MutableExtrusionEntity find_start_filament_anchor(MutableExtrusionEntity entity,
+                                                  PluginCall call);
+// Insert start-filament before the approach and unretraction, or at phase start.
+// A nonempty script requires a before phase; insertion failure and cancellation propagate.
 void append_start_filament_script(
     MutableExtrusionEntity scope_root,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &scope_key,
@@ -373,18 +374,22 @@ MutableExtrusionEntity first_toolchange_scope(
     return MutableExtrusionEntity();
 }
 
-MutableExtrusionEntity find_unretract(MutableExtrusionEntity entity,
-                                      PluginCall call)
+MutableExtrusionEntity find_start_filament_anchor(MutableExtrusionEntity entity,
+                                                  PluginCall call)
 {
     call.throw_if_cancelled();
     const EPropertyAttributes *attributes = entity.get(EPropertyAttributes::key);
-    if (attributes != nullptr &&
-        RAW_EXTRUSION_ROLE_IS_UNRETRACT(attributes->extrusion_role()))
-        return entity;
+    if (attributes != nullptr) {
+        const raw_extrusion_role role = attributes->extrusion_role();
+        // After main travel, run the script before the final approach or filament restoration.
+        if (RAW_EXTRUSION_ROLE_IS_UNRETRACT(role) ||
+            (role == RAW_EXTRUSION_ROLE_TRAVEL && entity.segment_count() > 0))
+            return entity;
+    }
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
         if ((child_idx & 63u) == 0)
             call.throw_if_cancelled();
-        MutableExtrusionEntity found = find_unretract(
+        MutableExtrusionEntity found = find_start_filament_anchor(
             entity.child_mutable(child_idx), call);
         if (found.valid())
             return found;
@@ -410,14 +415,11 @@ void append_start_filament_script(
         throw std::runtime_error(
             "A start-filament script needs an incoming transition phase.");
 
-    // When retraction exists, anchor directly on its Unretract event so the
-    // script remains the last operation before restoring E. Otherwise place
-    // it at the beginning of the target's before phase; tool selection lives
-    // outside the scope in PrintingToolGroup::events().before.
-    MutableExtrusionEntity unretract = find_unretract(before, call);
+    // Keep the script after the main travel but before any final approach.
+    MutableExtrusionEntity anchor = find_start_filament_anchor(before, call);
     MutableExtrusionEntity event;
-    if (unretract.valid()) {
-        event = unretract.emplace_ordered_leaf(
+    if (anchor.valid()) {
+        event = anchor.emplace_ordered_leaf(
             OrderedLeafPosition::Before,
             ExistingPropertyPlacement::MoveWithExistingContent);
     } else if (before.segment_count() == 0 && before.child_count() == 0 &&
