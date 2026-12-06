@@ -3,9 +3,10 @@ The production wipe service is exercised through borrowed phase payloads and
 through the whole export pipeline. Compact owned plans isolate visit boundaries,
 volume fallbacks, rounded-flow rows and speeds; sliced prints check tool commands,
 platter positions and tower Z offsets without replacing downstream plugins.
-An independent-nozzle print varies tower width, line spacing and the purge
-matrix separately, checking rounded purge volume and clearance from the printed
-contour after export.
+An independent-nozzle print varies tower width, cone angle, line spacing and the
+purge matrix separately. It checks rounded purge volume and clearance from the
+printed contour after export, and checks that the cone on a low tower does not
+change the XY bounds of its maintenance paths.
 Reader-derived statistics are checked against role/tool volumes and an
 explicit post-export CLI read, preserving source-layer areas and metadata.
 Overlapping model parts exercise typed surfaces and closed overhang fragments;
@@ -2205,10 +2206,12 @@ TEST_CASE("Independent-nozzle purge fits inside the configured contour without t
     const std::vector<E2E::Domain> domains{
         {{"wiping_volumes_matrix"}, {{"small-matrix", {{"wiping_volumes_matrix", "0,15,15,0"}}}}},
         {{"wipe_tower_width"}, {{"narrower-tower", {{"wipe_tower_width", "10"}}}}},
+        {{"wipe_tower_cone_angle"}, {{"cone-on-low-tower", {{"wipe_tower_cone_angle", "60"}}}}},
         {{"wipe_tower_extra_spacing"}, {{"closer-lines", {{"wipe_tower_extra_spacing", "100%"}}}}}};
     const TriangleMesh mesh = E2E::stl_fixture(false);
     double baseline_volume = 0.;
     double baseline_depth = 0.;
+    std::vector<BoundingBox> baseline_maintenance_bounds;
     // This contour test skips the catalogue check for both tower plugins.
     // A separate linear E2E gate is needed for their declared settings.
     for (const E2E::Case &test : E2E::linear_cases(host, {}, baseline, domains)) {
@@ -2233,6 +2236,7 @@ TEST_CASE("Independent-nozzle purge fits inside the configured contour without t
         size_t purges = 0;
         size_t rammed = 0;
         size_t contours = 0;
+        std::vector<BoundingBox> maintenance_bounds;
         for (const Printing::PrintingGroup &group : print.printing_plan()->groups)
             for (const Printing::PrintingLayerGroup &layer : group.layers) {
                 const ExtrusionEntity *outline = nullptr;
@@ -2271,18 +2275,25 @@ TEST_CASE("Independent-nozzle purge fits inside the configured contour without t
                 const ExtrusionAttributes *contour_attributes = outline->get_property<ExtrusionAttributes>();
                 REQUIRE(contour_attributes != nullptr);
 
-                // Compare bead edges on each purge and ramming segment, allowing XY rounding.
+                // Collect maintenance bounds and compare purge and ramming bead edges.
+                BoundingBox maintenance;
                 while (!paths.empty()) {
                     const ExtrusionEntity &path = *paths.back();
                     paths.pop_back();
                     for (size_t i = 0; i < path.child_count(); ++i)
                         paths.push_back(&path.child(i));
                     const ExtrusionAttributes *attributes = path.get_property<ExtrusionAttributes>();
-                    if (path.child_count() != 0 || attributes == nullptr ||
-                        (attributes->role != RAW_EXTRUSION_ROLE_WIPE_TOWER_WIPE &&
-                         attributes->role != RAW_EXTRUSION_ROLE_WIPE_TOWER_RAMMING))
+                    if (path.child_count() != 0 || attributes == nullptr)
                         continue;
-                    const coord_t clearance = scale_i((double(contour_attributes->width) + attributes->width) / 2.) - 2;
+                    if (attributes->role == RAW_EXTRUSION_ROLE_WIPE_TOWER) {
+                        maintenance.merge(path.as_polyline().to_polyline().points);
+                        continue;
+                    }
+                    if (attributes->role != RAW_EXTRUSION_ROLE_WIPE_TOWER_WIPE &&
+                        attributes->role != RAW_EXTRUSION_ROLE_WIPE_TOWER_RAMMING)
+                        continue;
+                    const coord_t clearance =
+                        scale_i((double(contour_attributes->width) + attributes->width) / 2.) - 2;
                     const Polyline line = path.as_polyline().to_polyline();
                     for (const Point &point : line.points) {
                         CHECK(point.x() >= bounds.min.x() + clearance);
@@ -2291,6 +2302,8 @@ TEST_CASE("Independent-nozzle purge fits inside the configured contour without t
                         CHECK(point.y() <= bounds.max.y() - clearance);
                     }
                 }
+                REQUIRE(maintenance.defined);
+                maintenance_bounds.push_back(maintenance);
             }
         REQUIRE(purges > 0);
         CHECK(rammed > 0);
@@ -2299,10 +2312,19 @@ TEST_CASE("Independent-nozzle purge fits inside the configured contour without t
         if (baseline_volume == 0.) {
             baseline_volume = volume;
             baseline_depth = depth;
+            baseline_maintenance_bounds = std::move(maintenance_bounds);
             CHECK(depth < 12.);
-        } else if (test.name == "small-matrix") {
+        } else if (test.name == "small-matrix" || test.name == "cone-on-low-tower") {
             CHECK(volume == Approx(baseline_volume));
             CHECK(depth == Approx(baseline_depth));
+        }
+        if (test.name == "cone-on-low-tower") {
+            REQUIRE(maintenance_bounds.size() == baseline_maintenance_bounds.size());
+            for (size_t layer = 0; layer < maintenance_bounds.size(); ++layer) {
+                CAPTURE(layer);
+                CHECK(maintenance_bounds[layer].min == baseline_maintenance_bounds[layer].min);
+                CHECK(maintenance_bounds[layer].max == baseline_maintenance_bounds[layer].max);
+            }
         }
     }
 }

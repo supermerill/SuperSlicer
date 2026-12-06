@@ -36,6 +36,7 @@ Representative direct calls (branches are not a timeline):
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -53,6 +54,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Api/plugin/cpp/PluginBase.hpp"
 #include "libslic3r/Api/plugin/cpp/PluginPipeline.hpp"
 #include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
+#include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Flow.hpp"
@@ -65,6 +67,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/ExtrusionProcessParameterHelpers.hpp"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
+#include "libslic3r/Plugins/WipeTower/WipeTowerLayout.hpp"
 #include "libslic3r/Steps/StepExtrusionOrdering.hpp"
 #include "libslic3r/Steps/StepGenerateWipeTower.hpp"
 #include "libslic3r/Steps/StepGenerateGcode.hpp"
@@ -2051,8 +2054,8 @@ TEST_CASE("Forced contour visits stop at the last original tool-change layer", "
     }
 }
 
-// Supply a deep band, checking real maintenance cone outlines and suffix depth against the disabled cone case; geometry remains plan-owned.
-TEST_CASE("Extended tower maintenance has optional tapered cone rings", "[plugins][wipe-tower]")
+// A deep band on a low tower does not create a cone ring, even when the angle is enabled.
+TEST_CASE("A low tower does not grow a cone from its depth", "[plugins][wipe-tower][cone]")
 {
     const bool cone = GENERATE(false, true);
     WipeActivation active;
@@ -2067,43 +2070,170 @@ TEST_CASE("Extended tower maintenance has optional tapered cone rings", "[plugin
     Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->bands.size() == 1);
     CHECK(active.first->bands[0].y1 > 40.);
-    double prior_ring_area = 0.;
+    // The 300 mm³ band needs 97 rows at 0.3 mm layer height over 18.8 mm of usable width.
+    const double pitch = Flow::new_from_width(0.6f, 0.4f, 0.3f, 1.f).spacing();
+    const Point local_corner = Point::new_scale(20., 2. * 0.6 + 96. * pitch);
     for (const Printing::PrintingLayerGroup &layer : print.printing_plan()->groups[0].layers) {
         const std::vector<const Printing::PrintingExtrusion *> paths = maintenance_paths(layer);
         REQUIRE(paths.size() == 1);
         const ExtrusionEntity &root = *paths[0]->root;
         CHECK(root.child(0).first_point() == Point::new_scale(40., 60.));
-        if (layer.print_z == scale_i(0.2)) {
-            if (cone)
-                REQUIRE(root.child_count() > 2);
-            else
-                REQUIRE(root.child_count() == 2);
-        }
-        bool has_ring = false;
+        if (layer.print_z == scale_i(0.2))
+            CHECK(root.child_count() == 2);
         for (size_t c = 1; c < root.child_count(); ++c) {
             const ExtrusionEntity &path = root.child(c);
-            if (path.first_point() == path.last_point()) {
-                has_ring = true;
-                CHECK(path.length() > root.child(0).length());
-            }
+            CHECK(path.first_point() != path.last_point());
         }
-        CHECK(has_ring == cone);
         const Polyline rectangle = root.child(0).as_polyline().to_polyline();
-        const double pitch = Flow::new_from_width(0.6f, 0.4f, float(active.first->bands[0].height), 1.f).spacing();
-        const Point local_corner = Point::new_scale(20., active.first->bands[0].y1 + 0.6 - pitch);
         CHECK(rectangle.points[2].y() == scale_i(60.) + local_corner.y());
-        if (cone) {
-            REQUIRE(root.child_count() > 1);
-            const Polyline ring = root.child(1).as_polyline().to_polyline();
-            CHECK(ring.points.size() > 5);
-            double min_x = double(scale_i(40.));
-            for (const Point &point : ring.points)
-                min_x = std::min(min_x, double(point.x()));
-            CHECK(min_x < scale_i(40.));
-            const double area = Polygon(ring.points).area();
-            if (prior_ring_area != 0.)
-                CHECK(area < prior_ring_area);
-            prior_ring_area = area;
+    }
+}
+
+// Two band depths give the same cone diameter in Y at a given Z when the cone extends past them.
+TEST_CASE("The stabilization cone tapers with remaining height at different tower depths",
+          "[plugins][wipe-tower][cone]")
+{
+    const double volume = GENERATE(4., 8.);
+    WipeActivation active;
+    Print print;
+    build_plan(print);
+    PrintObjectConfig &config = const_cast<PrintObjectConfig &>(print.default_object_config());
+    config.wipe_tower_rotation_angle.value = 0.;
+    config.wipe_tower_brim_width.value = 0.;
+    config.wipe_tower_cone_angle.value = 90.;
+    slic3r_api::PrintingGroup group = Test::GCode::printing_plan_view(print).group(0);
+    for (const double z : {0.8, 1.1, 1.4, 1.7, 2.0}) {
+        slic3r_api::PrintingLayerGroup layer = group.append_layer_group(scale_i(z));
+        attach_source_layer(print, layer, 0.25);
+        layer.append_tool_group(1);
+    }
+    active.first->supplied_requests = true;
+    active.first->supplied = {{1, {0, group.layer_group_count() - 1, 0, 0}, {}, 1, 0, volume}};
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
+
+    const std::vector<Printing::PrintingLayerGroup> &layers = print.printing_plan()->groups[0].layers;
+    REQUIRE(layers.size() == 7);
+    const double height = unscaled(layers.back().print_z);
+    // At 0.3 mm layer height, 4 and 8 mm³ need two and three rows over the usable width.
+    const double pitch = Flow::new_from_width(0.6f, 0.4f, 0.3f, 1.f).spacing();
+    const double expected_depth = 2. * 0.6 + (volume == 4. ? 1. : 2.) * pitch;
+    double previous_diameter = std::numeric_limits<double>::infinity();
+    size_t ring_count = 0;
+    for (const Printing::PrintingLayerGroup &layer : layers) {
+        const std::vector<const Printing::PrintingExtrusion *> paths = maintenance_paths(layer);
+        REQUIRE(paths.size() == 1);
+        const ExtrusionEntity &root = *paths[0]->root;
+        const Polyline rectangle = root.child(0).as_polyline().to_polyline();
+        const double depth = unscaled(rectangle.points[2].y() - rectangle.points[0].y());
+        CHECK(depth == Approx(expected_depth).margin(unscaled(coord_t(1))));
+        // With a 90-degree opening, the radius equals the height remaining above this layer.
+        const double diameter = 2. * (height - unscaled(layer.print_z));
+        CAPTURE(volume, depth, diameter);
+        const ExtrusionEntity *ring = nullptr;
+        for (size_t c = 1; c < root.child_count(); ++c)
+            if (root.child(c).first_point() == root.child(c).last_point()) {
+                REQUIRE(ring == nullptr);
+                ring = &root.child(c);
+            }
+        if (diameter > expected_depth) {
+            REQUIRE(ring != nullptr);
+            const Polyline outline = ring->as_polyline().to_polyline();
+            const BoundingBox bounds = get_extents(outline.points);
+            const double actual_diameter = unscaled(bounds.max.y() - bounds.min.y());
+            CHECK(actual_diameter == Approx(diameter).margin(unscaled(coord_t(3))));
+            CHECK(actual_diameter < previous_diameter);
+            previous_diameter = actual_diameter;
+            ++ring_count;
+        } else {
+            CHECK(ring == nullptr);
+        }
+    }
+    CHECK(ring_count == (volume == 4. ? 4 : 3));
+}
+
+// A narrow tower compresses the cone in X without cutting it back to the rectangle.
+// Its first-layer brim should follow the same envelope as the outer ring.
+TEST_CASE("A compressed stabilization cone still extends past the contour in X",
+          "[plugins][wipe-tower][cone]")
+{
+    WipeActivation active;
+    Print print;
+    build_plan(print);
+    PrintObjectConfig &config = const_cast<PrintObjectConfig &>(print.default_object_config());
+    const double width = 10.;
+    const double height = 7.1;
+    const double brim = 1.;
+    config.wipe_tower_width.value = width;
+    config.wipe_tower_rotation_angle.value = 0.;
+    config.wipe_tower_brim_width.value = brim;
+    config.wipe_tower_cone_angle.value = 90.;
+    slic3r_api::PrintingGroup group = Test::GCode::printing_plan_view(print).group(0);
+    for (int z_tenths = 8; z_tenths <= 71; z_tenths += 3) {
+        slic3r_api::PrintingLayerGroup layer =
+            group.append_layer_group(scale_to_layer_coord(z_tenths / 10.));
+        attach_source_layer(print, layer, 0.25);
+        layer.append_tool_group(1);
+    }
+    active.first->supplied_requests = true;
+    active.first->supplied = {{1, {0, group.layer_group_count() - 1, 0, 0}, {}, 1, 0, 32.}};
+    Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
+
+    // A 32 mm³ purge needs 22 rows at 0.3 mm layer height over 8.8 mm of usable width.
+    const double pitch = Flow::new_from_width(0.6f, 0.4f, 0.3f, 1.f).spacing();
+    const double depth = 1.2 + 21. * pitch;
+    double base_radius = 0.;
+    double x_scale = 1.;
+    slic3r_api::WipeTower::wipe_tower_cone_base(width, height, depth, 90., base_radius, x_scale);
+    REQUIRE(x_scale > 1.);
+    const double first_pitch = Flow::new_from_width(0.6f, 0.4f, 0.2f, 1.f).spacing();
+    const size_t brim_loops = size_t((brim + first_pitch / 2.) / first_pitch);
+    REQUIRE(brim_loops == 2);
+
+    const std::vector<Printing::PrintingLayerGroup> &layers = print.printing_plan()->groups[0].layers;
+    REQUIRE(layers.size() == 24);
+    double prior_area = std::numeric_limits<double>::infinity();
+    for (size_t idx = 0; idx < 2; ++idx) {
+        const std::vector<const Printing::PrintingExtrusion *> paths = maintenance_paths(layers[idx]);
+        REQUIRE(paths.size() == 1);
+        const ExtrusionEntity &root = *paths.front()->root;
+        const size_t contour_index = idx == 0 ? brim_loops : 0;
+        REQUIRE(root.child_count() > contour_index + 1);
+        const ExtrusionEntity &contour_path = root.child(contour_index);
+        const BoundingBox contour(contour_path.as_polyline().to_polyline().points);
+        CHECK(contour.min == Point::new_scale(40., 60.));
+        CHECK(contour.max == Point::new_scale(40. + width, 60. + depth));
+        const ExtrusionEntity &ring = root.child(contour_index + 1);
+        CHECK(ring.first_point() == ring.last_point());
+        CHECK(ring.length() > contour_path.length());
+        Polyline outline = ring.as_polyline().to_polyline();
+        REQUIRE(outline.points.size() > 5);
+        outline.points.pop_back();
+        const Polygon envelope(outline.points);
+        const BoundingBox bounds(envelope.points);
+        const double radius = height - (idx == 0 ? 0.2 : 0.5);
+        const double rx = radius / x_scale;
+        REQUIRE(rx > width / 2.);
+        REQUIRE(radius > depth / 2.);
+        const double x = 40. + width / 2.;
+        const double y = 60. + depth / 2.;
+        CHECK(bounds.min.x() == Approx(scale_i(x - rx)).epsilon(0).margin(3));
+        CHECK(bounds.max.x() == Approx(scale_i(x + rx)).epsilon(0).margin(3));
+        CHECK(bounds.min.y() == Approx(scale_i(y - radius)).epsilon(0).margin(3));
+        CHECK(bounds.max.y() == Approx(scale_i(y + radius)).epsilon(0).margin(3));
+        CHECK(envelope.area() < prior_area);
+        prior_area = envelope.area();
+
+        if (idx == 0) {
+            const ExtrusionEntity &outer_brim = root.child(0);
+            CHECK(outer_brim.first_point() == outer_brim.last_point());
+            const Polyline brim_line = outer_brim.as_polyline().to_polyline();
+            const Polygons offset_envelope = offset(envelope, scale_d(double(brim_loops) * first_pitch));
+            REQUIRE(offset_envelope.size() == 1);
+            const BoundingBox expected(offset_envelope.front().points);
+            const BoundingBox actual(brim_line.points);
+            CHECK(actual.min == expected.min);
+            CHECK(actual.max == expected.max);
+            CHECK(Polygon(brim_line.points).area() == Approx(offset_envelope.front().area()));
         }
     }
 }

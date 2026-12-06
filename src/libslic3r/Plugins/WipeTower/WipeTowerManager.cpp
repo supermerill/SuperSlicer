@@ -7,8 +7,9 @@
    copies can own instance towers; plate paths and entries without a model
    cannot. A request without an owner tower uses the global tower if present.
    The contour visit determines its extrusion width. Pure layout reserves bands
-   inside the contour without moving its sides or front edge. The rear edge
-   follows the layer depth. Services write
+   inside the rectangular contour without moving its sides or front edge. The rear edge
+   follows the layer depth. When the cone extends beyond a layer's rectangle, maintenance
+   adds a closed outer ring along the entire convex hull of the rectangle and cone. Services write
    scaled tower-local roots; maintenance reuses the Monotonic/Grid pattern
    algorithms. All roots are transformed and inserted only after generation.
    Every request that printed something is also bracketed by one speed-ratio save
@@ -203,8 +204,11 @@ c_wipe_tower_anchor maintenance_anchor(const ConstPrintingPlan &plan, const Towe
                                        uint32_t tower_idx);
 // Resolve a tower extrusion width for a particular nozzle, defaulting to its diameter.
 double tower_line_width(const Tower &tower, double nozzle);
-// Generate the brim, contour, cone, and fill in an owned local root, using the contour tool's
-// width and the shared Monotonic/Grid generators. Limit first-layer speed like object paths.
+// Generate the rectangular contour and fill in an owned local root. When the cone extends
+// beyond the layer rectangle, add a closed outer ring along the entire convex hull of both.
+// Offset that hull for the first-layer brim, using the rectangle alone when it contains the cone.
+// Use the contour tool's width and the shared Monotonic/Grid generators.
+// Limit first-layer speed like object paths.
 // The print and layout stay borrowed; geometry and allocation failures propagate.
 StoredExtrusionEntity maintenance_root(storage_handle *storage, const Slic3r::Print &print,
                                        const Tower &tower, const TowerLayout &layout, size_t layer_idx,
@@ -769,8 +773,11 @@ StoredExtrusionEntity maintenance_root(storage_handle *storage, const Slic3r::Pr
     const Slic3r::Polygon rectangle({Slic3r::Point::new_scale(0., 0.), Slic3r::Point::new_scale(tower.footprint.width, 0.),
         Slic3r::Point::new_scale(tower.footprint.width, layer.depth), Slic3r::Point::new_scale(0., layer.depth)});
     Slic3r::Polygon envelope = rectangle;
-    const double radius = layout.cone_base_radius + layer.depth / 2. - layout.cone_slope * layer.print_z;
-    if (layout.cone_base_radius > 0.) {
+    // cone_base_radius is the radius at Z = 0. Subtracting slope times Z leaves
+    // tan(angle/2) times the remaining height, zero at the last regular layer.
+    const double radius = layout.cone_base_radius - layout.cone_slope * layer.print_z;
+    if (radius > 0.) {
+        // Include the rectangular corners so the cone cannot shrink the tower footprint.
         Slic3r::Points points = rectangle.points;
         for (size_t n = 0; n < 80; ++n) {
             const double angle = 2. * PI * double(n) / 80.;
