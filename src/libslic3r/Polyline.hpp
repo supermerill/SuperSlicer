@@ -301,7 +301,11 @@ public:
     const Point &                       get_point(size_t i) const { return m_path[i].point; }
     const Geometry::ArcWelder::Segment &get_arc(size_t i) const { return m_path[i]; }
 
-    //works on points only (be careful)
+    // Split at a vertex, keeping arcs whole and copying the vertex into both outputs.
+    // Replace p1 and p2, which must not alias each other or this path. At index 0, p1 holds
+    // only the first vertex and p2 copies this path; at the last index, p1 copies this path
+    // and p2 holds only the last vertex. Return false and leave the outputs unchanged if the
+    // index is out of range.
     bool                  split_at_index(const size_t index, ArcPolyline &p1, ArcPolyline &p2) const;
     void                  pop_front();
     void                  pop_back();
@@ -320,12 +324,24 @@ public:
     distf_t               length() const;
     bool                  at_least_length(distf_t length) const;
     std::pair<int, Point> foot_pt(const Point &pt) const;
+    // Split into p1 and p2 at a vertex equal to point or at its projection onto this path.
+    // Replace both outputs, which must not alias each other or this path. A path of two or
+    // more points must satisfy is_valid() (checked by assertion). Empty input leaves p1 and p2
+    // unchanged. For a one-point path, or when point coincides_with_epsilon() with the end,
+    // p1 copies this path and p2 holds point with the last Z, leaving point unchanged. When
+    // point coincides_with_epsilon() with the start, p1 holds point with the first Z and p2
+    // copies this path, leaving point unchanged. Otherwise split at a vertex equal to point,
+    // or project point onto this path and set point to the cut XY; projecting onto the first
+    // vertex leaves p1 empty and p2 a copy, and onto the last vertex leaves p1 a copy and p2
+    // empty. Copy Z at a vertex and interpolate Z inside a segment.
     void                  split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const;
-    // Split a valid path by internal-unit XY distance, interpolating Z without
-    // changing the source. Outputs must be distinct, empty and not alias this;
-    // a nonempty source requires SCALED_EPSILON < distance < length(). Empty
-    // input leaves both outputs empty. Assertions check preconditions; allocation
-    // failures propagate.
+    // Split a valid path by XY distance in scaled coordinates. For a nonempty path require
+    // SCALED_EPSILON < distance < length(); see Api/plugin/c/slic3r_def.h for the tolerance.
+    // p1 and p2 must be empty and must not alias each other or this path. Assertions check
+    // preconditions (empty outputs, distance > SCALED_EPSILON, is_valid()). Empty input leaves
+    // them empty. Interpolate Z within a segment, or copy Z when the cut rounds onto a vertex
+    // and splits there. If it rounds onto the last vertex, p1 copies this path and p2 contains
+    // only that vertex.
     void                  split_at(distf_t distance, ArcPolyline &p1, ArcPolyline &p2) const;
     void                  clip_start(distf_t dist);
     void                  clip_end(distf_t dist);

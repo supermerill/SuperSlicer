@@ -10,8 +10,9 @@ The fixtures deliberately provide complete, non-overlapping partitions. The
 API contract leaves overlap and missing-coverage behavior undefined, so these
 tests focus on stable handles, source order, preserved extrusion state and the
 exact ArcPolyline geometry reconstructed after temporary clipping.
-Direct distance-split regressions also cover short XY segments carrying a Z
-change, before this primitive is used by any regional or length-based splitter.
+Direct split tests check that cuts which round to vertices keep adjoining arcs
+and preserve total XY length. They also check that equal or nearby XY points
+can carry distinct Z offsets.
 The SDK split_leaf_at_lengths() builds ordered pieces from that primitive: the
 pieces keep exact intervals, and the leaf keeps its properties for all of them.
 */
@@ -92,6 +93,198 @@ void collect_fragment(extrusion_entity_handle *fragment, uint32_t area_index, vo
 }
 
 } // namespace
+
+// Check vertex rounding from either side on straight paths and at both ends of an arc.
+TEST_CASE("ArcPolyline cuts rounded to vertices preserve adjoining segments",
+          "[plugins][extrusion][split-by-areas][arc-polyline-split-vertex]")
+{
+    const coord_t unit = scale_i(1.);
+    using Orientation = Geometry::ArcWelder::Orientation;
+    ArcPolyline source;
+    source.append(Point(unit, -unit));
+    source.append(Point(unit, 0));
+    if (GENERATE(false, true))
+        source.append(Geometry::ArcWelder::Segment(Point(0, unit), float(unit), Orientation::CCW));
+    else
+        source.append(Point(unit, unit));
+    source.append(source.back() + Point(-unit, 0));
+
+    const size_t vertex = GENERATE(1, 2);
+    CAPTURE(source.has_arc(), vertex);
+    ArcPolyline prefix, suffix;
+    SECTION("Distance on either side of the vertex") {
+        const distf_t delta = GENERATE(-0.349, 0.349);
+        const distf_t at_vertex = vertex == 1 ? unit : source.length() - unit;
+        source.split_at(at_vertex + delta, prefix, suffix);
+    }
+    SECTION("Off-path query projecting to the vertex") {
+        Point query = source.get_point(vertex)
+            + (vertex == 1 ? Point(SCALED_EPSILON * 2, 0) : Point(0, SCALED_EPSILON * 2));
+        source.split_at(query, prefix, suffix);
+        CHECK(query == source.get_point(vertex));
+    }
+
+    REQUIRE(prefix.size() == vertex + 1);
+    REQUIRE(suffix.size() == source.size() - vertex);
+    CHECK(prefix.is_valid());
+    CHECK(suffix.is_valid());
+    CHECK(prefix.back() == source.get_point(vertex));
+    CHECK(suffix.front() == prefix.back());
+    for (size_t idx = 1; idx < source.size(); ++idx) {
+        const Geometry::ArcWelder::Segment &segment = idx <= vertex
+            ? prefix.get_arc(idx) : suffix.get_arc(idx - vertex);
+        CHECK(segment.point == source.get_point(idx));
+        CHECK(segment.radius == source.get_arc(idx).radius);
+        CHECK(segment.orientation == source.get_arc(idx).orientation);
+    }
+    CHECK(prefix.length() + suffix.length() == Approx(source.length()).epsilon(0).margin(1.));
+}
+
+// A cut one unit before an interior vertex or the end is within the is_valid() tolerance
+// without equal XY, and still splits at the vertex.
+TEST_CASE("ArcPolyline distance splitting snaps a cut one unit before a vertex",
+          "[plugins][extrusion][split-by-areas][arc-polyline-split-vertex]")
+{
+    const coord_t unit = scale_i(1.);
+    ArcPolyline source(Points{Point(0, 0), Point(unit, 0), Point(2 * unit, 0)});
+    ArcPolyline prefix, suffix;
+    SECTION("Interior vertex without Z") {
+        source.split_at(distf_t(unit - 1), prefix, suffix);
+        REQUIRE(prefix.size() == 2);
+        REQUIRE(suffix.size() == 2);
+        CHECK(prefix.back() == source.get_point(1));
+        CHECK(suffix.is_valid());
+    }
+    SECTION("Last vertex with Z") {
+        for (size_t idx = 0; idx < source.size(); ++idx)
+            source.set_z_offset(idx, 123);
+        source.split_at(source.length() - 1., prefix, suffix);
+        REQUIRE(prefix.size() == source.size());
+        REQUIRE(suffix.size() == 1);
+        for (size_t idx = 0; idx < source.size(); ++idx) {
+            CHECK(prefix.get_point(idx) == source.get_point(idx));
+            CHECK(prefix.z_offset(idx) == source.z_offset(idx));
+        }
+        CHECK(suffix.front() == source.back());
+        CHECK(suffix.z_offset(0) == source.z_offset(source.size() - 1));
+        // A vertex without a segment is not a valid path.
+        CHECK(suffix.get_arc(0).linear());
+        CHECK_FALSE(suffix.is_valid());
+    }
+    CHECK(suffix.front() == prefix.back());
+    CHECK(prefix.is_valid());
+    CHECK(prefix.length() + suffix.length() == Approx(source.length()).epsilon(0).margin(1.));
+}
+
+// Keep a vertical step when the cut rounds to the same XY but has a different Z offset.
+TEST_CASE("ArcPolyline rounded XY cuts preserve distinct Z offsets",
+          "[plugins][extrusion][split-by-areas][arc-polyline-split-vertex]")
+{
+    const coord_t unit = scale_i(1.);
+    ArcPolyline source(Points{Point(0, 0), Point(unit, 0), Point(2 * unit, 0)});
+    source.set_z_offset(0, 0);
+    source.set_z_offset(1, 10 * unit);
+    source.set_z_offset(2, 20 * unit);
+
+    ArcPolyline prefix, suffix;
+    SECTION("Before the vertex, keep the interpolated Z") {
+        source.split_at(distf_t(unit) - 0.349, prefix, suffix);
+        REQUIRE(prefix.size() == 2);
+        REQUIRE(suffix.size() == 3);
+        CHECK(suffix.get_point(0) == suffix.get_point(1));
+        CHECK(suffix.z_offset(0) < suffix.z_offset(1));
+        CHECK(suffix.z_offset(1) == source.z_offset(1));
+    }
+    SECTION("After the vertex, copy its Z") {
+        source.split_at(distf_t(unit) + 0.349, prefix, suffix);
+        REQUIRE(prefix.size() == 2);
+        REQUIRE(suffix.size() == 2);
+        CHECK(suffix.z_offset(0) == source.z_offset(1));
+    }
+    CHECK(prefix.is_valid());
+    CHECK(suffix.is_valid());
+    CHECK(prefix.back() == source.get_point(1));
+    CHECK(suffix.front() == prefix.back());
+    CHECK(suffix.z_offset(0) == prefix.z_offset(1));
+    CHECK(prefix.length() + suffix.length() == Approx(source.length()).epsilon(0).margin(1.));
+}
+
+// On a multi-point path, projecting beyond an endpoint leaves the opposite half empty.
+// On a one-point path, suffix keeps the requested XY and both halves copy the source Z.
+TEST_CASE("ArcPolyline projections beyond endpoints leave one half empty",
+          "[plugins][extrusion][split-by-areas][arc-polyline-split-vertex]")
+{
+    const coord_t unit = scale_i(1.);
+    SECTION("A one-point path keeps the requested XY and copies the source Z") {
+        ArcPolyline source(Points{Point(unit, 0)});
+        source.set_z_offset(0, 100);
+        Point query(2 * unit, 0);
+        ArcPolyline prefix, suffix;
+        source.split_at(query, prefix, suffix);
+        REQUIRE(prefix.size() == 1);
+        REQUIRE(suffix.size() == 1);
+        CHECK(prefix.get_arc(0).linear());
+        CHECK(suffix.get_arc(0).linear());
+        CHECK_FALSE(prefix.is_valid());
+        CHECK_FALSE(suffix.is_valid());
+        CHECK(query == Point(2 * unit, 0));
+        CHECK(prefix.front() == source.front());
+        CHECK(suffix.front() == query);
+        CHECK(prefix.z_offset(0) == source.z_offset(0));
+        CHECK(suffix.z_offset(0) == source.z_offset(0));
+    }
+    SECTION("A projection beyond an endpoint leaves the opposite half empty") {
+        const bool arc = GENERATE(false, true);
+        using Orientation = Geometry::ArcWelder::Orientation;
+        ArcPolyline source(Points{Point(unit, -unit), Point(unit, 0)});
+        if (arc)
+            source.append(Geometry::ArcWelder::Segment(Point(0, unit), float(unit), Orientation::CCW));
+        else
+            source.append(Point(unit, unit));
+        source.set_z_offset(0, 100);
+        source.set_z_offset(1, 200);
+        source.set_z_offset(2, 300);
+        const bool at_front = GENERATE(false, true);
+        Point query = at_front ? Point(unit, -2 * unit) : source.back() + Point(0, unit);
+        ArcPolyline prefix, suffix;
+        source.split_at(query, prefix, suffix);
+        CHECK(query == (at_front ? source.front() : source.back()));
+        CHECK((at_front ? prefix : suffix).empty());
+        const ArcPolyline &whole = at_front ? suffix : prefix;
+        REQUIRE(whole.size() == source.size());
+        CHECK(whole.is_valid());
+        for (size_t idx = 0; idx < whole.size(); ++idx) {
+            CHECK(whole.get_point(idx) == source.get_point(idx));
+            CHECK(whole.z_offset(idx) == source.z_offset(idx));
+            CHECK(whole.get_arc(idx).radius == source.get_arc(idx).radius);
+            CHECK(whole.get_arc(idx).orientation == source.get_arc(idx).orientation);
+        }
+        CHECK(whole.length() == Approx(source.length()).epsilon(0).margin(1.));
+    }
+}
+
+// Match the first of two equal XY vertices without discarding the vertical step that follows.
+TEST_CASE("ArcPolyline splitting by point keeps a vertical segment at the cut",
+          "[plugins][extrusion][split-by-areas][arc-polyline-split-vertex]")
+{
+    const coord_t unit = scale_i(1.);
+    ArcPolyline source(Points{Point(0, 0), Point(unit, 0), Point(unit, 0), Point(2 * unit, 0)});
+    for (size_t idx = 0; idx < source.size(); ++idx)
+        source.set_z_offset(idx, coord_t(idx) * unit);
+    Point query(unit, 0);
+    ArcPolyline prefix, suffix;
+    source.split_at(query, prefix, suffix);
+    REQUIRE(prefix.size() == 2);
+    REQUIRE(suffix.size() == 3);
+    CHECK(prefix.is_valid());
+    CHECK(suffix.is_valid());
+    CHECK(prefix.back() == query);
+    CHECK(suffix.front() == query);
+    CHECK(suffix.get_point(1) == query);
+    CHECK(prefix.z_offset(1) == unit);
+    CHECK(suffix.z_offset(0) == unit);
+    CHECK(suffix.z_offset(1) == 2 * unit);
+}
 
 TEST_CASE("ArcPolyline distance splitting preserves Z changes at a nearby vertex",
           "[plugins][extrusion][arc-polyline-split-z]")

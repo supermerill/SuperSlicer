@@ -30,14 +30,21 @@
 Polyline operations act on scaled point sequences. ArcPolyline operations keep
 arc metadata aligned with endpoints, including diagnostic centers in Debug;
 translation preserves lengths and accepts a one-point position with no segments.
-Distance splitting walks the original segments, interpolates Z at the cut and
-copies the remaining vertices into independent outputs. Endpoint cleanup may
-remove a short XY segment only when doing so also preserves its Z.
+Distance splitting walks the original segments to find the cut. Point splitting
+uses a matching vertex or projects the query onto the path. Cutting at a vertex
+copies whole segments; cutting within a segment interpolates Z. A cut inside a
+straight segment that rounds onto a vertex XY with a different interpolated Z
+keeps its own point next to that vertex.
 
     ArcPolyline::split_at(distance)
-    |-- walk linear / arc lengths and find the cut
-    |-- interpolate the common endpoint and copy the remaining segments
-    `-- remove a short final prefix segment only when its endpoint Z agrees
+    |-- split_at_index(): copy whole segments if the cut rounds onto a vertex
+    `-- otherwise interpolate the cut; if p1 has over three points and its last segment is
+        shorter than SCALED_EPSILON with equal Z, replace the previous point with the last
+    ArcPolyline::split_at(point)
+    |-- split_at_index(): split directly when a vertex equals point
+    |-- point_to_path_projection(): locate the closest XY when no vertex matches
+    |-- split_at_index(): copy whole segments if the projection lands on an interior vertex
+    `-- otherwise copy segments into p1 up to the projection and interpolate the cut
 */
 namespace Slic3r {
 
@@ -1405,17 +1412,26 @@ void ArcPolyline::split_at(distf_t distance, ArcPolyline &p1, ArcPolyline &p2) c
             Vec2d  v    = (current.point - p1.back()).cast<double>();
             double lsqr = v.squaredNorm();
             if (lsqr > sqr(distance)) {
-#ifdef _DEBUG
-                length_tot_split = current.length;
-#endif
-                Point split_point = p1.back() + Point::round(v * (distance / sqrt(lsqr)));
+                const double fraction = distance / sqrt(lsqr);
+                const Point split_point = p1.back() + Point::round(v * fraction);
+                const coord_t split_z = m_z_offset
+                    ? interpolate((*m_z_offset)[idx - 1], (*m_z_offset)[idx], fraction) : 0;
+                // A short XY segment is still valid when its Z offsets differ.
+                // With SCALED_EPSILON == 1, coincides_with_epsilon() tests against
+                // SCALED_EPSILON / 2 == 0 and never matches, even for equal XY.
+                const bool at_end = SCALED_EPSILON == 1
+                    ? split_point == current.point : split_point.coincides_with_epsilon(current.point);
+                if (at_end && (!m_z_offset || split_z == (*m_z_offset)[idx])) {
+                    split_at_index(idx, p1, p2);
+                    return;
+                }
                 p1.m_path.push_back({split_point, 0, Geometry::ArcWelder::Orientation::Unknown});
                 p2.m_path.push_back({split_point, 0, Geometry::ArcWelder::Orientation::Unknown});
                 p2.m_path.push_back(current);
                 if (m_z_offset) {
                     std::vector<coord_t> &p1_z_offsets = p1.z_offsets_raw_mutable();
                     std::vector<coord_t> &p2_z_offsets = p2.z_offsets_raw_mutable();
-                    p1_z_offsets.push_back(interpolate(p1_z_offsets.back(), (*m_z_offset)[idx], distance / sqrt(lsqr)));
+                    p1_z_offsets.push_back(split_z);
                     p2_z_offsets.push_back(p1_z_offsets.back());
                     p2_z_offsets.push_back((*m_z_offset)[idx]);
                 }
@@ -1434,11 +1450,6 @@ void ArcPolyline::split_at(distf_t distance, ArcPolyline &p1, ArcPolyline &p2) c
                 }
             }
         } else {
-#ifdef _DEBUG
-                length_tot_split = current.length;
-                assert(length_tot_split > 0);
-                Point startp = p1.back();
-#endif
             // Circular segment
             //double angle = Geometry::ArcWelder::arc_angle(path.back().point.cast<double>(), last.point.cast<double>(), last.radius);
             double angle = Geometry::ArcWelder::arc_angle(p1.back().cast<double>(), current.point.cast<double>(), current.radius);
@@ -1451,7 +1462,24 @@ void ArcPolyline::split_at(distf_t distance, ArcPolyline &p1, ArcPolyline &p2) c
                 if (!current.ccw())
                     angle *= -1.;
                 const Vec2d center = Geometry::ArcWelder::arc_center(p1.back().cast<double>(), current.point.cast<double>(), double(current.radius), current.ccw());
-                const Point split_point = p1.back().rotated(angle * (distance / len), Point::round(center));
+                const double fraction = distance / len;
+                const Point split_point = p1.back().rotated(angle * fraction, Point::round(center));
+                const coord_t split_z = m_z_offset
+                    ? interpolate((*m_z_offset)[idx - 1], (*m_z_offset)[idx], fraction) : 0;
+                // An arc cannot be shortened to two endpoints at the same XY. Split at the vertex
+                // on an exact XY match, or on a coincides_with_epsilon() match when Z agrees;
+                // otherwise keep the cut point.
+                if (split_point == current.point ||
+                    (split_point.coincides_with_epsilon(current.point) &&
+                     (!m_z_offset || split_z == (*m_z_offset)[idx]))) {
+                    split_at_index(idx, p1, p2);
+                    return;
+                }
+#ifdef _DEBUG
+                length_tot_split = current.length;
+                assert(length_tot_split > 0);
+                const Point startp = p1.back();
+#endif
                 p1.m_path.push_back({split_point, current.radius, current.orientation });
                 p2.m_path.push_back({split_point, 0, Geometry::ArcWelder::Orientation::Unknown});
                 p2.m_path.push_back(current);
@@ -1474,7 +1502,7 @@ void ArcPolyline::split_at(distf_t distance, ArcPolyline &p1, ArcPolyline &p2) c
                 if (m_z_offset) {
                     std::vector<coord_t> &p1_z_offsets = p1.z_offsets_raw_mutable();
                     std::vector<coord_t> &p2_z_offsets = p2.z_offsets_raw_mutable();
-                    p1_z_offsets.push_back(interpolate(p1_z_offsets.back(), (*m_z_offset)[idx], distance / len));
+                    p1_z_offsets.push_back(split_z);
                     p2_z_offsets.push_back(p1_z_offsets.back());
                     p2_z_offsets.push_back((*m_z_offset)[idx]);
                 }
@@ -1555,7 +1583,7 @@ void ArcPolyline::split_at(distf_t distance, ArcPolyline &p1, ArcPolyline &p2) c
     }
 #ifdef _DEBUG
     assert(p1.m_path.back().point == p2.m_path[0].point);
-    if (p1.size() > 1 && p2.size() > 1 && (!p1.m_path.back().linear() || !p2.m_path[1].linear()) ) {
+    if (length_tot_split > 0) {
         assert(std::abs(p1.m_path.back().radius) == std::abs(p2.m_path[1].radius));
         assert(p1.m_path.back().length ==0 && p2.m_path[1].length > 0);
         coordf_t length_old_p1 = p1.m_path.back().length;
@@ -1586,6 +1614,9 @@ void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
     if (this->m_path.empty())
         return;
 
+#ifdef _DEBUG
+    p1.is_3D = p2.is_3D = this->is_3D && m_z_offset != nullptr;
+#endif
     if (this->size() < 2 || this->m_path.back().point.coincides_with_epsilon(point)) {
         p1 = *this;
         p2.clear();
@@ -1617,6 +1648,23 @@ void ArcPolyline::split_at(Point &point, ArcPolyline &p1, ArcPolyline &p2) const
     //find the line to split at
     Geometry::ArcWelder::PathSegmentProjection result = Geometry::ArcWelder::point_to_path_projection(m_path, point);
     assert(result.segment_id + 1 < this->m_path.size());
+    // When the projection lands on a vertex, keep whole segments: leave p1 empty at the first
+    // vertex, leave p2 empty at the last vertex, or split at an interior vertex.
+    const size_t next = result.segment_id + 1;
+    if (result.point == m_path[result.segment_id].point || result.point == m_path[next].point) {
+        const size_t index = result.point == m_path[next].point ? next : result.segment_id;
+        if (index == 0) {
+            p1.clear();
+            p2 = *this;
+        } else if (index == size() - 1) {
+            p1 = *this;
+            p2.clear();
+        } else {
+            split_at_index(index, p1, p2);
+        }
+        point = result.point;
+        return;
+    }
     // A line has no center. An arc may be centred on the origin, so a null center does not mean a line.
     assert(result.center == Point(0, 0) || !this->m_path[result.segment_id + 1].linear()); // if center defined, then the radius isn't null
     // the point to add is between m_path[result.segment_id] and m_path[result.segment_id + 1]
