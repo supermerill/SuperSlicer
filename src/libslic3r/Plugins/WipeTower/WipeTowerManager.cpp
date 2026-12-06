@@ -6,15 +6,18 @@
    An anchor is a position between extrusions in a tool visit. Only model
    copies can own instance towers; plate paths and entries without a model
    cannot. A request without an owner tower uses the global tower if present.
-   Pure layout reserves bands and tower layers in print order. Services write
+   The contour visit determines its extrusion width. Pure layout reserves bands
+   inside the rectangular contour without moving its sides or front edge. The rear edge
+   follows the layer depth. When the cone extends beyond a layer's rectangle, maintenance
+   adds a closed outer ring along the entire convex hull of the rectangle and cone. Services write
    scaled tower-local roots; maintenance reuses the Monotonic/Grid pattern
    algorithms. All roots are transformed and inserted only after generation.
    Every request that printed something is also bracketed by one speed-ratio save
    before its first leaf and one restore after its last, so the whole tower tool
    change, its T command included, runs at 100% speed.
-   A request flagged floating is laid out with the regular bands when the tower
-   already reaches its Z; above the top it gets its own floating layer, without
-   maintenance, which changes neither depth nor cone.
+   If all floating requests are above their tower's regular top, their layers
+   have no maintenance and change neither its depth nor its cone. Otherwise,
+   all floating requests for that tower are laid out with its regular bands.
    A private tool-visit marker survives vector moves and permits removal of unused
    manager-created visits after insertion, without moving any pending anchor.
    Each pipeline session borrows one Print and its plan. Working state is local
@@ -25,7 +28,9 @@
            |-- add_contour_visits() [mark visits before service edits]
            |-- edit_wipe(), collect_wipe() [EDIT the plan, then COLLECT anchors]
            |-- choose_tower() [find the first model copy served by the request]
-           |-- tower_layers(), layout_tower() [reserve layers and bands]
+           |-- tower_layers() [choose the contour anchor and resolve the line widths]
+           |   `-- maintenance_anchor() [prefer the configured contour tool's visit]
+           |-- layout_tower() [place layers and reserve bands inside the contour]
            |-- generate_wipe() [GENERATE the reserved bands]
            |-- maintenance_root() [fill tower layers between visits]
            |-- transform_root() [place generated roots before transferring them]
@@ -114,9 +119,8 @@ struct RequestCollector {
     std::exception_ptr failure;
 };
 struct TowerLayer {
-    uint32_t group;
-    uint32_t layer;
-    c_wipe_tower_anchor first_owner;
+    // Tool visit that prints this layer's contour and other maintenance.
+    c_wipe_tower_anchor contour;
     LayoutLayerInput input;
 };
 struct GeneratedPart {
@@ -149,11 +153,11 @@ private:
     // Assert that the borrowed payload has a Print and plan, then allocate an empty session.
     std::unique_ptr<EmptySession> pipeline_setup(PluginCall, run_ctx_generate_wipe_tower &payload) const override;
     // Edit visits and dispatch services using the borrowed Print and mutable plan.
-    // Bound contour visits by original tool changes, reserve layouts and catalog only
-    // nonempty towers before transferring generated roots to the plan. Bracket each
-    // request that printed something with one speed-ratio save and restore, so its
-    // tool change runs at 100%. Publish a floating request above the regular tower
-    // top on its own layer without maintenance. A stopped dispatch throws a silent
+    // Bound contour visits by original tool changes, reserve bands inside the contour,
+    // and catalog only nonempty towers before transferring generated roots to the plan.
+    // Bracket each request that printed something with one speed-ratio save and restore, so its
+    // tool change runs at 100%. Publish layers without maintenance for floating requests
+    // only if all are above their tower's regular top. A stopped dispatch throws a silent
     // PluginCancelled, an ordinary dispatch refusal throws runtime_error, and a
     // collector failure rethrows its retained exception. Missing dispatch, invalid
     // input, geometry, allocation or insertion failures throw without transferring
@@ -178,7 +182,10 @@ void add_contour_visits(PrintingPlan &plan, const std::vector<Tower> &towers,
                         const PluginPropertyKey<ForcedVisit> &marker);
 // Remove only marked visits that remain otherwise empty and erase all manager markers.
 void clean_contour_visits(PrintingPlan &plan, const PluginPropertyKey<ForcedVisit> &marker);
-// Scan an owner's layer candidates and attach ordered requests and their resolved widths.
+// Build owned layer inputs in print order, choosing each contour anchor from the edited plan and
+// resolving its width from its tool. Attach ordered requests with their widths and floating flags.
+// Use the thinnest source layer and the smallest sparse height limit of the tools involved.
+// A layer group without a source height throws; the plan and requests stay borrowed.
 std::vector<TowerLayer> tower_layers(const Slic3r::Print &print, const ConstPrintingPlan &plan,
                                     const Tower &tower, uint32_t tower_idx,
                                     const std::vector<CollectedRequest> &requests);
@@ -190,11 +197,19 @@ void insert_speed_command(MutableExtrusionEntity root, OrderedLeafPosition posit
 // Append one fixed point-less speed command to the before events of a tool visit.
 void append_visit_speed_command(storage_handle *storage, PrintingToolGroup tool,
                                 c_extrusion_special_command code, double value);
-// Find the maintenance anchor using the selected contour tool or the first tower visit.
+// Select the first visit of the configured contour tool in the owner's layer group.
+// Otherwise use the earliest enabled part for this tower, or the owner anchor if none.
 c_wipe_tower_anchor maintenance_anchor(const ConstPrintingPlan &plan, const Tower &tower,
-                                       const TowerLayer &layer, const std::vector<CollectedRequest> &requests,
+                                       c_wipe_tower_anchor owner, const std::vector<CollectedRequest> &requests,
                                        uint32_t tower_idx);
-// Append complete local maintenance geometry using the shared Monotonic/Grid generators.
+// Resolve a tower extrusion width for a particular nozzle, defaulting to its diameter.
+double tower_line_width(const Tower &tower, double nozzle);
+// Generate the rectangular contour and fill in an owned local root. When the cone extends
+// beyond the layer rectangle, add a closed outer ring along the entire convex hull of both.
+// Offset that hull for the first-layer brim, using the rectangle alone when it contains the cone.
+// Use the contour tool's width and the shared Monotonic/Grid generators.
+// Limit first-layer speed like object paths.
+// The print and layout stay borrowed; geometry and allocation failures propagate.
 StoredExtrusionEntity maintenance_root(storage_handle *storage, const Slic3r::Print &print,
                                        const Tower &tower, const TowerLayout &layout, size_t layer_idx,
                                        extruder_index_t extruder);
@@ -360,9 +375,9 @@ void WipeTowerManager::pipeline_run(PluginCall call, run_ctx_generate_wipe_tower
         band.tower_catalog_id = tower.catalog_id;
         band.print_z = layer->print_z;
         band.layer_height = layer->height;
-        band.min = {0., reserved->y0};
-        band.max = {tower.footprint.width, reserved->y1};
-        band.entry = {reserved->enter_right ? tower.footprint.width : 0., reserved->y0};
+        band.min = {reserved->side_inset, reserved->y0};
+        band.max = {tower.footprint.width - reserved->side_inset, reserved->y1};
+        band.entry = {reserved->enter_right ? band.max.x : band.min.x, band.min.y};
         band.extrusion_width = reserved->line_width;
         band.outgoing_root = request.has_outgoing ? outgoing.mutable_handle() : nullptr;
         band.incoming_root = request.has_incoming ? incoming.mutable_handle() : nullptr;
@@ -414,7 +429,7 @@ void WipeTowerManager::pipeline_run(PluginCall call, run_ctx_generate_wipe_tower
             if (layouts[t].layers[l].floating)
                 continue;
             const TowerLayer &candidate = candidates[t][layouts[t].layers[l].source_index];
-            const c_wipe_tower_anchor anchor = maintenance_anchor(source, towers[t], candidate, collector.requests, t);
+            const c_wipe_tower_anchor anchor = candidate.contour;
             const extruder_index_t tool = source.group(anchor.group_idx).layer_group(anchor.layer_group_idx).tool_group(anchor.tool_group_idx).extruder_id();
             parts.push_back({anchor, t, true, layouts[t].layers[l].print_z,
                 maintenance_root(call.storage(), print, towers[t], layouts[t], l, tool)});
@@ -623,7 +638,6 @@ void clean_contour_visits(PrintingPlan &plan, const PluginPropertyKey<ForcedVisi
         }
 }
 
-// Build print-ordered owned inputs from borrowed source layers using their minimum height and owner membership; band inputs keep each request's floating flag; involved tools share the smallest resolved sparse limit, missing source heights/config/allocation failures throw without changing ownership.
 std::vector<TowerLayer> tower_layers(const Slic3r::Print &print, const ConstPrintingPlan &plan, const Tower &tower,
                                     const uint32_t tower_idx, const std::vector<CollectedRequest> &requests)
 {
@@ -640,7 +654,10 @@ std::vector<TowerLayer> tower_layers(const Slic3r::Print &print, const ConstPrin
                 height = std::min(height, unscaled(source.layer(i).height()));
             if (source.layer_count() == 0)
                 throw std::invalid_argument("Tower owner layer group has no source layer height.");
-            TowerLayer layer{g, l, owner, {unscaled(source.print_z()), height, 0., {}}};
+            const c_wipe_tower_anchor contour = maintenance_anchor(plan, tower, owner, requests, tower_idx);
+            const extruder_index_t contour_tool = source.tool_group(contour.tool_group_idx).extruder_id();
+            const double contour_width = tower_line_width(tower, print.config().nozzle_diameter.get_at(contour_tool));
+            TowerLayer layer{contour, {unscaled(source.print_z()), height, 0., {}, contour_width}};
             for (uint32_t tool = 0; tool < source.tool_group_count(); ++tool) {
                 const extruder_index_t extruder = source.tool_group(tool).extruder_id();
                 max_height = std::min(max_height, Slic3r::Slicing::max_layer_height_from_nozzle(print.full_print_config(), uint16_t(extruder)));
@@ -652,8 +669,7 @@ std::vector<TowerLayer> tower_layers(const Slic3r::Print &print, const ConstPrin
                     continue;
                 const extruder_index_t extruder = source.tool_group(anchor.tool_group_idx).extruder_id();
                 const double nozzle = print.config().nozzle_diameter.get_at(extruder);
-                const double width = tower.config->wipe_tower_extrusion_width.get_effective_value(nozzle);
-                layer.input.bands.push_back({r, request.request.purge_volume, width > 0. ? width : nozzle, nozzle,
+                layer.input.bands.push_back({r, request.request.purge_volume, tower_line_width(tower, nozzle), nozzle,
                     request.request.floating != 0});
             }
             layers.push_back(std::move(layer));
@@ -697,11 +713,10 @@ void append_visit_speed_command(storage_handle *storage, PrintingToolGroup tool,
         throw std::runtime_error("Cannot append a tower speed command to the incoming visit.");
 }
 
-// Select the earliest enabled tower part in this borrowed layer, otherwise the owner start; prefer the first configured contour-tool visit, falling back only when that tool is absent, without modifying the plan.
-c_wipe_tower_anchor maintenance_anchor(const ConstPrintingPlan &plan, const Tower &tower, const TowerLayer &layer,
+c_wipe_tower_anchor maintenance_anchor(const ConstPrintingPlan &plan, const Tower &tower, const c_wipe_tower_anchor owner,
                                        const std::vector<CollectedRequest> &requests, const uint32_t tower_idx)
 {
-    c_wipe_tower_anchor first = layer.first_owner;
+    c_wipe_tower_anchor first = owner;
     bool has_band = false;
     for (const CollectedRequest &request : requests) {
         if (request.tower_index != tower_idx)
@@ -709,7 +724,7 @@ c_wipe_tower_anchor maintenance_anchor(const ConstPrintingPlan &plan, const Towe
         for (const std::pair<int32_t, c_wipe_tower_anchor> &part : {std::make_pair(request.request.has_outgoing, request.request.outgoing),
                                                                std::make_pair(request.request.has_incoming, request.request.incoming)}) {
             const c_wipe_tower_anchor &a = part.second;
-            if (part.first && a.group_idx == layer.group && a.layer_group_idx == layer.layer &&
+            if (part.first && a.group_idx == owner.group_idx && a.layer_group_idx == owner.layer_group_idx &&
                 (!has_band || std::tie(a.tool_group_idx, a.extrusion_idx) < std::tie(first.tool_group_idx, first.extrusion_idx))) {
                 first = a;
                 has_band = true;
@@ -717,22 +732,26 @@ c_wipe_tower_anchor maintenance_anchor(const ConstPrintingPlan &plan, const Towe
         }
     }
     if (tower.config->wipe_tower_extruder.value > 0) {
-        const ConstPrintingLayerGroup source = plan.group(layer.group).layer_group(layer.layer);
+        const ConstPrintingLayerGroup source = plan.group(owner.group_idx).layer_group(owner.layer_group_idx);
         for (uint32_t t = 0; t < source.tool_group_count(); ++t)
             if (source.tool_group(t).extruder_id() == tower.config->wipe_tower_extruder.value - 1)
-                return {layer.group, layer.layer, t, 0};
+                return {owner.group_idx, owner.layer_group_idx, t, 0};
     }
     return first;
 }
 
-// Generate local brim/perimeter/cone/fill into an owned root using resolved positive flow and explicit speed; first-layer speed is capped then floored like object paths, source owners remain borrowed and geometry/allocation failures propagate.
+double tower_line_width(const Tower &tower, const double nozzle)
+{
+    const double width = tower.config->wipe_tower_extrusion_width.get_effective_value(nozzle);
+    return width > 0. ? width : nozzle;
+}
+
 StoredExtrusionEntity maintenance_root(storage_handle *storage, const Slic3r::Print &print, const Tower &tower,
                                        const TowerLayout &layout, const size_t layer_idx, const extruder_index_t extruder)
 {
     const LayoutLayer &layer = layout.layers[layer_idx];
     const double nozzle = print.config().nozzle_diameter.get_at(extruder);
-    const double requested_width = tower.config->wipe_tower_extrusion_width.get_effective_value(nozzle);
-    const Slic3r::Flow flow = Slic3r::Flow::new_from_width(float(requested_width > 0. ? requested_width : nozzle),
+    const Slic3r::Flow flow = Slic3r::Flow::new_from_width(float(tower_line_width(tower, nozzle)),
         float(nozzle), float(layer.height), 1.f, false);
     double speed = print.config().wipe_tower_speed.value > 0. ? print.config().wipe_tower_speed.value : 80.;
     if (layer_idx == 0) {
@@ -754,8 +773,11 @@ StoredExtrusionEntity maintenance_root(storage_handle *storage, const Slic3r::Pr
     const Slic3r::Polygon rectangle({Slic3r::Point::new_scale(0., 0.), Slic3r::Point::new_scale(tower.footprint.width, 0.),
         Slic3r::Point::new_scale(tower.footprint.width, layer.depth), Slic3r::Point::new_scale(0., layer.depth)});
     Slic3r::Polygon envelope = rectangle;
-    const double radius = layout.cone_base_radius + layer.depth / 2. - layout.cone_slope * layer.print_z;
-    if (layout.cone_base_radius > 0.) {
+    // cone_base_radius is the radius at Z = 0. Subtracting slope times Z leaves
+    // tan(angle/2) times the remaining height, zero at the last regular layer.
+    const double radius = layout.cone_base_radius - layout.cone_slope * layer.print_z;
+    if (radius > 0.) {
+        // Include the rectangular corners so the cone cannot shrink the tower footprint.
         Slic3r::Points points = rectangle.points;
         for (size_t n = 0; n < 80; ++n) {
             const double angle = 2. * PI * double(n) / 80.;

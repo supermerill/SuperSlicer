@@ -94,8 +94,6 @@ void glAssertRecentCallImpl(const char* file_name, unsigned int line, const char
 
 namespace Slic3r {
 
-// Borrow populated print options, sum each source tool's largest destination purge volume, and divide by layer height and width in millimeters.
-// Return a deliberately approximate depth of at least 10 mm, also for non-positive divisors; config remains unchanged, no ownership is taken, and option type errors propagate.
 double wipe_tower_preview_depth(const DynamicPrintConfig& config, double width)
 {
     const ConfigOption* nozzles = config.option("nozzle_diameter");
@@ -106,20 +104,26 @@ double wipe_tower_preview_depth(const DynamicPrintConfig& config, double width)
     if (layer_height <= 0.0 || width <= 0.0)
         return 10.0;
 
-    // A complete matrix supplies source-to-destination volumes; otherwise only destination minima apply.
+    // Independent nozzles use their own prime volume; a shared nozzle can use the pair matrix.
     const size_t n = nozzles->size();
-    const ConfigOption* matrix = config.option("wiping_volumes_matrix");
     const ConfigOption* minimal_purge = config.option("filament_minimal_purge_on_wipe_tower");
-    const bool has_matrix = matrix->size() == n * n;
+    const bool semm = config.option("single_extruder_multi_material")->get_bool();
     double maximum = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        double row_maximum = 0.0;
-        for (size_t j = 0; j < n; ++j) {
-            const double minimum = minimal_purge->get_float(j);
-            const double volume = has_matrix ? std::max(matrix->get_float(i * n + j), minimum) : minimum;
-            row_maximum = std::max(row_maximum, volume);
+    if (!semm) {
+        for (size_t i = 0; i < n; ++i)
+            maximum += minimal_purge->get_float(i);
+    } else {
+        const ConfigOption* matrix = config.option("wiping_volumes_matrix");
+        const bool has_matrix = matrix->size() == n * n;
+        for (size_t i = 0; i < n; ++i) {
+            double row_maximum = 0.0;
+            for (size_t j = 0; j < n; ++j) {
+                const double minimum = minimal_purge->get_float(j);
+                const double volume = has_matrix ? std::max(matrix->get_float(i * n + j), minimum) : minimum;
+                row_maximum = std::max(row_maximum, volume);
+            }
+            maximum += row_maximum;
         }
-        maximum += row_maximum;
     }
     return std::max(maximum / layer_height / width, 10.0);
 }

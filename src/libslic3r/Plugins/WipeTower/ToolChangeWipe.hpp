@@ -1,13 +1,15 @@
 ///|/ Copyright (c) SuperSlicer 2026 Durand Remi @supermerill
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
-/* The tool-change service reports one purge for every change between consecutive
-   tool visits, including empty visits and layer/group boundaries, never before the
-   first visit. It does not emit tool selections: downstream CreateToolChange does.
-   A square matrix sized for the configured tools supplies A->B volume, floored by
+/* The tool-change service considers changes between consecutive tool visits,
+   including empty visits and layer/group boundaries, never before the first visit.
+   It reports a request only for a nonzero volume or a required outgoing part.
+   It does not emit tool selections: downstream CreateToolChange does.
+   Independent nozzles prime with B's minimum. With a shared nozzle (SEMM),
+   a square matrix sized for the configured tools supplies A->B volume, floored by
    B's minimal purge. Without that matrix, A's unload plus B's load components are
    used when both exist, still floored by B's minimum; without either source the
-   larger of A's and B's minima is used. Multi-nozzle volumes are not suppressed.
-   The volume of the eligible object geometry that B prints first is removed from
+   larger of A's and B's minima is used.
+   In SEMM, the volume of the eligible object geometry that B prints first is removed from
    the purge, down to B's minimum: every leaf of an object with wipe_into_objects,
    or sparse infill of a wipe_into_infill region whose perimeters are already
    printed. Nothing is moved or reassigned to another tool, and nothing is
@@ -32,7 +34,7 @@
    visit per other used tool so each filament is loaded and purged once; when at
    least one change was reported, a last floating request unloads the filament
    left at the end of the print, above the tower top when the tower stopped
-   lower. A print without any change reports nothing, so its end G-code unloads. */
+   lower. If no change is reported, the end G-code unloads the filament. */
 #ifndef slic3r_Plugins_WipeTower_ToolChangeWipe_hpp_
 #define slic3r_Plugins_WipeTower_ToolChangeWipe_hpp_
 

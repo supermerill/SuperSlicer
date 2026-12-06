@@ -57,7 +57,10 @@ class ModelObject;
 class ModelVolume;
 enum ModelInstanceEPrintVolumeState : uint8_t;
 
-// Return a deliberately approximate wipe-tower display depth from purge volumes and layer heights.
+// Sum the independent nozzles' minimum prime volumes or, for a shared nozzle (SEMM), each tool's
+// largest purge to any destination. Divide by the smaller of layer_height and the first layer
+// height (ignore a non-positive first layer height), then by the tower width. Return at least
+// 10 mm, including for a non-positive divisor. All options read must exist in the configuration.
 double wipe_tower_preview_depth(const DynamicPrintConfig& config, double width);
 
 // Return appropriate color based on the ModelVolume.

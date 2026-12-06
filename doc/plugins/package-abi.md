@@ -359,8 +359,12 @@ managers publish `slic3r.pipeline` and declare `steps/slic3r_step_wipetower.h = 
 and the wipe service header. Each dispatcher requires the live manager call
 and lends a fresh provider call and storage for that
 operation. Only EDIT receives a mutable plan; COLLECT reports requests by
-value and GENERATE fills manager-owned band roots. A stopped call prevents
-later phases. A Python manager dispatches through its borrowed `WipeTowerPayload`.
+value and GENERATE fills manager-owned band roots. The band's `min` and `max`
+bound the paths, and `max.x - min.x` is the usable width. A chained `entry` may
+lie outside the band: it selects a side and never authorizes an extruded
+connector. The native provider starts the first row at the nearer X edge.
+A stopped call prevents later phases. A Python manager dispatches through its
+borrowed `WipeTowerPayload`.
 
 ### `GCODE_FIRMWARE` and `GCODE_READER`
 

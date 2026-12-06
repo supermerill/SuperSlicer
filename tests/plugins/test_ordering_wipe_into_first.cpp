@@ -586,6 +586,7 @@ TEST_CASE("Wipe-into-first orders sparse infill first in the exported two-cube p
         config.set_num_extruders(2);
         config.set_deserialize_strict({{"wipe_tower", "1"}, {"wipe_tower_x", "40"}, {"wipe_tower_y", "60"},
             {"wipe_tower_width", "20"}, {"wipe_tower_rotation_angle", "0"}, {"wipe_tower_brim_width", "0"},
+            {"single_extruder_multi_material", "1"}, {"single_extruder_multi_material_priming", "0"},
             {"wiping_volumes_matrix", "0,140,140,0"}, {"filament_minimal_purge_on_wipe_tower", "15,15"},
             {"filament_diameter", "1.75,1.75"}, {"extrusion_multiplier", "1,1"},
             {"perimeter_extruder", "1"}, {"infill_extruder", "1"}, {"solid_infill_extruder", "1"},

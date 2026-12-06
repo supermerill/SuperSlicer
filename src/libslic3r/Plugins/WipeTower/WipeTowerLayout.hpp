@@ -6,14 +6,16 @@
    an equal or lower group shares it while the fused depth stays within the
    largest used depth so far, otherwise a layer is stacked above using the
    thinnest source layer's height.
-   Bands reserve connected transverse lines using rounded Flow volume and spacing;
+   Bands reserve connected transverse lines using rounded Flow volume and spacing
+   within the contour, whose sides and front edge stay fixed. Its rear edge follows the depth;
    suffix maxima make the tower no deeper toward its top, with no minimum depth.
    Sparse skipping looks ahead so a later printed layer remains within every
    involved tool limit.
-   A floating band at or below the tower top is laid out with the other bands;
-   above it, its source layer becomes one floating layer holding only that band,
-   added after depth and cone so it changes neither; its own depth is its used
-   depth. The cone base is calculated whenever the configured angle is positive. */
+   If all floating bands are above the regular tower top, each source group with
+   floating bands gets its own layer without a contour. Its depth is its used
+   depth; it does not affect the regular layers or the cone. Otherwise, all
+   floating bands are laid out with the regular bands.
+   The cone base is calculated whenever the configured angle is positive. */
 #ifndef slic3r_Plugins_WipeTower_WipeTowerLayout_hpp_
 #define slic3r_Plugins_WipeTower_WipeTowerLayout_hpp_
 
@@ -26,7 +28,7 @@ struct LayoutBandInput {
     double volume;
     double line_width;
     double nozzle_diameter = 0.4;
-    // True marks a band that may be printed above the tower top; it never makes the tower grow.
+    // True marks a band eligible for a separate layer without a contour.
     bool floating = false;
 };
 struct LayoutLayerInput {
@@ -34,6 +36,8 @@ struct LayoutLayerInput {
     double height;
     double max_height;
     std::vector<LayoutBandInput> bands;
+    // Width of the contour extrusion in millimeters, or zero when there is no contour.
+    double contour_width = 0.;
 };
 struct LayoutBand {
     size_t request_index;
@@ -41,8 +45,10 @@ struct LayoutBand {
     double y1;
     double line_width;
     bool enter_right;
-    // Centre distance between two purge lines: rounded Flow spacing times the extra spacing ratio.
+    // Distance between purge line centers: rounded Flow spacing times the extra spacing ratio.
     double line_spacing = 0.;
+    // Clearance from the center of the contour extrusion to the nearest band row or work line.
+    double side_inset = 0.;
 };
 struct LayoutLayer {
     size_t source_index;
@@ -61,7 +67,10 @@ struct TowerLayout {
     double cone_scale = 1.;
     double cone_slope = 0.;
 };
-// Reserve ordered bands, select printed layers, enforce suffix depth and calculate the cone base whenever the angle is positive; floating bands at or below the regular top are laid out with them, others get one floating layer each after depth and cone.
+// Reserve ordered bands inside the printed layer's contour and return the layers, suffix depth and
+// cone dimensions. Put floating bands on layers without a contour only if all are above
+// the regular tower top. Otherwise, lay them out with the regular bands.
+// Invalid dimensions, including insufficient usable width, throw without changing the inputs.
 TowerLayout layout_tower(double width, double extra_spacing_ratio, bool no_sparse_layers,
                          double cone_angle, const std::vector<LayoutLayerInput> &layers);
 // Calculate the cone base radius and horizontal support scaling using the legacy geometric formula.

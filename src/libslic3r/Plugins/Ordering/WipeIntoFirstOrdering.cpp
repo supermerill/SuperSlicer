@@ -1,7 +1,7 @@
 ///|/ Copyright (c) SuperSlicer 2026 Durand Remi @supermerill
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
-/* ordering.wipe_into_first.default moves the geometry the wipe tower can purge to the front of the
-   visit that follows a tool change, so the tool-change service measures it there:
+/* ordering.wipe_into_first.default moves eligible geometry to the front of the visit after a tool
+   change in either nozzle mode. The tower credits that geometry only in shared-nozzle (SEMM) mode:
     - first the PrintingExtrusions whose region island belongs to an object with wipe_into_objects,
       keeping their relative order; support has no region island and never moves;
     - then the infill bucket of the first island after that block, when a region of it has
@@ -193,7 +193,8 @@ private:
     const char *name_impl() const noexcept override { return "Wipe into first ordering"; }
     const char *description_impl() const noexcept override
     {
-        return "Moves the geometry the wipe tower can purge to the front of the visit after a tool change.";
+        return "Moves eligible geometry to the front after a tool change in either nozzle mode. "
+               "Only a shared nozzle credits it against the tower purge.";
     }
     const char *exclusive_group_impl() const noexcept override { return ""; }
     slicing_step_t step_impl() const noexcept override { return STEP_ORDERING; }
@@ -237,8 +238,8 @@ private:
                     // service, it is skipped without resetting the previous concrete tool.
                     if (tool < 0 || size_t(tool) >= tool_count)
                         continue;
-                    // A real change A->B with neither filament soluble is the only place the
-                    // ordering may help the purge.
+                    // Reorder only real changes between non-soluble filaments in either mode.
+                    // The tower subtracts the moved volume from its purge only in SEMM.
                     if (previous != EXTRUDER_ID_UNKNOWN && previous != tool &&
                         !print_config.filament_soluble.get_at(size_t(previous)) &&
                         !print_config.filament_soluble.get_at(size_t(tool)))
