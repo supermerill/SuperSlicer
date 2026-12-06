@@ -815,6 +815,7 @@ TEST_CASE("Native wipe manager consumes the installed Python wipe provider",
     config.set_deserialize_strict({{"nozzle_diameter", "0.4,0.4"}, {"filament_diameter", "1.75,1.75"},
         {"single_extruder_multi_material", "0"}, {"perimeter_extruder", "1"}, {"infill_extruder", "2"},
         {"wipe_tower", "1"}, {"wipe_tower_x", "40"}, {"wipe_tower_y", "60"},
+        {"wipe_tower_width", "20"}, {"wipe_tower_extrusion_width", "0.6"},
         {"step_wipetower_plugin", "wipe_tower.manager.default"},
         {"wiping_volumes_matrix", "0,140,140,0"}, {"filament_minimal_purge_on_wipe_tower", "15,15"}});
     config.set_num_extruders(2);

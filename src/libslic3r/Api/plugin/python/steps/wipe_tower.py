@@ -88,7 +88,13 @@ class WipeTowerRequest:
 @abi_requires_headers("steps/slic3r_step_wipe_tower_wipe.h")
 @dataclass(frozen=True)
 class WipeTowerBand:
-    """Copied dimensions and two optional, non-owning output roots."""
+    """Copied path bounds and two optional, non-owning output roots.
+
+    The usable width is max.x - min.x. An entry copied from the previous band's
+    exit may lie outside these bounds; use it only to pick a side, never to
+    extrude a connector. The built-in wipe_tower.wipe.toolchange.default
+    provider starts the first row at the nearer X edge.
+    """
 
     tower_catalog_id: int
     print_z: float

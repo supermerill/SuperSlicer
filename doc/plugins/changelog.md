@@ -89,10 +89,13 @@
   and no longer import C++ symbols from the host. Rebuild native facade
   clients against 5.1; existing 5.0 C callers remain compatible.
 
-- `WIPE_TOWER_WIPE` and `STEP_WIPETOWER` now require ABI 3.0. The tower
+- `WIPE_TOWER_WIPE` requires ABI 3.0 and `STEP_WIPETOWER` requires 4.0. The tower
   manager calls typed EDIT, COLLECT and GENERATE operations. Each call
-  has its own provider context and storage. Python keeps Print, plan and
-  wipe data views without exposing callable service operations.
+  has its own provider context and storage. Python exposes Print and plan views
+  and copied wipe data, not the native service table. A band's `min`
+  and `max` bound the paths, with usable width `max.x - min.x`. A chained `entry`
+  may lie outside those bounds; it only selects a side, never an extruded
+  connector. The native provider starts the first row at the nearer X edge.
 
 - `GCODE_FIRMWARE` and `GCODE_READER` use typed provider tables. Firmware
   and `STEP_GCODE` require 7.0; the Reader operation and step headers require

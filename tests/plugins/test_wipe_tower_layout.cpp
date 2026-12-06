@@ -1,7 +1,7 @@
 /* Pure tower layout tests use millimeter values with no plan, plugin runtime or
    generated extrusion dependency. They check whole-line bands, suffix depth,
-   sparse height limits, floating-band placement and the legacy cone formula for
-   any positive angle. */
+   sparse height limits, clearance from the printed contour, floating-band
+   placement and the legacy cone formula for any positive angle. */
 #include <catch2/catch.hpp>
 #include <cmath>
 #include <stdexcept>
@@ -37,6 +37,60 @@ TEST_CASE("Tower layout rounds whole bands and propagates the suffix depth", "[p
     CHECK(result.cone_base_radius == 0.);
     for (size_t i = 1; i < result.layers.size(); ++i)
         CHECK(result.layers[i - 1].depth >= result.layers[i].depth);
+}
+
+// Distinct widths show that a fused band uses the host contour,
+// even if its own contour would fit a narrower tower.
+TEST_CASE("Tower layout insets fused bands from the host contour", "[plugins][wipe-tower][layout]")
+{
+    const std::vector<LayoutLayerInput> groups{
+        {0.2, 0.2, 0.4, {{0, 1., 0.8}}, 1.2},
+        {0.3, 0.2, 0.4, {{1, 1., 1.2}}, 0.8}
+    };
+    const TowerLayout result = layout_tower(20., 1., false, 0., groups);
+    REQUIRE(result.layers.size() == 1);
+    REQUIRE(result.layers[0].bands.size() == 2);
+    CHECK(result.layers[0].bands[0].side_inset == Approx(1.));
+    CHECK(result.layers[0].bands[0].y0 == Approx(1.));
+    CHECK(result.layers[0].bands[1].side_inset == Approx(1.2));
+
+    const TowerLayout standalone = layout_tower(2.2, 1., false, 0., {groups.back()});
+    CHECK(standalone.layers.size() == 1);
+    std::vector<LayoutLayerInput> equal_z = groups;
+    equal_z.back().print_z = equal_z.front().print_z;
+    CHECK_THROWS_WITH(layout_tower(2.2, 1., false, 0., equal_z),
+        "The wipe tower is too narrow to fit purge lines inside its contour.");
+    CHECK_THROWS_AS(layout_tower(2., 1., false, 0., {groups.front()}), std::invalid_argument);
+}
+
+// An equal-Z group that exceeds the depth limit when fused uses its own contour once stacked.
+TEST_CASE("Tower layout insets a stacked band from its own contour", "[plugins][wipe-tower][layout]")
+{
+    const TowerLayout result = layout_tower(20., 1., false, 0., {
+        {0.2, 0.2, 0.4, {{0, 1., 0.8}}, 1.2},
+        {0.2, 0.2, 0.4, {{1, 1., 1.2}}, 0.8}
+    });
+    REQUIRE(result.layers.size() == 2);
+    const LayoutLayer &stacked = result.layers[1];
+    CHECK(stacked.source_index == 1);
+    CHECK(stacked.print_z == Approx(0.4));
+    REQUIRE(stacked.bands.size() == 1);
+    CHECK(stacked.bands[0].request_index == 1);
+    CHECK(stacked.bands[0].side_inset == Approx(1.));
+    CHECK(stacked.bands[0].y0 == Approx(1.));
+}
+
+// A shared-nozzle swap with no purge still needs space on both sides of the work line.
+TEST_CASE("Tower layout keeps rear clearance behind a work line without purge", "[plugins][wipe-tower][layout]")
+{
+    const TowerLayout result = layout_tower(20., 1., false, 0., {{0.2, 0.2, 0.4, {{0, 0., 0.6}}, 0.9}});
+    REQUIRE(result.layers.size() == 1);
+    REQUIRE(result.layers[0].bands.size() == 1);
+    const LayoutBand &band = result.layers[0].bands[0];
+    CHECK(band.y0 == Approx(0.75));
+    CHECK(band.y1 == Approx(0.75));
+    CHECK(result.layers[0].used == Approx(1.5));
+    CHECK(result.layers[0].depth == Approx(1.5));
 }
 
 // Select sparse-layer candidates with look-ahead, checking the first/request layers and accumulated heights against the common tool limit.
@@ -83,9 +137,12 @@ TEST_CASE("Tower cone applies to a thin tower for a positive angle with legacy s
     // A zero angle keeps the cone disabled.
     CHECK(layout_tower(60., 1., false, 0., thin).cone_base_radius == 0.);
     // A floating-only layout has no regular layer to measure, so it produces no cone.
-    const TowerLayout floating = layout_tower(60., 1., false, 60., {{0.8, 0.2, 0.4, {{0, 2., 0.6, 0.4, true}}}});
+    const TowerLayout floating = layout_tower(60., 1., false, 60., {{0.8, 0.2, 0.4, {{0, 2., 0.6, 0.4, true}}, 0.9}});
     REQUIRE(floating.layers.size() == 1);
     CHECK(floating.layers[0].floating);
+    REQUIRE(floating.layers[0].bands.size() == 1);
+    CHECK(floating.layers[0].bands[0].side_inset == 0.);
+    CHECK(floating.layers[0].bands[0].y0 == 0.);
     CHECK(floating.cone_base_radius == 0.);
     // The legacy formula scales a tall thin tower horizontally so the cone spans the width.
     double radius = 0.;

@@ -37,7 +37,7 @@ class WipeProbe(WipeTowerWipePlugin):
         raise RuntimeError("wipe probe found no printable visit")
 
     def generate(self, call, print, plan, request, band):
-        """Verify the copied anchor and write the probe command on the borrowed root."""
+        """Check the anchor and inset band, then write the command on the borrowed root."""
         assert request.private_id in (101, 102) and request.has_outgoing and not request.has_incoming
         assert request.purge_volume == 0.1
         anchor = request.outgoing
@@ -45,9 +45,11 @@ class WipeProbe(WipeTowerWipePlugin):
         assert anchor.extrusion_idx == 0 and tool.extrusion_count() > 0
         assert print.object_count() > 0
         assert band.incoming_root is None and band.outgoing_root is not None
-        assert band.min.x == 0 and band.max.x > 1 and band.layer_height > 0
+        # The test print sets a 20 mm tower with 0.6 mm contour and band lines.
+        assert abs(band.min.x - 0.6) < 1e-6 and abs(band.max.x - 19.4) < 1e-6
+        assert band.layer_height > 0
         if request.private_id == 102:
-            assert band.entry.x == 1
+            assert band.entry.x == 1 and abs(band.entry.y - 0.6) < 1e-6
         band.outgoing_root.custom_gcode(f"; Python wipe request {request.private_id}\n")
         call.report_warning(f"wipe Python generate {request.private_id}")
         return CVec2d(1, band.entry.y) if request.private_id == 101 else None

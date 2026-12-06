@@ -42,6 +42,9 @@ Phase arguments (Print is read-only in every phase):
 Frames and units:
   Band min/max/entry and returned exit are XY millimeters in the tower's local
   frame. Local X lies in [0, W], and increasing Y points toward the open side.
+  The default manager insets the band from the perimeter on layers that have one.
+  The built-in wipe_tower.wipe.toolchange.default provider starts the first row at the X edge
+  nearer to entry.x.
   print_z, layer_height, and extrusion_width are millimeters; purge_volume is
   cubic millimeters. In contrast, geometry points written into output roots use
   Slic3r scaled integer coordinates IN THAT SAME LOCAL FRAME (scale mm before
@@ -56,12 +59,11 @@ Frames and units:
   print_z can therefore differ from
   the anchor group's print_z. The manager sets a root EPropertyZOffset to their
   difference, in scaled coordinates, on both service output and maintenance.
-  A request with a nonzero floating flag never makes the tower grow. The manager
-  lays out the other requests first: a floating request whose source Z is at or
-  below that tower top is laid out with them, exactly like a normal request.
-  Above the top, its band is reserved as the first band of its own floating layer
-  at the source Z; that layer receives no maintenance and changes neither the
-  layer depth nor the cone.
+  The manager lays out requests whose floating flag is zero first. If all
+  floating bands for a tower are above its regular top, each source group with
+  floating bands gets a separate layer at its source Z. These layers receive
+  no maintenance and do not change the depth of regular layers or the cone.
+  Otherwise, all floating bands are laid out with the regular bands.
 
 Output handling:
   Roots start empty and are owned by the manager, not the service's storage.
@@ -137,8 +139,8 @@ typedef struct c_wipe_tower_request {
     int32_t has_outgoing;
     /* Finite nonnegative requested volume in mm3; one band is shared by both parts. */
     double purge_volume;
-    /* Zero: a normal band. Nonzero: this band may be printed above the top of the
-       tower without support, and it never makes the tower grow. */
+    /* Zero: a regular band. Nonzero: eligible for a separate layer without
+       maintenance only if all floating bands for this tower are above its regular top. */
     int32_t floating;
 } c_wipe_tower_request;
 
@@ -149,9 +151,11 @@ typedef struct c_wipe_tower_band {
     /* Platter Z and tower-layer thickness, independent of local XY. */
     double print_z;
     double layer_height;
-    /* Opposite corners [0,W] x [y0,y1] and suggested local starting point. */
+    /* Opposite corners that bound paths; max.x - min.x is the usable width. */
     c_vec2d min;
     c_vec2d max;
+    /* Side hint. A previous exit can be outside the band and must not be joined
+       to the first row by extrusion. */
     c_vec2d entry;
     /* Resolved line width for the incoming tool, or the outgoing tool for an outgoing-only request. */
     double extrusion_width;

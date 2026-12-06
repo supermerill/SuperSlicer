@@ -8,7 +8,8 @@
    placement and Z offsets to the manager and downstream plugins.
 
    The band of one request is filled by one connected zigzag of X lines (the
-   "purge path"). The outgoing part of a request, when present, uses the start of
+   "purge path"). The band's entry picks the nearer X edge but adds no extrusion
+   to reach it. The outgoing part of a request, when present, uses the start of
    that path for the ramming of the old filament; the incoming part uses the rest
    for the purge of the new one. Each leaf carries explicit flow and speed. The
    purge speed ramps from wipe_tower_wipe_starting_speed to wipe_tower_speed over
@@ -19,12 +20,11 @@
    unload and load and the tower maintenance keep their own speeds.
 
    In SEMM, the unload and load also travel along a "work line" inside the band:
-   the line one band line above the end of the ramming, capped at the band top,
-   or the band entry when nothing was rammed. That line is not printed yet, so
-   the filament of the cooling and loading moves is spread over it instead of
-   forming a blob at one position, like WipeTower v1. Each such move keeps the
-   configured filament speed: its duration is |E| / speed, its XY speed is the
-   travelled X distance over that duration, and a positive machine ceiling
+   the line one band line above the end of the ramming, capped at the last row,
+   or the first row when nothing was rammed. The cooling and loading moves spread
+   filament along it instead of forming a blob at one position, like WipeTower v1.
+   Each such move keeps the configured filament speed. Its duration is |E| / speed.
+   Its XY speed is the travelled X distance over that duration. A positive machine ceiling
    shortens the travel to ceiling * duration without ever slowing the filament.
    The ceiling is the smallest positive normal-mode X or Y machine feedrate,
    because the tower may be rotated, or 100 mm/s when neither is positive;
@@ -83,6 +83,7 @@
            EDIT -> invoke_wipe() -> edit_plan() [add the required tool visits]
            COLLECT -> invoke_wipe() -> collect_requests() [copy anchors through the reporter]
            GENERATE -> invoke_wipe() -> generate() [move paths from call storage into band roots]
+                                         `-- purge_path() [start the zigzag inside the band]
 */
 #include "ToolChangeWipe.hpp"
 #include "WipeTowerLayout.hpp"
@@ -246,11 +247,22 @@ void request_toolchange_temperature(storage_handle *storage, StoredExtrusionEnti
 // Add an incoming-filament heater entry event without waiting to a collection.
 void request_incoming_temperature(StoredExtrusionEntity &entity, const Slic3r::PrintConfig &config,
                                   extruder_index_t tool, bool first_layer);
-// Fill the band of one request: ramming and unload in the outgoing root, load and purge in the incoming root.
+// Write ramming and unload to the outgoing root, and load and purge to the incoming root,
+// without taking ownership.
+// Use the incoming tool's flow, or the outgoing tool's flow for an outgoing-only request. Ramp the
+// first four purge rows from the starting speed to the tower speed, scaled for the incoming
+// filament. When pressure advance is enabled for a tool, request zero in the outgoing root and
+// the incoming filament's value in the incoming root.
+// Use the entry only to select the nearer X edge. In SEMM, unload and load travel at band.min.y
+// without ramming, or one row beyond the ramming end, capped at the last row. Their XY speed
+// follows the time required by the filament movement, subject to the machine limit. Purge then
+// resumes at the path cursor. Set exit to the local position suggested for the next band.
+// Throw if an enabled part has no root or if the band cannot fit the required rows.
 void generate(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
               const c_wipe_tower_request &request, const c_wipe_tower_band &band, c_vec2d &exit, PluginCall call);
-// Build the zigzag purge path of a band from its entry point.
-PurgePath purge_path(const c_wipe_tower_band &band, size_t lines);
+// Start the zigzag at the chosen X edge and band.min.y, not at the entry used to choose the side.
+// Join successive rows at alternating edges and return the path with its cursor at the start.
+PurgePath purge_path(const c_wipe_tower_band &band, bool enter_right, size_t lines);
 // Advance along the purge path by length (or to the next X line end), returning the covered points.
 std::vector<c_vec2d> take_path(PurgePath &path, double length, bool stop_at_line_end);
 // Append a geometric leaf with the given role, flow and speed to a root.
@@ -659,28 +671,11 @@ bool is_first_plan_layer(const ConstPrintingPlan &plan, const double print_z)
     return !found || print_z <= first + 1e-6;
 }
 
-// Count the band lines exactly like the manager reservation (same rounded Flow and line spacing), build the zigzag
-// and lay it out: the outgoing root receives the ramming steps from the start of the path, then the SEMM unload; the
-// incoming root receives the SEMM load, then the rest of the path cut at every X line end, with the first four lines
-// ramping from the starting speed to wipe_tower_speed and the whole ramp multiplied by the incoming filament purge
-// factor (its filament_max_wipe_tower_speed percentage, or a fallback by filament type when that value is 0). The
-// ramming, the SEMM unload and load and the tower maintenance keep their own speeds. The manager owns the
-// speed-ratio save and restore commands that bracket the request. The flow is the one of the incoming tool, or of the
-// outgoing tool for an outgoing-only request. The outgoing root asks for no pressure advance while it rams and
-// unloads, and the incoming root asks for the incoming filament value; each request is made only when
-// filament_pressure_advance is enabled for that tool. In SEMM, the unload and load travel along the band's work line: the line
-// one band line above the end of the ramming, capped at the band top, or the band entry when nothing was rammed. That
-// line is not printed yet, so the cooling and loading filament spreads over it instead of forming a blob, and the purge
-// later resumes at the path cursor; the firmware inserts the travel between these non-contiguous leaves. Their XY speed
-// is the travelled distance over the duration imposed by E, shortened to the machine ceiling when one applies.
-// exit receives the last point laid (the entry when nothing is laid). Missing roots or a band too shallow for the
-// computed lines throw.
 void generate(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
               const c_wipe_tower_request &request, const c_wipe_tower_band &band, c_vec2d &exit, PluginCall call)
 {
     if ((request.has_incoming && band.incoming_root == nullptr) || (request.has_outgoing && band.outgoing_root == nullptr))
         throw std::invalid_argument("Tool-change wipe requires the roots of its enabled parts.");
-    exit = band.entry;
     const extruder_index_t incoming = request.has_incoming ?
         plan.group(request.incoming.group_idx).layer_group(request.incoming.layer_group_idx)
             .tool_group(request.incoming.tool_group_idx).extruder_id() : EXTRUDER_ID_UNKNOWN;
@@ -699,14 +694,16 @@ void generate(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
         if (band.max.y - band.min.y + 1e-6 < double(lines) * band.line_spacing)
             throw std::invalid_argument("Tool-change wipe band is too shallow for its rounded flow.");
     }
-    PurgePath path = purge_path(band, lines);
+    const double last_y = band.min.y + (lines == 0 ? 0. : double(lines - 1) * band.line_spacing);
+    // An entry taken from a previous band's exit only chooses the nearer side; do not extrude
+    // the move to the first row.
+    const bool enter_right = band.entry.x > (band.min.x + band.max.x) / 2.;
+    PurgePath path = purge_path(band, enter_right, lines);
     const bool semm = plan.uses_single_extruder_multi_material(config.single_extruder_multi_material.value);
     const double cap = semm ? xy_speed_cap(config) : 0.;
     storage_handle *storage = call.storage();
-    c_vec2d last = band.entry;
-    // The work line starts at the band entry and moves one band line above the end of the ramming
-    // when there is one, staying inside the reserved band.
-    double work_y = band.entry.y;
+    c_vec2d last{enter_right ? band.max.x : band.min.x, band.min.y};
+    double work_y = band.min.y;
     if (request.has_outgoing) {
         // Ramming and unloading move filament without printing, so the outgoing root asks for no
         // pressure advance when the outgoing filament enables the option; an unset value leaves
@@ -725,7 +722,7 @@ void generate(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
             rammed = true;
         }
         if (rammed)
-            work_y = std::min(last.y + band.line_spacing, band.max.y);
+            work_y = std::min(last.y + band.line_spacing, last_y);
         if (semm)
             append_unload(storage, band.outgoing_root, config, outgoing,
                           request.has_incoming ? incoming : EXTRUDER_ID_UNKNOWN,
@@ -759,24 +756,14 @@ void generate(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
     exit = last;
 }
 
-// Lines alternate from the side of the entry (left when the entry is in the left half). The path starts at the entry
-// when it is not already the first line start, so a chained entry gives a short connector. Line i lies at
-// y = band.min.y + i * band.line_spacing. The returned cursor is at the start of the path.
-PurgePath purge_path(const c_wipe_tower_band &band, const size_t lines)
+PurgePath purge_path(const c_wipe_tower_band &band, const bool enter_right, const size_t lines)
 {
     PurgePath path;
-    if (lines == 0)
-        return path;
-    const bool enter_right = band.entry.x > (band.min.x + band.max.x) / 2.;
     for (size_t i = 0; i < lines; ++i) {
         const bool right = enter_right != (i % 2 != 0);
         const double y = band.min.y + double(i) * band.line_spacing;
         const c_vec2d begin{right ? band.max.x : band.min.x, y};
         const c_vec2d end{right ? band.min.x : band.max.x, y};
-        if (i == 0 && (band.entry.x != begin.x || band.entry.y != begin.y)) {
-            path.points.push_back(band.entry);
-            path.line_end.push_back(false);
-        }
         path.points.push_back(begin);
         path.line_end.push_back(false);
         path.points.push_back(end);

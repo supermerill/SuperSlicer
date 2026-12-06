@@ -6,14 +6,22 @@
    tower top above the source Zs. An equal or lower-Z group fuses while the fused
    depth stays within the largest used depth so far, otherwise it stacks above the
    tower top, so a descending group does not pile all its purges into one layer.
-   Whole-line bands and suffix depth are computed without a plan; layers after the
-   last wipe vanish. A floating band at or below the regular tower top takes part
-   in that layout; above it, its source layer becomes one floating layer holding
-   only that band, added after depth and cone so it changes neither.
+   Whole-line bands fit inside the contour. Bands and suffix depth are computed
+   without a plan; layers after the last wipe vanish. If all floating bands are
+   above the regular tower top, each source group with floating bands gets its
+   own layer without a contour. These layers are added after depth and cone are
+   set. Otherwise, all floating bands are laid out with the regular bands.
    Depth is the suffix maximum of the used band depth, with no minimum, so the
    tower never widens upward and never reserves more than its bands need. Cone
    radius/scaling follow WipeTower2 geometry without a dependency on it and are
-   calculated whenever the configured angle is positive. */
+   calculated whenever the configured angle is positive.
+
+       layout_tower()
+           |-- layout_layers() [fuse or stack eligible source groups]
+           |   `-- reserve_bands() [use the printed layer's contour width]
+           |-- finish_layout() [carry depth downward and size the cone]
+           `-- reserve_bands() [append isolated floating layers without a contour]
+*/
 #include "WipeTowerLayout.hpp"
 #include "libslic3r/Flow.hpp"
 #include <algorithm>
@@ -28,18 +36,21 @@ namespace {
 enum class BandSelection { Regular, All, Floating };
 // Return true when one band belongs to a pass with the given selection.
 bool band_selected(const LayoutBandInput &band, BandSelection selection);
-// Append whole-line bands to a tower layer in source request order.
-void reserve_bands(LayoutLayer &layer, double width, double extra_spacing_ratio,
+// Inset the row centers by (contour width + band line width) / 2, or zero without a contour.
+// SEMM uses one nozzle for multiple materials. Append selected bands and reserve rear clearance,
+// including for SEMM tool changes with no purge rows.
+// Throw if the inset leaves no usable tower width.
+void reserve_bands(LayoutLayer &layer, double width, double contour_width, double extra_spacing_ratio,
                    const std::vector<LayoutBandInput> &bands, BandSelection selection);
 // Reserve one pass of tower layers from print-ordered inputs; only bands selected by the pass
-// count, so layers after the last selected band vanish.
+// count, so layers after the last selected band vanish. A fused band has to fit inside the
+// host layer's contour, even if a separate layer with a thinner contour could fit it.
 std::vector<LayoutLayer> layout_layers(double width, double extra_spacing_ratio, bool no_sparse_layers,
                                        const std::vector<LayoutLayerInput> &layers, BandSelection selection);
 // Enforce every layer's suffix depth and calculate the cone base from the final layer whenever the angle is positive.
 void finish_layout(TowerLayout &layout, double width, double cone_angle);
 }
 
-// Read borrowed print-ordered groups with positive source heights, fuse or stack into owned increasing tower layers and enforce suffix depth; a floating band above the regular top gets its own layer after depth and cone, invalid dimensions throw and inputs remain unchanged.
 TowerLayout layout_tower(const double width, const double extra_spacing_ratio, const bool no_sparse_layers,
                          const double cone_angle, const std::vector<LayoutLayerInput> &layers)
 {
@@ -78,7 +89,7 @@ TowerLayout layout_tower(const double width, const double extra_spacing_ratio, c
             // and its band is reserved like the first band of a normal layer. Its depth is its own
             // used depth, since it is never part of the regular suffix depth.
             LayoutLayer layer{i, input.print_z, input.height, 0., 0., {}, true};
-            reserve_bands(layer, width, extra_spacing_ratio, input.bands, BandSelection::Floating);
+            reserve_bands(layer, width, 0., extra_spacing_ratio, input.bands, BandSelection::Floating);
             layer.depth = layer.used;
             result.layers.push_back(std::move(layer));
         }
@@ -97,8 +108,7 @@ bool band_selected(const LayoutBandInput &band, const BandSelection selection)
     return selection == BandSelection::All || band.floating == (selection == BandSelection::Floating);
 }
 
-// Read borrowed nonnegative volumes and positive widths/nozzles, appending owned bands at rounded-flow pitch and volume including connectors; bands outside the pass selection are skipped, invalid flow/allocation failures throw and no source ownership changes.
-void reserve_bands(LayoutLayer &layer, const double width, const double extra_spacing_ratio,
+void reserve_bands(LayoutLayer &layer, const double width, const double contour_width, const double extra_spacing_ratio,
                    const std::vector<LayoutBandInput> &bands, const BandSelection selection)
 {
     for (const LayoutBandInput &band : bands) {
@@ -109,14 +119,21 @@ void reserve_bands(LayoutLayer &layer, const double width, const double extra_sp
         const Slic3r::Flow flow = Slic3r::Flow::new_from_width(float(band.line_width), float(band.nozzle_diameter),
             float(layer.height), 1.f, false);
         const double pitch = flow.spacing() * extra_spacing_ratio;
-        const size_t lines = wipe_band_line_count(band.volume, width, flow.mm3_per_mm(), pitch);
-        const double y1 = layer.used + double(lines) * pitch;
-        layer.bands.push_back({band.request_index, layer.used, y1, band.line_width, layer.bands.size() % 2 != 0, pitch});
-        layer.used = y1;
+        const double inset = contour_width > 0. ? (contour_width + band.line_width) / 2. : 0.;
+        const double usable_width = (width - inset) - inset;
+        if (usable_width <= 0.)
+            throw std::invalid_argument("The wipe tower is too narrow to fit purge lines inside its contour.");
+        const size_t lines = wipe_band_line_count(band.volume, usable_width, flow.mm3_per_mm(), pitch);
+        const double y0 = std::max(inset, layer.bands.empty() ? 0. : layer.bands.back().y1);
+        const double y1 = y0 + double(lines) * pitch;
+        layer.bands.push_back({band.request_index, y0, y1, band.line_width, layer.bands.size() % 2 != 0, pitch, inset});
+        // Keep clearance behind the last row, or behind the work line for SEMM tool changes
+        // without purge rows.
+        const double last_y = lines == 0 ? y0 : y1 - pitch;
+        layer.used = std::max({layer.used, y1, last_y + inset});
     }
 }
 
-// Read borrowed print-ordered groups with positive source heights, fuse or stack their selected bands into owned increasing tower layers, and stop at the last selected band; a close-Z group always fuses with the top layer, an equal or lower-Z group only while the fused depth stays within the largest used depth so far, sparse look-ahead bounds skipped gaps, invalid dimensions throw and inputs remain unchanged.
 std::vector<LayoutLayer> layout_layers(const double width, const double extra_spacing_ratio,
                                        const bool no_sparse_layers, const std::vector<LayoutLayerInput> &layers,
                                        const BandSelection selection)
@@ -158,7 +175,7 @@ std::vector<LayoutLayer> layout_layers(const double width, const double extra_sp
                 layers[i + 1].print_z - top_z <= std::min(common_max, layers[i + 1].max_height) + epsilon)
                 continue;
             LayoutLayer layer{i, input.print_z, input.print_z - top_z, 0., 0., {}, false};
-            reserve_bands(layer, width, extra_spacing_ratio, input.bands, selection);
+            reserve_bands(layer, width, input.contour_width, extra_spacing_ratio, input.bands, selection);
             result.push_back(std::move(layer));
         } else {
             if (!selected)
@@ -169,12 +186,12 @@ std::vector<LayoutLayer> layout_layers(const double width, const double extra_sp
             // far, so a descending group does not pile all its purges into one layer.
             const bool close = input.print_z > top_z;
             LayoutLayer fused = result.back();
-            reserve_bands(fused, width, extra_spacing_ratio, input.bands, selection);
+            reserve_bands(fused, width, layers[fused.source_index].contour_width, extra_spacing_ratio, input.bands, selection);
             if (close || fused.used <= maximum_used + epsilon)
                 result.back() = std::move(fused);
             else {
                 LayoutLayer stacked{i, top_z + input.height, input.height, 0., 0., {}, false};
-                reserve_bands(stacked, width, extra_spacing_ratio, input.bands, selection);
+                reserve_bands(stacked, width, input.contour_width, extra_spacing_ratio, input.bands, selection);
                 result.push_back(std::move(stacked));
             }
         }
