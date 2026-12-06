@@ -15,9 +15,11 @@ They check returning geometry, exact joins and stationary or residual retraction
 targets for open paths and loops, including an empty intermediate layer group.
 Percent cases check stationary and moving retraction targets and nozzle-relative
 inside depths through the same ordered step.
-Tower cases keep the full retract request stationary between paths of the same
-tower, before a path without a plan catalog entry, or before the next layer.
-They allow a moving retraction toward a different plan catalog entry in the same layer.
+Tower cases compare retraction and lift inside the tower, on entry and on departure.
+Internal wipes stay disabled regardless of the travel setting. With the setting
+off, internal retraction stays stationary. An explicit request or a target without
+a catalog entry also retains the stationary request. A real tool change keeps its
+filament moves even with the setting enabled.
 
 The crossing cases slice cubes, obtain region and instance identities from the
 ordered result, then replace the printing plan with controlled printable paths.
@@ -70,6 +72,8 @@ Closed paths and return-to-seam settings share the same continuity and phase che
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <initializer_list>
+#include <limits>
 #include <optional>
 #include <utility>
 #include "libslic3r/ExtrusionEntityCanonical.hpp"
@@ -94,6 +98,7 @@ constexpr const char *CROSSING_WIPE_PLUGIN = "layer_extrusion_edit.wipe.crossing
 constexpr const char *ENTRY_STATE_PLUGIN =
     "layer_extrusion_edit.entry_state.default";
 constexpr const char *TRAVEL_PLUGIN = "layer_extrusion_edit.travel.default";
+constexpr const char *LIFT_PLUGIN = "layer_extrusion_edit.lift.default";
 
 // One gap in the target layer's XY coordinates and its independently stated expected crossing decision.
 struct CrossingGap { Point start; Point end; bool crosses; };
@@ -195,7 +200,7 @@ std::unique_ptr<ExtrusionEntity> make_fragmented_loop(bool wrapped, bool termina
 /* Build one curved printable leaf with distinct endpoint Z offsets. */
 std::unique_ptr<ExtrusionPath> make_arc_path();
 
-/* Build the standard two-path plan with wipe settings enabled and the requested extra perimeter distance. */
+/* Build the standard two-path plan with wipe enabled, applying overrides first. */
 void prepare_wipe_print(Print &print,
                         Model &model,
                         const char *wipe_min = "8",
@@ -204,7 +209,8 @@ void prepare_wipe_print(Print &print,
                         const char *inside_end = "0",
                         const char *wipe_return = "0",
                         const char *retract_before_wipe = "20%",
-                        const char *wipe_extra_perimeter = "0");
+                        const char *wipe_extra_perimeter = "0",
+                        std::initializer_list<ConfigBase::SetDeserializeItem> overrides = {});
 
 /* Read direct and inherited process properties from geometric leaves. */
 void collect_geometric_leaves(
@@ -295,7 +301,8 @@ void prepare_wipe_print(
     const char *inside_end,
     const char *wipe_return,
     const char *retract_before_wipe,
-    const char *wipe_extra_perimeter)
+    const char *wipe_extra_perimeter,
+    const std::initializer_list<ConfigBase::SetDeserializeItem> overrides)
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({
@@ -319,6 +326,7 @@ void prepare_wipe_print(
         {"wipe_extra_perimeter", wipe_extra_perimeter},
         {"use_firmware_retraction", "0"}
     });
+    config.set_deserialize_strict(overrides);
     Slic3r::Test::init_print(
         {Slic3r::Test::TestMesh::cube_20x20x20}, print, model, config);
 
@@ -1739,30 +1747,42 @@ TEST_CASE("Retraction wipe preserves the semantic tool-change request",
     CHECK(retracting->extrusion_axis->toolchange == 1);
 }
 
-// Check the retract target before paths with the same, a different or no plan catalog entry.
-TEST_CASE("Retraction wipe keeps tower-internal retractions stationary",
-          "[plugins][layer-extrusion-edit][retraction][wipe][wipe-tower]")
+// Compare the outgoing and incoming phases and the target travel for each tower boundary.
+TEST_CASE("The wipe tower can suppress ordinary internal retraction and lift",
+          "[plugins][layer-extrusion-edit][retraction][wipe][lift][wipe-tower]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    enum class Gap { Inside, Unprotected, Unowned, Entry, Exit, LayerChange, ToolChange, Enforced };
+    const Gap gap = GENERATE(Gap::Inside, Gap::Unprotected, Gap::Entry, Gap::Exit,
+                             Gap::Unowned, Gap::LayerChange, Gap::ToolChange, Gap::Enforced);
+    const bool external_travel = gap == Gap::Entry || gap == Gap::Exit;
+    const bool toolchange = gap == Gap::ToolChange;
+    CAPTURE(static_cast<int>(gap));
+
     Print print;
     Model model;
-    prepare_wipe_print(print, model, "2");
-    enum class Destination { SameTower, Unowned, OtherOwner };
-    const Destination owner = GENERATE(Destination::SameTower, Destination::Unowned, Destination::OtherOwner);
-    const bool leaving_tower = owner == Destination::OtherOwner;
-    const bool same_tower = owner == Destination::SameTower;
-    CAPTURE(static_cast<int>(owner));
+    prepare_wipe_print(print, model, "2", "0", "0", "0", "0", "20%", "0", {
+        {"nozzle_diameter", "0.4,0.4"},
+        {"retract_length_toolchange", "3,3"},
+        {"wipe_tower_disable_internal_retract_wipe_lift", gap != Gap::Unprotected},
+        {"retract_lift", "0.4"}, {"lift_min", "1"}, {"travel_ramping_lift", "0"},
+        {"retract_lift_first_layer", "0"}, {"retract_lift_top", "All surfaces"},
+        {"retract_lift_above", "0"}, {"retract_lift_below", "0"},
+        {"retract_lift_before_travel", "0"}, {"wipe_lift", "0"},
+        {"retract_layer_change", "1"}, {"only_retract_when_crossing_perimeters", "0"}
+    });
 
     PrintingPlan &plan = print.mutable_printing_plan();
-    const coord_t right = scale_i(same_tower ? 32. : 12.);
-    const Polygon outline({Point(-scale_i(1.), -scale_i(1.)), Point(right, -scale_i(1.)),
-                           Point(right, scale_i(1.)), Point(-scale_i(1.), scale_i(1.))});
+    const coord_t left = scale_i(gap == Gap::Entry ? 19. : -1.);
+    const coord_t right = scale_i(gap == Gap::Exit || gap == Gap::Unowned ? 12. : 32.);
+    const Polygon outline({Point(left, -scale_i(1.)), Point(right, -scale_i(1.)),
+                            Point(right, scale_i(1.)), Point(left, scale_i(1.))});
     const uint32_t tower = plan.add_synthetic_object_instance("Wipe tower", outline);
     REQUIRE(tower != PRINTING_OBJECT_INSTANCE_ID_NONE);
     PrintingGroup &group = plan.groups.front();
     group.printing_catalog_ids.push_back(tower);
     PrintingToolGroup &tool = group.layers.front().tool_groups.front();
-    if (leaving_tower) {
+    if (gap == Gap::Exit) {
         const Polygon destination_outline({Point(scale_i(19.), -scale_i(1.)), Point(scale_i(32.), -scale_i(1.)),
                                            Point(scale_i(32.), scale_i(1.)), Point(scale_i(19.), scale_i(1.))});
         const uint32_t destination = plan.add_synthetic_object_instance("Destination", destination_outline);
@@ -1770,9 +1790,10 @@ TEST_CASE("Retraction wipe keeps tower-internal retractions stationary",
         group.printing_catalog_ids.push_back(destination);
         tool.extrusions.back().printing_catalog_id = destination;
     }
-    if (owner == Destination::Unowned)
+    if (gap == Gap::Unowned)
         tool.extrusions.back().printing_catalog_id = PRINTING_OBJECT_INSTANCE_ID_NONE;
-    for (size_t i = 0; i < (same_tower ? tool.extrusions.size() : 1); ++i) {
+    for (size_t i = gap == Gap::Entry ? 1 : 0;
+         i < (gap == Gap::Exit || gap == Gap::Unowned ? 1 : tool.extrusions.size()); ++i) {
         PrintingExtrusion &extrusion = tool.extrusions[i];
         extrusion.printing_catalog_id = tower;
         extrusion.sregion_island_role = ExtrusionRole::WipeTower;
@@ -1780,13 +1801,54 @@ TEST_CASE("Retraction wipe keeps tower-internal retractions stationary",
             .extrusion_role(RAW_EXTRUSION_ROLE_WIPE_TOWER);
     }
 
-    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, WIPE_PLUGIN});
+    if (gap == Gap::Enforced)
+        entity_view(*tool.extrusions.front().root)
+            .get_or_add(slic3r_api::EPropertyModifier::key).set_enforce_retraction();
 
-    const OrderedExtrusionScope source(find_scope(entity_view(*tool.extrusions.front().root)), scope_property_key());
+    if (toolchange || gap == Gap::LayerChange) {
+        PrintingExtrusion destination = std::move(tool.extrusions.back());
+        tool.extrusions.pop_back();
+        if (gap == Gap::LayerChange) {
+            group.layers.emplace_back();
+            group.layers.back().print_z = scale_i(0.4);
+        }
+        group.layers.back().tool_groups.emplace_back();
+        group.layers.back().tool_groups.back().extruder_id = toolchange ? 1 : 0;
+        group.layers.back().tool_groups.back().extrusions.push_back(std::move(destination));
+    }
+
+    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, WIPE_PLUGIN,
+        ENTRY_STATE_PLUGIN, TRAVEL_PLUGIN, LIFT_PLUGIN});
+
+    const OrderedExtrusionScope source(find_scope(entity_view(
+        *group.layers.front().tool_groups.front().extrusions.front().root)), scope_property_key());
+    const OrderedExtrusionScope target(find_scope(entity_view(
+        *group.layers.back().tool_groups.back().extrusions.back().root)), scope_property_key());
     REQUIRE(source.after().valid());
-    CHECK(find_role(source.after(), RAW_EXTRUSION_ROLE_WIPE).valid() == leaving_tower);
-    CHECK(find_axis_target(source.after(), C_EXTRUSION_AXIS_OPERATION_RETRACT_TO,
-                           leaving_tower ? 0.4 : 2., false).valid());
+    REQUIRE(target.before().valid());
+    REQUIRE(target.travel().valid());
+    CHECK(find_role(source.after(), RAW_EXTRUSION_ROLE_WIPE).valid() == external_travel);
+    CHECK_FALSE(find_role(target.before(), RAW_EXTRUSION_ROLE_WIPE).valid());
+    if (gap != Gap::Inside && gap != Gap::LayerChange) {
+        CHECK(find_axis_target(source.after(), C_EXTRUSION_AXIS_OPERATION_RETRACT_TO,
+                               toolchange ? 3. : external_travel ? 0.4 : 2., toolchange).valid());
+        CHECK(find_axis_target(target.before(), C_EXTRUSION_AXIS_OPERATION_UNRETRACT,
+                               0., toolchange).valid());
+    } else {
+        CHECK_FALSE(find_role(source.after(), RAW_EXTRUSION_ROLE_RETRACT).valid());
+        CHECK_FALSE(find_role(target.before(), RAW_EXTRUSION_ROLE_UNRETRACT).valid());
+    }
+    std::vector<GeometricLeaf> travel;
+    collect_geometric_leaves(target.travel(), std::nullopt, travel);
+    REQUIRE_FALSE(travel.empty());
+    CHECK(travel.back().entity.segment(travel.back().entity.segment_count() - 1).z_offset_b == 0);
+    coord_t max_z_offset = std::numeric_limits<coord_t>::lowest();
+    for (const GeometricLeaf &leaf : travel)
+        for (const c_extrusion_segment &segment : leaf.entity.segments())
+            max_z_offset = std::max({max_z_offset, segment.z_offset_a, segment.z_offset_b});
+    CHECK(max_z_offset == (gap == Gap::Inside || gap == Gap::LayerChange ||
+        gap == Gap::Enforced || toolchange ?
+        0 : scale_i(1.) - scale_i(0.2)));
 }
 
 TEST_CASE("Retraction wipe reverses arcs and interpolates their Z offsets",

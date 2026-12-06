@@ -14,6 +14,8 @@ PrintingToolGroup rather than to a compact scope. Plan-terminal retraction is
 checked separately because it belongs to STEP_EXTRUSION_EDIT.
 Crossing suppression tests the direct gap whatever travel provider is selected,
 including gaps that advanced travel routes with its zone planner.
+The settings checks also require CreateRetraction and CreateRetractionLift
+to declare wipe_tower_disable_internal_retract_wipe_lift.
 Fixture replacements acquire canonical nodes when they enter the plan, before
 the production stage validates them; plugin execution never repairs these trees.
 */
@@ -61,6 +63,22 @@ TEST_CASE("CreateRetraction declares the settings used by crossing decisions",
         CHECK(std::any_of(keys.begin(), keys.end(), [name](const Plugin::UsedConfigKey &key) {
             return key.key == name;
         }));
+    }
+}
+
+// Check the host's read-only list of settings declared by each tower travel provider.
+TEST_CASE("Retraction and lift declare the internal tower travel setting",
+          "[plugins][layer-extrusion-edit][retraction][tower-travel-key]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    for (const char *id : {RETRACTION_PLUGIN, "layer_extrusion_edit.lift.default"}) {
+        CAPTURE(id);
+        const Plugin *plugin = Orchestrator::instance().get_plugin(id);
+        CHECK((plugin != nullptr && std::any_of(
+            plugin->get_used_config_keys().begin(), plugin->get_used_config_keys().end(),
+            [](const Plugin::UsedConfigKey &key) {
+                return key.key == "wipe_tower_disable_internal_retract_wipe_lift";
+            })));
     }
 }
 

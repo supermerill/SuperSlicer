@@ -7,6 +7,9 @@
 
 #include <stdexcept>
 
+#include "libslic3r/Api/plugin/cpp/ConfigViews.hpp"
+#include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
+
 /*
 Compact ordered extrusion-scope implementation
 ==============================================
@@ -17,9 +20,36 @@ then prepending entry phases produces every supported compact layout without a
 second tree-editing mechanism.
 Local endpoint extraction includes validated DEPOSIT leaves, whose single point
 locates a stationary volume request without manufacturing a segment.
+Retraction and lift planners compare copied tower catalog ids to keep their
+travel policy independent of the phase layout and of neighboring layer trees.
+
+    wipe_tower_catalog_id: return the endpoint's tower catalog id, or NONE
+    suppress_internal_tower_travel_effects: return the setting for equal tower ids other than NONE
 */
 
 namespace slic3r_api { namespace LayerExtrusionEdit { namespace ExtrusionScope {
+
+// Read the extrusion's role and copy its catalog id if it is a tower path.
+// Return NONE otherwise; leave the extrusion unchanged.
+uint32_t wipe_tower_catalog_id(const PrintingExtrusion &extrusion);
+
+// For matching non-NONE ids, read the print option and return its value, defaulting to true.
+// Otherwise return false. Leave the config unchanged.
+bool suppress_internal_tower_travel_effects(
+    const Config &config, uint32_t source_tower, uint32_t target_tower);
+
+uint32_t wipe_tower_catalog_id(const PrintingExtrusion &extrusion)
+{
+    return RAW_EXTRUSION_ROLE_HAS(extrusion.role(), RAW_EXTRUSION_ROLE_WIPE_TOWER) ?
+        extrusion.printing_catalog_id() : SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE;
+}
+
+bool suppress_internal_tower_travel_effects(
+    const Config &config, const uint32_t source_tower, const uint32_t target_tower)
+{
+    return source_tower != SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE && source_tower == target_tower &&
+        config.bool_or_default(k_suppress_internal_tower_travel_key, true);
+}
 
 // Borrow geometry and copy its endpoint coordinates; malformed deposits and other segmentless leaves return false without changing the output or ownership, leaving deposit diagnostics to pre-validation.
 bool leaf_endpoints(const ExtrusionEntity &entity, LeafEndpoints &endpoints)

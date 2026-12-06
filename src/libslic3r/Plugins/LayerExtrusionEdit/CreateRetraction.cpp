@@ -18,12 +18,15 @@ regardless of the travel provider. The generated route is not re-examined:
 an ordinary gap that crosses a perimeter can retain a retraction even if its
 route stays inside. Missing provenance keeps ordinary retractions. The crossing
 filter does not suppress explicit requests, tool changes or configured layer changes.
+The wipe_tower_disable_internal_retract_wipe_lift setting skips ordinary requests
+between paths with the same wipe tower catalog entry, including across layers.
+Explicit retraction requests and tool changes are unaffected.
 
     CreateRetraction::prepare() [allocate session summaries in batch order]
     CreateRetraction::prepare_groups() [join the scans before editing]
         `-- prepare_group() -> boundary_state() [copy the first and last scope facts]
     CreateRetraction::edit_group() [use the joined neighbour summaries and edit local phases]
-        |-- decide_boundary() [measure the direct gap and filter ordinary retractions]
+        |-- decide_boundary() [skip suppressed tower travels, then filter ordinary retractions]
         |   |-- planar_gap_mm() [measure the XY distance between the endpoints]
         |   |-- straight_path() [build the direct segment when a crossing test is needed]
         |   `-- CompatibilityPlanner::crosses() [test that segment against perimeter contours]
@@ -152,6 +155,7 @@ struct BoundaryState
     EPropertyModifier modifier{};
     extruder_index_t extruder_id = EXTRUDER_ID_UNKNOWN;
     double normal_retract_target = 0.0;
+    uint32_t wipe_tower_id = SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE;
     TravelConnection::TravelEndpoint travel;
     bool first_object_layer = false;
     bool has_hidden_interior = false;
@@ -246,7 +250,7 @@ double normal_retract_target(const Config &print_config,
                              const GeometricEndpoint &endpoint,
                              CancellationToken cancel);
 
-// Copy the chosen side's position, modifiers and tool and optionally resolve
+// Copy the chosen side's position, modifiers, tool and tower entry, and optionally resolve
 // its retraction target. Propagate lookup failures and PluginCancelled from the token.
 BoundaryState boundary_state(const ScopeEntity &scope,
                              const Config &print_config,
@@ -264,8 +268,10 @@ double planar_gap_mm(const BoundaryState &source,
 bool boundary_toolchange(const PrintingExtrusionScopeProperty &source,
                          const PrintingExtrusionScopeProperty &target);
 
-// Resolve semantic retraction for two valid endpoints. Test the direct segment
-// through the worker's planner to suppress only ordinary interior travel.
+// Resolve semantic retraction for two valid endpoints. When the setting suppresses internal
+// tower travel between paths of the same tower catalog entry, keep explicit and tool-change
+// requests and skip ordinary requests. Otherwise test the direct segment through the worker's
+// planner when interior travel can suppress retraction.
 // Propagate crossing failures or cancellation; throw if the E-axis settings are invalid.
 RetractionDecision decide_boundary(const Config &print_config,
                                    const BoundaryState &source,
@@ -603,6 +609,7 @@ BoundaryState boundary_state(
     state.position = endpoint.position;
     state.modifier = endpoint.modifier;
     state.extruder_id = scope.tool_group.extruder_id();
+    state.wipe_tower_id = ExtrusionScope::wipe_tower_catalog_id(scope.printing_extrusion);
     // Immutable sliced provenance may be read by either side of a layer edge;
     // no extrusion-tree handle escapes this endpoint snapshot.
     state.travel.position = {endpoint.position.x, endpoint.position.y, endpoint.position.z, true};
@@ -660,6 +667,13 @@ RetractionDecision decide_boundary(const Config &print_config,
     decision.toolchange_retraction = actual_toolchange ||
         source.modifier.toolchange_retraction != 0 ||
         target.modifier.toolchange_retraction != 0;
+    const bool explicit_retraction =
+        source.modifier.enforce_retraction != 0 || target.modifier.enforce_retraction != 0;
+    // A configured layer change still counts as ordinary travel inside the tower.
+    if (!decision.toolchange_retraction && !explicit_retraction &&
+        ExtrusionScope::suppress_internal_tower_travel_effects(
+            print_config, source.wipe_tower_id, target.wipe_tower_id))
+        return decision;
     const extruder_index_t retracting_extruder = source.extruder_id != EXTRUDER_ID_UNKNOWN ?
         source.extruder_id : target.extruder_id;
     const double gap = planar_gap_mm(source, target);
@@ -668,9 +682,7 @@ RetractionDecision decide_boundary(const Config &print_config,
     const bool retract_on_layer = print_config.vector_bool_or_default(
         "retract_layer_change", retracting_extruder, false);
     const bool discontinuous = gap >= unscaled(SCALED_EPSILON);
-    const bool forced = decision.toolchange_retraction ||
-        source.modifier.enforce_retraction != 0 ||
-        target.modifier.enforce_retraction != 0 ||
+    const bool forced = decision.toolchange_retraction || explicit_retraction ||
         (layer_change && retract_on_layer);
     const bool crossing_only = print_config.bool_or_default("only_retract_when_crossing_perimeters", false) &&
         !(target.first_object_layer && print_config.bool_or_default("enforce_retract_first_layer", true));
@@ -827,7 +839,8 @@ int32_t CreateRetraction::used_config_keys(raw_used_config_key *keys) const noex
         {"print_retract_length", RAW_CO_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
         {"only_retract_when_crossing_perimeters", RAW_CO_BOOL, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
         {"enforce_retract_first_layer", RAW_CO_BOOL, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
-        {"fill_density", RAW_CO_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE}
+        {"fill_density", RAW_CO_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
+        {ExtrusionScope::k_suppress_internal_tower_travel_key, RAW_CO_BOOL, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE}
     };
     if (keys != nullptr)
         std::copy(std::begin(used_keys), std::end(used_keys), keys);

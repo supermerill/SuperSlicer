@@ -809,6 +809,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE_WITH_SCOPE(
     ((ConfigOptionFloat,                time_start_gcode))
     ((ConfigOptionFloat,                time_toolchange))
     ((ConfigOptionBools,                wipe))
+    ((ConfigOptionBool,                 wipe_tower_disable_internal_retract_wipe_lift))
     ((ConfigOptionFloats,               wiping_volumes_matrix))
     ((ConfigOptionFloats,               wiping_volumes_extruders))
     ((ConfigOptionFloat,                init_z_rotate))

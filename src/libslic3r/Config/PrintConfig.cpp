@@ -2382,6 +2382,7 @@ std::unordered_set<std::string> prusa_export_to_remove_keys = {
 "filament_wipe_only_crossing", // filament override
 "filament_wipe_return", // filament override
 "filament_wipe_speed", // filament override
+"wipe_tower_disable_internal_retract_wipe_lift",
 "wipe_tower_extrusion_width",
 "wipe_tower_rest_in_middle",
 "wipe_tower_speed",

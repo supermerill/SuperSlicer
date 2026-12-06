@@ -1115,6 +1115,7 @@ void init_categories(PrintConfigDef &definition)
         "wipe_tower_extrusion_width",
         "wipe_tower_rest_in_middle",
         "wipe_tower_no_sparse_layers",
+        "wipe_tower_disable_internal_retract_wipe_lift",
         "wipe_tower_speed",
         "wipe_tower_wipe_starting_speed",
         "mmu_segmented_region_interlocking_depth", 
@@ -7180,6 +7181,17 @@ void init_fff_params(PrintConfigDef &definition)
                    "Extrude the excess material into the wipe tower.");
     def->mode = comAdvancedE | comPrusa;
     def->set_default_value(new ConfigOptionBool(false));
+
+    def = definition.add("wipe_tower_disable_internal_retract_wipe_lift", coBool, ptFFF);
+    def->label = L("Disable ordinary retraction and lift inside the wipe tower");
+    def->category = OptionCategory::general;
+    def->invalidates_step = STEP_LAYER_EXTRUSION_EDIT;
+    def->tooltip = L("Disable ordinary travel retraction and Z lift between paths of the same wipe tower. "
+                     "Internal wipes are disabled regardless of this setting. Travel to or from the tower "
+                     "and filament moves for tool changes are unaffected.");
+    def->mode = comNone;
+    def->cli = ConfigOptionDef::nocli;
+    def->set_default_value(new ConfigOptionBool(true));
 
     def = definition.add("wipe_tower_speed", coFloat, ptFFF);
     def->label = L("Wipe Tower Speed");
