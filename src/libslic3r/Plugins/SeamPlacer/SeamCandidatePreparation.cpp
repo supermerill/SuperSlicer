@@ -16,6 +16,23 @@ scoring. They borrow these value-oriented helpers during initialization and
 publish their own immutable results afterward.
 Handles are borrowed: the collector neither owns nor mutates host-owned
 extrusion trees.
+
+A layer island (LayerIsland) is a connected slice area on one layer.
+A region island (LayerRegionIsland) groups regions of that island for a tool and operation.
+The visible surface is the outer surface exposed to air. A neighboring region can hide a
+seam placed along its interface, so candidates away from the interface ends are preferred.
+A full-width zone delimits each loop portion along the interface. A portion counts only
+when its middle is within half a width of the neighbor. That middle joins the other
+non-extreme interface candidates. The entry, exit, and points near them are marked extreme
+because they are close to the visible surface.
+
+    collect_perimeter_loops(): find loops that can supply or receive candidates
+    prepare_loop_candidates(): build points on each source loop
+        |-- add_constraint_candidates(): add painted-constraint endpoints
+        `-- add_boundary_candidates(): add interface middles and ends
+    calculate_layer_attributes(): classify points using nearby slice geometry
+    filter_candidates(): apply the shared preference order
+    project_onto_loop(): find the closest point on a target loop
 */
 
 #include "SeamCandidatePreparation.hpp"
@@ -23,8 +40,10 @@ extrusion trees.
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <utility>
+#include <vector>
 
 #include "libslic3r/Api/plugin/cpp/ClipperViews.hpp"
 #include "libslic3r/Api/plugin/cpp/LineDistancer.hpp"
@@ -50,6 +69,19 @@ struct TreeSummary {
     ExternalGeometry external;
 };
 
+/* One loop curve in object coordinates, with its start distance along the loop. */
+struct LoopCurve {
+    SeamPlacementConstraints::Curve curve;
+    double start = 0;
+};
+
+/* One crossing of the interface zone border: loop distance, crossing direction, and point. */
+struct ZoneCrossing {
+    double position = 0;
+    bool entering = false;
+    c_point point{};
+};
+
 /* Return scaled XY distance; callers decide whether the result is in mm. */
 double point_distance(c_point a, c_point b);
 
@@ -70,11 +102,11 @@ TreeSummary collect_tree(const ExtrusionEntity &entity,
 LayerIsland parent_island(const Layer &layer,
                           const LayerRegionIsland &region_island);
 
-/* Test whether a point lies on or inside a neighboring region surface. */
+/* Test whether a point lies inside or within tolerance of a distinct neighboring region. */
 bool is_boundary_point(const LayerRegionIsland &source, c_point point,
                        double tolerance);
 
-/* Copy neighboring region surfaces into an offset boundary zone. */
+/* Copy distinct neighboring region surfaces into an offset boundary zone. */
 StoredExPolygonCollection boundary_zone(storage_handle *storage,
                                         const LayerRegionIsland &source,
                                         double tolerance);
@@ -83,7 +115,11 @@ StoredExPolygonCollection boundary_zone(storage_handle *storage,
 bool inside_boundary_zone(const StoredExPolygonCollection &zone,
                           c_point point);
 
-/* Add candidates where a loop crosses the neighboring-region boundary zone. */
+/* Add the middle and extreme ends of each interface portion and mark nearby points extreme.
+   A loop without a crossing of the zone border receives no midpoint.
+   The half-width test uses the width selected for the whole loop, not the segment width.
+   Contacts less than a width apart can merge into a portion whose middle fails the distance test.
+   Rounding can miss a crossing that meets the zone border at a shallow angle. */
 void add_boundary_candidates(
     storage_handle *storage, const SeamPlacementConstraints &constraints,
     const LayerRegionIsland &island, const ExtrusionEntity &loop,
@@ -110,7 +146,7 @@ std::vector<CollectedLoop> collect_perimeter_loops(
     const SeamInitialization *run_context);
 
 /* Build the loop's original vertices, painted-constraint endpoints, and
-   neighboring-region transitions in discovery order. Coordinates are stored in
+   region-interface middles and ends in discovery order. Coordinates are stored in
    object-local scaled units; widths and the legacy flow attributes are mm. */
 std::vector<Candidate> prepare_loop_candidates(
     storage_handle *storage, const SeamPlacementConstraints &constraints,
@@ -125,8 +161,9 @@ void calculate_layer_attributes(const LayerRegionIsland &island,
                                 const SeamInitialization *run_context);
 
 /* Apply the common ordered blocker, enforcer, boundary, support, and embedding
-   policy while preserving discovery order. The all-blocked fallback is kept so
-   a provider always retains a usable source candidate. */
+   policy while preserving discovery order. Interface extremes survive only when
+   no non-extreme interface candidate does. The all-blocked fallback is kept so a
+   provider always retains a usable source candidate. */
 void filter_candidates(std::vector<Candidate> &candidates,
                        const SeamInitialization *run_context);
 
@@ -247,14 +284,20 @@ bool is_boundary_point(const LayerRegionIsland &source, c_point point,
     const Layer layer = source.region(0).layer();
     const LayerIsland parent = parent_island(layer, source);
     if (!parent.valid()) return false;
+    // Seed with source regions to skip them even when another group includes them.
+    std::vector<const layer_region_handle *> seen;
+    for (const LayerRegion &region : source.regions())
+        seen.push_back(region.handle());
     for (uint32_t island_index = 0; island_index < parent.region_island_count();
          ++island_index) {
         const LayerRegionIsland other = parent.region_island(island_index);
         if (other.handle() == source.handle()) continue;
         for (uint32_t region_index = 0; region_index < other.region_count();
              ++region_index) {
-            const ExPolygonCollection slices =
-                other.region(region_index).slices();
+            const LayerRegion region = other.region(region_index);
+            if (std::find(seen.begin(), seen.end(), region.handle()) != seen.end()) continue;
+            seen.push_back(region.handle());
+            const ExPolygonCollection slices = region.slices();
             const LineDistancer boundaries(slices);
             if (boundaries.distance_from_lines(point) <= tolerance ||
                 boundaries.distance_from_lines(point, true) < 0)
@@ -274,14 +317,20 @@ StoredExPolygonCollection boundary_zone(storage_handle *storage,
     const LayerIsland parent = parent_island(layer, source);
     if (!parent.valid()) return geometry;
     const ClipperContext clip(storage);
+    // Offset each neighbor once, even when perimeter and fill groups share it.
+    std::vector<const layer_region_handle *> seen;
+    for (const LayerRegion &region : source.regions())
+        seen.push_back(region.handle());
     for (uint32_t island_index = 0; island_index < parent.region_island_count();
          ++island_index) {
         const LayerRegionIsland other = parent.region_island(island_index);
         if (other.handle() == source.handle()) continue;
         for (uint32_t region_index = 0; region_index < other.region_count();
              ++region_index) {
-            const ExPolygonCollection slices =
-                other.region(region_index).slices();
+            const LayerRegion region = other.region(region_index);
+            if (std::find(seen.begin(), seen.end(), region.handle()) != seen.end()) continue;
+            seen.push_back(region.handle());
+            const ExPolygonCollection slices = region.slices();
             for (const ExPolygon polygon : slices) {
                 ClipperOperand subject = clip(polygon);
                 ClipperOperand expanded = clipper_offset(subject, tolerance);
@@ -309,9 +358,14 @@ void add_boundary_candidates(
     const SeamInitialization *run_context)
 {
     InitializationCancellation::check(run_context);
+    // The wider zone delimits the portion; the half-width test checks only its middle.
     const StoredExPolygonCollection zone =
-        boundary_zone(storage, island, scale_d(width / 2));
+        boundary_zone(storage, island, scale_d(width));
     if (zone.empty()) return;
+
+    // Flatten the loop into object-coordinate curves in traversal order.
+    std::vector<LoopCurve> curves;
+    double loop_length = 0;
     std::function<void(const ExtrusionEntity &)> visit;
     visit = [&](const ExtrusionEntity &node) {
         for (uint32_t segment_index = 0;
@@ -323,63 +377,10 @@ void add_boundary_candidates(
             segment.point_a.y -= shift.y;
             segment.point_b.x -= shift.x;
             segment.point_b.y -= shift.y;
-            const SeamPlacementConstraints::Curve curve =
-                SeamPlacementConstraints::Curve::from_segment(segment);
-            std::vector<double> cuts;
-            for (const ExPolygon polygon : zone) {
-                const std::function<void(const Polygon &)> intersect =
-                    [&](const Polygon &edge_loop) {
-                        for (size_t edge_index = 0;
-                             edge_index < edge_loop.size(); ++edge_index) {
-                            InitializationCancellation::check_periodic(
-                                run_context, edge_index);
-                            c_extrusion_segment edge{};
-                            edge.point_a = edge_loop[edge_index];
-                            edge.point_b =
-                                edge_loop[(edge_index + 1) % edge_loop.size()];
-                            curve.intersection_cuts(
-                                SeamPlacementConstraints::Curve::from_segment(
-                                    edge),
-                                cuts);
-                        }
-                    };
-                intersect(polygon.contour());
-                for (uint32_t hole_index = 0;
-                     hole_index < polygon.hole_size(); ++hole_index)
-                    intersect(polygon.hole(hole_index));
-            }
-            std::sort(cuts.begin(), cuts.end());
-            cuts.erase(std::unique(cuts.begin(), cuts.end(),
-                                   [](double left, double right) {
-                                       return std::abs(left - right) < 1e-12;
-                                   }),
-                       cuts.end());
-            const double epsilon = curve.length() > 0 ?
-                std::min(1e-4, 1.0 / curve.length()) : 0;
-            size_t cut_index = 0;
-            for (const double cut : cuts) {
-                InitializationCancellation::check_periodic(
-                    run_context, cut_index++);
-                if (cut < 0 || cut > 1) continue;
-                const bool before = inside_boundary_zone(
-                    zone, curve.point(std::max(0.0, cut - epsilon)));
-                const bool after = inside_boundary_zone(
-                    zone, curve.point(std::min(1.0, cut + epsilon)));
-                if (before == after) continue;
-                Candidate candidate;
-                candidate.point = curve.point(cut);
-                candidate.width = width;
-                candidate.boundary = true;
-                const c_point platter = {
-                    candidate.point.x + shift.x, candidate.point.y + shift.y};
-                const SeamPlacementConstraints::Status status =
-                    constraints.classify_point(loop, platter, scale_d(width));
-                candidate.blocked =
-                    status == SeamPlacementConstraints::Status::Blocked;
-                candidate.enforced =
-                    status == SeamPlacementConstraints::Status::Enforced;
-                out.push_back(candidate);
-            }
+            curves.push_back(
+                {SeamPlacementConstraints::Curve::from_segment(segment),
+                 loop_length});
+            loop_length += curves.back().curve.length();
         }
         for (uint32_t child_index = 0; child_index < node.child_count();
              ++child_index) {
@@ -389,6 +390,113 @@ void add_boundary_candidates(
         }
     };
     visit(loop);
+    if (loop_length <= 0) return;
+
+    // Record every crossing of the zone border with its direction.
+    std::vector<ZoneCrossing> crossings;
+    for (const LoopCurve &loop_curve : curves) {
+        InitializationCancellation::check(run_context);
+        const SeamPlacementConstraints::Curve &curve = loop_curve.curve;
+        std::vector<double> cuts;
+        for (const ExPolygon polygon : zone) {
+            const std::function<void(const Polygon &)> intersect =
+                [&](const Polygon &edge_loop) {
+                    for (size_t edge_index = 0;
+                         edge_index < edge_loop.size(); ++edge_index) {
+                        InitializationCancellation::check_periodic(
+                            run_context, edge_index);
+                        c_extrusion_segment edge{};
+                        edge.point_a = edge_loop[edge_index];
+                        edge.point_b =
+                            edge_loop[(edge_index + 1) % edge_loop.size()];
+                        curve.intersection_cuts(
+                            SeamPlacementConstraints::Curve::from_segment(
+                                edge),
+                            cuts);
+                    }
+                };
+            intersect(polygon.contour());
+            for (uint32_t hole_index = 0;
+                 hole_index < polygon.hole_size(); ++hole_index)
+                intersect(polygon.hole(hole_index));
+        }
+        std::sort(cuts.begin(), cuts.end());
+        cuts.erase(std::unique(cuts.begin(), cuts.end(),
+                               [](double left, double right) {
+                                   return std::abs(left - right) < 1e-12;
+                               }),
+                   cuts.end());
+        const double epsilon = curve.length() > 0 ?
+            std::min(1e-4, 1.0 / curve.length()) : 0;
+        size_t cut_index = 0;
+        for (const double cut : cuts) {
+            InitializationCancellation::check_periodic(
+                run_context, cut_index++);
+            if (cut < 0 || cut > 1) continue;
+            const bool before = inside_boundary_zone(
+                zone, curve.point(std::max(0.0, cut - epsilon)));
+            const bool after = inside_boundary_zone(
+                zone, curve.point(std::min(1.0, cut + epsilon)));
+            if (before == after) continue;
+            crossings.push_back({loop_curve.start + cut * curve.length(),
+                                 after, curve.point(cut)});
+        }
+    }
+
+    // Build an interface candidate at point with the loop width, extreme flag and painted state.
+    const auto interface_candidate = [&](const c_point point,
+                                         const bool extreme) {
+        Candidate candidate;
+        candidate.point = point;
+        candidate.width = width;
+        candidate.boundary = true;
+        candidate.extreme = extreme;
+        const SeamPlacementConstraints::Status status =
+            constraints.classify_point(
+                loop, {point.x + shift.x, point.y + shift.y}, scale_d(width));
+        candidate.blocked = status == SeamPlacementConstraints::Status::Blocked;
+        candidate.enforced =
+            status == SeamPlacementConstraints::Status::Enforced;
+        return candidate;
+    };
+
+    // An entry followed by an exit bounds one portion. The allowance covers
+    // the integer rounding of the offset perimeter and of the middle point.
+    const double touch_tolerance = scale_d(width / 2) + 2 * SCALED_EPSILON;
+    std::vector<Candidate> added;
+    std::vector<c_point> ends;
+    for (size_t index = 0; index < crossings.size(); ++index) {
+        InitializationCancellation::check_periodic(run_context, index);
+        const ZoneCrossing &entry = crossings[index];
+        const ZoneCrossing &leaving = crossings[(index + 1) % crossings.size()];
+        if (!entry.entering || leaving.entering) continue;
+        double portion = leaving.position - entry.position;
+        if (portion <= 0) portion += loop_length;
+        const double middle_position =
+            std::fmod(entry.position + portion / 2, loop_length);
+        // The first curve starts at zero, so a preceding curve always exists.
+        const LoopCurve &host = *std::prev(std::upper_bound(
+            curves.begin(), curves.end(), middle_position,
+            [](const double position, const LoopCurve &curve) {
+                return position < curve.start;
+            }));
+        const double host_length = host.curve.length();
+        const c_point middle = host.curve.point(host_length > 0 ?
+            (middle_position - host.start) / host_length : 0);
+        if (!is_boundary_point(island, middle, touch_tolerance)) continue;
+        added.push_back(interface_candidate(middle, false));
+        added.push_back(interface_candidate(entry.point, true));
+        added.push_back(interface_candidate(leaving.point, true));
+        ends.push_back(entry.point);
+        ends.push_back(leaving.point);
+    }
+
+    // Mark vertices within one width of an end as extreme; they sit at the visible corner.
+    for (Candidate &candidate : out)
+        for (const c_point end : ends)
+            if (point_distance(candidate.point, end) < scale_d(width))
+                candidate.extreme = true;
+    out.insert(out.end(), added.begin(), added.end());
 }
 
 void add_constraint_candidates(const SeamPlacementConstraints &constraints,
@@ -540,14 +648,23 @@ void filter_candidates(std::vector<Candidate> &candidates,
             candidates.begin(), candidates.end(),
             [](const Candidate &candidate) { return !candidate.enforced; }),
             candidates.end());
-    const bool boundary = std::any_of(
+    // Keep an interface end only if no non-extreme interface candidate survived painting.
+    const bool hidden_boundary = std::any_of(
+        candidates.begin(), candidates.end(),
+        [](const Candidate &candidate) {
+            return candidate.boundary && !candidate.extreme;
+        });
+    const bool boundary = hidden_boundary || std::any_of(
         candidates.begin(), candidates.end(),
         [](const Candidate &candidate) { return candidate.boundary; });
     InitializationCancellation::check(run_context);
     if (boundary)
         candidates.erase(std::remove_if(
             candidates.begin(), candidates.end(),
-            [](const Candidate &candidate) { return !candidate.boundary; }),
+            [hidden_boundary](const Candidate &candidate) {
+                return !candidate.boundary ||
+                    (hidden_boundary && candidate.extreme);
+            }),
             candidates.end());
     const bool supported = std::any_of(
         candidates.begin(), candidates.end(),

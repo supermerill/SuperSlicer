@@ -35,9 +35,12 @@ and stores candidates in scaled object-local XY by subtracting the instance
 shift from scaled platter XY. Effective external-perimeter loops supply
 loop-owned candidates, and every bound perimeter loop is a projection target;
 a genuine internal perimeter uses the island fallback assembled from finalized
-external-loop sets. A loop may have both roles. Painted constraints and
-neighboring-region boundaries add endpoints and analytically located transition
-points, rounded to scaled integer coordinates and reclassified there.
+external-loop sets. A loop may have both roles. Painted constraints add
+endpoints, and interfaces with neighboring regions add the middle of each
+shared portion, preferred over its ends but not over other non-extreme interface
+candidates. These analytically located points are rounded to scaled integer
+coordinates and reclassified there. An internal perimeter projects the retained
+external candidates, which can include those middles.
 
 Each initialize() call collects and validates loops, then builds one visibility
 model per object requiring visibility in this session. These local models are

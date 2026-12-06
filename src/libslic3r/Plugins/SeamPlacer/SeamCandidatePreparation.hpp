@@ -49,6 +49,10 @@ struct Candidate {
     bool blocked = false;
     bool enforced = false;
     bool boundary = false;
+    /* True when this candidate lies within one width of an interface end,
+       close to the visible surface. filter_candidates() removes extremes
+       whenever a non-extreme interface candidate survives. */
+    bool extreme = false;
     size_t stable_order = 0;
 };
 
@@ -70,8 +74,8 @@ std::vector<CollectedLoop> collect_perimeter_loops(
     const ExtrusionEntity &root, raw_extrusion_role inherited_role,
     const SeamInitialization *run_context = nullptr);
 
-/* Generate ordered geometric, painted-constraint, and boundary candidates for
-   one external perimeter loop. */
+/* Generate ordered geometric, painted-constraint, and region-interface
+   candidates for one external perimeter loop. */
 std::vector<Candidate> prepare_loop_candidates(
     storage_handle *storage, const SeamPlacementConstraints &constraints,
     const LayerRegionIsland &island, const ExtrusionEntity &loop,
@@ -83,7 +87,8 @@ void calculate_layer_attributes(const LayerRegionIsland &island,
                                 std::vector<Candidate> &candidates,
                                 const SeamInitialization *run_context = nullptr);
 
-/* Apply the common blocker/enforcer/boundary/overhang/embedding policy. */
+/* Apply the common blocker/enforcer/boundary/overhang/embedding policy;
+   remove interface extremes whenever a non-extreme interface candidate survives. */
 void filter_candidates(std::vector<Candidate> &candidates,
                        const SeamInitialization *run_context = nullptr);
 

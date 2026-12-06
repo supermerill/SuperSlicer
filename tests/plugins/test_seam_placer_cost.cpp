@@ -482,12 +482,19 @@ LayerRegionIsland *attach_native_source(CostFixture &fixture)
         layer.island(0).regions_islands().size() - 1);
 }
 
-LayerRegion *add_neighbor_region(CostFixture &fixture, const ExPolygon &area)
+// Add one neighboring slice and publish its own perimeter group on the source's layer island.
+LayerRegion *add_neighbor_region(CostFixture &fixture, const ExPolygon &area,
+                                 extruder_index_t perimeter_tool = 0);
+
+LayerRegion *add_neighbor_region(CostFixture &fixture, const ExPolygon &area,
+                                 extruder_index_t perimeter_tool)
 {
     Layer &layer = *fixture.region->layer();
     PrintRegionConfig config = fixture.region->region().config();
     config.set_deserialize_strict(
         "perimeters", std::to_string(fixture.region->region().config().opt_int("perimeters") + 1));
+    if (perimeter_tool != 0)
+        config.set_deserialize_strict("perimeter_extruder", std::to_string(perimeter_tool + 1));
     const PrintRegion *print_region = &fixture.prepared.print.register_print_region(config);
     PrintObjectRegions &associations = *const_cast<PrintObjectRegions *>(
         fixture.object->shared_regions());
@@ -499,7 +506,7 @@ LayerRegion *add_neighbor_region(CostFixture &fixture, const ExPolygon &area)
     ApiInternal::LayerRegionAccess::surfaces_mutable(region).set(
         slices, stPosInternal | stDensSolid);
     layer.island(0).mutable_regions_islands().emplace_back(
-        new LayerRegionIsland({&region}, 0));
+        new LayerRegionIsland({&region}, perimeter_tool));
     return &region;
 }
 
@@ -1452,8 +1459,9 @@ TEST_CASE("Cost seam boundary uses half the effective width and follows filter p
     const c_point point = fixture.local(placer.place_seam(
         extrusion.root(), fixture.region_view(), extrusion.root().front()));
     if (gap < 0.2) {
+        // The middle of the shared portion wins over its ends at y = +-1.4.
         CHECK(point.x == scale_i(5));
-        CHECK(std::abs(unscaled(point.y)) == Approx(1.2).margin(0.002));
+        CHECK(unscaled(point.y) == Approx(0).margin(0.002));
     } else {
         CHECK(point.x == scale_i(-5));
         CHECK(point.y == scale_i(-5));
@@ -1472,6 +1480,58 @@ TEST_CASE("Cost seam boundary uses half the effective width and follows filter p
     CHECK(enforced.y == scale_i(-5));
     CHECK(unscaled(enforced.x) >= -3.01);
     CHECK(unscaled(enforced.x) <= -0.99);
+}
+
+// Adjacent slices share the edge x = 5.2. The external loop follows it half a width away.
+// The inner loop must project that same midpoint, even when the interface spans the loop start.
+TEST_CASE("Cost seam centers external and inner seams on a shared region edge",
+          "[plugins][seam-placer][cost][boundary]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    CostFixture fixture({{"seam_visibility", "0"}, {"seam_angle_cost", "0"},
+                         {"seam_travel_cost", "0"}, {"perimeter_extruder", "1"},
+                         {"infill_extruder", "1"}});
+    const ExPolygons source_slices{rectangle_expolygon(-5.2, -5.2, 5.2, 5.2)};
+    ApiInternal::LayerRegionAccess::slices_mutable(*fixture.region) = source_slices;
+    ApiInternal::LayerRegionAccess::surfaces_mutable(*fixture.region).set(
+        source_slices, stPosInternal | stDensSolid);
+    Layer &layer = *fixture.region->layer();
+    ApiInternal::LayerAccess::set_islands(layer, {rectangle_expolygon(-5.2, -5.2, 10, 5.2)});
+    fixture.source_ptr = attach_native_source(fixture);
+    LayerRegion *neighbor = add_neighbor_region(
+        fixture, rectangle_expolygon(5.2, -5.2, 10, 5.2), 1);
+    ExtrusionEntity exterior = rectangle_loop(-5, -5, 5, 5);
+    SECTION("Interface inside the loop's traversal") {}
+    SECTION("Interface crosses the loop start") {
+        // The start is inside the wider zone but too far from the neighbor to tie the midpoint.
+        exterior = ExtrusionEntity(false, ArcPolyline(Points{
+            Point::new_scale(4.9, 5), Point::new_scale(-5, 5), Point::new_scale(-5, -5),
+            Point::new_scale(5, -5), Point::new_scale(5, 5), Point::new_scale(4.9, 5)}));
+    }
+    SECTION("Separate perimeter tools and a shared infill tool") {
+        REQUIRE(fixture.region->region().config().opt_int("perimeter_extruder") == 1);
+        REQUIRE(neighbor->region().config().opt_int("perimeter_extruder") == 2);
+        REQUIRE(fixture.region->region().config().opt_int("infill_extruder") == 1);
+        REQUIRE(neighbor->region().config().opt_int("infill_extruder") == 1);
+        layer.island(0).fill_regions(layer);
+        layer.island(0).get_or_add_region_island({fixture.region, neighbor}, 0);
+        REQUIRE(layer.island(0).regions_islands().size() == 3);
+    }
+    fixture.add(exterior, RAW_EXTRUSION_ROLE_EXTERNAL_PERIMETER);
+    fixture.add(rectangle_loop(-4.6, -4.6, 4.6, 4.6), RAW_EXTRUSION_ROLE_PERIMETER);
+    // Read the views after both additions: appending may move earlier extrusions.
+    const slic3r_api::PrintingExtrusion external = fixture.extrusion(0);
+    const slic3r_api::PrintingExtrusion inner = fixture.extrusion(1);
+    const slic3r_api::SeamPlacer placer = create_cost_session(fixture.prepared.print);
+
+    const c_point external_point = fixture.local(placer.place_seam(
+        external.root(), fixture.region_view(), external.root().front()));
+    CHECK(external_point.x == scale_i(5));
+    CHECK(unscaled(external_point.y) == Approx(0).margin(0.002));
+    const c_point inner_point = fixture.local(placer.place_seam(
+        inner.root(), fixture.region_view(), inner.root().front()));
+    CHECK(unscaled(inner_point.x) == Approx(4.6).margin(0.002));
+    CHECK(unscaled(inner_point.y) == Approx(0).margin(0.002));
 }
 
 TEST_CASE("Cost seam finds boundary transitions in nested line and arc segments",
@@ -2265,6 +2325,37 @@ TEST_CASE("Aligned candidate filtering preserves ordered preference stages",
     all_blocked[1].blocked = true;
     slic3r_api::SeamPlacement::CandidatePreparation::filter_candidates(all_blocked);
     CHECK(all_blocked.size() == 2);
+}
+
+TEST_CASE("Candidate filtering keeps interface extremes only as a fallback",
+          "[plugins][seam-placer][boundary]")
+{
+    using slic3r_api::SeamPlacement::CandidatePreparation::Candidate;
+    // Build a minimal 0.4 mm candidate with the given interface, extreme, and blocked flags.
+    const auto make = [](const bool boundary, const bool extreme, const bool blocked) {
+        Candidate candidate;
+        candidate.width = 0.4;
+        candidate.boundary = boundary;
+        candidate.extreme = extreme;
+        candidate.blocked = blocked;
+        return candidate;
+    };
+
+    // A non-extreme middle removes both ends and the non-interface point.
+    std::vector<Candidate> preferred{make(true, true, false), make(true, false, false),
+                                     make(false, false, false), make(true, true, false)};
+    preferred[1].stable_order = 1;
+    slic3r_api::SeamPlacement::CandidatePreparation::filter_candidates(preferred);
+    REQUIRE(preferred.size() == 1);
+    CHECK(preferred.front().stable_order == 1);
+
+    // Blocking the middle leaves both ends and removes the non-interface point.
+    std::vector<Candidate> fallback{make(true, true, false), make(true, false, true),
+                                    make(false, false, false), make(true, true, false)};
+    slic3r_api::SeamPlacement::CandidatePreparation::filter_candidates(fallback);
+    REQUIRE(fallback.size() == 2);
+    CHECK(fallback[0].extreme);
+    CHECK(fallback[1].extreme);
 }
 
 TEST_CASE("Aligned seam rejects repeated initialization and invalid requests",
