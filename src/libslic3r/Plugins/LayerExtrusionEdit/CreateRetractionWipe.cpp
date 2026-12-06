@@ -36,7 +36,9 @@ Retraction-wipe implementation
 CreateRetractionWipe distributes the part of a retraction remaining after the
 stationary amount configured by retract_before_wipe over recently printed
 motion. It runs in the ordered layer-edit step after retraction requests have
-been created.
+been created. The wipe_min setting gives the requested base length. A percentage
+uses the travel needed for the remaining retraction, at the same filament per
+millimetre of travel used to distribute retraction along the wipe.
 
 ExtrusionScopeHelpers.hpp defines a scope as printable content with optional
 transition phases: travel moves to the scope, before holds its approach events,
@@ -1113,7 +1115,14 @@ void add_outgoing_wipe(
             return;
     }
 
-    const double base_length_mm = total_retraction / retraction_per_mm;
+    const double before_percent = print_config.vector_percent_or_default(
+        "retract_before_wipe", extruder_id, 0.0);
+    const double initial_retraction = std::clamp(
+        total_retraction * before_percent, 0.0, total_retraction);
+    const double movable_retraction =
+        std::max(0.0, total_retraction - initial_retraction);
+    // A percentage wipe_min uses the travel needed for the remaining retraction.
+    const double base_length_mm = movable_retraction / retraction_per_mm;
     double wipe_length_mm =
         print_config.vector_effective_float_or_percent_or_default(
             "wipe_min", extruder_id, base_length_mm, base_length_mm);
@@ -1180,14 +1189,8 @@ void add_outgoing_wipe(
         retract.get_mutable(EPropertyExtrusionAxis::key);
     if (mutable_axis == nullptr)
         throw std::runtime_error("The source Retract lost its E-axis request.");
-    const double before_percent = print_config.vector_percent_or_default(
-        "retract_before_wipe", extruder_id, 0.0);
-    const double initial_retraction = std::clamp(
-        total_retraction * before_percent, 0.0, total_retraction);
     mutable_axis->value = initial_retraction;
 
-    const double movable_retraction =
-        std::max(0.0, total_retraction - initial_retraction);
     const distf_t retracting_distance = scale_d(
         movable_retraction / retraction_per_mm);
     const distf_t total_wipe_length = wipe.local_length();

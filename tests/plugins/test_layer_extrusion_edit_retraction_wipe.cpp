@@ -13,8 +13,9 @@ source-owner boundaries, complete fragmented loops, and wipes across layer trans
 The crossing cases run both wipe passes around entry-state and travel generation.
 They check returning geometry, exact joins and stationary or residual retraction
 targets for open paths and loops, including an empty intermediate layer group.
-Percent cases check stationary and moving retraction targets and nozzle-relative
-inside depths through the same ordered step.
+Percent cases check stationary and moving retraction targets, a percentage
+wipe_min sized on the retraction left after the stationary part, and
+nozzle-relative inside depths through the same ordered step.
 Tower cases compare retraction and lift inside the tower, on entry and on departure.
 Internal wipes stay disabled regardless of the travel setting. With the setting
 off, internal retraction stays stationary. An explicit request or a target without
@@ -1567,6 +1568,50 @@ TEST_CASE("Before-wipe percent sets the stationary retraction target",
             CHECK(leaf.extrusion_axis->value == Approx(2.));
         }
         CHECK(retracting_leaves == (setting.second == 2. ? 0 : 1));
+    }
+}
+
+// Check wipe length and filament targets with none, half or all of the retraction stationary.
+TEST_CASE("Percent wipe_min follows the retraction left after the stationary part",
+          "[plugins][layer-extrusion-edit][retraction][wipe]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    // 0.95 * retract_speed 40 / wipe_speed 80 gives 0.475 mm of filament per wiped mm.
+    constexpr double retraction_per_mm = 0.475;
+    struct Case { const char *before; double stationary; };
+    for (const Case &setting : {Case{"0%", 0.}, Case{"50%", 1.}, Case{"100%", 2.}}) {
+        CAPTURE(setting.before);
+        Print print;
+        Model model;
+        prepare_wipe_print(print, model, "150%", "0", "0", "0", "0", setting.before, "0",
+                           {{"wipe_speed", "80"}});
+        PrintingToolGroup &tool = print.mutable_printing_plan().groups.front()
+            .layers.front().tool_groups.front();
+        run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, WIPE_PLUGIN});
+        OrderedExtrusionScope source(find_scope(entity_view(*tool.extrusions.front().root)),
+                                     scope_property_key());
+        CHECK(find_axis_target(source.after(), C_EXTRUSION_AXIS_OPERATION_RETRACT_TO, setting.stationary, false).valid());
+        const double moving = 2. - setting.stationary;
+        const slic3r_api::MutableExtrusionEntity wipe = find_role(source.after(), RAW_EXTRUSION_ROLE_WIPE);
+        // With no remaining retraction, wipe_min contributes zero and wipe_extra_perimeter is zero.
+        if (moving == 0.) {
+            CHECK_FALSE(wipe.valid());
+            continue;
+        }
+        REQUIRE(wipe.valid());
+        std::vector<GeometricLeaf> leaves;
+        collect_geometric_leaves(wipe, std::nullopt, leaves);
+        distf_t total_length = 0.0;
+        distf_t retracting_length = 0.0;
+        for (const GeometricLeaf &leaf : leaves) {
+            total_length += leaf.entity.local_length();
+            if (leaf.extrusion_axis) {
+                CHECK(leaf.extrusion_axis->value == Approx(2.));
+                retracting_length += leaf.entity.local_length();
+            }
+        }
+        CHECK(unscaled(retracting_length) == Approx(moving / retraction_per_mm).epsilon(1e-4));
+        CHECK(unscaled(total_length) == Approx(1.5 * moving / retraction_per_mm).epsilon(1e-4));
     }
 }
 
