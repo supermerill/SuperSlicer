@@ -9,6 +9,12 @@
 // Import makes a version available for selection; it does not schedule installation.
 // A separate selection schedules installation for the next launch because the current
 // process may still hold plugin libraries open.
+// PluginSync snapshots also combine installed metadata and startup load
+// reports to identify incompatible installations without reading files.
+//
+// PluginSync::incompatible_installation_replacement()
+//     has_incompatible_installation() checks installed metadata and load issues.
+//     best_available() selects the first verified compatible version, newest first.
 //
 // cache_plugin_directory() / cache_plugin_archive()
 //     start_plugin_change() reserves the package change until completion.
@@ -336,6 +342,16 @@ void PluginSync::sort_available()
     }
 }
 
+const PluginAvailable *PluginSync::incompatible_installation_replacement() const
+{
+    if (is_bundled_exact() || !has_incompatible_installation())
+        return nullptr;
+
+    const PluginAvailable *best = best_available();
+    return best != nullptr && (best->package_version != installed_version.package_version ||
+                              best->slicer_version != installed_version.slicer_version) ? best : nullptr;
+}
+
 const PluginAvailable *PluginSync::best_available() const
 {
     for (const PluginAvailable &version : available_packages) {
@@ -343,6 +359,18 @@ const PluginAvailable *PluginSync::best_available() const
             return &version;
     }
     return nullptr;
+}
+
+bool PluginSync::has_incompatible_installation() const
+{
+    if (!is_installed)
+        return false;
+    return installed_metadata.compatibility.status == PluginApiCompatibilityStatus::Incompatible ||
+        (load_report && std::any_of(load_report->issues.begin(), load_report->issues.end(),
+            [](const PluginPackageLoadIssue &issue) {
+                return issue.code == PluginPackageLoadErrorCode::ApiHeaderVersionMismatch ||
+                       issue.code == PluginPackageLoadErrorCode::MissingAbiExport;
+            }));
 }
 
 bool PluginSync::installation_pending() const

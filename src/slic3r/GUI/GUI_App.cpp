@@ -1076,16 +1076,7 @@ void GUI_App::post_init()
     if (plugin_updater != nullptr && plater_ != nullptr) {
         bool incompatible_installed_package = false;
         for (const PluginSync &plugin : plugin_updater->plugins()) {
-            if (!plugin.is_installed)
-                continue;
-            bool incompatible = plugin.installed_metadata.compatibility.status ==
-                                PluginApiCompatibilityStatus::Incompatible;
-            if (plugin.load_report) {
-                for (const PluginPackageLoadIssue &issue : plugin.load_report->issues)
-                    incompatible = incompatible || issue.code == PluginPackageLoadErrorCode::ApiHeaderVersionMismatch ||
-                                   issue.code == PluginPackageLoadErrorCode::MissingAbiExport;
-            }
-            if (incompatible) {
+            if (plugin.has_incompatible_installation()) {
                 incompatible_installed_package = true;
                 break;
             }
