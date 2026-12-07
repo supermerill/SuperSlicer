@@ -153,13 +153,13 @@ static void start_new_slicer_or_gcodeviewer(const NewSlicerInstanceType instance
 			my_path = (bin_path.parent_path() / ((instance_type == NewSlicerInstanceType::Slicer) ? SLIC3R_APP_CMD : GCODEVIEWER_APP_CMD)).string();
 			args.emplace_back(my_path.c_str());
 		}
-		std::string to_open;
-		if (!paths_to_open.empty()) {
-			for (const auto& file : paths_to_open) {
-				to_open = into_u8(file);
-				args.emplace_back(to_open.c_str());
-			}
-		}
+		std::vector<std::string> files_to_open;
+		files_to_open.reserve(paths_to_open.size());
+		for (const wxString& file : paths_to_open)
+			files_to_open.emplace_back(into_u8(file));
+		// Take pointers only after the vector is done growing so the strings stay in place until wxExecute returns.
+		for (const std::string& file : files_to_open)
+			args.emplace_back(file.c_str());
 		if (instance_type == NewSlicerInstanceType::Slicer && single_instance)
 			args.emplace_back("--single-instance");
 		if (delete_after_load && !paths_to_open.empty())
