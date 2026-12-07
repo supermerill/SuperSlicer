@@ -12,9 +12,11 @@ Register the built-in semantic retraction providers.
 CreateRetraction consumes the compact roots produced by CreateTransitionScope.
 For every real boundary it writes a semantic Retract event into the source
 scope's after phase and writes an Unretract event into the target scope's
-before phase. Tool-selection flags choose the E-axis settings but do not make
-this provider emit a physical selection command. It never creates scopes,
-phase children or travel geometry.
+before phase. A tool selection is an ordinary boundary for this provider: it
+uses the normal settings, and the tool-change providers declared in
+ToolChangeRetract.hpp complete these events. An explicit toolchange_retraction
+modifier still selects the tool-change length. This provider never creates
+scopes, phase children or travel geometry.
 
 Input requirements
 ------------------

@@ -28,19 +28,62 @@
    its parking position (cooling tube, cooling moves, skinnydip, toolchange
    temperature) and loads the new one before its purge; the cooling and loading
    moves travel along the band so the filament spreads instead of forming a blob.
-   When B opens its layer, EDIT
-   adds an empty visit of A at the start of that layer so the ramming is printed at
-   the change Z. SEMM priming adds, before the first visit of the print, one empty
-   visit per other used tool so each filament is loaded and purged once; when at
+   With wipe_tower_rest_in_middle, a change between adjacent visits on a multi-nozzle
+   printer also has an outgoing part unless an unresolved visit separates the tools.
+   Without ramming the part neither deposits material nor moves A to the tower.
+   The contour goes to the configured tool if it visits the layer, or to the
+   first visit anchored to a tower part otherwise. In that case A prints the
+   contour before the change if its outgoing part has the first anchor.
+   When B opens its layer, EDIT adds an empty visit of A at the start of that
+   layer so the outgoing part is printed at the change Z. SEMM priming adds,
+   before the first visit of the print, one empty visit per other used tool so
+   each filament is loaded and purged once; when at
    least one change was reported, a last floating request unloads the filament
    left at the end of the print, above the tower top when the tower stopped
-   lower. If no change is reported, the end G-code unloads the filament. */
+   lower. If no change is reported, the end G-code unloads the filament.
+
+   To ask whether two adjacent visits require an outgoing part:
+       const OutgoingPart needs_outgoing(print, plan);
+       if (needs_outgoing(source_tool, destination_tool)) { ... }
+   Pass only directly consecutive visits. EDIT can also ask about the two
+   tools before deciding whether to repeat the outgoing visit at the new Z. */
 #ifndef slic3r_Plugins_WipeTower_ToolChangeWipe_hpp_
 #define slic3r_Plugins_WipeTower_ToolChangeWipe_hpp_
 
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"
+#include "libslic3r/Api/plugin/c/slic3r_printing_plan.h"
+
+namespace Slic3r { class Print; }
+namespace slic3r_api { class ConstPrintingPlan; }
 
 namespace slic3r_api::WipeTower {
+// Cache the shared-nozzle mode and wipe_tower_rest_in_middle (from the print's default object
+// settings) for the plan. Read the outgoing tool's ramming setting on each applicable call. The
+// Print and its configuration must stay alive and unchanged while the predicate is used.
+class OutgoingPart
+{
+public:
+    // Resolve shared-nozzle operation from the plan and the rest position from the print defaults.
+    OutgoingPart(const Slic3r::Print &print, const ConstPrintingPlan &plan);
+
+    // Test an adjacent pair of visits. Unknown, equal or unconfigured tools never require
+    // an outgoing part. A configured tool index is less than the number of nozzles. Ramming is
+    // read for the source (outgoing) tool; shorter ramming vectors use the first entry, or
+    // false if empty.
+    bool operator()(extruder_index_t source, extruder_index_t destination) const;
+
+    // Return whether the plan swaps materials in a single nozzle.
+    bool semm() const { return m_semm; }
+
+    // Return whether nozzles should park above the contour centre.
+    bool rest_in_middle() const { return m_rest_in_middle; }
+
+private:
+    const Slic3r::Print &m_print;
+    bool m_semm;
+    bool m_rest_in_middle;
+};
+
 // Register the non-exclusive tool-change wipe service.
 void register_tool_change_wipe_plugin(orchestrator_handle *orchestrator);
 }

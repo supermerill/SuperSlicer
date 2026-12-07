@@ -25,20 +25,23 @@ Prerequisites
 Mutations and guarantees
 ------------------------
 
-During prepare_group(), each worker applies one ramp across all outgoing Wipe leaves
-owned by its layer, including motion without retraction. The ramp covers the last
-wipe_lift_length of the total wipe, capped to that length. When both settings are
-positive, the first point keeps its path Z and every following Z is the maximum
-of the preceding wipe Z and the original path Z plus the ramp, across all leaves.
-For planar wipes the final increase is wipe_lift; for non-planar wipes the final
-Z is the running maximum of path Z plus ramp rather than necessarily that increase.
-The host barrier then makes the final wipe Z available before run()
-shapes incoming travels. During run(), a worker modifies only target.travel in
-its own layer; it never reads or mutates a neighboring layer's extrusion tree.
+During prepare_group(), each worker applies one ramp across the outgoing Wipe leaves
+of each phase that do not carry disable_lift, including motion without retraction.
+A wipe already ramped and marked by its producer is left as written. The ramp
+covers the last wipe_lift_length of the selected leaves, capped to their total
+length. When both settings are positive, the first point keeps its path Z and
+every following Z is the maximum of the preceding selected wipe Z and its
+original path Z plus the ramp. For planar wipes the last selected point rises
+by wipe_lift; for non-planar wipes it takes the running maximum instead.
+The host barrier publishes the source summary before edit_group() shapes the
+incoming travel. If a retracting phase ends in geometry, its last geometric
+Z can contribute to the travel start, even if this provider did not ramp that
+leaf. A worker modifies only the incoming travel of its own layer and does
+not read neighboring layers' extrusion trees.
 
-The travel always returns to its original destination Z. Layer entry snapshots
-therefore remain valid even though the nozzle may start the travel at the Z
-left by a progressive wipe lift.
+The travel ends at its original destination Z, except when a positive
+max_print_height caps that destination. The source wipe or lift may change
+the start Z without changing the original destination XY.
 */
 
 #include "libslic3r/Api/plugin/c/slic3r_orchestrator.h"

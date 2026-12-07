@@ -10,8 +10,10 @@ CreateRetraction tests
 The cases verify the compact-scope contract first: a source owns Retract in
 after, while the target owns Unretract in before. Physical tool selection is
 tested separately through CreateToolChange because it belongs to the target
-PrintingToolGroup rather than to a compact scope. Plan-terminal retraction is
-checked separately because it belongs to STEP_EXTRUSION_EDIT.
+PrintingToolGroup rather than to a compact scope. A tool selection uses the
+ordinary settings here; its dedicated retraction and restart extra are tested
+with the tool-change providers. Plan-terminal retraction is checked separately
+because it belongs to STEP_EXTRUSION_EDIT.
 Start-filament scripts belong after incoming travel, before the final
 approach or unretraction when present. Without a scope the tool group owns them.
 Crossing suppression tests the direct gap whatever travel provider is selected,
@@ -489,16 +491,13 @@ TEST_CASE("Tool changes remain semantic when their retraction target is zero",
     CHECK(target_events.empty());
 }
 
-TEST_CASE("Tool-change restart extra follows the selected extruder",
+TEST_CASE("Tool changes use the ordinary retraction settings",
           "[plugins][layer-extrusion-edit][retraction][toolchange]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     Print print;
     Model model;
-    prepare_print(print, model, "2", "3");
-    PrintConfig &config = const_cast<PrintConfig &>(print.config());
-    config.retract_restart_extra_toolchange.set(
-        std::vector<double>{0.2, -0.3});
+    prepare_print(print, model, "2", "3", {{"retract_restart_extra", "0.1,0.15"}});
 
     PrintingLayerGroup &layer = print.mutable_printing_plan().groups.front()
         .layers.front();
@@ -519,17 +518,20 @@ TEST_CASE("Tool-change restart extra follows the selected extruder",
         find_scope(entity_view(
             *layer.tool_groups.back().extrusions.front().root)),
         scope_property_key());
+    // Only the transition-scope and retraction plugins run here, so expect the ordinary request
+    // (length 2.0, toolchange == 0); dedicated providers handle tool-change values.
     const slic3r_api::EPropertyExtrusionAxis *retract_axis =
         source.after().get(slic3r_api::EPropertyExtrusionAxis::key);
     REQUIRE(retract_axis != nullptr);
-    CHECK(retract_axis->value == Approx(3.0));
-    CHECK(retract_axis->toolchange == 1);
+    CHECK(retract_axis->value == Approx(2.0));
+    CHECK(retract_axis->toolchange == 0);
 
     const slic3r_api::EPropertyExtrusionAxis *unretract_axis =
         target.before().get(slic3r_api::EPropertyExtrusionAxis::key);
     REQUIRE(unretract_axis != nullptr);
-    CHECK(unretract_axis->restart_extra == Approx(-0.3));
-    CHECK(unretract_axis->toolchange == 1);
+    // The restart extra still belongs to the incoming tool.
+    CHECK(unretract_axis->restart_extra == Approx(0.15));
+    CHECK(unretract_axis->toolchange == 0);
 }
 
 TEST_CASE("Empty tool visits remain visible between printable scopes",

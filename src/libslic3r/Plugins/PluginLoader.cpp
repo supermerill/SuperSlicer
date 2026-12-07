@@ -149,6 +149,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Plugins/LayerExtrusionEdit/FanSpeedup.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/FirstLayerFan.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/FirstLayerFlow.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/ToolChangeRetract.hpp"
 #include "libslic3r/Plugins/Ordering/DefaultOrdering.hpp"
 #include "libslic3r/Plugins/SkirtBrim/DefaultBrimSkirtTrim.hpp"
 #include "libslic3r/Plugins/SkirtBrim/DefaultBrimGenerator.hpp"
@@ -185,6 +186,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Plugins/Surface/TopSurfaceExpansion.hpp"
 #include "libslic3r/Plugins/Support/SupportDemandBridgeInfillRemoval.hpp"
 #include "libslic3r/Plugins/Support/SupportDemandBridgeRemoval.hpp"
+#include "libslic3r/Plugins/WipeTower/ToolChangeRetract.hpp"
 #include "libslic3r/Plugins/WipeTower/ToolChangeUnretract.hpp"
 #include "libslic3r/Plugins/WipeTower/ToolChangeWipe.hpp"
 #include "libslic3r/Plugins/WipeTower/WipeTowerManager.hpp"
@@ -917,6 +919,8 @@ void register_builtin_plugins(orchestrator_handle *orchestrator)
         slic3r_api::WipeTower::register_wipe_tower_manager_plugin);
     register_builtin_plugin(orchestrator, "wipe_tower.wipe.toolchange.default",
         slic3r_api::WipeTower::register_tool_change_wipe_plugin);
+    register_builtin_plugin(orchestrator, "wipe_tower.toolchange_retract.default",
+        slic3r_api::WipeTower::ToolChangeRetractPlugin::register_tower_tool_change_retract_plugin);
     register_builtin_plugin(orchestrator, "wipe_tower.toolchange_unretract.default",
         slic3r_api::WipeTower::ToolChangeUnretractPlugin::register_tool_change_unretract_plugin);
     register_builtin_plugin(orchestrator, "seam_placer.aligned",
@@ -944,6 +948,10 @@ void register_builtin_plugins(orchestrator_handle *orchestrator)
     register_builtin_plugin(orchestrator, "layer_extrusion_edit.lift.default",
         slic3r_api::LayerExtrusionEdit::CreateRetractionLiftPlugin::
             register_create_retraction_lift_plugin);
+    register_builtin_plugin(orchestrator, "layer_extrusion_edit.toolchange_retract.default",
+        slic3r_api::LayerExtrusionEdit::ToolChangeRetractPlugin::register_tool_change_retract_plugin);
+    register_builtin_plugin(orchestrator, "layer_extrusion_edit.toolchange_lift.default",
+        slic3r_api::LayerExtrusionEdit::ToolChangeRetractPlugin::register_tool_change_lift_plugin);
     register_builtin_plugin(orchestrator, "layer_extrusion_edit.entry_state.default",
         slic3r_api::LayerExtrusionEdit::DefaultLayerEntryStatePlugin::register_default_layer_entry_state_plugin);
     register_builtin_plugin(orchestrator, "layer_extrusion_edit.travel.default",

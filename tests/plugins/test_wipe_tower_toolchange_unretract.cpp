@@ -1,16 +1,34 @@
 /* wipe_tower.toolchange_unretract.default rewrites the semantic tool-change unretraction that
-   CreateRetraction placed in the before phase of a visit that starts on the wipe tower. These
-   tests build compact plans through the real transition, retraction and unretraction-wipe
-   plugins: the tower content is a hand-built tower path, the tool history is exercised with
-   repeated tool visits, and the speed ceiling is resolved from the print defaults or from a
-   sliced object region. Generated fixture paths are copied into canonical nodes
-   when they enter the plan, matching the production stage boundary. One export
-   test checks that Marlin 2 reaches the tower again after a filament script
-   lifts or parks, before restoring E or emitting G11. */
+   the dedicated retraction provider prepared for a visit that starts on the wipe tower.
+   The plan tests build compact plans with hand-built tower paths and repeated visits.
+   They run the transition, ordinary and dedicated retraction and unretraction-wipe plugins on paths copied
+   into canonical nodes, and check speed limits from print defaults or an object region.
+   A focused export test checks that Marlin 2 returns to the tower after a filament
+   script lifts or parks, before restoring E or issuing G11.
+
+   The end-to-end gate slices two small STL blocks for independent setting variations.
+   It also covers single-extruder multi-material (SEMM), where the tools share a drive.
+
+       Tool-change unretraction on two STL blocks
+       |-- linear_cases() checks coverage of the plugin's settings
+       |-- stl_round_trip() imports the blocks used in each slice
+       |-- print.process() slices the blocks and plans tower visits
+       `-- export_gcode() emits the commands checked for each variation
+           |-- Find the end of the filament script in each non-SEMM selection, or once with SEMM
+           |-- Check the approach before restoring E at visits the plugin rewrites
+           |-- Check stationary, wiping or firmware recovery
+           |-- Compare SEMM exports with and without the plugin
+           `-- Compare the E balance and material volumes with the exported moves
+
+   The dedicated retraction and lift gate uses the same two-block arrangement.
+   It tracks the outgoing height and filament depth, then the travel and
+   stationary restart of the selected tool. */
 #include <catch2/catch.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -23,6 +41,7 @@
 
 #include "gcode_test_helpers.hpp"
 #include "layer_extrusion_edit_transition_test_helpers.hpp"
+#include "plugin_e2e_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
 #include "test_data.hpp"
 
@@ -38,6 +57,7 @@
 #include "libslic3r/Config/FFFPrintConfig.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Layer.hpp"
@@ -319,7 +339,8 @@ ExpectedWipe expected_wipe(const double pct, const double retract_length, const 
 /* Run the retraction chain and then the unretraction wipe plugin. */
 void run_pipeline(Print &print)
 {
-    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, UNRETRACT_PLUGIN});
+    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, TOOLCHANGE_RETRACT_PLUGIN,
+                              UNRETRACT_PLUGIN});
 }
 
 /* Run one pipeline session on the single-layer plan; a provider failure throws. */
@@ -498,7 +519,7 @@ TEST_CASE("An internal tower tool change keeps its retraction and approach",
     REQUIRE(tower_id != SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE);
     REQUIRE(layer.tool_groups[3].extrusions.front().printing_catalog_id == tower_id);
 
-    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN,
+    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, TOOLCHANGE_RETRACT_PLUGIN,
         "layer_extrusion_edit.wipe.default", UNRETRACT_PLUGIN});
 
     const OrderedExtrusionScope departure(visit_scope(print, 2), scope_property_key());
@@ -524,6 +545,58 @@ TEST_CASE("An internal tower tool change keeps its retraction and approach",
     REQUIRE(find_axis_target(events[1], C_EXTRUSION_AXIS_OPERATION_UNRETRACT, 8.0, true).valid());
     CHECK(find_role(events[2], RAW_EXTRUSION_ROLE_WIPE).valid());
     CHECK(events[2].segment_count() > 0);
+}
+
+// The dedicated lift precedes selection even when the tower suppresses ordinary travel lift.
+TEST_CASE("An internal tower selection lifts before the unlifted approach",
+          "[plugins][wipe-tower][toolchange][lift]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool suppress = GENERATE(false, true);
+    CAPTURE(suppress);
+    Print print;
+    Model model;
+    prepare_print(print, model, {
+        {"wipe_tower_disable_internal_retract_wipe_lift", suppress ? "1" : "0"},
+        {"retract_lift", "0.4,0.4"}, {"retract_lift_above", "0,0"}, {"retract_lift_below", "0,0"},
+        {"lift_min", "0"}, {"wipe", "0,0"}, {"retract_restart_wipe_toolchange", "0,0"}});
+    build_plan(print, {0, 1, 0, 1}, {0, 1}, 5.0, "Wipe tower");
+    PrintingLayerGroup &layer = print.mutable_printing_plan().groups.front().layers.front();
+    layer.tool_groups[2].extrusions.pop_back();
+    run_layer_plugins(print, {TOOLCHANGE_PLUGIN, TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN,
+        TOOLCHANGE_RETRACT_PLUGIN, UNRETRACT_PLUGIN, "layer_extrusion_edit.entry_state.default",
+        "layer_extrusion_edit.travel.default", TOOLCHANGE_LIFT_PLUGIN, "layer_extrusion_edit.lift.default"});
+
+    const OrderedExtrusionScope departure(visit_scope(print, 2), scope_property_key());
+    const OrderedExtrusionScope arrival(visit_scope(print, 3), scope_property_key());
+    const std::vector<MutableExtrusionEntity> outgoing = phase_events(departure.after());
+    REQUIRE(outgoing.size() == (suppress ? 2u : 3u));
+    REQUIRE(outgoing.back().segment_count() == 1);
+    const c_extrusion_segment lift = outgoing.back().segment(0);
+    CHECK(lift.z_offset_a == scale_i(0.4));
+    CHECK(lift.z_offset_b == lift.z_offset_a);
+    CHECK(lift.point_a.x == lift.point_b.x);
+    CHECK(lift.point_a.y == lift.point_b.y);
+    REQUIRE(layer.tool_groups.back().events.has_before());
+    std::vector<std::string> selections;
+    collect_transition_events(slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(
+        &layer.tool_groups.back().events.before())), selections);
+    CHECK(selections == std::vector<std::string>{"toolchange"});
+
+    std::vector<c_extrusion_segment> travel;
+    REQUIRE(first_leaf_segments(arrival.travel(), travel));
+    REQUIRE_FALSE(travel.empty());
+    CHECK(travel.front().z_offset_a == (suppress ? 0 : lift.z_offset_b));
+    const std::vector<MutableExtrusionEntity> before = phase_events(arrival.before());
+    REQUIRE(before.size() == 2);
+    REQUIRE(before.front().segment_count() == 1);
+    const c_extrusion_segment approach = before.front().segment(0);
+    CHECK(approach.z_offset_a == 0);
+    CHECK(approach.z_offset_b == 0);
+    const EPropertyModifier *modifier = before.front().get(EPropertyModifier::key);
+    REQUIRE(modifier != nullptr);
+    CHECK(modifier->enforce_travel != 0);
+    CHECK(find_axis_target(before.back(), C_EXTRUSION_AXIS_OPERATION_UNRETRACT, 0., true).valid());
 }
 
 // Follow a long enough leaf out for half the requested length, then back on the same path.
@@ -640,7 +713,7 @@ TEST_CASE("Tool-change unretraction wipe keeps its no-op cases",
         Model model;
         prepare_print(print, model, {});
         build_plan(print, {0, 1, 0, 1}, {1}, 5.0, "Wipe tower");
-        run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN});
+        run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, TOOLCHANGE_RETRACT_PLUGIN});
         const OrderedExtrusionScope scope(visit_scope(print, 3), scope_property_key());
         MutableExtrusionEntity unretract = find_axis_target(
             scope.before(), C_EXTRUSION_AXIS_OPERATION_UNRETRACT, 0.0, true);
@@ -787,7 +860,7 @@ TEST_CASE("Tool-change unretraction wipe resolves an instance tower ceiling",
     prepare_print(print, model, {{"infill_speed", "10"}});
     const LayerRegionIsland &island = make_region_island(print, storage);
     build_plan(print, {0, 1, 0, 1}, {1}, 5.0, "Wipe tower cube #1");
-    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN});
+    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, TOOLCHANGE_RETRACT_PLUGIN});
     attach_island(print, 3, island);
     run_single_plugin(print, UNRETRACT_PLUGIN);
 
@@ -1036,5 +1109,570 @@ TEST_CASE("Tool-change unretraction follows the descent to the tower",
     for (size_t idx = wipe_end + 1; idx < first_content; ++idx) {
         CHECK(lines[idx].rfind("G0 ", 0) != 0);
         CHECK(!(lines[idx].rfind("G1 ", 0) == 0 && !line_e(lines[idx]).has_value()));
+    }
+}
+
+// Slice two STL blocks for each setting case.
+// At non-SEMM tower visits, check the approach and the E restore, or G11 at the approach
+// point and the next deposit with firmware retraction. Check the wipe feed when the visit wipes.
+// Check net E and volume for each export.
+// Compare SEMM exports with and without the plugin to check that it adds nothing.
+// The SEMM export contains no tool-change unretraction to rewrite.
+// The "Single-extruder multi-material" block in "Tool-change unretraction wipe keeps its
+// no-op cases" checks that the plugin leaves SEMM plans untouched.
+// M117 E2E_FILAMENT marks the end of the filament script.
+TEST_CASE("Tool-change unretraction on two STL blocks",
+          "[plugins][plugin-e2e][wipe-tower][toolchange-unretract-e2e]")
+{
+    namespace E2E = Test::PluginE2E;
+    const tbb::global_control concurrency(tbb::global_control::max_allowed_parallelism, 1);
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *travel = host.get_plugin("layer_extrusion_edit.travel.default");
+    REQUIRE(travel != nullptr);
+    const bool travel_was_active = host.active_plugins().count(travel) != 0;
+    BOOST_SCOPE_EXIT((&host)(travel)(travel_was_active)) {
+        host.set_plugin_active(travel, travel_was_active);
+    } BOOST_SCOPE_EXIT_END
+    REQUIRE(host.set_plugin_active(travel, true));
+
+    DynamicPrintConfig baseline = DynamicPrintConfig::full_print_config();
+    baseline.set_num_extruders(2);
+    baseline.set_deserialize_strict({
+        {"wipe_tower", "1"}, {"wipe_tower_x", "40"}, {"wipe_tower_y", "60"},
+        {"wipe_tower_width", "20"}, {"wipe_tower_rotation_angle", "0"},
+        {"wipe_tower_brim_width", "0"}, {"wiping_volumes_matrix", "0,20,20,0"},
+        {"filament_minimal_purge_on_wipe_tower", "15,15"},
+        {"filament_diameter", "1.75,1.75"}, {"extrusion_multiplier", "1,1"},
+        {"perimeter_extruder", "1"}, {"infill_extruder", "1"}, {"solid_infill_extruder", "1"},
+        {"step_perimeter_plugin", "perimeter.generator.classic"},
+        {"step_surface_generation_plugin", "surface.initial_typed_surface_builder"},
+        {"step_wipetower_plugin", "wipe_tower.manager.default"},
+        {"layer_height", "0.3"}, {"fill_density", "20%"}, {"gcode_flavor", "marlin2"},
+        {"retract_before_travel", "0,0"}, {"retract_layer_change", "0,0"}, {"wipe", "0,0"},
+        {"retract_length_toolchange", "10,10"}, {"retract_restart_extra_toolchange", "0.2,0.2"},
+        {"retract_restart_wipe_toolchange", "20,20"}, {"deretract_speed", "0,0"},
+        {"retract_speed", "40,40"}, {"wipe_tower_speed", "80"},
+        {"infill_speed", "100%"}, {"solid_infill_speed", "0"}, {"support_material_speed", "0"},
+        {"use_relative_e_distances", "1"}, {"use_firmware_retraction", "0"},
+        {"single_extruder_multi_material", "0"}, {"gcode_comments", "0"}, {"binary_gcode", "0"}});
+    baseline.option<ConfigOptionStrings>("start_filament_gcode")->set(std::vector<std::string>(2,
+        "{if previous_extruder >= 0}G1 Z{position[2] + 1.5} F1800\nM117 E2E_FILAMENT\n{endif}"));
+    const std::vector<E2E::Domain> domains{
+        {{"retract_restart_wipe_toolchange"}, {
+            {"stationary", {{"retract_restart_wipe_toolchange", "20,0"}}},
+            {"full-wipe", {{"retract_restart_wipe_toolchange", "20,100"}}}}},
+        {{"retract_length_toolchange"}, {{"short-retraction", {{"retract_length_toolchange", "10,1"}}}}},
+        {{"retract_restart_extra_toolchange"}, {
+            {"no-extra", {{"retract_restart_extra_toolchange", "0.2,0"}}}}},
+        {{"deretract_speed"}, {{"slow-unretract", {{"deretract_speed", "0,1"}}}}},
+        {{"retract_speed"}, {{"slow-retract", {{"retract_speed", "40,1"}}}}},
+        {{"filament_diameter"}, {{"thick-filament", {{"filament_diameter", "1.75,2.85"}}}}},
+        {{"use_firmware_retraction"}, {{"firmware", {{"use_firmware_retraction", "1"}}}}},
+        {{"single_extruder_multi_material"}, {{"semm", {{"single_extruder_multi_material", "1"}}}}},
+        {{"infill_speed"}, {{"slow-infill", {{"infill_speed", "10"}}}}},
+        {{"solid_infill_speed"}, {{"slow-solid", {{"solid_infill_speed", "10"}}}}},
+        {{"support_material_speed"}, {{"slow-support", {{"support_material_speed", "10"}}}}},
+        {{"wipe_tower_speed"}, {{"slow-tower", {{"wipe_tower_speed", "10"}}}}}};
+    const std::vector<E2E::Case> cases =
+        E2E::linear_cases(host, {UNRETRACT_PLUGIN}, baseline, domains);
+    CHECK(cases.size() == 14);
+    // The expected wipe feed is the lower of the tower, infill or support speed cap
+    // and the feed allowed by the incoming tool's filament speed.
+    // Each pair gives the caps for {tool 1, tool 2}; zero means no wipe is expected.
+    const std::map<std::string, std::array<double, 2>> wipe_feed_by_case{
+        {"default", {4800., 4800.}}, {"stationary", {4800., 0.}}, {"full-wipe", {4800., 4800.}},
+        {"short-retraction", {4800., 4800.}}, {"no-extra", {4800., 4800.}},
+        {"slow-unretract", {4800., 4800.}}, {"slow-retract", {4800., 4800.}},
+        {"thick-filament", {4800., 4800.}}, {"firmware", {0., 0.}}, {"semm", {0., 0.}},
+        {"slow-infill", {600., 600.}}, {"slow-solid", {600., 600.}},
+        {"slow-support", {600., 600.}}, {"slow-tower", {600., 600.}}};
+    const TriangleMesh block = E2E::stl_round_trip(make_cube(12., 12., 1.4));
+    // A parsed G-code command with its start and end positions and its effective feed rate.
+    struct Command {
+        GCodeReader::GCodeLine line;
+        Vec3d from;
+        Vec3d to;
+        double feed;
+        // Test whether the endpoints differ in the XY plane.
+        bool moves_xy() const { return (to - from).head<2>().norm() > 0.0001; }
+        // Match the two linear movement commands used by this print.
+        bool motion() const { return line.cmd_is("G0") || line.cmd_is("G1"); }
+        // Read relative E on a movement, not an E-axis reset.
+        double e() const { return motion() && line.has_e() ? line.e() : 0.; }
+        // True for G0/G1 with X, Y, Z or E, firmware retraction commands G10/G11,
+        // homing G28 and coordinate reset G92.
+        bool acts_on_axes() const
+        {
+            return (motion() && (line.has_x() || line.has_y() || line.has_z() || line.has_e())) ||
+                   line.cmd_is("G10") || line.cmd_is("G11") || line.cmd_is("G28") || line.cmd_is("G92");
+        }
+        // Match the display text emitted by the filament script.
+        bool script_end() const
+        {
+            return line.cmd_is("M117") && line.raw().find("E2E_FILAMENT") != std::string::npos;
+        }
+    };
+    for (const E2E::Case &test : cases) {
+        CAPTURE(test.name);
+        const auto expected_feed = wipe_feed_by_case.find(test.name);
+        REQUIRE(expected_feed != wipe_feed_by_case.end());
+        const DynamicPrintConfig config = E2E::apply_case(baseline, test);
+        Print print;
+        Model model;
+        Test::init_print({block, block}, print, model, config);
+        for (const char *key : {"perimeter_extruder", "infill_extruder", "solid_infill_extruder"})
+            model.objects()[1].config.set_deserialize_strict(key, "2");
+        print.apply(model, config);
+        print.set_status_silent();
+        REQUIRE_NOTHROW(print.process());
+        const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+        GCodeProcessorResult result;
+        REQUIRE_NOTHROW(host.export_gcode(print, output.string(), &result));
+        const bool semm = config.get_bool("single_extruder_multi_material");
+        const bool firmware = config.get_bool("use_firmware_retraction");
+        const std::string gcode = Test::GCode::read_text_file(output);
+        Test::GCode::remove_output_pair(output);
+        if (semm) {
+            // A fresh print of the same model makes plugin activation the only difference.
+            Plugin *unretract = host.get_plugin(UNRETRACT_PLUGIN);
+            REQUIRE(unretract != nullptr);
+            REQUIRE(host.is_plugin_active(unretract));
+            BOOST_SCOPE_EXIT((&host)(unretract)) {
+                host.set_plugin_active(unretract, true);
+            } BOOST_SCOPE_EXIT_END
+            REQUIRE(host.set_plugin_active(unretract, false));
+            Print reference;
+            reference.apply(model, config);
+            reference.set_status_silent();
+            REQUIRE_NOTHROW(reference.process());
+            GCodeProcessorResult reference_result;
+            REQUIRE_NOTHROW(host.export_gcode(reference, output.string(), &reference_result));
+            const std::string reference_gcode = Test::GCode::read_text_file(output);
+            Test::GCode::remove_output_pair(output);
+            const bool same_semm_gcode = gcode == reference_gcode;
+            CHECK(same_semm_gcode);
+        }
+        const std::vector<std::string> lines = split_lines(gcode);
+        std::vector<std::string> expected_warnings;
+        // Allow this Marlin reader diagnostic only on G10/G11. Do not require it: a reader may
+        // model the firmware retraction of G10/G11.
+        for (const GCodeProcessorResult::ReaderDiagnostic &diagnostic : result.reader_diagnostics) {
+            CAPTURE(diagnostic.line, diagnostic.message);
+            REQUIRE(firmware);
+            REQUIRE(diagnostic.type == RAW_GCODE_READER_DIAGNOSTIC_UNSUPPORTED_STATE_EFFECT);
+            REQUIRE(diagnostic.line < lines.size());
+            const std::string &line = lines[diagnostic.line];
+            REQUIRE((line == "G10" || line == "G11"));
+            expected_warnings.push_back("G-code Reader 'gcode.reader.marlin2', line " +
+                std::to_string(diagnostic.line + 1) + ": " + diagnostic.message);
+        }
+        for (const slicing_step_t step : {STEP_LAYER_EXTRUSION_EDIT, STEP_GCODE, STEP_EXPORT})
+            for (const PrintStateBase::Warning &warning : print.step_state_with_warnings(step).warnings) {
+                INFO(warning.message);
+                if (warning.current) {
+                    REQUIRE(step == STEP_GCODE);
+                    CHECK(std::find(expected_warnings.begin(), expected_warnings.end(), warning.message) !=
+                          expected_warnings.end());
+                }
+            }
+
+        std::vector<Command> commands;
+        GCodeReader reader;
+        reader.apply_config(config);
+        reader.parse_buffer(gcode,
+            [&commands](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+                if (!line.cmd().empty())
+                    commands.push_back({line, {state.x(), state.y(), state.z()},
+                        {line.new_X(state), line.new_Y(state), line.new_Z(state)}, line.new_F(state)});
+            });
+        // Arcs would bypass the linear position tracking used by the checks.
+        REQUIRE(std::none_of(commands.begin(), commands.end(), [](const Command &command) {
+            return command.line.cmd_is("G2") || command.line.cmd_is("G3");
+        }));
+
+        std::array<double, 2> net_e{}, peak_e{}, consumed_e{};
+        std::vector<size_t> selections;
+        size_t tool = 0;
+        for (size_t i = 0; i < commands.size(); ++i) {
+            const Command &command = commands[i];
+            if (command.line.cmd_is("T0") || command.line.cmd_is("T1")) {
+                tool = command.line.cmd_is("T0") ? 0 : 1;
+                selections.push_back(i);
+            }
+            // Only a new E peak consumes filament. SEMM shares one physical drive,
+            // but consumption is credited to the logical tool selected at the time.
+            const size_t drive = semm ? 0 : tool;
+            net_e[drive] += command.e();
+            if (net_e[drive] > peak_e[drive]) {
+                consumed_e[tool] += net_e[drive] - peak_e[drive];
+                peak_e[drive] = net_e[drive];
+            }
+        }
+        REQUIRE_FALSE(selections.empty());
+        if (semm) {
+            CHECK(selections.size() >= 2);
+            CHECK(std::any_of(commands.begin(), commands.end(),
+                [](const Command &command) { return command.script_end(); }));
+        }
+        const auto initial_end = commands.begin() + selections.front();
+        CHECK(std::none_of(commands.begin(), initial_end,
+            [](const Command &command) { return command.script_end(); }));
+        selections.push_back(commands.size());
+        std::array<bool, 2> selected{}, returned{};
+        // Outside SEMM, check that the first selection interval has no script marker and each
+        // following interval, including the one after the last selection, has one.
+        for (size_t visit = 0; !semm && visit + 1 < selections.size(); ++visit) {
+            const size_t selection = selections[visit], end = selections[visit + 1];
+            tool = commands[selection].line.cmd_is("T0") ? 0 : 1;
+            const bool returning = selected[tool];
+            selected[tool] = true;
+            size_t i = end, markers = 0;
+            for (size_t j = selection + 1; j < end; ++j)
+                if (commands[j].script_end()) {
+                    i = j;
+                    ++markers;
+                }
+            CAPTURE(tool, visit, returning);
+            REQUIRE(markers == (visit == 0 ? 0 : 1));
+            if (visit == 0)
+                continue;
+            returned[tool] |= returning;
+            REQUIRE(selection + 1 < i);
+            const Command &lift = commands[i - 1];
+            REQUIRE(lift.motion());
+            REQUIRE(lift.line.has_z());
+            CHECK(lift.to.z() - lift.from.z() == Approx(1.5).margin(0.001));
+            // Skip commands that do not act on an axis so each check sees the next axis command.
+            const auto next_axis = [&commands, end](size_t pos) {
+                while (pos < end && !commands[pos].acts_on_axes())
+                    ++pos;
+                return pos;
+            };
+            const size_t approach_index = next_axis(i + 1);
+            REQUIRE(approach_index < end);
+            const Command &approach = commands[approach_index];
+            REQUIRE(approach.motion());
+            CHECK(approach.to.z() == Approx(lift.from.z()).margin(0.001));
+            CHECK(approach.e() == 0.);
+            CHECK(approach.line.has_x());
+            CHECK(approach.line.has_y());
+            CHECK(approach.line.has_z());
+            CHECK(approach.to.x() == Approx(40.));
+            CHECK(approach.to.y() == Approx(60.));
+            for (size_t j = selection + 1; j < i; ++j) {
+                CHECK(commands[j].e() <= 0.);
+                CHECK_FALSE(commands[j].line.cmd_is("G11"));
+            }
+
+            size_t next = next_axis(approach_index + 1);
+            REQUIRE(next < end);
+            if (firmware) {
+                // G11 must run at the approach point, before another axis command.
+                REQUIRE(commands[next].line.cmd_is("G11"));
+                next = next_axis(next + 1);
+                REQUIRE(next < end);
+                const Command &deposit = commands[next];
+                REQUIRE(deposit.moves_xy());
+                REQUIRE(deposit.e() > 0.);
+                CHECK(deposit.to.z() == Approx(lift.from.z()).margin(0.001));
+                CHECK((deposit.from - approach.to).norm() < 0.001);
+                continue;
+            }
+            const double length =
+                config.option<ConfigOptionFloats>("retract_length_toolchange")->get_at(tool);
+            const double extra =
+                config.option<ConfigOptionFloats>("retract_restart_extra_toolchange")->get_at(tool);
+            const double pct =
+                config.option<ConfigOptionPercents>("retract_restart_wipe_toolchange")->get_at(tool) / 100.;
+            const bool wipe = returning && pct > 0.;
+            // Separate stationary E from wiping E so the same total cannot hide a missing wipe.
+            double stationary_e = 0.;
+            if (!commands[next].moves_xy() && commands[next].e() > 0.) {
+                stationary_e = commands[next].e();
+                next = next_axis(next + 1);
+            }
+            const double expected_e = (returning ? length : 0.) + extra;
+            const double expected_wipe_e = wipe ? pct * length + extra : 0.;
+            CHECK(stationary_e == Approx(expected_e - expected_wipe_e).margin(0.001));
+
+            // The wipe restores the rest of E and returns to the approach point before printing.
+            double wiped_e = 0., distance = 0.;
+            const size_t wipe_begin = next;
+            while (wiped_e < expected_wipe_e - 0.001) {
+                REQUIRE(next < end);
+                const Command &move = commands[next];
+                REQUIRE(move.moves_xy());
+                REQUIRE(move.e() > 0.);
+                CHECK(move.to.z() == Approx(approach.to.z()).margin(0.001));
+                wiped_e += move.e();
+                distance += (move.to - move.from).head<2>().norm();
+                next = next_axis(next + 1);
+            }
+            CHECK(stationary_e + wiped_e == Approx(expected_e).margin(0.001));
+            REQUIRE(next < end);
+            const Command &deposit = commands[next];
+            REQUIRE(deposit.moves_xy());
+            REQUIRE(deposit.e() > 0.);
+            CHECK((deposit.from - approach.to).norm() < 0.001);
+            if (wipe) {
+                // Compare the wipe's filament per millimeter with the first deposit after the
+                // wipe (the next XY move with E > 0).
+                const double filament_per_mm = deposit.e() / (deposit.to - deposit.from).head<2>().norm();
+                CHECK(wiped_e == Approx(filament_per_mm * distance).margin(0.001));
+                const double cap = expected_feed->second[tool];
+                const double deretract_speed =
+                    config.option<ConfigOptionFloats>("deretract_speed")->get_at(tool);
+                const double retract_speed =
+                    config.option<ConfigOptionFloats>("retract_speed")->get_at(tool);
+                const double filament_speed = deretract_speed > 0. ? deretract_speed : retract_speed;
+                const double feed = filament_speed > 0.
+                    ? std::min(cap, 60. * filament_speed / filament_per_mm) : cap;
+                for (size_t j = wipe_begin; j < next; j = next_axis(j + 1))
+                    CHECK(commands[j].feed == Approx(feed).margin(0.05));
+            }
+        }
+        if (!semm) {
+            CHECK(returned[0]);
+            CHECK(returned[1]);
+        }
+        // Match the reader's net movement to the raw E stream, then check consumed volume.
+        double processed_e = 0.;
+        for (const GCodeProcessorResult::MoveVertex &move : result.moves)
+            processed_e += move.delta_extruder;
+        CHECK(processed_e == Approx(net_e[0] + net_e[1]).margin(0.01));
+        const std::map<extruder_index_t, double> &volumes = result.print_statistics.volumes_per_extruder;
+        REQUIRE(volumes.size() == 2);
+        for (const auto &[id, volume] : volumes) {
+            REQUIRE(id >= 0);
+            REQUIRE(id < 2);
+            CHECK(std::isfinite(volume));
+            CHECK(volume > 0.);
+            const double diameter = config.option<ConfigOptionFloats>("filament_diameter")->get_at(id);
+            CHECK(volume == Approx(consumed_e[id] * PI * diameter * diameter / 4.).margin(0.05));
+        }
+    }
+}
+
+// Follow each selection through the incoming filament script and approach; the first E command
+// must restore the debt plus restart extra in place, or deposit when both are zero.
+TEST_CASE("Dedicated tool-change retraction and lift on two STL blocks",
+          "[plugins][plugin-e2e][toolchange][wipe-tower][toolchange-retract-e2e]")
+{
+    namespace E2E = Test::PluginE2E;
+    const tbb::global_control concurrency(tbb::global_control::max_allowed_parallelism, 1);
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *travel = host.get_plugin("layer_extrusion_edit.travel.default");
+    Plugin *wipe_provider = host.get_plugin("layer_extrusion_edit.wipe.default");
+    REQUIRE(travel != nullptr);
+    REQUIRE(wipe_provider != nullptr);
+    const bool travel_was_active = host.is_plugin_active(travel);
+    const bool wipe_was_active = host.is_plugin_active(wipe_provider);
+    BOOST_SCOPE_EXIT((&host)(travel)(travel_was_active)(wipe_provider)(wipe_was_active)) {
+        host.set_plugin_active(travel, travel_was_active);
+        host.set_plugin_active(wipe_provider, wipe_was_active);
+    } BOOST_SCOPE_EXIT_END
+    REQUIRE(host.set_plugin_active(travel, true));
+    REQUIRE(host.set_plugin_active(wipe_provider, true));
+
+    DynamicPrintConfig baseline = DynamicPrintConfig::full_print_config();
+    baseline.set_num_extruders(2);
+    baseline.set_deserialize_strict({
+        {"wipe_tower", "1"}, {"wipe_tower_x", "40"}, {"wipe_tower_y", "60"},
+        {"wipe_tower_width", "20"}, {"wipe_tower_rotation_angle", "0"},
+        {"wipe_tower_brim_width", "0"}, {"wiping_volumes_matrix", "0,20,20,0"},
+        {"filament_minimal_purge_on_wipe_tower", "15,15"},
+        {"filament_diameter", "1.75,1.75"}, {"extrusion_multiplier", "1,1"},
+        {"step_perimeter_plugin", "perimeter.generator.classic"},
+        {"step_surface_generation_plugin", "surface.initial_typed_surface_builder"},
+        {"step_wipetower_plugin", "wipe_tower.manager.default"},
+        {"layer_height", "0.3"}, {"fill_density", "20%"}, {"gcode_flavor", "marlin2"},
+        {"retract_length", "0,0"}, {"retract_layer_change", "0,0"}, {"wipe", "0,0"},
+        {"retract_length_toolchange", "10,10"}, {"retract_restart_extra_toolchange", "0.2,0.2"},
+        {"retract_restart_wipe_toolchange", "0,0"},
+        {"retract_lift", "0.4,0.4"}, {"retract_lift_above", "0,0"}, {"retract_lift_below", "0,0"},
+        {"wipe_lift", "0,0"},
+        {"lift_min", "0"}, {"max_print_height", "200"},
+        {"use_relative_e_distances", "1"}, {"use_firmware_retraction", "0"},
+        {"single_extruder_multi_material", "0"}, {"gcode_comments", "0"}, {"binary_gcode", "0"}});
+    baseline.option<ConfigOptionStrings>("start_filament_gcode")->set(std::vector<std::string>(2,
+        "{if previous_extruder >= 0}M117 E2E_FILAMENT\n{endif}"));
+    const std::vector<E2E::Domain> domains{
+        {{"retract_length_toolchange"}, {{"lift-with-no-retraction", {{"retract_length_toolchange", "0,0"}}}}},
+        {{"retract_restart_extra_toolchange"}, {{"no-extra", {{"retract_restart_extra_toolchange", "0,0"}}}}},
+        {{"retract_lift"}, {{"no-lift", {{"retract_lift", "0,0"}}}}},
+        {{"retract_lift_above"}, {{"below-window", {{"retract_lift_above", "2,2"}}}}},
+        {{"retract_lift_below"}, {{"above-window", {{"retract_lift_below", "0.2,0.2"}}}}},
+        {{"wipe_lift", "wipe", "retract_length", "wipe_only_crossing", "retract_before_wipe", "wipe_min",
+          "wipe_tower", "retract_before_travel"}, {
+            {"wipe-lift", {{"wipe_lift", "0.6,0.6"}, {"wipe", "1,1"}, {"retract_length", "2,2"},
+                {"wipe_only_crossing", "0,0"}, {"retract_before_wipe", "20%,20%"}, {"wipe_min", "100%,100%"},
+                {"wipe_tower", "0"}, {"retract_before_travel", "0,0"}}}}},
+        {{"lift_min"}, {{"absolute-floor", {{"lift_min", "0.9"}}}}},
+        {{"max_print_height"}, {{"low-ceiling", {{"max_print_height", "1.5"}}}}}};
+    const std::vector<E2E::Case> cases =
+        E2E::linear_cases(host, {TOOLCHANGE_RETRACT_PLUGIN, TOOLCHANGE_LIFT_PLUGIN}, baseline, domains);
+    REQUIRE(cases.size() == 9);
+    const TriangleMesh block = E2E::stl_round_trip(make_cube(12., 12., 1.4));
+
+    // Store axis moves, selections and the marker at the end of the filament script.
+    struct Command {
+        Vec3d from;
+        Vec3d to;
+        double e;
+        int tool;
+        bool marker;
+        bool full_position;
+        // Distinguish travel or extrusion from stationary E and Z moves.
+        bool moves_xy() const { return (to - from).head<2>().norm() > 0.0001; }
+    };
+    for (const E2E::Case &test : cases) {
+        CAPTURE(test.name);
+        // Without a tower, a selection can leave a printed perimeter, not another path inside the tower.
+        const bool perimeter_wipe = test.name == "wipe-lift";
+        const DynamicPrintConfig config = E2E::apply_case(baseline, test);
+        Print print;
+        Model model;
+        Test::init_print({block, block}, print, model, config);
+        for (const char *key : {"perimeter_extruder", "infill_extruder", "solid_infill_extruder"})
+            model.objects()[1].config.set_deserialize_strict(key, "2");
+        print.apply(model, config);
+        print.set_status_silent();
+        REQUIRE_NOTHROW(print.process());
+        const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+        BOOST_SCOPE_EXIT((&output)) {
+            Test::GCode::remove_output_pair(output);
+        } BOOST_SCOPE_EXIT_END
+        GCodeProcessorResult result;
+        REQUIRE_NOTHROW(host.export_gcode(print, output.string(), &result));
+        CHECK(result.reader_diagnostics.empty());
+        for (const slicing_step_t step : {STEP_LAYER_EXTRUSION_EDIT, STEP_GCODE, STEP_EXPORT})
+            for (const PrintStateBase::Warning &warning : print.step_state_with_warnings(step).warnings) {
+                INFO(warning.message);
+                CHECK_FALSE(warning.current);
+            }
+
+        std::vector<Command> commands;
+        bool has_arc = false;
+        GCodeReader reader;
+        reader.apply_config(config);
+        reader.parse_buffer(Test::GCode::read_text_file(output),
+            [&commands, &has_arc](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+                has_arc |= line.cmd_is("G2") || line.cmd_is("G3");
+                const int tool = line.cmd_is("T0") ? 0 : line.cmd_is("T1") ? 1 : -1;
+                const bool marker = line.cmd_is("M117") && line.raw().find("E2E_FILAMENT") != std::string::npos;
+                const bool move = (line.cmd_is("G0") || line.cmd_is("G1")) &&
+                    (line.has_x() || line.has_y() || line.has_z() || line.has_e());
+                if (tool >= 0 || marker || move)
+                    commands.push_back({{state.x(), state.y(), state.z()},
+                        {line.new_X(state), line.new_Y(state), line.new_Z(state)},
+                        move && line.has_e() ? line.e() : 0., tool, marker,
+                        move && line.has_x() && line.has_y() && line.has_z()});
+            });
+        REQUIRE_FALSE(has_arc);
+        std::array<double, 2> net{}, peak{};
+        std::array<bool, 2> visited{};
+        size_t selections = 0, returns = 0, tower_approaches = 0, descent_sequences = 0;
+        size_t outgoing_wipe_ramps = 0;
+        int tool = -1;
+        size_t last_deposit = 0;
+        for (size_t idx = 0; idx < commands.size(); ++idx) {
+            const Command &command = commands[idx];
+            if (command.tool >= 0 && command.tool != tool) {
+                ++selections;
+                const int incoming = command.tool;
+                if (tool >= 0) {
+                    CAPTURE(idx, tool, incoming);
+                    REQUIRE(idx > last_deposit);
+                    const double depth = config.option<ConfigOptionFloats>("retract_length_toolchange")->get_at(tool);
+                    const double z = commands[last_deposit].to.z();
+                    double retracted = 0.;
+                    bool wiped = false, ramped = false;
+                    for (size_t j = last_deposit + 1; j < idx; ++j) {
+                        retracted -= std::min(0., commands[j].e);
+                        if (commands[j].e < 0. && commands[j].moves_xy()) {
+                            wiped = true;
+                            ramped |= commands[j].to.z() > z + 0.001;
+                        }
+                    }
+                    CHECK(retracted == Approx(depth).margin(0.001));
+
+                    const double above = config.option<ConfigOptionFloats>("retract_lift_above")->get_at(tool);
+                    const double below = config.option<ConfigOptionFloats>("retract_lift_below")->get_at(tool);
+                    const bool window = (above == 0. || z + 0.001 >= above) && (below == 0. || z - 0.001 <= below);
+                    double lift = window ? config.option<ConfigOptionFloats>("retract_lift")->get_at(tool) : 0.;
+                    if (perimeter_wipe && wiped) {
+                        CHECK(ramped);
+                        outgoing_wipe_ramps += ramped ? 1u : 0u;
+                        lift = std::max(lift, 0.6);
+                    }
+                    const double floor = config.option<ConfigOptionFloat>("lift_min")->value;
+                    const double cap = config.option<ConfigOptionFloat>("max_print_height")->value;
+                    const double height = std::max(z, std::min(cap, std::max(z + lift, floor)));
+                    CHECK(command.from.z() == Approx(height).margin(0.001));
+
+                    size_t marker = idx + 1;
+                    while (marker < commands.size() && !commands[marker].marker && commands[marker].tool < 0) {
+                        CHECK(commands[marker].e <= 0.);
+                        ++marker;
+                    }
+                    REQUIRE(marker < commands.size());
+                    REQUIRE(commands[marker].marker);
+                    size_t restart = marker + 1;
+                    REQUIRE(restart < commands.size());
+                    const Command &approach = commands[restart];
+                    if (!perimeter_wipe && approach.full_position && approach.e == 0.) {
+                        ++tower_approaches;
+                        if (test.name == "lift-with-no-retraction" && height > z + 0.001 &&
+                            idx + 2 < marker && !commands[idx + 1].moves_xy() &&
+                            commands[idx + 1].to.z() < height - 0.001) {
+                            CHECK(commands[idx + 1].to.z() == Approx(z).margin(0.001));
+                            CHECK(commands[idx + 2].moves_xy());
+                            CHECK((approach.to - commands[marker].to).norm() < 0.001);
+                            ++descent_sequences;
+                        }
+                        ++restart;
+                    } else if (perimeter_wipe) {
+                        // Skip travel to the perimeter; the first E command must still restore the filament.
+                        while (restart < commands.size() && commands[restart].tool < 0 && commands[restart].e == 0.)
+                            ++restart;
+                    }
+                    const double extra = config.option<ConfigOptionFloats>("retract_restart_extra_toolchange")->get_at(incoming);
+                    const double debt = visited[incoming] ?
+                        config.option<ConfigOptionFloats>("retract_length_toolchange")->get_at(incoming) : 0.;
+                    returns += visited[incoming] ? 1u : 0u;
+                    REQUIRE(restart < commands.size());
+                    if (debt + extra > 0.) {
+                        CHECK_FALSE(commands[restart].moves_xy());
+                        CHECK(commands[restart].e == Approx(debt + extra).margin(0.001));
+                    } else {
+                        CHECK(commands[restart].moves_xy());
+                        CHECK(commands[restart].e > 0.);
+                    }
+                }
+                tool = incoming;
+                visited[tool] = true;
+            } else if (tool >= 0) {
+                net[tool] += command.e;
+                peak[tool] = std::max(peak[tool], net[tool]);
+                if (command.moves_xy() && command.e > 0.)
+                    last_deposit = idx;
+            }
+        }
+        CHECK(selections >= 3);
+        CHECK(returns > 0);
+        if (!perimeter_wipe)
+            CHECK(tower_approaches > 0);
+        if (test.name == "lift-with-no-retraction")
+            CHECK(descent_sequences > 0);
+        if (perimeter_wipe)
+            CHECK(outgoing_wipe_ramps > 0);
+        REQUIRE(result.print_statistics.volumes_per_extruder.size() == 2);
+        for (size_t id = 0; id < 2; ++id) {
+            const double volume = result.print_statistics.volumes_per_extruder.at(extruder_index_t(id));
+            CHECK(volume > 0.);
+            CHECK(volume == Approx(peak[id] * PI * 1.75 * 1.75 / 4.).margin(0.05));
+        }
     }
 }

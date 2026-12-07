@@ -126,6 +126,7 @@ add_executable(${_TEST_NAME}_tests
     test_layer_extrusion_edit_retraction_wipe.cpp
     test_layer_extrusion_edit_slowdown_solver.cpp
     test_layer_extrusion_edit_toolchange.cpp
+    test_layer_extrusion_edit_toolchange_retract.cpp
     test_layer_extrusion_edit_transition_scope.cpp
     test_layer_extrusion_edit_travel.cpp
     test_layer_extrusion_edit_travel_deceleration.cpp
@@ -232,6 +233,7 @@ test_support_tree_family.cpp
     test_wipe_tower_footprint.cpp
     test_wipe_tower_layout.cpp
     test_wipe_tower_manager.cpp
+    test_wipe_tower_toolchange_retract.cpp
     test_wipe_tower_toolchange_unretract.cpp
     test_zone_planner.cpp
     )

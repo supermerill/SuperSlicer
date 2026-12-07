@@ -55,6 +55,10 @@ constexpr const char *TOOLCHANGE_PLUGIN =
     "layer_extrusion_edit.toolchange.default";
 constexpr const char *TRANSITION_SCOPE_PLUGIN =
     "layer_extrusion_edit.transition_scope.default";
+constexpr const char *TOOLCHANGE_RETRACT_PLUGIN =
+    "layer_extrusion_edit.toolchange_retract.default";
+constexpr const char *TOOLCHANGE_LIFT_PLUGIN =
+    "layer_extrusion_edit.toolchange_lift.default";
 constexpr const char *SETTINGS_SCRIPTS_PLUGIN = "gcode.settings_scripts";
 
 /* Preserve the process-wide active plugin set around one focused run. */
@@ -111,10 +115,11 @@ inline void append_printing_extrusion(
     tool.extrusions.push_back(std::move(extrusion));
 }
 
-/* Build a real Print whose full config is available through the plugin API. */
+/* Build a real Print whose full config is available through the plugin API; overrides apply last. */
 inline void prepare_print(Print &print, Model &model,
                           const char *retract_length = "2",
-                          const char *toolchange_length = "2")
+                          const char *toolchange_length = "2",
+                          std::initializer_list<ConfigBase::SetDeserializeItem> overrides = {})
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({
@@ -125,6 +130,7 @@ inline void prepare_print(Print &print, Model &model,
         {"retract_restart_extra", "0.1"},
         {"retract_restart_extra_toolchange", "0.2"}
     });
+    config.set_deserialize_strict(overrides);
     Slic3r::Test::init_print(
         {Slic3r::Test::TestMesh::cube_20x20x20}, print, model, config);
 

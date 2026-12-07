@@ -20,6 +20,9 @@
    all floating requests for that tower are laid out with its regular bands.
    A private tool-visit marker survives vector moves and permits removal of unused
    manager-created visits after insertion, without moving any pending anchor.
+   The rectangle of each maintenance root carries the marker defined in
+   TowerContourProperty.hpp, so the tool-change retraction plugin can find it
+   after the paths move into the plan.
    Each pipeline session borrows one Print and its plan. Working state is local
    to the run; published roots move from execution storage into the plan.
 
@@ -37,6 +40,7 @@
            `-- clean_contour_visits() [remove unused visits]
 */
 #include "WipeTowerManager.hpp"
+#include "TowerContourProperty.hpp"
 #include "WipeTowerLayout.hpp"
 
 #include <algorithm>
@@ -133,7 +137,8 @@ struct GeneratedPart {
 
 class WipeTowerManager final : public PluginPipeline<run_ctx_generate_wipe_tower, EmptySession> {
 public:
-    // Borrow the orchestrator and register the private forced-visit marker; registration failures propagate.
+    // Borrow the orchestrator and register the tool-visit and contour markers; registration
+    // failures propagate.
     explicit WipeTowerManager(orchestrator_handle *orchestrator);
 private:
     // Return the stable manager activation identifier.
@@ -164,6 +169,7 @@ private:
     // source ownership.
     void pipeline_run(PluginCall call, run_ctx_generate_wipe_tower &payload, EmptySession &) const override;
     const PluginPropertyKey<ForcedVisit> m_forced_visit;
+    const PluginPropertyKey<TowerContourMarker> m_contour;
 };
 
 // Copy a service request into manager-owned storage and retain reporter failures.
@@ -204,7 +210,7 @@ c_wipe_tower_anchor maintenance_anchor(const ConstPrintingPlan &plan, const Towe
                                        uint32_t tower_idx);
 // Resolve a tower extrusion width for a particular nozzle, defaulting to its diameter.
 double tower_line_width(const Tower &tower, double nozzle);
-// Generate the rectangular contour and fill in an owned local root. When the cone extends
+// Generate the marked rectangular contour and fill in an owned local root. When the cone extends
 // beyond the layer rectangle, add a closed outer ring along the entire convex hull of both.
 // Offset that hull for the first-layer brim, using the rectangle alone when it contains the cone.
 // Use the contour tool's width and the shared Monotonic/Grid generators.
@@ -212,7 +218,7 @@ double tower_line_width(const Tower &tower, double nozzle);
 // The print and layout stay borrowed; geometry and allocation failures propagate.
 StoredExtrusionEntity maintenance_root(storage_handle *storage, const Slic3r::Print &print,
                                        const Tower &tower, const TowerLayout &layout, size_t layer_idx,
-                                       extruder_index_t extruder);
+                                       extruder_index_t extruder, const PluginPropertyKey<TowerContourMarker> &contour);
 // Append one scaled local path with complete flow and speed attributes to an owned root.
 void append_path(storage_handle *storage, MutableExtrusionEntity root, const Slic3r::Points &points,
                   const Slic3r::Flow &flow, double speed);
@@ -220,7 +226,8 @@ void append_path(storage_handle *storage, MutableExtrusionEntity root, const Sli
 void transform_root(MutableExtrusionEntity root, double angle, c_point origin);
 
 WipeTowerManager::WipeTowerManager(orchestrator_handle *orchestrator) : PluginPipeline(orchestrator),
-    m_forced_visit(PluginPropertyKey<ForcedVisit>::register_dynamic(orchestrator, "wipe_tower.manager.forced_visit", FORCED_VISIT_PROPERTY_VERSION)) {}
+    m_forced_visit(PluginPropertyKey<ForcedVisit>::register_dynamic(orchestrator, "wipe_tower.manager.forced_visit", FORCED_VISIT_PROPERTY_VERSION)),
+    m_contour(tower_contour_property_key(orchestrator)) {}
 // Return constant module-owned metadata without allocation or failure.
 const char *WipeTowerManager::id_impl() const noexcept { return "wipe_tower.manager.default"; }
 // Return a constant module-owned display name without failure.
@@ -432,7 +439,7 @@ void WipeTowerManager::pipeline_run(PluginCall call, run_ctx_generate_wipe_tower
             const c_wipe_tower_anchor anchor = candidate.contour;
             const extruder_index_t tool = source.group(anchor.group_idx).layer_group(anchor.layer_group_idx).tool_group(anchor.tool_group_idx).extruder_id();
             parts.push_back({anchor, t, true, layouts[t].layers[l].print_z,
-                maintenance_root(call.storage(), print, towers[t], layouts[t], l, tool)});
+                maintenance_root(call.storage(), print, towers[t], layouts[t], l, tool, m_contour)});
         }
     std::stable_sort(parts.begin(), parts.end(), [](const GeneratedPart &left, const GeneratedPart &right) {
         const c_wipe_tower_anchor &a = left.anchor, &b = right.anchor;
@@ -747,7 +754,8 @@ double tower_line_width(const Tower &tower, const double nozzle)
 }
 
 StoredExtrusionEntity maintenance_root(storage_handle *storage, const Slic3r::Print &print, const Tower &tower,
-                                       const TowerLayout &layout, const size_t layer_idx, const extruder_index_t extruder)
+                                       const TowerLayout &layout, const size_t layer_idx, const extruder_index_t extruder,
+                                       const PluginPropertyKey<TowerContourMarker> &contour)
 {
     const LayoutLayer &layer = layout.layers[layer_idx];
     const double nozzle = print.config().nozzle_diameter.get_at(extruder);
@@ -798,6 +806,7 @@ StoredExtrusionEntity maintenance_root(storage_handle *storage, const Slic3r::Pr
     Slic3r::Points perimeter = rectangle.points;
     perimeter.push_back(perimeter.front());
     append_path(storage, root.mutable_view(), perimeter, flow, speed);
+    contour.get_or_add(root.mutable_view().child_mutable(root.child_count() - 1)).present = 1;
     if (envelope.area() > rectangle.area() + 1.) {
         Slic3r::Points ring = envelope.points;
         ring.push_back(ring.front());

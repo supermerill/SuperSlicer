@@ -479,6 +479,8 @@ set(SLIC3R_SOURCES
 	Plugins/LayerExtrusionEdit/RegionalProcessParameterHelpers.hpp
 	Plugins/LayerExtrusionEdit/SlowdownSolver.cpp
 	Plugins/LayerExtrusionEdit/SlowdownSolver.hpp
+	Plugins/LayerExtrusionEdit/ToolChangeRetract.cpp
+	Plugins/LayerExtrusionEdit/ToolChangeRetract.hpp
 	Plugins/LayerExtrusionEdit/TravelConnectionHelpers.cpp
 	Plugins/LayerExtrusionEdit/TravelConnectionHelpers.hpp
 	Plugins/LayerExtrusionEdit/TravelPhaseHelpers.cpp
@@ -697,10 +699,13 @@ set(SLIC3R_SOURCES
 	Plugins/Support/Tree/TreeVolumes.hpp
 	Plugins/Support/Tree/TreeZPlanner.cpp
 	Plugins/Support/Tree/TreeZPlanner.hpp
+	Plugins/WipeTower/ToolChangeRetract.cpp
+	Plugins/WipeTower/ToolChangeRetract.hpp
 	Plugins/WipeTower/ToolChangeUnretract.cpp
 	Plugins/WipeTower/ToolChangeUnretract.hpp
 	Plugins/WipeTower/ToolChangeWipe.cpp
 	Plugins/WipeTower/ToolChangeWipe.hpp
+	Plugins/WipeTower/TowerContourProperty.hpp
 	Plugins/WipeTower/WipeTowerLayout.cpp
 	Plugins/WipeTower/WipeTowerLayout.hpp
 	Plugins/WipeTower/WipeTowerManager.cpp

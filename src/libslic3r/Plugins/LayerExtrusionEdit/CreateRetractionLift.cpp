@@ -12,10 +12,13 @@ CreateRetractionLift.hpp: the print_retract_lift option definition and its
 activation rule, the two passes that turn the requested lift into wipe and
 travel geometry, and the registration entry point. The header describes the
 pass contract and the prerequisites on transition scopes.
-When the print setting suppresses travel effects between paths of the same
-wipe tower catalog entry, it suppresses both ordinary lift and the lift_min
-floor, including at a tool change. A missing catalog entry does not match.
-Travel into another printing group retains its collision clearance.
+When wipe_tower_disable_internal_retract_wipe_lift suppresses travel effects
+between paths of the same wipe tower catalog entry, it suppresses both ordinary
+lift and the lift_min floor on the incoming travel, including at a tool change.
+A missing catalog
+entry does not match. Travel into another printing group retains its collision
+clearance. The provider in ToolChangeRetract.hpp owns the separate rise before
+selection.
 */
 
 #include "CreateRetractionLift.hpp"
@@ -71,8 +74,8 @@ maximum plus tool lift as a floor, bypassing ordinary lift filters and ramping.
 
     prepare: index source layers, island parents and preceding maximum Z
     prepare_groups -> prepare_group: raise local outgoing wipes and publish final Z
-        prepare_scope_wipe_lift: measure all wipe leaves before computing the ramp
-            prepare_wipe_lifts: collect Wipe leaves in execution order
+        prepare_scope_wipe_lift: measure wipe leaves that still need a ramp
+            prepare_wipe_lifts: collect unprotected Wipe leaves in execution order
             lift_wipe: insert the ramp start and keep a running maximum of path Z plus ramp across leaves
     edit_group: shape incoming travel using the preceding scope's final Z
 
@@ -161,7 +164,6 @@ struct SourceLiftState
     uint32_t group_idx = uint32_t(-1);
     bool valid = false;
     bool outgoing_transition = false;
-    bool outgoing_toolchange = false;
     bool retracted = false;
     bool disable_lift = false;
     bool source_is_top = false;
@@ -347,7 +349,8 @@ void lift_wipe(MutableExtrusionEntity entity,
                std::optional<coord_t> &previous,
                PluginCall run_ctx, storage_handle *scratch);
 
-/* Append borrowed Wipe leaves in execution order, resolving inherited roles without changing geometry. */
+/* Append borrowed Wipe leaves that do not carry disable_lift, resolving inherited roles
+   in execution order without changing geometry. */
 void prepare_wipe_lifts(MutableExtrusionEntity entity,
                         std::vector<MutableExtrusionEntity> &wipes,
                         std::optional<EPropertyAttributes> inherited_attributes,
@@ -375,7 +378,7 @@ The function first verifies that the source and target describe the same
 transition. Internal wipe tower travel can opt out of both ordinary lift and
 the lift_min floor. Otherwise ordinary lift requires a semantic retraction;
 the lift_min floor does not. Both require a materialized target travel.
-Ordinary lift applies the source role, modifier, toolchange, layer-height,
+Ordinary lift applies the source role, modifier, layer-height,
 minimum-travel and printer-Z limits, combines the requested lift with any Z
 already left by a lifted wipe, and writes the vertical or ramped profile into
 target.travel.
@@ -616,7 +619,6 @@ SourceLiftState describe_source(
     SourceLiftState result;
     result.valid = true;
     result.outgoing_transition = scope.has_outgoing_transition();
-    result.outgoing_toolchange = scope.has_outgoing_toolchange();
     result.extruder_id = source.tool_group.extruder_id();
     result.printing_catalog_id = source.printing_extrusion.printing_catalog_id();
     result.wipe_tower_id = ExtrusionScope::wipe_tower_catalog_id(source.printing_extrusion);
@@ -879,7 +881,10 @@ void prepare_wipe_lifts(
     if (const EPropertyAttributes *direct = entity.get(EPropertyAttributes::key))
         inherited_attributes = *direct;
 
-    if (entity.segment_count() != 0 && inherited_attributes &&
+    // A wipe marked by its producer already includes its own ramp.
+    const EPropertyModifier *modifier = entity.get(EPropertyModifier::key);
+    if ((modifier == nullptr || modifier->disable_lift == 0) &&
+        entity.segment_count() != 0 && inherited_attributes &&
         RAW_EXTRUSION_ROLE_IS_WIPE(inherited_attributes->extrusion_role()))
         wipes.push_back(entity);
 
@@ -966,9 +971,6 @@ void apply_transition_lift(
             "Adjacent scopes disagree about their lift transition.");
     if (!target_scope.has_incoming_transition())
         return;
-    if (source.outgoing_toolchange != target_scope.has_incoming_toolchange())
-        throw std::runtime_error(
-            "Adjacent scopes disagree about their lift tool change.");
 
     // Keep the collision clearance when entering another printing group.
     if (!previous_max_z && ExtrusionScope::suppress_internal_tower_travel_effects(
@@ -996,9 +998,7 @@ void apply_transition_lift(
         role_allows_lift = !source.source_is_top;
     else if (top_policy == "Only on top")
         role_allows_lift = source.source_is_top;
-    if (source.disable_lift ||
-        (!first_layer_override && !source.outgoing_toolchange &&
-         !role_allows_lift))
+    if (source.disable_lift || (!first_layer_override && !role_allows_lift))
         lift_mm = 0.0;
 
     const double current_z_mm = unscaled(target.layer_group.print_z());
