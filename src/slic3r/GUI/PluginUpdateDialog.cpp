@@ -585,12 +585,18 @@ void PluginUpdateDialog::add_plugin_row(const PluginSync &plugin,
     // The upgrade cell reports repository state when there is no immediate
     // install action. This avoids presenting a permanently disabled command as
     // if an update were available.
+    const bool has_load_issues = plugin.load_report.has_value() && !plugin.load_report->issues.empty();
+    // Offer the upgrade button for an installed non-bundled package with a newer compatible version
+    // when it has no repository or its repository synced. When offered, append the load failure to
+    // the button tooltip instead of the cell text, because upgrading replaces the failed package.
+    const bool offers_upgrade = plugin.can_upgrade && has_compatible_version &&
+        (plugin.description.config_update_rest.empty() || plugin.sync_state == RepositorySyncState::Succeeded);
     wxWindow *upgrade_control = nullptr;
     if (plugin.is_bundled_exact()) {
         upgrade_control = new wxStaticText(m_content, wxID_ANY, _L("Bundled with application"));
         upgrade_control->SetToolTip(
             _L("This exact package version is installed automatically when the application starts."));
-    } else if (plugin.load_report.has_value() && !plugin.load_report->issues.empty()) {
+    } else if (has_load_issues && !offers_upgrade) {
         upgrade_control = new wxStaticText(m_content, wxID_ANY,
                                            plugin_package_load_label(*plugin.load_report));
         upgrade_control->SetToolTip(plugin_package_load_tooltip(*plugin.load_report));
@@ -668,6 +674,9 @@ void PluginUpdateDialog::add_plugin_row(const PluginSync &plugin,
         upgrade_control->SetToolTip(
             _L("This plugin may have a new package available online. Click 'Check for updates' to check."));
     }
+    if (has_load_issues && offers_upgrade)
+        upgrade_control->SetToolTip(upgrade_control->GetToolTipText() + "\n\n" +
+                                    plugin_package_load_tooltip(*plugin.load_report));
     grid.Add(upgrade_control, 0, wxALIGN_CENTER_VERTICAL | wxEXPAND);
 
     wxString remove_label;
