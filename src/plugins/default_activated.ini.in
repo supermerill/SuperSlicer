@@ -89,6 +89,7 @@ ordering.first_layer_priming.default = 1
 ordering.extrusion_tree.advanced = 1
 wipe_tower.manager.default = 1
 wipe_tower.wipe.toolchange.default = 1
+wipe_tower.toolchange_retract.default = 1
 wipe_tower.toolchange_unretract.default = 1
 seam_placer.aligned = 1
 seam_placer.contiguous = 1

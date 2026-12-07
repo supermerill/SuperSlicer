@@ -699,10 +699,13 @@ set(SLIC3R_SOURCES
 	Plugins/Support/Tree/TreeVolumes.hpp
 	Plugins/Support/Tree/TreeZPlanner.cpp
 	Plugins/Support/Tree/TreeZPlanner.hpp
+	Plugins/WipeTower/ToolChangeRetract.cpp
+	Plugins/WipeTower/ToolChangeRetract.hpp
 	Plugins/WipeTower/ToolChangeUnretract.cpp
 	Plugins/WipeTower/ToolChangeUnretract.hpp
 	Plugins/WipeTower/ToolChangeWipe.cpp
 	Plugins/WipeTower/ToolChangeWipe.hpp
+	Plugins/WipeTower/TowerContourProperty.hpp
 	Plugins/WipeTower/WipeTowerLayout.cpp
 	Plugins/WipeTower/WipeTowerLayout.hpp
 	Plugins/WipeTower/WipeTowerManager.cpp

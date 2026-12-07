@@ -186,6 +186,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Plugins/Surface/TopSurfaceExpansion.hpp"
 #include "libslic3r/Plugins/Support/SupportDemandBridgeInfillRemoval.hpp"
 #include "libslic3r/Plugins/Support/SupportDemandBridgeRemoval.hpp"
+#include "libslic3r/Plugins/WipeTower/ToolChangeRetract.hpp"
 #include "libslic3r/Plugins/WipeTower/ToolChangeUnretract.hpp"
 #include "libslic3r/Plugins/WipeTower/ToolChangeWipe.hpp"
 #include "libslic3r/Plugins/WipeTower/WipeTowerManager.hpp"
@@ -918,6 +919,8 @@ void register_builtin_plugins(orchestrator_handle *orchestrator)
         slic3r_api::WipeTower::register_wipe_tower_manager_plugin);
     register_builtin_plugin(orchestrator, "wipe_tower.wipe.toolchange.default",
         slic3r_api::WipeTower::register_tool_change_wipe_plugin);
+    register_builtin_plugin(orchestrator, "wipe_tower.toolchange_retract.default",
+        slic3r_api::WipeTower::ToolChangeRetractPlugin::register_tower_tool_change_retract_plugin);
     register_builtin_plugin(orchestrator, "wipe_tower.toolchange_unretract.default",
         slic3r_api::WipeTower::ToolChangeUnretractPlugin::register_tool_change_unretract_plugin);
     register_builtin_plugin(orchestrator, "seam_placer.aligned",

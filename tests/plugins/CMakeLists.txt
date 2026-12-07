@@ -233,6 +233,7 @@ test_support_tree_family.cpp
     test_wipe_tower_footprint.cpp
     test_wipe_tower_layout.cpp
     test_wipe_tower_manager.cpp
+    test_wipe_tower_toolchange_retract.cpp
     test_wipe_tower_toolchange_unretract.cpp
     test_zone_planner.cpp
     )

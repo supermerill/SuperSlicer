@@ -67,6 +67,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Printing/PrintingPlan.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/ExtrusionProcessParameterHelpers.hpp"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
+#include "libslic3r/Plugins/WipeTower/TowerContourProperty.hpp"
 #include "libslic3r/Plugins/WipeTower/WipeTowerLayout.hpp"
 #include "libslic3r/Steps/StepExtrusionOrdering.hpp"
 #include "libslic3r/Steps/StepGenerateWipeTower.hpp"
@@ -1493,7 +1494,9 @@ TEST_CASE("Close source groups share a tower layer using their thinnest source h
     CHECK(offset->get() == scale_i(-0.1));
 }
 
-// Generate a single late request against an owned four-layer plan, checking maintenance continuity, first-layer brim/solid flow and no output above the last request.
+// Generate a single late request against an owned four-layer plan, checking
+// maintenance continuity, first-layer brim/solid flow, the one marked contour
+// path per layer and no output above the last request.
 TEST_CASE("Global tower maintenance spans the first layer through the last request", "[plugins][wipe-tower]")
 {
     WipeActivation active;
@@ -1521,6 +1524,8 @@ TEST_CASE("Global tower maintenance spans the first layer through the last reque
     active.first->supplied.push_back({1, {0, 2, 1, 0}, {}, 1, 0, 8.});
     Test::Plugins::run_print_step(Steps::StepGenerateWipeTower::run_step, Orchestrator::instance(), print);
     REQUIRE(active.first->bands.size() == 1);
+    const slic3r_api::PluginPropertyKey<slic3r_api::WipeTower::TowerContourMarker> contour_key =
+        slic3r_api::WipeTower::tower_contour_property_key(reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance()));
     for (size_t l = 0; l < 4; ++l) {
         const Printing::PrintingLayerGroup &layer = print.printing_plan()->groups[0].layers[l];
         const std::vector<const Printing::PrintingExtrusion *> paths = maintenance_paths(layer);
@@ -1538,6 +1543,7 @@ TEST_CASE("Global tower maintenance spans the first layer through the last reque
         else
             CHECK(root.child_count() > 1);
         double fill_length = 0.;
+        size_t contours = 0;
         for (size_t c = 0; c < root.child_count(); ++c) {
             const ExtrusionEntity &path = root.child(c);
             REQUIRE(path.get_property<ExtrusionAttributes>() != nullptr);
@@ -1546,7 +1552,15 @@ TEST_CASE("Global tower maintenance spans the first layer through the last reque
             CHECK(path.get_property<ExtrusionPropertySpeed>()->speed_mm_per_s == Approx(l == 0 ? 25. : 50.));
             CHECK_FALSE(path.can_reverse());
             fill_length += path.length();
+            // Exactly one path per layer carries the contour marker, starting and ending at
+            // the tower corner (40, 60).
+            if (slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(&path)).get(contour_key) != nullptr) {
+                ++contours;
+                CHECK(path.first_point() == Point::new_scale(40., 60.));
+                CHECK(path.last_point() == Point::new_scale(40., 60.));
+            }
         }
+        CHECK(contours == 1);
         if (l == 0) {
             const Polyline brim = root.child(0).as_polyline().to_polyline();
             coord_t min_x = brim.points.front().x();

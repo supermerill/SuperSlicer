@@ -44,6 +44,8 @@ if there is no ordinary request), leaving any dedicated complement last.
 
 The lift provider adds a lift leaf to the outgoing after phase so the G-code
 writer raises the nozzle before selecting the next tool.
+If the last move in the phase carries disable_lift, its producer has already
+chosen the clearance and the lift provider leaves the phase unchanged.
 The leaf is placed after all wipes. A terminal wipe can increase the requested
 lift. A positive printer ceiling caps the target, but an endpoint already
 above it is never lowered. The G-code writer may still lower the nozzle
@@ -110,6 +112,7 @@ struct EffectiveState
     coord_t z_offset = 0;
     raw_extrusion_role role = RAW_EXTRUSION_ROLE_NONE;
     bool disable_retraction = false;
+    bool disable_lift = false;
 };
 
 // An endpoint in the shared print plan's XYZ frame, with its leaf's effective properties.
@@ -183,8 +186,9 @@ private:
     std::unique_ptr<Session> prepare(PluginCall, const LayerEditBatch &batch) const override;
     // Append lift leaves in this worker's marked scopes, then report progress.
     void edit_group(PluginCall call, LayerEditGroup group, Session &session, storage_handle *) const override;
-    // Append a vertical travel leaf to max(end Z + lift, lift_min), capped by a positive
-    // max_print_height; append nothing if that target does not exceed end Z.
+    // Leave the phase unchanged when its final move carries disable_lift. Otherwise append a
+    // vertical travel leaf to max(end Z + lift, lift_min), capped by a positive max_print_height
+    // and never below the end Z; append nothing if that target does not exceed the end Z.
     void edit_scope(PluginCall call, const ScopeEntity &scope, const Config &config) const;
 
     ScopeKey m_scope_property;
@@ -351,6 +355,8 @@ void ToolChangeLift::edit_scope(PluginCall call, const ScopeEntity &scope, const
     const coord_t print_z = scope.layer_group.print_z();
     std::optional<Endpoint> end = find_geometry(call, after.readonly(), print_z,
         resolved_state(after.readonly(), inherited), true);
+    if (end && end->state.disable_lift)
+        return;
     const bool ends_with_wipe = end && RAW_EXTRUSION_ROLE_IS_WIPE(end->state.role);
     if (!end) {
         const ExtrusionEntity content = ordered.content().readonly();
@@ -410,8 +416,10 @@ EffectiveState scope_state(const ExtrusionPropertyState &properties)
         state.z_offset = z->get();
     if (const EPropertyAttributes *attributes = properties.get(EPropertyAttributes::key))
         state.role = attributes->extrusion_role();
-    if (const EPropertyModifier *modifier = properties.get(EPropertyModifier::key))
+    if (const EPropertyModifier *modifier = properties.get(EPropertyModifier::key)) {
         state.disable_retraction = modifier->disable_retraction != 0;
+        state.disable_lift = modifier->disable_lift != 0;
+    }
     return state;
 }
 
@@ -421,8 +429,10 @@ EffectiveState resolved_state(const ExtrusionEntity &entity, EffectiveState stat
         state.z_offset = z->get();
     if (const EPropertyAttributes *attributes = entity.get(EPropertyAttributes::key))
         state.role = attributes->extrusion_role();
-    if (const EPropertyModifier *modifier = entity.get(EPropertyModifier::key))
+    if (const EPropertyModifier *modifier = entity.get(EPropertyModifier::key)) {
         state.disable_retraction = modifier->disable_retraction != 0;
+        state.disable_lift = modifier->disable_lift != 0;
+    }
     return state;
 }
 

@@ -74,8 +74,8 @@ maximum plus tool lift as a floor, bypassing ordinary lift filters and ramping.
 
     prepare: index source layers, island parents and preceding maximum Z
     prepare_groups -> prepare_group: raise local outgoing wipes and publish final Z
-        prepare_scope_wipe_lift: measure all wipe leaves before computing the ramp
-            prepare_wipe_lifts: collect Wipe leaves in execution order
+        prepare_scope_wipe_lift: measure wipe leaves that still need a ramp
+            prepare_wipe_lifts: collect unprotected Wipe leaves in execution order
             lift_wipe: insert the ramp start and keep a running maximum of path Z plus ramp across leaves
     edit_group: shape incoming travel using the preceding scope's final Z
 
@@ -349,7 +349,8 @@ void lift_wipe(MutableExtrusionEntity entity,
                std::optional<coord_t> &previous,
                PluginCall run_ctx, storage_handle *scratch);
 
-/* Append borrowed Wipe leaves in execution order, resolving inherited roles without changing geometry. */
+/* Append borrowed Wipe leaves that do not carry disable_lift, resolving inherited roles
+   in execution order without changing geometry. */
 void prepare_wipe_lifts(MutableExtrusionEntity entity,
                         std::vector<MutableExtrusionEntity> &wipes,
                         std::optional<EPropertyAttributes> inherited_attributes,
@@ -880,7 +881,10 @@ void prepare_wipe_lifts(
     if (const EPropertyAttributes *direct = entity.get(EPropertyAttributes::key))
         inherited_attributes = *direct;
 
-    if (entity.segment_count() != 0 && inherited_attributes &&
+    // A wipe marked by its producer already includes its own ramp.
+    const EPropertyModifier *modifier = entity.get(EPropertyModifier::key);
+    if ((modifier == nullptr || modifier->disable_lift == 0) &&
+        entity.segment_count() != 0 && inherited_attributes &&
         RAW_EXTRUSION_ROLE_IS_WIPE(inherited_attributes->extrusion_role()))
         wipes.push_back(entity);
 

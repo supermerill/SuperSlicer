@@ -221,11 +221,8 @@ template<class Operation>
 void invoke_wipe(const plugin_call_context *context, Operation operation) noexcept;
 // Insert a SEMM priming visit for each other used tool in ascending order at the first layer.
 // At a change opening a layer, add an empty visit so the old tool can ram, unload or stay on
-// the tower at that height. Skip unresolved visits and gather the layer positions before editing.
-void edit_plan(const Slic3r::PrintConfig &config, bool rest_in_middle, PrintingPlan plan, PluginCall call);
-// Return true when the change away from tool needs an outgoing part: always in SEMM (unload),
-// with rest_in_middle, or when tool has filament_multitool_ramming.
-bool needs_outgoing(const Slic3r::PrintConfig &config, extruder_index_t tool, bool semm, bool rest_in_middle);
+// the tower at that height. Only adjacent concrete visits qualify; gather positions before editing.
+void edit_plan(const Slic3r::Print &print, PrintingPlan plan, PluginCall call);
 // Return the volume of the consecutive eligible leaves at the start of one incoming visit.
 double consecutive_wiped_volume(const ConstPrintingLayerGroup &layer, uint32_t visit_index, extruder_index_t incoming);
 // Add the volume of the consecutive eligible leaves of a borrowed tree in print order.
@@ -241,7 +238,7 @@ bool measure_eligible_leaves(const Slic3r::ExtrusionEntity &entity, const Slic3r
 // tower need not reach the unload height.
 // Check for cancellation between layers. Stop on a zero reporter result; the manager rethrows
 // any allocation failure it saved in the callback.
-void collect_requests(const Slic3r::PrintConfig &config, bool rest_in_middle, const ConstPrintingPlan &plan,
+void collect_requests(const Slic3r::Print &print, const ConstPrintingPlan &plan,
                       void *report_context, wipe_tower_report_request_fn report_request, PluginCall call);
 // Read the borrowed SEMM configuration for two concrete tools. Use wiping_volumes_matrix if it
 // is square with one row per nozzle. Otherwise use the outgoing unload plus the incoming load
@@ -335,17 +332,14 @@ plugin_get_interface_fn ToolChangeWipe::get_interface_impl() const noexcept
             // Borrow the mutable plan only while inserting tool visits.
             [](void *, const plugin_call_context *call, const print_handle *print, printing_plan_handle *plan) {
                 invoke_wipe(call, [&](PluginCall execution) {
-                    const Slic3r::Print &job = *reinterpret_cast<const Slic3r::Print *>(print);
-                    edit_plan(job.config(), job.default_object_config().wipe_tower_rest_in_middle.value,
-                              PrintingPlan(plan), execution);
+                    edit_plan(*reinterpret_cast<const Slic3r::Print *>(print), PrintingPlan(plan), execution);
                 });
             },
             // Report copied requests without changing the borrowed plan.
             [](void *, const plugin_call_context *call, const print_handle *print, const printing_plan_handle *plan,
                void *report_context, wipe_tower_report_request_fn reporter) {
                 invoke_wipe(call, [&](PluginCall execution) {
-                    const Slic3r::Print &job = *reinterpret_cast<const Slic3r::Print *>(print);
-                    collect_requests(job.config(), job.default_object_config().wipe_tower_rest_in_middle.value,
+                    collect_requests(*reinterpret_cast<const Slic3r::Print *>(print),
                                      ConstPrintingPlan(plan), report_context, reporter, execution);
                 });
             },
@@ -379,12 +373,12 @@ void invoke_wipe(const plugin_call_context *context, Operation operation) noexce
     }
 }
 
-void edit_plan(const Slic3r::PrintConfig &config, const bool rest_in_middle, PrintingPlan plan, PluginCall call)
+void edit_plan(const Slic3r::Print &print, PrintingPlan plan, PluginCall call)
 {
+    const Slic3r::PrintConfig &config = print.config();
     const size_t tool_count = config.nozzle_diameter.size();
-    const bool semm = ConstPrintingPlan(plan).uses_single_extruder_multi_material(
-        config.single_extruder_multi_material.value);
-    if (semm && config.single_extruder_multi_material_priming.value) {
+    const OutgoingPart needs_outgoing(print, ConstPrintingPlan(plan));
+    if (needs_outgoing.semm() && config.single_extruder_multi_material_priming.value) {
         std::vector<bool> used(tool_count, false);
         extruder_index_t first = EXTRUDER_ID_UNKNOWN;
         uint32_t first_group = 0, first_layer = 0;
@@ -422,16 +416,10 @@ void edit_plan(const Slic3r::PrintConfig &config, const bool rest_in_middle, Pri
         for (uint32_t l = 0; l < plan.group(g).layer_group_count(); ++l) {
             call.throw_if_cancelled();
             const PrintingLayerGroup layer = plan.group(g).layer_group(l);
-            bool first_visit = true;
-            for (uint32_t t = 0; t < layer.tool_group_count(); ++t) {
-                const extruder_index_t tool = layer.tool_group(t).extruder_id();
-                if (tool < 0 || size_t(tool) >= tool_count)
-                    continue;
-                if (first_visit && previous != EXTRUDER_ID_UNKNOWN && previous != tool &&
-                    needs_outgoing(config, previous, semm, rest_in_middle))
+            if (layer.tool_group_count() != 0) {
+                if (needs_outgoing(previous, layer.tool_group(0).extruder_id()))
                     insertions.push_back({g, l, previous});
-                first_visit = false;
-                previous = tool;
+                previous = layer.tool_group(layer.tool_group_count() - 1).extruder_id();
             }
         }
     for (const Insertion &insertion : insertions) {
@@ -441,12 +429,6 @@ void edit_plan(const Slic3r::PrintConfig &config, const bool rest_in_middle, Pri
         if (!layer.move_tool_group(appended, 0))
             throw std::runtime_error("Cannot insert an outgoing tool visit.");
     }
-}
-
-bool needs_outgoing(const Slic3r::PrintConfig &config, const extruder_index_t tool, const bool semm,
-                    const bool rest_in_middle)
-{
-    return semm || rest_in_middle || config.filament_multitool_ramming.get_at(size_t(tool));
 }
 
 // Volume of the consecutive eligible leaves at the start of the incoming visit, in print order: the
@@ -528,10 +510,12 @@ bool measure_eligible_leaves(const Slic3r::ExtrusionEntity &entity, const Slic3r
     return true;
 }
 
-void collect_requests(const Slic3r::PrintConfig &config, const bool rest_in_middle, const ConstPrintingPlan &plan,
+void collect_requests(const Slic3r::Print &print, const ConstPrintingPlan &plan,
                       void *report_context, wipe_tower_report_request_fn report_request, PluginCall call)
 {
-    const bool semm = plan.uses_single_extruder_multi_material(config.single_extruder_multi_material.value);
+    const Slic3r::PrintConfig &config = print.config();
+    const OutgoingPart needs_outgoing(print, plan);
+    const bool semm = needs_outgoing.semm();
     const size_t tool_count = config.nozzle_diameter.size();
     extruder_index_t previous = EXTRUDER_ID_UNKNOWN;
     c_wipe_tower_anchor previous_end = {};
@@ -561,7 +545,7 @@ void collect_requests(const Slic3r::PrintConfig &config, const bool rest_in_midd
                         volume = std::max(volume - consecutive_wiped_volume(layer, t, tool),
                                           minimum);
                     c_wipe_tower_request request{id + 1, {g, l, t, 0}, {}, 1, 0, volume, 0};
-                    if (previous_adjacent && needs_outgoing(config, previous, semm, rest_in_middle)) {
+                    if (previous_adjacent && needs_outgoing(previous, tool)) {
                         request.outgoing = previous_end;
                         request.has_outgoing = 1;
                         request.purge_volume += ramming_volume(ramming_steps(config, previous, semm));
@@ -1096,6 +1080,21 @@ void append_filament_move(storage_handle *storage, extrusion_entity_handle *root
                    std::isfinite(speed) && speed > 0. ? speed : k_fallback_filament_speed);
 }
 } // namespace
+
+OutgoingPart::OutgoingPart(const Slic3r::Print &print, const ConstPrintingPlan &plan) :
+    m_print(print),
+    m_semm(plan.uses_single_extruder_multi_material(print.config().single_extruder_multi_material.value)),
+    m_rest_in_middle(print.default_object_config().wipe_tower_rest_in_middle.value)
+{}
+
+bool OutgoingPart::operator()(const extruder_index_t source, const extruder_index_t destination) const
+{
+    const Slic3r::PrintConfig &config = m_print.config();
+    const size_t count = config.nozzle_diameter.size();
+    return source != destination && source >= 0 && destination >= 0 &&
+        size_t(source) < count && size_t(destination) < count &&
+        (m_semm || m_rest_in_middle || config.filament_multitool_ramming.get_at(size_t(source)));
+}
 
 // Register one process-lifetime service, lending its C instance to the host; registration failures are reported by the host and callback storage stays host-owned.
 void register_tool_change_wipe_plugin(orchestrator_handle *orchestrator)

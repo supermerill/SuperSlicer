@@ -45,6 +45,8 @@ When the after phase contains a semantic retraction request and ordinary
 travel lift applies, the incoming travel starts at the lift leaf. If no
 travel is generated across an empty tool visit at the same position, the
 nozzle can remain lifted until the first printable move.
+A phase whose last move carries disable_lift is left unchanged, as the
+wipe tower can already lift the tool with its contour wipe.
 
 Both providers only edit phases owned by the current layer worker and never
 change printable content.
