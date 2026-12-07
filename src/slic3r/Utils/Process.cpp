@@ -39,10 +39,12 @@
 // normally uses sibling executables. For slicer launches, it falls back to the running executable
 // if the sibling slicer is missing and the running executable exists. macOS uses the slicer
 // executable for both modes to avoid multiple executables in the notarized app bundle. Linux uses
-// the value of APPIMAGE whenever the variable is set, or a sibling executable otherwise. Then
-// start the process without waiting. Windows passes wide strings to wxWidgets, macOS uses
-// Boost.Process because wxExecute fails there, and other Unix systems pass narrow strings to
-// wxWidgets and give the child its own process group.
+// the value of APPIMAGE whenever the variable is set, or a sibling executable otherwise.
+// A restart instead checks the running executable (or APPIMAGE on Linux) before the GUI
+// closes, and retains only that path and the active data directory. Both flows use the same
+// launcher to start the process without waiting. Windows passes wide strings to wxWidgets,
+// macOS uses Boost.Process because wxExecute fails there, and other Unix systems pass narrow
+// strings to wxWidgets and give the child its own process group.
 //
 //   start_new_gcodeviewer_open_file: ask which G-code file to open.
 //     start_new_gcodeviewer: request a viewer with that file.
@@ -51,6 +53,10 @@
 //       build_new_instance_command_line: select the executable and append the files,
 //         requested options, and active data directory.
 //       start_command_line: pass the arguments to the platform launcher and log failure.
+//   GUI_App::restart_application: prepare a restart before asking the main window to close.
+//     restart_command_line: verify the executable and build the command for the same data directory.
+//   GUI_App::OnExit: release the single-instance checker before launching a pending restart.
+//     start_command_line: pass the saved arguments to the platform launcher and log failure.
 
 namespace Slic3r {
 namespace GUI {
@@ -83,10 +89,14 @@ static void start_new_slicer_or_gcodeviewer(NewSlicerInstanceType instance_type,
 // Request deletion after loading only when files are passed.
 static std::vector<std::string> build_new_instance_command_line(NewSlicerInstanceType instance_type, const std::vector<wxString> &paths_to_open, bool single_instance, bool delete_after_load);
 
-// Start the executable in the first entry with the remaining entries as arguments.
+// Build the command for the running executable or Linux AppImage and the active data
+// directory. Check that the executable path names a regular file; log and return empty on failure.
+std::vector<std::string> restart_command_line();
+
+// Start the executable in the first entry without waiting, with the remaining entries as arguments.
 // The list must not be empty and must contain UTF-8 on Windows or native bytes on macOS
 // and other Unix systems. Return false and log an error if the process cannot be started.
-static bool start_command_line(const std::vector<std::string> &command_line);
+bool start_command_line(const std::vector<std::string> &command_line);
 
 void start_new_gcodeviewer_open_file(wxWindow *parent)
 {
@@ -192,7 +202,27 @@ static std::vector<std::string> build_new_instance_command_line(NewSlicerInstanc
 	return command_line;
 }
 
-static bool start_command_line(const std::vector<std::string> &command_line)
+std::vector<std::string> restart_command_line()
+{
+	boost::filesystem::path executable = Slic3r::binary_file();
+#ifdef __linux__
+	if (const char *appimage_binary = std::getenv("APPIMAGE"))
+		executable = appimage_binary;
+#endif
+#ifdef _WIN32
+	const std::string executable_arg = boost::nowide::narrow(executable.c_str());
+#else
+	const std::string executable_arg = executable.string();
+#endif
+	boost::system::error_code error;
+	if (!boost::filesystem::is_regular_file(executable, error)) {
+		BOOST_LOG_TRIVIAL(error) << "Cannot restart: executable \"" << executable_arg << "\" is not a regular file.";
+		return {};
+	}
+	return { executable_arg, "--datadir", Slic3r::data_dir() };
+}
+
+bool start_command_line(const std::vector<std::string> &command_line)
 {
 	const std::string &executable = command_line.front();
 #ifdef _WIN32

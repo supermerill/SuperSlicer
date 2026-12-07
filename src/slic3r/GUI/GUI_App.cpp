@@ -12,7 +12,6 @@
 #include "GUI_App.hpp"
 
 #include "libslic3r/Technologies.hpp"
-#include "libslic3r/Thread.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Config/GuiRuleTexts.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
@@ -166,6 +165,11 @@ dispatched to the UI and completed or cancelled before its borrowed callback
 state is destroyed. Closing the application stops dependent work before freeing
 the windows and configuration objects it uses.
 
+For a restart, keep the checked command until the application exits, even if
+closing is deferred. The main window's close handler removes the Unix lock
+file. At exit, release the Windows lock by destroying the single-instance
+checker before launching the replacement process.
+
 Representative direct calls (branches are not a timeline):
 
     GUI_App::OnInit()
@@ -182,6 +186,19 @@ Representative direct calls (branches are not a timeline):
         |-- this->gui->mainframe->load_config()
         |-- this->mainframe->load_config_file()
         `-- load_files()
+
+    GUI_App::restart_application()
+        Called by GUI_App::restart_after_plugin_updates(),
+        PluginUpdateDialog::save_and_restart(), PluginConfigDialog::save_and_restart(),
+        and the EVT_SLIC3R_APP_REPLACE_SUCCESS handler.
+        |-- restart_command_line(): check the executable and build the command
+        |-- show_error(): report executable check failure without closing
+        `-- MainFrame::Close(true): request shutdown after storing the command
+
+    GUI_App::OnExit()
+        |-- m_single_instance_checker.reset(): release the checker before launching
+        |-- start_command_line(): launch the pending command without a dialog
+        `-- wxApp::OnExit(): finish base application cleanup
 
     GUI_App::init_app_config()
         |-- AppConfig::init_root_data_dir(): reuse explicit or installed paths
@@ -1638,6 +1655,20 @@ static int get_app_font_pt_size(const AppConfig* app_config)
     return (font_pt_size > max_font_pt_size) ? max_font_pt_size : font_pt_size;
 }
 
+int GUI_App::OnExit()
+{
+    if (!m_restart_command_line.empty()) {
+        m_single_instance_checker.reset();
+        {
+            // Suppress wxWidgets launch error dialogs during shutdown; the launcher still logs failures.
+            wxLogNull suppress_wx_launch_diagnostics;
+            start_command_line(m_restart_command_line);
+        }
+        m_restart_command_line.clear();
+    }
+    return wxApp::OnExit();
+}
+
 bool GUI_App::on_init_inner()
 {
     // TODO: remove this when all asserts are gone.
@@ -1935,12 +1966,7 @@ bool GUI_App::on_init_inner()
                             }
                         }
                     }
-                    // "restart"
-                    Slic3r::win_exec(binary_file().string());
-                    //FIXME: call Close (or another gentler way to close)
-                    //std::exit(EXIT_FAILURE);
-                    if(this->mainframe)
-                        this->mainframe->Close(true);
+                    restart_application();
 #else
                     assert(false);
 #endif
@@ -4759,9 +4785,23 @@ void GUI_App::restart_after_plugin_updates()
             return;
     }
 
-    start_new_slicer(nullptr, false);
-    if (mainframe != nullptr)
-        mainframe->Close(true);
+    restart_application();
+}
+
+bool GUI_App::restart_application()
+{
+    if (mainframe == nullptr)
+        return false;
+
+    std::vector<std::string> command_line = restart_command_line();
+    if (command_line.empty()) {
+        show_error(mainframe, _L("Cannot restart the application because its executable is missing or is not a regular file."));
+        return false;
+    }
+
+    m_restart_command_line = std::move(command_line);
+    mainframe->Close(true);
+    return true;
 }
 
 #ifndef USE_GTHUB_PRESET_UPDATE

@@ -62,6 +62,8 @@ private:
     bool prepare_restart() const;
     bool save_changes();
     void save();
+    // Do nothing without pending changes. Stop without restarting if the project and
+    // preset checks or the save fail. Otherwise request a restart at exit.
     void save_and_restart();
 
     PluginUpdater &m_updater;

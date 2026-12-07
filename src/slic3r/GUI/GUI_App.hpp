@@ -14,6 +14,7 @@
 #include <mutex>
 #include <stack>
 #include <string>
+#include <vector>
 
 #include <wx/app.h>
 #include <wx/busyinfo.h>
@@ -185,12 +186,23 @@ private:
 	std::unique_ptr <OtherInstanceMessageHandler> m_other_instance_message_handler;
     std::unique_ptr <AppUpdater> m_app_updater;
     std::unique_ptr <wxSingleInstanceChecker> m_single_instance_checker;
+    std::vector<std::string> m_restart_command_line; // Empty unless a restart is pending.
     std::unique_ptr <Downloader> m_downloader;
     std::string m_instance_hash_string;
 	size_t m_instance_hash_int;
 
 public:
     bool            OnInit() override;
+    // If a restart is pending, release the single-instance checker first so the replacement
+    // process does not hand its arguments to this closing instance. Then launch it without
+    // showing a launch error dialog. Return the base application's exit status.
+    int             OnExit() override;
+    // GUI entry point for a restart: check the executable, store the command, and ask
+    // the main window to close. If an export dialog is open, the close request can be
+    // replayed after it closes. The command waits until exit.
+    // Return false if there is no main window or the executable check fails,
+    // showing an error in the latter case. Otherwise return true with the restart pending.
+    bool            restart_application();
     bool            initialized() const { return m_initialized; }
 
     explicit GUI_App(EAppMode mode = EAppMode::Editor);
@@ -475,6 +487,7 @@ private:
                         const std::map<std::string, std::string> &update_versions);
     void            install_all_plugin_updates();
     void            open_plugin_package_manager();
+    // Request a restart after saving or discarding pending project and preset changes.
     void            restart_after_plugin_updates();
 
     bool                    m_datadir_redefined { false }; 

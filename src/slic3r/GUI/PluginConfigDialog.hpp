@@ -50,6 +50,8 @@ private:
     bool save_changes();
     bool prepare_restart() const;
     void save(wxCommandEvent &event);
+    // Do nothing without pending changes. Stop without restarting if the project and
+    // preset checks or the save fail. Otherwise request a restart at exit.
     void save_and_restart(wxCommandEvent &event);
     void cancel(wxCommandEvent &event);
     void discard_draft_changes();
