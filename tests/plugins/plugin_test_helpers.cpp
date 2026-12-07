@@ -149,6 +149,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Plugins/LayerExtrusionEdit/CoolingSlowdown.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/DefaultTravelDeceleration.hpp"
 #include "libslic3r/Plugins/LayerExtrusionEdit/FirstLayerFlow.hpp"
+#include "libslic3r/Plugins/LayerExtrusionEdit/ToolChangeRetract.hpp"
 #include "libslic3r/Plugins/Ordering/DefaultOrdering.hpp"
 #include "libslic3r/Plugins/PluginLoader.hpp"
 #include "libslic3r/Plugins/SeamPlacer/AlignedSeamPlacer.hpp"
@@ -1095,6 +1096,10 @@ void ensure_plugin_test_runtime_initialized()
             register_create_retraction_wipe_plugin(orchestrator_handle_value);
         slic3r_api::LayerExtrusionEdit::CreateRetractionWipePlugin::
             register_create_crossing_wipe_plugin(orchestrator_handle_value);
+        slic3r_api::LayerExtrusionEdit::ToolChangeRetractPlugin::
+            register_tool_change_retract_plugin(orchestrator_handle_value);
+        slic3r_api::LayerExtrusionEdit::ToolChangeRetractPlugin::
+            register_tool_change_lift_plugin(orchestrator_handle_value);
         slic3r_api::LayerExtrusionEdit::DefaultLayerEntryStatePlugin::register_default_layer_entry_state_plugin(
             orchestrator_handle_value);
         slic3r_api::LayerExtrusionEdit::DefaultTravelPlugin::register_default_travel_plugin(
@@ -1320,6 +1325,8 @@ void ensure_plugin_test_runtime_initialized()
         activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.temperature.default");
         activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.toolchange.default");
         activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.retraction.default");
+        activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.toolchange_retract.default");
+        activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.toolchange_lift.default");
         activate_plugin_or_fail(orchestrator, "layer_extrusion_edit.lift.default");
         activate_plugin_or_fail(orchestrator, "skirt_brim.brim.default");
         activate_plugin_or_fail(orchestrator, "skirt_brim.skirt.default");

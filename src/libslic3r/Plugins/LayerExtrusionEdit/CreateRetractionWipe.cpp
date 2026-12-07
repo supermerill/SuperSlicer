@@ -82,6 +82,8 @@ them, such as a travel split for deceleration; its leaves must form one
 continuous path without Wipe geometry, otherwise the gap is skipped. Global
 skirt and brim paths have no instance shift and stay in platter XY.
 This is only a gate for adding a wipe; it never routes the gap around objects.
+An outgoing wipe and any remaining stationary retraction follow the event they
+split. A later request to deepen the retraction therefore stays after the wipe.
 
 PerimeterCrossing prepares two versions of the target's filled areas. For an
 object it clips to the selected tool's areas, insets one version by 1.5 nozzle
@@ -380,6 +382,13 @@ bool target_first_leaf(
 MutableExtrusionEntity find_axis_event(MutableExtrusionEntity entity,
                                        raw_extrusion_role role);
 
+/* Insert an empty leaf after the borrowed anchor, searching nested children.
+   Clear REVERSIBLE and SORTABLE and disallow rotation so later sorting keeps it after the anchor.
+   Use append_phase_leaf() for a phase-root anchor; otherwise build the leaf in scratch storage
+   and move it into the anchor's parent. Return an invalid view if the anchor is absent. */
+MutableExtrusionEntity insert_after_leaf(MutableExtrusionEntity phase, MutableExtrusionEntity anchor,
+                                         storage_handle *scratch);
+
 /* Repeat a complete loop enough times for true-length clipping. */
 std::vector<c_extrusion_segment> fit_wipe_length(
     const std::vector<c_extrusion_segment> &source,
@@ -419,12 +428,14 @@ LayerIsland material_island(const ScopeEntity &scope);
    or has the source's entry.
    Crossing mode returns to its source start, accepted within SCALED_EPSILON of the
    supplied travel start in XY distance and absolute Z. Certain local crossings
-   use normal wipe geometry. Ineligible transitions return unchanged; failed
-   geometry edits or a lost Retract throw. */
+   use normal wipe geometry. scratch holds the leaves inserted after the split
+   retraction until they move into the phase. Ineligible transitions return unchanged;
+   failed geometry edits or a lost Retract throw. */
 void add_outgoing_wipe(
     const ScopeEntity &source,
     const Config &print_config,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
+    storage_handle *scratch,
     const FirstTravelSummary *return_start = nullptr,
     const ScopeEntity *target = nullptr);
 
@@ -760,6 +771,31 @@ MutableExtrusionEntity find_axis_event(MutableExtrusionEntity entity,
     return MutableExtrusionEntity();
 }
 
+MutableExtrusionEntity insert_after_leaf(MutableExtrusionEntity phase, MutableExtrusionEntity anchor,
+                                         storage_handle *scratch)
+{
+    if (phase.handle() == anchor.handle())
+        return ExtrusionScope::append_phase_leaf(phase);
+    for (uint32_t idx = 0; idx < phase.child_count(); ++idx) {
+        MutableExtrusionEntity child = phase.child_mutable(idx);
+        if (child.handle() == anchor.handle()) {
+            StoredExtrusionEntity leaf(scratch);
+            leaf.set_flags(leaf.flags() & ~(RAW_EXTRUSION_FLAG_REVERSIBLE | RAW_EXTRUSION_FLAG_SORTABLE));
+            leaf.set_can_rotate(false);
+            const uint32_t inserted = phase.insert_child_move(idx + 1, leaf.mutable_view());
+            if (inserted != idx + 1)
+                throw std::runtime_error("Unable to insert an ordered wipe event.");
+            return phase.child_mutable(inserted);
+        }
+        if (child.child_count() != 0) {
+            MutableExtrusionEntity inserted = insert_after_leaf(child, anchor, scratch);
+            if (inserted.valid())
+                return inserted;
+        }
+    }
+    return MutableExtrusionEntity();
+}
+
 std::vector<c_extrusion_segment> fit_wipe_length(
     const std::vector<c_extrusion_segment> &source,
     const bool loop,
@@ -909,8 +945,7 @@ void add_inside_start(
     const EPropertyExtrusionAxis *axis =
         unretract.get(EPropertyExtrusionAxis::key);
     if (axis == nullptr ||
-        axis->operation != C_EXTRUSION_AXIS_OPERATION_UNRETRACT ||
-        axis->toolchange != 0)
+        axis->operation != C_EXTRUSION_AXIS_OPERATION_UNRETRACT)
         return;
 
     WipeLeaf target_leaf;
@@ -1039,6 +1074,7 @@ void add_outgoing_wipe(
     const ScopeEntity &source,
     const Config &print_config,
     const PluginPropertyKey<PrintingExtrusionScopeProperty> &key,
+    storage_handle *scratch,
     const FirstTravelSummary *return_start,
     const ScopeEntity *target)
 {
@@ -1148,9 +1184,9 @@ void add_outgoing_wipe(
     if (fitted.empty())
         return;
 
-    MutableExtrusionEntity wipe = ExtrusionScope::append_phase_leaf(scope.after());
-    if (!wipe.set_segments(fitted))
-        throw std::runtime_error("Unable to append wipe geometry after retraction.");
+    MutableExtrusionEntity wipe = insert_after_leaf(scope.after(), retract, scratch);
+    if (!wipe.valid() || !wipe.set_segments(fitted))
+        throw std::runtime_error("Unable to insert wipe geometry after retraction.");
     if (wipe.local_length() > requested_outbound + distf_t(SCALED_EPSILON) &&
         !wipe.clip_end(wipe.local_length() - requested_outbound))
         throw std::runtime_error("Unable to clip wipe geometry to its configured length.");
@@ -1217,7 +1253,9 @@ void add_outgoing_wipe(
 
     if (total_retraction - wiped_retraction > initial_retraction + EPSILON) {
         MutableExtrusionEntity residual =
-            ExtrusionScope::append_phase_leaf(scope.after());
+            insert_after_leaf(scope.after(), wipe, scratch);
+        if (!residual.valid())
+            throw std::runtime_error("Unable to insert the remaining retraction after the wipe.");
         set_wipe_attributes(residual, RAW_EXTRUSION_ROLE_RETRACT);
         residual.get_or_add(EPropertyExtrusionAxis::key)
             .retract_to(total_retraction, toolchange);
@@ -1295,20 +1333,20 @@ std::unique_ptr<WipeSession> CreateRetractionWipe::prepare(PluginCall, const Lay
     return session;
 }
 
-void CreateRetractionWipe::edit_group(PluginCall call, LayerEditGroup group, WipeSession &session, storage_handle *) const
+void CreateRetractionWipe::edit_group(PluginCall call, LayerEditGroup group, WipeSession &session, storage_handle *scratch) const
 {
     const Config print_config = group.print.config();
     PrintingEntityPropertyTraversal<PrintingExtrusionScopeProperty> traversal(
         m_scope_property,
         wipe_state_definition(),
-        [this, &print_config, call]
+        [this, &print_config, call, scratch]
         (ScopeEntity *previous, ScopeEntity *next) {
             call.throw_if_cancelled();
             if (next != nullptr)
                 add_inside_start(*next, print_config, m_scope_property);
             if (previous != nullptr)
                 add_outgoing_wipe(
-                    *previous, print_config, m_scope_property, nullptr, next);
+                    *previous, print_config, m_scope_property, scratch, nullptr, next);
         },
         MatchingEntityDescendants::Skip);
     traversal.process(group.layer);
@@ -1514,7 +1552,7 @@ void CreateCrossingWipe::edit_group(PluginCall call, LayerEditGroup group, Cross
                         group.print, group.plan, CancellationToken(call), scratch, group.group_idx);
                 if (checker->crosses(*next, travel, m_scope_property)) {
                     const FirstTravelSummary start = travel_summary(*next, travel);
-                    add_outgoing_wipe(*previous, config, m_scope_property, &start, next);
+                    add_outgoing_wipe(*previous, config, m_scope_property, scratch, &start, next);
                 }
             } else {
                 for (size_t idx = size_t(group.index) + 1; idx < layers.size(); ++idx) {
@@ -1525,7 +1563,7 @@ void CreateCrossingWipe::edit_group(PluginCall call, LayerEditGroup group, Cross
                     if (!following.has_scope)
                         continue;
                     if (following.has_travel && following.crosses)
-                        add_outgoing_wipe(*previous, config, m_scope_property, &following);
+                        add_outgoing_wipe(*previous, config, m_scope_property, scratch, &following);
                     break;
                 }
             }

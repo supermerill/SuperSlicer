@@ -1,7 +1,7 @@
 /* wipe_tower.toolchange_unretract.default rewrites the semantic tool-change unretraction that
-   CreateRetraction placed in the before phase of a visit that starts on the wipe tower.
+   the dedicated retraction provider prepared for a visit that starts on the wipe tower.
    The plan tests build compact plans with hand-built tower paths and repeated visits.
-   They run the transition, retraction and unretraction-wipe plugins on paths copied
+   They run the transition, ordinary and dedicated retraction and unretraction-wipe plugins on paths copied
    into canonical nodes, and check speed limits from print defaults or an object region.
    A focused export test checks that Marlin 2 returns to the tower after a filament
    script lifts or parks, before restoring E or issuing G11.
@@ -18,7 +18,11 @@
            |-- Check the approach before restoring E at visits the plugin rewrites
            |-- Check stationary, wiping or firmware recovery
            |-- Compare SEMM exports with and without the plugin
-           `-- Compare the E balance and material volumes with the exported moves */
+           `-- Compare the E balance and material volumes with the exported moves
+
+   The dedicated retraction and lift gate uses the same two-block arrangement.
+   It tracks the outgoing height and filament depth, then the travel and
+   stationary restart of the selected tool. */
 #include <catch2/catch.hpp>
 
 #include <algorithm>
@@ -335,7 +339,8 @@ ExpectedWipe expected_wipe(const double pct, const double retract_length, const 
 /* Run the retraction chain and then the unretraction wipe plugin. */
 void run_pipeline(Print &print)
 {
-    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, UNRETRACT_PLUGIN});
+    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, TOOLCHANGE_RETRACT_PLUGIN,
+                              UNRETRACT_PLUGIN});
 }
 
 /* Run one pipeline session on the single-layer plan; a provider failure throws. */
@@ -514,7 +519,7 @@ TEST_CASE("An internal tower tool change keeps its retraction and approach",
     REQUIRE(tower_id != SLIC3R_PRINTING_OBJECT_INSTANCE_ID_NONE);
     REQUIRE(layer.tool_groups[3].extrusions.front().printing_catalog_id == tower_id);
 
-    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN,
+    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, TOOLCHANGE_RETRACT_PLUGIN,
         "layer_extrusion_edit.wipe.default", UNRETRACT_PLUGIN});
 
     const OrderedExtrusionScope departure(visit_scope(print, 2), scope_property_key());
@@ -540,6 +545,58 @@ TEST_CASE("An internal tower tool change keeps its retraction and approach",
     REQUIRE(find_axis_target(events[1], C_EXTRUSION_AXIS_OPERATION_UNRETRACT, 8.0, true).valid());
     CHECK(find_role(events[2], RAW_EXTRUSION_ROLE_WIPE).valid());
     CHECK(events[2].segment_count() > 0);
+}
+
+// The dedicated lift precedes selection even when the tower suppresses ordinary travel lift.
+TEST_CASE("An internal tower selection lifts before the unlifted approach",
+          "[plugins][wipe-tower][toolchange][lift]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool suppress = GENERATE(false, true);
+    CAPTURE(suppress);
+    Print print;
+    Model model;
+    prepare_print(print, model, {
+        {"wipe_tower_disable_internal_retract_wipe_lift", suppress ? "1" : "0"},
+        {"retract_lift", "0.4,0.4"}, {"retract_lift_above", "0,0"}, {"retract_lift_below", "0,0"},
+        {"lift_min", "0"}, {"wipe", "0,0"}, {"retract_restart_wipe_toolchange", "0,0"}});
+    build_plan(print, {0, 1, 0, 1}, {0, 1}, 5.0, "Wipe tower");
+    PrintingLayerGroup &layer = print.mutable_printing_plan().groups.front().layers.front();
+    layer.tool_groups[2].extrusions.pop_back();
+    run_layer_plugins(print, {TOOLCHANGE_PLUGIN, TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN,
+        TOOLCHANGE_RETRACT_PLUGIN, UNRETRACT_PLUGIN, "layer_extrusion_edit.entry_state.default",
+        "layer_extrusion_edit.travel.default", TOOLCHANGE_LIFT_PLUGIN, "layer_extrusion_edit.lift.default"});
+
+    const OrderedExtrusionScope departure(visit_scope(print, 2), scope_property_key());
+    const OrderedExtrusionScope arrival(visit_scope(print, 3), scope_property_key());
+    const std::vector<MutableExtrusionEntity> outgoing = phase_events(departure.after());
+    REQUIRE(outgoing.size() == (suppress ? 2u : 3u));
+    REQUIRE(outgoing.back().segment_count() == 1);
+    const c_extrusion_segment lift = outgoing.back().segment(0);
+    CHECK(lift.z_offset_a == scale_i(0.4));
+    CHECK(lift.z_offset_b == lift.z_offset_a);
+    CHECK(lift.point_a.x == lift.point_b.x);
+    CHECK(lift.point_a.y == lift.point_b.y);
+    REQUIRE(layer.tool_groups.back().events.has_before());
+    std::vector<std::string> selections;
+    collect_transition_events(slic3r_api::ExtrusionEntity(reinterpret_cast<const extrusion_entity_handle *>(
+        &layer.tool_groups.back().events.before())), selections);
+    CHECK(selections == std::vector<std::string>{"toolchange"});
+
+    std::vector<c_extrusion_segment> travel;
+    REQUIRE(first_leaf_segments(arrival.travel(), travel));
+    REQUIRE_FALSE(travel.empty());
+    CHECK(travel.front().z_offset_a == (suppress ? 0 : lift.z_offset_b));
+    const std::vector<MutableExtrusionEntity> before = phase_events(arrival.before());
+    REQUIRE(before.size() == 2);
+    REQUIRE(before.front().segment_count() == 1);
+    const c_extrusion_segment approach = before.front().segment(0);
+    CHECK(approach.z_offset_a == 0);
+    CHECK(approach.z_offset_b == 0);
+    const EPropertyModifier *modifier = before.front().get(EPropertyModifier::key);
+    REQUIRE(modifier != nullptr);
+    CHECK(modifier->enforce_travel != 0);
+    CHECK(find_axis_target(before.back(), C_EXTRUSION_AXIS_OPERATION_UNRETRACT, 0., true).valid());
 }
 
 // Follow a long enough leaf out for half the requested length, then back on the same path.
@@ -656,7 +713,7 @@ TEST_CASE("Tool-change unretraction wipe keeps its no-op cases",
         Model model;
         prepare_print(print, model, {});
         build_plan(print, {0, 1, 0, 1}, {1}, 5.0, "Wipe tower");
-        run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN});
+        run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, TOOLCHANGE_RETRACT_PLUGIN});
         const OrderedExtrusionScope scope(visit_scope(print, 3), scope_property_key());
         MutableExtrusionEntity unretract = find_axis_target(
             scope.before(), C_EXTRUSION_AXIS_OPERATION_UNRETRACT, 0.0, true);
@@ -803,7 +860,7 @@ TEST_CASE("Tool-change unretraction wipe resolves an instance tower ceiling",
     prepare_print(print, model, {{"infill_speed", "10"}});
     const LayerRegionIsland &island = make_region_island(print, storage);
     build_plan(print, {0, 1, 0, 1}, {1}, 5.0, "Wipe tower cube #1");
-    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN});
+    run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, TOOLCHANGE_RETRACT_PLUGIN});
     attach_island(print, 3, island);
     run_single_plugin(print, UNRETRACT_PLUGIN);
 
@@ -1393,6 +1450,229 @@ TEST_CASE("Tool-change unretraction on two STL blocks",
             CHECK(volume > 0.);
             const double diameter = config.option<ConfigOptionFloats>("filament_diameter")->get_at(id);
             CHECK(volume == Approx(consumed_e[id] * PI * diameter * diameter / 4.).margin(0.05));
+        }
+    }
+}
+
+// Follow each selection through the incoming filament script and approach; the first E command
+// must restore the debt plus restart extra in place, or deposit when both are zero.
+TEST_CASE("Dedicated tool-change retraction and lift on two STL blocks",
+          "[plugins][plugin-e2e][toolchange][wipe-tower][toolchange-retract-e2e]")
+{
+    namespace E2E = Test::PluginE2E;
+    const tbb::global_control concurrency(tbb::global_control::max_allowed_parallelism, 1);
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    Orchestrator &host = Orchestrator::instance();
+    Plugin *travel = host.get_plugin("layer_extrusion_edit.travel.default");
+    Plugin *wipe_provider = host.get_plugin("layer_extrusion_edit.wipe.default");
+    REQUIRE(travel != nullptr);
+    REQUIRE(wipe_provider != nullptr);
+    const bool travel_was_active = host.is_plugin_active(travel);
+    const bool wipe_was_active = host.is_plugin_active(wipe_provider);
+    BOOST_SCOPE_EXIT((&host)(travel)(travel_was_active)(wipe_provider)(wipe_was_active)) {
+        host.set_plugin_active(travel, travel_was_active);
+        host.set_plugin_active(wipe_provider, wipe_was_active);
+    } BOOST_SCOPE_EXIT_END
+    REQUIRE(host.set_plugin_active(travel, true));
+    REQUIRE(host.set_plugin_active(wipe_provider, true));
+
+    DynamicPrintConfig baseline = DynamicPrintConfig::full_print_config();
+    baseline.set_num_extruders(2);
+    baseline.set_deserialize_strict({
+        {"wipe_tower", "1"}, {"wipe_tower_x", "40"}, {"wipe_tower_y", "60"},
+        {"wipe_tower_width", "20"}, {"wipe_tower_rotation_angle", "0"},
+        {"wipe_tower_brim_width", "0"}, {"wiping_volumes_matrix", "0,20,20,0"},
+        {"filament_minimal_purge_on_wipe_tower", "15,15"},
+        {"filament_diameter", "1.75,1.75"}, {"extrusion_multiplier", "1,1"},
+        {"step_perimeter_plugin", "perimeter.generator.classic"},
+        {"step_surface_generation_plugin", "surface.initial_typed_surface_builder"},
+        {"step_wipetower_plugin", "wipe_tower.manager.default"},
+        {"layer_height", "0.3"}, {"fill_density", "20%"}, {"gcode_flavor", "marlin2"},
+        {"retract_length", "0,0"}, {"retract_layer_change", "0,0"}, {"wipe", "0,0"},
+        {"retract_length_toolchange", "10,10"}, {"retract_restart_extra_toolchange", "0.2,0.2"},
+        {"retract_restart_wipe_toolchange", "0,0"},
+        {"retract_lift", "0.4,0.4"}, {"retract_lift_above", "0,0"}, {"retract_lift_below", "0,0"},
+        {"wipe_lift", "0,0"},
+        {"lift_min", "0"}, {"max_print_height", "200"},
+        {"use_relative_e_distances", "1"}, {"use_firmware_retraction", "0"},
+        {"single_extruder_multi_material", "0"}, {"gcode_comments", "0"}, {"binary_gcode", "0"}});
+    baseline.option<ConfigOptionStrings>("start_filament_gcode")->set(std::vector<std::string>(2,
+        "{if previous_extruder >= 0}M117 E2E_FILAMENT\n{endif}"));
+    const std::vector<E2E::Domain> domains{
+        {{"retract_length_toolchange"}, {{"lift-with-no-retraction", {{"retract_length_toolchange", "0,0"}}}}},
+        {{"retract_restart_extra_toolchange"}, {{"no-extra", {{"retract_restart_extra_toolchange", "0,0"}}}}},
+        {{"retract_lift"}, {{"no-lift", {{"retract_lift", "0,0"}}}}},
+        {{"retract_lift_above"}, {{"below-window", {{"retract_lift_above", "2,2"}}}}},
+        {{"retract_lift_below"}, {{"above-window", {{"retract_lift_below", "0.2,0.2"}}}}},
+        {{"wipe_lift", "wipe", "retract_length", "wipe_only_crossing", "retract_before_wipe", "wipe_min",
+          "wipe_tower", "retract_before_travel"}, {
+            {"wipe-lift", {{"wipe_lift", "0.6,0.6"}, {"wipe", "1,1"}, {"retract_length", "2,2"},
+                {"wipe_only_crossing", "0,0"}, {"retract_before_wipe", "20%,20%"}, {"wipe_min", "100%,100%"},
+                {"wipe_tower", "0"}, {"retract_before_travel", "0,0"}}}}},
+        {{"lift_min"}, {{"absolute-floor", {{"lift_min", "0.9"}}}}},
+        {{"max_print_height"}, {{"low-ceiling", {{"max_print_height", "1.5"}}}}}};
+    const std::vector<E2E::Case> cases =
+        E2E::linear_cases(host, {TOOLCHANGE_RETRACT_PLUGIN, TOOLCHANGE_LIFT_PLUGIN}, baseline, domains);
+    REQUIRE(cases.size() == 9);
+    const TriangleMesh block = E2E::stl_round_trip(make_cube(12., 12., 1.4));
+
+    // Store axis moves, selections and the marker at the end of the filament script.
+    struct Command {
+        Vec3d from;
+        Vec3d to;
+        double e;
+        int tool;
+        bool marker;
+        bool full_position;
+        // Distinguish travel or extrusion from stationary E and Z moves.
+        bool moves_xy() const { return (to - from).head<2>().norm() > 0.0001; }
+    };
+    for (const E2E::Case &test : cases) {
+        CAPTURE(test.name);
+        // Without a tower, a selection can leave a printed perimeter, not another path inside the tower.
+        const bool perimeter_wipe = test.name == "wipe-lift";
+        const DynamicPrintConfig config = E2E::apply_case(baseline, test);
+        Print print;
+        Model model;
+        Test::init_print({block, block}, print, model, config);
+        for (const char *key : {"perimeter_extruder", "infill_extruder", "solid_infill_extruder"})
+            model.objects()[1].config.set_deserialize_strict(key, "2");
+        print.apply(model, config);
+        print.set_status_silent();
+        REQUIRE_NOTHROW(print.process());
+        const boost::filesystem::path output = Test::GCode::temporary_gcode_path();
+        BOOST_SCOPE_EXIT((&output)) {
+            Test::GCode::remove_output_pair(output);
+        } BOOST_SCOPE_EXIT_END
+        GCodeProcessorResult result;
+        REQUIRE_NOTHROW(host.export_gcode(print, output.string(), &result));
+        CHECK(result.reader_diagnostics.empty());
+        for (const slicing_step_t step : {STEP_LAYER_EXTRUSION_EDIT, STEP_GCODE, STEP_EXPORT})
+            for (const PrintStateBase::Warning &warning : print.step_state_with_warnings(step).warnings) {
+                INFO(warning.message);
+                CHECK_FALSE(warning.current);
+            }
+
+        std::vector<Command> commands;
+        bool has_arc = false;
+        GCodeReader reader;
+        reader.apply_config(config);
+        reader.parse_buffer(Test::GCode::read_text_file(output),
+            [&commands, &has_arc](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+                has_arc |= line.cmd_is("G2") || line.cmd_is("G3");
+                const int tool = line.cmd_is("T0") ? 0 : line.cmd_is("T1") ? 1 : -1;
+                const bool marker = line.cmd_is("M117") && line.raw().find("E2E_FILAMENT") != std::string::npos;
+                const bool move = (line.cmd_is("G0") || line.cmd_is("G1")) &&
+                    (line.has_x() || line.has_y() || line.has_z() || line.has_e());
+                if (tool >= 0 || marker || move)
+                    commands.push_back({{state.x(), state.y(), state.z()},
+                        {line.new_X(state), line.new_Y(state), line.new_Z(state)},
+                        move && line.has_e() ? line.e() : 0., tool, marker,
+                        move && line.has_x() && line.has_y() && line.has_z()});
+            });
+        REQUIRE_FALSE(has_arc);
+        std::array<double, 2> net{}, peak{};
+        std::array<bool, 2> visited{};
+        size_t selections = 0, returns = 0, tower_approaches = 0, descent_sequences = 0;
+        size_t outgoing_wipe_ramps = 0;
+        int tool = -1;
+        size_t last_deposit = 0;
+        for (size_t idx = 0; idx < commands.size(); ++idx) {
+            const Command &command = commands[idx];
+            if (command.tool >= 0 && command.tool != tool) {
+                ++selections;
+                const int incoming = command.tool;
+                if (tool >= 0) {
+                    CAPTURE(idx, tool, incoming);
+                    REQUIRE(idx > last_deposit);
+                    const double depth = config.option<ConfigOptionFloats>("retract_length_toolchange")->get_at(tool);
+                    const double z = commands[last_deposit].to.z();
+                    double retracted = 0.;
+                    bool wiped = false, ramped = false;
+                    for (size_t j = last_deposit + 1; j < idx; ++j) {
+                        retracted -= std::min(0., commands[j].e);
+                        if (commands[j].e < 0. && commands[j].moves_xy()) {
+                            wiped = true;
+                            ramped |= commands[j].to.z() > z + 0.001;
+                        }
+                    }
+                    CHECK(retracted == Approx(depth).margin(0.001));
+
+                    const double above = config.option<ConfigOptionFloats>("retract_lift_above")->get_at(tool);
+                    const double below = config.option<ConfigOptionFloats>("retract_lift_below")->get_at(tool);
+                    const bool window = (above == 0. || z + 0.001 >= above) && (below == 0. || z - 0.001 <= below);
+                    double lift = window ? config.option<ConfigOptionFloats>("retract_lift")->get_at(tool) : 0.;
+                    if (perimeter_wipe && wiped) {
+                        CHECK(ramped);
+                        outgoing_wipe_ramps += ramped ? 1u : 0u;
+                        lift = std::max(lift, 0.6);
+                    }
+                    const double floor = config.option<ConfigOptionFloat>("lift_min")->value;
+                    const double cap = config.option<ConfigOptionFloat>("max_print_height")->value;
+                    const double height = std::max(z, std::min(cap, std::max(z + lift, floor)));
+                    CHECK(command.from.z() == Approx(height).margin(0.001));
+
+                    size_t marker = idx + 1;
+                    while (marker < commands.size() && !commands[marker].marker && commands[marker].tool < 0) {
+                        CHECK(commands[marker].e <= 0.);
+                        ++marker;
+                    }
+                    REQUIRE(marker < commands.size());
+                    REQUIRE(commands[marker].marker);
+                    size_t restart = marker + 1;
+                    REQUIRE(restart < commands.size());
+                    const Command &approach = commands[restart];
+                    if (!perimeter_wipe && approach.full_position && approach.e == 0.) {
+                        ++tower_approaches;
+                        if (test.name == "lift-with-no-retraction" && height > z + 0.001 &&
+                            idx + 2 < marker && !commands[idx + 1].moves_xy() &&
+                            commands[idx + 1].to.z() < height - 0.001) {
+                            CHECK(commands[idx + 1].to.z() == Approx(z).margin(0.001));
+                            CHECK(commands[idx + 2].moves_xy());
+                            CHECK((approach.to - commands[marker].to).norm() < 0.001);
+                            ++descent_sequences;
+                        }
+                        ++restart;
+                    } else if (perimeter_wipe) {
+                        // Skip travel to the perimeter; the first E command must still restore the filament.
+                        while (restart < commands.size() && commands[restart].tool < 0 && commands[restart].e == 0.)
+                            ++restart;
+                    }
+                    const double extra = config.option<ConfigOptionFloats>("retract_restart_extra_toolchange")->get_at(incoming);
+                    const double debt = visited[incoming] ?
+                        config.option<ConfigOptionFloats>("retract_length_toolchange")->get_at(incoming) : 0.;
+                    returns += visited[incoming] ? 1u : 0u;
+                    REQUIRE(restart < commands.size());
+                    if (debt + extra > 0.) {
+                        CHECK_FALSE(commands[restart].moves_xy());
+                        CHECK(commands[restart].e == Approx(debt + extra).margin(0.001));
+                    } else {
+                        CHECK(commands[restart].moves_xy());
+                        CHECK(commands[restart].e > 0.);
+                    }
+                }
+                tool = incoming;
+                visited[tool] = true;
+            } else if (tool >= 0) {
+                net[tool] += command.e;
+                peak[tool] = std::max(peak[tool], net[tool]);
+                if (command.moves_xy() && command.e > 0.)
+                    last_deposit = idx;
+            }
+        }
+        CHECK(selections >= 3);
+        CHECK(returns > 0);
+        if (!perimeter_wipe)
+            CHECK(tower_approaches > 0);
+        if (test.name == "lift-with-no-retraction")
+            CHECK(descent_sequences > 0);
+        if (perimeter_wipe)
+            CHECK(outgoing_wipe_ramps > 0);
+        REQUIRE(result.print_statistics.volumes_per_extruder.size() == 2);
+        for (size_t id = 0; id < 2; ++id) {
+            const double volume = result.print_statistics.volumes_per_extruder.at(extruder_index_t(id));
+            CHECK(volume > 0.);
+            CHECK(volume == Approx(peak[id] * PI * 1.75 * 1.75 / 4.).margin(0.05));
         }
     }
 }

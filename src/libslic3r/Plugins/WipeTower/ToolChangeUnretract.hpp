@@ -4,9 +4,11 @@
    before tool-change unretraction and optionally move that unretraction onto a wipe.
 
    CreateTransitionScope marks the tool-change boundary of the first scope of the incoming
-   visit, and CreateRetraction writes a stationary UNRETRACT event. This plugin puts a
-   Travel leaf immediately before that unretraction, whether the unretraction stays in place
-   or becomes a wipe. Both ends of the Travel are the first tower point, since the regular travel
+   visit. The provider layer_extrusion_edit.toolchange_retract.default gives the
+   ordinary UNRETRACT its tool-change restart extra and flag, or creates one when none exists.
+   This plugin puts a Travel leaf immediately before that stationary request,
+   whether the unretraction stays in place or becomes a wipe. Both ends of the
+   Travel are the first tower point, since the regular travel
    already aims there. Its EPropertyModifier enforce_travel flag makes the writer restate
    X, Y and the unlifted Z after the tool-change and filament scripts. A return visit using
    explicit E can also move part or all of the unretraction onto a geometric Wipe leaf,

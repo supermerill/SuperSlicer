@@ -12,10 +12,13 @@ CreateRetractionLift.hpp: the print_retract_lift option definition and its
 activation rule, the two passes that turn the requested lift into wipe and
 travel geometry, and the registration entry point. The header describes the
 pass contract and the prerequisites on transition scopes.
-When the print setting suppresses travel effects between paths of the same
-wipe tower catalog entry, it suppresses both ordinary lift and the lift_min
-floor, including at a tool change. A missing catalog entry does not match.
-Travel into another printing group retains its collision clearance.
+When wipe_tower_disable_internal_retract_wipe_lift suppresses travel effects
+between paths of the same wipe tower catalog entry, it suppresses both ordinary
+lift and the lift_min floor on the incoming travel, including at a tool change.
+A missing catalog
+entry does not match. Travel into another printing group retains its collision
+clearance. The provider in ToolChangeRetract.hpp owns the separate rise before
+selection.
 */
 
 #include "CreateRetractionLift.hpp"
@@ -161,7 +164,6 @@ struct SourceLiftState
     uint32_t group_idx = uint32_t(-1);
     bool valid = false;
     bool outgoing_transition = false;
-    bool outgoing_toolchange = false;
     bool retracted = false;
     bool disable_lift = false;
     bool source_is_top = false;
@@ -375,7 +377,7 @@ The function first verifies that the source and target describe the same
 transition. Internal wipe tower travel can opt out of both ordinary lift and
 the lift_min floor. Otherwise ordinary lift requires a semantic retraction;
 the lift_min floor does not. Both require a materialized target travel.
-Ordinary lift applies the source role, modifier, toolchange, layer-height,
+Ordinary lift applies the source role, modifier, layer-height,
 minimum-travel and printer-Z limits, combines the requested lift with any Z
 already left by a lifted wipe, and writes the vertical or ramped profile into
 target.travel.
@@ -616,7 +618,6 @@ SourceLiftState describe_source(
     SourceLiftState result;
     result.valid = true;
     result.outgoing_transition = scope.has_outgoing_transition();
-    result.outgoing_toolchange = scope.has_outgoing_toolchange();
     result.extruder_id = source.tool_group.extruder_id();
     result.printing_catalog_id = source.printing_extrusion.printing_catalog_id();
     result.wipe_tower_id = ExtrusionScope::wipe_tower_catalog_id(source.printing_extrusion);
@@ -966,9 +967,6 @@ void apply_transition_lift(
             "Adjacent scopes disagree about their lift transition.");
     if (!target_scope.has_incoming_transition())
         return;
-    if (source.outgoing_toolchange != target_scope.has_incoming_toolchange())
-        throw std::runtime_error(
-            "Adjacent scopes disagree about their lift tool change.");
 
     // Keep the collision clearance when entering another printing group.
     if (!previous_max_z && ExtrusionScope::suppress_internal_tower_travel_effects(
@@ -996,9 +994,7 @@ void apply_transition_lift(
         role_allows_lift = !source.source_is_top;
     else if (top_policy == "Only on top")
         role_allows_lift = source.source_is_top;
-    if (source.disable_lift ||
-        (!first_layer_override && !source.outgoing_toolchange &&
-         !role_allows_lift))
+    if (source.disable_lift || (!first_layer_override && !role_allows_lift))
         lift_mm = 0.0;
 
     const double current_z_mm = unscaled(target.layer_group.print_z());

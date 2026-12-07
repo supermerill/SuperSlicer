@@ -116,8 +116,6 @@ double filament_delta_sum(const ExtrusionEntity &entity);
 // fixed EXTRUSION commands carry their own signed length. Explicit retraction operations are
 // expected to net to their restart extras, so they are not added here.
 double plan_net_e(const ExtrusionEntity &entity, double e_per_mm3);
-// Sum the explicit tool-change retraction requests of one plan tree.
-double plan_toolchange_retraction(const ExtrusionEntity &entity);
 // Verify effective speeds on geometric leaves and count resolved tower travels.
 void require_movement_speeds(const ExtrusionEntity &entity, float inherited_speed, bool tower,
                              size_t &tower_travels, float travel_speed);
@@ -403,18 +401,6 @@ double plan_net_e(const ExtrusionEntity &entity, const double e_per_mm3)
         sum += unscaled(entity.length()) * attributes->mm3_per_mm * e_per_mm3;
     for (size_t idx = 0; idx < entity.child_count(); ++idx)
         sum += plan_net_e(entity.child(idx), e_per_mm3);
-    return sum;
-}
-
-// Sum the explicit tool-change retraction requests of one plan tree.
-double plan_toolchange_retraction(const ExtrusionEntity &entity)
-{
-    double sum = 0.;
-    if (const ExtrusionPropertyExtrusionAxis *axis = entity.get_property<ExtrusionPropertyExtrusionAxis>())
-        if (axis->operation == C_EXTRUSION_AXIS_OPERATION_RETRACT_TO && axis->toolchange != 0)
-            sum += axis->value;
-    for (size_t idx = 0; idx < entity.child_count(); ++idx)
-        sum += plan_toolchange_retraction(entity.child(idx));
     return sum;
 }
 
@@ -2005,6 +1991,10 @@ TEST_CASE("SEMM swap disables the retraction around it",
     std::vector<double> history;
     int load_state = 0;  // 0 before the first load end, 1 between load and purge, 2 done
     bool load_armed = false;
+    bool before_travelling_load = false;
+    bool initial_load_push = false;
+    size_t loads_started = 0;
+    size_t extra_stationary_load_moves = 0;
     size_t moves_before_purge = 0;
     bool terminal_seen = false;
     double terminal_e = 0.;
@@ -2015,6 +2005,8 @@ TEST_CASE("SEMM swap disables the retraction around it",
             return;
         }
         if (line.cmd_is("T0") || line.cmd_is("T1")) {
+            before_travelling_load = true;
+            initial_load_push = false;
             // The first tool change closes the first swap and opens its load.
             if (swap_state == 1) {
                 swap_state = 2;
@@ -2036,6 +2028,18 @@ TEST_CASE("SEMM swap disables the retraction around it",
         if (swap_state == 1) {
             swap_e += delta;
             ++swap_moves;
+        }
+        // The load starts with a stationary push of 20% of its full distance.
+        // An extra restore between that push and the moving load repeats part of the load.
+        if (before_travelling_load) {
+            if (line.has(X) || line.has(Y))
+                before_travelling_load = false;
+            else if (initial_load_push && delta > 0.)
+                ++extra_stationary_load_moves;
+            else if (std::abs(delta - 0.2 * load_distance) < 1e-3) {
+                initial_load_push = true;
+                ++loads_started;
+            }
         }
         if (load_state == 1) {
             if (matches(state.x(), state.y(), purge_start))
@@ -2070,6 +2074,8 @@ TEST_CASE("SEMM swap disables the retraction around it",
     CHECK(swap_e == Approx(expected_swap_e).margin(0.01));
     // The travel retraction before the ramming keeps its unretract pair.
     CHECK(ramming_pair_ok);
+    CHECK(loads_started > 0);
+    CHECK(extra_stationary_load_moves == 0);
     // No unretraction between the load and the first purge line.
     CHECK(moves_before_purge == 0);
     // The outgoing-only final unload is not followed by a terminal retraction.
@@ -3467,28 +3473,14 @@ TEST_CASE("Exports restore every explicit retraction",
                 for (const Printing::PrintingExtrusion &extrusion : tool.extrusions)
                     if (extrusion.root != nullptr)
                         expected_e += plan_net_e(*extrusion.root, e_per_mm3);
-    // A multi-nozzle tool-change retraction has no incoming unretract event at the layer
-    // boundary, so the next printing extrusion repays it (P3b) and the stream is shorter by
-    // that retraction. Count those requests from the plan.
-    double repaid_retraction = 0.;
-    if (two_tools)
-        for (const Printing::PrintingGroup &group : print.printing_plan()->groups)
-            for (const Printing::PrintingLayerGroup &layer : group.layers)
-                for (const Printing::PrintingToolGroup &tool : layer.tool_groups) {
-                    if (tool.events.has_before())
-                        repaid_retraction += plan_toolchange_retraction(tool.events.before());
-                    if (tool.events.has_after())
-                        repaid_retraction += plan_toolchange_retraction(tool.events.after());
-                    for (const Printing::PrintingExtrusion &extrusion : tool.extrusions)
-                        if (extrusion.root != nullptr)
-                            repaid_retraction += plan_toolchange_retraction(*extrusion.root);
-                }
-    // The exported stream nets to the same filament once every explicit retraction is restored
-    // or repaid by printing.
+    // Every incoming tool change carries an unretraction, even when the outgoing tool has no
+    // retraction length of its own. Only a tool that does not finish the print stays parked with
+    // its tool-change retraction: with two tools the second one finishes, the first keeps 10 mm.
+    const double parked = two_tools ? 10. : 0.;
     double exported_e = 0.;
     for (const GCodeProcessorResult::MoveVertex &move : result.moves)
         exported_e += double(move.delta_extruder);
-    CHECK(exported_e == Approx(expected_e - repaid_retraction).margin(0.5));
+    CHECK(exported_e == Approx(expected_e - parked).margin(0.5));
 }
 
 // The exported band asks the firmware for no pressure advance before the ramming of an enabled

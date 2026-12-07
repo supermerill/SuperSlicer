@@ -17,10 +17,12 @@ direct gap between endpoints and tests that segment against perimeter contours,
 regardless of the travel provider. The generated route is not re-examined:
 an ordinary gap that crosses a perimeter can retain a retraction even if its
 route stays inside. Missing provenance keeps ordinary retractions. The crossing
-filter does not suppress explicit requests, tool changes or configured layer changes.
+filter does not suppress explicit requests or configured layer changes.
 The wipe_tower_disable_internal_retract_wipe_lift setting skips ordinary requests
 between paths with the same wipe tower catalog entry, including across layers.
-Explicit retraction requests and tool changes are unaffected.
+Explicit retraction requests are unaffected. A tool selection is an ordinary
+transition here; the providers in ToolChangeRetract.hpp handle its dedicated
+retraction, restart extra and lift.
 
     CreateRetraction::prepare() [allocate session summaries in batch order]
     CreateRetraction::prepare_groups() [join the scans before editing]
@@ -167,8 +169,6 @@ struct LayerBoundarySummary
     bool prepared = false;
     BoundaryState first;
     BoundaryState last;
-    bool first_incoming_toolchange = false;
-    bool last_outgoing_toolchange = false;
 };
 
 // Joined boundary summaries and scope progress for one execution.
@@ -264,20 +264,16 @@ BoundaryState boundary_state(const ScopeEntity &scope,
 double planar_gap_mm(const BoundaryState &source,
                      const BoundaryState &target);
 
-/* Validate matching scope flags and report a real tool selection. */
-bool boundary_toolchange(const PrintingExtrusionScopeProperty &source,
-                         const PrintingExtrusionScopeProperty &target);
-
 // Resolve semantic retraction for two valid endpoints. When the setting suppresses internal
-// tower travel between paths of the same tower catalog entry, keep explicit and tool-change
-// requests and skip ordinary requests. Otherwise test the direct segment through the worker's
-// planner when interior travel can suppress retraction.
+// tower travel between paths of the same tower catalog entry, keep only explicit requests.
+// Otherwise test the direct segment through the worker's planner when interior travel can
+// suppress retraction. Only an explicit toolchange_retraction modifier (EPropertyModifier)
+// selects the tool-change settings.
 // Propagate crossing failures or cancellation; throw if the E-axis settings are invalid.
 RetractionDecision decide_boundary(const Config &print_config,
                                    const BoundaryState &source,
                                    const BoundaryState &target,
                                    bool layer_change,
-                                   bool actual_toolchange,
                                    AvoidCrossing::CompatibilityPlanner &planner);
 
 /* Configure one empty event with a process role and zero physical flow. */
@@ -640,31 +636,17 @@ double planar_gap_mm(const BoundaryState &source,
     return unscaled(double(std::sqrt(dx * dx + dy * dy)));
 }
 
-bool boundary_toolchange(const PrintingExtrusionScopeProperty &source,
-                         const PrintingExtrusionScopeProperty &target)
-{
-    const bool outgoing = printing_extrusion_scope_has_flag(
-        source, PRINTING_EXTRUSION_SCOPE_OUTGOING_TOOLCHANGE);
-    const bool incoming = printing_extrusion_scope_has_flag(
-        target, PRINTING_EXTRUSION_SCOPE_INCOMING_TOOLCHANGE);
-    if (outgoing != incoming)
-        throw std::runtime_error(
-            "Adjacent scopes disagree about their tool-change transition.");
-    return outgoing;
-}
-
 RetractionDecision decide_boundary(const Config &print_config,
                                    const BoundaryState &source,
                                    const BoundaryState &target,
                                    const bool layer_change,
-                                   const bool actual_toolchange,
                                    AvoidCrossing::CompatibilityPlanner &planner)
 {
     if (!source.valid || !target.valid)
         throw std::invalid_argument("Retraction decisions need two valid scope endpoints.");
 
     RetractionDecision decision;
-    decision.toolchange_retraction = actual_toolchange ||
+    decision.toolchange_retraction =
         source.modifier.toolchange_retraction != 0 ||
         target.modifier.toolchange_retraction != 0;
     const bool explicit_retraction =
@@ -693,7 +675,7 @@ RetractionDecision decide_boundary(const Config &print_config,
     if (!decision.requested)
         return decision;
 
-    // Explicit requests and tool/layer transitions retain their own semantics.
+    // Explicit requests and configured layer changes bypass crossing checks.
     // Only an ordinary XY-travel request may be suppressed as hidden interior.
     if (!forced && crossing_only && target.has_hidden_interior &&
         !planner.crosses(source.travel, target.travel, retracting_extruder,
@@ -921,20 +903,12 @@ void CreateRetraction::prepare_group(PluginCall run_ctx, LayerEditGroup group, R
             // Each incoming visit is one unit; the outgoing-only visit adds none.
             if (next != nullptr)
                 ++scope_count;
-            if (previous == nullptr && next != nullptr) {
+            if (previous == nullptr && next != nullptr)
                 summary.first = boundary_state(
                     *next, print_config, plan, m_scope_property, true, false, CancellationToken(run_ctx));
-                summary.first_incoming_toolchange = printing_extrusion_scope_has_flag(
-                    *next->property,
-                    PRINTING_EXTRUSION_SCOPE_INCOMING_TOOLCHANGE);
-            }
-            if (previous != nullptr && next == nullptr) {
+            if (previous != nullptr && next == nullptr)
                 summary.last = boundary_state(
                     *previous, print_config, plan, m_scope_property, false, true, CancellationToken(run_ctx));
-                summary.last_outgoing_toolchange = printing_extrusion_scope_has_flag(
-                    *previous->property,
-                    PRINTING_EXTRUSION_SCOPE_OUTGOING_TOOLCHANGE);
-            }
         },
         MatchingEntityDescendants::Skip);
     throw_if_cancelled(run_ctx);
@@ -968,17 +942,10 @@ void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, Retr
             throw_if_cancelled(run_ctx);
             if (previous == nullptr && next != nullptr) {
                 if (preceding != nullptr) {
-                    const bool incoming_toolchange = printing_extrusion_scope_has_flag(
-                        *next->property,
-                        PRINTING_EXTRUSION_SCOPE_INCOMING_TOOLCHANGE);
-                    if (preceding->last_outgoing_toolchange != incoming_toolchange)
-                        throw std::runtime_error(
-                            "Inter-layer scopes disagree about their tool-change transition.");
                     const BoundaryState target = boundary_state(
                         *next, print_config, plan, m_scope_property, true, false, CancellationToken(run_ctx));
                     const RetractionDecision decision = decide_boundary(
-                        print_config, preceding->last, target, true,
-                        incoming_toolchange, planner);
+                        print_config, preceding->last, target, true, planner);
                     write_incoming_retraction(*next, decision, m_scope_property, run_ctx);
                 }
                 complete_scope();
@@ -1001,9 +968,7 @@ void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, Retr
                     const BoundaryState target = boundary_state(
                         *next, print_config, plan, m_scope_property, true, false, CancellationToken(run_ctx));
                     const RetractionDecision decision = decide_boundary(
-                        print_config, source, target, false,
-                        boundary_toolchange(*previous->property, *next->property),
-                        planner);
+                        print_config, source, target, false, planner);
                     write_outgoing_retraction(*previous, decision, m_scope_property, run_ctx);
                     write_incoming_retraction(*next, decision, m_scope_property, run_ctx);
                 }
@@ -1012,17 +977,10 @@ void CreateRetraction::edit_group(PluginCall run_ctx, LayerEditGroup group, Retr
             }
 
             if (previous != nullptr && following != nullptr) {
-                const bool outgoing_toolchange = printing_extrusion_scope_has_flag(
-                    *previous->property,
-                    PRINTING_EXTRUSION_SCOPE_OUTGOING_TOOLCHANGE);
-                if (outgoing_toolchange != following->first_incoming_toolchange)
-                    throw std::runtime_error(
-                        "Inter-layer scopes disagree about their tool-change transition.");
                 const BoundaryState source = boundary_state(
                     *previous, print_config, plan, m_scope_property, false, true, CancellationToken(run_ctx));
                 const RetractionDecision decision = decide_boundary(
-                    print_config, source, following->first, true,
-                    outgoing_toolchange, planner);
+                    print_config, source, following->first, true, planner);
                 write_outgoing_retraction(*previous, decision, m_scope_property, run_ctx);
             }
         },

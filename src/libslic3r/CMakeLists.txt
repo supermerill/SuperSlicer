@@ -479,6 +479,8 @@ set(SLIC3R_SOURCES
 	Plugins/LayerExtrusionEdit/RegionalProcessParameterHelpers.hpp
 	Plugins/LayerExtrusionEdit/SlowdownSolver.cpp
 	Plugins/LayerExtrusionEdit/SlowdownSolver.hpp
+	Plugins/LayerExtrusionEdit/ToolChangeRetract.cpp
+	Plugins/LayerExtrusionEdit/ToolChangeRetract.hpp
 	Plugins/LayerExtrusionEdit/TravelConnectionHelpers.cpp
 	Plugins/LayerExtrusionEdit/TravelConnectionHelpers.hpp
 	Plugins/LayerExtrusionEdit/TravelPhaseHelpers.cpp

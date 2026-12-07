@@ -48,8 +48,8 @@ requested anywhere in the plan. Each worker can then replay only its local
 tool-groups and append events without consulting or modifying another layer.
 
 No extrusion tree is visited here. CreateTransitionScope later observes the
-same ordered tool-group sequence and marks its geometric boundaries, while
-CreateRetraction uses those flags only to choose tool-change E settings.
+same ordered tool-group sequence and marks its geometric boundaries.
+ToolChangeRetract.cpp reads those marks to place dedicated retractions and lifts.
 
     prepare() resolves unconstrained visits and records each layer's prefix
     `-- initial_plan_extruder() finds the initial tool without editing the plan

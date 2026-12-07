@@ -19,8 +19,8 @@ nozzle-relative inside depths through the same ordered step.
 Tower cases compare retraction and lift inside the tower, on entry and on departure.
 Internal wipes stay disabled regardless of the travel setting. With the setting
 off, internal retraction stays stationary. An explicit request or a target without
-a catalog entry also retains the stationary request. A real tool change keeps its
-filament moves even with the setting enabled.
+a catalog entry also retains the stationary request. An internal tool change
+itself does not override the tower setting for these ordinary providers.
 
 The crossing cases slice cubes, obtain region and instance identities from the
 ordered result, then replace the printing plan with controlled printable paths.
@@ -552,7 +552,8 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
         RoutedDetour, LimitedDetour, Instances, ZOffsets, WrongZ, ExtraLoop,
         Islands, SupportToObject, ObjectToSupport, BrimPair, SkirtPair,
         OutsideSupports, OutsideBrims, GlobalToSupport, RegionlessPair,
-        SplitTravel, SplitDetour, BrokenSplit, SupportVoid, OtherSupport, TowerInterLayer };
+        SplitTravel, SplitDetour, BrokenSplit, SupportVoid, OtherSupport, TowerInterLayer,
+        ToolchangeDeeper, ToolchangeOnly, RoutedToolchangeDeeper, RoutedToolchangeOnly };
     const Shape shape = GENERATE(Shape::Open, Shape::LongLoop, Shape::EqualLoop, Shape::ShortLoop,
         Shape::Fragmented, Shape::Residual, Shape::InterLayer, Shape::Deposit, Shape::OccupiedAfter,
         Shape::Detour, Shape::Blocked, Shape::Lift, Shape::Toolchange, Shape::Support,
@@ -560,7 +561,12 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
         Shape::Islands, Shape::SupportToObject, Shape::ObjectToSupport, Shape::BrimPair, Shape::SkirtPair,
         Shape::OutsideSupports, Shape::OutsideBrims, Shape::GlobalToSupport, Shape::RegionlessPair,
         Shape::SplitTravel, Shape::SplitDetour, Shape::BrokenSplit, Shape::SupportVoid, Shape::OtherSupport,
-        Shape::TowerInterLayer);
+        Shape::TowerInterLayer, Shape::ToolchangeDeeper, Shape::ToolchangeOnly,
+        Shape::RoutedToolchangeDeeper, Shape::RoutedToolchangeOnly);
+    const bool routed_toolchange = shape == Shape::RoutedToolchangeDeeper || shape == Shape::RoutedToolchangeOnly;
+    const bool toolchange_only = shape == Shape::ToolchangeOnly || shape == Shape::RoutedToolchangeOnly;
+    const bool dedicated = shape == Shape::ToolchangeDeeper || toolchange_only || routed_toolchange;
+    const bool tool_change = shape == Shape::Toolchange || dedicated;
     // Split shapes cut the generated travel in two ordered leaves, as the deceleration provider does.
     const bool split = shape == Shape::SplitTravel || shape == Shape::SplitDetour || shape == Shape::BrokenSplit;
     const bool detour = shape == Shape::Detour || shape == Shape::SplitDetour;
@@ -570,7 +576,8 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
     const bool outside_pair = outside_supports || shape == Shape::OutsideBrims || shape == Shape::GlobalToSupport;
     const bool certain = shape == Shape::Instances || shape == Shape::Islands ||
         shape == Shape::SupportToObject || shape == Shape::ObjectToSupport;
-    const char *before = GENERATE("0%", "20%", "100%");
+    const char *before = GENERATE_COPY(from_range(dedicated ?
+        std::vector<const char *>{"20%"} : std::vector<const char *>{"0%", "20%", "100%"}));
     CAPTURE(static_cast<int>(shape), before);
     Test::Plugins::ensure_plugin_test_runtime_initialized();
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
@@ -588,8 +595,12 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
         {"nozzle_diameter", "0.4,0.8"}, {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"},
         {"retract_lift", shape == Shape::Lift ? "0.6,0" : "0,0"},
         {"wipe_lift", "0,0"}, {"use_firmware_retraction", "0"}});
-    if (shape == Shape::Toolchange)
+    if (tool_change)
         config.set_deserialize_strict({{"perimeter_extruder", "2"}, {"infill_extruder", "2"}, {"solid_infill_extruder", "2"}});
+    if (dedicated)
+        config.set_deserialize_strict({
+            {"retract_length", toolchange_only ? "0,0" : "2,3"},
+            {"retract_length_toolchange", "10,10"}, {"wipe_min", "50%,50%"}});
     if (shape == Shape::BrimPair || shape == Shape::OutsideBrims)
         config.set_deserialize_strict({{"brim_width", "2"}});
     if (shape == Shape::SkirtPair)
@@ -606,7 +617,7 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
     Model model;
     ModelObject *object = model.add_object();
     TriangleMesh mesh = make_cube(20., 20., 1.2);
-    if (routed) {
+    if (routed || routed_toolchange) {
         mesh = make_cube(20., 4., 1.2);
         TriangleMesh top = make_cube(20., 4., 1.2);
         top.translate(Vec3f(0.f, 16.f, 0.f));
@@ -758,7 +769,7 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
     }
     if (shape == Shape::Instances)
         end = bounds.center();
-    if (routed) {
+    if (routed || routed_toolchange) {
         start.x() = bounds.min.x() + scale_i(2.);
         end.x() = bounds.max.x() - scale_i(2.);
     }
@@ -792,8 +803,8 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
     oracle.init_layer(*mask);
     const std::vector<const Layer *> printed{crossing_mask};
     oracle.prepare_crossing_test({*mask, printed, catalog,
-        static_cast<extruder_index_t>(shape == Shape::Toolchange ? 1 : 0),
-        scale_i(shape == Shape::Toolchange ? 0.4 : 0.2), []() {}});
+        static_cast<extruder_index_t>(tool_change ? 1 : 0),
+        scale_i(tool_change ? 0.4 : 0.2), []() {}});
     Polyline direct;
     direct.points = {start - Point(shift.x, shift.y), end};
     // The core has no instance placement; query the other instance's copied object area in its own coordinates.
@@ -881,7 +892,7 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
         plan.groups.back().layers.back().print_z = mask->scaled_print_z() + scale_i(0.2);
         plan.groups.back().layers.back().tool_groups.emplace_back();
         plan.groups.back().layers.back().tool_groups.back().extruder_id = 0;
-    } else if (shape == Shape::Toolchange) {
+    } else if (tool_change) {
         plan.groups.back().layers.back().tool_groups.emplace_back();
         plan.groups.back().layers.back().tool_groups.back().extruder_id = 1;
     }
@@ -895,7 +906,10 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
     target_tool.extrusions.back().printing_catalog_id = catalog;
     if (shape == Shape::ZOffsets)
         entity_view(*target_tool.extrusions.back().root).get_or_add(slic3r_api::EPropertyZOffset::key).set(scale_i(0.07));
-    if (certain)
+    if (dedicated)
+        run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, TOOLCHANGE_PLUGIN, RETRACTION_PLUGIN,
+            WIPE_PLUGIN, TOOLCHANGE_RETRACT_PLUGIN, ENTRY_STATE_PLUGIN, TRAVEL_PLUGIN});
+    else if (certain)
         run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, TOOLCHANGE_PLUGIN, RETRACTION_PLUGIN,
             WIPE_PLUGIN, CROSSING_WIPE_PLUGIN, ENTRY_STATE_PLUGIN, TRAVEL_PLUGIN});
     else if (routed)
@@ -912,6 +926,17 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
     const OrderedExtrusionScope target_scope(target_root, scope_property_key());
     const slic3r_api::MutableExtrusionEntity first_wipe = find_role(source_root, RAW_EXTRUSION_ROLE_WIPE);
     REQUIRE(first_wipe.valid() == certain);
+    if (routed_toolchange) {
+        // Both endpoints belong to the same island, opposite each other across its hole.
+        // Before the second (crossing-wipe) pass after travel generation, the stationary
+        // requests must still be unsplit.
+        REQUIRE(source_region == target_region);
+        REQUIRE(source_catalog == catalog);
+        CHECK(find_axis_target(source_scope.after(), C_EXTRUSION_AXIS_OPERATION_RETRACT_TO,
+                               10., true).valid());
+        CHECK(find_axis_target(source_scope.after(), C_EXTRUSION_AXIS_OPERATION_RETRACT_TO,
+                               2., false).valid() == !toolchange_only);
+    }
     if (certain) {
         std::vector<GeometricLeaf> before_leaves;
         collect_geometric_leaves(source_scope.after(), std::nullopt, before_leaves);
@@ -984,6 +1009,9 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
             REQUIRE(final_part.set_segments(moved));
         }
     }
+    const Plugin *crossing = Orchestrator::instance().get_plugin(CROSSING_WIPE_PLUGIN);
+    REQUIRE(crossing != nullptr);
+    const uint64_t crossing_runs = crossing->get_run_count();
     if (shape == Shape::Blocked) {
         ScopedActivePlugins active({TRANSITION_SCOPE_PLUGIN, CROSSING_WIPE_PLUGIN});
         Orchestrator &host = Orchestrator::instance();
@@ -993,6 +1021,8 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
         Test::Plugins::run_print_step(Steps::StepLayerExtrusionEdition::run_step, host, print);
     } else
         run_layer_plugins(print, {TRANSITION_SCOPE_PLUGIN, WIPE_PLUGIN, CROSSING_WIPE_PLUGIN});
+    if (routed_toolchange)
+        CHECK(crossing->get_run_count() == crossing_runs + 1);
     const slic3r_api::MutableExtrusionEntity wipe = find_role(source_root, RAW_EXTRUSION_ROLE_WIPE);
     if (shape == Shape::TowerInterLayer) {
         CHECK_FALSE(wipe.valid());
@@ -1033,9 +1063,40 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
             CHECK(c_point_distance_to(tail.point_b, leaves[idx].entity.segment(0).point_a) == Approx(0.));
         }
     }
-    const double expected_length = shape == Shape::ShortLoop || shape == Shape::ExtraLoop ? 80. :
+    const double expected_length = dedicated ? (toolchange_only ? 4. : 0.8) / 1.9 :
+        shape == Shape::ShortLoop || shape == Shape::ExtraLoop ? 80. :
         shape == Shape::EqualLoop ? 40. : wanted;
     CHECK(length == Approx(expected_length).margin(0.00001));
+    if (dedicated) {
+        const slic3r_api::ExtrusionEntity phase = source_scope.after().readonly();
+        REQUIRE(phase.child_count() == (toolchange_only ? 3u : 4u));
+        double depth = 0.;
+        double moving = 0.;
+        for (uint32_t idx = 0; idx < phase.child_count(); ++idx) {
+            const slic3r_api::ExtrusionEntity leaf = phase.child(idx);
+            const slic3r_api::EPropertyExtrusionAxis *axis = leaf.get(slic3r_api::EPropertyExtrusionAxis::key);
+            REQUIRE(axis != nullptr);
+            CHECK(axis->operation == C_EXTRUSION_AXIS_OPERATION_RETRACT_TO);
+            if (routed_toolchange) {
+                const double base = toolchange_only ? 10. : 2.;
+                const double expected[] = {base * 0.2, base * 0.6, base, 10.};
+                CHECK(axis->value == Approx(expected[idx]).margin(0.00001));
+                CHECK((axis->toolchange != 0) == (toolchange_only || idx == 3));
+                CHECK((leaf.segment_count() != 0) == (idx == 1));
+            }
+            const double advance = std::max(0., axis->value - depth);
+            if (leaf.segment_count() != 0)
+                moving += advance;
+            depth += advance;
+        }
+        CHECK(moving == Approx(toolchange_only ? 4. : 0.8).margin(0.00001));
+        CHECK(depth == Approx(10.));
+        const slic3r_api::ExtrusionEntity last_event = phase.child(phase.child_count() - 1);
+        CHECK(last_event.segment_count() == 0);
+        CHECK(last_event.get(slic3r_api::EPropertyExtrusionAxis::key)->value == Approx(10.));
+        CHECK(last_event.get(slic3r_api::EPropertyExtrusionAxis::key)->toolchange == 1);
+        return;
+    }
     if (shape == Shape::EqualLoop || shape == Shape::ExtraLoop) {
         // A whole counter-clockwise turn encloses the square; an out-and-back path has zero signed area.
         double twice_area = 0.;
@@ -1050,8 +1111,10 @@ TEST_CASE("Crossing wipes preserve generated travel starts and absolute retracti
         CHECK(twice_area == Approx(shape == Shape::EqualLoop ? 200. : 400.).margin(0.00001));
     }
     const double stationary = std::string(before) == "100%" ? 2. : std::string(before) == "20%" ? 0.4 : 0.;
+    // A tool change keeps the ordinary request; its deeper retraction belongs to
+    // layer_extrusion_edit.toolchange_retract.default.
     CHECK(find_axis_target(source_scope.after(), C_EXTRUSION_AXIS_OPERATION_RETRACT_TO,
-        stationary, shape == Shape::Toolchange).valid());
+        stationary, false).valid());
     if (shape == Shape::Residual && stationary < 2.)
         CHECK(find_axis_target(source_scope.after(), C_EXTRUSION_AXIS_OPERATION_RETRACT_TO,
             2., false).valid());
@@ -1289,14 +1352,20 @@ TEST_CASE("Inside-start unretracts from the travel target to an external seam",
           "[plugins][layer-extrusion-edit][retraction][wipe][travel][inside-start]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool marked = GENERATE(false, true);
+    CAPTURE(marked);
     Print print;
     Model model;
-    prepare_wipe_print(print, model, "2", "0", "1", "0");
+    prepare_wipe_print(print, model, "2", "0", "1", "0", "0", "20%", "0",
+                       {{"retract_restart_extra_toolchange", "0.3"}});
     PrintingToolGroup &tool = print.mutable_printing_plan().groups.front()
         .layers.front().tool_groups.front();
     tool.extrusions.clear();
     append_printing_extrusion(tool, make_external_loop(0.0));
     append_printing_extrusion(tool, make_external_loop(20.0));
+    if (marked)
+        entity_view(*tool.extrusions.back().root).get_or_add(slic3r_api::EPropertyModifier::key)
+            .set_toolchange_retraction();
 
     run_layer_plugins(print, {
         TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, WIPE_PLUGIN,
@@ -1315,6 +1384,8 @@ TEST_CASE("Inside-start unretracts from the travel target to an external seam",
         approach.get(slic3r_api::EPropertyExtrusionAxis::key);
     REQUIRE(axis != nullptr);
     CHECK(axis->operation == C_EXTRUSION_AXIS_OPERATION_UNRETRACT);
+    CHECK((axis->toolchange != 0) == marked);
+    CHECK(axis->restart_extra == Approx(marked ? 0.3 : 0.1));
 
     const slic3r_api::MutableExtrusionEntity travel = target.travel();
     REQUIRE(travel.segment_count() > 0);
@@ -1753,7 +1824,7 @@ TEST_CASE("Retraction wipe joins an open seam gap before repeating a marked loop
     CHECK_FALSE(source.before().valid());
 }
 
-TEST_CASE("Retraction wipe preserves the semantic tool-change request",
+TEST_CASE("Retraction wipe preserves an explicit tool-change retraction request",
           "[plugins][layer-extrusion-edit][retraction][wipe][toolchange]")
 {
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -1761,14 +1832,12 @@ TEST_CASE("Retraction wipe preserves the semantic tool-change request",
     Model model;
     prepare_wipe_print(print, model, "2");
 
+    // Mark the source with the EPropertyModifier toolchange_retraction flag without a tool change,
+    // since a real tool change uses the ordinary request here.
     PrintingLayerGroup &layer = print.mutable_printing_plan().groups.front()
         .layers.front();
-    PrintingExtrusion target = std::move(
-        layer.tool_groups.front().extrusions.back());
-    layer.tool_groups.front().extrusions.pop_back();
-    layer.tool_groups.emplace_back();
-    layer.tool_groups.back().extruder_id = 1;
-    layer.tool_groups.back().extrusions.push_back(std::move(target));
+    entity_view(*layer.tool_groups.front().extrusions.front().root)
+        .get_or_add(slic3r_api::EPropertyModifier::key).set_toolchange_retraction();
 
     run_layer_plugins(print, {
         TRANSITION_SCOPE_PLUGIN, RETRACTION_PLUGIN, WIPE_PLUGIN});
@@ -1874,11 +1943,11 @@ TEST_CASE("The wipe tower can suppress ordinary internal retraction and lift",
     REQUIRE(target.travel().valid());
     CHECK(find_role(source.after(), RAW_EXTRUSION_ROLE_WIPE).valid() == external_travel);
     CHECK_FALSE(find_role(target.before(), RAW_EXTRUSION_ROLE_WIPE).valid());
-    if (gap != Gap::Inside && gap != Gap::LayerChange) {
+    if (gap != Gap::Inside && gap != Gap::LayerChange && !toolchange) {
         CHECK(find_axis_target(source.after(), C_EXTRUSION_AXIS_OPERATION_RETRACT_TO,
-                               toolchange ? 3. : external_travel ? 0.4 : 2., toolchange).valid());
+                               external_travel ? 0.4 : 2., false).valid());
         CHECK(find_axis_target(target.before(), C_EXTRUSION_AXIS_OPERATION_UNRETRACT,
-                               0., toolchange).valid());
+                               0., false).valid());
     } else {
         CHECK_FALSE(find_role(source.after(), RAW_EXTRUSION_ROLE_RETRACT).valid());
         CHECK_FALSE(find_role(target.before(), RAW_EXTRUSION_ROLE_UNRETRACT).valid());

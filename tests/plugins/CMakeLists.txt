@@ -126,6 +126,7 @@ add_executable(${_TEST_NAME}_tests
     test_layer_extrusion_edit_retraction_wipe.cpp
     test_layer_extrusion_edit_slowdown_solver.cpp
     test_layer_extrusion_edit_toolchange.cpp
+    test_layer_extrusion_edit_toolchange_retract.cpp
     test_layer_extrusion_edit_transition_scope.cpp
     test_layer_extrusion_edit_travel.cpp
     test_layer_extrusion_edit_travel_deceleration.cpp
