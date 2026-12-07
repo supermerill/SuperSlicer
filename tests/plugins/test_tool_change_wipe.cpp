@@ -3,6 +3,10 @@ The production wipe service is exercised through borrowed phase payloads and
 through the whole export pipeline. Compact owned plans isolate visit boundaries,
 volume fallbacks, rounded-flow rows and speeds; sliced prints check tool commands,
 platter positions and tower Z offsets without replacing downstream plugins.
+The rest-in-middle cases check the outgoing request even when its purge volume
+is zero. They locate the first contour in G-code by its front edge (the
+extruded move at the tower's minimum Y spanning its full width) and check the
+tool-change retraction and lift there.
 An independent-nozzle print varies tower width, cone angle, line spacing and the
 purge matrix separately. It checks rounded purge volume and clearance from the
 printed contour after export, and checks that the cone on a low tower does not
@@ -539,6 +543,81 @@ TEST_CASE("SEMM edit adds outgoing and priming visits", "[plugins][wipe-tower][t
     }
     CHECK(requests.back().has_incoming == 0);
     CHECK(requests.back().has_outgoing == 1);
+}
+
+// With wipe_tower_rest_in_middle, a multi-nozzle change without ramming gets an outgoing part like a
+// rammed one: EDIT inserts an empty visit of the old tool where the new tool opens its layer.
+// COLLECT anchors the part without adding the unused ramming volume and keeps the zero-volume
+// change only when it has an outgoing part. GENERATE must not deposit anything on that part.
+TEST_CASE("Rest in middle gives multi-nozzle changes an outgoing part without ramming",
+          "[plugins][wipe-tower][toolchange]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool rest_in_middle = GENERATE(false, true);
+    CAPTURE(rest_in_middle);
+    Print print;
+    Model model;
+    configure_print(print, model);
+    PrintConfig &config = const_cast<PrintConfig &>(print.config());
+    config.set_deserialize_strict({{"single_extruder_multi_material", "0"},
+        {"filament_multitool_ramming", "0,0"}, {"filament_multitool_ramming_volume", "7,7"},
+        {"filament_minimal_purge_on_wipe_tower", "0,20"}});
+    const_cast<PrintObjectConfig &>(print.default_object_config()).wipe_tower_rest_in_middle.value = rest_in_middle;
+    slic3r_api::PrintingGroup group = Test::GCode::printing_plan_view(print).append_group();
+    append_layer(print, group, 0.2, {0, 1});
+    append_layer(print, group, 0.4, {0});
+    run_service(print, [&](const raw_wipe_tower_wipe_interface &table, const plugin_call_context *call,
+                           const print_handle *raw_print) {
+        table.edit(table.header.ctx, call, raw_print,
+                   reinterpret_cast<printing_plan_handle *>(&print.mutable_printing_plan()));
+    });
+
+    std::vector<extruder_index_t> second_layer;
+    for (const Printing::PrintingToolGroup &tool : print.printing_plan()->groups[0].layers[1].tool_groups)
+        second_layer.push_back(tool.extruder_id);
+    CHECK(second_layer == (rest_in_middle ? std::vector<extruder_index_t>{1, 0} : std::vector<extruder_index_t>{0}));
+    const std::vector<c_wipe_tower_request> requests = collect(print);
+    REQUIRE(requests.size() == (rest_in_middle ? 2 : 1));
+    const c_wipe_tower_anchor incoming[] = {{0, 0, 1, 0}, {0, 1, 1, 0}};
+    const c_wipe_tower_anchor outgoing[] = {{0, 0, 0, 0}, {0, 1, 0, 0}};
+    const double purge[] = {20., 0.};
+    for (size_t i = 0; i < requests.size(); ++i) {
+        CAPTURE(i);
+        CHECK(requests[i].has_incoming == 1);
+        CHECK(requests[i].incoming.layer_group_idx == incoming[i].layer_group_idx);
+        CHECK(requests[i].incoming.tool_group_idx == incoming[i].tool_group_idx);
+        CHECK(requests[i].purge_volume == purge[i]);
+        CHECK(requests[i].floating == 0);
+        CHECK(requests[i].has_outgoing == (rest_in_middle ? 1 : 0));
+        if (requests[i].has_outgoing) {
+            CHECK(requests[i].outgoing.layer_group_idx == outgoing[i].layer_group_idx);
+            CHECK(requests[i].outgoing.tool_group_idx == outgoing[i].tool_group_idx);
+            CHECK(requests[i].outgoing.extrusion_idx == 0);
+        }
+    }
+    if (rest_in_middle) {
+        PluginStorage storage;
+        storage_handle *const roots = reinterpret_cast<storage_handle *>(&storage);
+        slic3r_api::StoredExtrusionEntity outgoing_root(roots);
+        slic3r_api::StoredExtrusionEntity incoming_root(roots);
+        c_wipe_tower_band band{};
+        band.max = {20., 0.};
+        band.print_z = 0.4;
+        band.layer_height = 0.2;
+        band.extrusion_width = 0.4;
+        band.line_spacing = 0.4;
+        band.outgoing_root = outgoing_root.mutable_handle();
+        band.incoming_root = incoming_root.mutable_handle();
+        c_vec2d exit{};
+        generate_band(print, requests.back(), band, exit);
+        const ExtrusionEntity &out = *reinterpret_cast<const ExtrusionEntity *>(outgoing_root.handle());
+        CHECK(geometric_leaves(out).empty());
+        CHECK(filament_delta_sum(out) == 0.);
+        REQUIRE(out.child_count() == 1);
+        const ExtrusionPropertySpecialCommand *command = out.child(0).get_property<ExtrusionPropertySpecialCommand>();
+        REQUIRE(command != nullptr);
+        CHECK(command->command_code() == ExtrusionPropertySpecialCommand::Code::FLUSH_PLANNER_QUEUE);
+    }
 }
 
 // An unresolved visit between two concrete tools is skipped: it neither reports a purge nor
@@ -2125,14 +2204,15 @@ TEST_CASE("Tool-change wipe declares early invalidation for every option read", 
     REQUIRE(plugin != nullptr);
     CHECK(plugin->get_step() == WIPE_TOWER_WIPE);
     CHECK(plugin->get_exclusive_group().empty());
-    REQUIRE(plugin->get_used_config_keys().size() == 49);
+    REQUIRE(plugin->get_used_config_keys().size() == 50);
     for (const Plugin::UsedConfigKey &key : plugin->get_used_config_keys()) {
         const ConfigOptionDef *definition = PrintConfigDef::instance().get(key.key);
         REQUIRE(definition != nullptr);
         CHECK(Steps::tightened_invalidation_step(definition->invalidates_step, STEP_WIPETOWER) == definition->invalidates_step);
         CHECK(definition->invalidates_step != STEP_NONE);
     }
-    for (const char *key : {"wiping_volumes_matrix", "wiping_volumes_extruders", "filament_minimal_purge_on_wipe_tower", "filament_max_wipe_tower_speed"})
+    for (const char *key : {"wiping_volumes_matrix", "wiping_volumes_extruders", "filament_minimal_purge_on_wipe_tower",
+                            "filament_max_wipe_tower_speed", "wipe_tower_rest_in_middle"})
         CHECK(PrintConfigDef::instance().get(key)->invalidates_step == STEP_WIPETOWER);
 }
 
@@ -2624,6 +2704,134 @@ TEST_CASE("Production two-nozzle wipe exports tool changes and tower offsets", "
     CHECK(selections == changes);
     for (const Sample &sample : samples)
         CHECK(sample.seen > 0);
+}
+
+// Stack parts printed by different tools so the second layer opens with a tool change.
+// Check the owner and height of the contour and follow the old tool from its last
+// tower deposit to the selection, including its net withdrawal and lift.
+TEST_CASE("Rest in middle prints the first tower contour before selecting the new tool",
+          "[plugins][wipe-tower][toolchange]")
+{
+    const tbb::global_control concurrency(tbb::global_control::max_allowed_parallelism, 1);
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const bool rest_in_middle = GENERATE(false, true);
+    CAPTURE(rest_in_middle);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_num_extruders(2);
+    config.set_deserialize_strict({{"wipe_tower", "1"}, {"wipe_tower_x", "40"}, {"wipe_tower_y", "60"},
+        {"wipe_tower_width", "20"}, {"wipe_tower_rotation_angle", "0"}, {"wipe_tower_brim_width", "0"},
+        {"wipe_tower_cone_angle", "0"}, {"wipe_tower_extruder", "0"},
+        {"wipe_tower_rest_in_middle", rest_in_middle ? "1" : "0"},
+        {"filament_minimal_purge_on_wipe_tower", "2,2"}, {"filament_multitool_ramming", "0,0"},
+        {"filament_diameter", "1.75,1.75"}, {"extrusion_multiplier", "1,1"},
+        {"single_extruder_multi_material", "0"}, {"gcode_comments", "1"}, {"binary_gcode", "0"},
+        {"gcode_flavor", "marlin2"}, {"use_relative_e_distances", "1"}, {"use_firmware_retraction", "0"},
+        {"retract_length", "0,0"}, {"retract_layer_change", "0,0"}, {"wipe", "0,0"},
+        {"retract_length_toolchange", "10,10"}, {"retract_lift", "0.4,0.4"},
+        {"retract_lift_above", "0,0"}, {"retract_lift_below", "0,0"},
+        {"retract_lift_first_layer", "1,1"}, {"travel_ramping_lift", "0"},
+        {"lift_min", "0"}, {"max_print_height", "200"},
+        {"perimeter_extruder", "1"}, {"infill_extruder", "1"}, {"solid_infill_extruder", "1"},
+        {"step_perimeter_plugin", "perimeter.generator.classic"},
+        {"step_surface_generation_plugin", "surface.initial_typed_surface_builder"},
+        {"step_wipetower_plugin", "wipe_tower.manager.default"},
+        {"print_plan_builder", "ordering.plan_builder.by_layer"},
+        {"first_layer_height", "0.3"}, {"layer_height", "0.3"}});
+    Print print;
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(12., 12., 0.3), ModelVolumeType::MODEL_PART, false)
+        ->config.set_deserialize_strict("extruder", "1");
+    TriangleMesh upper = make_cube(12., 12., 0.6);
+    upper.translate(Vec3f(0.f, 0.f, 0.3f));
+    object->add_volume(std::move(upper), ModelVolumeType::MODEL_PART, false)
+        ->config.set_deserialize_strict("extruder", "2");
+    object->add_instance();
+    model.center_instances_around_point({100., 100.});
+    object->ensure_on_bed();
+    print.apply(model, config);
+    REQUIRE_NOTHROW(print.process());
+    const boost::filesystem::path checkout = boost::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+    const std::string path = (checkout / "build" / "temp" / "tool_change_wipe_rest_in_middle.gcode").string();
+    REQUIRE_NOTHROW(Orchestrator::instance().export_gcode(print, path, nullptr));
+    const Printing::PrintingGroup &group = print.printing_plan()->groups.at(0);
+    const Printing::PrintingLayerGroup &layer = group.layers.at(1);
+    REQUIRE(group.layers.at(0).tool_groups.size() == 1);
+    CHECK(group.layers.at(0).tool_groups.front().extruder_id == 0);
+    REQUIRE(layer.tool_groups.size() == (rest_in_middle ? 2 : 1));
+    CHECK(layer.tool_groups.front().extruder_id == (rest_in_middle ? 0 : 1));
+    CHECK(layer.tool_groups.back().extruder_id == 1);
+    const double layer_z = unscaled(layer.print_z);
+    CHECK(layer_z == Approx(0.6));
+    const ExtrusionEntity *contour = nullptr;
+    for (const Printing::PrintingExtrusion &extrusion : layer.tool_groups.front().extrusions) {
+        if (rest_in_middle)
+            CHECK(extrusion.sregion_island_role.is_wipetower());
+        if (contour == nullptr && extrusion.root && extrusion.sregion_island_role.is_wipetower()) {
+            coord_t z_offset = 0;
+            contour = first_leaf_with_raw_role(*extrusion.root, RAW_EXTRUSION_ROLE_WIPE_TOWER, 0, z_offset);
+        }
+    }
+    REQUIRE(contour != nullptr);
+    const BoundingBox tower(contour->as_polyline().to_polyline().points);
+    const auto on_tower = [&tower](double x, double y) {
+        return x >= unscaled(tower.min.x()) - 0.002 && x <= unscaled(tower.max.x()) + 0.002 &&
+               y >= unscaled(tower.min.y()) - 0.002 && y <= unscaled(tower.max.y()) + 0.002;
+    };
+    size_t layers = 0;
+    size_t first_selection = 0;
+    size_t first_contour = 0;
+    size_t line_number = 0;
+    double withdrawn = 0.;
+    double last_deposit_z = -1.;
+    bool stayed_on_tower = false;
+    bool lift_in_layer_range = false;
+    GCodeReader reader;
+    reader.apply_config(config);
+    reader.parse_buffer(Test::GCode::read_text_file(path), [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+        ++line_number;
+        if (line.comment().find("LAYER_CHANGE") != std::string::npos)
+            ++layers;
+        if (layers != 2)
+            return;
+        const bool depositing = line.cmd_is("G1") && line.has_e() && line.e() > 0. &&
+            (line.dist_X(state) != 0. || line.dist_Y(state) != 0.);
+        if (first_selection == 0) {
+            if (line.cmd_is("T1")) {
+                first_selection = line_number;
+                if (rest_in_middle) {
+                    REQUIRE(last_deposit_z > 0.);
+                    CHECK(last_deposit_z == Approx(layer_z).margin(0.001));
+                    CHECK(stayed_on_tower);
+                    CHECK(lift_in_layer_range);
+                    CHECK(on_tower(state.x(), state.y()));
+                    CHECK(withdrawn == Approx(10.).margin(0.001));
+                    CHECK(state.z() == Approx(last_deposit_z + 0.4).margin(0.001));
+                }
+            } else if (depositing && on_tower(state.x(), state.y()) && on_tower(line.new_X(state), line.new_Y(state))) {
+                withdrawn = 0.;
+                last_deposit_z = line.new_Z(state);
+                stayed_on_tower = true;
+                lift_in_layer_range = true;
+            } else if (last_deposit_z > 0. && (line.cmd_is("G0") || line.cmd_is("G1"))) {
+                stayed_on_tower &= on_tower(line.new_X(state), line.new_Y(state));
+                lift_in_layer_range &= line.new_Z(state) >= layer_z - 0.001 && line.new_Z(state) <= layer_z + 0.401;
+                if (line.has_e())
+                    withdrawn -= line.e();
+            }
+        }
+        // Match the contour's front edge at y = 60 (tower minimum Y), spanning the full 20 mm
+        // width from x = 40. Purge rows are inset from it, so only the contour matches.
+        if (first_contour == 0 && depositing && std::abs(state.y() - 60.) < 0.002 &&
+            std::abs(line.new_Y(state) - 60.) < 0.002 && std::abs(std::abs(line.dist_X(state)) - 20.) < 0.002 &&
+            std::abs(std::min(state.x(), line.new_X(state)) - 40.) < 0.002) {
+            first_contour = line_number;
+            CHECK(line.new_Z(state) == Approx(layer_z).margin(0.001));
+        }
+    });
+    REQUIRE(first_selection > 0);
+    REQUIRE(first_contour > 0);
+    CHECK((first_contour < first_selection) == rest_in_middle);
 }
 
 // Slice two cubes printed by different tools, export the same plan on Marlin 2 and Klipper, and

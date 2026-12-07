@@ -28,10 +28,16 @@
    its parking position (cooling tube, cooling moves, skinnydip, toolchange
    temperature) and loads the new one before its purge; the cooling and loading
    moves travel along the band so the filament spreads instead of forming a blob.
-   When B opens its layer, EDIT
-   adds an empty visit of A at the start of that layer so the ramming is printed at
-   the change Z. SEMM priming adds, before the first visit of the print, one empty
-   visit per other used tool so each filament is loaded and purged once; when at
+   With wipe_tower_rest_in_middle, a change between adjacent visits on a multi-nozzle
+   printer also has an outgoing part unless an unresolved visit separates the tools.
+   Without ramming the part neither deposits material nor moves A to the tower.
+   The contour goes to the configured tool if it visits the layer, or to the
+   first visit anchored to a tower part otherwise. In that case A prints the
+   contour before the change if its outgoing part has the first anchor.
+   When B opens its layer, EDIT adds an empty visit of A at the start of that
+   layer so the outgoing part is printed at the change Z. SEMM priming adds,
+   before the first visit of the print, one empty visit per other used tool so
+   each filament is loaded and purged once; when at
    least one change was reported, a last floating request unloads the filament
    left at the end of the print, above the tower top when the tower stopped
    lower. If no change is reported, the end G-code unloads the filament. */

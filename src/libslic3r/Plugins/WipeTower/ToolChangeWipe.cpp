@@ -2,8 +2,9 @@
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 /* ToolChangeWipe.hpp defines visit, volume and speed rules. The manager calls
    three typed operations, each borrowing the print, plan and provider context
-   only for one phase. EDIT adds the empty tool visits needed by the
-   single-extruder multi-material (SEMM) sequences, COLLECT reports value anchors,
+   only for one phase. EDIT adds empty visits for single-extruder multi-material
+   (SEMM) priming and for departures that need an outgoing part at a new layer.
+   COLLECT reports value anchors, and
    GENERATE moves local paths into manager-owned roots, leaving selection,
    placement and Z offsets to the manager and downstream plugins.
 
@@ -18,6 +19,16 @@
    positive, a fallback by filament type (soluble 35 %, PVA 60 % below 0.8 mm of
    tower and 80 % above, SCAFF 35 %, FLEX 35 %, others 100 %). Ramming, the SEMM
    unload and load and the tower maintenance keep their own speeds.
+
+   With wipe_tower_rest_in_middle, a multi-nozzle change between adjacent visits
+   can have an outgoing part without ramming. An unresolved visit between the
+   tools prevents that part. Without ramming, the part deposits nothing and
+   does not itself move the old tool to the tower. The manager gives the contour
+   to the configured tool if it has a visit on the layer, or to the first visit
+   anchored to a tower part otherwise. This can put the contour before the tool
+   selection. EDIT and COLLECT read the print's default object settings, which
+   are those of the global tower: a per-object tower whose object overrides
+   wipe_tower_rest_in_middle still follows the default.
 
    In SEMM, the unload and load also travel along a "work line" inside the band:
    the line one band line above the end of the ramming, capped at the last row,
@@ -117,6 +128,7 @@ const raw_used_config_key k_used_keys[] = {
     {"nozzle_diameter", RAW_CO_VECTOR_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
     {"wipe_tower_speed", RAW_CO_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
     {"wipe_tower_wipe_starting_speed", RAW_CO_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
+    {"wipe_tower_rest_in_middle", RAW_CO_BOOL, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
     {"filament_max_wipe_tower_speed", RAW_CO_VECTOR_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
     {"filament_type", RAW_CO_VECTOR_STRING, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
     {"filament_soluble", RAW_CO_VECTOR_BOOL, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE},
@@ -207,10 +219,13 @@ private:
 // Contain errors at the C boundary and report them on the borrowed provider call.
 template<class Operation>
 void invoke_wipe(const plugin_call_context *context, Operation operation) noexcept;
-// Add the SEMM priming visits and the empty outgoing visits needed at layer starts.
-void edit_plan(const Slic3r::PrintConfig &config, PrintingPlan plan, PluginCall call);
-// Return true when the change away from tool needs an outgoing part (ramming and/or unload).
-bool needs_outgoing(const Slic3r::PrintConfig &config, extruder_index_t tool, bool semm);
+// Insert a SEMM priming visit for each other used tool in ascending order at the first layer.
+// At a change opening a layer, add an empty visit so the old tool can ram, unload or stay on
+// the tower at that height. Skip unresolved visits and gather the layer positions before editing.
+void edit_plan(const Slic3r::PrintConfig &config, bool rest_in_middle, PrintingPlan plan, PluginCall call);
+// Return true when the change away from tool needs an outgoing part: always in SEMM (unload),
+// with rest_in_middle, or when tool has filament_multitool_ramming.
+bool needs_outgoing(const Slic3r::PrintConfig &config, extruder_index_t tool, bool semm, bool rest_in_middle);
 // Return the volume of the consecutive eligible leaves at the start of one incoming visit.
 double consecutive_wiped_volume(const ConstPrintingLayerGroup &layer, uint32_t visit_index, extruder_index_t incoming);
 // Add the volume of the consecutive eligible leaves of a borrowed tree in print order.
@@ -226,7 +241,7 @@ bool measure_eligible_leaves(const Slic3r::ExtrusionEntity &entity, const Slic3r
 // tower need not reach the unload height.
 // Check for cancellation between layers. Stop on a zero reporter result; the manager rethrows
 // any allocation failure it saved in the callback.
-void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
+void collect_requests(const Slic3r::PrintConfig &config, bool rest_in_middle, const ConstPrintingPlan &plan,
                       void *report_context, wipe_tower_report_request_fn report_request, PluginCall call);
 // Read the borrowed SEMM configuration for two concrete tools. Use wiping_volumes_matrix if it
 // is square with one row per nozzle. Otherwise use the outgoing unload plus the incoming load
@@ -320,15 +335,18 @@ plugin_get_interface_fn ToolChangeWipe::get_interface_impl() const noexcept
             // Borrow the mutable plan only while inserting tool visits.
             [](void *, const plugin_call_context *call, const print_handle *print, printing_plan_handle *plan) {
                 invoke_wipe(call, [&](PluginCall execution) {
-                    edit_plan(reinterpret_cast<const Slic3r::Print *>(print)->config(), PrintingPlan(plan), execution);
+                    const Slic3r::Print &job = *reinterpret_cast<const Slic3r::Print *>(print);
+                    edit_plan(job.config(), job.default_object_config().wipe_tower_rest_in_middle.value,
+                              PrintingPlan(plan), execution);
                 });
             },
             // Report copied requests without changing the borrowed plan.
             [](void *, const plugin_call_context *call, const print_handle *print, const printing_plan_handle *plan,
                void *report_context, wipe_tower_report_request_fn reporter) {
                 invoke_wipe(call, [&](PluginCall execution) {
-                    collect_requests(reinterpret_cast<const Slic3r::Print *>(print)->config(), ConstPrintingPlan(plan),
-                                     report_context, reporter, execution);
+                    const Slic3r::Print &job = *reinterpret_cast<const Slic3r::Print *>(print);
+                    collect_requests(job.config(), job.default_object_config().wipe_tower_rest_in_middle.value,
+                                     ConstPrintingPlan(plan), report_context, reporter, execution);
                 });
             },
             // Fill only the borrowed band's roots and exit.
@@ -361,13 +379,7 @@ void invoke_wipe(const plugin_call_context *context, Operation operation) noexce
     }
 }
 
-// Walk the borrowed mutable plan twice. With SEMM priming, insert at the start of the first printed layer one empty
-// visit per other used tool (ascending ids), so each of them is loaded and purged once before the first visit. Then,
-// for every change away from a tool that needs an outgoing part where the new tool opens its layer group, insert an
-// empty visit of the old tool at the start of that layer group: the ramming/unload of the old filament is printed at
-// the Z of the layer where the change happens. Insertions are collected first and applied afterwards, each at index
-// 0 of a distinct layer group, so collected positions stay valid. Unresolved visits are ignored.
-void edit_plan(const Slic3r::PrintConfig &config, PrintingPlan plan, PluginCall call)
+void edit_plan(const Slic3r::PrintConfig &config, const bool rest_in_middle, PrintingPlan plan, PluginCall call)
 {
     const size_t tool_count = config.nozzle_diameter.size();
     const bool semm = ConstPrintingPlan(plan).uses_single_extruder_multi_material(
@@ -415,7 +427,8 @@ void edit_plan(const Slic3r::PrintConfig &config, PrintingPlan plan, PluginCall 
                 const extruder_index_t tool = layer.tool_group(t).extruder_id();
                 if (tool < 0 || size_t(tool) >= tool_count)
                     continue;
-                if (first_visit && previous != EXTRUDER_ID_UNKNOWN && previous != tool && needs_outgoing(config, previous, semm))
+                if (first_visit && previous != EXTRUDER_ID_UNKNOWN && previous != tool &&
+                    needs_outgoing(config, previous, semm, rest_in_middle))
                     insertions.push_back({g, l, previous});
                 first_visit = false;
                 previous = tool;
@@ -430,11 +443,10 @@ void edit_plan(const Slic3r::PrintConfig &config, PrintingPlan plan, PluginCall 
     }
 }
 
-// SEMM unloads every filament; a multi-nozzle printer rams only the tools with filament_multitool_ramming. Reads
-// borrowed configuration only.
-bool needs_outgoing(const Slic3r::PrintConfig &config, const extruder_index_t tool, const bool semm)
+bool needs_outgoing(const Slic3r::PrintConfig &config, const extruder_index_t tool, const bool semm,
+                    const bool rest_in_middle)
 {
-    return semm || config.filament_multitool_ramming.get_at(size_t(tool));
+    return semm || rest_in_middle || config.filament_multitool_ramming.get_at(size_t(tool));
 }
 
 // Volume of the consecutive eligible leaves at the start of the incoming visit, in print order: the
@@ -516,7 +528,7 @@ bool measure_eligible_leaves(const Slic3r::ExtrusionEntity &entity, const Slic3r
     return true;
 }
 
-void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan &plan,
+void collect_requests(const Slic3r::PrintConfig &config, const bool rest_in_middle, const ConstPrintingPlan &plan,
                       void *report_context, wipe_tower_report_request_fn report_request, PluginCall call)
 {
     const bool semm = plan.uses_single_extruder_multi_material(config.single_extruder_multi_material.value);
@@ -549,7 +561,7 @@ void collect_requests(const Slic3r::PrintConfig &config, const ConstPrintingPlan
                         volume = std::max(volume - consecutive_wiped_volume(layer, t, tool),
                                           minimum);
                     c_wipe_tower_request request{id + 1, {g, l, t, 0}, {}, 1, 0, volume, 0};
-                    if (previous_adjacent && needs_outgoing(config, previous, semm)) {
+                    if (previous_adjacent && needs_outgoing(config, previous, semm, rest_in_middle)) {
                         request.outgoing = previous_end;
                         request.has_outgoing = 1;
                         request.purge_volume += ramming_volume(ramming_steps(config, previous, semm));
