@@ -197,11 +197,13 @@ public:
     // process does not hand its arguments to this closing instance. Then launch it without
     // showing a launch error dialog. Return the base application's exit status.
     int             OnExit() override;
-    // GUI entry point for a restart: check the executable, store the command, and ask
-    // the main window to close. If an export dialog is open, the close request can be
-    // replayed after it closes. The command waits until exit.
-    // Return false if there is no main window or the executable check fails,
-    // showing an error in the latter case. Otherwise return true with the restart pending.
+    // Prepare a restart: reuse the saved file if it is still a regular file and the plate
+    // is unmodified, otherwise save a temporary copy (saving may ask whether to keep SVG
+    // sources). An empty plate needs no project file. Store the restart command and ask
+    // the main window to close; OnExit() launches the replacement process. If an export
+    // dialog defers the close request, the request is replayed when the dialog closes.
+    // Return false silently if there is no main window. If the executable check or the
+    // temporary save fails, show the error and return false. Otherwise return true.
     bool            restart_application();
     bool            initialized() const { return m_initialized; }
 

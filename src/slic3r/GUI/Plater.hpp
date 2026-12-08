@@ -223,6 +223,7 @@ public:
 
     bool new_project(std::string project_name = "");
     void load_project();
+    // Replace the plate with the project file's objects and settings. Record its path if objects loaded.
     void load_project(const wxString& filename, bool unbake_trsf = false);
     void add_model(bool imperial_units = false);
     void load_model_hueforge(const std::string& path = "");
@@ -342,6 +343,10 @@ public:
     void export_platter();
     void export_stl_obj(std::string path, bool extended = false, bool selection_only = false);
     void export_amf();
+    // Save the plate as a 3MF and record its path on success. Ask for a path if none is given.
+    // Return false if no path is chosen, the user declines to save an empty plate, or the write fails.
+    // Also return false if the path does not end in .3mf, ignoring case.
+    // May ask whether to keep SVG sources and modify the model before writing.
     bool export_3mf(const boost::filesystem::path& output_path = boost::filesystem::path());
     void reload_from_disk();
     void replace_with_stl();
@@ -402,6 +407,9 @@ public:
     bool supports_removable_media_export() const;
 
     wxString get_project_filename(const wxString& extension = wxEmptyString) const;
+    // Return the path recorded by a successful project open or save since the last reset,
+    // or an empty string if no path was recorded.
+    wxString get_project_file_path() const;
     void set_project_filename(const wxString& filename);
 
     bool is_export_gcode_scheduled() const;

@@ -165,9 +165,13 @@ dispatched to the UI and completed or cancelled before its borrowed callback
 state is destroyed. Closing the application stops dependent work before freeing
 the windows and configuration objects it uses.
 
-For a restart, keep the checked command until the application exits, even if
-closing is deferred. The main window's close handler removes the Unix lock
-file. At exit, release the Windows lock by destroying the single-instance
+For a restart, pass the saved project path for an unmodified plate with objects if the path
+still names a regular file. If the plate has objects but is unsaved or modified, or the saved
+file is no longer available, write a temporary project and pass its path instead. An empty
+plate passes no project path. The next editor opens a supplied project path as a project, not
+as an import. Keep the command built by restart_command_line() and any project argument until
+the application exits, even if closing is deferred. The main window's close handler tries to
+remove the Unix lock file. At exit, release the Windows lock by destroying the single-instance
 checker before launching the replacement process.
 
 Representative direct calls (branches are not a timeline):
@@ -185,14 +189,17 @@ Representative direct calls (branches are not a timeline):
         |-- load_gcode()
         |-- this->gui->mainframe->load_config()
         |-- this->mainframe->load_config_file()
+        |-- Plater::load_project(): open the project requested by --open-project
         `-- load_files()
 
     GUI_App::restart_application()
         Called by GUI_App::restart_after_plugin_updates(),
         PluginUpdateDialog::save_and_restart(), PluginConfigDialog::save_and_restart(),
         and the EVT_SLIC3R_APP_REPLACE_SUCCESS handler.
-        |-- restart_command_line(): check the executable and build the command
+        |-- restart_command_line(): check the executable and build the command for the active data directory
         |-- show_error(): report executable check failure without closing
+        |-- boost::filesystem::is_regular_file(): check whether the saved path can be reused
+        |-- Plater::export_3mf(): save a temporary project if the saved file cannot be reused
         `-- MainFrame::Close(true): request shutdown after storing the command
 
     GUI_App::OnExit()
@@ -1055,8 +1062,11 @@ void GUI_App::post_init()
             // changed by loading an AMF or 3MF.
             //FIXME this is not strictly correct, as one may pass a print/filament/printer profile here instead of a full config.
             this->mainframe->load_config_file(this->init_params->load_configs.back());
-        // If loading a 3MF file, the config is loaded from the last one.
-        if (!this->init_params->input_files.empty()) {
+        // Open the requested project instead of importing positional inputs. The CLI rejects combining them.
+        if (!this->init_params->open_project.empty()) {
+            plater()->load_project(from_u8(this->init_params->open_project));
+        } else if (!this->init_params->input_files.empty()) {
+            // If loading a 3MF file, the config is loaded from the last one.
             wxArrayString fns;
             for (const std::string& name : this->init_params->input_files)
                 fns.Add(from_u8(name));
@@ -4797,6 +4807,22 @@ bool GUI_App::restart_application()
     if (command_line.empty()) {
         show_error(mainframe, _L("Cannot restart the application because its executable is missing or is not a regular file."));
         return false;
+    }
+
+    // Reuse the saved file only if it is still available and the plate is unmodified.
+    if (Plater *current_plater = plater(); current_plater && !current_plater->model().objects().empty()) {
+        wxString project_path = current_plater->get_project_file_path();
+        boost::system::error_code error;
+        if (project_path.empty() || current_plater->is_project_dirty() ||
+            !boost::filesystem::is_regular_file(into_path(project_path), error)) {
+            const boost::filesystem::path temporary_project = into_path(wxStandardPaths::Get().GetTempDir())
+                / boost::filesystem::unique_path("superslicer-restart-%%%%-%%%%-%%%%-%%%%.3mf");
+            if (!current_plater->export_3mf(temporary_project))
+                return false;
+            project_path = current_plater->get_project_file_path();
+        }
+        command_line.emplace_back("--open-project");
+        command_line.emplace_back(into_u8(project_path));
     }
 
     m_restart_command_line = std::move(command_line);

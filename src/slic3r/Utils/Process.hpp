@@ -11,10 +11,11 @@
 // Use start_new_gcodeviewer to open a viewer with an optional known file.
 // Use start_new_gcodeviewer_open_file to ask for a G-code file first.
 // For example, open an empty slicer with Slic3r::GUI::start_new_slicer();
-// GUI_App::restart_application() uses restart_command_line and stores the command before
-// closing. Releasing the single-instance lock before start_command_line avoids handing the
-// new process's arguments to the closing instance. On Windows, GUI_App::OnExit() releases
-// the checker; on Linux and macOS, the main window's close handler tries to remove the lock file.
+// GUI_App::restart_application() builds the command with restart_command_line, adds the project
+// option if needed, and stores the command before closing. Releasing the single-instance lock
+// before start_command_line avoids handing the new process's arguments to the closing instance.
+// On Windows, GUI_App::OnExit() releases the checker; on Linux and macOS, the main window's
+// close handler tries to remove the lock file.
 
 #ifndef GUI_PROCESS_HPP
 #define GUI_PROCESS_HPP

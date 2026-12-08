@@ -46,6 +46,13 @@ The sliced-info panel formats measured whole-print/per-tool totals and times,
 
 Representative direct calls (branches are not a timeline):
 
+    Plater::load_project()
+        |-- Plater::priv::reset(): clear the plate and its recorded project path
+        `-- load_files(): load objects and settings before recording the project path
+
+    Plater::export_3mf()
+        `-- store_3mf(): write the archive before recording its path
+
     Plater::priv::export_gcode()
         |-- update_background_process()
         |-- background_process.schedule_upload()
@@ -2070,6 +2077,8 @@ struct Plater::priv
     void remove_all();
     bool delete_object_from_model(size_t obj_idx);
     void delete_all_objects_from_model();
+    // Clear the plate, warnings and recorded project path, and set the project name to name
+    // (an empty name clears it).
     void reset(std::string name = "");
     void mirror(Axis axis);
     void split_object();
@@ -2240,6 +2249,7 @@ struct Plater::priv
     ExportingStatus             exporting_status { NOT_EXPORTING };
     std::string                 last_output_path;
     std::string                 last_output_dir_path;
+    wxString                    project_file_path; // Last project opened or saved since reset.
     bool                        inside_snapshot_capture() { return m_prevent_snapshots != 0; }
 	bool                        process_completed_with_error { false };
    
@@ -3552,6 +3562,7 @@ void Plater::priv::reset(std::string name)
 	clear_warnings();
 
     set_project_filename(name.empty() ? wxString(wxEmptyString) : _L(name));
+    project_file_path.clear();
 
     if (view3D->is_layers_editing_enabled())
         view3D->enable_layers_editing(false);
@@ -5984,6 +5995,7 @@ void Plater::load_project(const wxString& filename, bool unbake_trsf)
     if (! load_files({ into_path(filename) }, LoadFileOption::LoadModel | LoadFileOption::LoadConfig | only_if(unbake_trsf, LoadFileOption::UnbakeTransformation)).empty()) {
         // At least one file was loaded.
         p->set_project_filename(filename);
+        p->project_file_path = filename;
         // Save the names of active presets and project specific config into ProjectDirtyStateManager.
         reset_project_dirty_initial_presets();
         // Make a copy of the active presets for detecting changes in preset values.
@@ -8087,6 +8099,7 @@ bool Plater::export_3mf(const boost::filesystem::path& output_path)
 //        p->statusbar()->set_status_text(format_wxstr(_L("3MF file exported to %s"), path));
         BOOST_LOG_TRIVIAL(info) << "3MF file exported to " << path;
         p->set_project_filename(path);
+        p->project_file_path = path;
     }
     else {
         // Failure
@@ -8717,6 +8730,11 @@ std::vector<std::string> Plater::get_colors_for_color_print(std::optional<std::r
 wxString Plater::get_project_filename(const wxString& extension) const
 {
     return p->get_project_filename(extension);
+}
+
+wxString Plater::get_project_file_path() const
+{
+    return p->project_file_path;
 }
 
 void Plater::set_project_filename(const wxString& filename)

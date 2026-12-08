@@ -3655,6 +3655,10 @@ CLIMiscConfigDef::CLIMiscConfigDef()
     def->label = L("Data directory");
     def->tooltip = L("Load and store settings at the given directory. This is useful for maintaining different profiles or including configurations from a network storage.");
 
+    def = this->add("open_project", coString);
+    def->label = L("Open project");
+    def->tooltip = L("Open the given file as a project in the GUI. The application uses this option when restarting.");
+
     def = this->add("threads", coInt);
     def->label = L("Maximum number of threads");
     def->invalidates_step = STEP_GCODE;

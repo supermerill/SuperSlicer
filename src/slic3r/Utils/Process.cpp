@@ -40,11 +40,12 @@
 // if the sibling slicer is missing and the running executable exists. macOS uses the slicer
 // executable for both modes to avoid multiple executables in the notarized app bundle. Linux uses
 // the value of APPIMAGE whenever the variable is set, or a sibling executable otherwise.
-// A restart instead checks the running executable (or APPIMAGE on Linux) before the GUI
-// closes, and retains only that path and the active data directory. Both flows use the same
-// launcher to start the process without waiting. Windows passes wide strings to wxWidgets,
-// macOS uses Boost.Process because wxExecute fails there, and other Unix systems pass narrow
-// strings to wxWidgets and give the child its own process group.
+// A restart instead checks the running executable (or APPIMAGE on Linux) before the GUI closes,
+// and builds the command with the active data directory. GUI_App adds the project option when
+// there is a project to reopen. Both flows use the same launcher to start the process without
+// waiting. Windows passes wide strings to wxWidgets, macOS uses Boost.Process because wxExecute
+// fails there, and other Unix systems pass narrow strings to wxWidgets and give the child its
+// own process group.
 //
 //   start_new_gcodeviewer_open_file: ask which G-code file to open.
 //     start_new_gcodeviewer: request a viewer with that file.
