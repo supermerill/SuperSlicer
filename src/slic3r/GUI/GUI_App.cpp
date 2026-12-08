@@ -165,6 +165,16 @@ dispatched to the UI and completed or cancelled before its borrowed callback
 state is destroyed. Closing the application stops dependent work before freeing
 the windows and configuration objects it uses.
 
+After the editor loads its startup files and finishes its startup configuration
+dialogs, check for compatible versions of incompatible installed plugin packages
+on disk, unless startup reported a plugin activation error. The offer reappears
+only for a new package or a higher target package version than the declined one.
+Declining saves the offered versions in the application configuration. Accepting
+schedules each replacement for the next launch without changing loaded libraries.
+If at least one replacement was scheduled, restart after the save prompts,
+which the user can still cancel. If no restart is requested after accepting, the
+editor stays open and reloads the package model before checking for other updates.
+
 For a restart, pass the saved project path for an unmodified plate with objects if the path
 still names a regular file. If the plate has objects but is unsaved or modified, or the saved
 file is no longer available, write a temporary project and pass its path instead. An empty
@@ -190,7 +200,21 @@ Representative direct calls (branches are not a timeline):
         |-- this->gui->mainframe->load_config()
         |-- this->mainframe->load_config_file()
         |-- Plater::load_project(): open the project requested by --open-project
-        `-- load_files()
+        |-- load_files()
+        `-- CallAfter(): run the editor's startup dialogs and update checks after loading files
+            |-- config_wizard_startup(): finish startup configuration before offering replacements
+            |-- offer_incompatible_plugin_upgrades(): offer replacements before starting plugin update checks
+            |   |-- PluginUpdater::plugins(): copy package data for the offer
+            |   |-- PluginSync::incompatible_installation_replacement(): select a compatible version on disk
+            |   |-- has_new_plugin_package_updates(): compare with declined versions
+            |   |-- RichMessageDialog::ShowModal(): ask about all listed replacements
+            |   |-- AppConfig::save(): remember declined versions
+            |   |-- request_plugin_install(): schedule each accepted replacement for the next launch
+            |   |-- MessageDialog::ShowModal(): show failed requests as plain text
+            |   |-- restart_after_plugin_updates(): check for unsaved edits before requesting a restart
+            |   `-- PluginUpdater::reload_all_plugins(): refresh the package model if the editor stays open after accepting
+            |-- prepare_plugin_updates_on_startup(): check for plugin updates if no restart was requested
+            `-- app_version_check(): check for application updates if no restart was requested
 
     GUI_App::restart_application()
         Called by GUI_App::restart_after_plugin_updates(),
@@ -956,7 +980,8 @@ void GUI_App::post_init()
     // be parented to the fully initialized application window.
     std::optional<PluginActivationStartupError> plugin_startup_error =
         take_plugin_activation_startup_error();
-    if (plugin_startup_error.has_value()) {
+    const bool had_plugin_startup_error = plugin_startup_error.has_value();
+    if (had_plugin_startup_error) {
         CallAfter([this, error = std::move(*plugin_startup_error)]() {
             if (error.source == PluginActivationConfigSource::UserSanitized) {
                 wxString message = format_wxstr(
@@ -1165,7 +1190,7 @@ void GUI_App::post_init()
             // Configuration is not compatible and reconfigure was refused by the user. Application is closing.
             return;
 #endif
-        CallAfter([this] {
+        CallAfter([this, had_plugin_startup_error] {
             // preset_updater->sync downloads profile updates on background so it must begin after config wizard finished.
             bool cw_showed = this->config_wizard_startup();
 #ifndef USE_GTHUB_PRESET_UPDATE
@@ -1183,6 +1208,8 @@ void GUI_App::post_init()
                 // don't show_send_system_info_dialog_if_needed, only prusa has the server to receive the data anyway.
                 // show_send_system_info_dialog_if_needed();
             }
+            if (!had_plugin_startup_error && plugin_updater != nullptr && offer_incompatible_plugin_upgrades())
+                return;
             this->prepare_plugin_updates_on_startup();
             // app version check is asynchronous and triggers blocking dialog window, better call it last
             this->app_version_check(false);
@@ -1196,6 +1223,77 @@ void GUI_App::post_init()
     // Sets window property to mainframe so other instances can indentify it.
     OtherInstanceMessageHandler::init_windows_properties(mainframe, m_instance_hash_int);
 #endif //WIN32
+}
+
+bool GUI_App::offer_incompatible_plugin_upgrades()
+{
+    if (plater_ == nullptr)
+        return false;
+
+    const std::vector<PluginSync> plugins = plugin_updater->plugins();
+    std::vector<std::pair<const PluginSync *, const PluginAvailable *>> replacements;
+    std::map<std::string, std::string> offers;
+    wxString message = _L("Some installed plugin packages are incompatible with this application. Install the compatible versions listed below and restart?");
+    message += "\n";
+    for (const PluginSync &plugin : plugins) {
+        const PluginAvailable *target = plugin.incompatible_installation_replacement();
+        if (target == nullptr)
+            continue;
+
+        replacements.emplace_back(&plugin, target);
+        offers.emplace(plugin.description.id, target->package_version);
+        const PluginInstalledVersion &installed = plugin.installed_version;
+        const std::string &name = plugin.description.name.empty() ? plugin.description.id : plugin.description.name;
+        wxString from = from_u8(installed.package_version);
+        wxString to = from_u8(target->package_version);
+        if (installed.package_version == target->package_version) {
+            from = format_wxstr(_L("%1% (slicer %2%)"), from, from_u8(installed.slicer_version));
+            to = format_wxstr(_L("%1% (slicer %2%)"), to, from_u8(target->slicer_version));
+        }
+        message += "\n" + format_wxstr(_L("%1%: %2% -> %3%"), from_u8(name), from, to);
+        const std::optional<Semver> installed_version = Semver::parse(installed.package_version);
+        const std::optional<Semver> target_version = Semver::parse(target->package_version);
+        if (installed_version && target_version && *target_version < *installed_version)
+            message += " " + _L("(older version)");
+    }
+
+    const char *dismissed_section = "dismissed_incompatible_plugin_upgrades";
+    const std::map<std::string, std::string> dismissed = app_config->has_section(dismissed_section) ?
+        app_config->get_section(dismissed_section) : std::map<std::string, std::string>();
+    if (!has_new_plugin_package_updates(offers, dismissed))
+        return false;
+
+    RichMessageDialog dialog(mainframe, message, _L("Incompatible plugin packages"),
+                             wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
+    dialog.SetYesNoLabels(_L("Update and restart"), _L("Do not update"));
+    dialog.SetEscapeId(wxID_NO);
+    if (dialog.ShowModal() != wxID_YES) {
+        app_config->set_section(dismissed_section, offers);
+        app_config->save();
+        return false;
+    }
+
+    // Report failed requests together without undoing the replacements that were scheduled.
+    bool scheduled = false;
+    wxString failures;
+    for (const auto &[plugin, target] : replacements) {
+        const std::string &id = plugin->description.id;
+        std::string error;
+        if (request_plugin_install(id, target->package_version, target->slicer_version, error))
+            scheduled = true;
+        else
+            failures += "\n" + format_wxstr(_L("%1%: %2%"), from_u8(id), from_u8(error));
+    }
+    if (!failures.empty()) {
+        MessageDialog error_dialog(mainframe, _L("Could not schedule these plugin package updates:") + failures,
+                                   _L("Plugin package update error"), wxOK | wxICON_ERROR);
+        error_dialog.ShowModal();
+    }
+    if (scheduled && restart_after_plugin_updates())
+        return true;
+
+    plugin_updater->reload_all_plugins();
+    return false;
 }
 
 IMPLEMENT_APP(GUI_App)
@@ -4776,10 +4874,10 @@ void GUI_App::open_plugin_package_manager()
     dialog.ShowModal();
 }
 
-void GUI_App::restart_after_plugin_updates()
+bool GUI_App::restart_after_plugin_updates()
 {
     if (mainframe == nullptr)
-        return;
+        return false;
 
     // Match the package manager's restart guard so applying updates never
     // discards an edited project or unsaved preset changes.
@@ -4787,15 +4885,15 @@ void GUI_App::restart_after_plugin_updates()
         const int saved_project = plater_->save_project_if_dirty(
             format_wxstr(_L("Closing %1%. Current project is modified."), SLIC3R_APP_NAME));
         if (saved_project == wxID_CANCEL)
-            return;
+            return false;
         if (saved_project == wxID_NO && plater_->is_presets_dirty() &&
             !check_and_save_current_preset_changes(
                 format_wxstr(_L("Closing %1%"), SLIC3R_APP_NAME),
                 format_wxstr(_L("Closing %1% while some presets are modified."), SLIC3R_APP_NAME)))
-            return;
+            return false;
     }
 
-    restart_application();
+    return restart_application();
 }
 
 bool GUI_App::restart_application()

@@ -482,6 +482,11 @@ private:
     void            app_updater(bool from_user);
     // inititate read of version file online in separate thread
     void            app_version_check(bool from_user);
+    // Offer cached compatible versions for incompatible installed plugin packages.
+    // Remember declined versions so they are not offered again on their own.
+    // Schedule accepted replacements and request a restart, or reload the package model
+    // if no restart is requested after acceptance. Return true if a restart was requested.
+    bool            offer_incompatible_plugin_upgrades();
     // Check cached or remote plugin packages after startup and publish the
     // non-modal notification once compatibility is known.
     void            prepare_plugin_updates_on_startup();
@@ -490,7 +495,9 @@ private:
     void            install_all_plugin_updates();
     void            open_plugin_package_manager();
     // Request a restart after saving or discarding pending project and preset changes.
-    void            restart_after_plugin_updates();
+    // Return true if the main window was asked to close for a restart; false if a save
+    // prompt was cancelled, there is no main window, or the restart could not be prepared.
+    bool            restart_after_plugin_updates();
 
     bool                    m_datadir_redefined { false }; 
     bool                    m_wifi_config_dialog_shown { false };
