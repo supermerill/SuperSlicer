@@ -8012,6 +8012,8 @@ void publish(Model &model) {
                 for (ModelVolume *volume : object->volumes)
                     if (volume->emboss_shape.has_value())
                         volume->emboss_shape.reset();
+            // svgfiles points into the emboss shapes just cleared; do not read it again.
+            return;
         }
     }
 
