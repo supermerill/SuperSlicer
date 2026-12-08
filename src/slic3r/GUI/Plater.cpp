@@ -6767,13 +6767,17 @@ bool Plater::preview_zip_archive(const boost::filesystem::path& archive_path)
     if (!delete_after)
         return true;
 #else 
-    // 1 project file and some models - behave like drag n drop of 3mf and then load models
+    // Handle the single project file as a drop, then import any accompanying models.
     if (project_paths.size() == 1)
     {
         wxArrayString aux;
         aux.Add(from_u8(project_paths.front().string()));
         bool loaded3mf = load_files(aux, true);
-        load_files(non_project_paths, LoadFileOption::LoadModel);
+        // Without accompanying models, a snapshot would mark a newly opened project as modified.
+        if (!non_project_paths.empty()) {
+            Plater::TakeSnapshot snapshot(this, _L("Import Object"));
+            load_files(non_project_paths, LoadFileOption::LoadModel);
+        }
         boost::system::error_code ec;
         if (loaded3mf) {
             fs::remove(project_paths.front(), ec);
@@ -6791,6 +6795,7 @@ bool Plater::preview_zip_archive(const boost::filesystem::path& archive_path)
     }
 
     // load all projects and all models as geometry
+    Plater::TakeSnapshot snapshot(this, _L("Import Object"));
     load_files(project_paths, LoadFileOption::LoadModel);
     load_files(non_project_paths, LoadFileOption::LoadModel);
 #endif // 0
@@ -6980,7 +6985,7 @@ bool Plater::load_files(const wxArrayString& filenames, bool delete_after_load/*
                 break;
             }
             case ProjectDropDialog::LoadType::LoadGeometry: {
-//                Plater::TakeSnapshot snapshot(this, _L("Import Object"));
+                Plater::TakeSnapshot snapshot(this, _L("Import Object"));
                 load_files({ *it }, LoadFileOption::LoadModel);
                 break;
             }
