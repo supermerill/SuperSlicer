@@ -125,8 +125,9 @@ public:
     PluginUpdater &operator=(PluginUpdater &&) = delete;
     ~PluginUpdater() override;
 
-    // Reload local descriptions and selected package versions. This does not
-    // contact the network; sync_async() performs that work later.
+    // Reload cached packages, valid selections and package load problems, not
+    // activation-only diagnostics. Create a missing user activation file from
+    // defaults without rewriting an existing file or contacting the network.
     void reload_all_plugins();
     void sync_async(std::function<void(int)> callback_result, bool force = false);
 

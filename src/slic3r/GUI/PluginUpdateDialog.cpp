@@ -211,8 +211,11 @@ public:
     // Installation requests are persisted by the updater immediately. Compare
     // its selected set with the opening snapshot, including removed packages;
     // cache downloads and compatibility refreshes alone are not changes.
+    // If the activation file could not be read when the dialog opened, there is no snapshot to compare.
     bool installation_changed(const std::vector<PluginSync> &plugins) const
     {
+        if (!m_loaded)
+            return false;
         size_t selected_count = 0;
         for (const PluginSync &plugin : plugins) {
             if (!plugin.is_installed)

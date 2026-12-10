@@ -12,6 +12,12 @@
 // PluginSync snapshots also combine installed metadata and startup load
 // reports to identify incompatible installations without reading files.
 //
+// reload_all_plugins()
+//     Scans cached packages and reads installed selections from activated.ini.
+//     Creates a missing user file from defaults but never rewrites an existing file.
+//     Keeps valid selections if only part of the file can be used.
+//     Adds live versions and package load problems, but not activation-only diagnostics.
+//
 // PluginSync::incompatible_installation_replacement()
 //     has_incompatible_installation() checks installed metadata and load issues.
 //     best_available() selects the first verified compatible version, newest first.
@@ -412,11 +418,14 @@ void PluginUpdater::reload_all_plugins()
         plugin.sort_available();
     }
 
+    // Create a missing user file from defaults. Read an existing file without
+    // rewriting it, and keep valid selections even if the strict read fails.
     PluginActivationConfig config;
     bool from_user_config = false;
-    if (!ensure_plugin_activation_config(boost::filesystem::path(data_dir()), config, from_user_config, error_message)) {
+    if (!ensure_plugin_activation_config(configuration_directory, config, from_user_config, error_message)) {
         BOOST_LOG_TRIVIAL(warning) << error_message;
-        return;
+        config = read_plugin_activation_config_tolerant(
+            plugin_activation_config_path(configuration_directory)).config;
     }
     for (const auto &[id, version] : config.installed) {
         const boost::filesystem::path package_root = boost::filesystem::path(data_dir()) / "plugins" / id;

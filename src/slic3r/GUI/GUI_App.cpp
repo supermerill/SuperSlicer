@@ -202,6 +202,9 @@ Representative direct calls (branches are not a timeline):
         |-- this->mainframe->load_config_file()
         |-- Plater::load_project(): open the project requested by --open-project
         |-- load_files()
+        |-- CallAfter(): offer to repair an invalid plugin activation file
+        |   `-- PluginUpdater::reload_all_plugins(): refresh package selections after publishing the repaired file,
+        |       unless a repository sync or changelog download is in progress
         `-- CallAfter(): run the editor's startup dialogs and update checks after loading files
             |-- config_wizard_startup(): finish startup configuration before offering replacements
             |-- offer_incompatible_plugin_upgrades(): offer replacements before starting plugin update checks
@@ -1024,7 +1027,8 @@ void GUI_App::post_init()
                                      from_u8(publication_error)),
                         _L("Plugin configuration error"), wxOK | wxICON_ERROR);
                     failure_dialog.ShowModal();
-                }
+                } else if (plugin_updater)
+                    plugin_updater->reload_all_plugins();
                 return;
             }
 
@@ -1061,7 +1065,8 @@ void GUI_App::post_init()
                                  from_u8(replacement_error)),
                     _L("Plugin configuration error"), wxOK | wxICON_ERROR);
                 failure_dialog.ShowModal();
-            }
+            } else if (plugin_updater)
+                plugin_updater->reload_all_plugins();
         });
     }
 
