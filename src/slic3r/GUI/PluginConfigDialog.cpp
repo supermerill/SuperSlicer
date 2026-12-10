@@ -34,6 +34,12 @@ Representative direct calls (branches are not a timeline):
     PluginConfigDialog::save_changes()
         |-- write_active_plugins()
         `-- show_error()
+
+    PluginConfigDialog::save_and_restart()
+        |-- prepare_restart(): check for unsaved project and preset changes
+        |-- save_changes(): persist the activation selection
+        |-- EndModal(): end the dialog before asking the main window to close
+        `-- GUI_App::restart_application(): request a restart at exit
 */
 
 #include "PluginConfigDialog.hpp"
@@ -78,9 +84,7 @@ Representative direct calls (branches are not a timeline):
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "I18N.hpp"
-#include "MainFrame.hpp"
 #include "Plater.hpp"
-#include "slic3r/Utils/Process.hpp"
 
 namespace Slic3r::GUI {
 
@@ -1881,9 +1885,7 @@ void PluginConfigDialog::save_and_restart(wxCommandEvent &)
         return;
 
     EndModal(wxID_OK);
-    start_new_slicer(nullptr, false);
-    if (wxGetApp().mainframe != nullptr)
-        wxGetApp().mainframe->Close(true);
+    wxGetApp().restart_application();
 }
 
 // Restores the opening draft before closing. The catalog is normally local,

@@ -8,6 +8,8 @@
 // complete vendor workflow exposed to the preset-selection dialog. Functional
 // scenarios use isolated resource/data directories and real package archives,
 // so no test can modify the developer's installed presets.
+// In-memory snapshot tests check version selection after copying and moving,
+// and which replacement is offered for an incompatible installation.
 //
 // PluginUpdater local ZIP import tests
 //     write_test_zip() builds packages with files at the top level or in one or two directories.
@@ -2297,6 +2299,89 @@ TEST_CASE("Updater snapshots calculate their best version after copy and move", 
     REQUIRE(vendor_best != nullptr);
     CHECK(vendor_best == &vendor_move.available_profiles.front());
     CHECK(vendor_best->config_version.to_string() == "2.0.0.0");
+}
+
+TEST_CASE("Updater snapshots offer a different compatible version for an incompatible installation",
+          "[plugins][updater][snapshot]")
+{
+    using Slic3r::PluginApiCompatibilityStatus;
+    using Slic3r::PluginPackageLoadErrorCode;
+
+    Slic3r::PluginSync plugin;
+    plugin.is_installed = true;
+    plugin.installed_version = {"2.0.0.0", "1.0.0.0"};
+    plugin.installed_metadata.compatibility.status = PluginApiCompatibilityStatus::Incompatible;
+
+    Slic3r::PluginAvailable older;
+    older.package_version = "1.0.0.0";
+    older.slicer_version = plugin.installed_version.slicer_version;
+    Slic3r::PluginAvailable newer = older;
+    newer.package_version = "3.0.0.0";
+    plugin.available_packages = {older, newer};
+    plugin.sort_available();
+
+    // Sorting clears the metadata of entries without a local directory.
+    Slic3r::PluginAvailable &highest = plugin.available_packages.front();
+    Slic3r::PluginAvailable &lowest = plugin.available_packages.back();
+    REQUIRE(highest.package_version == newer.package_version);
+    REQUIRE(lowest.package_version == older.package_version);
+    highest.metadata.compatibility.status = PluginApiCompatibilityStatus::Compatible;
+    lowest.metadata.compatibility.status = PluginApiCompatibilityStatus::Compatible;
+
+    SECTION("The highest compatible version is newer") {
+        CHECK(plugin.has_incompatible_installation());
+        CHECK(plugin.incompatible_installation_replacement() == &highest);
+    }
+    SECTION("The only available version is an older compatible version") {
+        plugin.available_packages = {lowest};
+        CHECK(plugin.incompatible_installation_replacement() == &plugin.available_packages.front());
+    }
+    SECTION("The highest version is incompatible") {
+        highest.metadata.compatibility.status = PluginApiCompatibilityStatus::Incompatible;
+        CHECK(plugin.incompatible_installation_replacement() == &lowest);
+    }
+    SECTION("The installed package is compatible") {
+        plugin.installed_metadata.compatibility.status = PluginApiCompatibilityStatus::Compatible;
+        CHECK_FALSE(plugin.has_incompatible_installation());
+        CHECK(plugin.incompatible_installation_replacement() == nullptr);
+    }
+    SECTION("The package is not installed") {
+        plugin.is_installed = false;
+        CHECK_FALSE(plugin.has_incompatible_installation());
+        CHECK(plugin.incompatible_installation_replacement() == nullptr);
+    }
+    SECTION("The best entry has the same package and slicer versions") {
+        plugin.installed_version = {highest.package_version, highest.slicer_version};
+        CHECK(plugin.incompatible_installation_replacement() == nullptr);
+    }
+    SECTION("The best entry differs only in slicer version") {
+        plugin.installed_version = {highest.package_version, "2.0.0.0"};
+        CHECK(plugin.incompatible_installation_replacement() == &highest);
+    }
+    SECTION("The bundle fixes the installed version") {
+        plugin.bundled_exact_version = plugin.installed_version;
+        CHECK(plugin.has_incompatible_installation());
+        CHECK(plugin.incompatible_installation_replacement() == nullptr);
+    }
+    SECTION("No version is verified compatible") {
+        highest.metadata.compatibility.status = PluginApiCompatibilityStatus::Incompatible;
+        lowest.metadata.compatibility.status = PluginApiCompatibilityStatus::NotChecked;
+        CHECK(plugin.incompatible_installation_replacement() == nullptr);
+    }
+    SECTION("Only the load report indicates incompatibility") {
+        plugin.installed_metadata.compatibility.status = PluginApiCompatibilityStatus::Compatible;
+        Slic3r::PluginPackageLoadIssue &issue = plugin.load_report.emplace().issues.emplace_back();
+
+        issue.code = PluginPackageLoadErrorCode::PackageMissing;
+        CHECK_FALSE(plugin.has_incompatible_installation());
+        CHECK(plugin.incompatible_installation_replacement() == nullptr);
+        issue.code = PluginPackageLoadErrorCode::ApiHeaderVersionMismatch;
+        CHECK(plugin.has_incompatible_installation());
+        CHECK(plugin.incompatible_installation_replacement() == &highest);
+        issue.code = PluginPackageLoadErrorCode::MissingAbiExport;
+        CHECK(plugin.has_incompatible_installation());
+        CHECK(plugin.incompatible_installation_replacement() == &highest);
+    }
 }
 
 TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,

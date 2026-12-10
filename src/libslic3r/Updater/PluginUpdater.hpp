@@ -6,6 +6,8 @@
 // This updater is the plugin counterpart to PresetUpdater. It reuses the
 // repository description, tag and archive protocol from libslic3r. Its
 // callbacks expose transport-neutral results so GUI code can localize them.
+// Read PluginSync snapshots from PluginUpdater::plugins() or PluginUpdater::plugin()
+// to detect incompatible installations and find compatible replacement versions.
 
 #ifndef slic3r_Updater_PluginUpdater_hpp_
 #define slic3r_Updater_PluginUpdater_hpp_
@@ -75,6 +77,16 @@ struct PluginSync {
     // Return the first verified ABI-compatible entry from the sorted list.
     // The pointer refers to this snapshot rather than to updater-owned data.
     const PluginAvailable *best_available() const;
+
+    // Return true if the package is installed and this snapshot records an
+    // Incompatible manifest status, or an ApiHeaderVersionMismatch or
+    // MissingAbiExport issue in its startup load report (codes in Orchestrator.hpp).
+    bool has_incompatible_installation() const;
+    // Return a pointer into this snapshot to the best compatible version for an
+    // incompatible installation when it differs in package or slicer version.
+    // Return nullptr otherwise, including for a package whose version the bundle fixes.
+    // The replacement's compatibility comes from its manifest, so its library may still fail to load.
+    const PluginAvailable *incompatible_installation_replacement() const;
 };
 
 // Background preparation may fail for one repository while updates from

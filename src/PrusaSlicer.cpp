@@ -389,6 +389,13 @@ int CLI::run(int argc, char **argv)
 #endif
 
 
+    const std::string &open_project = m_config.opt_string("open_project");
+    // The GUI would open the project instead of importing positional inputs, so the combination is rejected.
+    if (!open_project.empty() && !m_input_files.empty()) {
+        boost::nowide::cerr << "--open-project cannot be combined with positional inputs." << std::endl;
+        return 1;
+    }
+
     // Read input file(s) if any.
     for (const std::string& file : m_input_files)
         if (is_gcode_file(file) && boost::filesystem::exists(file)) {
@@ -878,6 +885,7 @@ int CLI::run(int argc, char **argv)
         params.load_configs = load_configs;
         params.extra_config = std::move(m_extra_config);
         params.input_files  = std::move(m_input_files);
+        params.open_project = open_project;
         params.start_as_gcodeviewer = start_as_gcodeviewer;
         params.start_downloader = start_downloader;
         params.download_url = download_url;

@@ -34,6 +34,7 @@ struct GUI_InitParams
     std::vector<std::string>    load_configs;
     DynamicPrintConfig          extra_config;
     std::vector<std::string>    input_files;
+    std::string                 open_project; // Path to open as a project instead of importing positional inputs.
 
     bool                        start_as_gcodeviewer;
     bool                        start_downloader;

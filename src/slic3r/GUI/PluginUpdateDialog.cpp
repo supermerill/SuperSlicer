@@ -18,6 +18,12 @@
 //         repository_operation_callback() returns to the GUI thread.
 //             finish_plugin_operation() recalculates which controls are enabled.
 //             The callback then reports any error and rebuilds the package list.
+// save_and_restart()
+//     prepare_restart() checks for unsaved project and preset changes.
+//     save_changes() saves pending plugin changes if closing is allowed.
+//     EndModal() ends the dialog after saving succeeds.
+//     GUI_App::restart_application() requests a restart at exit, or reports an
+//         executable check failure and keeps the main window open.
 
 #include "PluginUpdateDialog.hpp"
 
@@ -54,10 +60,8 @@
 #include "I18N.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
-#include "MainFrame.hpp"
 #include "PluginConfigDialog.hpp"
 #include "Plater.hpp"
-#include "slic3r/Utils/Process.hpp"
 #include "UpdaterErrorMessages.hpp"
 #include "format.hpp"
 #include "wxExtensions.hpp"
@@ -954,11 +958,9 @@ void PluginUpdateDialog::save_and_restart()
 
     BOOST_LOG_TRIVIAL(info) << "Plugin activation configuration saved to '"
                             << plugin_activation_config_path(boost::filesystem::path(data_dir())).string()
-                            << "'. Restarting.";
+                            << "'.";
     EndModal(wxID_OK);
-    start_new_slicer(nullptr, false);
-    if (wxGetApp().mainframe != nullptr)
-        wxGetApp().mainframe->Close(true);
+    wxGetApp().restart_application();
 }
 
 bool PluginUpdateDialog::save_changes()

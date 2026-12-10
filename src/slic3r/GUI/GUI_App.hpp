@@ -14,6 +14,7 @@
 #include <mutex>
 #include <stack>
 #include <string>
+#include <vector>
 
 #include <wx/app.h>
 #include <wx/busyinfo.h>
@@ -185,12 +186,25 @@ private:
 	std::unique_ptr <OtherInstanceMessageHandler> m_other_instance_message_handler;
     std::unique_ptr <AppUpdater> m_app_updater;
     std::unique_ptr <wxSingleInstanceChecker> m_single_instance_checker;
+    std::vector<std::string> m_restart_command_line; // Empty unless a restart is pending.
     std::unique_ptr <Downloader> m_downloader;
     std::string m_instance_hash_string;
 	size_t m_instance_hash_int;
 
 public:
     bool            OnInit() override;
+    // If a restart is pending, release the single-instance checker first so the replacement
+    // process does not hand its arguments to this closing instance. Then launch it without
+    // showing a launch error dialog. Return the base application's exit status.
+    int             OnExit() override;
+    // Prepare a restart: reuse the saved file if it is still a regular file and the plate
+    // is unmodified, otherwise save a temporary copy (saving may ask whether to keep SVG
+    // sources). An empty plate needs no project file. Store the restart command and ask
+    // the main window to close; OnExit() launches the replacement process. If an export
+    // dialog defers the close request, the request is replayed when the dialog closes.
+    // Return false silently if there is no main window. If the executable check or the
+    // temporary save fails, show the error and return false. Otherwise return true.
+    bool            restart_application();
     bool            initialized() const { return m_initialized; }
 
     explicit GUI_App(EAppMode mode = EAppMode::Editor);
@@ -468,6 +482,11 @@ private:
     void            app_updater(bool from_user);
     // inititate read of version file online in separate thread
     void            app_version_check(bool from_user);
+    // Offer cached compatible versions for incompatible installed plugin packages.
+    // Remember declined versions so they are not offered again on their own.
+    // Schedule accepted replacements and request a restart, or reload the package model
+    // if no restart is requested after acceptance. Return true if a restart was requested.
+    bool            offer_incompatible_plugin_upgrades();
     // Check cached or remote plugin packages after startup and publish the
     // non-modal notification once compatibility is known.
     void            prepare_plugin_updates_on_startup();
@@ -475,7 +494,10 @@ private:
                         const std::map<std::string, std::string> &update_versions);
     void            install_all_plugin_updates();
     void            open_plugin_package_manager();
-    void            restart_after_plugin_updates();
+    // Request a restart after saving or discarding pending project and preset changes.
+    // Return true if the main window was asked to close for a restart; false if a save
+    // prompt was cancelled, there is no main window, or the restart could not be prepared.
+    bool            restart_after_plugin_updates();
 
     bool                    m_datadir_redefined { false }; 
     bool                    m_wifi_config_dialog_shown { false };
