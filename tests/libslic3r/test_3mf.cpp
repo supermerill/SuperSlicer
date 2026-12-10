@@ -6,6 +6,7 @@
 #include <catch2/catch.hpp>
 
 #include <cmath>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,14 +25,16 @@
 These tests check 3MF geometry, file paths, saved layer-height profiles and the
 SVG sources of emboss shapes.
 libslic3r_tests initializes plugin definitions at startup.
-PresetTest::TemporaryDirectory owns archives created by the profile and SVG tests.
+PresetTest::TemporaryDirectory owns files created by the profile and SVG tests.
 
 Geometry/path cases: load existing projects or compare geometry after saving
 Layer-height cases
-Emboss SVG case: three parts share a source whose bytes are missing from the
+Shared SVG case: three parts share a source whose bytes are missing from the
 first part, and another part uses a different source.
 The archive holds one entry per source, and the reader uses the first entry
 when a path is repeated.
+Disk-only SVG case: a part whose source bytes are not in memory still exports.
+Its SVG reference survives a reload, but the archive does not contain the source.
 
 Operation notes:
 - store_3mf: save a two-point or three-point profile
@@ -53,6 +56,11 @@ Representative direct calls (branches are not a timeline):
         |-- count_archive_entries(): check how many entries each source has
         |-- copy_archive_repeating_entry(): insert a different SVG at the shared path
         `-- load_3mf(): check which source each part receives
+
+    TEST_CASE("3MF omits an emboss SVG source that is only on disk")
+        |-- store_3mf(): save the part without its SVG bytes
+        |-- count_archive_entries(): check that the SVG was not embedded
+        `-- load_3mf(): check that the reference survives without SVG bytes
 */
 
 using namespace Slic3r;
@@ -275,6 +283,43 @@ TEST_CASE("3MF stores a shared emboss SVG source once and reloads repeated entri
                   *(expected.path_in_3mf == other_svg_path ? other_svg_text : svg_text));
         }
     }
+}
+
+// Saving keeps the SVG reference without embedding source bytes that are not in the model.
+TEST_CASE("3MF omits an emboss SVG source that is only on disk", "[3mf][emboss]")
+{
+    PresetTest::TemporaryDirectory directory;
+    const std::filesystem::path source = directory.path() / "source.svg";
+    std::ofstream svg_file(source);
+    svg_file << "<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+    svg_file.close();
+    REQUIRE(svg_file.good());
+
+    Model model;
+    ModelObject *object = model.add_object("cube", "cube.stl", make_cube(20, 20, 20));
+    object->add_instance();
+    EmbossShape shape;
+    const std::string archive_path = "3D/source.svg";
+    shape.svg_file = EmbossShape::SvgFile{source.u8string(), archive_path};
+    object->volumes.front()->emboss_shape = std::move(shape);
+
+    const std::string stored = (directory.path() / "disk_only_svg.3mf").u8string();
+    DynamicPrintConfig config;
+    REQUIRE(store_3mf(stored.c_str(), &model, &config));
+    CHECK(count_archive_entries(stored, archive_path) == 0);
+
+    Model loaded;
+    DynamicPrintConfig loaded_config;
+    ConfigSubstitutionContext substitutions{ForwardCompatibilitySubstitutionRule::Disable};
+    REQUIRE(load_3mf(stored.c_str(), loaded_config, substitutions, &loaded, false, false));
+    REQUIRE(loaded.objects().size() == 1);
+    const ModelVolumePtrs &volumes = loaded.objects().front().volumes;
+    REQUIRE(volumes.size() == 1);
+    REQUIRE(volumes.front()->emboss_shape.has_value());
+    const std::optional<EmbossShape::SvgFile> &loaded_svg = volumes.front()->emboss_shape->svg_file;
+    REQUIRE(loaded_svg.has_value());
+    CHECK(loaded_svg->path_in_3mf == archive_path);
+    CHECK(loaded_svg->file_data == nullptr);
 }
 
 namespace {

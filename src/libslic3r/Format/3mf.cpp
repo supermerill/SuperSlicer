@@ -37,7 +37,6 @@
 #include "libslic3r/LocalesUtils.hpp"
 #include "libslic3r/miniz_extension.hpp"
 #include "libslic3r/Model.hpp"
-#include "libslic3r/NSVGUtils.hpp"
 #include "libslic3r/PointSerialize.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/Semver.hpp"
@@ -49,7 +48,6 @@
 #include "bbs_3mf.hpp"
 #include "EmbossShape.hpp"
 #include "miniz_extension.hpp"
-#include "NSVGUtils.hpp"
 #include "PointSerialize.hpp"
 #include "TextConfiguration.hpp"
 
@@ -71,8 +69,9 @@ optional data cannot be mistaken for a successfully restored object property.
 Operation notes:
 - load_3mf: read archive entries, restore meshes and apply stored object data
 - store_3mf: serialize the model and optional settings into archive entries;
-  when model metadata is exported, store emboss SVG sources at most once per
-  archive path and write their references in the model configuration files
+  when model metadata is exported, store only in-memory emboss SVG sources,
+  at most once per archive path. Write SVG references in the model
+  configuration files even when their bytes are unavailable.
 
 Representative direct calls (branches are not a timeline):
 
@@ -88,8 +87,8 @@ Representative direct calls (branches are not a timeline):
     store_3mf()
         |-- exporter.save_model_to_file()
         |   `-- _save_model_to_file()
-        |       |-- _add_emboss_svg_files_to_archive(): write the SVG sources once
-        |       `-- _add_model_config_file_to_archive(): write references to those sources
+        |       |-- _add_emboss_svg_files_to_archive(): write available SVG bytes once per archive path
+        |       `-- _add_model_config_file_to_archive(): write SVG references independently of the bytes
         `-- exporter.log_errors()
 */
 
@@ -2840,9 +2839,10 @@ namespace Slic3r {
         bool _add_print_config_file_to_archive(mz_zip_archive& archive, const DynamicPrintConfig &config, const std::string &file_path, ConfigWriteTarget target);
         bool _add_profile_sections_file_to_archive(mz_zip_archive& archive);
         bool _add_model_config_file_to_archive(mz_zip_archive& archive, const Model& model, const DynamicPrintConfig& print_config, const IdToObjectDataMap &objects_data, const std::string &file_path);
-        // Store each SVG source of an emboss shape once, under its path in the archive. Several shapes may
-        // share one source, and the three model configuration files only reference it. A source that
-        // cannot be written is logged and skipped, as the shape geometry is already in the mesh.
+        // Write each in-memory SVG source once, under its non-empty archive path.
+        // Warn if the bytes are missing or cannot be written. Never open the local SVG path during
+        // export because it may come from an imported project. The mesh already holds the shape
+        // geometry, and the model configuration files write SVG references independently.
         void _add_emboss_svg_files_to_archive(mz_zip_archive& archive, const Model& model);
         bool _add_custom_gcode_per_print_z_file_to_archive(mz_zip_archive& archive, Model& model, const DynamicPrintConfig& config);
     };
@@ -4531,13 +4531,9 @@ void _3MF_Exporter::_add_emboss_svg_files_to_archive(mz_zip_archive &archive, co
             if (svg.path_in_3mf.empty() || stored_paths.count(svg.path_in_3mf) != 0)
                 continue;
 
-            std::shared_ptr<std::string> file_data = svg.file_data;
-            // A shape loaded without its embedded SVG may still have the original file on disk.
-            if (file_data == nullptr && !svg.path.empty())
-                file_data = read_from_disk(svg.path);
-            if (file_data == nullptr ||
-                !mz_zip_writer_add_mem(&archive, svg.path_in_3mf.c_str(), (const void *) file_data->c_str(),
-                                       file_data->size(), MZ_DEFAULT_COMPRESSION))
+            if (svg.file_data == nullptr ||
+                !mz_zip_writer_add_mem(&archive, svg.path_in_3mf.c_str(), (const void *) svg.file_data->c_str(),
+                                       svg.file_data->size(), MZ_DEFAULT_COMPRESSION))
                 BOOST_LOG_TRIVIAL(warning) << "Can't write the SVG source '" << svg.path_in_3mf << "' into the 3MF.";
             else
                 stored_paths.insert(svg.path_in_3mf);
