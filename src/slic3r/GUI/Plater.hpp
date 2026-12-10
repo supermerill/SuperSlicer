@@ -510,6 +510,9 @@ public:
     const NotificationManager * get_notification_manager() const;
 
     void init_notification_manager();
+    // Show the plugin messages queued while plugins were loading, once the main window is ready.
+    // They stay until closed, unlike the slicing notifications of later plugin messages.
+    void display_plugin_load_messages();
 
     void bring_instance_forward();
     

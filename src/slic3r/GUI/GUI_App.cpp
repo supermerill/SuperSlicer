@@ -196,6 +196,7 @@ Representative direct calls (branches are not a timeline):
     GUI_App::post_init()
         |-- initialized()
         |-- this->initialized()
+        |-- Plater::display_plugin_load_messages(): show plugin loading messages before loading startup files
         |-- load_gcode()
         |-- this->gui->mainframe->load_config()
         |-- this->mainframe->load_config_file()
@@ -1063,6 +1064,11 @@ void GUI_App::post_init()
             }
         });
     }
+
+    // Show messages queued during plugin loading before loading startup files, so
+    // messages queued while slicing those files stay slicing notifications.
+    if (plater_ != nullptr)
+        plater_->display_plugin_load_messages();
 
     if (this->is_gcode_viewer()) {
         if (! this->init_params->input_files.empty())

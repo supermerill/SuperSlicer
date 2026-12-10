@@ -1884,7 +1884,6 @@ void Orchestrator::report_internal_plugin_warning(const std::string &plugin_id, 
         report.warnings.push_back(message);
         update_plugin_package_load_state(report);
     }
-    add_plugin_message(PluginMessageLevel::Warning, plugin, plugin->get_step(), message.c_str());
     BOOST_LOG_TRIVIAL(warning) << message;
 }
 

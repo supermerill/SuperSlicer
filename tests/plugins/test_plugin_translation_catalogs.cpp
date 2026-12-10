@@ -1,6 +1,7 @@
 #include <catch2/catch.hpp>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <boost/filesystem.hpp>
 
@@ -23,7 +24,8 @@
    for normal use. Each exclusive group contains alternative plugin implementations;
    its selector is a setting naming a member. The test creates descriptions under
    a current package directory and checks matching, missing and other-package
-   catalogues. Missing catalogues create internal package warnings, not load errors.
+   catalogues. Missing catalogues create internal package warnings, not load errors
+   or plugin messages for the GUI.
 
    TEST_CASE is the test runner's case declaration. Cases inspect startup reports and
    options. ConfigDef is a local collection of setting descriptions. Its
@@ -41,6 +43,7 @@
 
 namespace Slic3r::Test::Plugins {
 // Register permanent borrowed test plugins and create selectors with matching, missing and other-package catalogues before finalization.
+// Count the plugin messages these plugins queue, then queue every drained message again in its original order.
 // The application owns copied descriptions; paths stay under the test package, and errors throw.
 void register_external_selector_catalog_providers(orchestrator_handle *handle);
 }
@@ -52,6 +55,7 @@ option_def_error_code foreign_catalog_result = OPTION_DEF_ERROR_OK;
 option_def_error_code accepted_catalog_result = OPTION_DEF_ERROR_INVALID_ARGUMENT;
 option_def_error_code ordinary_option_result = OPTION_DEF_ERROR_OK;
 PluginPackageLoadReport external_catalog_report;
+size_t selector_catalog_messages = 0;
 
 class ExternalSelectorProvider final :
     public slic3r_api::PluginPipeline<pipeline_post_infill_payload, slic3r_api::EmptySession>
@@ -104,6 +108,7 @@ void Slic3r::Test::Plugins::register_external_selector_catalog_providers(orchest
         if (!host.register_plugin(provider->c_instance())) throw std::runtime_error("Cannot register external selector provider.");
     if (orchestrator_register_translation_catalog(handle, "com.example.selector", "locale") != 1)
         throw std::runtime_error("Cannot register external selector catalogue.");
+    std::vector<Orchestrator::PluginMessage> queued = host.consume_plugin_messages();
     for (const char *id : {"com.example.selector", "com.example.selector.foreign", "com.example.selector.missing"}) {
         const bool foreign_domain = std::string(id) == "com.example.selector.foreign";
         const bool missing_domain = std::string(id) == "com.example.selector.missing";
@@ -128,6 +133,14 @@ void Slic3r::Test::Plugins::register_external_selector_catalog_providers(orchest
         if (result != OPTION_DEF_ERROR_OK || !host.set_plugin_active(id, true))
             throw std::runtime_error("Cannot create authenticated external selector option.");
     }
+    for (const Orchestrator::PluginMessage &message : host.consume_plugin_messages()) {
+        if (message.plugin_id.rfind("com.example.selector", 0) == 0)
+            ++selector_catalog_messages;
+        queued.push_back(message);
+    }
+    for (const Orchestrator::PluginMessage &message : queued)
+        host.add_plugin_message(message.level, host.get_plugin(message.plugin_id), message.step, message.message.c_str(),
+                                message.diagnostic_id);
     raw_config_option_def ordinary = raw_config_option_def_init();
     ordinary.opt_key = "test_external_strict_option";
     ordinary.type = RAW_CO_BOOL;
@@ -169,6 +182,7 @@ TEST_CASE("External selector startup options retain authenticated member transla
 
 // Inspect startup selectors and saved warnings without changing application settings or reports.
 // Missing or other-package catalogues require verbatim source text; ordinary settings must still reject missing catalogues.
+// The package warnings are for package authors and must not reach the GUI as plugin messages.
 TEST_CASE("External selector texts without an owned catalogue remain untranslated with package warnings",
           "[plugins][translation][selector-traits]")
 {
@@ -177,6 +191,7 @@ TEST_CASE("External selector texts without an owned catalogue remain untranslate
     CHECK(foreign_catalog_result == OPTION_DEF_ERROR_OK);
     CHECK(external_catalog_report.state == PluginPackageLoadState::Loaded);
     CHECK(external_catalog_report.issues.empty());
+    CHECK(selector_catalog_messages == 0);
     REQUIRE(external_catalog_report.warnings.size() == 2);
     for (const std::string &suffix : {std::string("missing"), std::string("foreign")}) {
         const std::string id = "com.example.selector." + suffix;
