@@ -8,6 +8,7 @@
 #include <cmath>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,8 @@ The archive holds one entry per source, and the reader uses the first entry
 when a path is repeated.
 Disk-only SVG case: a part whose source bytes are not in memory still exports.
 Its SVG reference survives a reload, but the archive does not contain the source.
+Emboss-shape parser case: pass XML attributes in memory to check that an SVG
+reference is kept only when an archive path is present.
 
 Operation notes:
 - store_3mf: save a two-point or three-point profile
@@ -61,7 +64,16 @@ Representative direct calls (branches are not a timeline):
         |-- store_3mf(): save the part without its SVG bytes
         |-- count_archive_entries(): check that the SVG was not embedded
         `-- load_3mf(): check that the reference survives without SVG bytes
+
+    TEST_CASE("3MF shape parser drops an SVG reference without an archive path")
+        `-- read_emboss_shape(): check which attributes keep the SVG reference
 */
+
+namespace Slic3r {
+// Parse one emboss-shape XML element from alternating name/value strings
+// (num_attributes is the array length); defined in 3mf.cpp.
+std::optional<EmbossShape> read_emboss_shape(const char **attributes, unsigned int num_attributes);
+}
 
 using namespace Slic3r;
 
@@ -283,6 +295,23 @@ TEST_CASE("3MF stores a shared emboss SVG source once and reloads repeated entri
                   *(expected.path_in_3mf == other_svg_path ? other_svg_text : svg_text));
         }
     }
+}
+
+// Without filepath3mf (archive path), the parser returns the shape but omits svg_file.
+TEST_CASE("3MF shape parser drops an SVG reference without an archive path", "[3mf][emboss]")
+{
+    const char *local_only[] = {"filepath", "C:/missing.svg"};
+    std::optional<EmbossShape> shape = read_emboss_shape(local_only, 2);
+    REQUIRE(shape.has_value());
+    CHECK_FALSE(shape->svg_file.has_value());
+
+    // With filepath3mf present, svg_file keeps both the disk and archive paths.
+    const char *with_archive[] = {"filepath", "C:/missing.svg", "filepath3mf", "3D/source.svg"};
+    shape = read_emboss_shape(with_archive, 4);
+    REQUIRE(shape.has_value());
+    REQUIRE(shape->svg_file.has_value());
+    CHECK(shape->svg_file->path == "C:/missing.svg");
+    CHECK(shape->svg_file->path_in_3mf == "3D/source.svg");
 }
 
 // Saving keeps the SVG reference without embedding source bytes that are not in the model.

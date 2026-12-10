@@ -7998,7 +7998,6 @@ void publish(Model &model) {
             if (volume->text_configuration.has_value())
                 continue; // text dosen't have svg path
 
-            assert(volume->emboss_shape->svg_file.has_value());
             if (!volume->emboss_shape->svg_file.has_value())
                 continue;
 

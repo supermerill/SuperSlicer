@@ -135,7 +135,10 @@ NSVGimage *init_image(EmbossShape::SvgFile &svg_file){
         return svg_file.image.get();
 
     if (svg_file.file_data == nullptr) {
-        // chech if path is known
+        // A 3MF-referenced SVG comes from the archive; do not read a local path.
+        if (!svg_file.path_in_3mf.empty())
+            return nullptr;
+        // check if path is known
         if (svg_file.path.empty())
             return nullptr;
         svg_file.file_data = read_from_disk(svg_file.path);

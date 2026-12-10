@@ -2296,10 +2296,13 @@ namespace Slic3r {
     // Write the shape attributes, including an SVG reference if path_in_3mf is set.
     static void to_xml(std::stringstream &stream, const EmbossShape &es, const ModelVolume &volume);
     namespace {
-    // Write path_in_3mf and, if available, the disk path. Write neither if path_in_3mf is empty.
+    // Write the SVG's archive path and optional local path, or nothing if the
+    // archive path is empty.
     void to_xml(std::stringstream &stream, const EmbossShape::SvgFile &svg);
     }
-    static std::optional<EmbossShape> read_emboss_shape(const char **attributes, unsigned int num_attributes);
+    // Read emboss settings from XML attributes; keep the SVG reference only if it has
+    // a path inside the 3MF archive.
+    std::optional<EmbossShape> read_emboss_shape(const char **attributes, unsigned int num_attributes);
 
     bool _3MF_Importer::_handle_start_shape_configuration(const char **attributes, unsigned int num_attributes)
     {
@@ -4586,7 +4589,6 @@ std::optional<EmbossShape> read_emboss_shape(const char **attributes, unsigned i
         fix_tr_mat = get_transform_from_3mf_specs_string(fix_tr_mat_str);
     }
 
-    std::string file_path = get_attribute_value_string(attributes, num_attributes, SVG_FILE_PATH_ATTR);
     std::string file_path_3mf = get_attribute_value_string(attributes, num_attributes, SVG_FILE_PATH_IN_3MF_ATTR);
 
     // MayBe: store also shapes to not store svg
@@ -4597,7 +4599,11 @@ std::optional<EmbossShape> read_emboss_shape(const char **attributes, unsigned i
     HealedExPolygons final_shape;
     final_shape.is_healed = is_healed;
 
-    EmbossShape::SvgFile svg{file_path, file_path_3mf};
+    std::optional<EmbossShape::SvgFile> svg;
+    // Drop the SVG reference without a 3MF archive path so metadata alone cannot
+    // trigger reading an arbitrary local file.
+    if (!file_path_3mf.empty())
+        svg.emplace(get_attribute_value_string(attributes, num_attributes, SVG_FILE_PATH_ATTR), file_path_3mf);
     return EmbossShape{std::move(shapes), std::move(final_shape), scale, std::move(projection), std::move(fix_tr_mat), std::move(svg)};
 }
 
