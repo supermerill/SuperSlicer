@@ -10,6 +10,7 @@
 
 #include <limits>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 
@@ -69,12 +70,16 @@ optional data cannot be mistaken for a successfully restored object property.
 
 Operation notes:
 - load_3mf: read archive entries, restore meshes and apply stored object data
-- store_3mf: serialize the model and optional settings into archive entries
+- store_3mf: serialize the model and optional settings into archive entries;
+  when model metadata is exported, store emboss SVG sources at most once per
+  archive path and write their references in the model configuration files
 
 Representative direct calls (branches are not a timeline):
 
     load_3mf()
         |-- importer.load_model_from_file()
+        |   `-- _load_model_from_file()
+        |       `-- _extract_embossed_svg_shape_file(): cache the first readable SVG at each path
         |-- importer.log_errors()
         |-- handle_legacy_project_loaded()
         |-- importer.version()
@@ -82,6 +87,9 @@ Representative direct calls (branches are not a timeline):
 
     store_3mf()
         |-- exporter.save_model_to_file()
+        |   `-- _save_model_to_file()
+        |       |-- _add_emboss_svg_files_to_archive(): write the SVG sources once
+        |       `-- _add_model_config_file_to_archive(): write references to those sources
         `-- exporter.log_errors()
 */
 
@@ -615,6 +623,7 @@ namespace Slic3r {
 
         void _extract_print_config_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, DynamicPrintConfig& config, ConfigSubstitutionContext& subs_context, const std::string& archive_filename);
         bool _extract_model_config_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, Model& model);
+        // Cache the first readable SVG at this archive path and attach it to any matching volumes already loaded.
         void _extract_embossed_svg_shape_file(const std::string &filename, mz_zip_archive &archive, const mz_zip_archive_file_stat &stat);
 
         // handlers to parse the .model file
@@ -1648,7 +1657,8 @@ namespace Slic3r {
     }
 
     void _3MF_Importer::_extract_embossed_svg_shape_file(const std::string &filename, mz_zip_archive &archive, const mz_zip_archive_file_stat &stat){
-        assert(m_path_to_emboss_shape_files.find(filename) == m_path_to_emboss_shape_files.end());
+        if (m_path_to_emboss_shape_files.find(filename) != m_path_to_emboss_shape_files.end())
+            return;
         auto file = std::make_unique<std::string>(stat.m_uncomp_size, '\0');
         mz_bool res  = mz_zip_reader_extract_to_mem(&archive, stat.m_file_index, (void *) file->data(), stat.m_uncomp_size, 0);
         if (res == 0) {
@@ -2284,8 +2294,12 @@ namespace Slic3r {
         return true;
     }
 
-    // Definition of read/write method for EmbossShape
-    static void to_xml(std::stringstream &stream, const EmbossShape &es, const ModelVolume &volume, mz_zip_archive &archive);
+    // Write the shape attributes, including an SVG reference if path_in_3mf is set.
+    static void to_xml(std::stringstream &stream, const EmbossShape &es, const ModelVolume &volume);
+    namespace {
+    // Write path_in_3mf and, if available, the disk path. Write neither if path_in_3mf is empty.
+    void to_xml(std::stringstream &stream, const EmbossShape::SvgFile &svg);
+    }
     static std::optional<EmbossShape> read_emboss_shape(const char **attributes, unsigned int num_attributes);
 
     bool _3MF_Importer::_handle_start_shape_configuration(const char **attributes, unsigned int num_attributes)
@@ -2826,6 +2840,10 @@ namespace Slic3r {
         bool _add_print_config_file_to_archive(mz_zip_archive& archive, const DynamicPrintConfig &config, const std::string &file_path, ConfigWriteTarget target);
         bool _add_profile_sections_file_to_archive(mz_zip_archive& archive);
         bool _add_model_config_file_to_archive(mz_zip_archive& archive, const Model& model, const DynamicPrintConfig& print_config, const IdToObjectDataMap &objects_data, const std::string &file_path);
+        // Store each SVG source of an emboss shape once, under its path in the archive. Several shapes may
+        // share one source, and the three model configuration files only reference it. A source that
+        // cannot be written is logged and skipped, as the shape geometry is already in the mesh.
+        void _add_emboss_svg_files_to_archive(mz_zip_archive& archive, const Model& model);
         bool _add_custom_gcode_per_print_z_file_to_archive(mz_zip_archive& archive, Model& model, const DynamicPrintConfig& config);
     };
 
@@ -2960,6 +2978,9 @@ namespace Slic3r {
                 return false;
             }
         }
+
+        if (config && m_options.export_modifiers)
+            _add_emboss_svg_files_to_archive(archive, model);
 
         // Adds slic3r model config file ("Metadata/Slic3r_model.config").
         // This file contains all the attributes of all ModelObjects and their ModelVolumes (names, parameter overrides).
@@ -4057,7 +4078,7 @@ namespace Slic3r {
                         }
 
                         if (const std::optional<EmbossShape> &es = volume->emboss_shape; es.has_value())
-                            to_xml(stream, *es, *volume, archive);
+                            to_xml(stream, *es, *volume);
 
                         if (const std::optional<TextConfiguration> &tc = volume->text_configuration; tc.has_value())
                             TextConfigurationSerialization::to_xml(stream, *tc);
@@ -4487,36 +4508,47 @@ Transform3d create_fix(const std::optional<Transform3d> &prev, const ModelVolume
     return *prev * fix_trmat;
 }
 
-bool to_xml(std::stringstream &stream, const EmbossShape::SvgFile &svg, const ModelVolume &volume, mz_zip_archive &archive){
+void to_xml(std::stringstream &stream, const EmbossShape::SvgFile &svg){
     if (svg.path_in_3mf.empty())
-        return true; // EmbossedText OR unwanted store .svg file into .3mf (protection of copyRight)
+        return;
 
     if (!svg.path.empty())
         stream << SVG_FILE_PATH_ATTR << "=\"" << xml_escape_double_quotes_attribute_value(svg.path) << "\" ";
     stream << SVG_FILE_PATH_IN_3MF_ATTR << "=\"" << xml_escape_double_quotes_attribute_value(svg.path_in_3mf) << "\" ";
-
-    std::shared_ptr<std::string> file_data = svg.file_data;
-    assert(file_data != nullptr); 
-    if (file_data == nullptr && !svg.path.empty())
-        file_data = read_from_disk(svg.path);
-    if (file_data == nullptr) {
-        BOOST_LOG_TRIVIAL(warning) << "Can't write svg file no filedata";
-        return false;
-    }
-    const std::string &file_data_str = *file_data; 
-
-    return mz_zip_writer_add_mem(&archive, svg.path_in_3mf.c_str(), 
-        (const void *) file_data_str.c_str(), file_data_str.size(), MZ_DEFAULT_COMPRESSION);
 }
 
 } // namespace
 
-void to_xml(std::stringstream &stream, const EmbossShape &es, const ModelVolume &volume, mz_zip_archive &archive)
+void _3MF_Exporter::_add_emboss_svg_files_to_archive(mz_zip_archive &archive, const Model &model)
+{
+    std::set<std::string> stored_paths;
+    for (const ModelObject &object : model.objects())
+        for (const ModelVolume *volume : object.volumes) {
+            if (!volume->emboss_shape.has_value() || !volume->emboss_shape->svg_file.has_value())
+                continue;
+            const EmbossShape::SvgFile &svg = *volume->emboss_shape->svg_file;
+            // An empty path_in_3mf means this shape has no SVG source to include in the archive.
+            if (svg.path_in_3mf.empty() || stored_paths.count(svg.path_in_3mf) != 0)
+                continue;
+
+            std::shared_ptr<std::string> file_data = svg.file_data;
+            // A shape loaded without its embedded SVG may still have the original file on disk.
+            if (file_data == nullptr && !svg.path.empty())
+                file_data = read_from_disk(svg.path);
+            if (file_data == nullptr ||
+                !mz_zip_writer_add_mem(&archive, svg.path_in_3mf.c_str(), (const void *) file_data->c_str(),
+                                       file_data->size(), MZ_DEFAULT_COMPRESSION))
+                BOOST_LOG_TRIVIAL(warning) << "Can't write the SVG source '" << svg.path_in_3mf << "' into the 3MF.";
+            else
+                stored_paths.insert(svg.path_in_3mf);
+        }
+}
+
+void to_xml(std::stringstream &stream, const EmbossShape &es, const ModelVolume &volume)
 {
     stream << "   <" << SHAPE_TAG << " ";
     if (es.svg_file.has_value())
-        if(!to_xml(stream, *es.svg_file, volume, archive))
-            BOOST_LOG_TRIVIAL(warning) << "Can't write svg file defiden embossed shape into 3mf";
+        to_xml(stream, *es.svg_file);
     
     stream << SHAPE_SCALE_ATTR << "=\"" << es.scale << "\" ";
 
