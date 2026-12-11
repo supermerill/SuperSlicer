@@ -10,6 +10,8 @@
 // so no test can modify the developer's installed presets.
 // In-memory snapshot tests check version selection after copying and moving,
 // and which replacement is offered for an incompatible installation.
+// Activation file tests check that invalid entries do not hide installed
+// packages and that read failures do not hide cached packages.
 //
 // PluginUpdater local ZIP import tests
 //     write_test_zip() builds packages with files at the top level or in one or two directories.
@@ -2970,6 +2972,43 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     CHECK(plugin->load_report->issues.front().code ==
           Slic3r::PluginPackageLoadErrorCode::DependencyMissing);
     CHECK(plugin->load_report->issues.front().system_error == 126);
+}
+
+TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
+                 "PluginUpdater rebuilds the package list when activation settings are invalid",
+                 "[plugins][updater][plugin-functional][loader]")
+{
+    const boost::filesystem::path activation_file = Slic3r::plugin_activation_config_path(data_directory);
+
+    SECTION("A partial read keeps the installed version") {
+        write_installed_plugin("1.0.0.0");
+        write_test_file(activation_file,
+            "[installed]\n" + plugin_id + " = 1.0.0.0\n" +
+            plugin_id + ".slicer_version = " + slicer_version + "\n"
+            "[activated]\nexample.invalid = maybe\n");
+
+        updater.reload_all_plugins();
+        const std::optional<Slic3r::PluginSync> plugin = updater.plugin(plugin_id);
+        REQUIRE(plugin.has_value());
+        CHECK(plugin->is_installed);
+        CHECK(plugin->installed_version.package_version == "1.0.0.0");
+        CHECK(plugin->installed_version.slicer_version == slicer_version);
+    }
+
+    SECTION("A failed read keeps the cached version") {
+        write_plugin_repository();
+        write_cached_plugin("1.0.0.0");
+        write_test_file(activation_file, "[installed\n");
+
+        updater.reload_all_plugins();
+        const std::optional<Slic3r::PluginSync> plugin = updater.plugin(plugin_id);
+        REQUIRE(plugin.has_value());
+        CHECK_FALSE(plugin->is_installed);
+        CHECK(plugin->has_cache);
+        REQUIRE(plugin->available_packages.size() == 1);
+        CHECK(plugin->available_packages.front().package_version == "1.0.0.0");
+        CHECK(plugin->available_packages.front().slicer_version == slicer_version);
+    }
 }
 
 TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,

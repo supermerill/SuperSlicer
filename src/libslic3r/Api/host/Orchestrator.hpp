@@ -820,6 +820,7 @@ private:
     // Resolve an optional plugin domain to the host domain.
     std::string resolved_translation_domain(const char *requested_domain) const;
     // Copy and log a warning under the member's recorded package without a live loading scope, ignoring duplicate text.
+    // The warning is for package authors, so it is not queued as a plugin message for the GUI.
     // The plugin stays borrowed and load errors are unchanged; allocations may throw.
     void report_internal_plugin_warning(const std::string &plugin_id, const std::string &message);
     // Check whether a domain is available from the given package root.

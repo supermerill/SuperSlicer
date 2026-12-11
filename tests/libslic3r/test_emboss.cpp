@@ -290,6 +290,31 @@ TEST_CASE("Heal of 'm' in Allura_Script.ttf", "[Emboss]")
 }
 
 #include "libslic3r/NSVGUtils.hpp"
+// Even with a valid disk path, path_in_3mf set and null file_data must skip disk.
+TEST_CASE("init_image skips disk when 3MF path is set", "[Emboss]")
+{
+    EmbossShape::SvgFile svg(TEST_DATA_DIR PATH_SEPARATOR "contour_neighbor.svg", "3D/source.svg");
+    CHECK(init_image(svg) == nullptr);
+    CHECK(svg.file_data == nullptr);
+}
+
+// With path_in_3mf empty, init_image reads disk and fills file_data.
+TEST_CASE("init_image reads disk when no 3MF path is set", "[Emboss]")
+{
+    EmbossShape::SvgFile svg(TEST_DATA_DIR PATH_SEPARATOR "contour_neighbor.svg");
+    REQUIRE(init_image(svg) != nullptr);
+    CHECK(svg.file_data != nullptr);
+}
+
+// SVG text in file_data is parsed even when path_in_3mf is set.
+TEST_CASE("init_image parses file_data even when 3MF path is set", "[Emboss]")
+{
+    EmbossShape::SvgFile svg;
+    svg.path_in_3mf = "3D/source.svg";
+    svg.file_data = std::make_shared<std::string>("<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    CHECK(init_image(svg) != nullptr);
+}
+
 TEST_CASE("Heal of svg contour overlap", "[Emboss]") {
 
     std::string svg_file = "contour_neighbor.svg";

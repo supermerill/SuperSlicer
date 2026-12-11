@@ -143,7 +143,10 @@ enum class NotificationType
 	// Persistent non-interactive state while compatible packages are scheduled.
 	PluginUpdatesProgress,
 	// Terminal result of a bulk plugin update request.
-	PluginUpdatesResult
+	PluginUpdatesResult,
+	// Warning or error reported while plugins were loading. Unlike slicing notifications,
+	// it stays until the user closes it.
+	PluginLoadMessage
 };
 
 class NotificationManager
@@ -948,7 +951,8 @@ private:
 		NotificationType::ProgressBar, 
 		NotificationType::PrintHostUpload, 
         NotificationType::SimplifySuggestion,
-		NotificationType::URLDownload
+		NotificationType::URLDownload,
+		NotificationType::PluginLoadMessage
 	};
 	//prepared (basic) notifications
 	// non-static so its not loaded too early. If static, the translations wont load correctly.

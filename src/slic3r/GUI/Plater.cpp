@@ -2178,7 +2178,9 @@ struct Plater::priv
 
 	void clear_warnings();
 	void add_warning(const Slic3r::PrintStateBase::Warning &warning, size_t oid);
-    void display_plugin_messages();
+    // Drain and show queued plugin messages. When plugin_loading is true, push PluginLoadMessage
+    // notifications that slicing updates leave open; otherwise push slicing notifications.
+    void display_plugin_messages(bool plugin_loading);
     // Update notification manager with the current state of warnings produced by the background process (slicing).
 	void actualize_slicing_warnings(const PrintBase &print);
     void actualize_object_warnings(const PrintBase& print);
@@ -4613,7 +4615,7 @@ void Plater::priv::on_slicing_update(SlicingStatusEvent &evt)
     if (batch.empty())
         return;
 
-    display_plugin_messages();
+    display_plugin_messages(false);
 
     // Main progress provides the global pipeline context. Secondary progress
     // then adds the current plugin's local detail beneath the same notification.
@@ -4774,7 +4776,7 @@ void Plater::priv::add_warning(const Slic3r::PrintStateBase::Warning& warning, s
 	current_warnings.emplace_back(std::pair<Slic3r::PrintStateBase::Warning, size_t>(warning, oid));
 }
 
-void Plater::priv::display_plugin_messages()
+void Plater::priv::display_plugin_messages(bool plugin_loading)
 {
     if (!notification_manager)
         return;
@@ -4783,15 +4785,21 @@ void Plater::priv::display_plugin_messages()
         Orchestrator::instance().consume_plugin_messages();
 
     for (const Orchestrator::PluginMessage &message : messages) {
-        // Plugin messages are intentionally shown as transient Plater
-        // notifications only. They are not copied into current_warnings, so
-        // they cannot reopen the modal slicing warnings dialog later.
+        // Plugin messages are intentionally shown as Plater notifications
+        // only. They are not copied into current_warnings, so they cannot
+        // reopen the modal slicing warnings dialog later.
         std::string text = "Plugin";
         if (!message.plugin_id.empty())
             text += " '" + message.plugin_id + "'";
         text += ": " + message.message;
 
-        if (message.level == Orchestrator::PluginMessageLevel::Error)
+        const bool error = message.level == Orchestrator::PluginMessageLevel::Error;
+        if (plugin_loading)
+            notification_manager->push_notification(NotificationType::PluginLoadMessage,
+                error ? NotificationManager::NotificationLevel::ErrorNotificationLevel :
+                        NotificationManager::NotificationLevel::WarningNotificationLevel,
+                (error ? _u8L("ERROR:") : _u8L("WARNING:")) + "\n" + text);
+        else if (error)
             notification_manager->push_slicing_error_notification(text);
         else
             notification_manager->push_slicing_warning_notification(text, false, 0, int(message.step));
@@ -4868,7 +4876,7 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
     // reload or warning events were deliberately retained while work was active.
     fff_print.status().request_pending_delivery();
     sla_print.status().request_pending_delivery();
-    display_plugin_messages();
+    display_plugin_messages(false);
 //    this->statusbar()->reset_cancel_callback();
 //    this->statusbar()->stop_busy();
     notification_manager->set_slicing_progress_export_possible();
@@ -5216,7 +5224,6 @@ void Plater::priv::init_notification_manager()
     notification_manager->init_slicing_progress_notification(cancel_callback);
     notification_manager->set_fff(printer_technology == ptFFF);
     notification_manager->init_progress_indicator();
-    display_plugin_messages();
 }
 
 void Plater::priv::set_current_canvas_as_dirty()
@@ -7991,7 +7998,6 @@ void publish(Model &model) {
             if (volume->text_configuration.has_value())
                 continue; // text dosen't have svg path
 
-            assert(volume->emboss_shape->svg_file.has_value());
             if (!volume->emboss_shape->svg_file.has_value())
                 continue;
 
@@ -9249,6 +9255,11 @@ const NotificationManager * Plater::get_notification_manager() const
 void Plater::init_notification_manager()
 {
     p->init_notification_manager();
+}
+
+void Plater::display_plugin_load_messages()
+{
+    p->display_plugin_messages(true);
 }
 
 bool Plater::can_delete() const { return p->can_delete(); }

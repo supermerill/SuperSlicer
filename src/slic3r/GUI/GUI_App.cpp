@@ -196,11 +196,15 @@ Representative direct calls (branches are not a timeline):
     GUI_App::post_init()
         |-- initialized()
         |-- this->initialized()
+        |-- Plater::display_plugin_load_messages(): show plugin loading messages before loading startup files
         |-- load_gcode()
         |-- this->gui->mainframe->load_config()
         |-- this->mainframe->load_config_file()
         |-- Plater::load_project(): open the project requested by --open-project
         |-- load_files()
+        |-- CallAfter(): offer to repair an invalid plugin activation file
+        |   `-- PluginUpdater::reload_all_plugins(): refresh package selections after publishing the repaired file,
+        |       unless a repository sync or changelog download is in progress
         `-- CallAfter(): run the editor's startup dialogs and update checks after loading files
             |-- config_wizard_startup(): finish startup configuration before offering replacements
             |-- offer_incompatible_plugin_upgrades(): offer replacements before starting plugin update checks
@@ -1023,7 +1027,8 @@ void GUI_App::post_init()
                                      from_u8(publication_error)),
                         _L("Plugin configuration error"), wxOK | wxICON_ERROR);
                     failure_dialog.ShowModal();
-                }
+                } else if (plugin_updater)
+                    plugin_updater->reload_all_plugins();
                 return;
             }
 
@@ -1060,9 +1065,15 @@ void GUI_App::post_init()
                                  from_u8(replacement_error)),
                     _L("Plugin configuration error"), wxOK | wxICON_ERROR);
                 failure_dialog.ShowModal();
-            }
+            } else if (plugin_updater)
+                plugin_updater->reload_all_plugins();
         });
     }
+
+    // Show messages queued during plugin loading before loading startup files, so
+    // messages queued while slicing those files stay slicing notifications.
+    if (plater_ != nullptr)
+        plater_->display_plugin_load_messages();
 
     if (this->is_gcode_viewer()) {
         if (! this->init_params->input_files.empty())
