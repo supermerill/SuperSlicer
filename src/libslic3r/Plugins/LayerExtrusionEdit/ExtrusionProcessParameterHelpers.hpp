@@ -102,6 +102,13 @@ ExtrusionSettingsContext settings_context(const Print &print,
                                           const ConstPrintingToolGroup &tool_group,
                                           const ConstPrintingExtrusion &extrusion);
 
+// Return true when the leaf sets E directly instead of deriving it from
+// volumetric flow: either the leaf itself carries an EXTRUSION special
+// command (any value, including zero; parent commands do not count), or
+// attributes use the legacy height == -2 convention where mm3_per_mm stores
+// an E delta per mm of path.
+bool has_explicit_extrusion(const ExtrusionEntity &leaf, const EPropertyAttributes &attributes);
+
 // Validate attributes throughout one tree. Speed callers request volumetric
 // flow validation; acceleration callers only require usable role attributes.
 void validate_tree(const ExtrusionEntity &entity,

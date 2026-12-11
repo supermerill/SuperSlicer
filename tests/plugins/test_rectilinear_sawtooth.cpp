@@ -25,6 +25,8 @@
 #include "libslic3r/Fill/FillBase.hpp"
 #include "libslic3r/Fill/FillRectilinear.hpp"
 #include "libslic3r/Flow.hpp"
+#include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/PrintObject.hpp"
@@ -44,15 +46,17 @@ Sawtooth rectilinear plugin tests
 The direct tests compare the storage-backed plugin tree with the native
 FillRectilinearSawtooth tree, including each path's Z profile and flow. The
 remaining tests cover the public random utility and the normal STEP_INFILL
-activation path. The export test requires a raised horizontal segment before
-export and checks that the export produces a nonempty file. It uses a seeded
+activation path. The export test counts raised horizontal segments before
+export and verifies that the exported G-code contains the same number of
+rise, raised horizontal, and depositing descent sequences. It uses a seeded
 single-thread run and owns the Print and its temporary destination.
 
     Export test
     |-- Print::process() slices the cube and generates top infill
     |-- inspect_pipeline_print()
     |   `-- inspect_pipeline_entity() reads each path's Z offsets
-    `-- Orchestrator::export_gcode() writes the temporary G-code file
+    |-- Orchestrator::export_gcode() writes the file and computes preview data
+    `-- GCodeReader::parse_buffer() feeds G-code lines to the tooth-counting callback
 */
 
 using namespace Slic3r;
@@ -63,6 +67,13 @@ namespace {
 namespace rect_work = slic3r_api::PluginCommon::polygon_work;
 namespace rect_fills = slic3r_api::Infill::RectilinearPatternsPlugin::fills;
 namespace sawtooth = slic3r_api::Infill::RectilinearPatternsPlugin::sawtooth;
+
+// Assert that the ported tree matches the native tree in order for geometry,
+// Z offsets, and flow. Require an EXTRUSION(0) command only on two-point
+// leaves with equal positive Z offsets.
+void compare_tree(const ExtrusionEntity &core,
+                  const slic3r_api::ExtrusionEntity &ported,
+                  const std::string &path);
 
 raw_infill_pattern_params make_raw_params(const ExPolygon &surface,
                                           const Flow &flow,
@@ -201,6 +212,14 @@ void compare_tree(const ExtrusionEntity &core,
           Approx(ported_attributes->c_extrusion_property_attributes::width).epsilon(1e-6));
     CHECK(core_attributes->height ==
           Approx(ported_attributes->c_extrusion_property_attributes::height).epsilon(1e-6));
+    const slic3r_api::EPropertySpecialCommand *command = ported.get(slic3r_api::EPropertySpecialCommand::key);
+    if (core_line->size() == 2 && core_line->z_offset(0) > 0 && core_line->z_offset(0) == core_line->z_offset(1)) {
+        REQUIRE(command != nullptr);
+        CHECK(command->code == C_EXTRUSION_SPECIAL_COMMAND_EXTRUSION);
+        CHECK(command->extra_data == 0.);
+    } else {
+        CHECK(command == nullptr);
+    }
 }
 
 void append_snapshot(const slic3r_api::ExtrusionEntity &entity, std::ostringstream &snapshot)
@@ -482,9 +501,10 @@ TEST_CASE("Sawtooth is registered as a top pattern and generates profiled infill
     CHECK(rectilinear.volume_targets > 0);
 }
 
-// Known defect: the speed validator rejects the zero-flow offset segment.
+// Among G0/G1 moves with axis coordinates, each raised horizontal move must
+// directly follow the vertical rise and precede the depositing descent.
 TEST_CASE("Sawtooth exports G-code with raised teeth",
-          "[plugins][plugin-e2e][infill-e2e][sawtooth][!shouldfail]")
+          "[plugins][plugin-e2e][infill-e2e][sawtooth]")
 {
     namespace GC = Slic3r::Test::GCode;
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
@@ -510,12 +530,37 @@ TEST_CASE("Sawtooth exports G-code with raised teeth",
     });
     const tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
     tbb::task_arena arena(1);
+    size_t offsets = 0;
     arena.execute([&] {
         thread_data().seed_random_generator(0x9B9u);
         print.process();
-        REQUIRE(inspect_pipeline_print(print).raised_horizontal_paths > 0);
-        REQUIRE_NOTHROW(host.export_gcode(print, path.string(), nullptr));
+        offsets = inspect_pipeline_print(print).raised_horizontal_paths;
+        REQUIRE(offsets > 0);
+        GCodeProcessorResult result;
+        REQUIRE_NOTHROW(host.export_gcode(print, path.string(), &result));
+        CHECK(!result.moves.empty());
     });
     REQUIRE(boost::filesystem::is_regular_file(path));
     CHECK(boost::filesystem::file_size(path) > 0);
+
+    // Count consecutive rise, raised horizontal and depositing descent G0/G1 moves.
+    // Any other move with an axis, including an E-only move, resets the match.
+    GCodeReader reader;
+    reader.apply_config(config);
+    bool raised = false;
+    bool crossed = false;
+    size_t teeth = 0;
+    reader.parse_buffer(GC::read_text_file(path), [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+        if ((!line.cmd_is("G1") && !line.cmd_is("G0")) ||
+            (!line.has_x() && !line.has_y() && !line.has_z() && !line.has_e()))
+            return;
+        const float dz = line.dist_Z(state);
+        const float xy = line.dist_XY(state);
+        if (crossed && dz == Approx(-0.4).margin(0.001) && line.extruding(state))
+            ++teeth;
+        crossed = raised && dz == 0.f && xy == Approx(0.4).margin(0.002) && !line.has_e() && line.cmd_is("G1");
+        raised = xy == 0.f && dz == Approx(0.4).margin(0.001) && !line.has_e();
+    });
+    CHECK(teeth > 0);
+    CHECK(teeth == offsets);
 }

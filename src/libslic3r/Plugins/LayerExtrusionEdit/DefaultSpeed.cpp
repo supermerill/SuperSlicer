@@ -1042,7 +1042,7 @@ void collect_autospeed_minimum(const ExtrusionEntity &entity,
     if (leaf_disposition(entity, state) != LeafDisposition::Editable || state.speed > 0.f)
         return;
     const raw_extrusion_role role = state.attributes.extrusion_role();
-    if (state.attributes.c_extrusion_property_attributes::height == -2.f ||
+    if (has_explicit_extrusion(entity, state.attributes) ||
         RAW_EXTRUSION_ROLE_HAS(role, RAW_EXTRUSION_ROLE_MILL) ||
         RAW_EXTRUSION_ROLE_HAS(role, RAW_EXTRUSION_ROLE_IRONING) ||
         (exclude_thin_flows && (role == RAW_EXTRUSION_ROLE_GAP_FILL || role == RAW_EXTRUSION_ROLE_THIN_WALL)))
@@ -1255,7 +1255,7 @@ void collect_speed_partitions(const ExtrusionEntity &entity,
     const double raw_mm3_per_mm =
         state.attributes.c_extrusion_property_attributes::mm3_per_mm;
     const bool has_volumetric_flow =
-        state.attributes.c_extrusion_property_attributes::height != -2.f &&
+        !has_explicit_extrusion(entity, state.attributes) &&
         raw_mm3_per_mm > 0.0;
     const double mm3_per_mm = has_volumetric_flow ? raw_mm3_per_mm : 0.0;
     const SpeedPartitionKey key{
@@ -1325,7 +1325,7 @@ void assign_speed_tree(MutableExtrusionEntity entity,
     const double raw_mm3_per_mm =
         state.attributes.c_extrusion_property_attributes::mm3_per_mm;
     const bool has_volumetric_flow =
-        state.attributes.c_extrusion_property_attributes::height != -2.f &&
+        !has_explicit_extrusion(entity, state.attributes) &&
         raw_mm3_per_mm > 0.0;
     const double mm3_per_mm = has_volumetric_flow ? raw_mm3_per_mm : 0.0;
     const SpeedPartitionKey key{

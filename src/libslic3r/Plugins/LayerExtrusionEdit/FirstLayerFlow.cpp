@@ -15,8 +15,9 @@ flow by two ratios, like the legacy G-code writer did:
   ratio;
 - filament_first_layer_flow_ratio, read for the extruder of the tool group.
 
-Only deposited material is scaled: travel, wipe, retraction, wipe tower and
-milling paths, and paths already expressed in E per mm, are left untouched.
+Only volumetric flow on deposit roles is scaled: travel, wipe, retraction,
+unretraction, wipe tower and milling paths, and leaves that set E directly,
+are left untouched.
 Skirt, brim and support paths lie outside the region masks, so they are not
 split: they use the default region configuration of their object, the print's
 defaults with the object's own region overrides. For the print-level skirt and
@@ -30,7 +31,7 @@ regional masks live in task scratch and are released before the task ends.
     edit_group()
     |-- build_regional_settings_partition(): borrow configurations and copy masks
     |-- project_regional_process_values(): combine regions with equal ratios
-    `-- apply_tree(): inherit attributes and edit only deposited flow
+    `-- apply_tree(): inherit attributes and scale volumetric flow on deposit roles
         |-- deposit_value(): choose one value without duplicating a deposit
         `-- split_leaf_by_areas(): preserve geometry while assigning regional ratios
 */
@@ -176,9 +177,8 @@ void apply_tree(MutableExtrusionEntity entity,
     if (!attributes)
         throw std::runtime_error("First-layer flow: a printed path has no extrusion attributes.");
     const raw_extrusion_role role = attributes->extrusion_role();
-    // height == -2 marks a path whose E value is already given per mm.
-    if (static_cast<const c_extrusion_property_attributes &>(*attributes).height == -2.f ||
-        !is_deposit_role(role))
+    // Non-deposit roles and direct-E leaves do not scale volumetric flow and may carry zero flow.
+    if (has_explicit_extrusion(entity, *attributes) || !is_deposit_role(role))
         return;
 
     const double initial_flow = attributes->mm3_per_mm();

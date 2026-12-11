@@ -19,6 +19,9 @@ properties rather than regional defaults; real-object source links remain requir
 EPropertySpeedFieldEditor remembers which EPropertySpeed payloads it creates. This
 allows it to remove a payload that becomes empty during hoisting while keeping
 pre-existing payloads owned by another plugin intact.
+
+    validate_tree() checks the effective attributes of each printable leaf
+    `-- has_explicit_extrusion() exempts leaves that set E directly from the positive-flow check
 */
 
 #include "ExtrusionProcessParameterHelpers.hpp"
@@ -161,6 +164,13 @@ ExtrusionSettingsContext settings_context(const Print &print,
     return context;
 }
 
+bool has_explicit_extrusion(const ExtrusionEntity &leaf, const EPropertyAttributes &attributes)
+{
+    const EPropertySpecialCommand *command = leaf.get(EPropertySpecialCommand::key);
+    return attributes.c_extrusion_property_attributes::height == -2.f ||
+           (command != nullptr && command->code == C_EXTRUSION_SPECIAL_COMMAND_EXTRUSION);
+}
+
 void validate_tree(const ExtrusionEntity &entity,
                    const EffectiveTreeState &parent_state,
                    bool require_volumetric_flow)
@@ -177,11 +187,10 @@ void validate_tree(const ExtrusionEntity &entity,
     if (leaf_disposition(entity, state) != LeafDisposition::Editable || !require_volumetric_flow)
         return;
 
-    // Normal extrusion speed needs a real volumetric flow. Milling and
-    // force-e commands express material differently and are valid without it.
+    // Milling deposits nothing and explicit-E leaves do not derive E from volume;
+    // every other leaf needs a positive flow.
     const raw_extrusion_role role = state.attributes.extrusion_role();
-    const bool force_e_per_mm = state.attributes.c_extrusion_property_attributes::height == -2.f;
-    if (!force_e_per_mm && !RAW_EXTRUSION_ROLE_HAS(role, RAW_EXTRUSION_ROLE_MILL) &&
+    if (!has_explicit_extrusion(entity, state.attributes) && !RAW_EXTRUSION_ROLE_HAS(role, RAW_EXTRUSION_ROLE_MILL) &&
         state.attributes.c_extrusion_property_attributes::mm3_per_mm <= 0.0)
         throw std::runtime_error("Printable extrusion leaf has no positive volumetric flow.");
 }

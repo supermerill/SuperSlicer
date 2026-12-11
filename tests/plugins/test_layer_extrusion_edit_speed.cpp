@@ -131,7 +131,14 @@ struct ExtrusionSpec
     bool force_e_per_mm = false;
     // Add a collinear point halfway, making a two-segment path of the same length.
     bool middle_point = false;
+    // Attach an EXTRUSION(0) command so the path moves without filament while keeping mm3_per_mm.
+    bool zero_filament_command = false;
 };
+
+// Return a printable path with the requested attributes, optional process
+// values, and an optional zero-filament command. Distinct Y coordinates keep
+// ordering deterministic in diagnostics.
+std::unique_ptr<ExtrusionPath> make_path(const ExtrusionSpec &spec, size_t path_idx);
 
 struct ObservedLeaf
 {
@@ -222,8 +229,6 @@ DynamicPrintConfig speed_config(std::initializer_list<ConfigBase::SetDeserialize
     return config;
 }
 
-// Create one printable path with attributes and optional pre-existing process
-// values. Distinct Y coordinates keep ordering deterministic in diagnostics.
 std::unique_ptr<ExtrusionPath> make_path(const ExtrusionSpec &spec, const size_t path_idx)
 {
     ExtrusionAttributes attributes(spec.role, ExtrusionFlow(spec.mm3_per_mm, 0.4f, 0.2f));
@@ -231,6 +236,8 @@ std::unique_ptr<ExtrusionPath> make_path(const ExtrusionSpec &spec, const size_t
         attributes.set_force_e_per_mm();
 
     std::unique_ptr<ExtrusionPath> path = std::make_unique<ExtrusionPath>(attributes, nullptr, true);
+    if (spec.zero_filament_command)
+        path->add_property(ExtrusionPropertySpecialCommand(ExtrusionPropertySpecialCommand::Code::EXTRUSION, 0.));
     const coord_t y = scale_i(11. + double(path_idx));
     path->polyline().append(Point(scale_i(11.), y));
     if (spec.middle_point)
@@ -2293,7 +2300,7 @@ TEST_CASE("Layer extrusion editor computes autospeed from real eligible flow",
     Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
     PreparedSpeedPrint prepared;
     const DynamicPrintConfig config = speed_config({
-        {"perimeter_speed", "0"}, {"default_acceleration", "1000"},
+        {"perimeter_speed", "0"}, {"top_solid_infill_speed", "0"}, {"default_acceleration", "1000"},
         {"max_print_speed", "100"}, {"max_volumetric_speed", "50"},
         {"autospeed_min_thin_flow", "!0"}, {"first_layer_speed", "100%"},
         {"first_layer_acceleration", "100%"}, {"filament_max_speed", "0"},
@@ -2303,31 +2310,44 @@ TEST_CASE("Layer extrusion editor computes autospeed from real eligible flow",
     // shared target, and the wipe tower is never edited by this plugin.
     ExtrusionSpec forced{ExtrusionRole::Perimeter, 0.001};
     forced.force_e_per_mm = true;
+    ExtrusionSpec offset{ExtrusionRole::TopSolidInfill, 0.};
+    offset.zero_filament_command = true;
+    // A path with a zero-filament command must not lower the shared autospeed
+    // target at low flow or slow itself down at high flow.
+    ExtrusionSpec low_flow = offset;
+    low_flow.mm3_per_mm = 0.01;
+    ExtrusionSpec high_flow = offset;
+    high_flow.mm3_per_mm = 1.;
     prepare_ordered_plan(prepared, config, {{
         {ExtrusionRole::Perimeter, 0.2},
         {ExtrusionRole::Perimeter, 0.4},
         {ExtrusionRole::SupportMaterial, 0.01},
         {ExtrusionRole::WipeTower, 0.01},
-        forced
+        forced, offset, low_flow, high_flow
     }});
 
     run_default_editors(prepared);
     const std::vector<ObservedLeaf> leaves = observed_plan_leaves(prepared.print);
-    REQUIRE(leaves.size() == 5);
+    REQUIRE(leaves.size() == 8);
     std::vector<float> editable_speeds;
     size_t excluded_count = 0;
     for (const ObservedLeaf &leaf : leaves) {
+        if (leaf.role == ExtrusionRole::TopSolidInfill)
+            CHECK(leaf.speed == 100.f);
         if (leaf.speed > 0.f)
             editable_speeds.push_back(leaf.speed);
         else
             ++excluded_count;
     }
     std::sort(editable_speeds.begin(), editable_speeds.end());
-    REQUIRE(editable_speeds.size() == 4);
+    REQUIRE(editable_speeds.size() == 7);
     CHECK(editable_speeds[0] == 35.f);
     CHECK(editable_speeds[1] == 50.f);
     CHECK(editable_speeds[2] == 100.f);
     CHECK(editable_speeds[3] == 100.f);
+    CHECK(editable_speeds[4] == 100.f);
+    CHECK(editable_speeds[5] == 100.f);
+    CHECK(editable_speeds[6] == 100.f);
     CHECK(excluded_count == 1);
 }
 
@@ -4212,9 +4232,13 @@ TEST_CASE("First-layer flow scales deposited paths of the first layer only",
     });
     ExtrusionSpec force_e{ExtrusionRole::Perimeter, 0.05};
     force_e.force_e_per_mm = true;
+    ExtrusionSpec offset{ExtrusionRole::TopSolidInfill, 0.};
+    offset.zero_filament_command = true;
+    ExtrusionSpec explicit_move{ExtrusionRole::InternalInfill, 0.15};
+    explicit_move.zero_filament_command = true;
     prepare_ordered_plan(prepared, config, {
         { ExtrusionSpec{ExtrusionRole::Perimeter, 0.2}, ExtrusionSpec{ExtrusionRole::Skirt, 0.2},
-          ExtrusionSpec{ExtrusionRole::SolidInfill, 0.1}, force_e },
+          ExtrusionSpec{ExtrusionRole::SolidInfill, 0.1}, force_e, offset, explicit_move },
         { ExtrusionSpec{ExtrusionRole::Perimeter, 0.2} }
     });
 
@@ -4231,12 +4255,16 @@ TEST_CASE("First-layer flow scales deposited paths of the first layer only",
         ++first_layer_leaves;
         if (leaf.role == ExtrusionRole::SolidInfill)
             CHECK(leaf.mm3_per_mm == Approx(0.1 * 1.25 * 1.2));
+        else if (leaf.role == ExtrusionRole::TopSolidInfill)
+            CHECK(leaf.mm3_per_mm == 0.);
+        else if (leaf.role == ExtrusionRole::InternalInfill)
+            CHECK(leaf.mm3_per_mm == Approx(0.15));
         else if (leaf.mm3_per_mm < 0.1)
             CHECK(leaf.mm3_per_mm == Approx(0.05)); // already E per mm: untouched
         else
             CHECK(leaf.mm3_per_mm == Approx(0.2 * 1.25 * 1.2));
     }
-    CHECK(first_layer_leaves == 4);
+    CHECK(first_layer_leaves == 6);
     CHECK(upper_layer_leaves == 1);
 }
 
