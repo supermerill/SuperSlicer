@@ -2879,17 +2879,25 @@ void DynamicPrintConfig::normalize_fdm()
             else
                 this->opt<ConfigOptionEnumGeneric>("perimeter_generator", true)->value = (int)PerimeterGeneratorType::Classic;
             this->opt<ConfigOptionBool>("support_material", true)->value = false;
-            this->opt<ConfigOptionInt>("solid_over_perimeters")->value = 0;
-            this->opt<ConfigOptionInt>("support_material_enforce_layers")->value = 0;
+            this->opt<ConfigOptionInt>("solid_over_perimeters", true)->value = 0;
+            this->opt<ConfigOptionInt>("support_material_enforce_layers", true)->value = 0;
             // this->opt<ConfigOptionBool>("exact_last_layer_height", true)->value = false;
             this->opt<ConfigOptionBool>("infill_dense", true)->value = false;
             this->opt<ConfigOptionBool>("extra_perimeters", true)->value = false;
-            this->opt<ConfigOptionFloatOrPercent>("extra_perimeters_below_area")->value = 0;
-            this->opt<ConfigOptionInt>("extra_perimeters_count")->value = 0;
-            this->opt<ConfigOptionBool>("extra_perimeters_odd_layers", true)->value = false;
-            this->opt<ConfigOptionBool>("extra_perimeters_on_overhangs", true)->value = false;
-            this->opt<ConfigOptionBool>("overhangs_reverse", true)->value = false; 
-            this->opt<ConfigOptionBool>("perimeter_reverse", true)->value = false; 
+            this->opt<ConfigOptionBool>("overhangs_reverse", true)->value = false;
+
+            // Perimeter plugins define these options only when they are active at startup.
+            // If a definition is missing, opt() returns null and the option is skipped.
+            if (ConfigOptionFloatOrPercent *opt = this->opt<ConfigOptionFloatOrPercent>("extra_perimeters_below_area", true))
+                opt->value = 0;
+            if (ConfigOptionInt *opt = this->opt<ConfigOptionInt>("extra_perimeters_count", true))
+                opt->value = 0;
+            if (ConfigOptionBool *opt = this->opt<ConfigOptionBool>("extra_perimeters_odd_layers", true))
+                opt->value = false;
+            if (ConfigOptionBool *opt = this->opt<ConfigOptionBool>("extra_perimeters_on_overhangs", true))
+                opt->value = false;
+            if (ConfigOptionBool *opt = this->opt<ConfigOptionBool>("perimeter_reverse", true))
+                opt->value = false;
         }
     }
 
