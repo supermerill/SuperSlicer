@@ -23,8 +23,8 @@ Builds plate-wide island stacks for the By object builder from borrowed layers.
 A unit contains either one printable island or every selected island of a physical
 instance at one Z, including the plate as a single instance. Members retain their
 source selection and island for filtered emission.
-All units and Z levels are collected before lower-island links are resolved
-within each instance.
+Each unit stores its layer's print Z. All units and Z levels are collected
+before lower-island links are resolved within each instance.
 Temporary translated polygons belong to this call; returned selections borrow
 their source layers and islands and retain the catalog ID. Rank prefers the plate
 to copies in otherwise equally ready stacks, after tool continuation.
@@ -36,13 +36,13 @@ Levels are visited in increasing Z. Lower links extend stacks while their units
 still have unprocessed children. Exhausted stacks remain visible for clearance.
 An extension that would exceed the height lead over a later stack starts at the
 end instead; its old stack stops accepting children but stays visible for proximity.
-Clearance compares each lower layer of a later stack with higher layers of the
-earlier stack at the actual height difference. Equal-Z geometry is not a height
-obstacle. New units use the bounded Z-level index; merges recheck their histories
-in that window. A collision can also bring in a higher, earlier history if it
-has a pair of footprints closer than the largest radius at a lead above
+Grouping searches each eligible stack's history, ordered by Z, for units within
+max_height. It looks below the current unit in later stacks and, during a merge,
+above it in earlier stacks. Equal-Z geometry is not a height obstacle.
+A collision can also bring in a higher, earlier history if it has a pair of
+footprints closer than the largest radius at a lead above
 max_height. The height and distance must both qualify for the same pair.
-This scan checks for cancellation and does not query the clearance graphs.
+The extended history scan checks for cancellation and does not query the clearance graphs.
 At emission the height limit applies even when the footprints are far apart.
 Tool ordering is applied only after grouping. Once one ready stack is found,
 only a stack that continues the current tool can take its place.
@@ -58,11 +58,13 @@ across all stacks. This breaks history and parent-order deadlocks without adding
     separate_islands() -> collect units, group each Z and emit ready stacks
         adhesion_clearance() -> union a slice with the width of its emitted paths once
             append_deposit_width() -> inherit flow and expand each linearized path
-        too_close() -> test clearance during grouping and before emitting a stack
+        compare_window() -> find collisions in the bounded Z range of each eligible stack
+            too_close() -> test clearance at the actual height difference
         within_radius() -> compare filled footprints for leads above the graph window
             rings_within_distance() -> compare edges, including edges of holes
                 point_within_radius() -> compare squared distances without rounding contact
                     filtered_point_distance() -> decide clear cases with bounded double error
+        too_close() -> test clearance before emitting a stack
         fn_add_group_into() -> retain source islands and instance placements
 */
 namespace slic3r_api { namespace Ordering { namespace IslandStacks {
@@ -81,7 +83,7 @@ struct Member
 struct Unit
 {
     std::vector<Member> members;
-    Layer layer;
+    coord_t print_z = 0;
     uint32_t instance_id = 0; // Catalog ID of the plate or a placed copy.
     uint32_t copy_rank = 0; // Rank of that source in the caller's order; lower is preferred.
     c_bounding_box bb;
@@ -190,7 +192,7 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                     continue;
                 Unit unit;
                 unit.members.push_back(Member{source, island});
-                unit.layer = layer;
+                unit.print_z = layer.print_z();
                 unit.instance_id = selection.instance_id;
                 unit.copy_rank = selection.copy_rank;
                 if (layer_is_brim(layer) || layer_has_adhesion_kind(layer, RAW_LAYER_ADHESION_KIND_SKIRT)) {
@@ -224,7 +226,7 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                         throw std::invalid_argument("LayerRegionIsland contains an invalid negative extruder ID");
                     unit.extruders.insert(tool);
                 }
-                const auto key = std::make_pair(unit.instance_id, layer.print_z());
+                const auto key = std::make_pair(unit.instance_id, unit.print_z);
                 const auto existing = unit_by_level.find(key);
                 if (!complete_islands && existing != unit_by_level.end()) {
                     Unit &target = units[existing->second];
@@ -234,7 +236,7 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                         std::make_move_iterator(unit.slices.end()));
                     target.extruders.insert(unit.extruders.begin(), unit.extruders.end());
                 } else {
-                    levels[layer.print_z()].push_back(units.size());
+                    levels[unit.print_z].push_back(units.size());
                     if (complete_islands)
                         unit_by_island.emplace(std::make_pair(unit.instance_id, island.handle()), units.size());
                     unit_by_level.emplace(key, units.size());
@@ -292,7 +294,7 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                 destination = *parents.rbegin();
                 bool sibling = false;
                 for (size_t previous : ordered_layers_islands_to_print[destination])
-                    if (units[previous].layer.print_z() == print_z)
+                    if (units[previous].print_z == print_z)
                         for (size_t parent : units[island].parents)
                             sibling |= std::find(units[previous].parents.begin(), units[previous].parents.end(), parent) != units[previous].parents.end();
                 if (sibling) {
@@ -307,7 +309,7 @@ std::vector<ObjectsLayerToPrint> separate_islands(
             const auto admission_fits = [&](size_t position, coord_t new_top, bool insert) {
                 for (size_t later = position + (insert ? 0 : 1); later < ordered_layers_islands_to_print.size(); ++later)
                     if (!candidate_stacks.count(later) && !ordered_layers_islands_to_print[later].empty() &&
-                        new_top - units[ordered_layers_islands_to_print[later].front()].layer.print_z() > max_height)
+                        new_top - units[ordered_layers_islands_to_print[later].front()].print_z > max_height)
                         return false;
                 return true;
             };
@@ -318,36 +320,40 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                 destination = ordered_layers_islands_to_print.size();
                 inserting = false;
             }
-            // New work only adds pairs with earlier Z in the bounded levels index.
-            // After a merge, ordering changes may also expose the opposite direction.
-            // A negative window result remains valid for this unit and stack until
-            // their relative provisional order changes; new merged units still run.
+            // Histories stay fixed during these scans and change only afterward.
+            // Reuse a clear scan only for the same unit, stack and side of the destination.
             std::set<std::tuple<size_t, size_t, bool>> compared_windows;
             const auto compare_window = [&](size_t current, bool merged) {
-                const coord_t z = units[current].layer.print_z();
-                std::set<size_t> tested_stacks;
-                for (auto at = levels.lower_bound(z - max_height); at != levels.end() && at->first <= z + (merged ? max_height : 0); ++at) {
-                    if (at->first == z)
+                const coord_t z = units[current].print_z;
+                for (size_t stack = merged ? 0 : destination; stack < ordered_layers_islands_to_print.size(); ++stack) {
+                    const std::vector<size_t> &history = ordered_layers_islands_to_print[stack];
+                    const bool other_later = stack >= destination;
+                    if (history.empty() || candidate_stacks.count(stack) || collisions.count(stack))
                         continue;
-                    for (size_t other : at->second) {
-                        const size_t stack = stack_by_unit[other];
-                        if (stack == size_t(-1) || candidate_stacks.count(stack) || collisions.count(stack))
-                            continue;
-                        const bool other_later = stack >= destination;
-                        if (compared_windows.count({current, stack, other_later}))
-                            continue;
-                        const coord_t dz = other_later ? z - at->first : at->first - z;
-                        if (dz > 0) {
-                            tested_stacks.insert(stack);
-                            if (too_close(units[current], units[other], dz,
-                                    extruder_min_dist, graph_radius, graph_height, clearance_tool, distance_cache, storage))
-                                collisions.insert(stack);
+                    const auto key = std::make_tuple(current, stack, other_later);
+                    if (compared_windows.count(key))
+                        continue;
+                    // Skip units outside the height window, including equal-Z pairs.
+                    const auto first = other_later
+                        ? std::lower_bound(history.begin(), history.end(), z - max_height,
+                              [&](size_t unit, coord_t height) { return units[unit].print_z < height; })
+                        : std::upper_bound(history.begin(), history.end(), z,
+                              [&](coord_t height, size_t unit) { return height < units[unit].print_z; });
+                    auto at = first;
+                    for (; at != history.end(); ++at) {
+                        const coord_t other_z = units[*at].print_z;
+                        if (other_later ? other_z >= z : other_z > z + max_height)
+                            break;
+                        const coord_t dz = other_later ? z - other_z : other_z - z;
+                        if (too_close(units[current], units[*at], dz,
+                                extruder_min_dist, graph_radius, graph_height, clearance_tool, distance_cache, storage)) {
+                            collisions.insert(stack);
+                            break;
                         }
                     }
+                    if (at != first && !collisions.count(stack))
+                        compared_windows.insert(key);
                 }
-                for (size_t stack : tested_stacks)
-                    if (!collisions.count(stack))
-                        compared_windows.emplace(current, stack, stack >= destination);
             };
             compare_window(island, false);
             bool merging = !collisions.empty();
@@ -362,8 +368,8 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                 c_bounding_box merged_box = units[island].bb;
                 for (size_t stack : candidate_stacks) {
                     const std::vector<size_t> &history = ordered_layers_islands_to_print[stack];
-                    top = std::max(top, units[history.back()].layer.print_z());
-                    first_z = std::min(first_z, units[history.front()].layer.print_z());
+                    top = std::max(top, units[history.back()].print_z);
+                    first_z = std::min(first_z, units[history.front()].print_z);
                     for (size_t current : history)
                         bounding_box_merge(merged_box, units[current].bb);
                 }
@@ -382,7 +388,7 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                     const std::vector<size_t> &history = ordered_layers_islands_to_print[stack];
                     if (candidate_stacks.count(stack) || history.empty() || stack >= destination)
                         continue;
-                    const coord_t earlier_top = units[history.back()].layer.print_z();
+                    const coord_t earlier_top = units[history.back()].print_z;
                     if (earlier_top - first_z <= max_height)
                         continue;
                     c_bounding_box other_box = units[history.front()].bb;
@@ -392,11 +398,11 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                         continue;
                     for (size_t merged : candidate_stacks) {
                         for (size_t low : ordered_layers_islands_to_print[merged]) {
-                            const coord_t low_z = units[low].layer.print_z();
+                            const coord_t low_z = units[low].print_z;
                             if (earlier_top - low_z <= max_height)
                                 break;
                             for (auto high = history.rbegin(); high != history.rend(); ++high) {
-                                if (units[*high].layer.print_z() - low_z <= max_height)
+                                if (units[*high].print_z - low_z <= max_height)
                                     break;
                                 cancel.throw_if_cancelled();
                                 if (within_radius(units[*high], units[low], graph_radius)) {
@@ -442,9 +448,10 @@ std::vector<ObjectsLayerToPrint> separate_islands(
             std::vector<size_t> &target = ordered_layers_islands_to_print[destination];
             target.push_back(island);
             stack_by_unit[island] = destination;
+            // A merge must restore Z order because its source histories can interleave.
             if (merging)
                 std::stable_sort(target.begin(), target.end(), [&](size_t a, size_t b) {
-                    return units[a].layer.print_z() < units[b].layer.print_z();
+                    return units[a].print_z < units[b].print_z;
                 });
         }
     }
@@ -474,7 +481,7 @@ std::vector<ObjectsLayerToPrint> separate_islands(
         for (size_t stack : stack_order) {
             if (ordered_layers_islands_to_print[stack].empty())
                 continue;
-            const coord_t z = units[ordered_layers_islands_to_print[stack].front()].layer.print_z();
+            const coord_t z = units[ordered_layers_islands_to_print[stack].front()].print_z;
             if (z < lowest_front_z) {
                 second_front_z = lowest_front_z;
                 lowest_front_z = z;
@@ -488,9 +495,9 @@ std::vector<ObjectsLayerToPrint> separate_islands(
             if (ordered_layers_islands_to_print[stack].empty())
                 continue;
             bool continues_tool = false;
-            const coord_t first_z = units[ordered_layers_islands_to_print[stack].front()].layer.print_z();
+            const coord_t first_z = units[ordered_layers_islands_to_print[stack].front()].print_z;
             for (size_t island : ordered_layers_islands_to_print[stack]) {
-                if (units[island].layer.print_z() != first_z)
+                if (units[island].print_z != first_z)
                     break;
                 continues_tool |= units[island].extruders.count(previous_extruder_id) != 0;
             }
@@ -507,12 +514,12 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                 continue;
             const coord_t lowest_other_z = stack == lowest_front_stack ? second_front_z : lowest_front_z;
             if (lowest_other_z != std::numeric_limits<coord_t>::max() &&
-                units[ordered_layers_islands_to_print[stack].back()].layer.print_z() - lowest_other_z > max_height)
+                units[ordered_layers_islands_to_print[stack].back()].print_z - lowest_other_z > max_height)
                 ready = false;
             for (size_t island : ordered_layers_islands_to_print[stack]) {
                 if (!ready)
                     break;
-                const coord_t z = units[island].layer.print_z();
+                const coord_t z = units[island].print_z;
                 const auto end = levels.lower_bound(z);
                 for (auto level = levels.lower_bound(z - max_height); ready && level != end; ++level)
                     for (size_t other : level->second) {
