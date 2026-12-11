@@ -322,7 +322,6 @@ void collect_loop_entry_points(
         different split behavior, so the duplicate last point is skipped.
         */
         for (uint32_t point_idx = 0; point_idx < point_count; ++point_idx) {
-            call.throw_if_cancelled();
             points.push_back(entity.point(point_idx));
         }
         return;

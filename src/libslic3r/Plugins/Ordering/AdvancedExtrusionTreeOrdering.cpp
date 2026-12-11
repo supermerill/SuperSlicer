@@ -653,7 +653,6 @@ void estimate_entity_entry_exit(
     */
     ExtremePoints entity_extremes;
     for (uint32_t point_idx = 0; point_idx < entity.point_count(); ++point_idx) {
-        call.throw_if_cancelled();
         include_extreme_point(entity.point(point_idx), entity_extremes);
     }
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
@@ -854,7 +853,6 @@ void collect_extreme_points(
 {
     call.throw_if_cancelled();
     for (uint32_t point_idx = 0; point_idx < entity.point_count(); ++point_idx) {
-        call.throw_if_cancelled();
         include_extreme_point(entity.point(point_idx), extremes);
     }
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {

@@ -105,7 +105,6 @@ void collect_extreme_points(
 {
     call.throw_if_cancelled();
     for (uint32_t point_idx = 0; point_idx < entity.point_count(); ++point_idx) {
-        call.throw_if_cancelled();
         include_extreme_point(entity.point(point_idx), extremes);
     }
 

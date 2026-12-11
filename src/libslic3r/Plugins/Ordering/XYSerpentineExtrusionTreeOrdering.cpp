@@ -221,7 +221,6 @@ EntityBounds collect_entity_bounds(const ExtrusionEntity &entity,
     call.throw_if_cancelled();
     EntityBounds bounds;
     for (uint32_t point_idx = 0; point_idx < entity.point_count(); ++point_idx) {
-        call.throw_if_cancelled();
         include_point(bounds, entity.point(point_idx));
     }
     for (uint32_t child_idx = 0; child_idx < entity.child_count(); ++child_idx) {
