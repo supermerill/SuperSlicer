@@ -45,7 +45,7 @@
    touching placements for the position search. Tests inspect those boundaries
    and resulting placements rather than using
    a second arrangement run as the expected result. Other cases cover bed types,
-   rotations and arrangement-item traits.
+   rotations, arrangement-item traits and convex decomposition.
 
    prusa_parts() and prusa_parts_ex() convert fixture contours to arrangement
    items. check_nfp() constructs geometry, checks candidate positions and may
@@ -571,6 +571,38 @@ TEMPLATE_TEST_CASE("NFP algorithm test", "[arrange2][Slow]",
 
         test_itempairs(testdata, bed, bedtypestr + "_prusacombos_ex_infl");
     }
+}
+
+// A narrow triangle in Spool-holder.stl can reverse orientation if its vertices
+// shift by a grid step. Check each piece before union_ex() merges their outlines.
+TEST_CASE("Spool-holder decomposition preserves orientation and coverage", "[arrange2]")
+{
+    using namespace Slic3r;
+
+    // Centre the uninflated outlines so triangulation sees the same coordinates as
+    // prusa_parts_ex() without inflation.
+    ExPolygons part = PRUSA_PART_POLYGONS_EX.at(1);
+    const Point center = get_extents(part).center();
+    for (ExPolygon &poly : part)
+        poly.translate(-center);
+
+    const Polygons pieces = convex_decomposition_tess(part);
+    for (const Polygon &piece : pieces) {
+        CAPTURE(piece.points);
+        CHECK(piece.area() > 0.);
+        CHECK(polygon_is_convex(piece));
+    }
+
+    // Allow 1e-8 of the input area for the total-area difference, uncovered part
+    // area, and excess union area. Sum piece areas before union_ex() and diff_ex(),
+    // which can drop narrow slivers.
+    const double part_area = area(part);
+    const double tolerance = part_area * 1e-8;
+    CHECK(std::abs(area(pieces) - part_area) <= tolerance);
+
+    const ExPolygons merged = union_ex(pieces);
+    CHECK(area(diff_ex(part, merged)) <= tolerance);
+    CHECK(area(diff_ex(merged, part)) <= tolerance);
 }
 
 TEST_CASE("EdgeCache tests", "[arrange2]") {
