@@ -11,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 
 #include <boost/multiprecision/integer.hpp>
 
@@ -45,9 +46,11 @@ This scan checks for cancellation and does not query the clearance graphs.
 At emission the height limit applies even when the footprints are far apart.
 Tool ordering is applied only after grouping.
 For leads up to max_height, an optional selected tool adds its clearance
-profile to those of the source tools. Larger leads use the global maximum
-radius, independent of the selected tool. Neither check changes tool ordering
-or source data.
+profile to those of the source tools. Within one call, grouping and emission
+cache each queried profile's distance at each exact Z difference in scaled
+integer coordinates to avoid repeated inverse interpolation. Larger leads use
+the global maximum radius, independent of the selected tool. Neither check
+changes tool ordering or source data.
 If no complete remaining stack is safe, one group prints the lowest remaining Z
 across all stacks. This breaks history and parent-order deadlocks without adding lead.
 
@@ -66,6 +69,7 @@ namespace slic3r_api { namespace Ordering { namespace IslandStacks {
 namespace {
 using PluginCommon::polygon_work::ExPolygons;
 using boost::multiprecision::int256_t;
+using ClearanceDistances = std::unordered_map<coord_t, std::vector<std::optional<coord_t>>>;
 
 struct Member
 {
@@ -104,11 +108,13 @@ void append_deposit_width(storage_handle *storage, const ExtrusionEntity &entity
 // unit's tools and the optional clearance_tool. Unknown source tools use every profile.
 // A specified clearance_tool indexes extruder_min_dist. The positive requested height
 // does not exceed max_height or the cached final graph height. The cached maximum radius lets bounding boxes
-// reject distances beyond every profile before inverse queries. Geometry allocation
-// and API failures propagate without changing source layers.
+// reject distances beyond every profile before querying or reusing cached distances.
+// distance_cache stores scaled distances per exact height and profile index on first
+// request and must be shared only with the same fixed extruder_min_dist vector.
+// Allocation and API failures propagate without changing source layers.
 bool too_close(const Unit &island, const Unit &other, coord_t height,
      const std::vector<GraphData> &extruder_min_dist, coord_t radius, double graph_height,
-     extruder_index_t clearance_tool, storage_handle *storage);
+     extruder_index_t clearance_tool, ClearanceDistances &distance_cache, storage_handle *storage);
 
 // Reject by unit bounds, then compare filled footprints, including containment
 // and hole boundaries. Only distances strictly below the scaled radius qualify.
@@ -255,6 +261,7 @@ std::vector<ObjectsLayerToPrint> separate_islands(
     std::vector<std::vector<size_t>> ordered_layers_islands_to_print;
     std::vector<bool> closed_for_children;
     std::vector<size_t> stack_by_unit(units.size(), size_t(-1));
+    ClearanceDistances distance_cache;
 
     // Exhausted stacks have no more continuations but remain visible for proximity.
     // Refusing an admission closes only lower-link continuation, never visibility.
@@ -330,7 +337,7 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                         if (dz > 0) {
                             tested_stacks.insert(stack);
                             if (too_close(units[current], units[other], dz,
-                                    extruder_min_dist, graph_radius, graph_height, clearance_tool, storage))
+                                    extruder_min_dist, graph_radius, graph_height, clearance_tool, distance_cache, storage))
                                 collisions.insert(stack);
                         }
                     }
@@ -499,7 +506,8 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                     for (size_t other : level->second) {
                         if (emitted[other] || stack_by_unit[other] == stack)
                             continue;
-                        if (too_close(units[island], units[other], z - level->first, extruder_min_dist, graph_radius, graph_height, clearance_tool, storage)) {
+                        if (too_close(units[island], units[other], z - level->first,
+                                extruder_min_dist, graph_radius, graph_height, clearance_tool, distance_cache, storage)) {
                             ready = false;
                             break;
                         }
@@ -655,7 +663,7 @@ void append_deposit_width(storage_handle *storage, const ExtrusionEntity &entity
 
 bool too_close(const Unit &island, const Unit &other, coord_t height,
     const std::vector<GraphData> &extruder_min_dist, coord_t radius, double graph_height,
-    extruder_index_t clearance_tool, storage_handle *storage)
+    extruder_index_t clearance_tool, ClearanceDistances &distance_cache, storage_handle *storage)
 {
     assert(double(height) * SCALING_FACTOR <= graph_height);
     // LINEAR and SQUARE inverses stay within the last X; SPLINE overshoot is clamped to this bounding-box radius.
@@ -666,26 +674,28 @@ bool too_close(const Unit &island, const Unit &other, coord_t height,
     inflated.max.y += radius;
     if (!bounding_box_overlap(inflated, island.bb))
         return false;
+    std::vector<std::optional<coord_t>> &distances =
+        distance_cache.try_emplace(height, extruder_min_dist.size()).first->second;
+    const auto distance_for = [&](size_t index) {
+        std::optional<coord_t> &distance = distances.at(index);
+        if (!distance)
+            distance = scale_i(extruder_min_dist[index].inverse_interpolate(double(height) * SCALING_FACTOR));
+        return *distance;
+    };
     coord_t min_dist = 0;
     for (const Unit *unit : {&island, &other}) {
         for (extruder_index_t tool : unit->extruders) {
             if (tool == EXTRUDER_ID_UNKNOWN) {
-                for (const GraphData &graph : extruder_min_dist) {
-                    min_dist = std::max(min_dist, scale_i(graph.inverse_interpolate(
-                        double(height) * SCALING_FACTOR)));
-                }
+                for (size_t index = 0; index < extruder_min_dist.size(); ++index)
+                    min_dist = std::max(min_dist, distance_for(index));
             } else {
                 assert(size_t(tool) < extruder_min_dist.size());
-                const GraphData &graph = extruder_min_dist[tool];
-                min_dist = std::max(min_dist, scale_i(graph.inverse_interpolate(
-                    double(height) * SCALING_FACTOR)));
+                min_dist = std::max(min_dist, distance_for(size_t(tool)));
             }
         }
     }
-    if (clearance_tool != EXTRUDER_ID_UNKNOWN) {
-        const GraphData &graph = extruder_min_dist.at(size_t(clearance_tool));
-        min_dist = std::max(min_dist, scale_i(graph.inverse_interpolate(double(height) * SCALING_FACTOR)));
-    }
+    if (clearance_tool != EXTRUDER_ID_UNKNOWN)
+        min_dist = std::max(min_dist, distance_for(size_t(clearance_tool)));
     min_dist = std::min(min_dist, radius);
     inflated = other.bb;
     inflated.min.x -= min_dist;
