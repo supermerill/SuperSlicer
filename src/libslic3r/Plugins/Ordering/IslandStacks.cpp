@@ -44,7 +44,8 @@ has a pair of footprints closer than the largest radius at a lead above
 max_height. The height and distance must both qualify for the same pair.
 This scan checks for cancellation and does not query the clearance graphs.
 At emission the height limit applies even when the footprints are far apart.
-Tool ordering is applied only after grouping.
+Tool ordering is applied only after grouping. Once one ready stack is found,
+only a stack that continues the current tool can take its place.
 For leads up to max_height, an optional selected tool adds its clearance
 profile to those of the source tools. Within one call, grouping and emission
 cache each queried profile's distance at each exact Z difference in scaled
@@ -54,10 +55,10 @@ changes tool ordering or source data.
 If no complete remaining stack is safe, one group prints the lowest remaining Z
 across all stacks. This breaks history and parent-order deadlocks without adding lead.
 
-    separate_islands() -> collect units, group each Z and update open stacks
+    separate_islands() -> collect units, group each Z and emit ready stacks
         adhesion_clearance() -> union a slice with the width of its emitted paths once
             append_deposit_width() -> inherit flow and expand each linearized path
-        too_close() -> compare translated slices at the requested height lead
+        too_close() -> test clearance during grouping and before emitting a stack
         within_radius() -> compare filled footprints for leads above the graph window
             rings_within_distance() -> compare edges, including edges of holes
                 point_within_radius() -> compare squared distances without rounding contact
@@ -144,6 +145,8 @@ std::optional<bool> filtered_point_distance(const PluginCommon::polygon_work::Po
 // Collect plate units before following lower links in Z order.
 // Admit continuations by their actual top lead and merge obstructing histories
 // using real height differences. Exhausted stacks remain visible for proximity.
+// Emit the first ready stack whose islands at its first Z use the previous tool id,
+// unknown ids included, or else the first ready stack.
 // Input excludes work already emitted by the caller. Returned selections borrow
 // source views; clearance_tool adds a profile without changing their tool identities.
 // Cancellation during the extended history scan, allocation, invalid tool
@@ -484,6 +487,15 @@ std::vector<ObjectsLayerToPrint> separate_islands(
         for (size_t stack : stack_order) {
             if (ordered_layers_islands_to_print[stack].empty())
                 continue;
+            bool continues_tool = false;
+            const coord_t first_z = units[ordered_layers_islands_to_print[stack].front()].layer.print_z();
+            for (size_t island : ordered_layers_islands_to_print[stack]) {
+                if (units[island].layer.print_z() != first_z)
+                    break;
+                continues_tool |= units[island].extruders.count(previous_extruder_id) != 0;
+            }
+            if (selected != size_t(-1) && !continues_tool)
+                continue;
             bool ready = true;
             for (size_t island : ordered_layers_islands_to_print[stack])
                 for (size_t parent : units[island].parents)
@@ -517,15 +529,6 @@ std::vector<ObjectsLayerToPrint> separate_islands(
                 continue;
             if (selected == size_t(-1))
                 selected = stack;
-            bool continues_tool = false;
-            if (!ordered_layers_islands_to_print[stack].empty()) {
-                const coord_t first_z = units[ordered_layers_islands_to_print[stack].front()].layer.print_z();
-                for (size_t island : ordered_layers_islands_to_print[stack]) {
-                    if (units[island].layer.print_z() != first_z)
-                        break;
-                    continues_tool |= units[island].extruders.count(previous_extruder_id) != 0;
-                }
-            }
             if (continues_tool) {
                 selected = stack;
                 break;
