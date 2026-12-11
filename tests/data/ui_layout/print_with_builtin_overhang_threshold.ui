@@ -11,7 +11,6 @@ group:Vertical shells
 	setting:spiral_vase
 	recommended_thin_wall_thickness_description
 group:Horizontal shells
-	setting:step_layer_height_plugin
 	line:Solid layers
 		setting:top_solid_layers
 		setting:label$Bottom:bottom_solid_layers
@@ -64,6 +63,8 @@ group:Avoid crossing perimeters
 	line:Activate
 		setting:label$_:avoid_crossing_perimeters
 		setting:sidetext_width$15:avoid_crossing_perimeters_max_detour
+		setting:sidetext_width$15:avoid_crossing_perimeters_inset
+		setting:avoid_crossing_layer_entry
 	end_line
 	line:Modifiers
 		setting:label_width$12:label$Not on first layer:avoid_crossing_not_first_layer
@@ -76,7 +77,7 @@ group:Avoid crossing perimeters
 	setting:avoid_crossing_curled_overhangs
 group:sidetext_width$5:Seam
 	line:Algorithm
-		setting:tags$Simple$Advanced$Expert$Prusa$SuSi:script:enum$corners$Corners$nearest$Nearest$random$Scattered$allrandom$Random$aligned$Aligned$contiguous$Contiguous$rear$Rear$custom$Custom:depends$seam_position$seam_angle_cost$seam_travel_cost:label$Seam position:label_width$12:sidetext_width$0:tooltip$Position of perimeters' starting points. May use the angle & travel cost (with the fixed visilibity & ovehangs cost) to find the best place.\nCorners\. at least 100% angle cost and no more than 80% travel cost (default to 120-40).\nNearest\. no more than 100% angle cost and at least 100% travel cost (default to 80-100).\nScattered\. seam is placed at a random position on external perimeters.\nRandom\. seam is placed at a random position for all perimeters.\nAligned\. seams are grouped in the best place possible (minimum 6 layers per group).\nContiguous\. seam is placed over a seam from the previous layer (useful with enforcers as seeds).\nRear\. seam is placed at the far side (highest Y coordinates).\nCustom\. Other conbination of angle & travel cost than 'Corners' and 'Nearest', (default to 60-100).\nCustom & weight can be defined in Advanced or Expert mode.:s_seam_position:s_seam_position
+		setting:tags$Simple$Advanced$Expert$Prusa$SuSi:script:enum$corners$Corners$nearest$Nearest$random$Scattered$allrandom$Random$aligned$Aligned$contiguous$Contiguous$custom$Custom:depends$seam_position$seam_angle_cost$seam_travel_cost:label$Seam position:label_width$12:sidetext_width$0:tooltip$Position of perimeters' starting points. May use the angle & travel cost (with the fixed visilibity & ovehangs cost) to find the best place.\nCorners\. at least 100% angle cost and no more than 80% travel cost (default to 120-40).\nNearest\. no more than 100% angle cost and at least 100% travel cost (default to 80-100).\nScattered\. seam is placed at a random position on external perimeters.\nRandom\. seam is placed at a random position for all perimeters.\nAligned\. seams are grouped in the best place possible (minimum 6 layers per group).\nContiguous\. seam is placed over a seam from the previous layer (useful with enforcers as seeds).\nCustom\. Other conbination of angle & travel cost than 'Corners' and 'Nearest', (default to 60-100).\nCustom & weight can be defined in Advanced or Expert mode.:s_seam_position:s_seam_position
 #		setting:tags$Expert:label_width$12:sidetext_width$0:seam_position
 		setting:tags$Advanced$Expert$SuSi:width$3:sidetext_width$0:seam_angle_cost
 		setting:tags$Advanced$Expert$SuSi:width$3:sidetext_width$0:seam_travel_cost
@@ -144,6 +145,7 @@ group:Arachne perimeter generator (variable width)
 
 page:Slicing:layers
 group:Layer height
+	setting:step_layer_height_plugin
 	setting:layer_height
 	setting:first_layer_height
 group:Filtering
@@ -369,6 +371,10 @@ group:Options for support material and raft
 	setting:support_material_closing_radius
 	setting:tags$Advanced$Expert$Prusa:support_material_buildplate_only
 	setting:sidetext_width$7:support_material_xy_spacing
+	line:Contact XY separation
+		setting:label$_:sidetext_width$7:support_material_contact_xy_spacing
+		setting:sidetext_width$7:support_material_contact_cone_growth
+	end_line
 	setting:dont_support_bridges
 	setting:support_material_synchronize_layers
 group:Options for support material interface
@@ -590,11 +596,17 @@ group:Extruders
 	setting:support_material_extruder
 	setting:support_material_interface_extruder
 	setting:wipe_tower_extruder
+	setting:wipe_tower_extruder_toolchange
 group:Ooze prevention
 	setting:ooze_prevention
 	setting:standby_temperature_delta
 group:Wipe tower
 	setting:wipe_tower
+	setting:wipe_tower_per_object
+	line:Instance tower offset
+		setting:wipe_tower_object_x
+		setting:wipe_tower_object_y
+	end_line
 	line:Wipe tower position
 		setting:label_width$3:width$5:sidetext$mm:wipe_tower_x
 		setting:label_width$3:width$5:sidetext$mm:wipe_tower_y
@@ -633,6 +645,7 @@ group:Sequential printing
 	setting:complete_objects_step
 	setting:complete_objects_step_max_z
 	setting:complete_islands
+	setting:complete_objects_one_first_layer
 	setting:complete_objects_one_skirt
 	setting:complete_objects_sort
 	line:Extruder clearance (mm)
@@ -660,6 +673,10 @@ group:no_title:Notes
 group:no_title:Custom variables
 	setting:full_width:height$15:print_custom_variables
 
+group:Exclusive step plugins
+	line:gcode.printing_plan_file_writer
+		setting:exclusive_group_2000_gcode_printing_plan_file_writer_plugin
+	end_line
 page:Dependencies:wrench
 group:Profile dependencies
 	setting:compatible_printers
