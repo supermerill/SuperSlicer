@@ -349,35 +349,6 @@ foreach(_variant IN ITEMS abi3 abi42 legacy_abi unknown_api zero_api_table missi
         SLIC3R_TEST_PLUGIN_${_variant_upper}_DLL=R"\($<TARGET_FILE:plugin_loader_${_variant}_fixture>\)")
 endforeach()
 
-add_library(plugin_loader_metadata_fixture SHARED plugin_loader_fixture.cpp)
-target_compile_definitions(plugin_loader_metadata_fixture PRIVATE SLIC3R_PLUGIN_EXPORTS SLIC3R_TEST_PLUGIN_METADATA)
-target_include_directories(plugin_loader_metadata_fixture PRIVATE ../../src)
-if (WIN32)
-    target_link_libraries(plugin_loader_metadata_fixture PRIVATE Slic3r)
-    target_compile_definitions(${_TEST_NAME}_tests PRIVATE
-        SLIC3R_TEST_PLUGIN_METADATA_HOST_DLL=R"\($<TARGET_FILE:Slic3r>\)")
-else()
-    target_link_libraries(plugin_loader_metadata_fixture PRIVATE libslic3r)
-endif()
-set_target_properties(plugin_loader_metadata_fixture PROPERTIES FOLDER "tests/plugins")
-add_dependencies(${_TEST_NAME}_tests plugin_loader_metadata_fixture)
-target_compile_definitions(${_TEST_NAME}_tests PRIVATE
-    SLIC3R_TEST_PLUGIN_METADATA_DLL=R"\($<TARGET_FILE:plugin_loader_metadata_fixture>\)")
-
-if(MSVC)
-    # Link an independent SDK client to the production host, then check its PE import table.
-    add_library(gcode_facade_import_fixture SHARED gcode_facade_import_fixture.cpp)
-    target_compile_definitions(gcode_facade_import_fixture PRIVATE SLIC3R_PLUGIN_EXPORTS)
-    target_include_directories(gcode_facade_import_fixture PRIVATE ../../src)
-    target_link_libraries(gcode_facade_import_fixture PRIVATE Slic3r)
-    set_target_properties(gcode_facade_import_fixture PROPERTIES FOLDER "tests/plugins")
-    add_dependencies(${_TEST_NAME}_tests gcode_facade_import_fixture)
-    add_test(NAME plugins_gcode_facade_c_imports COMMAND "${CMAKE_COMMAND}"
-        "-DLINKER=${CMAKE_LINKER}" "-DHOST=$<TARGET_FILE_NAME:Slic3r>"
-        "-DPROBE=$<TARGET_FILE:gcode_facade_import_fixture>"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_gcode_facade_imports.cmake")
-endif()
-
 target_link_libraries(${_TEST_NAME}_tests test_common test_common_data libslic3r)
 set_source_files_properties(test_snapmaker.cpp PROPERTIES COMPILE_DEFINITIONS
     "SLIC3R_TEST_DEFAULT_ACTIVATED_INI=R\"(${CMAKE_BINARY_DIR}/src/generated-resources/plugins/default_activated.ini)\"")
@@ -407,13 +378,50 @@ set_target_properties(${_TEST_NAME}_tests PROPERTIES ENABLE_EXPORTS ON)
 target_compile_definitions(${_TEST_NAME}_tests PRIVATE
     SLIC3R_TEST_BUILD_SLICER_VERSION=R"\(${SLIC3R_VERSION_FULL}\)")
 
-add_executable(plugins_external_tests plugins_external_tests.cpp test_external_polyholes.cpp test_external_snapmaker.cpp)
+add_executable(plugins_external_tests plugins_external_tests.cpp
+    test_external_native_metadata.cpp test_external_polyholes.cpp test_external_snapmaker.cpp)
 target_link_libraries(plugins_external_tests test_common libslic3r)
 set_target_properties(plugins_external_tests PROPERTIES FOLDER "tests")
 target_compile_definitions(plugins_external_tests PRIVATE
     SLIC3R_TEST_EXTERNAL_WORK_DIRECTORY=R"\(${CMAKE_CURRENT_BINARY_DIR}\)")
 if (WIN32)
     prusaslicer_copy_dlls(plugins_external_tests)
+endif()
+
+# The C++ metadata probe calls the host ABI through PluginBase and PluginPipeline.
+add_library(plugin_loader_metadata_fixture SHARED plugin_loader_fixture.cpp)
+target_compile_definitions(plugin_loader_metadata_fixture PRIVATE SLIC3R_PLUGIN_EXPORTS SLIC3R_TEST_PLUGIN_METADATA)
+target_include_directories(plugin_loader_metadata_fixture PRIVATE ../../src)
+if (WIN32)
+    target_link_libraries(plugin_loader_metadata_fixture PRIVATE Slic3r)
+    target_compile_definitions(plugins_external_tests PRIVATE
+        SLIC3R_TEST_PLUGIN_METADATA_HOST_DLL=R"\($<TARGET_FILE:Slic3r>\)")
+else()
+    target_link_libraries(plugin_loader_metadata_fixture PRIVATE libslic3r)
+endif()
+set_target_properties(plugin_loader_metadata_fixture PROPERTIES FOLDER "tests/plugins")
+add_dependencies(plugins_external_tests plugin_loader_metadata_fixture)
+target_compile_definitions(plugins_external_tests PRIVATE
+    SLIC3R_TEST_PLUGIN_METADATA_DLL=R"\($<TARGET_FILE:plugin_loader_metadata_fixture>\)")
+add_test(NAME plugins_external_native_metadata
+    COMMAND plugins_external_tests "[plugins][external][native-metadata]" ${CATCH_EXTRA_ARGS})
+set_tests_properties(plugins_external_native_metadata PROPERTIES
+    LABELS "plugins;plugins-external"
+    TIMEOUT 330
+    FAIL_REGULAR_EXPRESSION "No tests ran")
+
+if(MSVC)
+    # Link an independent SDK client to the production host, then check its PE import table.
+    add_library(gcode_facade_import_fixture SHARED gcode_facade_import_fixture.cpp)
+    target_compile_definitions(gcode_facade_import_fixture PRIVATE SLIC3R_PLUGIN_EXPORTS)
+    target_include_directories(gcode_facade_import_fixture PRIVATE ../../src)
+    target_link_libraries(gcode_facade_import_fixture PRIVATE Slic3r)
+    set_target_properties(gcode_facade_import_fixture PROPERTIES FOLDER "tests/plugins")
+    add_dependencies(plugins_external_tests gcode_facade_import_fixture)
+    add_test(NAME plugins_gcode_facade_c_imports COMMAND "${CMAKE_COMMAND}"
+        "-DLINKER=${CMAKE_LINKER}" "-DHOST=$<TARGET_FILE_NAME:Slic3r>"
+        "-DPROBE=$<TARGET_FILE:gcode_facade_import_fixture>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check_gcode_facade_imports.cmake")
 endif()
 
 # Only this test target needs the real package and application.

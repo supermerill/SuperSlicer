@@ -181,6 +181,9 @@ bytes during the result callback. Do not retain the callback's pointers.
 On MSVC, `plugins_gcode_facade_c_imports` checks a module built from public SDK
 headers against the production host. It requires the three C imports and
 rejects decorated C++ imports from that host.
+Before running `ctest -C Debug -R plugins_gcode_facade_c_imports` in `build/`,
+build `plugins_external_tests` or `gcode_facade_import_fixture`. Building
+`plugins_tests` alone does not build the module that the check inspects.
 
 `tests/plugins/gcode_sdk_only` is an independent CMake project. It copies only
 the public SDK and bundled fast_float into a sandbox, builds the SDK without

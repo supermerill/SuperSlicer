@@ -8,6 +8,9 @@
    library and looks up exported functions, functions available by name outside
    the library. Build definitions select which test library this
    source represents; it is not a plugin used for normal slicing.
+   The metadata variant uses the C++ helpers in PluginPipeline.hpp to register
+   one invalid provider followed by a valid one. On Windows this variant
+   imports host functions from Slic3r.dll and is loaded by plugins_external_tests.
 
    The loader queries slic3r_plugin_abi_version() before register_plugin().
    slic3r_plugin_abi_version() describes required versions of the C ABI, the binary calling interface
@@ -34,6 +37,8 @@
        For SLIC3R_TEST_CONTRACT_VERSION variants only:
          Look up orchestrator_register_plugin, or throw if it is unavailable.
          Pass the callback table to that function.
+       For SLIC3R_TEST_PLUGIN_METADATA:
+         Call orchestrator_register_plugin for both static probe instances.
      register_deferred_infill_fixture, when requested by a contract test:
          Look up orchestrator_register_plugin_from_package, or throw if unavailable.
          Register the typed infill provider with its package root. */
