@@ -787,6 +787,12 @@ TEST_CASE("Convex IFP and bed types", "[arrange2][nfp-ifp]")
         CHECK_FALSE(measure_nfp_overlap(ClipperLib::ctXor, {ExPolygon{region}}, {ExPolygon{expected}}));
         // XOR does not check the positive signed area required for a counterclockwise outer contour.
         CHECK(region.area() > 0.);
+
+        // The same triangle as an IrregularBed without holes must give the same region.
+        const ExPolygons irregular = ifp_convex(arr2::IrregularBed{{ExPolygon{bed}}}, triangle);
+        CHECK_FALSE(measure_nfp_overlap(ClipperLib::ctXor, irregular, {ExPolygon{expected}}));
+        for (const ExPolygon &component : irregular)
+            CHECK(component.contour.area() > 0.);
     }
     SECTION("CircleBed") {
         const Point center = Point::new_scale(20, 30);
