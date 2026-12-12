@@ -95,12 +95,12 @@ void ApiInternal::LayerAccess::init_regions_from_object(Layer &layer)
     layer.m_regions.clear();
     layer.m_regions.reserve(object->shared_regions()->all_regions.size());
     for (const PrintRegion *pr : object->shared_regions()->all_regions)
-        layer.m_regions.emplace_back(new LayerRegion(&layer, pr));
+        layer.m_regions.emplace_back(new LayerRegion(&layer, pr, layer.m_regions.size()));
 }
 
 void ApiInternal::LayerAccess::add_region(Layer &layer, const PrintRegion &region)
 {
-    layer.m_regions.emplace_back(new LayerRegion(&layer, &region));
+    layer.m_regions.emplace_back(new LayerRegion(&layer, &region, layer.m_regions.size()));
 }
 
 // Sets m_print_z and m_height (scaled layer units) and slice_z (mm, unscaled) to the middle of the layer, under the constraints of the constructor,

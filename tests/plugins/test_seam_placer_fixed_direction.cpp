@@ -52,6 +52,9 @@ than reaching into its implementation. Real LayerRegion objects provide the
 regional setting and real source islands exercise the ordering provider's
 region lookup. The loops remain small so every projection and tie-break is
 visible in the expected point.
+
+The file also verifies that native region sets and island views list regions by
+index, and that regions with the same index on different layers stay distinct.
 */
 
 namespace Slic3r::Test::Plugins {
@@ -385,14 +388,6 @@ struct RegionalRouterFixture
             candidates.insert(fixed_region);
         candidates.insert(routed_region);
 
-        if (include_fixed_candidate && *candidates.begin() == routed_region) {
-            // LayerRegionSetCPtrs defines encounter order. Assign Fixed to its
-            // actual first element so the fixture does not depend on addresses.
-            ApiInternal::LayerRegionAccess::set_print_region(*routed_region, *fixed_print_region);
-
-            ApiInternal::LayerRegionAccess::set_print_region(*fixed_region, *routed_print_region);
-            std::swap(shared_regions->all_regions.front(), shared_regions->all_regions.back());
-        }
         source.reset(new LayerRegionIsland(candidates, 0));
 
         const Point shift = object.instances().front().shift;
@@ -597,6 +592,29 @@ TEST_CASE("Fixed-direction seam placer registers its regional contract",
         }));
 }
 
+// Place region zero's copy second in the array (higher address) so pointer
+// order cannot make it first in the region set or in the island view's region(0).
+TEST_CASE("Layer region sets and island views follow region indices",
+          "[plugins][seam-placer][region-selection]")
+{
+    ensure_routing_provider_registered();
+    ScopedSeamProviders active({k_fixed_plugin, k_routing_plugin});
+    RegionalRouterFixture fixture(true);
+    const LayerRegion copies[] = {*fixture.routed_region, *fixture.fixed_region};
+    const LayerRegionSetCPtrs regions = {&copies[0], &copies[1]};
+    CHECK(*regions.begin() == &copies[1]);
+    const LayerRegionIsland source(regions, 0);
+    const slic3r_api::LayerRegionIsland view(
+        reinterpret_cast<const layer_region_island_handle *>(&source));
+    CHECK(view.region(0).handle() == reinterpret_cast<const layer_region_handle *>(&copies[1]));
+
+    // Region zero on a second layer must remain a distinct entry.
+    const PrintObject &object = fixture.prepared.print.object(0);
+    REQUIRE(object.layer_count() > 1);
+    const LayerRegionSetCPtrs mixed = {fixture.fixed_region, &object.layer(1).region(0)};
+    CHECK(mixed.size() == 2);
+}
+
 /*
 Route marked loops through their configured regional providers and verify priority, initialization,
 and selector diagnostics. Scoped activation restores prior providers, each local print owns its
@@ -680,7 +698,7 @@ TEST_CASE("Regional seam routing initializes providers and ranks overlapping reg
         CHECK(g_routing_provider.place_count == 1);
     }
 
-    SECTION("an exact tie preserves the first LayerRegion")
+    SECTION("an exact tie selects region zero")
     {
         g_routing_provider.reset();
         g_routing_provider.priority = 50.f;

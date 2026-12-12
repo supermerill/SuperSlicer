@@ -690,9 +690,10 @@ public:
 
     // Default region configuration, as the host's PrintObject::default_region_config():
     // the first PrintRegion, or the print's default region configuration when the object
-    // has none. For the print's auxiliary object, it is the print's default. Stable,
-    // unlike the address-ordered regions of a LayerRegionIsland: use it for skirt, brim
-    // and support paths. print must own this object. Defined after Print.
+    // has none. For the print's auxiliary object, it is the print's default.
+    // A LayerRegionIsland lists regions by index within the layer but may omit
+    // region zero. Use the object default for skirt, brim and support paths.
+    // print must own this object. Defined after Print.
     Config default_region_config(const Print &print) const;
 
     uint32_t volume_count() const;

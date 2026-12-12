@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <functional>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -36,6 +37,14 @@
 #include "SVG.hpp"
 
 namespace Slic3r {
+
+bool LayerRegionLess::operator()(const LayerRegion *lhs, const LayerRegion *rhs) const
+{
+    assert(lhs && rhs);
+    if (lhs->m_index != rhs->m_index)
+        return lhs->m_index < rhs->m_index;
+    return std::less<const LayerRegion *>{}(lhs, rhs);
+}
 
 // Move the complete temporary collection into the island-region and empty it; null clears the destination, and a missing destination returns zero.
 int32_t ApiInternal::LayerRegionAccess::set_fill_surfaces(LayerRegionIsland *island, SurfaceCollection *surfaces)

@@ -167,10 +167,16 @@ class PythonSimplePerimeterGeneratorPlugin(PluginPipeline[PerimeterBatch, Sessio
         if island.region_count() == 0:
             return
 
+        # Only LoopDirection.cpp defines perimeter_reverse. Omit it when region(0)
+        # lacks it so RegionSettings still compares the other keys.
+        group_keys = _GROUP_KEYS
+        if not island.region(0).print_region().config().has("perimeter_reverse"):
+            group_keys = [key for key in _GROUP_KEYS if key != "perimeter_reverse"]
+
         # Regions that agree on the perimeter count, the extruder and the
         # settings of both flows share one tree; an accept-all clip keeps the
         # whole slice when every region agrees.
-        settings = RegionSettings(self.api, call.execution_storage(), island, [_GROUP_KEYS])
+        settings = RegionSettings(self.api, call.execution_storage(), island, [group_keys])
         settings.segregate(island.slice())
 
         for values, clip in settings.get_areas(_GROUP_KEYS[0]):

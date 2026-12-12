@@ -678,6 +678,11 @@ steps/slic3r_step_wipe_tower_wipe.h = 3.0
 endif()
 
 add_test(${_TEST_NAME}_tests ${_TEST_NAME}_tests "[plugins]" ${CATCH_EXTRA_ARGS})
+add_test(NAME plugins_inactive_loop_direction
+    COMMAND $<TARGET_FILE:${_TEST_NAME}_tests> "[.inactive-loop-direction]" ${CATCH_EXTRA_ARGS})
+set_tests_properties(plugins_inactive_loop_direction PROPERTIES
+    ENVIRONMENT "SLIC3R_TEST_WITHOUT_LOOP_DIRECTION=1")
+
 add_test(NAME plugins_inactive_builder_import
     COMMAND $<TARGET_FILE:${_TEST_NAME}_tests> "[.inactive-builder-import]" ${CATCH_EXTRA_ARGS})
 set_tests_properties(plugins_inactive_builder_import PROPERTIES

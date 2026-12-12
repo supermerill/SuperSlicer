@@ -16,6 +16,9 @@ Both travel providers remain active while the travel selector is created and
 option definitions are finalized, preserving Advanced travel as the default.
 They are then deactivated before FFF/SLA configuration caches are created, so
 unrelated tests can choose editor chains without inserting travel geometry.
+If SLIC3R_TEST_WITHOUT_LOOP_DIRECTION is set when the runtime starts, the loop
+direction plugin stays registered but inactive. Region defaults are then built
+without its perimeter_reverse option.
 Direct ordering calls borrow the print and plan for setup and execution. They
 use a separate progress table for the selected provider and check completion.
 
@@ -1369,7 +1372,10 @@ void ensure_plugin_test_runtime_initialized()
         activate_plugin_or_fail(orchestrator, "perimeter.post_process.extra_perimeter_overhang_wave");
         activate_plugin_or_fail(orchestrator, "perimeter.post_process.detect_overhang");
         activate_plugin_or_fail(orchestrator, "perimeter.post_process.fuzzy_skin");
-        activate_plugin_or_fail(orchestrator, "perimeter.post_process.loop_direction");
+        // plugins_inactive_loop_direction (tests/plugins/CMakeLists.txt) leaves this
+        // plugin inactive so region defaults are built without perimeter_reverse.
+        if (std::getenv("SLIC3R_TEST_WITHOUT_LOOP_DIRECTION") == nullptr)
+            activate_plugin_or_fail(orchestrator, "perimeter.post_process.loop_direction");
         activate_plugin_or_fail(orchestrator, "surface.initial_typed_surface_builder");
         activate_plugin_or_fail(orchestrator, "surface.solid_shells");
         activate_plugin_or_fail(orchestrator, "surface.bridge_preparation");

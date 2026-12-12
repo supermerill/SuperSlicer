@@ -108,9 +108,16 @@ bool ExtrusionLine::is_external_perimeter() const
 
 using LD = AABBTreeLines::LinesDistancer<ExtrusionLine>;
 
+// Return the largest reference flow width in mm (Flow::width()) across regions,
+// or zero for an empty set. Maps bridge infill and external perimeter to
+// external perimeter flow, gap fill and internal infill to infill, solid infill
+// to solid infill, top solid infill to top solid infill, and all other roles to
+// perimeter flow.
+float get_flow_width(const LayerRegionSetCPtrs &regions, ExtrusionRole role);
+
 // Analyze one compatible run without breaking its accumulated distances or curvature.
 std::vector<ExtrusionLine> check_extrusion_entity_stability(const ExtrusionGeometryRun &run,
-                                                         const std::set<const LayerRegion *> &layer_regions,
+                                                         const LayerRegionSetCPtrs &layer_regions,
                                                          const LD &prev_layer_lines,
                                                          const AABBTreeLines::LinesDistancer<Linef> &prev_layer_boundary,
                                                          const Params &params);
@@ -326,7 +333,7 @@ PrecomputedSliceConnections precompute_slices_connections(const PrintObject *po)
     return result;
 };
 
-float get_flow_width(const std::set<const LayerRegion *> &regions, ExtrusionRole role)
+float get_flow_width(const LayerRegionSetCPtrs &regions, ExtrusionRole role)
 {
     //get biggest
     float max = 0;
@@ -391,7 +398,7 @@ float estimate_curled_up_height(
 }
 
 std::vector<ExtrusionLine> check_extrusion_entity_stability(const ExtrusionGeometryRun                 &run,
-                                                            const std::set<const LayerRegion *>        &layer_regions,
+                                                            const LayerRegionSetCPtrs                  &layer_regions,
                                                             const LD                                   &prev_layer_lines,
                                                             const AABBTreeLines::LinesDistancer<Linef> &prev_layer_boundary,
                                                             const Params                               &params)

@@ -349,6 +349,23 @@ TEST_CASE("Normalize fdm infill extruder", "[Config]") {
     CHECK(config.opt_int("solid_infill_extruder") == 2);
 }
 
+// Model a partial config that sets only spiral_vase, without the options vase mode constrains.
+// Check that normalize_fdm() creates and sets those options to their vase-mode values.
+TEST_CASE("Normalize fdm with only spiral vase enabled", "[Config]") {
+    DynamicPrintConfig config;
+    config.set("spiral_vase", true, true);
+    config.normalize_fdm();
+
+    for (const char *key : {"solid_over_perimeters", "support_material_enforce_layers",
+                            "extra_perimeters_below_area", "extra_perimeters_count"}) {
+        CAPTURE(key);
+        REQUIRE(config.has(key));
+        CHECK(config.opt_serialize(key) == "0");
+    }
+    REQUIRE(config.has("perimeter_generator"));
+    CHECK(config.opt_serialize("perimeter_generator") == "classic");
+}
+
 TEST_CASE("Normalize fdm retract layer change", "[Config]") {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set("spiral_vase", true, true);

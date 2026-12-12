@@ -1,6 +1,7 @@
 
-//#define CATCH_CONFIG_DISABLE
+#define CATCH_CONFIG_EXTERNAL_INTERFACES
 #include <catch2/catch.hpp>
+#include <boost/property_tree/ini_parser.hpp>
 
 #include "test_data.hpp"
 #include <libslic3r/libslic3r.h>
@@ -13,7 +14,14 @@
 #include <libslic3r/Api/host/PluginCallContext.hpp>
 #include <libslic3r/Api/plugin/c/slic3r_orchestrator.h>
 #include <libslic3r/Api/plugin/c/slic3r_plugin.h>
+#include <libslic3r/Plugins/GCode/Firmware/BuiltinGCodeFirmwares.hpp>
+#include <libslic3r/Plugins/GCode/PrintingPlanFileWriter.hpp>
+#include <libslic3r/Plugins/GCode/Reader/DefaultGCodeReader.hpp>
 #include <libslic3r/Plugins/GuiRulesExample.hpp>
+#include <libslic3r/Plugins/LayerExtrusionEdit/DefaultAcceleration.hpp>
+#include <libslic3r/Plugins/LayerExtrusionEdit/DefaultSpeed.hpp>
+#include <libslic3r/Plugins/Ordering/DefaultOrdering.hpp>
+#include <libslic3r/Plugins/Ordering/ObjectInstanceCatalog.hpp>
 #include <libslic3r/Plugins/PluginLoader.hpp>
 #include <libslic3r/Plugins/SkirtBrim/DefaultBrimGenerator.hpp>
 #include <libslic3r/Plugins/Slicing/MaxOverhangThreshold.hpp>
@@ -37,59 +45,94 @@
 #include <algorithm>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
+/* Exercise the plugin API with a shared set of built-in plugins (providers) that
+   implement slicing steps and services. A Catch listener, ApiTestRuntime, runs once
+   before the first selected case, including reference G-code generation in test_data.cpp.
+   ApiTestRuntime::testRunStarting
+     |-- define common, FFF and SLA settings (init_common_params, init_fff_params, init_sla_params)
+     |-- register and activate providers, throwing with the plugin ID on failure
+     |-- register_exclusive_step_group_options creates settings that choose one plugin among alternatives
+     |-- initialize_plugins lets active plugins define their settings, then finalize_plugin_option_defs
+     |-- register_exclusive_step_group_ui_fragments places those choices in the settings pages
+     |-- initialize cached default FFF and SLA configurations before tests construct prints
+     `-- finalize PrintConfigDef
+   Cases in this file cover slicing after individual steps and after Print::process,
+   settings-page layout merging, and plugin warning/error notifications. */
 using namespace Slic3r;
 using namespace Slic3r::Test;
 using namespace std::literals;
 
 namespace {
 
-void ensure_api_test_runtime_initialized()
+struct ApiTestRuntime : Catch::TestEventListenerBase {
+    using Catch::TestEventListenerBase::TestEventListenerBase;
+
+    // Register providers and initialize settings once per run. Throws with the provider ID if activation fails.
+    void testRunStarting(const Catch::TestRunInfo &) override;
+};
+
+CATCH_REGISTER_LISTENER(ApiTestRuntime)
+
+void ApiTestRuntime::testRunStarting(const Catch::TestRunInfo &)
 {
-    static bool initialized = []() {
-        PrintConfigDef::instance_mutable().init_common_params();
-        init_fff_params(PrintConfigDef::instance_mutable());
-        init_sla_params(PrintConfigDef::instance_mutable());
+    PrintConfigDef::instance_mutable().init_common_params();
+    init_fff_params(PrintConfigDef::instance_mutable());
+    init_sla_params(PrintConfigDef::instance_mutable());
 
-        orchestrator_handle *orchestrator = reinterpret_cast<orchestrator_handle *>(&Orchestrator::instance());
-        const Orchestrator::PluginRegistrationScope builtin_scope =
-            Orchestrator::instance().plugin_registration_scope({}, false);
-        slic3r_api::StandardLayerHeightGeneratorPlugin::register_standard_layer_height_generator_plugin(orchestrator);
-        slic3r_api::SliceVolumePlugin::register_slice_volume_plugin(orchestrator);
-        slic3r_api::PolyholesPlugin::register_polyholes_plugin(orchestrator);
-        slic3r_api::GuiRulesExamplePlugin::register_gui_rules_example_plugin(orchestrator);
-        slic3r_api::MaxOverhangThresholdPlugin::register_max_overhang_threshold_plugin(orchestrator);
-        slic3r_api::Support::SupportDemandBridgeRemovalPlugin::register_support_demand_bridge_removal_plugin(orchestrator);
-        slic3r_api::SkirtBrim::DefaultBrimGeneratorPlugin::register_default_brim_generator_plugin(orchestrator);
-        slic3r_api::Perimeter::ClassicPerimeterGeneratorPlugin::register_classic_perimeter_generator_plugin(orchestrator);
-        slic3r_api::Perimeter::OnlyOnePerimeterOnTopPlugin::register_only_one_perimeter_on_top_plugin(orchestrator);
-        // Print::process() runs STEP_SURFACE_GENERATION, whose validation needs typed fill surfaces.
-        slic3r_api::SurfaceGeneration::InitialTypedSurfaceBuilderPlugin::register_initial_typed_surface_builder_plugin(orchestrator);
+    Orchestrator &host = Orchestrator::instance();
+    orchestrator_handle *orchestrator = host.handle();
+    const Orchestrator::PluginRegistrationScope builtin_scope = host.plugin_registration_scope({}, false);
+    slic3r_api::StandardLayerHeightGeneratorPlugin::register_standard_layer_height_generator_plugin(orchestrator);
+    slic3r_api::SliceVolumePlugin::register_slice_volume_plugin(orchestrator);
+    slic3r_api::PolyholesPlugin::register_polyholes_plugin(orchestrator);
+    slic3r_api::GuiRulesExamplePlugin::register_gui_rules_example_plugin(orchestrator);
+    slic3r_api::MaxOverhangThresholdPlugin::register_max_overhang_threshold_plugin(orchestrator);
+    slic3r_api::Support::SupportDemandBridgeRemovalPlugin::register_support_demand_bridge_removal_plugin(orchestrator);
+    slic3r_api::SkirtBrim::DefaultBrimGeneratorPlugin::register_default_brim_generator_plugin(orchestrator);
+    slic3r_api::Perimeter::ClassicPerimeterGeneratorPlugin::register_classic_perimeter_generator_plugin(orchestrator);
+    slic3r_api::Perimeter::OnlyOnePerimeterOnTopPlugin::register_only_one_perimeter_on_top_plugin(orchestrator);
+    // This plugin creates each island's fill surfaces; in Debug, STEP_SURFACE_GENERATION
+    // checks they cover the fill area without overlap.
+    slic3r_api::SurfaceGeneration::InitialTypedSurfaceBuilderPlugin::register_initial_typed_surface_builder_plugin(orchestrator);
 
-        REQUIRE(Orchestrator::instance().set_plugin_active("bridge_detector.default", true));
-        REQUIRE(Orchestrator::instance().set_plugin_active("standard_layer_height_generator", true));
-        REQUIRE(Orchestrator::instance().set_plugin_active("slice_volume", true));
-        REQUIRE(Orchestrator::instance().set_plugin_active("polyholes", true));
-        REQUIRE(Orchestrator::instance().set_plugin_active("gui_rules_example", true));
-        REQUIRE(Orchestrator::instance().set_plugin_active("max_overhang_threshold", true));
-        REQUIRE(Orchestrator::instance().set_plugin_active("support.demand.bridge_removal", true));
-        REQUIRE(Orchestrator::instance().set_plugin_active("skirt_brim.brim.default", true));
-        REQUIRE(Orchestrator::instance().set_plugin_active("perimeter.generator.classic", true));
-        REQUIRE(Orchestrator::instance().set_plugin_active("perimeter.module.only_one_perimeter_on_top", true));
-        REQUIRE(Orchestrator::instance().set_plugin_active("surface.initial_typed_surface_builder", true));
+    // These plugins declare print_plan_builder for the brim plugin (per-object vs. per-layer)
+    // and build the ordered plan for reference G-code.
+    slic3r_api::Ordering::DefaultOrderingPlugin::register_by_layer_plan_builder_plugin(orchestrator);
+    slic3r_api::Ordering::ObjectInstanceCatalogPlugin::register_object_instance_catalog_plugin(orchestrator);
+    slic3r_api::Ordering::DefaultOrderingPlugin::register_default_tool_group_ordering_plugin(orchestrator);
+    slic3r_api::Ordering::DefaultOrderingPlugin::register_default_extrusion_tree_ordering_plugin(orchestrator);
+    // G-code generation needs positive move speeds, acceleration limits for Marlin 2,
+    // the plan writer, and an active gcode.reader.marlin2.
+    slic3r_api::LayerExtrusionEdit::DefaultSpeedPlugin::register_default_speed_plugin(orchestrator);
+    slic3r_api::LayerExtrusionEdit::DefaultAccelerationPlugin::register_default_acceleration_plugin(orchestrator);
+    slic3r_api::GCodeGeneration::PrintingPlanFileWriterPlugin::register_printing_plan_file_writer_plugin(orchestrator);
+    slic3r_api::GCodeGeneration::Firmware::register_marlin2_gcode_firmware_plugin(orchestrator);
+    slic3r_api::GCodeGeneration::Reader::register_builtin_gcode_reader_plugins(orchestrator);
 
-        register_exclusive_step_group_options(Orchestrator::instance());
-        Orchestrator::instance().initialize_plugins();
-        register_exclusive_step_group_ui_fragments(Orchestrator::instance());
-        initialize_fff_print_config_cache();
-        initialize_sla_print_config_cache();
-        PrintConfigDef::instance_mutable().finalize();
-        return true;
-    }();
-    (void)initialized;
+    for (const char *id : {
+             "bridge_detector.default", "standard_layer_height_generator", "slice_volume", "polyholes",
+             "gui_rules_example", "max_overhang_threshold", "support.demand.bridge_removal",
+             "skirt_brim.brim.default", "perimeter.generator.classic",
+             "perimeter.module.only_one_perimeter_on_top", "surface.initial_typed_surface_builder",
+             "ordering.plan_builder.by_layer", "ordering.object_instance_catalog", "ordering.tool_groups.default",
+             "ordering.extrusion_tree.default", "layer_extrusion_edit.speed.default",
+             "layer_extrusion_edit.acceleration.default", "gcode.printing_plan_file_writer",
+             "marlin2", "gcode.reader.marlin2" })
+        if (!host.set_plugin_active(id, true))
+            throw std::runtime_error(std::string("Cannot activate API test plugin: ") + id);
+
+    register_exclusive_step_group_options(host);
+    host.initialize_plugins();
+    host.finalize_plugin_option_defs();
+    register_exclusive_step_group_ui_fragments(host);
+    initialize_fff_print_config_cache();
+    initialize_sla_print_config_cache();
+    PrintConfigDef::instance_mutable().finalize();
 }
 
 
@@ -133,7 +176,6 @@ size_t perimeter_item_count(const Layer &layer, const LayerRegion &region)
 
 TEST_CASE("Plugin UI fragment rebuilds the original print layout", "[Api][UiLayout]")
 {
-    ensure_api_test_runtime_initialized();
     Orchestrator &orchestrator = Orchestrator::instance();
     orchestrator_handle *orch_handle = reinterpret_cast<orchestrator_handle *>(&orchestrator);
     const int32_t overhang_added = orchestrator_add_ui_fragment(orch_handle,
@@ -156,10 +198,18 @@ TEST_CASE("Plugin UI fragment rebuilds the original print layout", "[Api][UiLayo
                                                                         0);
     REQUIRE((gui_rules_example_added == 0 || gui_rules_example_added == 1));
 
-    const std::string base = read_text_file(std::string(TEST_DATA_DIR) + "/../../resources/ui_layout/default/print.ui");
+    const std::string layout_dir = std::string(TEST_DATA_DIR) + "/../../resources/ui_layout/default/";
+    const std::string base = read_text_file(layout_dir + "print.ui");
     const std::string expected = read_text_file(std::string(TEST_DATA_DIR) + "/ui_layout/print_with_builtin_overhang_threshold.ui");
 
-    const std::string merged = orchestrator.merged_ui_layout("print.ui", base);
+    // Skip controls already supplied by the default [print] fragments, as Tab.cpp does for this file.
+    boost::property_tree::ptree fragments;
+    boost::property_tree::read_ini(layout_dir + "implemented_fragments.ini", fragments);
+    std::unordered_set<std::string> implemented;
+    for (const boost::property_tree::ptree::value_type &entry : fragments.get_child("print"))
+        if (entry.second.get_value<bool>())
+            implemented.insert(entry.first);
+    const std::string merged = orchestrator.merged_ui_layout("print.ui", base, implemented);
     const size_t common_size = std::min(merged.size(), expected.size());
     const size_t diff_pos = std::mismatch(merged.begin(), merged.begin() + common_size, expected.begin()).first -
                             merged.begin();
@@ -171,7 +221,6 @@ TEST_CASE("Plugin UI fragment rebuilds the original print layout", "[Api][UiLayo
 
 TEST_CASE("Implemented plugin UI fragments are skipped during layout merge", "[Api][UiLayout]")
 {
-    ensure_api_test_runtime_initialized();
     Orchestrator &orchestrator = Orchestrator::instance();
     const char *target_file = "test_implemented_fragment.ui";
     const char *fragment_id = "test.implemented.fragment";
@@ -204,7 +253,6 @@ TEST_CASE("Implemented plugin UI fragments are skipped during layout merge", "[A
 
 TEST_CASE("Duplicate plugin UI fragment ids keep the first registered content", "[Api][UiLayout]")
 {
-    ensure_api_test_runtime_initialized();
     Orchestrator &orchestrator = Orchestrator::instance();
     const char *target_file = "test_duplicate_fragment_warning.ui";
     const char *fragment_id = "test.duplicate.fragment";
@@ -240,7 +288,6 @@ TEST_CASE("Duplicate plugin UI fragment ids keep the first registered content", 
 
 TEST_CASE("Plugin warning and error callbacks queue GUI notifications", "[Api][Plugins]")
 {
-    ensure_api_test_runtime_initialized();
     Orchestrator &orchestrator = Orchestrator::instance();
     const std::vector<Orchestrator::PluginMessage> stale_messages = orchestrator.consume_plugin_messages();
     (void)stale_messages;
@@ -275,7 +322,6 @@ TEST_CASE("Plugin warning and error callbacks queue GUI notifications", "[Api][P
 // Run the post-slicing boundary before later providers consume its island graph.
 TEST_CASE("API print attaches regions and overlap links after post-slicing", "[Api][post-slicing]")
 {
-    ensure_api_test_runtime_initialized();
     Orchestrator &host = Orchestrator::instance();
     const DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     Model model;
@@ -296,7 +342,6 @@ TEST_CASE("API print attaches regions and overlap links after post-slicing", "[A
 
 SCENARIO("PrintObject: Perimeter generation", "[Api][perimeter]") {
     GIVEN("20mm cube and default config & 0.3 layer height") {
-        ensure_api_test_runtime_initialized();
         DynamicPrintConfig config = Slic3r::DynamicPrintConfig::full_print_config();
         TestMesh mesh = TestMesh::cube_20x20x20;
         Model model{};
@@ -355,7 +400,6 @@ SCENARIO("PrintObject: Perimeter generation", "[Api][perimeter]") {
 
 TEST_CASE("Print::process runs the slicing pipeline up to FINALIZE_SLICING", "[Api][process]")
 {
-    ensure_api_test_runtime_initialized();
     DynamicPrintConfig config = Slic3r::DynamicPrintConfig::full_print_config();
     config.set_key_value("fill_density", new ConfigOptionPercent(0));
     config.set_deserialize("nozzle_diameter", "0.4");
@@ -371,12 +415,12 @@ TEST_CASE("Print::process runs the slicing pipeline up to FINALIZE_SLICING", "[A
 
     print.process();
 
-    // process() prepares the slicing data only; export-side steps wait for export_gcode().
+    // Only Print::request_export() queues STEP_EXPORT; STEP_ORDERING through STEP_GCODE stay queued.
     for (const slicing_step_t step : Steps::execution_order()) {
         CAPTURE(step);
         const bool slicing_side = Steps::executes_before(step, STEP_ORDERING);
         CHECK(print.is_step_done(step) == slicing_side);
-        CHECK(print.should_execute_step(step) == !slicing_side);
+        CHECK(print.should_execute_step(step) == (!slicing_side && step != STEP_EXPORT));
     }
     CHECK(print.slices_ready());
     CHECK(slicing_ended == 1);

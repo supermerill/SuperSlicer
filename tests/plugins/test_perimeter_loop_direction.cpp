@@ -23,12 +23,20 @@ These tests check the direction of the closed perimeter loops, which the
 perimeter.post_process.loop_direction plugin sets after every generator:
 perimeter_direction per contour and hole, perimeter_reverse on odd layers, and
 overhangs_reverse for the overhanging loops of a steep overhang on odd layers.
+The CTest test plugins_inactive_loop_direction (tests/plugins/CMakeLists.txt)
+runs one case in its own process with the loop direction plugin registered
+but inactive from startup, so perimeter_reverse is never published. That case
+runs only the generators and checks that regions still separate by
+overhangs_reverse.
 
     TEST_CASE
     |-- run a generator, then the post-process plugins, on a small island
     |   `-- loop_orientations(): direction, kind and permissions of each loop
-    `-- export a cube with a hole to G-code
-        `-- gcode_loops(): direction of each printed perimeter loop, per layer
+    |-- export a cube with a hole to G-code
+    |   `-- gcode_loops(): direction of each printed perimeter loop, per layer
+    `-- without LoopDirection: run_perimeter_region_islands_case() splits a square
+        into two regions that differ only by overhangs_reverse and runs one
+        generator alone; require two one-region groups with closed loops
 */
 
 namespace {
@@ -201,6 +209,31 @@ ExPolygon overhang_target()
 }
 
 } // namespace
+
+// Without the loop direction plugin, each generator must still separate a
+// square's two halves (differing only by overhangs_reverse) and give each
+// closed loops.
+TEST_CASE("Perimeter generators produce loops without LoopDirection", "[.inactive-loop-direction]")
+{
+    const DynamicPrintConfig config = perimeter_config({{"perimeters", "2"}, {"overhangs_reverse", "0"}});
+    Orchestrator &host = Orchestrator::instance();
+    REQUIRE_FALSE(host.is_plugin_active(host.get_plugin(LOOP_DIRECTION)));
+    REQUIRE(PrintRegionConfig::defaults().option("perimeter_reverse") == nullptr);
+    REQUIRE_FALSE(config.has("perimeter_reverse"));
+
+    // Region grouping must still compare overhangs_reverse when perimeter_reverse is absent.
+    for (const char *generator : generators()) {
+        CAPTURE(generator);
+        const std::vector<PerimeterRegionIslandCapture> groups = run_perimeter_region_islands_case(
+            config, {generator}, rectangle_expolygon(-10., -10., 10., 10.), 1,
+            {{rectangle_expolygon(0., -10., 10., 10.), {{"overhangs_reverse", "1"}}}});
+        REQUIRE(groups.size() == 2);
+        for (const PerimeterRegionIslandCapture &group : groups) {
+            CHECK(group.region_count == 1);
+            CHECK_FALSE(loop_orientations(group.perimeters).empty());
+        }
+    }
+}
 
 TEST_CASE("Loop direction orients every perimeter loop by contour, hole and odd-layer reversal",
           "[plugins][perimeter][loop-direction]")

@@ -501,9 +501,11 @@ std::optional<LayerRegionSetCPtrs> region_set_from_handles(const layer_region_ha
     if (region_count == 0)
         return island.regions();
     LayerRegionSetCPtrs regions;
+    const LayerRegionSetCPtrs &island_regions = island.regions();
     for (uint32_t idx = 0; idx < region_count; ++idx) {
         const LayerRegion *region = region_handles == nullptr ? nullptr : to_layer_region(region_handles[idx]);
-        if (region == nullptr || island.regions().count(region) == 0)
+        // Compare addresses first: the set comparator would read an unverified plugin pointer.
+        if (region == nullptr || std::find(island_regions.begin(), island_regions.end(), region) == island_regions.end())
             return std::nullopt;
         regions.insert(region);
     }

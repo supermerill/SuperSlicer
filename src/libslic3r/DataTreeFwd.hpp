@@ -17,7 +17,10 @@
 
 #include "PluginProperty.hpp"
 
-// Forward declarations for the main data tree types.
+// Forward declarations and pointer containers for the main data tree types
+// (model and print objects, including layers, layer regions and islands).
+// Use LayerRegionSetCPtrs to visit present regions by increasing zero-based
+// position within their layer.
 // Include this file from headers that only store pointers, references or simple
 // pointer containers to these types, so they do not pull the full model/print
 // headers and their transitive dependencies.
@@ -40,10 +43,21 @@ class LayerRegion;
 class LayerSliceIsland;
 class LayerRegionIsland;
 
+struct LayerRegionLess
+{
+    // Return true when lhs goes before rhs.
+    // Both pointers must be non-null and refer to live LayerRegions.
+    // Compare the zero-based position each region stores from its creation in a layer.
+    // When positions are equal (different layers, or a copy and its original),
+    // std::less breaks the tie on the pointers so distinct regions stay distinct.
+    // The order of those ties can vary between runs.
+    bool operator()(const LayerRegion *lhs, const LayerRegion *rhs) const;
+};
+
 // vector definition for shortness
 using LayerUPtr = std::unique_ptr<Layer>;
 using LayerUPtrs = std::vector<std::unique_ptr<Layer>>;
-using LayerRegionSetCPtrs = std::set<const LayerRegion*>;
+using LayerRegionSetCPtrs = std::set<const LayerRegion*, LayerRegionLess>;
 using LayerRegionUPtr = std::unique_ptr<LayerRegion>;
 using LayerRegionUPtrs = std::vector<LayerRegionUPtr>;
 using LayerRegionIslandUPtr = std::unique_ptr<LayerRegionIsland>;

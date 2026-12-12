@@ -23,10 +23,13 @@
 #include "libslic3r/TriangleMesh.hpp"
 
 /*
-These tests check 3MF geometry, file paths, saved layer-height profiles and the
-SVG sources of emboss shapes.
-libslic3r_tests initializes plugin definitions at startup.
-PresetTest::TemporaryDirectory owns files created by the profile and SVG tests.
+These tests check 3MF geometry, file paths, saved layer-height profiles and the SVG
+sources of emboss shapes. They also check fan speeds, overhang speeds and accelerations
+in the settings written for PrusaSlicer. This test executable initializes plugin
+definitions at startup.
+The layer-height profile, settings and SVG tests write files under
+PresetTest::TemporaryDirectory. It removes the directory on destruction and ignores
+cleanup errors.
 
 Geometry/path cases: load existing projects or compare geometry after saving
 Layer-height cases
@@ -54,6 +57,14 @@ Representative direct calls (branches are not a timeline):
         |-- src_volume_transform.set_rotation()
         `-- load_3mf()
 
+    Fan speed, overhang speed and acceleration tests
+    `-- export_prusa_settings(): return the converted settings
+        |-- store_3mf(): save a cube with the supplied settings to a temporary 3MF
+        |-- ZipReader: open the archive
+        |-- mz_zip_reader_locate_file(): find Metadata/Slic3r_PE.config
+        |-- mz_zip_reader_file_stat(): get its uncompressed size
+        `-- mz_zip_reader_extract_to_mem(): read its text
+
     TEST_CASE("3MF stores a shared emboss SVG source once and reloads repeated entries")
         |-- store_3mf(): save parts with shared and distinct sources
         |-- count_archive_entries(): check how many entries each source has
@@ -78,6 +89,9 @@ std::optional<EmbossShape> read_emboss_shape(const char **attributes, unsigned i
 using namespace Slic3r;
 
 namespace {
+// Save a cube with config to a temporary 3MF file and return the raw text of
+// Metadata/Slic3r_PE.config. Fails the test if saving or reading fails.
+std::string export_prusa_settings(const DynamicPrintConfig &config);
 // Return how many entries of the ZIP archive at path have the given name.
 size_t count_archive_entries(const std::string &path, const std::string &name);
 // Copy the archive to target and insert a different SVG immediately after the named entry.
@@ -237,6 +251,69 @@ TEST_CASE("3MF round-trip keeps layer height profiles", "[3mf][layer-height-prof
     }
 }
 
+// The printer minimum sets a floor for the default fan speed and replaces a disabled bridge speed.
+TEST_CASE("3MF exports PrusaSlicer fan speeds with or without a printer minimum", "[3mf]")
+{
+    DynamicPrintConfig config;
+    config.set_key_value("default_fan_speed", new ConfigOptionInts{15});
+    config.option("bridge_fan_speed", true)->set_enabled(false);
+    std::string expected_default;
+    std::string expected_bridge;
+    SECTION("No firmware minimum") {
+        REQUIRE_FALSE(config.has("fan_printer_min_speed"));
+        expected_default = "15.000000";
+        expected_bridge = "0.000000";
+    }
+    SECTION("Printer minimum above the default speed") {
+        config.set_key_value("fan_printer_min_speed", new ConfigOptionInt(30));
+        expected_default = expected_bridge = "30.000000";
+    }
+
+    const std::string settings = export_prusa_settings(config);
+    CHECK(settings.find("; min_fan_speed = " + expected_default + "\n") != std::string::npos);
+    CHECK(settings.find("; bridge_fan_speed = " + expected_bridge + "\n") != std::string::npos);
+}
+
+// Export zero when default_acceleration is absent, and resolve the percentage when it is present.
+TEST_CASE("3MF exports relative accelerations with or without a default acceleration", "[3mf]")
+{
+    DynamicPrintConfig config;
+    config.set_key_value("first_layer_acceleration_over_raft", new ConfigOptionFloatOrPercent(50, true));
+    config.set_key_value("perimeter_acceleration", new ConfigOptionFloatOrPercent(50, true));
+    std::string expected;
+    SECTION("No default acceleration") {
+        REQUIRE_FALSE(config.has("default_acceleration"));
+        expected = "0";
+    }
+    SECTION("Explicit default acceleration") {
+        config.set_key_value("default_acceleration", new ConfigOptionFloatOrPercent(1200, false));
+        expected = "600.000000";
+    }
+
+    const std::string settings = export_prusa_settings(config);
+    CHECK(settings.find("; first_layer_acceleration_over_raft = " + expected + "\n") != std::string::npos);
+    CHECK(settings.find("; perimeter_acceleration = " + expected + "\n") != std::string::npos);
+}
+
+// Export zero when bridge_speed is absent, and resolve the percentage when it is present.
+TEST_CASE("3MF exports relative overhang speed with or without a bridge speed", "[3mf]")
+{
+    DynamicPrintConfig config;
+    config.set_key_value("overhangs_speed", new ConfigOptionFloatOrPercent(50, true));
+    std::string expected;
+    SECTION("No bridge speed") {
+        REQUIRE_FALSE(config.has("bridge_speed"));
+        expected = "0";
+    }
+    SECTION("Explicit bridge speed") {
+        config.set_key_value("bridge_speed", new ConfigOptionFloatOrPercent(40, false));
+        expected = "20.000000";
+    }
+
+    const std::string settings = export_prusa_settings(config);
+    CHECK(settings.find("; overhangs_speed = " + expected + "\n") != std::string::npos);
+}
+
 // Each path is stored once even when parts share it, and each part reloads the first entry at its path.
 TEST_CASE("3MF stores a shared emboss SVG source once and reloads repeated entries", "[3mf][emboss]")
 {
@@ -352,6 +429,26 @@ TEST_CASE("3MF omits an emboss SVG source that is only on disk", "[3mf][emboss]"
 }
 
 namespace {
+std::string export_prusa_settings(const DynamicPrintConfig &config)
+{
+    Model model;
+    model.add_object("cube", "cube.stl", make_cube(10, 10, 10))->add_instance();
+    PresetTest::TemporaryDirectory directory;
+    const std::string stored = (directory.path() / "settings.3mf").u8string();
+    REQUIRE(store_3mf(stored.c_str(), &model, &config));
+
+    // Loading the project normally reads SuperSlicer's settings instead of the converted ones.
+    ZipReader reader(stored);
+    REQUIRE(reader.success());
+    const int index = mz_zip_reader_locate_file(&reader.archive, "Metadata/Slic3r_PE.config", nullptr, 0);
+    REQUIRE(index >= 0);
+    mz_zip_archive_file_stat stat;
+    REQUIRE(mz_zip_reader_file_stat(&reader.archive, index, &stat));
+    std::string settings(stat.m_uncomp_size, '\0');
+    REQUIRE(mz_zip_reader_extract_to_mem(&reader.archive, index, settings.data(), settings.size(), 0));
+    return settings;
+}
+
 size_t count_archive_entries(const std::string &path, const std::string &name)
 {
     ZipReader reader(path);

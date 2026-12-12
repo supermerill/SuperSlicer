@@ -20,8 +20,14 @@ Sawtooth rectilinear implementation
 The legacy filler first creates ordinary rectilinear polylines and then splits
 each one at randomized tooth distances. Each split is represented here by a
 storage-owned leaf with explicit Z offsets and the same flow attributes as the
-legacy ExtrusionPath. The intermediate multipath keeps its child order fixed;
-the outer collection remains sortable and reversible like the legacy output.
+legacy ExtrusionPath. Each tooth's raised horizontal move keeps the infill role
+and zero volumetric flow, and adds an EXTRUSION(0) special command to ask for
+zero filament. The intermediate multipath keeps its child order fixed; the
+outer collection remains sortable and reversible like the legacy output.
+
+    publish_sawtooth() sets the tooth dimensions from the nozzle diameter
+    `-- append_sawtooth_polyline() splits each line into ordered moves
+        `-- append_sawtooth_path() stores each path and adds EXTRUSION(0) on raised moves
 */
 
 namespace slic3r_api { namespace Infill { namespace RectilinearPatternsPlugin {
@@ -57,13 +63,17 @@ void append_sawtooth_polyline(StoredExtrusionEntity &root,
                               const raw_infill_pattern_params &params,
                               float fill_angle,
                               const SawtoothSettings &settings);
-// Append one extrusion leaf with its per-point Z profile and flow attributes.
+// Append one non-reversible child path with one Z offset per point and the
+// given flow; do nothing when points has fewer than two points. When
+// is_offset is true, attach an EXTRUSION(0) command so the path asks for
+// zero filament without failing positive-flow checks.
 void append_sawtooth_path(StoredExtrusionEntity &destination,
                           storage_handle *storage,
                           const std::vector<c_point> &points,
                           const std::vector<coord_t> &z_offsets,
                           const SawtoothFlow &flow,
-                          const raw_infill_pattern_params &params);
+                          const raw_infill_pattern_params &params,
+                          bool is_offset = false);
 
 } // namespace
 
@@ -195,7 +205,7 @@ void append_sawtooth_polyline(StoredExtrusionEntity &root,
                                  std::vector<c_point>{{ offset_start.x(), offset_start.y() },
                                                       { last.x(), last.y() }},
                                  std::vector<coord_t>{ settings.tooth_zhop, settings.tooth_zhop },
-                                 settings.offset_flow, params);
+                                 settings.offset_flow, params, true);
             current_points.clear();
             current_z_offsets.clear();
 
@@ -240,7 +250,8 @@ void append_sawtooth_path(StoredExtrusionEntity &destination,
                           const std::vector<c_point> &points,
                           const std::vector<coord_t> &z_offsets,
                           const SawtoothFlow &flow,
-                          const raw_infill_pattern_params &params)
+                          const raw_infill_pattern_params &params,
+                          bool is_offset)
 {
     // The legacy tree can retain a one-point normal segment when interpolation
     // lands on the previous point. The plugin drops that non-printable leaf as
@@ -256,6 +267,8 @@ void append_sawtooth_path(StoredExtrusionEntity &destination,
         .mm3_per_mm(flow.mm3_per_mm)
         .width(flow.width)
         .height(flow.height);
+    if (is_offset)
+        path.get_or_add(EPropertySpecialCommand::key).set(C_EXTRUSION_SPECIAL_COMMAND_EXTRUSION, 0.);
     path.disable_reverse();
     destination.append_child_move(path.mutable_view());
 }

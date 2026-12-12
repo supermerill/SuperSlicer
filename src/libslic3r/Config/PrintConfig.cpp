@@ -2463,8 +2463,10 @@ std::map<std::string, std::string> PrintConfigDef::to_prusa(t_config_option_key&
         opt_key = "elefant_foot_min_width";
     } else if("first_layer_acceleration" == opt_key || "first_layer_acceleration_over_raft" == opt_key) {
         if (value.find("%") != std::string::npos) {
-            // can't support %, so we uese the default accel a baseline for half-assed conversion
-            value = std::to_string(all_conf.option(opt_key)->get_effective_value(all_conf.get_computed_value("default_acceleration")));
+            // PrusaSlicer needs an absolute value. Write zero if the configuration omits default_acceleration.
+            value = all_conf.has("default_acceleration")
+                ? std::to_string(all_conf.option(opt_key)->get_effective_value(all_conf.get_computed_value("default_acceleration")))
+                : "0";
         }
     } else if ("infill_acceleration" == opt_key || "solid_infill_acceleration" == opt_key || "top_solid_infill_acceleration" == opt_key
         || "bridge_acceleration" == opt_key || "default_acceleration" == opt_key || "perimeter_acceleration" == opt_key
@@ -2474,7 +2476,10 @@ std::map<std::string, std::string> PrintConfigDef::to_prusa(t_config_option_key&
         ) {
         // remove '%', change 0 with different meanings
         if (value.find("%") != std::string::npos) {
-            if (value == "100%")
+            // Write zero for 100% or when the configuration omits the base option, such as when its plugin is inactive.
+            if (value == "100%"
+                || ("perimeter_acceleration" == opt_key && !all_conf.has("default_acceleration"))
+                || ("overhangs_speed" == opt_key && !all_conf.has("bridge_speed")))
                 value = "0";
             else
                 value = std::to_string(all_conf.get_computed_value(opt_key));
@@ -2591,19 +2596,17 @@ std::map<std::string, std::string> PrintConfigDef::to_prusa(t_config_option_key&
     if ("bed_custom_texture" == opt_key || "Bed custom texture" == opt_key) {
         value = Slic3r::find_full_path(value, value).generic_string();
     }
-    if ("default_fan_speed" == opt_key) {
-        if (!value.empty() && value.front() == '!') {
-            new_entries["fan_always_on"] = "0";
-        } else {
-            new_entries["fan_always_on"] = "1";
-        }
-        opt_key = "min_fan_speed";
-        value = std::to_string(std::max(all_conf.option("fan_printer_min_speed")->get_float(),
-                                        all_conf.option("default_fan_speed")->get_float()));
-    }
-    if ("bridge_fan_speed" == opt_key) {
-        if (!value.empty() && value.front() == '!') {
-            value = std::to_string(all_conf.option("fan_printer_min_speed")->get_float());
+    if ("default_fan_speed" == opt_key || "bridge_fan_speed" == opt_key) {
+        // Firmware plugins define fan_printer_min_speed. Use 0 when the configuration omits it.
+        const ConfigOption *minimum = all_conf.option("fan_printer_min_speed");
+        const double min_speed = minimum ? minimum->get_float() : 0.;
+        const bool disabled = !value.empty() && value.front() == '!';
+        if ("default_fan_speed" == opt_key) {
+            new_entries["fan_always_on"] = disabled ? "0" : "1";
+            value = std::to_string(std::max(min_speed, all_conf.option(opt_key)->get_float()));
+            opt_key = "min_fan_speed";
+        } else if (disabled) {
+            value = std::to_string(min_speed);
         }
     }
     if ("travel_ramping_lift" == opt_key && "1" == value) {
@@ -2879,17 +2882,25 @@ void DynamicPrintConfig::normalize_fdm()
             else
                 this->opt<ConfigOptionEnumGeneric>("perimeter_generator", true)->value = (int)PerimeterGeneratorType::Classic;
             this->opt<ConfigOptionBool>("support_material", true)->value = false;
-            this->opt<ConfigOptionInt>("solid_over_perimeters")->value = 0;
-            this->opt<ConfigOptionInt>("support_material_enforce_layers")->value = 0;
+            this->opt<ConfigOptionInt>("solid_over_perimeters", true)->value = 0;
+            this->opt<ConfigOptionInt>("support_material_enforce_layers", true)->value = 0;
             // this->opt<ConfigOptionBool>("exact_last_layer_height", true)->value = false;
             this->opt<ConfigOptionBool>("infill_dense", true)->value = false;
             this->opt<ConfigOptionBool>("extra_perimeters", true)->value = false;
-            this->opt<ConfigOptionFloatOrPercent>("extra_perimeters_below_area")->value = 0;
-            this->opt<ConfigOptionInt>("extra_perimeters_count")->value = 0;
-            this->opt<ConfigOptionBool>("extra_perimeters_odd_layers", true)->value = false;
-            this->opt<ConfigOptionBool>("extra_perimeters_on_overhangs", true)->value = false;
-            this->opt<ConfigOptionBool>("overhangs_reverse", true)->value = false; 
-            this->opt<ConfigOptionBool>("perimeter_reverse", true)->value = false; 
+            this->opt<ConfigOptionBool>("overhangs_reverse", true)->value = false;
+
+            // Perimeter plugins define these options only when they are active at startup.
+            // If a definition is missing, opt() returns null and the option is skipped.
+            if (ConfigOptionFloatOrPercent *opt = this->opt<ConfigOptionFloatOrPercent>("extra_perimeters_below_area", true))
+                opt->value = 0;
+            if (ConfigOptionInt *opt = this->opt<ConfigOptionInt>("extra_perimeters_count", true))
+                opt->value = 0;
+            if (ConfigOptionBool *opt = this->opt<ConfigOptionBool>("extra_perimeters_odd_layers", true))
+                opt->value = false;
+            if (ConfigOptionBool *opt = this->opt<ConfigOptionBool>("extra_perimeters_on_overhangs", true))
+                opt->value = false;
+            if (ConfigOptionBool *opt = this->opt<ConfigOptionBool>("perimeter_reverse", true))
+                opt->value = false;
         }
     }
 

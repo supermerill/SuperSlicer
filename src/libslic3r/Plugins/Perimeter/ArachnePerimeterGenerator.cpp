@@ -513,6 +513,9 @@ try
     // WallToolPaths reads the wall settings. Regions that agree on all of them
     // share one tree; an accept-all clip keeps the whole slice when every
     // region agrees.
+    // Only LoopDirection.cpp defines perimeter_reverse. Omit it when region(0)
+    // lacks it so RegionSettings still compares the other keys.
+    const Config default_config = island.region(0).print_region().config();
     RegionSettings settings(call.storage(),
                             island,
                             {{ k_perimeters_key,
@@ -526,7 +529,7 @@ try
                                k_perimeter_odd_layers_key,
                                k_perimeter_overlap_key,
                                k_perimeter_direction_key,
-                               k_perimeter_reverse_key,
+                               default_config.has(k_perimeter_reverse_key) ? k_perimeter_reverse_key : nullptr,
                                k_overhangs_reverse_key,
                                k_overhangs_reverse_threshold_key,
                                k_min_bead_width_key,

@@ -70,8 +70,9 @@ subject to the caller's existing fill-rule operations, not a new repair engine.
 
 `normalize_mesh_expolygons()` applies the same ring operations while retaining
 explicit exterior/hole ownership. A collapsed exterior removes its entire group.
-If an exterior splits, Clipper reassigns its holes within that group without the
-small-area filtering of the general surface wrappers. Point arrays are transferred
+If an exterior splits or a hole splits into rings of opposite orientation,
+Clipper rebuilds the group without the small-area filtering of the general
+surface wrappers. Point arrays are transferred
 directly so Polygon's tolerant constructors cannot trim near-closing vertices.
 This does not add unions to the raw-ring API.
 

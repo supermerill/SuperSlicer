@@ -1971,10 +1971,9 @@ TEST_CASE("Cost seam includes a multi-region island when any source region is as
         fixture, rectangle_expolygon(20, 20, 22, 22));
     LayerRegionSetCPtrs combined_regions{fixture.region, other_region};
     REQUIRE(combined_regions.size() == 2);
-    // Choose the second pointer as assigned so a first-region-only filter is
-    // caught regardless of allocation order in this synthetic fixture.
-    LayerRegion *assigned_region = *combined_regions.begin() == fixture.region ?
-        other_region : fixture.region;
+    REQUIRE(*combined_regions.begin() == fixture.region);
+    // Assign only the second region in layer order to catch a filter that checks just the first.
+    LayerRegion *assigned_region = other_region;
     const slic3r_api::LayerRegion assigned_view(
         reinterpret_cast<const layer_region_handle *>(assigned_region));
     std::unique_ptr<LayerRegionIsland> combined(

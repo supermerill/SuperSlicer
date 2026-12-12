@@ -15,7 +15,6 @@
 
 #include <cstdint>
 #include <map>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -32,6 +31,8 @@
    LayerRegion refers to the owning Layer and PrintRegion and resolves role-specific
    flow. LayerRegionIsland groups fill surfaces and extrusion buckets inside one
    connected layer island, potentially for several compatible physical regions.
+   LayerRegionIsland::regions() returns borrowed pointers visited by increasing
+   zero-based position in their layer (see DataTreeFwd.hpp for ties).
 
    A bucket is one group's extrusion tree for a role. Inspect extrusion_buckets()
    to enumerate what was actually published, including plugin-defined role
@@ -56,6 +57,7 @@ namespace ApiInternal { struct LayerRegionAccess; }
 class LayerRegion : public PluginPropertyContainer
 {
     friend struct ApiInternal::LayerAccess;
+    friend struct LayerRegionLess;
 
 public:
     [[nodiscard]] Layer*                            layer()         { return m_layer; }
@@ -130,11 +132,15 @@ protected:
     friend class Print;
     friend struct ApiInternal::LayerRegionAccess;
 
-    LayerRegion(Layer *layer, const PrintRegion *region) : m_layer(layer), m_region(region) {}
+    // Store the caller-supplied zero-based position in the layer; reassigning print
+    // settings does not change it.
+    LayerRegion(Layer *layer, const PrintRegion *region, size_t index)
+        : m_layer(layer), m_region(region), m_index(index) {}
 
 private:
     Layer                      *m_layer;
     const PrintRegion          *m_region;
+    const size_t                m_index;
 
     // Backed up slices before they are split into top/bottom/internal.
     // Only backed up for multi-region layers or layers with elephant foot compensation.
@@ -173,8 +179,6 @@ private:
 //    // To ease debugging.
 //    std::vector<LayerExtrusionRange>;
 //#endif // NDEBUG
-
-using LayerRegionSetCPtrs = std::set<const LayerRegion*>;
 
 // LayerSlice contains one or more LayerIsland objects,
 // each LayerIsland containing a set of perimeter extrusions extruded with one particular PrintRegionConfig parameters
