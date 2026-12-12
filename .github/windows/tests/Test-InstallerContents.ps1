@@ -43,6 +43,67 @@ function New-Msi([string]$Package, [string]$Output) {
     if ($LASTEXITCODE -ne 0) { throw 'Fixture linking failed' }
 }
 
+function Test-LegacyUpgrade([string]$Msi) {
+    # Exercise the compiled MSI conditions and property assignments, without
+    # running an install sequence or removing any products from the machine.
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $installer.UILevel = 2
+    $database = $installer.OpenDatabase($Msi, 0)
+    $session = $null
+    function Get-MsiValue([string]$Query) {
+        $view = $database.OpenView($Query)
+        try {
+            [void]$view.Execute()
+            $row = $view.Fetch()
+            if ($null -eq $row -or $null -ne $view.Fetch()) { throw "Expected one row for $Query" }
+            $row.StringData(1)
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($row)
+        } finally {
+            [void]$view.Close()
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+        }
+    }
+    try {
+        $attributes = Get-MsiValue "SELECT ``Attributes`` FROM ``Upgrade`` WHERE ``UpgradeCode`` = '{EE58A199-3C77-4865-BBE9-52B9CBB2BC32}'"
+        if (-not ([int]$attributes -band 2)) { throw 'The old UpgradeCode must be detection-only' }
+        $conditions = [ordered]@{}
+        foreach ($action in 'IncludeLegacySuperSlicer', 'SetINSTALLFOLDER') {
+            $type = Get-MsiValue "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$action'"
+            if ($type -ne 51) { throw "Expected a property assignment for $action" }
+            $conditions[$action] = Get-MsiValue "SELECT ``Condition`` FROM ``InstallExecuteSequence`` WHERE ``Action`` = '$action'"
+        }
+
+        $session = $installer.OpenPackage($Msi, 1)
+        $public = '{AFD9B705-157F-4D57-8F04-40F308908135}'
+        $other = '{47BD63F4-BE18-4E0C-B32E-C36B91810865}'
+        $current = '{AF55BE8D-1AC8-417E-9C2B-540E0A60787B}'
+        foreach ($case in @(
+            @{ Legacy = ''; Current = $current; Remove = $current; Folder = ''; Expected = '' }
+            @{ Legacy = $other; Current = ''; Remove = ''; Folder = ''; Expected = '' }
+            @{ Legacy = $public; Current = ''; Remove = $public; Folder = ''; Expected = 'C:\Old\' }
+            @{ Legacy = "$other;$public"; Current = $current; Remove = "$current;$public"; Folder = 'C:\New\'; Expected = 'C:\New\' }
+        )) {
+            $session.Property('LEGACY_PRODUCTS') = $case.Legacy
+            $session.Property('WIX_UPGRADE_DETECTED') = $case.Current
+            $session.Property('LEGACY_INSTALLDIR') = 'C:\Old\'
+            $session.Property('INSTALLFOLDER') = $case.Folder
+            foreach ($action in $conditions.Keys) {
+                $result = $session.EvaluateCondition($conditions[$action])
+                if ($result -eq 0) { continue }
+                if ($result -ne 1 -or $session.DoAction($action) -ne 1) { throw "Failed to evaluate $action" }
+            }
+            if ($session.Property('WIX_UPGRADE_DETECTED') -ne $case.Remove -or $session.Property('INSTALLFOLDER') -ne $case.Expected) {
+                throw "Incorrect upgrade targets or directory for legacy products '$($case.Legacy)' and current '$($case.Current)'"
+            }
+        }
+        Write-Host 'PASS: only the public 2.7.61.10 MSI joins current upgrade targets; an existing folder takes priority'
+    } finally {
+        if ($null -ne $session) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($session) }
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($database)
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
+    }
+}
+
 function New-Zip([string]$Package, [string]$Output, [string[]]$Roots = @('SuperSlicer_fixture'), [string]$Extra = '') {
     $archive = [IO.Compression.ZipFile]::Open($Output, 'Create')
     try {
@@ -77,6 +138,7 @@ New-Package $package
 New-Item -ItemType Directory -Path "$WorkDirectory/msi" | Out-Null
 $msi = Join-Path $WorkDirectory 'msi/SuperSlicer_fixture.msi'
 New-Msi $package $msi
+Test-LegacyUpgrade $msi
 $zip = Join-Path $WorkDirectory 'portable.zip'
 New-Zip $package $zip
 Invoke-Checker $msi $package $zip

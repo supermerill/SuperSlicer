@@ -26,7 +26,30 @@
     </Property>
 
     <MediaTemplate EmbedCab="yes" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." AllowSameVersionUpgrades="yes"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+      AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize" />
+
+    <?if "@SLIC3R_APP_KEY@" = "SuperSlicer" and "@SLIC3R_GUID@" ~= "a81705b0-978a-4a7d-bf67-8671e631dd4c" ?>
+    <!-- The public 2.7.61.10 MSI predates our current UpgradeCode. Other builds
+         can share the old code, so only add this exact product to the removal list. -->
+    <?define LegacyProductCode = "{AFD9B705-157F-4D57-8F04-40F308908135}" ?>
+    <Upgrade Id="EE58A199-3C77-4865-BBE9-52B9CBB2BC32">
+      <UpgradeVersion Minimum="2.7.61" Maximum="2.7.62" OnlyDetect="yes" Property="LEGACY_PRODUCTS" />
+    </Upgrade>
+    <SetProperty Id="WIX_UPGRADE_DETECTED" Action="IncludeLegacySuperSlicer"
+      After="FindRelatedProducts" Sequence="execute" Value="{[WIX_UPGRADE_DETECTED];}$(var.LegacyProductCode)">
+      <![CDATA[NOT Installed AND LEGACY_PRODUCTS >< "$(var.LegacyProductCode)"]]>
+    </SetProperty>
+
+    <!-- 2.7.61.10 did not store InstallDir. Its launcher component locates the
+         old directory when neither a newer installation nor the caller supplied one. -->
+    <Property Id="LEGACY_INSTALLDIR">
+      <ComponentSearch Id="FindLegacyLauncher" Guid="C8328435-434E-4537-BE31-4EFB44EE5CFC" Type="file" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" After="AppSearch" Value="[LEGACY_INSTALLDIR]">
+      <![CDATA[NOT Installed AND NOT INSTALLFOLDER AND LEGACY_INSTALLDIR AND LEGACY_PRODUCTS >< "$(var.LegacyProductCode)"]]>
+    </SetProperty>
+    <?endif?>
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFilesFolder">

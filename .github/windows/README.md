@@ -105,8 +105,9 @@ extraction (`msiexec /a`, nothing installed) and requires exactly the EXE/DLL fi
 package folder, byte for byte, and the expected MSI ProductVersion. It refuses an MSI that
 would run a custom action during that extraction. For RC release files it also checks that
 the portable ZIP has a single root folder, no installer and the same EXE/DLL files. This
-compares contents only; installation and upgrade are tested separately in a VM. The
-fixture test is `.github/windows/tests/Test-InstallerContents.ps1` (Windows, WiX v3).
+compares contents only. The Windows fixture test
+`.github/windows/tests/Test-InstallerContents.ps1` also exercises the compiled MSI's
+upgrade conditions and property assignments without installing a product.
 
 Triggers, artifact names (`rc_SuperSlicer-win64`, `rc_SuperSlicer-win64.msi`,
 `nightly_SuperSlicer-win64`, `nightly_SuperSlicer-win64.msi`, `test-signed_nightly_...`) and
@@ -137,5 +138,22 @@ are included in `python -B -m unittest discover -s .github/scripts/tests -v`.
 Windows Installer compares only the first three version components. The existing MSI
 template keeps `Product Id="*"` and `AllowSameVersionUpgrades="yes"`: a rebuilt nightly
 can replace one with the same version, but this does not order nightlies chronologically
-or prevent returning to an older nightly. Installation/upgrade behavior still needs a
-VM test. RC versions and the manual-only SignPath test-signing rules are unchanged.
+or prevent returning to an older nightly.
+
+## Upgrading from the public 2.7.61.10 MSI
+
+The [2.7.61.10 Windows installer](https://github.com/supermerill/SuperSlicer/releases/tag/2.7.61.10)
+used a different `UpgradeCode`. Installing over it without removing it registers two
+products in one folder. Uninstalling the older one then deletes the newer one's files.
+
+Keep the current `SLIC3R_GUID`. The WiX template detects the old family but adds only
+the published MSI's `ProductCode` to the normal upgrade list, even if a newer build
+is also registered. The old MSI did not save `InstallDir`, so its `superslicer.exe`
+component supplies the directory when no path is already set. Windows Installer
+removes the old products inside the installation transaction, before copying files.
+
+For an end-to-end check, install the public MSI, then the candidate MSI. Check that
+there is one installed product, both shortcuts point to its launcher and the files
+match the candidate's administrative extraction. Repeat with a custom path and a
+same-version nightly. Uninstall the candidate and check the folder, shortcuts and
+installer registry entries are gone.
