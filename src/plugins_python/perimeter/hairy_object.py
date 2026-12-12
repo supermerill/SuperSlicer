@@ -6,11 +6,30 @@
 """
 HairyObject: a playful STEP_POST_PERIMETER Python plugin.
 
-The plugin registers a generic facet painting tool named "Hairy". Painted
-facets are projected to layers, intersected with each island contour, and then
-turned into tiny one-segment thin-wall extrusions that point away from the
-island. The hairs are appended after the normal perimeter bucket so perimeter
-printing stays unchanged and the decorative strokes are emitted last.
+The plugin registers a generic facet painting tool named "Hairy". For each
+layer, painted facets are projected onto the layer and widened into a mask.
+The island's outer contour, already sliced and possibly moved by XY size
+compensation, is cut with that mask, and the kept pieces are sampled into
+tiny one-segment thin-wall extrusions that point away from the island. The
+hairs are appended after the existing content of the first editable
+perimeter group so perimeter printing stays unchanged and the decorative
+strokes are emitted last.
+
+The widening distance (margin) is 0.05 mm plus the magnitude of a region's
+requested outer XY compensation, including any faded first-layer
+correction, so it is at least 0.05 mm even without compensation. The host
+projects paint from all part volumes of an object into one collection
+without identifying the source volume. A nearby unpainted wall can
+therefore be reached by the widened paint whether margins match or differ.
+Separating volumes requires a projection API that identifies the source
+volume.
+
+    _run projects the painted facets for the object and iterates painted layers.
+        _paint_polygons_to_expolygons widens the projection into a layer mask
+        (in one pass if all margins match, or per region clipped to slices
+        grown by 0.05 mm and joined).
+            _paint_margin computes a region's widening margin from settings.
+        _process_island cuts the outer contour with the mask and samples hairs.
 """
 
 from __future__ import annotations
@@ -214,27 +233,51 @@ def _hair_settings_from_region(print_view, region) -> HairSettings | None:
     )
 
 
-def _paint_polygons_to_expolygons(api, storage: int, polygons):
-    if polygons.empty():
+def _paint_margin(region, layer_idx: int, raft_layers: int) -> int:
+    """Return the widening margin in scaled integer units, computed from settings.
+
+    The margin is 0.05 mm plus |outer compensation + faded first-layer correction|.
+    """
+    config = region.print_region().config()
+    delta = config.float("xy_size_compensation", default=0.0)
+    count = config.int("first_layer_size_compensation_layers", default=1)
+    # Reproduce the nominal calculation of first_layer_addition and
+    # read_layer_settings in XYSizeCompensation.cpp for valid settings,
+    # without their range checks (layer count 1..30) or thin-wall protections.
+    # The first raft_layers object layers skip the addition but count toward
+    # the fade. The raft itself is not part of the object layer list.
+    if raft_layers <= layer_idx < count:
+        delta += (count - layer_idx) * config.float("first_layer_size_compensation", default=0.0) / count
+    return PAINT_MASK_MARGIN_SCALED + scale_i(abs(delta))
+
+
+def _paint_polygons_to_expolygons(api, storage: int, polygons, layer, layer_idx: int, raft_layers: int):
+    """Return the widened paint mask, or None if the layer has no regions.
+
+    The mask is a new collection allocated in storage and may be empty.
+    The caller must free it.
+    """
+    regions = [(region, _paint_margin(region, layer_idx, raft_layers)) for region in layer.regions()]
+    if not regions:
         return None
     clip = api.clipper(storage)
-    operand = clip(polygons)
-    try:
-        # Facet painting on a vertical wall projects to a very narrow polygon,
-        # often right on the island boundary. Expand the mask a little before
-        # converting it to ExPolygons so clipping the island contour is stable
-        # and does not depend on exact coincident-edge behavior in Clipper.
-        expanded = clip.offset(operand, PAINT_MASK_MARGIN_SCALED)
-        try:
-            merged = clip.union(expanded)
-            try:
+    with clip(polygons) as operand:
+        # A vertical facet can project to a line, so both branches widen the
+        # projection before taking the union. Equal margins allow a single pass.
+        if all(margin == regions[0][1] for _, margin in regions):
+            with clip.offset(operand, regions[0][1]) as expanded, clip.union(expanded) as merged:
                 return merged.to_expolygon_collection()
-            finally:
-                merged.free_from_storage()
-        finally:
-            expanded.free_from_storage()
-    finally:
-        operand.free_from_storage()
+
+        # Cut each widened projection to its region's slices grown by 0.05 mm so
+        # the cut edge does not coincide with the region's contour.
+        with clip.empty() as masks:
+            for region, margin in regions:
+                with clip.offset(operand, margin) as expanded, clip(region.slices()) as slices:
+                    with clip.offset(slices, PAINT_MASK_MARGIN_SCALED) as area:
+                        with clip.intersection(expanded, area) as part:
+                            masks.concat_replace(part)
+            with clip.union(masks) as merged:
+                return merged.to_expolygon_collection()
 
 
 def _contour_piece_collection(api, storage: int, contour, paint_expolygons):
@@ -320,6 +363,10 @@ class HairyObjectPlugin(PluginPipeline[PostPerimeterBatch, Session]):
                 used_config_key(HAIR_DENSITY_KEY, RAW_CO_FLOAT, RAW_CONTAINER_TYPE_REGION, RAW_PRESET_TYPE_FFF_PRINT),
                 used_config_key("perimeter_extruder", RAW_CO_INT),
                 used_config_key("nozzle_diameter", RAW_CO_VECTOR_FLOAT),
+                used_config_key("xy_size_compensation", RAW_CO_FLOAT, RAW_CONTAINER_TYPE_REGION, RAW_PRESET_TYPE_FFF_PRINT),
+                used_config_key("first_layer_size_compensation", RAW_CO_FLOAT, RAW_CONTAINER_TYPE_REGION, RAW_PRESET_TYPE_FFF_PRINT),
+                used_config_key("first_layer_size_compensation_layers", RAW_CO_INT, RAW_CONTAINER_TYPE_REGION, RAW_PRESET_TYPE_FFF_PRINT),
+                used_config_key("raft_layers", RAW_CO_INT),
             ],
             defined_config_keys=[HAIR_LENGTH_KEY, HAIR_DENSITY_KEY],
         )
@@ -395,9 +442,11 @@ class HairyObjectPlugin(PluginPipeline[PostPerimeterBatch, Session]):
         execution.call.serial_for(0, batch.object_count(), one_object)
 
     def _run(self, ctx, call: PluginCall, storage: int) -> None:
-        """Project paint and add strokes to matching islands on this object only."""
+        """Project the painting for one object, build the mask for each painted layer
+        with regions, and append hairs to eligible islands."""
         call.throw_if_cancelled()
         obj = ctx.post_perimeter_object()
+        raft_layers = max(0, obj.config().int("raft_layers", default=0))
         painted_by_layer = ctx.project_painting_to_polygons(PAINT_KEY, RAW_FACET_PAINTING_ENFORCER)
         try:
             for layer_idx, layer in enumerate(obj.layers()):
@@ -405,7 +454,9 @@ class HairyObjectPlugin(PluginPipeline[PostPerimeterBatch, Session]):
                 if layer_idx >= len(painted_by_layer) or painted_by_layer[layer_idx].empty():
                     continue
 
-                paint_expolygons = _paint_polygons_to_expolygons(self.api, storage, painted_by_layer[layer_idx])
+                paint_expolygons = _paint_polygons_to_expolygons(
+                    self.api, storage, painted_by_layer[layer_idx], layer, layer_idx, raft_layers
+                )
                 if paint_expolygons is None:
                     continue
                 try:
