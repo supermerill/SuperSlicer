@@ -88,6 +88,11 @@
            |-- classify_nfp_position() [probe the hole, frame and bed limits]
            `-- measure_nfp_overlap() and touches_within_tolerance() [check the placed square against the frame and bed]
 
+       Convex IFP and bed types
+           |-- ifp_convex() and ifp_convex_convex() [find where the moving part fits on each bed]
+           |-- measure_nfp_overlap() [compare the inner-fit polygon (IFP) with exact limits on straight beds]
+           `-- classify_nfp_position() and measure_nfp_overlap() [compare positions with actual diamond placements]
+
        check_nfp()
            |-- [once: prepare]
            |   |-- diff_ex() [area outside the bed]
@@ -732,6 +737,99 @@ TEST_CASE("Placement in and around a fixed frame", "[arrange2][nfp-placement]")
             CHECK(measure_nfp_overlap(ClipperLib::ctDifference, offset_ex(placed, tolerance), surface) == (probe.x <= -2));
             CHECK(measure_nfp_overlap(ClipperLib::ctDifference, offset_ex(placed, -tolerance), surface) == (probe.x == -3));
         }
+    }
+}
+
+// The inner-fit polygon contains the positions of the highest, rightmost reference
+// vertex for which the whole moving part fits on the bed, including edge contact.
+TEST_CASE("Convex IFP and bed types", "[arrange2][nfp-ifp]")
+{
+    using namespace Slic3r;
+
+    // The triangle's reference vertex is (9,1) (maximum Y, then maximum X).
+    // From there it extends 2 mm left, 4 mm right and 4 mm down.
+    const Polygon triangle{Point::new_scale(7, -3), Point::new_scale(13, -3), Point::new_scale(9, 1)};
+    SECTION("RectangleBed") {
+        const arr2::RectangleBed bed{BoundingBox{Point::new_scale(30, -10), Point::new_scale(50, 0)}};
+        const Polygon expected = BoundingBox{Point::new_scale(32, -6), Point::new_scale(46, 0)}.polygon();
+        // ArrangeBed is a variant over bed types and must give the same result as the bed it holds.
+        for (bool variant : {false, true}) {
+            const char *bed_type = variant ? "ArrangeBed(RectangleBed)" : "RectangleBed";
+            CAPTURE(bed_type);
+            const ExPolygons region = variant ? ifp_convex(arr2::ArrangeBed{bed}, triangle) : ifp_convex(bed, triangle);
+            CHECK_FALSE(measure_nfp_overlap(ClipperLib::ctXor, region, {ExPolygon{expected}}));
+            // XOR checks geometry, but ExPolygon also requires a counterclockwise outer contour (positive signed area).
+            for (const ExPolygon &component : region)
+                CHECK(component.contour.area() > 0.);
+        }
+    }
+    SECTION("RectangleBed narrower than the triangle") {
+        const arr2::RectangleBed bed{scale_i(5.), scale_i(10.)};
+        // The 6 mm wide triangle cannot fit on a 5 mm wide bed.
+        // Absolute values keep a clockwise contour's negative area from hiding a nonempty region.
+        double total_area = 0.;
+        for (const ExPolygon &component : ifp_convex(bed, triangle))
+            total_area += std::abs(component.area());
+        CHECK(total_area == 0.);
+    }
+    SECTION("Triangular bed") {
+        const Polygon bed{Point::new_scale(0, 0), Point::new_scale(20, 0), Point::new_scale(0, 20)};
+        // All offsets from the reference satisfy x+y <= 0, so the hypotenuse still requires only x+y <= 20.
+        // The other edges require x >= 2 and y >= 4.
+        const Polygon expected{Point::new_scale(2, 4), Point::new_scale(16, 4), Point::new_scale(2, 18)};
+        const Polygon region = ifp_convex_convex(bed, triangle);
+        CHECK_FALSE(measure_nfp_overlap(ClipperLib::ctXor, {ExPolygon{region}}, {ExPolygon{expected}}));
+        // XOR does not check the positive signed area required for a counterclockwise outer contour.
+        CHECK(region.area() > 0.);
+    }
+    SECTION("CircleBed") {
+        const Point center = Point::new_scale(20, 30);
+        const arr2::CircleBed bed{center, scale_i(10.)};
+        const ExPolygons surface = arr2::to_expolygons(bed);
+        const Point reference = Point::new_scale(0, 1);
+        const Polygon diamond{Point::new_scale(0, -1), Point::new_scale(1, 0), reference, Point::new_scale(-1, 0)};
+        const ExPolygons region = ifp_convex(bed, diamond);
+        const coord_t tolerance = scale_i(BuildVolume::BedEpsilon);
+
+        // The inscribed 24-sided polygon starts 10 mm right of center. The diamond's
+        // right tip meets that vertex when its top is 9 mm right and 1 mm up.
+        // At (8.9,2) the tip (9.9,1) fits in the disk but crosses the first edge at x = 10 - tan(7.5 degrees).
+        for (const auto &[probe, classification] : {std::pair{Point::new_scale(8, 1), 1},
+                                                    std::pair{Point::new_scale(9, 1), -1},
+                                                    std::pair{Point::new_scale(10, 1), 0},
+                                                    std::pair{Point::new_scale(8.9, 2), 0}}) {
+            const Point position = center + probe;
+            const Point translation = position - reference;
+            CAPTURE(position, translation);
+            CHECK(classify_nfp_position(region, position) == classification);
+            ExPolygons placed{ExPolygon{diamond}};
+            placed.front().translate(translation);
+            CHECK(measure_nfp_overlap(ClipperLib::ctDifference, placed, surface) == (classification == 0));
+            // Only the expanded diamond crosses the bed edge at contact.
+            if (classification == -1) {
+                CHECK(measure_nfp_overlap(ClipperLib::ctDifference, offset_ex(placed, tolerance), surface));
+                CHECK_FALSE(measure_nfp_overlap(ClipperLib::ctDifference, offset_ex(placed, -tolerance), surface));
+            }
+        }
+
+        // Each IFP vertex must place all diamond vertices inside the disk within BedEpsilon.
+        // Checking vertices suffices because the IFP and the disk are convex.
+        for (const ExPolygon &component : region)
+            for (const Point &position : component.contour.points) {
+                const Point translation = position - reference;
+                CAPTURE(position, translation);
+                for (const Point &vertex : diamond.points) {
+                    const Point placed = vertex + translation;
+                    CAPTURE(placed);
+                    CHECK(placed.distance_to(center) <= scale_i(10.) + tolerance);
+                }
+            }
+    }
+    SECTION("InfiniteBed") {
+        // An unbounded bed has no limiting contour.
+        const arr2::InfiniteBed bed;
+        CHECK(ifp_convex(bed, triangle).empty());
+        CHECK(ifp_convex(arr2::ArrangeBed{bed}, triangle).empty());
     }
 }
 
