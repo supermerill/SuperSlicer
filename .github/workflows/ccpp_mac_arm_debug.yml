@@ -5,69 +5,35 @@ on:
     branches:
       - debug_macos
 
+permissions:
+  contents: read
+
 jobs:
   build_dep:
     runs-on: macos-15
 
     steps:
-    - uses: actions/checkout@v3
-    - name: New cmake
-      run: cmake --version
-    - name: Setup cmake
-      uses: jwlawson/actions-setup-cmake@v2
+    - uses: actions/checkout@v4
       with:
-        cmake-version: "3.31.x"
-    - name: Use cmake
-      run: cmake --version
-    - name: Install Autoconf
-      run: |
-        brew update
-        brew install autoconf
-    - name: check autoconf version
-      run: autoconf --version
-    - name: update automake for mpfr
-      run: |
-        curl -O -L https://github.com/supermerill/SuperSlicer_deps/releases/download/automake/automake-1.16.5.tar.gz
-        tar -xzf automake-1.16.5.tar.gz
-        cd automake-*
-        ./configure
-        make
-        sudo make install
-        automake --version
-    - name: Install makeinfo
-      run: brew install texinfo
-    - name: mkdir in deps
-      run: mkdir deps/build
-    - name: dep cache
-      id: cache-action
-      uses: actions/cache@v3
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: ./.github/actions/macos-deps
       with:
-        key: macos_arm_debug_2.7.63
-        path: deps/build/destdir
-    - if: steps.cache-action.outputs.cache-hit != 'true'
-      name: build deps if new cache
-      run: ./BuildMacOS.sh -bad
+        debug: 'true'
 
   build:
     runs-on: macos-15
     needs: build_dep
 
     steps:
-    - uses: actions/checkout@v3
-    - name: New cmake
-      run: cmake --version
-    - name: Setup cmake
-      uses: jwlawson/actions-setup-cmake@v2
+    - uses: actions/checkout@v4
       with:
-        cmake-version: "3.31.x"
-    - name: Use cmake
-      run: cmake --version
-    - name: dep cache
-      id: cache-action
-      uses: actions/cache@v3
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: ./.github/actions/macos-deps
       with:
-        key: macos_arm_debug_2.7.63
-        path: deps/build/destdir
+        debug: 'true'
+        restore-only: 'true'
     - name: build slicer
       run: ./BuildMacOS.sh -basiv
     - name: Upload artifact

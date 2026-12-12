@@ -1,0 +1,70 @@
+name: macOS dependencies
+description: Build the native dependency prefix on a cache miss, or require it in the application job.
+inputs:
+  debug:
+    description: Build Debug dependencies instead of the shared nightly/RC set
+    default: 'false'
+  restore-only:
+    description: Require an exact cache hit, without installing tools or compiling
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - uses: jwlawson/actions-setup-cmake@v2
+      with:
+        cmake-version: '3.31.x'
+    - name: Identify the macOS toolchain
+      id: tools
+      shell: bash
+      run: |
+        os=$(sw_vers -productVersion)
+        xcode=$(xcodebuild -version | awk '/^Build version / {print $3}')
+        sdk=$(xcrun --sdk macosx --show-sdk-version)
+        cmake_version=$(cmake --version | awk 'NR == 1 {print $3}')
+        test -n "$xcode" && test -n "$cmake_version" || exit 1
+        echo "id=macos-${os%%.*}-$(uname -m)-xcode$xcode-sdk$sdk-cmake$cmake_version" >> "$GITHUB_OUTPUT"
+    - name: Restore macOS dependencies
+      id: cache-action
+      uses: actions/cache/restore@v4
+      with:
+        path: deps/build/destdir
+        key: ${{ steps.tools.outputs.id }}-${{ inputs.debug == 'true' && 'debug' || 'release' }}-deps-v1-${{ hashFiles('deps/CMakeLists.txt', 'deps/+*/**', 'deps/autobuild.cmake', 'cmake/modules/**', 'deps/macos.sh', '.github/actions/macos-deps/action.yml') }}
+        fail-on-cache-miss: ${{ inputs.restore-only }}
+    - name: Require the producer's cache in the application job
+      if: inputs.restore-only == 'true' && steps.cache-action.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        echo '::error::No exact macOS dependency cache. Re-run the dependency job first.'
+        exit 1
+    - name: Install dependency tools and build libraries
+      if: inputs.restore-only != 'true' && steps.cache-action.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        DEBUG_DEPS: ${{ inputs.debug }}
+      run: |
+        brew update
+        brew install autoconf texinfo
+        # MPFR requires this Automake version.
+        (
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/supermerill/SuperSlicer_deps/releases/download/automake/automake-1.16.5.tar.gz
+          echo '07bd24ad08a64bc17250ce09ec56e921d6343903943e99ccf63bbf0705e34605  automake-1.16.5.tar.gz' | shasum -a 256 -c -
+          tar -xzf automake-1.16.5.tar.gz
+          cd automake-1.16.5
+          ./configure
+          make
+          sudo make install
+        )
+        automake --version
+        makeinfo --version
+        flags=-d
+        if [[ $(uname -m) == arm64 ]]; then flags+=a; fi
+        if [[ $DEBUG_DEPS == true ]]; then flags+=b; fi
+        ./BuildMacOS.sh "$flags"
+    - name: Save macOS dependencies
+      if: inputs.restore-only != 'true' && steps.cache-action.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: deps/build/destdir
+        key: ${{ steps.cache-action.outputs.cache-primary-key }}
