@@ -39,6 +39,7 @@
 #include <boost/geometry/geometries/multi_polygon.hpp>
 #include <boost/geometry/algorithms/convert.hpp>
 
+#include <algorithm>
 #include <random>
 
 /* Test arrangement geometry and placement rules with small polygon fixtures.
@@ -56,6 +57,14 @@
        prusa_parts()
            |-- offset_ex() [optional fixture inflation]
            `-- Geometry::convex_hull()
+
+       NFP reference tests
+           |-- nfp_l_shape() and nfp_frame() [build an L and a square with a hole]
+           |-- reference_vertex() and min_vertex() [compare vertices by Y, then X]
+           |-- decompose() [split the L into convex pieces]
+           |-- DecomposedShape::reference_vertex() [check the whole L after each transform]
+           |-- DecomposedShape::reference_vertex(idx) and min_vertex(idx) [check each rectangle]
+           `-- dotperp() [check the sign and scale of the cross product]
 
        check_nfp()
            |-- [once: prepare]
@@ -89,6 +98,12 @@
    Fixtures own their geometry. A one-point contour is not a valid Polygon, so
    that case cannot be used to exercise the native placement search.
 */
+
+// Return a concave L with two 12 mm arms, each 4 mm wide.
+static Slic3r::Polygon nfp_l_shape();
+
+// Return a 16 mm square with a clockwise 8 mm square hole at its centre.
+static Slic3r::ExPolygon nfp_frame();
 
 template<class ArrItem = Slic3r::arr2::ArrangeItem>
 static std::vector<ArrItem> prusa_parts(double infl = 0.) {
@@ -383,6 +398,98 @@ static bool measure_nfp_overlap(ClipperLib::ClipType operation,
     ClipperLib::Paths result;
     REQUIRE(clipper.Execute(operation, result, ClipperLib::pftNonZero));
     return !result.empty();
+}
+
+// A candidate placement moves reference_vertex() (maximum Y, then maximum X) to the candidate point.
+TEST_CASE("NFP references and transforms", "[arrange2][nfp-ref]")
+{
+    using namespace Slic3r;
+
+    const Point translation = Point::new_scale(100, 70);
+    Polygon a = nfp_l_shape();
+    a.translate(translation);
+    const Point top = Point::new_scale(104, 82);
+
+    // Changing the first vertex must not change either extreme in (Y, X) order.
+    for (size_t first = 0; first < a.points.size(); ++first) {
+        CAPTURE(first);
+        CHECK(reference_vertex(a) == top);
+        CHECK(min_vertex(a) == Point::new_scale(100, 70));
+        std::rotate(a.points.begin(), a.points.begin() + 1, a.points.end());
+    }
+
+    // Ordering by X first would select different vertices at both ends.
+    const Polygon triangle{Point::new_scale(2, 0), Point::new_scale(10, 1), Point::new_scale(0, 5)};
+    CHECK(reference_vertex(triangle) == Point::new_scale(0, 5));
+    CHECK(min_vertex(triangle) == Point::new_scale(2, 0));
+
+    ExPolygon frame = nfp_frame();
+    CHECK(reference_vertex(frame) == Point::new_scale(16, 16));
+
+    // The frame reaches the same height as the L but lies farther left.
+    frame.translate(Point::new_scale(-30, 66));
+    CHECK(reference_vertex(Polygons{a, frame.contour}) == top);
+    CHECK(reference_vertex(Polygons{frame.contour, a}) == top);
+    CHECK(reference_vertex(ExPolygons{ExPolygon(a), frame}) == top);
+    CHECK(reference_vertex(ExPolygons{frame, ExPolygon(a)}) == top);
+
+    // One millimetre higher, the frame must win regardless of X.
+    frame = nfp_frame();
+    frame.translate(Point::new_scale(-30, 67));
+    const Point frame_top = Point::new_scale(-14, 83);
+    CHECK(reference_vertex(Polygons{a, frame.contour}) == frame_top);
+    CHECK(reference_vertex(Polygons{frame.contour, a}) == frame_top);
+    CHECK(reference_vertex(ExPolygons{ExPolygon(a), frame}) == frame_top);
+    CHECK(reference_vertex(ExPolygons{frame, ExPolygon(a)}) == frame_top);
+
+    // DecomposedShape stores the reference vertex and must recompute it after rotation or translation.
+    arr2::DecomposedShape shape = arr2::decompose(nfp_l_shape());
+    CHECK(shape.reference_vertex() == Point::new_scale(4, 12));
+    shape.rotation(PI / 2);
+    CHECK(shape.reference_vertex() == Point::new_scale(0, 12));
+    shape.translation(translation);
+    CHECK(shape.reference_vertex() == Point::new_scale(100, 82));
+
+    // Split the L explicitly so each piece has known extrema independent of triangulation.
+    arr2::DecomposedShape pieces(Polygons{
+        Polygon{Point::new_scale(0, 0), Point::new_scale(12, 0), Point::new_scale(12, 4), Point::new_scale(0, 4)},
+        Polygon{Point::new_scale(0, 4), Point::new_scale(4, 4), Point::new_scale(4, 12), Point::new_scale(0, 12)}});
+    CHECK(pieces.reference_vertex(0) == Point::new_scale(12, 4));
+    CHECK(pieces.min_vertex(0) == Point::new_scale(0, 0));
+    CHECK(pieces.reference_vertex(1) == Point::new_scale(4, 12));
+    CHECK(pieces.min_vertex(1) == Point::new_scale(0, 4));
+    pieces.rotation(PI / 2);
+    CHECK(pieces.reference_vertex(0) == Point::new_scale(0, 12));
+    CHECK(pieces.min_vertex(0) == Point::new_scale(-4, 0));
+    CHECK(pieces.reference_vertex(1) == Point::new_scale(-4, 4));
+    CHECK(pieces.min_vertex(1) == Point::new_scale(-12, 0));
+    pieces.translation(translation);
+    CHECK(pieces.reference_vertex(0) == Point::new_scale(100, 82));
+    CHECK(pieces.min_vertex(0) == Point::new_scale(96, 70));
+    CHECK(pieces.reference_vertex(1) == Point::new_scale(96, 74));
+    CHECK(pieces.min_vertex(1) == Point::new_scale(88, 70));
+
+    // dotperp() in NFP.hpp computes the 2D cross product ax*by - ay*bx, so scaling both vectors squares the scale factor.
+    const Vec2crd u = Point::new_scale(5, 3);
+    const Vec2crd v = Point::new_scale(-2, 4);
+    CHECK(dotperp(u, v) == 26'000'000'000'000LL);
+    CHECK(dotperp(v, u) == -26'000'000'000'000LL);
+    CHECK(dotperp(u, Point::new_scale(10, 6)) == 0);
+}
+
+static Slic3r::Polygon nfp_l_shape()
+{
+    using namespace Slic3r;
+    return Polygon{Point::new_scale(0, 0), Point::new_scale(12, 0), Point::new_scale(12, 4),
+                   Point::new_scale(4, 4), Point::new_scale(4, 12), Point::new_scale(0, 12)};
+}
+
+static Slic3r::ExPolygon nfp_frame()
+{
+    using namespace Slic3r;
+    return ExPolygon{
+        Polygon{Point::new_scale(0, 0), Point::new_scale(16, 0), Point::new_scale(16, 16), Point::new_scale(0, 16)},
+        Polygon{Point::new_scale(4, 4), Point::new_scale(4, 12), Point::new_scale(12, 12), Point::new_scale(12, 4)}};
 }
 
 TEST_CASE("NFP contact measurement distinguishes contact, gap and overlap", "[arrange2]")
