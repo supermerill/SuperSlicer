@@ -77,6 +77,17 @@
            |-- ClipperLib::PointInPolygon() [classify three positions against the returned contour]
            `-- measure_nfp_overlap() and touches_within_tolerance() [check the placed triangle against the rectangle]
 
+       Placement of two concave L shapes
+           |-- calculate_nfp_unnormalized() and calculate_nfp() [find forbidden positions of the moving envelope]
+           |-- contains() and classify_nfp_position() [probe the raw contours and the region on the infinite bed]
+           `-- measure_nfp_overlap() and touches_within_tolerance() [check the original L shapes]
+
+       Placement in and around a fixed frame
+           |-- calculate_nfp() [find forbidden positions on an infinite bed or allowed positions on a rectangle]
+           |-- measure_nfp_overlap() [compare the whole region with squares derived from the frame and bed]
+           |-- classify_nfp_position() [probe the hole, frame and bed limits]
+           `-- measure_nfp_overlap() and touches_within_tolerance() [check the placed square against the frame and bed]
+
        check_nfp()
            |-- [once: prepare]
            |   |-- diff_ex() [area outside the bed]
@@ -115,6 +126,10 @@ static Slic3r::Polygon nfp_l_shape();
 
 // Return a 16 mm square with a clockwise 8 mm square hole at its centre.
 static Slic3r::ExPolygon nfp_frame();
+
+// Classify a candidate reference position using the ClipperLib::PointInPolygon convention:
+// 1 inside, -1 on an outer contour or hole boundary, 0 outside.
+static int classify_nfp_position(const Slic3r::ExPolygons &region, const Slic3r::Point &position);
 
 template<class ArrItem = Slic3r::arr2::ArrangeItem>
 static std::vector<ArrItem> prusa_parts(double infl = 0.) {
@@ -592,6 +607,144 @@ TEST_CASE("Absolute convex NFP", "[arrange2][nfp-convex]")
             CHECK(measure_nfp_overlap(ClipperLib::ctIntersection, {ExPolygon{fixed}}, placed) == (classification == 1));
         }
     }
+}
+
+// Check the fixed shape against the moving envelope, the outline used for placement.
+// This outline may differ from the moving part's shape.
+TEST_CASE("Placement of two concave L shapes", "[arrange2][nfp-placement]")
+{
+    using namespace Slic3r;
+
+    const Point origin = Point::new_scale(100, 70);
+    ExPolygons fixed{ExPolygon{nfp_l_shape()}};
+    fixed.front().translate(origin);
+    const std::array<arr2::ArrangeItem, 1> obstacles{arr2::ArrangeItem{fixed}};
+    const Polygon envelope{Point::new_scale(0, 0), Point::new_scale(4, 0), Point::new_scale(4, 1),
+                           Point::new_scale(1, 1), Point::new_scale(1, 4), Point::new_scale(0, 4)};
+    const Point reference = Point::new_scale(1, 4);
+    arr2::ArrangeItem moving{envelope};
+    bool separate_envelope = false;
+    SECTION("The shape is its own envelope") {}
+    SECTION("Only the envelope reaches the fixed L at offset (1,-2)") {
+        separate_envelope = true;
+        const BoundingBox unit_square{Point::new_scale(0, 0), Point::new_scale(1, 1)};
+        arr2::set_shape(moving, ExPolygons{ExPolygon{unit_square.polygon()}});
+        arr2::set_envelope(moving, ExPolygons{ExPolygon{envelope}});
+    }
+    const char *bed_type = "InfiniteBed";
+    CAPTURE(bed_type, separate_envelope);
+
+    // Test the merged contours before the infinite bed's union_ex() can change them.
+    const Polygons raw = arr2::calculate_nfp_unnormalized(moving, crange(obstacles));
+    const ExPolygons forbidden = arr2::calculate_nfp(moving, arr2::default_context(obstacles), arr2::InfiniteBed{});
+    const coord_t tolerance = scale_i(BuildVolume::BedEpsilon);
+    // At (12,1) the left edge touches the fixed horizontal arm's end. Two BedEpsilons left must overlap, right must clear.
+    const Point edge = Point::new_scale(12, 1);
+    const Point step{2 * tolerance, 0};
+    // The gaps at (5,5) and (-2,-2) distinguish the fixed and moving Ls from their convex hulls.
+    for (const auto &[offset, expected] : {std::pair{Point::new_scale(0, 0), 1},
+                                          std::pair{Point::new_scale(3, 5), 1},
+                                          std::pair{Point::new_scale(1, -2), 1},
+                                          std::pair{Point::new_scale(4, 4), -1},
+                                          std::pair{Point::new_scale(9, 4), -1},
+                                          std::pair{Point::new_scale(12, 4), -1},
+                                          std::pair{Point::new_scale(-1, -2), -1},
+                                          std::pair{Point::new_scale(5, 5), 0},
+                                          std::pair{Point::new_scale(13, 1), 0},
+                                          std::pair{Point::new_scale(-2, -2), 0},
+                                          std::pair{Point(edge - step), 1},
+                                          std::pair{Point(edge + step), 0}}) {
+        const Point translation = origin + offset;
+        const Point position = translation + reference;
+        CAPTURE(offset, position, translation);
+        CHECK(Slic3r::contains(raw, position, false) == (expected == 1));
+        CHECK(Slic3r::contains(raw, position, true) == (expected != 0));
+        CHECK(classify_nfp_position(forbidden, position) == expected);
+
+        // Move the original envelope independently of the computed region.
+        ExPolygons placed{ExPolygon{envelope}};
+        placed.front().translate(translation);
+        CHECK(measure_nfp_overlap(ClipperLib::ctIntersection, fixed, placed) == (expected == 1));
+        if (expected == -1)
+            CHECK(touches_within_tolerance(fixed, offset_ex(placed, tolerance), offset_ex(placed, -tolerance)));
+    }
+}
+
+// Check that the region gives forbidden positions of the reference vertex on an infinite bed
+// and admissible positions on a finite bed, including those inside the frame's hole.
+TEST_CASE("Placement in and around a fixed frame", "[arrange2][nfp-placement]")
+{
+    using namespace Slic3r;
+
+    const ExPolygons fixed{nfp_frame()};
+    const std::array<arr2::ArrangeItem, 1> obstacles{arr2::ArrangeItem{fixed}};
+    const Point reference = Point::new_scale(2, 2);
+    const Polygon square = BoundingBox{Point::new_scale(0, 0), reference}.polygon();
+    const arr2::ArrangeItem moving{square};
+    const BoundingBox bed{Point::new_scale(-4, -4), Point::new_scale(20, 20)};
+    const coord_t tolerance = scale_i(BuildVolume::BedEpsilon);
+
+    // The square extends 2 mm left and down from its reference. This shifts the frame's
+    // upper limits outwards and the hole's lower limits inwards by 2 mm.
+    Polygon outer = BoundingBox{Point::new_scale(0, 0), Point::new_scale(18, 18)}.polygon();
+    Polygon inner = BoundingBox{Point::new_scale(6, 6), Point::new_scale(12, 12)}.polygon();
+    ExPolygons region;
+    bool finite = false;
+    SECTION("InfiniteBed: forbidden positions") {
+        region = arr2::calculate_nfp(moving, arr2::default_context(obstacles), arr2::InfiniteBed{});
+        // The free square forms a clockwise hole in the forbidden region.
+        inner.reverse();
+        const ExPolygons expected{ExPolygon{outer, inner}};
+        CHECK_FALSE(measure_nfp_overlap(ClipperLib::ctXor, region, expected));
+    }
+    SECTION("RectangleBed: admissible positions") {
+        finite = true;
+        region = arr2::calculate_nfp(moving, arr2::default_context(obstacles), arr2::RectangleBed{bed});
+        const Polygon limits = BoundingBox{Point::new_scale(-2, -2), Point::new_scale(20, 20)}.polygon();
+        // The frame's outer limit forms a clockwise hole in the admissible region.
+        outer.reverse();
+        const ExPolygons expected{ExPolygon{limits, outer}, ExPolygon{inner}};
+        CHECK_FALSE(measure_nfp_overlap(ClipperLib::ctXor, region, expected));
+    }
+
+    const char *bed_type = finite ? "RectangleBed" : "InfiniteBed";
+    CAPTURE(bed_type);
+    // Each row gives the reference X and its classification on the infinite and rectangular beds.
+    struct Probe { int x, forbidden, admissible; };
+    for (const Probe probe : {Probe{9, 0, 1}, Probe{6, -1, -1}, Probe{5, 1, 0}, Probe{0, -1, -1},
+                              Probe{-1, 0, 1}, Probe{-2, 0, -1}, Probe{-3, 0, 0}}) {
+        const Point position = Point::new_scale(probe.x, 9);
+        const Point translation = position - reference;
+        CAPTURE(position, translation);
+        CHECK(classify_nfp_position(region, position) == (finite ? probe.admissible : probe.forbidden));
+
+        // Contact with the frame's outer wall or hole wall means the same on both beds.
+        ExPolygons placed{ExPolygon{square}};
+        placed.front().translate(translation);
+        CHECK(measure_nfp_overlap(ClipperLib::ctIntersection, fixed, placed) == (probe.forbidden == 1));
+        if (probe.forbidden == -1)
+            CHECK(touches_within_tolerance(fixed, offset_ex(placed, tolerance), offset_ex(placed, -tolerance)));
+
+        // At x = -2 only the expanded square crosses the left bed edge. At x = -3 even the shrunken square crosses it.
+        if (finite) {
+            const ExPolygons surface{ExPolygon{bed.polygon()}};
+            CHECK(measure_nfp_overlap(ClipperLib::ctDifference, placed, surface) == (probe.x == -3));
+            CHECK(measure_nfp_overlap(ClipperLib::ctDifference, offset_ex(placed, tolerance), surface) == (probe.x <= -2));
+            CHECK(measure_nfp_overlap(ClipperLib::ctDifference, offset_ex(placed, -tolerance), surface) == (probe.x == -3));
+        }
+    }
+}
+
+static int classify_nfp_position(const Slic3r::ExPolygons &region, const Slic3r::Point &position)
+{
+    bool boundary = false;
+    for (const Slic3r::ExPolygon &component : region) {
+        if (component.contains(position, false))
+            return 1;
+        if (component.contains(position, true))
+            boundary = true;
+    }
+    return boundary ? -1 : 0;
 }
 
 static Slic3r::Polygon nfp_l_shape()
