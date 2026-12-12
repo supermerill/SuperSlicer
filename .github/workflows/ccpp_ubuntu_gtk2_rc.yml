@@ -43,28 +43,10 @@ jobs:
       with:
         ref: ${{ inputs.source_sha || github.sha }}
         persist-credentials: false
-    - name: Setup cmake
-      uses: jwlawson/actions-setup-cmake@v2
+    - uses: ./.github/actions/linux-deps
       with:
-        cmake-version: '3.16.x'
-    - name: update clock
-      run: sudo hwclock -s
-    - name: update apt
-      run: sudo apt update
-    - name: install gtk2
-      run: sudo apt install libgtk2.0-dev
-    - name: install libs
-      run: sudo ./BuildLinux.sh -u
-    - name: dep cache
-      id: cache-action
-      uses: actions/cache@v4
-      with:
-        key: ubu_gtk2_2.7.63
-        path: deps/build/destdir
-    - if: steps.cache-action.outputs.cache-hit != 'true'
-      name: build deps if new cache
-      run: ./BuildLinux.sh -gd
-    - name: slicer, tar & appimage
+        gtk: gtk2
+    - name: Build slicer, tar and AppImage
       run: ./BuildLinux.sh -gsi
     - name: Upload artifact
       uses: actions/upload-artifact@v4

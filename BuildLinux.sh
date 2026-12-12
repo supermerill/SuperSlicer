@@ -192,47 +192,7 @@ fi
 
 if [[ -n "$BUILD_DEPS" ]]
 then
-    if [[ -n $BUILD_WIPE ]]
-    then
-       echo -e "\n wiping deps/build directory...\n"
-       rm -fr deps/build
-       echo -e " ... done\n"
-    fi
-    # mkdir build in deps
-    if [ ! -d "deps/build" ]
-    then
-        mkdir deps/build
-    fi
-    echo -e "[1/8] Configuring dependencies ...\n"
-    BUILD_ARGS=""
-    if [[ -n "$FOUND_GTK3_DEV" ]]
-    then
-        BUILD_ARGS="-DDEP_WX_GTK3=ON"
-    else
-        BUILD_ARGS="-DDEP_WX_GTK3=OFF"
-    fi
-    if [[ -n "$BUILD_DEBUG" ]]
-    then
-        # have to build deps with debug & release or the cmake won't find evrything it needs
-    if [ ! -d "deps/build/release" ]
-    then
-        mkdir deps/build/release
-    fi
-        pushd deps/build/release > /dev/null
-        cmake ../.. -DDESTDIR="../destdir" $BUILD_ARGS
-        popd > /dev/null
-        BUILD_ARGS="${BUILD_ARGS} -DCMAKE_BUILD_TYPE=Debug"
-    fi
-
-    pushd deps/build > /dev/null
-    cmake .. $BUILD_ARGS
-    echo -e "\n ... done\n"
-
-    echo -e "\n[2/8] Building dependencies...\n"
-    # make deps
-    make -j$NCORES
-    popd > /dev/null
-    echo -e "\n ... done\n"
+    source ./deps/linux.sh
 fi
 
 if [[ -n "$BUILD_CLEANDEPEND" ]]

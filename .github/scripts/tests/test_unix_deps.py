@@ -60,3 +60,24 @@ class UnixDependencyTests(unittest.TestCase):
                         self.assertEqual(variant == "_debug", inputs.get("debug", "false") == "true")
                         self.assertEqual(job == "build", inputs.get("restore-only", "false") == "true")
                     self.assertEqual(jobs["build_dep"]["steps"][0], jobs["build"]["steps"][0])
+
+    def test_linux_separates_gtk_and_debug_and_saves_before_application_build(self):
+        steps, restore, save = self.check_cache("linux", "inputs.gtk", "src/platform/unix/linux.d/debian")
+        build = next(s for s in steps if "./BuildLinux.sh \"$flags\"" in s.get("run", ""))
+        self.assertLess(steps.index(restore), steps.index(build))
+        self.assertLess(steps.index(build), steps.index(save))
+        self.assertEqual(save["if"], build["if"])
+        for gtk in ("gtk2", "gtk3"):
+            for variant in ("", "_rc", "_debug"):
+                with self.subTest(gtk=gtk, variant=variant):
+                    job = self.load(f"workflows/ccpp_ubuntu_{gtk}{variant}.yml")["jobs"]["build"]
+                    checkout, deps, application = job["steps"][:3]
+                    self.assertEqual("actions/checkout@v4", checkout["uses"])
+                    self.assertIn("github.sha", checkout["with"]["ref"])
+                    self.assertEqual("./.github/actions/linux-deps", deps["uses"])
+                    self.assertEqual(gtk, deps["with"]["gtk"])
+                    flags = application["run"].split()[-1]
+                    self.assertEqual(gtk == "gtk2", "g" in flags)
+                    self.assertEqual(variant == "_debug", deps["with"].get("debug", "false") == "true")
+                    self.assertEqual(variant == "_debug", "b" in flags)
+                    self.assertNotIn("d", flags)

@@ -1,0 +1,62 @@
+name: Ubuntu dependencies
+description: Install system packages and reuse the compiled dependency prefix for the selected GTK build.
+inputs:
+  gtk:
+    description: gtk2 or gtk3
+    required: true
+  debug:
+    description: Build Debug dependencies instead of the shared nightly/RC set
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - uses: jwlawson/actions-setup-cmake@v2
+      with:
+        cmake-version: '3.16.x'
+    - name: Install system packages for dependencies and SuperSlicer
+      shell: bash
+      env:
+        GTK: ${{ inputs.gtk }}
+      run: |
+        sudo hwclock -s
+        # -u updates apt and installs the common packages, including GTK3.
+        sudo ./BuildLinux.sh -u
+        case "$GTK" in
+          gtk2) sudo apt install -y libgtk2.0-dev ;;
+          gtk3) ;;
+          *) echo "::error::Expected gtk2 or gtk3"; exit 1 ;;
+        esac
+    - name: Identify the Linux toolchain
+      id: tools
+      shell: bash
+      run: |
+        source /etc/os-release
+        compiler=$(g++ -dumpfullversion)
+        cmake_version=$(cmake --version | awk 'NR == 1 {print $3}')
+        test -n "$compiler" && test -n "$cmake_version" || exit 1
+        echo "id=$ID-$VERSION_ID-$(uname -m)-gcc$compiler-cmake$cmake_version" >> "$GITHUB_OUTPUT"
+    - name: Restore Linux dependencies
+      id: cache-action
+      uses: actions/cache/restore@v4
+      with:
+        path: deps/build/destdir
+        key: ${{ steps.tools.outputs.id }}-${{ inputs.gtk }}-${{ inputs.debug == 'true' && 'debug' || 'release' }}-deps-v1-${{ hashFiles('deps/CMakeLists.txt', 'deps/+*/**', 'deps/autobuild.cmake', 'cmake/modules/**', 'deps/linux.sh', 'src/platform/unix/linux.d/debian', '.github/actions/linux-deps/action.yml') }}
+    - name: Build Linux dependencies
+      if: steps.cache-action.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        GTK: ${{ inputs.gtk }}
+        DEBUG_DEPS: ${{ inputs.debug }}
+      run: |
+        flags=-d
+        if [[ $GTK == gtk2 ]]; then flags+=g; fi
+        if [[ $DEBUG_DEPS == true ]]; then flags+=b; fi
+        ./BuildLinux.sh "$flags"
+        test -d deps/build/destdir/usr/local/lib
+    - name: Save Linux dependencies before compiling SuperSlicer
+      if: steps.cache-action.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: deps/build/destdir
+        key: ${{ steps.cache-action.outputs.cache-primary-key }}

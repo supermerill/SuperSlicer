@@ -5,37 +5,24 @@ on:
     branches:
       - debug_ubuntu
 
+permissions:
+  contents: read
+
 jobs:
   build:
 
     runs-on: ubuntu-22.04
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
       with:
-        ref: 'debug_ubuntu'
-    - name: Setup cmake
-      uses: jwlawson/actions-setup-cmake@v1.13
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: ./.github/actions/linux-deps
       with:
-        cmake-version: '3.16.x'
-    - name: update clock
-      run: sudo hwclock -s
-    - name: update apt
-      run: sudo apt update
-    - name: install gtk3
-      run: sudo apt install libgtk-3-dev
-    - name: install libs
-      run: sudo ./BuildLinux.sh -u
-    - name: dep cache
-      id: cache-action
-      uses: actions/cache@v3
-      with:
-        key: ubu_gtk3_debug_2.7.63
-        path: deps/build/destdir
-    - if: steps.cache-action.outputs.cache-hit != 'true'
-      name: build deps if new cache
-      run: ./BuildLinux.sh -bd
-    - name: build deps & slicer, tar & appimage
+        gtk: gtk3
+        debug: 'true'
+    - name: Build slicer, tar and AppImage
       run: ./BuildLinux.sh -bsiv
     - name: Upload artifact
       uses: actions/upload-artifact@v4
