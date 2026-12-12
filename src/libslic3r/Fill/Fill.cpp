@@ -9,6 +9,7 @@
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <iterator>
@@ -794,11 +795,14 @@ void Layer::_make_fills(LayerSliceIsland& island,
     }
     const Slic3r::BoundingBox bbox           = this->object()->bounding_box();
 
-    //sort by priority. Needed for dense support, as the order is very important.
+    // Group fills by region set, then by increasing priority for row-by-row dense infill
+    // (infill_dense) publishing.
     std::sort(surface_fills.begin(), surface_fills.end(), [](SurfaceFill& s1, SurfaceFill& s2) {
         if (s1.regions == s2.regions)
             return s1.params.priority < s2.params.priority;
-        return s1.regions < s2.regions;
+        // Comparing the sets directly would compare pointers instead of region indices.
+        return std::lexicographical_compare(s1.regions.begin(), s1.regions.end(),
+                                            s2.regions.begin(), s2.regions.end(), s1.regions.key_comp());
         });
 
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING

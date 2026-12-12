@@ -802,7 +802,11 @@ SLIC3R_HOST_API layer_region_island_handle *layer_island_get_region_island_mutab
 SLIC3R_HOST_API const layer_region_island_handle *layer_island_get_region_island(const layer_island_handle *me, uint32_t idx);
 
 /*
-Return the LayerRegionIsland for one island, one region set, and one extruder.
+Return the LayerRegionIsland for one island, one region set, and one extruder,
+creating it if needed. The returned handle is borrowed and must not be freed.
+The island owns the group until the island's outputs are reset, a step removes
+empty groups after a plugin returns, or the island is destroyed. Allocation
+failures (C++ exceptions) are not caught at this C boundary.
 
 LayerRegionIslands are the mutable work buckets shared by perimeter, surface,
 infill, and post-process plugins. A plugin uses this function when it already
@@ -810,15 +814,24 @@ knows which regions and which extruder must own the output. The function only
 validates and mutates the data tree; it does not decide which extruder a role
 should use.
 
-regions must contain LayerRegion handles that belong to island. Passing
-regions == NULL or region_count == 0 means "all regions of the island".
+island may be NULL, which returns NULL. A non-NULL island must point to a live
+island; it is not validated. When regions is non-NULL and region_count > 0,
+regions must be a readable array of region_count entries. Each entry is compared
+by address with the island's regions before any region is read; NULL or foreign
+entries return NULL. Passing regions == NULL or region_count == 0 means "all
+regions of the island".
 extruder_id is a zero-based extruder index. EXTRUDER_ID_UNKNOWN stores the
 generic "no single extruder" value. Any other negative value is rejected.
 
-Editing is allowed through STEP_FINALIZE_SLICING inclusive, before any bucket creation.
-On a Print during STEP_INFILL this returns NULL. Publish through run_island and
-append_region_island_extrusion instead.
-Returns NULL when island is invalid, when any region is invalid or belongs to a
+This function takes no lock, so the caller must have exclusive access to the
+island. The host checks the phase before any lookup or creation. On a Print,
+calls are allowed while idle or up to and including STEP_FINALIZE_SLICING.
+During STEP_INFILL this returns NULL; publish through run_island and
+append_region_island_extrusion instead. During a later step, with
+SLIC3R_STRICT_FREEZE the call returns NULL and asks the Print to stop;
+otherwise builds with assertions fail an assertion and builds with NDEBUG let
+the call continue.
+Returns NULL when island is NULL, when any region is invalid or belongs to a
 different island, or when the final region set is empty.
 */
 SLIC3R_HOST_API layer_region_island_handle *layer_island_get_or_create_region_island(
@@ -920,10 +933,13 @@ zero. This function does not allocate or mutate the group.
 SLIC3R_HOST_API uint32_t layer_region_island_count_region(const layer_region_island_handle *me);
 
 /*
-Borrow the LayerRegion at idx within this group. The returned
-handle must not be freed and may be invalidated by later data-tree mutations.
-A null group or out-of-range index returns null. Region ordering is host-owned;
-callers must not treat idx as a persistent identifier.
+Borrow the LayerRegion at idx within this group. The layer owns the returned
+region; the handle must not be freed and may be invalidated by later data-tree
+mutations. A null group or out-of-range index returns null. The group lists
+regions in increasing order of their zero-based positions in the layer. The
+group may omit region zero of the layer. idx is a position in the group, not a
+persistent identifier. The group must stay alive and unchanged during the call;
+the function takes no lock, allocates nothing and does not throw.
 */
 SLIC3R_HOST_API const layer_region_handle *layer_region_island_get_region(const layer_region_island_handle *me,
                                                                           uint32_t idx);

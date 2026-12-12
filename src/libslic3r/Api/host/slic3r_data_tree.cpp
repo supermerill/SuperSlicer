@@ -1170,7 +1170,8 @@ layer_region_island_handle *layer_island_get_or_create_region_island(
         const Slic3r::LayerRegionSetCPtrs &island_regions = island->regions();
         for (uint32_t idx = 0; idx < region_count; ++idx) {
             const Slic3r::LayerRegion *region = Slic3r::to_layer_region(region_handles[idx]);
-            if (region == nullptr || island_regions.find(region) == island_regions.end())
+            // Compare addresses first: the set comparator would read an unverified plugin pointer.
+            if (region == nullptr || std::find(island_regions.begin(), island_regions.end(), region) == island_regions.end())
                 return nullptr;
             regions.insert(region);
         }

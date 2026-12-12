@@ -28,7 +28,13 @@ struct LayerAccess
     // Rebuilds the layer slices cache from the islands' slices; transactional.
     static void recompute_slices_from_islands(Layer &layer);
     static void recompute_slices_from_layer_regions(Layer &layer);
+    // Destroy the layer's existing regions and create one region per print region
+    // of its owning object, in the object's order, with positions 0..n-1.
+    // The layer must belong to an object. Pointers and references to old regions
+    // become invalid; an allocation failure may leave the list empty or partial.
     static void init_regions_from_object(Layer &layer);
+    // Append a region with the next zero-based position in this layer.
+    // The PrintRegion is not copied and must stay alive while the new region uses it.
     static void add_region(Layer &layer, const PrintRegion &region);
     // The height of a layer must be above this (scaled units), as the constructor of Layer requires.
     static constexpr coord_t min_scaled_height = 100;

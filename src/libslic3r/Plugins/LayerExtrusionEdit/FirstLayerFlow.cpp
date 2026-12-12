@@ -332,8 +332,8 @@ private:
                     const RegionalSettingsPartition settings = build_regional_settings_partition(
                         storage, region_island, { k_ratio_key }, plan.object_instance_shift(extrusion));
                     ratios.partition = project_regional_process_values(storage, settings, region_ratio);
-                    // Not region_island.region(0): the source regions are ordered by
-                    // address, so that choice could change from one slicing to the next.
+                    // The group's first region may be a modified region, so skirt, brim and
+                    // support paths (selected by role) use the object's default configuration.
                     ratios.outside_ratio = region_ratio(layer.object().default_region_config(print));
                     found = sources.emplace(key, std::move(ratios)).first;
                 }
