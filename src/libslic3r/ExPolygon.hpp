@@ -162,8 +162,9 @@ ExPolygons to_expolygons(Polygons &&polys);
 
 void translate(ExPolygons &expolys, const Point &p);
 // Apply mesh-ring normalization while keeping holes attached to their exterior.
-// An exterior with no area removes the whole group. A split exterior reassigns
-// its holes through the existing surface boolean operations.
+// A collapsed exterior removes the whole group. Clipper rebuilds the group if
+// more than one exterior ring remains or any remaining hole ring is not
+// clockwise (for example, when a hole splits out a counterclockwise island).
 void normalize_mesh_expolygons(ExPolygons &expolys);
 void polygons_append(Polygons &dst, const ExPolygon &src);
 void polygons_append(Polygons &dst, const ExPolygons &src);

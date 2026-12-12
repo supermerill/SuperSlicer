@@ -31,12 +31,17 @@
 #include "Polygon.hpp"
 #include "SVG.hpp"
 
-/* ExPolygon keeps an exterior and its holes together. Mesh-ring normalization
-   preserves this grouping when exact degeneracies collapse or split a contour.
-   General simplification still uses the caller's existing resolution.
+/* ExPolygon keeps an exterior contour and its holes together.
+   Mesh-ring normalization rebuilds this grouping when normalizing a group
+   leaves more than one exterior ring or any hole ring that is not clockwise.
+   General simplification uses the caller's resolution for Douglas-Peucker.
 
-       ensure_valid -> normalize_mesh_expolygons -> normalize_mesh_polygons
-                    -> expolygons_simplify -> normalize_mesh_expolygons
+       ensure_valid
+           |-- normalize_mesh_expolygons
+           |   |-- normalize_mesh_polygons
+           |   `-- Clipper difference [more than one exterior ring, or a hole ring that is not clockwise]
+           |-- expolygons_simplify [Douglas-Peucker at the caller's resolution]
+           `-- normalize_mesh_expolygons
 */
 
 namespace Slic3r {
@@ -53,7 +58,9 @@ void normalize_mesh_expolygons(ExPolygons &expolys)
         if (contours.empty())
             continue;
         normalize_mesh_polygons(source.holes);
-        if (contours.size() == 1) {
+        // A counterclockwise ring split from a hole can bound material inside it. Clipper recovers the nesting.
+        if (contours.size() == 1 && std::all_of(source.holes.begin(), source.holes.end(),
+                                                [](const Polygon &ring) { return ring.is_clockwise(); })) {
             ExPolygons group(1);
             group.front().contour.points.swap(contours.front().points);
             group.front().holes.swap(source.holes);

@@ -1,8 +1,13 @@
-﻿/* Collection clean-ups and the polyline offset of the plugin API must give the
+﻿/* This file checks native mesh normalization, plugin C API cleanup and offset
+   parity with native results, and point-sequence handle identity and edits.
+   Collection clean-ups and the polyline offset of the plugin API must give the
    exact native results, because plugins replace the native
    calls with these functions and their output is compared with the legacy output.
 
-   Each test builds native Polygons or Polylines, passes them to the C API
+   The native mesh tests check raw-ring degeneracy removal, hole attachment when
+   an exterior ring splits, and island preservation when a hole ring touches an
+   interior island.
+   Each API comparison builds native Polygons or Polylines, passes them to the C API
    through reinterpret_cast handles (in the host process a handle is the native
    object), and compares point for point with the native function applied to a
    copy. The C++ views are checked on one case each, through storage-owned
@@ -10,6 +15,8 @@
     with their C counterparts and checks that edits reach the read-only views.
 
     TEST_CASE
+        |-- mesh ring normalization -> remove exact degeneracies without changing the region
+        |-- mesh surface normalization -> keep holes attached and islands intact; check orientation and area
         |-- collection cleanup and offset -> compare with native results
         `-- point-sequence accessors -> compare handle types, identity and edits
 */
@@ -194,6 +201,37 @@ TEST_CASE("Mesh surface normalization retains hole ownership", "[mesh-repair][ri
     const ExPolygons unsplit_before = unsplit;
     normalize_mesh_expolygons(unsplit);
     CHECK(unsplit == unsplit_before);
+}
+
+// One hole ring traces a clockwise rectangle and a counterclockwise triangular
+// island meeting at a repeated vertex. Splitting it must keep the triangle as material.
+TEST_CASE("Mesh surface normalization preserves an island touching its hole", "[mesh-repair][rings]")
+{
+    using namespace Slic3r;
+    ExPolygons surfaces(1);
+    surfaces.front().contour.points = {{0, 0}, {10000, 0}, {10000, 10000}, {0, 10000}};
+    Polygon &hole = surfaces.front().holes.emplace_back();
+    hole.points = {{2000, 2000}, {2000, 8000}, {8000, 8000}, {8000, 2000},
+                   {5000, 2000}, {6000, 4000}, {4000, 4000}, {5000, 2000}};
+    REQUIRE(hole.is_clockwise());
+
+    normalize_mesh_expolygons(surfaces);
+    REQUIRE(surfaces.size() == 2);
+    // Identify the island by its lack of holes; the output order of the surfaces is not guaranteed.
+    const size_t island = surfaces.front().holes.empty() ? 0 : 1;
+    Polygon triangle;
+    triangle.points = {{5000, 2000}, {6000, 4000}, {4000, 4000}};
+    CHECK(surfaces[island].holes.empty());
+    CHECK(polygons_match(surfaces[island].contour, triangle));
+    REQUIRE(surfaces[1 - island].holes.size() == 1);
+    CHECK(surfaces[1 - island].holes.front().is_clockwise());
+    CHECK(surfaces[0].contour.is_counter_clockwise());
+    CHECK(surfaces[1].contour.is_counter_clockwise());
+    CHECK(surfaces[0].area() + surfaces[1].area() == 66000000.);
+
+    const ExPolygons once = surfaces;
+    normalize_mesh_expolygons(surfaces);
+    CHECK(surfaces == once);
 }
 
 TEST_CASE("Polygon collection ensure_valid matches the native one, holes of a removed contour included",
