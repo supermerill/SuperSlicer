@@ -19,6 +19,7 @@
 #include <libslic3r/Arrange/Items/ArrangeItem.hpp>
 #include <libslic3r/Arrange/Items/TrafoOnlyArrangeItem.hpp>
 
+#include <libslic3r/BuildVolume.hpp>
 #include <libslic3r/Model.hpp>
 
 #include <libslic3r/Optimize/BruteforceOptimizer.hpp>
@@ -57,8 +58,33 @@
            `-- Geometry::convex_hull()
 
        check_nfp()
-           |-- Geometry::convex_hull()
-           `-- offset_ex()
+           |-- [once: prepare]
+           |   |-- diff_ex() [area outside the bed]
+           |   |-- Geometry::convex_hull() [convex hull of the moving part]
+           |   `-- offset_ex() [expand and shrink the moving part and its hull; expand the bed]
+           `-- [per no-fit polygon vertex]
+               |-- measure_nfp_overlap() [check bed containment against the expanded bed]
+               `-- touches_within_tolerance() [check contact with the bed wall and fixed part]
+                   `-- measure_nfp_overlap()
+
+   In production code, ArrangeItem.hpp merges the accumulated no-fit
+   polygons with union_() after each fixed convex piece. union_() uses
+   Clipper's default vertex cleanup distance, SCALED_EPSILON (128 nm,
+   defined in libslic3r.h). Removing a nearly collinear vertex can shift
+   the boundary that later unions use.
+
+   BuildVolume::BedEpsilon (300 nm, defined in BuildVolume.hpp) sets the
+   tolerance. For sequential printing, Print.cpp subtracts it from each
+   object hull's clearance offset. BuildVolume::all_paths_inside() expands
+   the rectangular bed's check box by the same margin. check_nfp() uses it
+   as the tolerance for both contact and bed containment.
+
+   A vertex passes when the moved part stays inside the bed and touches at
+   least one obstacle (the bed wall or the fixed part). Contact holds when
+   the expanded part overlaps the obstacle, while the shrunken part does
+   not. measure_nfp_overlap() disables Clipper's vertex cleanup
+   (CleanDistance(0)) so cleanup cannot erase a narrow overlap on the
+   integer grid.
 
    Fixtures own their geometry. A one-point contour is not a valid Polygon, so
    that case cannot be used to exercise the native placement search.
@@ -137,6 +163,7 @@ using Slic3r::Point;
 using Slic3r::scale_i;
 using Slic3r::scale_d;
 using Slic3r::Vec2f;
+namespace ClipperLib = Slic3r::ClipperLib;
 
 std::vector<ItemPair> nfp_testdata = {
     {
@@ -212,6 +239,26 @@ std::vector<PolyPair> nfp_concave_testdata = {
      }
 };
 
+// Return true if the clipping operation (NonZero fill, vertex cleanup
+// disabled) produces at least one polygon. Fail the test if Clipper cannot
+// run the operation.
+static bool measure_nfp_overlap(ClipperLib::ClipType operation,
+                                const Slic3r::ExPolygons &subject,
+                                const Slic3r::ExPolygons &clip);
+
+// Check whether the expanded moving part overlaps the obstacle and the shrunken part does not.
+static bool touches_within_tolerance(const Slic3r::ExPolygons &fixed,
+                                     const Slic3r::ExPolygons &expanded,
+                                     const Slic3r::ExPolygons &shrunken);
+
+// Verify that at every vertex of every contour and hole, the moved part
+// stays inside the bed and touches the bed wall or the fixed part.
+static void check_nfp(const std::string &outfile_prefix,
+                      const Slic3r::Polygons &stationary,
+                      const Slic3r::Polygons &orbiter,
+                      const Slic3r::ExPolygons &bedpoly,
+                      const Slic3r::ExPolygons &nfp);
+
 static void check_nfp(const std::string & outfile_prefix,
                       const Slic3r::Polygons &stationary,
                       const Slic3r::Polygons &orbiter,
@@ -228,12 +275,12 @@ static void check_nfp(const std::string & outfile_prefix,
     ExPolygons bed_negative = diff_ex(bedrect, bedpoly);
     ExPolygons orb_ex_r = to_expolygons(orbiter);
     ExPolygons orb_ex_r_ch = {ExPolygon(Geometry::convex_hull(orb_ex_r))};
-    auto orb_ex_offs_pos_r = offset_ex(orb_ex_r,  scale_i(EPSILON));
-    auto orb_ex_offs_neg_r = offset_ex(orb_ex_r, -scale_i(EPSILON));
-    auto orb_ex_offs_pos_r_ch = offset_ex(orb_ex_r_ch,  scale_i(EPSILON));
-    auto orb_ex_offs_neg_r_ch = offset_ex(orb_ex_r_ch, -scale_i(EPSILON));
-
-    auto bedpoly_offs = offset_ex(bedpoly, static_cast<float>(SCALED_EPSILON));
+    const coord_t tolerance = scale_i(BuildVolume::BedEpsilon);
+    auto orb_ex_offs_pos_r = offset_ex(orb_ex_r,  tolerance);
+    auto orb_ex_offs_neg_r = offset_ex(orb_ex_r, -tolerance);
+    auto orb_ex_offs_pos_r_ch = offset_ex(orb_ex_r_ch,  tolerance);
+    auto orb_ex_offs_neg_r_ch = offset_ex(orb_ex_r_ch, -tolerance);
+    auto bedpoly_offs = offset_ex(bedpoly, tolerance);
 
     auto check_at_nfppos = [&](const Point &pos) {
         ExPolygons orb_ex = orb_ex_r;
@@ -249,9 +296,7 @@ static void check_nfp(const std::string & outfile_prefix,
         bool touches_bedwall = false;
 
         try {
-            auto beddiff = diff_ex(orb_ex, bedpoly_offs);
-            if (beddiff.empty())
-                within_bed = true;
+            within_bed = !measure_nfp_overlap(ClipperLib::ctDifference, orb_ex, bedpoly_offs);
 
             auto orb_ex_offs_pos = orb_ex_offs_pos_r;
             for (ExPolygon &poly: orb_ex_offs_pos)
@@ -269,19 +314,8 @@ static void check_nfp(const std::string & outfile_prefix,
             for (ExPolygon &poly: orb_ex_offs_neg_ch)
                 poly.translate(d);
 
-            if (!touches_bedwall) {
-                auto inters_pos = intersection_ex(bed_negative, orb_ex_offs_pos_ch);
-                auto inters_neg = intersection_ex(bed_negative, orb_ex_offs_neg_ch);
-                if (!inters_pos.empty() && inters_neg.empty())
-                    touches_bedwall = true;
-            }
-
-            if (!touches_fixed) {
-                auto inters_pos = intersection_ex(stationary_ex, orb_ex_offs_pos);
-                auto inters_neg = intersection_ex(stationary_ex, orb_ex_offs_neg);
-                if (!inters_pos.empty() && inters_neg.empty())
-                    touches_fixed = true;
-            }
+            touches_bedwall = touches_within_tolerance(bed_negative, orb_ex_offs_pos_ch, orb_ex_offs_neg_ch);
+            touches_fixed = touches_within_tolerance(stationary_ex, orb_ex_offs_pos, orb_ex_offs_neg);
 
             touching = within_bed && (touches_fixed || touches_bedwall);
         } catch (...) {
@@ -327,6 +361,46 @@ static void check_nfp(const std::string & outfile_prefix,
             for (const Point &nfp_pos : h) {
                 check_at_nfppos(nfp_pos);
             }
+    }
+}
+
+static bool touches_within_tolerance(const Slic3r::ExPolygons &fixed,
+                                     const Slic3r::ExPolygons &expanded,
+                                     const Slic3r::ExPolygons &shrunken)
+{
+    return measure_nfp_overlap(ClipperLib::ctIntersection, fixed, expanded) &&
+          !measure_nfp_overlap(ClipperLib::ctIntersection, fixed, shrunken);
+}
+
+static bool measure_nfp_overlap(ClipperLib::ClipType operation,
+                                const Slic3r::ExPolygons &subject,
+                                const Slic3r::ExPolygons &clip)
+{
+    ClipperLib::Clipper clipper;
+    clipper.CleanDistance(0.);
+    clipper.AddPaths(Slic3r::ClipperUtils::ExPolygonsProvider(subject), ClipperLib::ptSubject, true);
+    clipper.AddPaths(Slic3r::ClipperUtils::ExPolygonsProvider(clip), ClipperLib::ptClip, true);
+    ClipperLib::Paths result;
+    REQUIRE(clipper.Execute(operation, result, ClipperLib::pftNonZero));
+    return !result.empty();
+}
+
+TEST_CASE("NFP contact measurement distinguishes contact, gap and overlap", "[arrange2]")
+{
+    using namespace Slic3r;
+
+    const coord_t side = scale_i(10.);
+    const coord_t tolerance = scale_i(BuildVolume::BedEpsilon);
+    const ExPolygons fixed{ExPolygon{{Point{0, 0}, Point{side, 0}, Point{side, side}, Point{0, side}}}};
+
+    // Leave an overlap narrower than Clipper's default cleanup distance
+    // after shrinking, so the measurement must preserve thin strips.
+    const coord_t separation = tolerance + scale_i(EPSILON) / 2;
+    for (const coord_t shift : {side, side + separation, side - separation}) {
+        CAPTURE(shift);
+        ExPolygons moved = fixed;
+        moved.front().translate(Point{shift, 0});
+        CHECK(touches_within_tolerance(fixed, offset_ex(moved, tolerance), offset_ex(moved, -tolerance)) == (shift == side));
     }
 }
 
@@ -571,6 +645,21 @@ TEMPLATE_TEST_CASE("NFP algorithm test", "[arrange2][Slow]",
 
         test_itempairs(testdata, bed, bedtypestr + "_prusacombos_ex_infl");
     }
+}
+
+// prusa_parts_ex(12.) offsets each part by ceil(12 / 2) = 6 mm. At this
+// offset, an intermediate union drops a vertex 123 nm from the line
+// through its neighbours, causing a 101 nm overlap. Verify that every
+// returned placement still passes check_nfp() at the current tolerance.
+TEST_CASE("Inflated z-axis-top touches y-belt-holder on a rectangular bed", "[arrange2]")
+{
+    using namespace Slic3r;
+
+    std::vector<ArrangeItem> parts = prusa_parts_ex(12.);
+    ArrangeItem &moving = parts.at(14);
+    const ArrangeItem &fixed = parts.at(15);
+    moving.set_envelope(DecomposedShape{moving.shape().convex_hull()});
+    test_itempairs(std::vector<ItemPair>{{moving, fixed}}, init_bed<arr2::RectangleBed>(), "RectangleBed_inflated_");
 }
 
 // A narrow triangle in Spool-holder.stl can reverse orientation if its vertices
@@ -1151,5 +1240,3 @@ TEMPLATE_TEST_CASE("Test if allowed item rotations are considered", "[arrange2]"
 //    REQUIRE(!std::isnan(score_ref));
 //    REQUIRE(score >= score_ref);
 //}
-
-
