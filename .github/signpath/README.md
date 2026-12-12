@@ -163,18 +163,18 @@ References: [GitHub integration](https://docs.signpath.io/trusted-build-systems/
 [artifact configuration](https://docs.signpath.io/artifact-configuration),
 [OSS requirements](https://signpath.org/terms).
 
-## Signing a nightly without recompiling (qualification)
+## Why test signing builds a new nightly
 
-Every unsigned nightly push keeps its five binaries for 7 days as an `unsigned-binaries-*`
-artifact; the run summary shows the run ID and artifact ID. Only a fully successful run is
-accepted. `signpath_probe.yml`, run
-manually from the default branch, checks that the run is a successful nightly push of
-this repository and that the artifact belongs to it, then submits that artifact from
-another run to the **test** policy, verifies the pinned test signatures and that the signed
-files have the same Authenticode hash as the submitted ones. It publishes nothing. The
-repository token it uses must only be allowed to submit to the test policy. Its purpose is to learn whether SignPath accepts an artifact of another run and
-which run it records as the origin. Until that is confirmed, test signing stays with the
-nightly's manual `sign` option, which recompiles.
+Run **C/C++ Nightly windows x64** manually with `sign` checked. The build, both
+signing requests and packaging must stay in the same workflow run. Re-running an
+unsigned push does not change its signing mode.
+
+In the [December 2026 probe](https://github.com/supermerill/SuperSlicer/actions/runs/49010529164),
+GitHub downloaded and checked the five unexpired binaries from the
+[source nightly](https://github.com/supermerill/SuperSlicer/actions/runs/47550746708).
+The SignPath v3 connector looked up their artifact ID in the requesting run instead
+and rejected it (HTTP 400). Re-uploading them would attribute them to a different
+run, so we keep the manual build and sign its own artifacts.
 
 ## Local verification
 
