@@ -71,6 +71,12 @@
            |-- convex_decomposition_tess() [split each part separately and both together]
            `-- measure_nfp_overlap() [find any area covered only by the input or only by the pieces]
 
+       Absolute convex NFP
+           |-- nfp_convex_convex_legacy() [find forbidden positions of the triangle's top vertex]
+           |-- measure_nfp_overlap() [compare the region with the expected hexagon]
+           |-- ClipperLib::PointInPolygon() [classify three positions against the returned contour]
+           `-- measure_nfp_overlap() and touches_within_tolerance() [check the placed triangle against the rectangle]
+
        check_nfp()
            |-- [once: prepare]
            |   |-- diff_ex() [area outside the bed]
@@ -521,6 +527,70 @@ TEST_CASE("Exact decomposition", "[arrange2][nfp-decomp]")
     SECTION("ExPolygons: disjoint L and frame") {
         const ExPolygons parts{ExPolygon{a}, frame};
         check_pieces(convex_decomposition_tess(parts), parts, 272.);
+    }
+}
+
+// The no-fit polygon gives positions of the triangle's reference vertex (maximum Y, then maximum X)
+// in the fixed rectangle's coordinate system. Translating the triangle leaves the result unchanged.
+// Translating the rectangle shifts the result by the same vector.
+TEST_CASE("Absolute convex NFP", "[arrange2][nfp-convex]")
+{
+    using namespace Slic3r;
+
+    Point fixed_shift{0, 0};
+    Point moving_shift{0, 0};
+    double triangle_height = 4.;
+    SECTION("Base") {}
+    SECTION("Translate both shapes") {
+        fixed_shift = Point::new_scale(880, -1040);
+        moving_shift = Point::new_scale(-23, 11);
+    }
+    SECTION("Thin triangle") {
+        triangle_height = 0.01;
+    }
+    CAPTURE(fixed_shift, moving_shift, triangle_height);
+
+    Polygon fixed{Point::new_scale(100, 70), Point::new_scale(112, 70),
+                  Point::new_scale(112, 78), Point::new_scale(100, 78)};
+    Polygon moving{Point::new_scale(7, 1 - triangle_height), Point::new_scale(13, 1 - triangle_height),
+                   Point::new_scale(9, 1)};
+    fixed.translate(fixed_shift);
+    moving.translate(moving_shift);
+    const Point reference = Point::new_scale(9, 1) + moving_shift;
+
+    // Subtracting each triangle vertex from the reference gives (2,h), (-4,h) and (0,0) for height h.
+    // The Minkowski sum of the rectangle and this reflected triangle is the convex hull of the
+    // three copies of the rectangle shifted by those vectors.
+    Polygon expected{Point::new_scale(100, 70), Point::new_scale(112, 70),
+                     Point::new_scale(114, 70 + triangle_height), Point::new_scale(114, 78 + triangle_height),
+                     Point::new_scale(96, 78 + triangle_height), Point::new_scale(96, 70 + triangle_height)};
+    expected.translate(fixed_shift);
+    const Polygon result = nfp_convex_convex_legacy(fixed, moving);
+    // ExPolygon needs a counterclockwise outer contour with no repeated closing point.
+    REQUIRE(result.points.size() >= 3);
+    CHECK(result.points.front() != result.points.back());
+    CHECK(result.area() > 0.);
+    CHECK_FALSE(measure_nfp_overlap(ClipperLib::ctXor, {ExPolygon{result}}, {ExPolygon{expected}}));
+
+    // Inside (1) means positive overlap area; outside (0) means separation. At the sloping edge's
+    // midpoint (-1), contact within BedEpsilon means only the expanded triangle overlaps, not the shrunken one.
+    for (const auto &[probe, classification] : {std::pair{Point::new_scale(110, 75), 1},
+                                                std::pair{Point::new_scale(113, 70 + triangle_height / 2), -1},
+                                                std::pair{Point::new_scale(115, 75), 0}}) {
+        const Point position = probe + fixed_shift;
+        const Point translation = position - reference;
+        CAPTURE(position, translation);
+        CHECK(ClipperLib::PointInPolygon(position, result.points) == classification);
+
+        // Check the physical placement independently of the returned polygon.
+        ExPolygons placed{ExPolygon{moving}};
+        placed.front().translate(translation);
+        if (classification == -1) {
+            const coord_t tolerance = scale_i(BuildVolume::BedEpsilon);
+            CHECK(touches_within_tolerance({ExPolygon{fixed}}, offset_ex(placed, tolerance), offset_ex(placed, -tolerance)));
+        } else {
+            CHECK(measure_nfp_overlap(ClipperLib::ctIntersection, {ExPolygon{fixed}}, placed) == (classification == 1));
+        }
     }
 }
 
