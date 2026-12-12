@@ -41,6 +41,10 @@ PresetBundle loads profile collections and composes the selected profiles' full 
 Profiles come from user directories, vendor INI bundles or imported configurations.
 A vendor bundle is an INI file grouping one manufacturer's profiles.
 
+The configuration wizard prepares a custom printer before importing its settings.
+  PresetBundle::wizard_preset_keys - select defaults without requesting an undefined firmware option.
+  PresetBundle::load_config_from_wizard - save the edited settings as user profiles.
+
 Projects keep known profile metadata in separate INI sections, one per selected profile.
 project_profile_sections() writes them. load_config_file_config() applies a section to
 a copy of the matching profile's configuration before creating that profile.
@@ -895,6 +899,16 @@ void PresetBundle::export_selections(AppConfig &config)
     config.set("presets", "sla_material", sla_materials.get_selected_preset_name());
     config.set("presets", "printer",      printers.get_selected_preset_name());
     config.set("presets", "physical_printer", physical_printers.get_selected_full_printer_name());
+}
+
+std::vector<std::string> PresetBundle::wizard_preset_keys(const ConfigOptionDef *firmware_selector)
+{
+    std::vector<std::string> keys = {
+        "bed_shape", "bed_custom_texture", "bed_custom_model", "nozzle_diameter", "filament_diameter", "temperature", "bed_temperature",
+    };
+    if (firmware_selector != nullptr)
+        keys.emplace_back("gcode_flavor");
+    return keys;
 }
 
 DynamicPrintConfig PresetBundle::full_config() const

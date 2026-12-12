@@ -486,7 +486,9 @@ struct PageFirmware: ConfigWizardPage
     const ConfigOptionDef &gcode_opt;
     wxChoice *gcode_picker;
 
-    PageFirmware(ConfigWizard *parent);
+    // Show the firmware labels. Select the entry that matches the gcode_flavor default in firmware_selector,
+    // or the first entry if none matches.
+    PageFirmware(ConfigWizard *parent, const ConfigOptionDef &firmware_selector);
     virtual void apply_custom_config(DynamicPrintConfig &config);
 };
 
@@ -659,6 +661,7 @@ struct ConfigWizard::priv
         , sla_materials(T_SLA)
     {}
 
+    // Rebuild the index of pages. Include only the pages the user can visit, given their choices.
     void load_pages();
     void init_dialog_size();
 
@@ -682,6 +685,8 @@ struct ConfigWizard::priv
 
     bool on_bnt_finish();
     bool check_and_install_missing_materials(Technology technology, const std::string &only_for_model_id = std::string());
+    // Apply the selected profiles and settings. Return false if setup cannot finish.
+    // Set apply_keeped_changes to true if unsaved preset edits must be reapplied; otherwise leave it unchanged.
     bool apply_config(AppConfig *app_config, PresetBundle *preset_bundle, const PresetUpdater *updater, bool& apply_keeped_changes);
     // #ys_FIXME_alise
     void update_presets_in_config(const std::string& section, const std::string& alias_key, bool add);

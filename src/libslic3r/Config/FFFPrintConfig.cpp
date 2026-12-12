@@ -1307,7 +1307,6 @@ void init_categories(PrintConfigDef &definition)
         "fan_percentage",
         "gcode_ascii",
         "gcode_filename_illegal_char",
-        "gcode_flavor",
         "gcode_precision_xyz",
         "gcode_precision_e",
         "use_relative_e_distances",

@@ -1821,9 +1821,9 @@ PageVendors::PageVendors(ConfigWizard *parent)
 }
 #endif
 
-PageFirmware::PageFirmware(ConfigWizard *parent)
+PageFirmware::PageFirmware(ConfigWizard *parent, const ConfigOptionDef &firmware_selector)
     : ConfigWizardPage(parent, _L("Firmware Type"), _L("Firmware"), 1)
-    , gcode_opt(*PrintConfigDef::instance().get("gcode_flavor"))
+    , gcode_opt(firmware_selector)
     , gcode_picker(nullptr)
 {
     append_text(_L("Choose the type of firmware used by your printer."));
@@ -2487,7 +2487,8 @@ void ConfigWizard::priv::load_pages()
 
         index->add_page(page_custom);
         if (page_custom->custom_wanted()) {
-            index->add_page(page_firmware);
+            if (page_firmware != nullptr)
+                index->add_page(page_firmware);
             index->add_page(page_bed);
             index->add_page(page_bvolume);
             index->add_page(page_diams);
@@ -3413,7 +3414,8 @@ bool ConfigWizard::priv::apply_config(AppConfig *app_config, PresetBundle *prese
             !wxGetApp().check_and_keep_current_preset_changes(caption, _L("Custom printer was installed and it will be activated."), act_btns, &apply_keeped_changes))
             return false;
 
-        page_firmware->apply_custom_config(*custom_config);
+        if (page_firmware != nullptr)
+            page_firmware->apply_custom_config(*custom_config);
         page_bed->apply_custom_config(*custom_config);
         page_bvolume->apply_custom_config(*custom_config);
         page_diams->apply_custom_config(*custom_config);
@@ -3502,9 +3504,9 @@ ConfigWizard::ConfigWizard(wxWindow *parent)
     this->SetFont(wxGetApp().normal_font());
 
     p->load_vendors();
-    p->custom_config.reset(DynamicPrintConfig::new_from_defaults_keys({
-        "gcode_flavor", "bed_shape", "bed_custom_texture", "bed_custom_model", "nozzle_diameter", "filament_diameter", "temperature", "bed_temperature",
-    }));
+    // If the gcode_flavor setting is absent, the custom printer defaults omit that key and no firmware page is built.
+    const ConfigOptionDef *firmware_selector = PrintConfigDef::instance().get("gcode_flavor");
+    p->custom_config.reset(DynamicPrintConfig::new_from_defaults_keys(PresetBundle::wizard_preset_keys(firmware_selector)));
 
     p->index = new ConfigWizardIndex(this);
 
@@ -3629,7 +3631,8 @@ ConfigWizard::ConfigWizard(wxWindow *parent)
     p->add_page(p->page_files_association = new PageFilesAssociation(this));
 #endif // _WIN32
     p->add_page(p->page_mode     = new PageMode(this));
-    p->add_page(p->page_firmware = new PageFirmware(this));
+    if (firmware_selector != nullptr)
+        p->add_page(p->page_firmware = new PageFirmware(this, *firmware_selector));
     p->add_page(p->page_bed      = new PageBedShape(this));
     p->add_page(p->page_bvolume  = new PageBuildVolume(this));
     p->add_page(p->page_diams    = new PageDiameters(this));

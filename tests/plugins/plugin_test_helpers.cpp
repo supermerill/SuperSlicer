@@ -19,6 +19,8 @@ unrelated tests can choose editor chains without inserting travel geometry.
 If SLIC3R_TEST_WITHOUT_LOOP_DIRECTION is set when the runtime starts, the loop
 direction plugin stays registered but inactive. Region defaults are then built
 without its perimeter_reverse option.
+For plugins_inactive_firmware, CTest sets SLIC3R_TEST_WITHOUT_FIRMWARE before starting the process.
+The test checks that a default printer profile can be created without a firmware selector.
 Direct ordering calls borrow the print and plan for setup and execution. They
 use a separate progress table for the selected provider and check completion.
 
@@ -364,6 +366,7 @@ const std::string &python_metadata_warnings();
 const PluginPackageLoadReport &python_service_admission_report();
 // Register/activate permanent providers once, finalize settings and FFF/SLA config caches, and copy startup identities before tests add registrations.
 // The manager owns wrappers borrowing static providers; call before Print or full_print_config().
+// SLIC3R_TEST_WITHOUT_FIRMWARE must be set before the first call. Later changes have no effect.
 // Disable regional seam/storage probes and aligned, contiguous, cost and random seam placers; the failed selector probe is disabled during initialization,
 // its expected diagnostic is filtered, and the valid selector probe is disabled after finalization.
 // Disable both travel providers and the metadata choices after registering the selector.
@@ -1243,14 +1246,17 @@ void ensure_plugin_test_runtime_initialized()
         activate_plugin_or_fail(orchestrator, "gcode.reader.test.marlin_handlers");
         activate_plugin_or_fail(orchestrator, "gcode.reader.test.klipper_handlers");
         activate_plugin_or_fail(orchestrator, "gcode.custom_gcode_per_print_z");
-        activate_plugin_or_fail(orchestrator, "marlin");
-        activate_plugin_or_fail(orchestrator, "marlin2");
-        activate_plugin_or_fail(orchestrator, "prusa");
-        activate_plugin_or_fail(orchestrator, "reprapfirmware");
-        activate_plugin_or_fail(orchestrator, "sprinter");
-        activate_plugin_or_fail(orchestrator, "klipper");
-        activate_plugin_or_fail(orchestrator, "bambu");
-        activate_plugin_or_fail(orchestrator, "snapmaker");
+        // Leaving all eight firmware plugins registered but inactive prevents creation of the firmware selector.
+        if (std::getenv("SLIC3R_TEST_WITHOUT_FIRMWARE") == nullptr) {
+            activate_plugin_or_fail(orchestrator, "marlin");
+            activate_plugin_or_fail(orchestrator, "marlin2");
+            activate_plugin_or_fail(orchestrator, "prusa");
+            activate_plugin_or_fail(orchestrator, "reprapfirmware");
+            activate_plugin_or_fail(orchestrator, "sprinter");
+            activate_plugin_or_fail(orchestrator, "klipper");
+            activate_plugin_or_fail(orchestrator, "bambu");
+            activate_plugin_or_fail(orchestrator, "snapmaker");
+        }
         activate_plugin_or_fail(orchestrator, "PNG");
         activate_plugin_or_fail(orchestrator, "JPG");
         activate_plugin_or_fail(orchestrator, "QOI");

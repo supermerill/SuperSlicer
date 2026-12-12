@@ -33,6 +33,7 @@
 #include "libslic3r/Api/plugin/cpp/gcode/MachineEnvelope.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Config/ConfigSnapshotSerialization.hpp"
+#include "libslic3r/Config/PresetBundle.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityVisitors.hpp"
 #include "libslic3r/GCode.hpp"
@@ -84,6 +85,9 @@ startup test checks that firmware can still supply its own ending.
 Representative direct calls (branches are not a timeline):
 
     TEST_CASE
+        |-- PresetBundle(): build the default printer profile from the settings registered in this process
+        |-- PresetBundle::wizard_preset_keys(): choose custom printer settings with or without a firmware selector
+        |-- DynamicPrintConfig::new_from_defaults_keys(): copy the requested defaults
         |-- configure_standard_firmware()
         |-- append_path_extrusion()
         |-- make_firmware_path()
@@ -291,6 +295,57 @@ void append_optional_acceleration_sequence(Print &print, bool append_final_print
 }
 
 } // namespace
+
+// A custom printer must still have its bed, nozzle, filament and temperature settings
+// when no firmware plugin is active. The default printer profile should omit gcode_flavor and fan_printer_min_speed.
+TEST_CASE("Printer profiles and custom printer defaults need no active firmware", "[.inactive-firmware]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    REQUIRE(Orchestrator::instance().get_active_plugins_for_step(GCODE_FIRMWARE).empty());
+    const PrintConfigDef &definition = PrintConfigDef::instance();
+    const ConfigOptionDef *selector = definition.get("gcode_flavor");
+    REQUIRE(selector == nullptr);
+    CHECK(definition.get("fan_printer_min_speed") == nullptr);
+    CHECK(definition.option_keys(RAW_PRESET_TYPE_FFF_PRINTER).count("gcode_flavor") == 0);
+
+    const PresetBundle bundle;
+    const DynamicPrintConfig &printer = bundle.printers.default_preset().config;
+    CHECK_FALSE(printer.has("gcode_flavor"));
+    CHECK_FALSE(printer.has("fan_printer_min_speed"));
+    const std::unique_ptr<DynamicPrintConfig> custom(
+        DynamicPrintConfig::new_from_defaults_keys(PresetBundle::wizard_preset_keys(selector)));
+    CHECK_FALSE(custom->has("gcode_flavor"));
+    for (const char *key : {"bed_shape", "bed_custom_texture", "bed_custom_model", "nozzle_diameter",
+                            "filament_diameter", "temperature", "bed_temperature"})
+        CHECK(custom->has(key));
+}
+
+// With the built-in firmware plugins, both the default printer profile and the wizard settings
+// use marlin2 as the default value of gcode_flavor.
+TEST_CASE("Custom printer defaults include the registered firmware selector", "[plugins][wizard-firmware]")
+{
+    Slic3r::Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const PrintConfigDef &definition = PrintConfigDef::instance();
+    const ConfigOptionDef *selector = definition.get("gcode_flavor");
+    REQUIRE(selector != nullptr);
+    REQUIRE(selector->default_value.get() != nullptr);
+    CHECK(selector->default_value->serialize() == "marlin2");
+    CHECK(definition.get("fan_printer_min_speed") != nullptr);
+    CHECK(definition.option_keys(RAW_PRESET_TYPE_FFF_PRINTER).count("gcode_flavor") == 1);
+
+    const PresetBundle bundle;
+    const DynamicPrintConfig &printer = bundle.printers.default_preset().config;
+    REQUIRE(printer.has("gcode_flavor"));
+    CHECK(printer.option("gcode_flavor")->serialize() == "marlin2");
+    CHECK(printer.has("fan_printer_min_speed"));
+    const std::unique_ptr<DynamicPrintConfig> custom(
+        DynamicPrintConfig::new_from_defaults_keys(PresetBundle::wizard_preset_keys(selector)));
+    REQUIRE(custom->has("gcode_flavor"));
+    CHECK(custom->option("gcode_flavor")->serialize() == "marlin2");
+    for (const char *key : {"bed_shape", "bed_custom_texture", "bed_custom_model", "nozzle_diameter",
+                            "filament_diameter", "temperature", "bed_temperature"})
+        CHECK(custom->has(key));
+}
 
 TEST_CASE("G-code firmware service exposes its printer selector and standard session",
           "[plugins][gcode][firmware]")

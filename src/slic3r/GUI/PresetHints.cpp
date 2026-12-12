@@ -114,7 +114,9 @@ std::string PresetHints::cooling_description(const Preset &preset_fil, const Pre
 {
     wxString out;
     // -1 is disable, 0 or 1 is "no fan". (and 1 will be "low fan" in the future)
-    const int    min_fan_speed             = preset_printer.config.get_int("fan_printer_min_speed");
+    // If the printer profile omits fan_printer_min_speed, describe cooling with a minimum fan speed of 0%.
+    const ConfigOption *minimum = preset_printer.config.option("fan_printer_min_speed");
+    const int    min_fan_speed             = minimum ? minimum->get_int() : 0;
     const int    default_fan_speed         = get_fan_speed(preset_fil, "default_fan_speed");
     const int    max_fan_speed             = preset_fil.config.opt_int("max_fan_speed", 0);
     const int    peri_fan_speed            = get_fan_speed(preset_fil, "perimeter_fan_speed");

@@ -26,6 +26,9 @@ Load user or vendor profiles, or import configuration with load_config_model()/l
 load_system_presets_from() accepts an explicit directory of vendor INI bundles.
 A vendor bundle groups a manufacturer's profiles in one INI file.
 
+For a custom printer, initialize the settings named by wizard_preset_keys()
+from their defaults and pass the edited settings to load_config_from_wizard().
+
 After selecting profiles, full_config() builds their combined settings.
 For project files, project_profile_sections() supplies separate INI sections
 holding each selected profile's known metadata, such as inheritance.
@@ -134,6 +137,11 @@ public:
     // compatible_*, default_*_profile) of the selected preset (its edited copy when it is the active one). Meant for the project files (3MF, AMF), whose flat
     // configuration does not carry these keys.
     std::string                 project_profile_sections() const;
+
+    // Return the setting names for a custom printer. Pass the result of
+    // PrintConfigDef::instance().get("gcode_flavor") as firmware_selector.
+    // Include gcode_flavor only when firmware_selector is not nullptr.
+    static std::vector<std::string> wizard_preset_keys(const ConfigOptionDef *firmware_selector);
 
     // Load user configuration and store it into the user profiles.
     // This method is called by the configuration wizard.

@@ -78,6 +78,7 @@ public:
         SP_MATERIALS,
     };
 
+    // Build the setup pages and copy the defaults for a custom printer. Only run() displays the wizard.
     ConfigWizard(wxWindow *parent);
     ConfigWizard(ConfigWizard &&) = delete;
     ConfigWizard(const ConfigWizard &) = delete;
