@@ -19,7 +19,11 @@ Unit dotperp(const Vec<2, T> &a, const Vec<2, T> &b)
 // Convex-Convex nfp in linear time (fixed.size() + movable.size()),
 // no memory allocations (if out param is used).
 // FIXME: Currently broken for very sharp triangles.
+// @Deprecated: The no-fit polygon starts at (0, 0) instead of being placed relative to fixed.
+// Arrangement uses nfp_convex_convex_legacy(), which returns the polygon at its absolute position.
 Polygon nfp_convex_convex(const Polygon &fixed, const Polygon &movable);
+// @Deprecated: The no-fit polygon starts at (0, 0) instead of being placed relative to fixed.
+// Arrangement uses nfp_convex_convex_legacy(), which returns the polygon at its absolute position.
 void nfp_convex_convex(const Polygon &fixed, const Polygon &movable, Polygon &out);
 Polygon nfp_convex_convex_legacy(const Polygon &fixed, const Polygon &movable);
 

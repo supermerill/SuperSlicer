@@ -15,7 +15,8 @@
 // A no-fit polygon is the set of positions of a movable part's reference vertex
 // (largest Y, then largest X) where it would overlap a fixed part.
 // Because nfp_convex_convex() starts each result at (0, 0) without using the fixed
-// triangle's position, nfp_concave_concave_tess() does not return overlapping positions.
+// triangle's position, the deprecated nfp_concave_concave_tess() does not place the region relative to fixed.
+// Use arr2::calculate_nfp() instead.
 //
 //   convex_decomposition_tess(Polygon) wraps the polygon with no holes.
 //     convex_decomposition_tess(ExPolygon) builds integer-grid triangles for one part.
