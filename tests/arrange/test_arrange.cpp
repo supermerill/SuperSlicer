@@ -66,6 +66,11 @@
            |-- DecomposedShape::reference_vertex(idx) and min_vertex(idx) [check each rectangle]
            `-- dotperp() [check the sign and scale of the cross product]
 
+       Exact decomposition
+           |-- nfp_l_shape() and nfp_frame() [build the L and the frame; the test moves the L away from the frame]
+           |-- convex_decomposition_tess() [split each part separately and both together]
+           `-- measure_nfp_overlap() [find any area covered only by the input or only by the pieces]
+
        check_nfp()
            |-- [once: prepare]
            |   |-- diff_ex() [area outside the bed]
@@ -475,6 +480,48 @@ TEST_CASE("NFP references and transforms", "[arrange2][nfp-ref]")
     CHECK(dotperp(u, v) == 26'000'000'000'000LL);
     CHECK(dotperp(v, u) == -26'000'000'000'000LL);
     CHECK(dotperp(u, Point::new_scale(10, 6)) == 0);
+}
+
+// Arrangement needs convex pieces that cover each part exactly once and leave its holes uncovered.
+TEST_CASE("Exact decomposition", "[arrange2][nfp-decomp]")
+{
+    using namespace Slic3r;
+
+    Polygon a = nfp_l_shape();
+    a.translate(Point::new_scale(100, 70));
+    const ExPolygon frame = nfp_frame();
+
+    // Check the same geometric properties for each overload regardless of how it splits the input.
+    const auto check_pieces = [](const Polygons &pieces, const ExPolygons &original, double area_mm2) {
+        REQUIRE_FALSE(pieces.empty());
+        double total_area = 0.;
+        ExPolygons subjects;
+        for (const Polygon &piece : pieces) {
+            CAPTURE(piece.points);
+            REQUIRE(piece.points.size() >= 3);
+            CHECK(piece.area() > 0.);
+            CHECK(polygon_is_convex(piece));
+            total_area += piece.area();
+            subjects.emplace_back(piece);
+        }
+
+        // An empty symmetric difference (XOR) rules out gaps and excess. The sum counts each region
+        // once per piece covering it, so matching the original area then rules out overlaps.
+        // Convert the L (12*12 - 8*8), frame (16*16 - 8*8) or combined area from mm^2 to squared grid units.
+        CHECK(total_area == area_mm2 * scale_i(1.) * scale_i(1.));
+        CHECK_FALSE(measure_nfp_overlap(ClipperLib::ctXor, subjects, original));
+    };
+
+    SECTION("Polygon: translated L") {
+        check_pieces(convex_decomposition_tess(a), {ExPolygon{a}}, 80.);
+    }
+    SECTION("ExPolygon: square frame") {
+        check_pieces(convex_decomposition_tess(frame), {frame}, 192.);
+    }
+    SECTION("ExPolygons: disjoint L and frame") {
+        const ExPolygons parts{ExPolygon{a}, frame};
+        check_pieces(convex_decomposition_tess(parts), parts, 272.);
+    }
 }
 
 static Slic3r::Polygon nfp_l_shape()
