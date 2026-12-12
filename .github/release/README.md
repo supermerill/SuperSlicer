@@ -83,6 +83,24 @@ reads GitHub state and never changes or publishes the release.
 The API helper uses only the job's `GH_TOKEN` (`github.token`). It never reads
 `githubtoken.ini`, requires no maintainer PAT and never prints authentication headers.
 
+## macOS and Ubuntu dependency caches
+
+The [macOS](../actions/macos-deps/action.yml) and [Ubuntu](../actions/linux-deps/action.yml)
+actions cache `deps/build/destdir`. Nightly and RC use the same key for the same
+target and toolchain. Debug, Intel/ARM and GTK2/GTK3 have separate keys. The key
+includes the OS and architecture, CMake, Xcode and SDK or GCC, and a hash of the
+dependency recipes and the corresponding local action. Changing `version.inc` or
+application packaging alone does not invalidate it. Keep changes to the dependency
+build in `deps/macos.sh` or `deps/linux.sh`.
+
+To populate caches that new tags can read, run the four individual RC workflows
+manually on the default branch (`master_27`). Matching keys alone do not share
+caches between sibling branches or tags: a cache saved only on a nightly branch
+will not help a release tag. On a hit, macOS skips the dependency tools and library build;
+its application job requires an exact restore. Ubuntu still installs the system
+packages needed to compile the application. For an exceptional rebuild, delete
+the relevant cache under **Actions → Caches** or bump `deps-v1` in the local action.
+
 ## Required failures and safe resume
 
 - A version tag pointing at another commit makes the build **fail**. Never move or

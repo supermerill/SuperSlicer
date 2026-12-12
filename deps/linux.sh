@@ -10,7 +10,7 @@ if [[ -n "$FOUND_GTK3_DEV" ]]; then
     args=(-DDEP_WX_GTK3=ON)
 fi
 if [[ -n "$BUILD_DEBUG" ]]; then
-    # Configure the release dependency tree alongside Debug for CMake discovery.
+    # Keep the existing Release configuration pass. Only the main tree is built.
     mkdir -p deps/build/release
     pushd deps/build/release > /dev/null
     cmake ../.. -DDESTDIR="../destdir" "${args[@]}"

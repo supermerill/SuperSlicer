@@ -45,18 +45,20 @@ runs:
       run: |
         brew update
         brew install autoconf texinfo
-        # MPFR requires this Automake version.
+        # Use the pinned Automake for MPFR even if Homebrew has another version.
+        prefix="$RUNNER_TEMP/automake"
         (
           cd "$RUNNER_TEMP"
           curl -fsSLO https://github.com/supermerill/SuperSlicer_deps/releases/download/automake/automake-1.16.5.tar.gz
           echo '07bd24ad08a64bc17250ce09ec56e921d6343903943e99ccf63bbf0705e34605  automake-1.16.5.tar.gz' | shasum -a 256 -c -
           tar -xzf automake-1.16.5.tar.gz
           cd automake-1.16.5
-          ./configure
+          ./configure --prefix="$prefix"
           make
-          sudo make install
+          make install
         )
-        automake --version
+        export PATH="$prefix/bin:$(brew --prefix texinfo)/bin:$PATH"
+        automake --version | grep -Fx 'automake (GNU automake) 1.16.5'
         makeinfo --version
         flags=-d
         if [[ $(uname -m) == arm64 ]]; then flags+=a; fi

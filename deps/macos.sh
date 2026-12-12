@@ -1,4 +1,10 @@
-# Sourced by BuildMacOS.sh for -d. CI hashes this recipe separately from application packaging.
+# Sourced by BuildMacOS.sh. CI hashes this recipe separately from application packaging.
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
+export LIBRARY_PATH=$LIBRARY_PATH:$(brew --prefix zstd)/lib/
+if [[ -z "$BUILD_DEPS" ]]; then
+    return 0
+fi
+
 if [[ -n "$BUILD_WIPE" ]]; then
     rm -rf deps/build || exit 1
 fi

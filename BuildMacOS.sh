@@ -13,7 +13,6 @@
 
 export ROOT=`pwd`
 export NCORES=`sysctl -n hw.ncpu`
-export CMAKE_POLICY_VERSION_MINIMUM=3.5
 
 OS_FOUND=$( command -v uname)
 
@@ -209,7 +208,6 @@ brew --prefix zstd
 #fi
 
 export $BUILD_ARCH
-export LIBRARY_PATH=$LIBRARY_PATH:$(brew --prefix zstd)/lib/
 
 echo -n "[1/8] Updating submodules..."
 {
@@ -233,10 +231,8 @@ else
     echo "done"
 fi
 
-if [[ -n "$BUILD_DEPS" ]]
-then
-    source ./deps/macos.sh || exit 1
-fi
+# Both the application and its dependencies need the same CMake and library settings.
+source ./deps/macos.sh || exit 1
 
 if [[ -n "$BUILD_CLEANDEPEND" ]]
 then
