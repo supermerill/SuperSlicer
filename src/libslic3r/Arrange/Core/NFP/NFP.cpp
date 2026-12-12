@@ -114,10 +114,11 @@ ExPolygons ifp_convex(const arr2::RectangleBed &obed, const Polygon &convexpoly)
     auto bedMaxx = bedbb.max.x();
     auto bedMaxy = bedbb.max.y();
 
-    Polygon innerNfp{ Point{bedMinx + leftOffset, bedMaxy + topOffset},
-                      Point{bedMaxx + rightOffset, bedMaxy + topOffset},
+    // ExPolygon requires a counterclockwise outer contour.
+    Polygon innerNfp{ Point{bedMinx + leftOffset, bedMiny + bottomOffset},
                       Point{bedMaxx + rightOffset, bedMiny + bottomOffset},
-                      Point{bedMinx + leftOffset, bedMiny + bottomOffset} };
+                      Point{bedMaxx + rightOffset, bedMaxy + topOffset},
+                      Point{bedMinx + leftOffset, bedMaxy + topOffset} };
 
     if (sheight <= boxHeight && swidth <= boxWidth)
         ret.contour = std::move(innerNfp);
