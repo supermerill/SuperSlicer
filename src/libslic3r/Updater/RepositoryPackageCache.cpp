@@ -3,15 +3,23 @@
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 
-// See RepositoryPackageCache.hpp. This implementation keeps every filesystem
-// mutation behind staging directories so a failed import cannot damage a
-// previously validated version.
+// The cache in RepositoryPackageCache.hpp imports vendor profiles and plugins for the updater.
+// It validates a staged copy before publication so a failed validation leaves published versions intact.
+//
+//   cache_archive(): extract into a temporary directory and locate the package.
+//     cache_source(): inspect the package and check its identity and versions.
+//       publish(): stage and validate one version before publishing it.
+//         write_plugin_version_file(): complete the plugin's version.ini in the staged copy.
+//   normalize_vendor_profile(): apply defaults during inspection and staging.
+//     For vendor profiles and incomplete plugin manifests, read_package_ini() and
+//     write_package_ini() open native paths so Windows bypasses the system code page.
 
 #include "libslic3r/Updater/RepositoryPackageCache.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <regex>
@@ -57,6 +65,11 @@ bool repository_root_accepts_id(const boost::filesystem::path &descriptor,
 bool write_description_file(const boost::filesystem::path &path,
                             const RepositoryDescription &description,
                             std::string &error_message);
+// The package carries its local version information in version.ini, independently of description.ini.
+// Leave version.ini unchanged when both package and slicer versions are present.
+// For an incomplete file, write both resolved versions. Keep dots in binary interface (ABI)
+// keys as part of the key name. For a missing file, write only the resolved versions.
+// Return false with a diagnostic for detected read or write errors.
 bool write_plugin_version_file(const boost::filesystem::path &path,
                                const RepositoryPackageVersion &version,
                                std::string &error_message);
@@ -74,11 +87,19 @@ bool versions_match(const RepositoryPackageVersion &actual,
                     std::string &error_message);
 void apply_description_defaults(RepositoryDescription &description);
 void apply_version_defaults(RepositoryPackageVersion &version);
+// Read the vendor section into description and version. Write the profile with defaults
+// to destination: a temporary file during inspection or the installable copy during staging.
+// Return false with a diagnostic if parsing or writing fails.
 bool normalize_vendor_profile(const boost::filesystem::path &source,
                               const boost::filesystem::path &destination,
                               RepositoryDescription &description,
                               RepositoryPackageVersion &version,
                               std::string &error_message);
+// Parse the INI file into tree and close the file before the caller can rewrite it.
+// Throw on a parsing or stream error.
+void read_package_ini(const boost::filesystem::path &path, boost::property_tree::ptree &tree);
+// Write the INI tree in text mode. Throw on open, write or close failure.
+void write_package_ini(const boost::filesystem::path &path, const boost::property_tree::ptree &tree);
 bool locate_vendor_profile(const boost::filesystem::path &source,
                            RepositoryPackageSource source_type,
                            boost::filesystem::path &profile_path,
@@ -253,28 +274,25 @@ bool write_description_file(const boost::filesystem::path &path,
     }
 }
 
-// Plugin versions are deliberately stored apart from description.ini. This
-// file travels with the payload and is the authoritative local version source.
 bool write_plugin_version_file(const boost::filesystem::path &path,
                                const RepositoryPackageVersion &version,
                                std::string &error_message)
 {
     try {
-        // Preserve the original manifest byte-for-byte. In particular, never
-        // erase ABI requirements while normalizing a copied package in cache.
         if (boost::filesystem::is_regular_file(path)) {
             PluginPackageMetadata metadata;
             if (!read_plugin_package_metadata(path.string(), metadata, error_message))
                 return false;
+            // Skip serialization to preserve a complete manifest byte-for-byte.
             if (!metadata.package_version.empty() && !metadata.slicer_version.empty())
                 return true;
             // Only incomplete legacy identity needs normalization. INI keys
             // are retained literally, including all existing ABI declarations.
             boost::property_tree::ptree tree;
-            boost::property_tree::read_ini(path.string(), tree);
+            read_package_ini(path, tree);
             tree.put("plugin.package_version", version.package_version);
             tree.put("plugin.slicer_version", version.slicer_version);
-            boost::property_tree::write_ini(path.string(), tree);
+            write_package_ini(path, tree);
             return true;
         }
         // Legacy identity recovery remains available for cache inspection,
@@ -407,8 +425,6 @@ void apply_version_defaults(RepositoryPackageVersion &version)
         version.slicer_version = DEFAULT_VERSION;
 }
 
-// Rewrite the vendor header in the staged copy so defaults are part of the
-// installable profile itself, not only its generated description.ini.
 bool normalize_vendor_profile(const boost::filesystem::path &source,
                               const boost::filesystem::path &destination,
                               RepositoryDescription &description,
@@ -417,7 +433,7 @@ bool normalize_vendor_profile(const boost::filesystem::path &source,
 {
     try {
         boost::property_tree::ptree tree;
-        boost::property_tree::read_ini(source.string(), tree);
+        read_package_ini(source, tree);
         boost::property_tree::ptree &vendor = tree.get_child("vendor");
         const std::string fallback_id = source.stem().string();
         description = {};
@@ -443,12 +459,46 @@ bool normalize_vendor_profile(const boost::filesystem::path &source,
         vendor.put("config_version", version.package_version);
         vendor.put("slicer_version", version.slicer_version);
         boost::filesystem::create_directories(destination.parent_path());
-        boost::property_tree::write_ini(destination.string(), tree);
+        write_package_ini(destination, tree);
         return true;
     } catch (const std::exception &error) {
         error_message = "Cannot normalize vendor profile '" + source.string() + "': " + error.what();
         return false;
     }
+}
+
+void read_package_ini(const boost::filesystem::path &path, boost::property_tree::ptree &tree)
+{
+    std::ifstream stream(std::filesystem::path(path.native()));
+    if (!stream)
+        throw std::ios_base::failure("Cannot open INI file '" + path.string() + "'.");
+    try {
+        boost::property_tree::read_ini(stream, tree);
+    } catch (const boost::property_tree::ini_parser_error &error) {
+        throw boost::property_tree::ini_parser_error(error.message(), path.string(), error.line());
+    }
+    if (stream.bad() || (stream.fail() && !stream.eof()))
+        throw std::ios_base::failure("Cannot read INI file '" + path.string() + "'.");
+    // Clear the expected end-of-file state before checking whether closing the stream succeeds.
+    stream.clear();
+    stream.close();
+    if (!stream)
+        throw std::ios_base::failure("Cannot close INI file '" + path.string() + "'.");
+}
+
+void write_package_ini(const boost::filesystem::path &path, const boost::property_tree::ptree &tree)
+{
+    std::ofstream stream(std::filesystem::path(path.native()));
+    if (!stream)
+        throw std::ios_base::failure("Cannot open INI file '" + path.string() + "' for writing.");
+    try {
+        boost::property_tree::write_ini(stream, tree);
+    } catch (const boost::property_tree::ini_parser_error &error) {
+        throw boost::property_tree::ini_parser_error(error.message(), path.string(), error.line());
+    }
+    stream.close();
+    if (!stream)
+        throw std::ios_base::failure("Cannot finish INI file '" + path.string() + "'.");
 }
 
 bool locate_vendor_profile(const boost::filesystem::path &source,

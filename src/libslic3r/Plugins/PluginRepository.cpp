@@ -23,7 +23,8 @@ The normal execution flows are:
 
     cache_plugin_package_archive()
     |-- prepare the cache layout
-    |-- extract the archive into a temporary package directory
+    |-- extract_repository_archive(): check all names and formats before creating any directory or file
+    |   `-- is_safe_archive_entry(): reject traversal and Windows device names on every platform
     `-- validate its description, versions and entry point
 
     prepare_plugin_bundle_cache()
@@ -79,6 +80,7 @@ the activation file.
 
 #include "PluginRepository.hpp"
 
+#include <cstdio>
 #include <exception>
 #include <iterator>
 #include <map>
@@ -86,6 +88,13 @@ the activation file.
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#include <sys/utime.h>
+#include <boost/locale/encoding_utf.hpp>
+#include <boost/nowide/convert.hpp>
+#endif
 
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/trim.hpp>
@@ -136,6 +145,9 @@ bool is_valid_repository_id(const std::string &repository_id);
 bool parse_bundle_filename(const boost::filesystem::path &archive_path,
                            std::string &package_name,
                            PluginInstalledVersion &version);
+// Return true for a relative ZIP name with no colons, NUL bytes, empty interior components,
+// "." or ".." components, or Windows device names. Treat both slash types as separators.
+// For device names, Windows ignores extensions and trailing spaces before the first dot.
 bool is_safe_archive_entry(const std::string &entry_name);
 bool copy_directory_tree(const boost::filesystem::path &source,
                          const boost::filesystem::path &destination,
@@ -260,7 +272,9 @@ bool parse_bundle_filename(const boost::filesystem::path &archive_path,
 
 bool is_safe_archive_entry(const std::string &entry_name)
 {
-    if (entry_name.empty() || entry_name.front() == '/' || entry_name.front() == '\\' || entry_name.find(':') != std::string::npos)
+    // Reject colons to exclude drive letters and alternate data streams.
+    if (entry_name.empty() || entry_name.front() == '/' || entry_name.front() == '\\' ||
+        entry_name.find(':') != std::string::npos || entry_name.find('\0') != std::string::npos)
         return false;
 
     std::string normalized_name = entry_name;
@@ -274,9 +288,26 @@ bool is_safe_archive_entry(const std::string &entry_name)
 
     std::istringstream components(normalized_name);
     std::string component;
-    while (std::getline(components, component, '/'))
+    while (std::getline(components, component, '/')) {
         if (component.empty() || component == "." || component == "..")
             return false;
+        std::string base = component.substr(0, component.find('.'));
+        while (!base.empty() && base.back() == ' ')
+            base.pop_back();
+        for (char &c : base)
+            if (c >= 'a' && c <= 'z')
+                c -= 'a' - 'A';
+        if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" ||
+            base == "CONIN$" || base == "CONOUT$")
+            return false;
+        // Windows also treats superscript digits 1, 2 and 3 as port numbers.
+        if (base.compare(0, 3, "COM") == 0 || base.compare(0, 3, "LPT") == 0) {
+            const std::string port = base.substr(3);
+            if ((port.size() == 1 && port[0] >= '1' && port[0] <= '9') ||
+                port == u8"¹" || port == u8"²" || port == u8"³")
+                return false;
+        }
+    }
     return true;
 }
 
@@ -663,6 +694,11 @@ void remove_plugin_transaction_path(const boost::filesystem::path &path, const c
 } // namespace
 
 #ifdef SLIC3R_PLUGIN_REPOSITORY_TESTING
+bool is_safe_archive_entry_for_testing(const std::string &entry_name)
+{
+    return is_safe_archive_entry(entry_name);
+}
+
 void set_plugin_package_transaction_test_hook(PluginPackageTransactionTestHook hook)
 {
     g_plugin_package_transaction_test_hook = std::move(hook);
@@ -784,30 +820,93 @@ bool extract_repository_archive(const boost::filesystem::path &archive_path,
                                 const boost::filesystem::path &destination,
                                 std::string &error_message)
 {
-    ZipReader archive(archive_path.string());
+#ifdef _WIN32
+    const std::string archive_name = boost::nowide::narrow(archive_path.native());
+#else
+    const std::string &archive_name = archive_path.native();
+#endif
+    ZipReader archive(archive_name);
     if (!archive.success()) {
-        error_message = "Cannot open package archive '" + archive_path.string() + "'.";
+        error_message = "Cannot open package archive '" + archive_name + "'.";
         return false;
     }
 
     const mz_uint entry_count = mz_zip_reader_get_num_files(&archive.archive);
+    std::vector<boost::filesystem::path> outputs;
+    outputs.reserve(entry_count);
     for (mz_uint index = 0; index < entry_count; ++index) {
+        // mz_zip_archive_file_stat::m_filename holds only 511 bytes of a name.
+        // Query the full size, which includes one final NUL byte.
+        const mz_uint size = mz_zip_reader_get_filename(&archive.archive, index, nullptr, 0);
+        std::string name(size, '\0');
+        if (!size || mz_zip_reader_get_filename(&archive.archive, index, name.data(), size) != size) {
+            error_message = "Cannot read an entry name in package archive '" + archive_name + "'.";
+            return false;
+        }
+        name.pop_back();
+        if (!is_safe_archive_entry(name)) {
+            error_message = "Package archive '" + archive_name + "' contains an unsafe entry.";
+            return false;
+        }
         mz_zip_archive_file_stat entry = {};
-        if (!mz_zip_reader_file_stat(&archive.archive, index, &entry) || !is_safe_archive_entry(entry.m_filename)) {
-            error_message = "Package archive '" + archive_path.string() + "' contains an unsafe entry.";
+        if (!mz_zip_reader_file_stat(&archive.archive, index, &entry) || !entry.m_is_supported) {
+            error_message = "Package archive '" + archive_name + "' contains an unsupported entry.";
             return false;
         }
-        const std::string entry_name(entry.m_filename);
-        const boost::filesystem::path output_path = destination / boost::filesystem::path(entry_name);
-        if (entry.m_is_directory) {
-            boost::filesystem::create_directories(output_path);
+#ifdef _WIN32
+        // Skipping malformed UTF-8 bytes could turn a checked name into a different path.
+        try {
+            outputs.push_back(destination / boost::locale::conv::utf_to_utf<wchar_t>(name, boost::locale::conv::stop));
+        } catch (const boost::locale::conv::conversion_error &) {
+            error_message = "Package archive '" + archive_name + "' contains an invalid UTF-8 entry name.";
+            return false;
+        }
+#else
+        outputs.push_back(destination / name);
+#endif
+    }
+
+    // Keep the validated paths in ZIP order so extraction never has to decode a name again.
+    for (mz_uint index = 0; index < entry_count; ++index) {
+        const boost::filesystem::path &output_path = outputs[index];
+        mz_zip_archive_file_stat entry = {};
+        if (!mz_zip_reader_file_stat(&archive.archive, index, &entry)) {
+            error_message = "Cannot read entry metadata in package archive '" + archive_name + "'.";
+            return false;
+        }
+        boost::system::error_code ec;
+        boost::filesystem::create_directories(entry.m_is_directory ? output_path : output_path.parent_path(), ec);
+        if (ec) {
+            error_message = "Cannot create a directory for package archive '" + archive_name + "': " + ec.message();
+            return false;
+        }
+        if (entry.m_is_directory)
             continue;
-        }
-        boost::filesystem::create_directories(output_path.parent_path());
-        if (!mz_zip_reader_extract_to_file(&archive.archive, entry.m_file_index, output_path.string().c_str(), 0)) {
-            error_message = "Cannot extract '" + entry_name + "' from package archive '" + archive_path.string() + "'.";
+#ifdef _WIN32
+        // miniz opens narrow paths through the system code page. Give it an open native file instead.
+        std::FILE *file = nullptr;
+        if (_wfopen_s(&file, output_path.c_str(), L"wb") != 0) {
+            error_message = "Cannot open '" + boost::nowide::narrow(output_path.native()) + "' for extraction.";
             return false;
         }
+        const bool extracted = mz_zip_reader_extract_to_cfile(&archive.archive, index, file, 0);
+        const bool closed = std::fclose(file) == 0;
+        if (!extracted || !closed) {
+            error_message = "Cannot extract '" + boost::nowide::narrow(output_path.native()) +
+                            "' from package archive '" + archive_name + "'.";
+            return false;
+        }
+#ifndef MINIZ_NO_TIME
+        // Match miniz's best-effort restoration of access and modification times.
+        struct _utimbuf times = {entry.m_time, entry.m_time};
+        _wutime(output_path.c_str(), &times);
+#endif
+#else
+        if (!mz_zip_reader_extract_to_file(&archive.archive, index, output_path.c_str(), 0)) {
+            error_message = "Cannot extract '" + output_path.native() + "' from package archive '" + archive_name + "'.";
+            return false;
+        }
+#endif
     }
     return true;
 }

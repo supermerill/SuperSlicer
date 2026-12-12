@@ -6,6 +6,8 @@
 // These tests exercise the package filesystem protocol and the Python package scan.
 // Filesystem lifecycle cases use stand-in files. Only Python scan and load cases use the test runtime.
 //
+//   Archive cases -> extract_repository_archive() or RepositoryPackageCache::cache_archive()
+//     Check rejection before writing. Inspect the vendor's default full_name and the versions in the cached INI files.
 //   Reconciliation cases -> reconcile_installed_plugin_packages()
 //     Validate each selected cache entry, stage copies and publish the accepted set.
 //   Python scan cases -> ensure_plugin_test_runtime_initialized()
@@ -14,6 +16,8 @@
 
 #include <catch2/catch.hpp>
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -23,7 +27,9 @@
 
 #include <boost/filesystem.hpp>
 #include <boost/nowide/fstream.hpp>
+#include <boost/nowide/utf8_codecvt.hpp>
 
+#include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 #include "libslic3r/Plugins/PluginBinaryMetadata.hpp"
 #include "libslic3r/Plugins/PluginLoader.hpp"
 #include "libslic3r/Plugins/PluginRepository.hpp"
@@ -77,6 +83,8 @@ public:
 };
 #endif
 
+// Write the supplied bytes under their ZIP names. Return false if opening the archive,
+// adding an entry, finalizing or closing the writer fails.
 bool write_zip(const boost::filesystem::path &archive_path, const std::vector<ZipEntry> &entries);
 std::string description_contents(const std::string &package_name,
                                  const std::string &name = std::string());
@@ -94,6 +102,7 @@ void write_plugin_package(const boost::filesystem::path &package_root,
                           const std::string &payload);
 bool has_plugin_transaction_directory(const boost::filesystem::path &plugin_directory);
 const char *plugin_library_filename();
+// Read bytes without translating line endings. Return an empty string if the file cannot be opened.
 std::string read_text_file(const boost::filesystem::path &path);
 #ifdef _WIN32
 boost::filesystem::path current_test_executable();
@@ -143,7 +152,7 @@ ScopedPluginPackageTransactionHook::~ScopedPluginPackageTransactionHook()
 bool write_zip(const boost::filesystem::path &archive_path, const std::vector<ZipEntry> &entries)
 {
     mz_zip_archive archive = {};
-    if (!Slic3r::open_zip_writer(&archive, archive_path.string()))
+    if (!Slic3r::open_zip_writer(&archive, std::filesystem::path(archive_path.native()).u8string()))
         return false;
 
     bool success = true;
@@ -234,7 +243,7 @@ const char *plugin_library_filename()
 
 std::string read_text_file(const boost::filesystem::path &path)
 {
-    boost::nowide::ifstream stream(path.string(), std::ios::in | std::ios::binary);
+    std::ifstream stream(std::filesystem::path(path.native()), std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
 }
 
@@ -254,6 +263,163 @@ boost::filesystem::path current_test_executable()
 #endif
 
 } // namespace
+
+#ifdef SLIC3R_PLUGIN_REPOSITORY_TESTING
+TEST_CASE("Archive components exclude Windows devices without opening them", "[plugins][repository][repository-archive]")
+{
+    for (const char *name : {"CON", "prn.txt", "aUx/", "dir/NuL .txt", "foo\\COM1.dat\\file",
+                             "ConIN$.txt", "dir\\conout$ .txt", "cOnOuT$/file", "CONIN$",
+                             "lpt9", u8"COM¹", u8"LpT².ext", u8"x/com³/y", "dir/../x", "a//b", "C:x"}) {
+        CAPTURE(name);
+        CHECK_FALSE(Slic3r::is_safe_archive_entry_for_testing(name));
+    }
+    for (const char *name : {"COM0", "COM10", "console", "CONIN$foo", "CONOUT$1", "x.conout$",
+                             "a/lpt0.txt", ".nul", "my.aux", "profiles/"}) {
+        CAPTURE(name);
+        CHECK(Slic3r::is_safe_archive_entry_for_testing(name));
+    }
+}
+#endif
+
+TEST_CASE("Archive extraction checks complete names before writing", "[plugins][repository][repository-archive]")
+{
+    namespace fs = boost::filesystem;
+    const fs::path root = fs::unique_path("z%%%%%%");
+    REQUIRE(fs::create_directory(root));
+    Slic3r::ScopeGuard cleanup([&root]() {
+        boost::system::error_code ec;
+        fs::remove_all(root, ec);
+    });
+    const fs::path archive = root / std::filesystem::u8path(u8"été雪.zip").native();
+    const fs::path destination = root / std::filesystem::u8path(u8"café雪").native();
+    std::string error;
+    const std::string bytes("A\0B\r\n", 5);
+    // End the 511-byte prefix of miniz's fixed name buffer on a character boundary
+    // so a truncated name still looks valid.
+    std::string part;
+    for (int i = 0; i < 56; ++i)
+        part += u8"雪";
+    const std::string prefix = part + "/" + part + "/" + part + "abcde";
+    REQUIRE(prefix.size() == 511);
+    SECTION("A later unsafe entry leaves no destination") {
+        std::string invalid;
+        SECTION("Short name") { invalid = "../outside.txt"; }
+        SECTION("Traversal beyond the fixed ZIP statistics buffer") { invalid = prefix + "/../outside.txt"; }
+        REQUIRE(write_zip(archive, {{"first.txt", "first"}, {invalid, "bad"}}));
+        CHECK_FALSE(Slic3r::extract_repository_archive(archive, destination, error));
+        CHECK(error.find("unsafe") != std::string::npos);
+        CHECK_FALSE(fs::exists(destination));
+    }
+#ifdef _WIN32
+    SECTION("Invalid UTF-8 in a later name leaves no destination") {
+        REQUIRE(write_zip(archive, {{"first.txt", "first"}, {"bad\xFF.txt", "bad"}}));
+        CHECK_FALSE(Slic3r::extract_repository_archive(archive, destination, error));
+        CHECK(error.find("UTF-8") != std::string::npos);
+        CHECK_FALSE(fs::exists(destination));
+    }
+#endif
+    SECTION("Nested Unicode and long names retain their bytes") {
+        const std::string nested = u8"été/雪.txt";
+        const std::string full = prefix + ".txt";
+#ifdef _WIN32
+        REQUIRE(fs::absolute(destination / std::filesystem::u8path(full).native()).native().size() < MAX_PATH);
+#endif
+        REQUIRE(write_zip(archive, {{u8"été/", ""}, {nested, bytes}, {full, bytes}}));
+        const bool extracted = Slic3r::extract_repository_archive(archive, destination, error);
+        INFO(error);
+        CHECK(extracted);
+        CHECK(read_text_file(destination / std::filesystem::u8path(nested).native()) == bytes);
+        CHECK(read_text_file(destination / std::filesystem::u8path(full).native()) == bytes);
+    }
+    SECTION("Invalid central directory entries cannot overwrite existing files") {
+        REQUIRE(write_zip(archive, {{"first.txt", "new"}, {"second.txt", "bad"}}));
+        const size_t header = read_text_file(archive).rfind("PK\x01\x02");
+        REQUIRE(header != std::string::npos);
+        std::fstream zip(std::filesystem::path(archive.native()), std::ios::binary | std::ios::in | std::ios::out);
+        // The last central header stores the compression method at offset 10 and the name at offset 46.
+        SECTION("Unsupported compression") { zip.seekp(header + 10).put(12); }
+        SECTION("Embedded NUL") { zip.seekp(header + 47).put('\0'); }
+        zip.close();
+        REQUIRE(zip.good());
+        fs::create_directories(destination);
+        const fs::path first = destination / "first.txt";
+        std::ofstream(std::filesystem::path(first.native())) << "original";
+        CHECK_FALSE(Slic3r::extract_repository_archive(archive, destination, error));
+        CHECK_FALSE(error.empty());
+        CHECK(read_text_file(first) == "original");
+    }
+    fs::remove_all(root);
+    cleanup.reset();
+}
+
+TEST_CASE("Archive imports normalize INI files below Unicode directories", "[plugins][repository][repository-archive]")
+{
+    namespace fs = boost::filesystem;
+#ifdef _WIN32
+    // Use the same UTF-8 conversion for Boost paths as the application when testing the cache.
+    struct ScopedPathLocale {
+        std::locale previous = fs::path::imbue(std::locale(std::locale(), new boost::nowide::utf8_codecvt<wchar_t>()));
+        // Restore the previous conversion even if REQUIRE ends the test early.
+        ~ScopedPathLocale() { fs::path::imbue(previous); }
+    } locale;
+#endif
+    const fs::path parent = fs::temp_directory_path() / fs::unique_path("z%%%%%%");
+    REQUIRE(fs::create_directory(parent));
+    Slic3r::ScopeGuard cleanup([&parent]() {
+        boost::system::error_code ec;
+        fs::remove_all(parent, ec);
+    });
+    const fs::path root = parent / std::filesystem::u8path(u8"été雪").native();
+    REQUIRE(fs::create_directory(root));
+    const fs::path archive = root / "package.zip";
+    bool purged = false;
+    std::string error;
+    Slic3r::RepositoryCachedVersion cached;
+    SECTION("Vendor profile") {
+        REQUIRE(write_zip(archive, {{"description.ini", "[vendor]\nid=example\nname=Example\nfull_name=Example\n"},
+                                    {"profiles/example.ini", "[vendor]\nid=example\nname=Example\nconfig_version=1.4.0\nslicer_version=2.7.63.0\n"}}));
+        Slic3r::RepositoryPackageCache cache(root / "data", Slic3r::vendor_repository_cache_adapter());
+        REQUIRE(cache.prepare_layout(purged, error));
+        const bool imported = cache.cache_archive(archive, std::nullopt, cached, error);
+        INFO(error);
+        REQUIRE(imported);
+        const std::string profile = read_text_file(cached.directory / "profiles/example.ini");
+        CHECK(profile.find("full_name=Example") != std::string::npos);
+        CHECK(profile.find("config_version=1.4.0") != std::string::npos);
+        CHECK(profile.find("slicer_version=2.7.63.0") != std::string::npos);
+    }
+    SECTION("Incomplete plugin manifest") {
+        const std::string abi = "slic3r_plugin_types.h=" + std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR) +
+                                "." + std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR);
+        REQUIRE(write_zip(archive, {{"description.ini", description_contents("example")},
+                                    {"plugin.py", "__slicer_version__ = '2.7.63.0'\n"},
+                                    {"version.ini", "[plugin]\npackage_version=1.4.0\n[abi]\n" + abi + "\n"}}));
+        Slic3r::RepositoryPackageCache cache(root / "data", Slic3r::plugin_repository_cache_adapter());
+        REQUIRE(cache.prepare_layout(purged, error));
+        const bool imported = cache.cache_archive(archive, std::nullopt, cached, error);
+        INFO(error);
+        REQUIRE(imported);
+        const std::string manifest = read_text_file(cached.directory / "version.ini");
+        CHECK(manifest.find("package_version=1.4.0") != std::string::npos);
+        CHECK(manifest.find("slicer_version=2.7.63.0") != std::string::npos);
+        CHECK(manifest.find("[abi]") != std::string::npos);
+        CHECK(manifest.find(abi) != std::string::npos);
+        // Check that the host reads the dotted header name as one key in the ABI section.
+        Slic3r::PluginPackageMetadata metadata;
+        REQUIRE(Slic3r::parse_plugin_package_metadata(manifest, metadata, error));
+        CHECK(metadata.compatibility.compatible());
+        CHECK(metadata.package_version == "1.4.0");
+        CHECK(metadata.slicer_version == "2.7.63.0");
+        REQUIRE(metadata.abi.size() == 1);
+        CHECK(metadata.abi.front().header == "slic3r_plugin_types.h");
+        CHECK(metadata.abi.front().version.major == SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR);
+        CHECK(metadata.abi.front().version.minor == SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR);
+    }
+    CHECK(cached.version.package_version == "1.4.0");
+    CHECK(cached.version.slicer_version == "2.7.63.0");
+    fs::remove_all(parent);
+    cleanup.reset();
+}
 
 TEST_CASE("Plugin bundles separate generic description from generated version metadata", "[plugins][repository]")
 {

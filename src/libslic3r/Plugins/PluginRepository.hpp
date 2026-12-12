@@ -94,9 +94,11 @@ boost::filesystem::path repository_package_cache_path(const boost::filesystem::p
                                                       const std::string &package_version,
                                                       const std::string &slicer_version);
 
-// Extract ZIP contents literally below destination after rejecting absolute
-// paths and path traversal. Callers publish the temporary destination only
-// after their package-specific validation succeeds.
+// Check every ZIP entry name and whether miniz supports its compression method and flags
+// before creating the necessary directories and writing files below destination.
+// Reject absolute paths, traversal and Windows device names. On Windows, require UTF-8
+// entry names. Return false with a diagnostic on failure. I/O errors can leave partial
+// output. Callers discard it on failure and publish only after validating their package.
 bool extract_repository_archive(const boost::filesystem::path &archive_path,
                                 const boost::filesystem::path &destination,
                                 std::string &error_message);
@@ -174,6 +176,10 @@ bool reconcile_installed_plugin_packages(const boost::filesystem::path &data_dir
                                          std::string &error_message);
 
 #ifdef SLIC3R_PLUGIN_REPOSITORY_TESTING
+// Return true if the ZIP entry name passes the string-only path filter.
+// This does not open files, convert UTF-8, or inspect the archive.
+bool is_safe_archive_entry_for_testing(const std::string &entry_name);
+
 // This seam exists only in test builds. stage_plugin_package_transaction fires these points
 // before copying or after a successful copy but before validation.
 // FilesystemTransactionTest.hpp declares the publication and rollback hook.
