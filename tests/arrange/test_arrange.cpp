@@ -93,6 +93,12 @@
            |-- measure_nfp_overlap() [compare the inner-fit polygon (IFP) with exact limits on straight beds]
            `-- classify_nfp_position() and measure_nfp_overlap() [compare positions with actual diamond placements]
 
+       Bed hole is the inverse of a part hole
+           |-- ifp_convex() and calculate_nfp() [find where a square fits on a frame-shaped bed with no fixed items]
+           |-- measure_nfp_overlap() [compare the whole region with the expected frame by XOR]
+           |-- classify_nfp_position() [probe both edges of the frame]
+           `-- measure_nfp_overlap() [check whether the placed square extends beyond the bed]
+
        check_nfp()
            |-- [once: prepare]
            |   |-- diff_ex() [area outside the bed]
@@ -830,6 +836,69 @@ TEST_CASE("Convex IFP and bed types", "[arrange2][nfp-ifp]")
         const arr2::InfiniteBed bed;
         CHECK(ifp_convex(bed, triangle).empty());
         CHECK(ifp_convex(arr2::ArrangeBed{bed}, triangle).empty());
+    }
+}
+
+// The square may sit inside a hole in a fixed part. A bed hole forbids those positions.
+// For the reference vertex, the outer square shrinks and the hole grows by one square width.
+TEST_CASE("Bed hole is the inverse of a part hole", "[arrange2][nfp-ifp-hole]")
+{
+    using namespace Slic3r;
+
+    // Only the frame's material is available for placement. Its hole lies outside the bed.
+    const arr2::IrregularBed bed{{nfp_frame()}};
+    const Point reference = Point::new_scale(2, 2);
+    const Polygon square = BoundingBox{Point::new_scale(0, 0), reference}.polygon();
+    const coord_t tolerance = scale_i(BuildVolume::BedEpsilon);
+
+    // The square extends left and down from its reference, raising the bed's lower
+    // limits and the hole's upper limits by 2 mm on both axes.
+    const Polygon outer = BoundingBox{Point::new_scale(2, 2), Point::new_scale(16, 16)}.polygon();
+    Polygon hole = BoundingBox{Point::new_scale(4, 4), Point::new_scale(14, 14)}.polygon();
+    // The expected region needs a clockwise hole.
+    hole.reverse();
+    const ExPolygons expected{ExPolygon{outer, hole}};
+
+    ExPolygons region;
+    const char *variant = "";
+    SECTION("ifp_convex(IrregularBed)") {
+        variant = "IrregularBed";
+        region = ifp_convex(bed, square);
+    }
+    SECTION("ifp_convex(ArrangeBed)") {
+        variant = "ArrangeBed";
+        region = ifp_convex(arr2::ArrangeBed{bed}, square);
+    }
+    SECTION("calculate_nfp without fixed items") {
+        variant = "calculate_nfp";
+        const std::array<arr2::ArrangeItem, 0> obstacles{};
+        region = arr2::calculate_nfp(arr2::ArrangeItem{square}, arr2::default_context(obstacles), bed);
+    }
+
+    // Report component and hole counts and area only to diagnose failures.
+    size_t holes = 0;
+    for (const ExPolygon &component : region)
+        holes += component.holes.size();
+    const double area_mm2 = area(region) / (double(scale_i(1.)) * scale_i(1.));
+    CAPTURE(variant, region.size(), holes, area_mm2);
+    CHECK_FALSE(measure_nfp_overlap(ClipperLib::ctXor, region, expected));
+
+    // Along y = 9 the square touches the outer edge at x = 2 and the hole at x = 4.
+    struct Probe { int x, classification; };
+    for (const Probe probe : {Probe{3, 1}, Probe{2, -1}, Probe{4, -1}, Probe{1, 0}, Probe{5, 0}, Probe{9, 0}}) {
+        const Point position = Point::new_scale(probe.x, 9);
+        const Point translation = position - reference;
+        CAPTURE(position, translation);
+        CHECK(classify_nfp_position(region, position) == probe.classification);
+
+        ExPolygons placed{ExPolygon{square}};
+        placed.front().translate(translation);
+        CHECK(measure_nfp_overlap(ClipperLib::ctDifference, placed, bed.poly) == (probe.classification == 0));
+        // At either contact only the expanded square extends beyond the bed.
+        if (probe.classification == -1) {
+            CHECK(measure_nfp_overlap(ClipperLib::ctDifference, offset_ex(placed, tolerance), bed.poly));
+            CHECK_FALSE(measure_nfp_overlap(ClipperLib::ctDifference, offset_ex(placed, -tolerance), bed.poly));
+        }
     }
 }
 
