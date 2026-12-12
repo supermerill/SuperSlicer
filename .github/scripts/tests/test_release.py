@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SHA = "a" * 40
 OTHER_SHA = "b" * 40
 VERSION = "2.7.63.0-beta"
+CITEST = "2.7.63.0-citest"
 PRODUCT = "SuperSlicer"
 FOOTER = "Free code signing provided by SignPath.io. [Policy]({{CODE_SIGNING_POLICY_URL}})"
 
@@ -106,6 +107,10 @@ class ReleaseTests(unittest.TestCase):
         self.api = FakeGitHub()
         self.folder = tempfile.TemporaryDirectory()
         self.root = Path(self.folder.name)
+        # Offline fixture reports must not appear as real evidence in the Actions run.
+        summary = mock.patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.root / "summary.md"))
+        summary.start()
+        self.addCleanup(summary.stop)
         self.output = io.StringIO()
         self.redirect = contextlib.redirect_stdout(self.output)
         self.redirect.__enter__()
@@ -117,7 +122,7 @@ class ReleaseTests(unittest.TestCase):
     def prepare(self):
         return release.prepare(self.api, PRODUCT, VERSION, SHA, FOOTER)
 
-    def payload(self, platform):
+    def payload(self, platform, version=VERSION):
         build = self.root / "build"
         build.mkdir(exist_ok=True)
         if platform == "windows":
@@ -133,7 +138,7 @@ class ReleaseTests(unittest.TestCase):
             (build / f"SuperSlicer-linux-x64-{toolkit}.AppImage").write_bytes(b"AppImage fixture")
             (build / f"SuperSlicer-linux-x64-{toolkit}.tgz").write_bytes(b"archive fixture")
         destination = self.root / platform
-        release.stage(platform, PRODUCT, VERSION, SHA, build, destination)
+        release.stage(platform, PRODUCT, version, SHA, build, destination)
         return destination
 
     def test_version_strips_unknown_without_date_or_numeric_corruption(self):
@@ -383,7 +388,7 @@ class ReleaseTests(unittest.TestCase):
         for platform in release.PLATFORMS:
             with self.subTest(platform=platform):
                 directory = self.payload(platform)
-                names = release.validate_payload(platform, PRODUCT, VERSION, SHA, directory)
+                names = list(release.validate_payload(platform, PRODUCT, VERSION, SHA, directory))
                 self.assertEqual(release.asset_names(PRODUCT, VERSION)[platform], names)
                 if platform == "windows":
                     with zipfile.ZipFile(directory / names[0]) as zipped:
@@ -523,7 +528,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual([], self.api.writes())
 
     def run_prepare_cli(self, tag, version=VERSION, event=None, environ=None, commits=None):
-        """main(["prepare"]) for a tag push; GitHub is the fake API, git is mocked."""
+        """main(["prepare"]) with a fake GitHub event, API and git checkout."""
         version_file = self.root / "version.inc"
         numeric, _, suffix = version.partition("-")
         version_file.write_text(f'set(SLIC3R_APP_KEY "SuperSlicer")\nset(SLIC3R_RC_VERSION_DOTS "{numeric}")\n'
@@ -531,10 +536,12 @@ class ReleaseTests(unittest.TestCase):
         footer = self.root / "footer.md"
         footer.write_text(FOOTER, encoding="utf-8")
         event_file = self.root / "event.json"
-        payload = {"ref": f"refs/tags/{tag}", "created": True, "deleted": False, "forced": False}
-        event_file.write_text(json.dumps({**payload, **(event or {})}), encoding="utf-8")
         environment = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": f"refs/tags/{tag}", "GITHUB_REF_NAME": tag,
                        "GITHUB_SHA": SHA, "GITHUB_EVENT_PATH": str(event_file), **(environ or {})}
+        payload = {"ref": environment["GITHUB_REF"]}
+        if environment["GITHUB_EVENT_NAME"] == "push":
+            payload.update(created=True, deleted=False, forced=False)
+        event_file.write_text(json.dumps({**payload, **(event or {})}), encoding="utf-8")
         resolved = {"HEAD": SHA, SHA: SHA, **(commits or {})}
         output = self.root / "output"
         output.unlink(missing_ok=True)
@@ -551,6 +558,7 @@ class ReleaseTests(unittest.TestCase):
                 self.api.refs[tag] = {"type": "commit", "sha": SHA}
                 result = self.run_prepare_cli(tag, version=tag)
                 self.assertEqual((tag, SHA), (result["tag"], result["source_sha"]))
+                self.assertEqual("production", result["signing"])
         writes = len(self.api.writes())
         rejected = {
             "not a push": dict(environ={"GITHUB_EVENT_NAME": "workflow_dispatch"}),
@@ -570,6 +578,104 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaisesRegex(release.ReleaseError, "Not a release tag"):
                 self.run_prepare_cli(tag)
         self.assertEqual(writes, len(self.api.writes()))
+
+    def rehearsal(self, version=CITEST, sign="true", ref="refs/heads/ci-test-tag", **event):
+        return self.run_prepare_cli(CITEST, version, {"inputs": {"test_signing": sign}, **event},
+                                    {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": ref,
+                                     "GITHUB_REF_NAME": ref.split("/", 2)[-1]})
+
+    def test_only_opted_in_dispatch_at_the_exact_citest_commit_can_create_a_rehearsal(self):
+        self.api.refs[CITEST] = {"type": "commit", "sha": SHA}
+        with self.assertRaisesRegex(release.ReleaseError, "reserved"):
+            self.run_prepare_cli(CITEST, version=CITEST)
+        for case in ({"sign": "false"}, {"sign": False}, {"sign": 1}, {"inputs": {}},
+                     {"version": VERSION}, {"version": "2.7.63.0"}, {"version": "2.7.63.0-beta-citest"},
+                     {"ref": "refs/tags/" + VERSION}, {"ref": "refs/pull/42/head"}):
+            with self.subTest(case=case), self.assertRaises(release.ReleaseError):
+                self.rehearsal(**case)
+        self.assertEqual([], self.api.calls)
+        self.api.refs.clear()
+        with self.assertRaisesRegex(release.ReleaseError, "does not exist"):
+            self.rehearsal()
+        self.api.refs[CITEST] = {"type": "commit", "sha": OTHER_SHA}
+        with self.assertRaisesRegex(release.ReleaseError, "different commit"):
+            self.rehearsal()
+        self.assertEqual([], self.api.writes())
+
+    def test_rehearsal_does_not_adopt_an_earlier_draft_or_upload_after_footer_edit(self):
+        self.api.refs[CITEST] = {"type": "commit", "sha": SHA}
+        self.rehearsal(sign=True, ref=f"refs/tags/{CITEST}")
+        draft = self.api.releases[0]
+        with self.assertRaisesRegex(release.ReleaseError, "fresh draft"):
+            self.rehearsal()
+        draft["body"] = draft["body"].replace("TEST ONLY", "Trusted")
+        with self.assertRaisesRegex(release.ReleaseError, "test footer"):
+            release.upload(self.api, "windows", PRODUCT, CITEST, SHA, draft["id"], self.payload("windows", CITEST))
+        self.assertEqual([("POST", "/releases")], [call[:2] for call in self.api.writes()])
+
+    def test_partial_rehearsal_requires_the_same_signed_files_on_publisher_retry(self):
+        self.api.refs[CITEST] = {"type": "commit", "sha": SHA}
+        self.rehearsal()
+        draft = self.api.releases[0]
+        directory = self.payload("windows", CITEST)
+        archive, installer = release.asset_names(PRODUCT, CITEST)["windows"]
+        existing = self.api.add_asset(draft, installer, (directory / installer).read_bytes())
+        with mock.patch.dict(existing, digest=None), self.assertRaisesRegex(release.ReleaseError, "digest"):
+            release.upload(self.api, "windows", PRODUCT, CITEST, SHA, draft["id"], directory)
+        self.assertEqual(1, len(self.api.writes()))
+        release.upload(self.api, "windows", PRODUCT, CITEST, SHA, draft["id"], directory)
+        self.assertEqual([None, archive], [call[3] for call in self.api.writes()])
+
+    def test_rehearsal_checks_every_publisher_hash_and_footer_in_the_final_draft(self):
+        self.api.refs[CITEST] = {"type": "tag", "sha": OTHER_SHA}
+        self.api.tag_objects[OTHER_SHA] = {"type": "commit", "sha": SHA}
+        result = self.rehearsal()
+        self.assertEqual(("test", CITEST, SHA), (result["signing"], result["tag"], result["source_sha"]))
+        draft = self.api.releases[0]
+        self.assertTrue(draft["draft"] and draft["prerelease"])
+        self.assertIn("DO NOT PUBLISH", draft["name"])
+        self.assertIn("self-signed SignPath test certificate", draft["body"])
+        self.assertIn(f"/blob/{CITEST}/doc/Code%20signing%20policy.md", draft["body"])
+        draft["body"] = "Confidential draft notes\n\n" + draft["body"]
+        jobs = {job: {"result": "success"} for names in release.PLATFORM_JOBS.values() for job in names}
+        for platform, pipeline in release.PLATFORM_JOBS.items():
+            path = self.payload(platform, CITEST)
+            output = self.root / f"{platform}.outputs"
+            with mock.patch.object(release, "GitHub", return_value=self.api):
+                release.main(["upload", "--source-sha", SHA, "--product", PRODUCT, "--version", CITEST,
+                              "--release-id", result["release_id"], "--platform", platform,
+                              "--assets-directory", str(path), "--output", str(output)])
+            key, value = output.read_text(encoding="utf-8").strip().split("=", 1)
+            jobs[pipeline[-1]]["outputs"] = {key: value}
+
+        def verify():
+            return release.verify(self.api, PRODUCT, CITEST, SHA, draft["id"], jobs)
+
+        summary = verify()
+        self.assertIn("self-signed SignPath test certificate", summary)
+        self.assertIn(f"/blob/{CITEST}/doc/Code%20signing%20policy.md", summary)
+        self.assertNotIn("Confidential draft notes", summary)
+        self.assertEqual(summary, (self.root / "summary.md").read_text(encoding="utf-8"))
+        files = self.api.files[draft["id"]]
+        self.assertEqual(7, len(files))
+        for asset in files:
+            self.assertIn(asset["name"], summary)
+            self.assertIn(asset["digest"].removeprefix("sha256:"), summary)
+        self.assertTrue(draft["draft"])
+        self.assertEqual(8, len(self.api.writes()))
+        with mock.patch.dict(files[0], digest="sha256:" + "0" * 64), self.assertRaisesRegex(release.ReleaseError, "digest"):
+            verify()
+        with mock.patch.dict(jobs["publish_windows"], outputs={}), self.assertRaisesRegex(release.ReleaseError, "hashes"):
+            verify()
+        with mock.patch.dict(jobs["windows_package"], result="skipped"), self.assertRaisesRegex(release.ReleaseError, "succeed"):
+            verify()
+        with mock.patch.dict(draft, prerelease=False), self.assertRaisesRegex(release.ReleaseError, "prerelease"):
+            verify()
+        with mock.patch.dict(draft, body=draft["body"].replace("SignPath", "other")), self.assertRaisesRegex(release.ReleaseError, "footer"):
+            verify()
+        self.api.add_asset(draft, "unrelated.zip")
+        with self.assertRaisesRegex(release.ReleaseError, "exactly"):
+            verify()
 
     def test_summary_reports_the_first_job_that_did_not_succeed(self):
         results = {job: {"result": "success"} for jobs in release.PLATFORM_JOBS.values() for job in jobs}
@@ -715,9 +821,13 @@ class WorkflowContractTests(unittest.TestCase):
     WORKERS = {"macos_intel": ("ccpp_mac_rc.yml", "macos-intel"), "macos_arm": ("ccpp_mac_arm_rc.yml", "macos-arm"),
                "linux_gtk3": ("ccpp_ubuntu_gtk3_rc.yml", "linux-gtk3"), "linux_gtk2": ("ccpp_ubuntu_gtk2_rc.yml", "linux-gtk2")}
 
-    def test_release_only_on_tags_and_branch_rc_only_builds(self):
+    def test_release_tag_push_and_explicit_rehearsal_leave_branch_rc_build_only(self):
         master = self.workflow("release_rc.yml")
-        self.assertEqual({"push": {"tags": ["*.*.*.*"]}}, master["on"])
+        self.assertEqual({"push", "workflow_dispatch"}, set(master["on"]))
+        self.assertEqual({"tags": ["*.*.*.*", "!*-citest"]}, master["on"]["push"])
+        manual = master["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual({"test_signing"}, set(manual))
+        self.assertEqual(("boolean", "false"), (manual["test_signing"]["type"], manual["test_signing"]["default"]))
         self.assertIn("github.ref_name", master["concurrency"]["group"])
         self.assertEqual("false", master["concurrency"]["cancel-in-progress"])
         branch = self.workflow("ci_rc.yml")
@@ -800,7 +910,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(expected, set(jobs["summary"]["needs"]))
         self.assertEqual(set(jobs) - {"tests", "summary"}, expected)
 
-    def test_windows_release_requires_production_signing(self):
+    def test_windows_release_requires_the_signing_mode_admitted_by_prepare(self):
         jobs = self.workflow("release_rc.yml")["jobs"]
         check = jobs["windows_signing"]
         self.assertEqual("needs.prepare.outputs.windows == 'true'", check["if"])
@@ -812,7 +922,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("secrets", jobs["windows_build"])
         package = jobs["windows_package"]
         self.assertEqual("${{ needs.windows_build.outputs.artifact_id }}", package["with"]["artifact_id"])
-        self.assertEqual(("production", "true"), (package["with"]["signing"], package["with"]["stage_release"]))
+        self.assertEqual("${{ steps.release.outputs.signing }}", jobs["prepare"]["outputs"]["signing"])
+        self.assertEqual("${{ needs.prepare.outputs.signing }}", check["steps"][0]["env"]["SIGNING"])
+        self.assertEqual(("${{ needs.prepare.outputs.signing }}", "true"),
+                         (package["with"]["signing"], package["with"]["stage_release"]))
         self.assertEqual({"SIGNPATH_API_TOKEN": "${{ secrets.SIGNPATH_API_TOKEN }}"}, package["secrets"])
         # The package worker itself refuses signing requested by any other caller.
         check_inputs = next(step for step in self.workflow("windows_package.yml")["jobs"]["package"]["steps"]
@@ -820,6 +933,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('/.github/workflows/release_rc.yml@refs/tags/', check_inputs["run"])
         self.assertIn('/.github/workflows/ccpp_win.yml@', check_inputs["run"])
         self.assertEqual("${{ github.workflow_ref }}", check_inputs["env"]["WORKFLOW_REF"])
+        self.assertEqual("${{ github.event.inputs.test_signing }}", check_inputs["env"]["TEST_SIGNING"])
 
     def test_nightly_still_manual_test_only_and_dated(self):
         nightly = self.workflow("ccpp_win.yml")
@@ -842,6 +956,9 @@ class WorkflowContractTests(unittest.TestCase):
     def test_publisher_uses_exact_artifact_id_and_separate_write_permissions(self):
         publisher = self.workflow("release_upload.yml")
         job = publisher["jobs"]["upload"]
+        self.assertEqual("${{ jobs.upload.outputs.asset_hashes }}", publisher["on"]["workflow_call"]["outputs"]["asset_hashes"]["value"])
+        self.assertEqual("${{ steps.publish.outputs.asset_hashes }}", job["outputs"]["asset_hashes"])
+        self.assertIn('--output "$GITHUB_OUTPUT"', next(step["run"] for step in job["steps"] if step.get("id") == "publish"))
         self.assertEqual("write", job["permissions"]["contents"])
         download = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/download-artifact"))
         self.assertEqual("${{ inputs.artifact_id }}", download["with"]["artifact-ids"])

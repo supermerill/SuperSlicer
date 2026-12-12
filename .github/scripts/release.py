@@ -1,8 +1,8 @@
 """Prepare/resume draft RC releases and publish exact CI outputs. No local PAT files.
 
-prepare runs only for the push that creates a version tag; it never creates, moves or
-deletes a tag. Only prepare/upload/verify access GitHub; stage is local. Unit tests use
-a fake API. All commands fail closed on a moved tag or a published release.
+prepare accepts new version tag pushes or explicit manual -citest rehearsals. It
+never creates, moves or deletes a tag. Only prepare/upload/verify access GitHub;
+stage is local. All commands fail closed on a moved tag or a published release.
 """
 
 import argparse
@@ -30,6 +30,8 @@ COMMIT_MARK = re.compile(r"<!-- superslicer-release-commit: ([0-9a-f]{40}) -->")
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?(?:\+[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?")
 # Release tags: four numeric fields and an optional suffix, no "v" prefix and no "+..." metadata.
 TAG_RE = re.compile(r"[0-9]+(?:[.][0-9]+){3}(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?")
+CITEST_RE = re.compile(r"[0-9]+(?:[.][0-9]+){3}-citest")
+CITEST_FOOTER = Path(__file__).resolve().parents[1] / "release-footer-citest.md"
 # Jobs of release_rc.yml for each platform, in pipeline order, for the summary.
 PLATFORM_JOBS = {
     "windows": ("windows_signing", "windows_build", "windows_package", "publish_windows"),
@@ -169,11 +171,15 @@ class GitHub:
         return result
 
 
-def require_draft(release, tag):
+def require_draft(api, release, tag, sha):
     if release["tag_name"] != tag:
         raise ReleaseError("Release ID does not belong to the expected tag")
     if not release.get("draft"):
         raise ReleaseError(f"Release {tag} is already public; refusing to modify it")
+    if CITEST_RE.fullmatch(tag):
+        block = managed_body("", CITEST_FOOTER.read_text(encoding="utf-8"), api.repository, tag, sha)
+        if not release.get("prerelease") or block.strip() not in (release.get("body") or "").replace("\r\n", "\n"):
+            raise ReleaseError("Expected a rehearsal prerelease with the exact SignPath test footer")
 
 
 def require_tag(api, tag, sha):
@@ -191,16 +197,33 @@ def require_tag(api, tag, sha):
 def admit_tag_push(environ, event):
     """Return the version tag created by this push, or fail before any GitHub access."""
     if environ.get("GITHUB_EVENT_NAME") != "push":
-        raise ReleaseError("The release orchestrator only runs for a pushed version tag")
+        raise ReleaseError("Production releases require a pushed version tag")
     ref = environ.get("GITHUB_REF", "")
     tag = ref[len("refs/tags/"):] if ref.startswith("refs/tags/") else ""
     if not tag or environ.get("GITHUB_REF_NAME") != tag or not TAG_RE.fullmatch(tag):
         raise ReleaseError(f"Not a release tag: {ref!r} (expected refs/tags/<n.n.n.n[-suffix]>)")
+    if tag.lower().endswith("-citest"):
+        raise ReleaseError("The -citest suffix is reserved for manual test signing")
     if not isinstance(event, dict) or event.get("ref") != ref:
         raise ReleaseError("The push event does not match the workflow ref")
     if event.get("created") is not True or event.get("deleted") is not False or event.get("forced") is not False:
         raise ReleaseError("Only the push that creates a tag can prepare a release (not a deletion or forced update)")
     return tag
+
+
+def admit_rehearsal(environ, event, version):
+    """Derive the rehearsal tag from the selected checkout, never from a free-form input."""
+    inputs = event.get("inputs") if isinstance(event, dict) else None
+    requested = inputs.get("test_signing") if isinstance(inputs, dict) else None
+    if environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or (requested is not True and requested != "true"):
+        raise ReleaseError("A rehearsal requires explicit manual test signing")
+    if not CITEST_RE.fullmatch(version):
+        raise ReleaseError("Manual release runs require version.inc to specify n.n.n.n-citest")
+    ref, name = environ.get("GITHUB_REF", ""), environ.get("GITHUB_REF_NAME", "")
+    if not name or event.get("ref") not in (ref, name) or not (
+            ref == f"refs/heads/{name}" or (ref == f"refs/tags/{version}" and name == version)):
+        raise ReleaseError("The dispatch ref must be a branch or the matching -citest tag")
+    return version
 
 
 def resolve_commit(revision):
@@ -225,13 +248,18 @@ def inspect_assets(api, release_id, names):
     return assets
 
 
-def managed_body(body, footer, repository, tag, sha):
+def render_footer(footer, repository, tag):
     policy_url = f"https://github.com/{repository}/blob/{urllib.parse.quote(tag, safe='')}/doc/Code%20signing%20policy.md"
     footer = footer.replace("{{CODE_SIGNING_POLICY_URL}}", policy_url).strip()
     if not footer:
         raise ReleaseError("Release footer must not be empty")
     if FOOTER_START in footer or FOOTER_END in footer or "superslicer-release-commit" in footer:
         raise ReleaseError("Footer template must not contain managed delimiters")
+    return footer
+
+
+def managed_body(body, footer, repository, tag, sha):
+    footer = render_footer(footer, repository, tag)
     block = f"{FOOTER_START}\n<!-- superslicer-release-commit: {sha} -->\n{footer}\n{FOOTER_END}"
     body = body or ""
     if body.count(FOOTER_START) != body.count(FOOTER_END) or body.count(FOOTER_START) > 1:
@@ -279,36 +307,44 @@ def require_draft_commit(release, sha, assets=None):
 def prepare(api, product, version, sha, footer):
     validate_identity(product, version, sha)
     tag = version
+    rehearsal = bool(CITEST_RE.fullmatch(tag))
+    if rehearsal:
+        footer = CITEST_FOOTER.read_text(encoding="utf-8")
     # Check published releases before creating anything or modifying notes.
     release = api.find_release(tag)
     if release:
-        require_draft(release, tag)
+        require_draft(api, release, tag, sha)
+        if rehearsal:
+            raise ReleaseError("A rehearsal requires a fresh draft; re-run failed jobs of the original run instead")
     # Checked right before the draft creation: POST /releases would recreate a deleted tag.
     require_tag(api, tag, sha)
     if not release:
         try:
             release = api.request("POST", "/releases", {
-                "tag_name": tag, "target_commitish": sha, "name": version, "draft": True,
+                "tag_name": tag, "target_commitish": sha, "draft": True,
+                "name": f"TEST ONLY — {version} — DO NOT PUBLISH" if rehearsal else version,
                 "prerelease": "-" in version.split("+", 1)[0],
                 "body": managed_body("", footer, api.repository, tag, sha),
             })
         except ApiError as conflict:
-            if conflict.status != 422:
+            if rehearsal or conflict.status != 422:
                 raise
             release = api.find_release(tag)
             if not release:
                 raise
-    require_draft(release, tag)
+    require_draft(api, release, tag, sha)
     require_tag(api, tag, sha)
     names = asset_names(product, version)
     assets = inspect_assets(api, release["id"], names)
+    if rehearsal and assets:
+        raise ReleaseError("A new rehearsal draft must be empty")
     expected = [name for files in names.values() for name in files if name in assets]
     require_draft_commit(release, sha, expected)
     body = managed_body(release.get("body"), footer, api.repository, tag, sha)
     if body != (release.get("body") or ""):
         # Recheck immediately before a write, including publication by a human.
         current = api.request("GET", f'/releases/{release["id"]}')
-        require_draft(current, tag)
+        require_draft(api, current, tag, sha)
         # Files may have been added since the first listing: an unmarked draft must still be empty.
         assets = inspect_assets(api, release["id"], names)
         expected = [name for files in names.values() for name in files if name in assets]
@@ -317,6 +353,7 @@ def prepare(api, product, version, sha, footer):
         body = managed_body(current.get("body"), footer, api.repository, tag, sha)
         api.request("PATCH", f'/releases/{release["id"]}', {"body": body})
     result = {"product": product, "version": version, "tag": tag, "source_sha": sha,
+              "signing": "test" if rehearsal else "production",
               "release_id": str(release["id"])}
     for platform, files in names.items():
         missing = [name for name in files if name not in assets]
@@ -397,25 +434,34 @@ def validate_payload(platform, product, version, sha, directory):
             raise ReleaseError(f"Missing/empty CI file: {entry['name']}")
         if path.stat().st_size != entry["size"] or sha256(path) != entry["sha256"]:
             raise ReleaseError(f"CI file hash mismatch: {entry['name']}")
-    return names
+    return {entry["name"]: entry["sha256"] for entry in entries}
+
+
+def require_matching_assets(assets, hashes):
+    for name in assets.keys() & hashes.keys():
+        if assets[name].get("digest") != "sha256:" + hashes[name]:
+            raise ReleaseError(f"Unverified rehearsal asset digest: {name}")
 
 
 def upload(api, platform, product, version, sha, release_id, directory):
-    names = validate_payload(platform, product, version, sha, directory)
+    hashes = validate_payload(platform, product, version, sha, directory)
     expected = asset_names(product, version)
-    for name in names:
+    for name in expected[platform]:
         require_tag(api, version, sha)
         release = api.request("GET", f"/releases/{release_id}")
-        require_draft(release, version)
+        require_draft(api, release, version, sha)
         require_draft_commit(release, sha)
         assets = inspect_assets(api, release_id, expected)
+        if CITEST_RE.fullmatch(version):
+            # A re-run must not add a companion ZIP/MSI to a different build.
+            require_matching_assets(assets, hashes)
         if name in assets:
             annotation("warning", f"Asset {name} already exists; keeping it unchanged")
             continue
         file = directory / name
         require_tag(api, version, sha)
         release = api.request("GET", f"/releases/{release_id}")
-        require_draft(release, version)
+        require_draft(api, release, version, sha)
         require_draft_commit(release, sha)
         try:
             result = api.request("POST", f"/releases/{release_id}/assets?name=" + urllib.parse.quote(name, safe=""), file=file)
@@ -426,14 +472,17 @@ def upload(api, platform, product, version, sha, release_id, directory):
             assets = inspect_assets(api, release_id, expected)
             if name not in assets:
                 raise
+            if CITEST_RE.fullmatch(version):
+                require_matching_assets(assets, hashes)
             annotation("warning", f"Asset {name} was uploaded concurrently; keeping it unchanged")
             continue
         if result.get("name") != name or not usable_asset(result) or result["size"] != file.stat().st_size:
             raise ReleaseError(f"Upload did not complete correctly: {name}")
         digest = result.get("digest")
-        if digest and digest != "sha256:" + sha256(file):
+        if digest and digest != "sha256:" + hashes[name]:
             raise ReleaseError(f"GitHub upload digest mismatch: {name}")
         print(f"Uploaded {name}")
+    return hashes
 
 
 def job_state(platform, job_results):
@@ -445,11 +494,32 @@ def job_state(platform, job_results):
     return failed[0] if failed else "success"
 
 
+def rehearsal_evidence(names, assets, jobs):
+    """Bind the final draft to all five publishers, including files found on a retry."""
+    if set(assets) != {name for files in names.values() for name in files}:
+        raise ReleaseError("The rehearsal draft must contain exactly the seven distribution files")
+    lines = ["", "### TEST ONLY — DO NOT PUBLISH", "",
+             "SignPath test signing: Windows binaries and MSI. Test footer verified.", "",
+             "| Draft asset | SHA-256 verified against the build |", "| --- | --- |"]
+    for platform, files in names.items():
+        publisher = PLATFORM_JOBS[platform][-1]
+        if job_state(platform, jobs) != "success":
+            raise ReleaseError(f"Rehearsal jobs did not all succeed for {platform}")
+        hashes = json.loads(jobs[publisher].get("outputs", {}).get("asset_hashes") or "{}")
+        if (not isinstance(hashes, dict) or set(hashes) != set(files) or
+                not all(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) for digest in hashes.values())):
+            raise ReleaseError(f"Missing or unexpected rehearsal hashes from {publisher}")
+        require_matching_assets(assets, hashes)
+        for name in files:
+            lines.append(f"| `{name}` | `{hashes[name]}` |")
+    return lines
+
+
 def verify(api, product, version, sha, release_id, job_results=None):
     validate_identity(product, version, sha)
     require_tag(api, version, sha)
     release = api.request("GET", f"/releases/{release_id}")
-    require_draft(release, version)
+    require_draft(api, release, version, sha)
     require_draft_commit(release, sha)
     names = asset_names(product, version)
     assets = inspect_assets(api, release_id, names)
@@ -461,6 +531,10 @@ def verify(api, product, version, sha, release_id, job_results=None):
         missing.extend(absent)
         job = job_state(platform, job_results or {})
         lines.append(f"| {platform} | {'Missing: ' + ', '.join(absent) if absent else 'Complete'} | {job} |")
+    if not missing and CITEST_RE.fullmatch(version):
+        lines.extend(rehearsal_evidence(names, assets, job_results or {}))
+        # Show reviewers the verified footer, never the maintainer's private notes.
+        lines.extend(["", render_footer(CITEST_FOOTER.read_text(encoding="utf-8"), api.repository, version)])
     summary = "\n".join(lines) + "\n"
     print(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -486,10 +560,14 @@ def main(argv=None):
     parser.add_argument("--assets-directory", type=Path, default=Path("release-assets"))
     args = parser.parse_args(argv)
     if args.command == "prepare":
-        # Identity of the tag push, checked before reading anything from GitHub.
+        # Both routes build the event commit. require_tag checks the existing tag
+        # against that same commit before the first write.
         event = json.loads(Path(os.environ.get("GITHUB_EVENT_PATH", "")).read_text(encoding="utf-8"))
-        tag = admit_tag_push(os.environ, event)
         product, version = read_version(args.version_file)
+        if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            tag = admit_rehearsal(os.environ, event, version)
+        else:
+            tag = admit_tag_push(os.environ, event)
         if tag != version:
             raise ReleaseError(f"Tag {tag} does not match version.inc ({version})")
         args.source_sha = resolve_commit(os.environ.get("GITHUB_SHA", ""))
@@ -516,7 +594,10 @@ def main(argv=None):
                 for key, value in result.items():
                     file.write(f"{key}={value}\n")
     elif args.command == "upload":
-        upload(api, args.platform, product, version, args.source_sha, args.release_id, args.assets_directory)
+        hashes = upload(api, args.platform, product, version, args.source_sha, args.release_id, args.assets_directory)
+        if args.output and CITEST_RE.fullmatch(version):
+            with args.output.open("a", encoding="utf-8") as output:
+                output.write(f"asset_hashes={json.dumps(hashes)}\n")
     else:
         verify(api, product, version, args.source_sha, args.release_id,
                json.loads(os.environ.get("RELEASE_JOB_RESULTS", "{}")))

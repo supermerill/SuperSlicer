@@ -19,11 +19,11 @@ on:
         type: string
         required: true
       signing:
-        description: 'none, test (nightly only, pinned test certificate) or production (rc only)'
+        description: 'none, test (manual nightly or -citest rehearsal) or production (release tag only)'
         type: string
         default: none
       stage_release:
-        description: Stage the two Windows release files for the draft publisher (production only)
+        description: Stage the two signed Windows files for the RC draft publisher
         type: boolean
         default: false
       product:
@@ -61,7 +61,7 @@ jobs:
       SIGNPATH_SIGNING_POLICY_SLUG: ${{ inputs.signing == 'test' && vars.SIGNPATH_TEST_SIGNING_POLICY_SLUG || inputs.signing == 'production' && vars.SIGNPATH_SIGNING_POLICY_SLUG || '' }}
       # Only the test mode accepts the pinned self-signed certificate; production needs normal trust.
       SIGNPATH_TEST_CERTIFICATE_THUMBPRINT: ${{ inputs.signing == 'test' && vars.SIGNPATH_TEST_CERTIFICATE_THUMBPRINT || '' }}
-      ARTIFACT_PREFIX: ${{ inputs.mode == 'rc' && 'rc' || (inputs.signing == 'test' && 'test-signed_nightly' || 'nightly') }}
+      ARTIFACT_PREFIX: ${{ inputs.signing == 'test' && format('test-signed_{0}', inputs.mode) || inputs.mode }}
     steps:
     - name: Check inputs
       shell: powershell
@@ -77,25 +77,31 @@ jobs:
         EVENT_NAME: ${{ github.event_name }}
         WORKFLOW_REF: ${{ github.workflow_ref }}
         REPOSITORY: ${{ github.repository }}
+        TEST_SIGNING: ${{ github.event.inputs.test_signing }}
       run: |
         if ($env:ARTIFACT_ID -cnotmatch '^[1-9][0-9]*$') { throw 'artifact_id must be the numeric ID output by windows_build.yml' }
-        # Production only for a tag push through release_rc.yml; test only for a manual nightly.
-        $callers = @{ production = @('push', "$env:REPOSITORY/.github/workflows/release_rc.yml@refs/tags/")
-                      test = @('workflow_dispatch', "$env:REPOSITORY/.github/workflows/ccpp_win.yml@") }
-        if ($callers.ContainsKey($env:SIGNING) -and ($env:EVENT_NAME -cne $callers[$env:SIGNING][0] -or
-            -not $env:WORKFLOW_REF.StartsWith($callers[$env:SIGNING][1], [StringComparison]::Ordinal))) {
-          throw "Signing mode $env:SIGNING is not allowed for $env:EVENT_NAME from $env:WORKFLOW_REF"
-        }
         if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'source_sha must be a complete lowercase commit SHA' }
-        $allowed = @{ rc = @('none', 'production'); nightly = @('none', 'test') }
-        if (-not $allowed.ContainsKey($env:BUILD_MODE) -or $env:SIGNING -cnotin $allowed[$env:BUILD_MODE]) {
-          throw "Unsupported mode/signing combination: $env:BUILD_MODE/$env:SIGNING"
-        }
+        if ($env:BUILD_MODE -cnotin 'rc', 'nightly') { throw 'Expected rc or nightly' }
         if ($env:STAGE_RELEASE -eq 'true') {
-          if ($env:SIGNING -ne 'production') { throw 'Release files require production signing' }
-          if ([string]::IsNullOrWhiteSpace($env:PRODUCT) -or [string]::IsNullOrWhiteSpace($env:RELEASE_VERSION)) {
-            throw 'Release files require the product and release version'
+          if ($env:BUILD_MODE -cne 'rc' -or [string]::IsNullOrWhiteSpace($env:PRODUCT) -or
+              [string]::IsNullOrWhiteSpace($env:RELEASE_VERSION)) {
+            throw 'Draft files require an RC build, product and release version'
           }
+          if ($env:SIGNING -ceq 'test') {
+            if ($env:EVENT_NAME -cne 'workflow_dispatch' -or $env:TEST_SIGNING -cne 'true' -or
+                $env:WORKFLOW_REF -cne "$env:REPOSITORY/.github/workflows/release_rc.yml@$env:GITHUB_REF" -or
+                $env:SOURCE_SHA -cne $env:GITHUB_SHA -or $env:RELEASE_VERSION -cnotmatch '^[0-9]+(?:\.[0-9]+){3}-citest$') {
+              throw 'Test-signed drafts require an explicit manual -citest rehearsal at the dispatch commit'
+            }
+          } elseif ($env:SIGNING -cne 'production' -or $env:EVENT_NAME -cne 'push' -or
+                    $env:RELEASE_VERSION -like '*-citest' -or
+                    $env:WORKFLOW_REF -cne "$env:REPOSITORY/.github/workflows/release_rc.yml@refs/tags/$env:RELEASE_VERSION") {
+            throw 'Production signing requires a matching release tag push'
+          }
+        } elseif ($env:SIGNING -cne 'none' -and -not (
+            $env:BUILD_MODE -ceq 'nightly' -and $env:SIGNING -ceq 'test' -and $env:EVENT_NAME -ceq 'workflow_dispatch' -and
+            $env:WORKFLOW_REF.StartsWith("$env:REPOSITORY/.github/workflows/ccpp_win.yml@", [StringComparison]::Ordinal))) {
+          throw 'Only the manual nightly may request signing outside the draft workflow'
         }
     - uses: actions/checkout@v4
       with:
@@ -110,6 +116,8 @@ jobs:
       env:
         SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
         SIGNING: ${{ inputs.signing }}
+        PRODUCTION_POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+        STAGE_RELEASE: ${{ inputs.stage_release }}
       run: |
         $names = @('SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG', 'SIGNPATH_API_TOKEN')
         if ($env:SIGNING -eq 'test') { $names += 'SIGNPATH_TEST_CERTIFICATE_THUMBPRINT' }
@@ -120,6 +128,9 @@ jobs:
         }
         if ($env:SIGNING -eq 'test' -and ($env:SIGNPATH_TEST_CERTIFICATE_THUMBPRINT -replace '\s', '') -notmatch '^[0-9a-fA-F]{40}$') {
           throw 'SIGNPATH_TEST_CERTIFICATE_THUMBPRINT must be the SHA-1 thumbprint of the test certificate.'
+        }
+        if ($env:STAGE_RELEASE -eq 'true' -and $env:SIGNING -eq 'test' -and $env:SIGNPATH_SIGNING_POLICY_SLUG -eq $env:PRODUCTION_POLICY) {
+          throw 'Rehearsals require a separate test signing policy'
         }
     - name: Download the unsigned package from this run
       uses: actions/download-artifact@v4

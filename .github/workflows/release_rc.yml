@@ -1,18 +1,23 @@
 name: RC release orchestrator
 
-# Only the push that creates a version tag (n.n.n.n or n.n.n.n-suffix) prepares a draft
-# release: the tag must equal version.inc and point at the pushed commit. CI never
-# creates, moves or deletes a tag. Branch rc builds are in ci_rc.yml.
+# A -citest tag reserves the exact commit for a manual rehearsal. Its push must
+# neither build twice nor request production signing. CI never writes a tag.
 on:
   push:
-    tags: ['*.*.*.*']
+    tags: ['*.*.*.*', '!*-citest']
+  workflow_dispatch:
+    inputs:
+      test_signing:
+        description: 'Rehearse a draft with SignPath TEST signing (select a branch at an existing X.X.X.X-citest tag)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-# One run per tag at a time; two different tags do not block each other.
+# Two branches at the same rehearsal commit must not race to create its draft.
 concurrency:
-  group: rc-release-${{ github.repository }}-${{ github.ref_name }}
+  group: rc-release-${{ github.repository }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -20,6 +25,11 @@ jobs:
     name: Offline release tests
     runs-on: ubuntu-22.04
     steps:
+      - name: Require explicit test signing on manual runs
+        if: github.event_name == 'workflow_dispatch' && !inputs.test_signing
+        run: |
+          echo '::error::Manual runs are for -citest rehearsals only. Select test signing to continue.'
+          exit 1
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -45,6 +55,7 @@ jobs:
       product: ${{ steps.release.outputs.product }}
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag }}
+      signing: ${{ steps.release.outputs.signing }}
       source_sha: ${{ steps.release.outputs.source_sha }}
       release_id: ${{ steps.release.outputs.release_id }}
       windows: ${{ steps.release.outputs.windows }}
@@ -60,31 +71,47 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Check the tag push and prepare the draft release
+      - name: Check the event, tag and commit and prepare the draft
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: python .github/scripts/release.py prepare --output "$GITHUB_OUTPUT"
 
-  # ---- Windows: signing check, compilation, production signing and packaging ----
+  # ---- Windows: signing check, compilation, signing and packaging ----
   windows_signing:
     name: Windows / signing check
     needs: prepare
     if: needs.prepare.outputs.windows == 'true'
     runs-on: ubuntu-22.04
     steps:
-      - name: Require production signing before compiling
+      - name: Check the selected signing policy before compiling
         env:
+          SIGNING: ${{ needs.prepare.outputs.signing }}
           SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ENABLED }}
           SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
           SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG || 'superslicer' }}
           SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_TEST_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_TEST_SIGNING_POLICY_SLUG }}
+          SIGNPATH_TEST_CERTIFICATE_THUMBPRINT: ${{ vars.SIGNPATH_TEST_CERTIFICATE_THUMBPRINT }}
         run: |
-          if [ "$SIGNPATH_ENABLED" != 'true' ]; then
-            echo '::error::Windows release files require SIGNPATH_ENABLED=true and a valid production certificate. Nothing unsigned is published.'
+          if [ "$SIGNING" = test ]; then
+            production_policy="${SIGNPATH_SIGNING_POLICY_SLUG:-release-signing}"
+            if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [ "${SIGNPATH_TEST_SIGNING_POLICY_SLUG,,}" = "${production_policy,,}" ]; then
+              echo '::error::Rehearsals require a manual run and a separate test policy.'
+              exit 1
+            fi
+            if ! [[ "${SIGNPATH_TEST_CERTIFICATE_THUMBPRINT//[[:space:]]/}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo '::error::Missing or invalid SIGNPATH_TEST_CERTIFICATE_THUMBPRINT.'
+              exit 1
+            fi
+            policy_variable=SIGNPATH_TEST_SIGNING_POLICY_SLUG
+          elif [ "$SIGNING" != production ] || [ "$GITHUB_EVENT_NAME" != push ] || [ "$SIGNPATH_ENABLED" != 'true' ]; then
+            echo '::error::Production signing requires a version tag push, SIGNPATH_ENABLED=true and a valid production certificate.'
             exit 1
+          else
+            policy_variable=SIGNPATH_SIGNING_POLICY_SLUG
           fi
-          for name in SIGNPATH_ORGANIZATION_ID SIGNPATH_PROJECT_SLUG SIGNPATH_SIGNING_POLICY_SLUG; do
+          for name in SIGNPATH_ORGANIZATION_ID SIGNPATH_PROJECT_SLUG "$policy_variable"; do
             value="${!name}"
             if [ -z "${value//[[:space:]]/}" ]; then echo "::error::Missing $name. See .github/signpath/README.md."; exit 1; fi
           done
@@ -108,7 +135,7 @@ jobs:
       artifact_id: ${{ needs.windows_build.outputs.artifact_id }}
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       mode: rc
-      signing: production
+      signing: ${{ needs.prepare.outputs.signing }}
       stage_release: true
       product: ${{ needs.prepare.outputs.product }}
       release_version: ${{ needs.prepare.outputs.version }}

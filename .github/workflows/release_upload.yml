@@ -21,6 +21,10 @@ on:
       artifact_id:
         type: string
         required: true
+    outputs:
+      asset_hashes:
+        description: SHA-256 values from the verified platform manifest for the rehearsal summary
+        value: ${{ jobs.upload.outputs.asset_hashes }}
 
 permissions:
   contents: read
@@ -29,6 +33,8 @@ jobs:
   upload:
     name: publish to draft
     runs-on: ubuntu-22.04
+    outputs:
+      asset_hashes: ${{ steps.publish.outputs.asset_hashes }}
     permissions:
       contents: write
       actions: read
@@ -47,6 +53,7 @@ jobs:
           merge-multiple: true
           path: release-assets
       - name: Verify manifest, tag and draft; upload only missing files
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ inputs.source_sha }}
@@ -57,4 +64,4 @@ jobs:
         run: >-
           python .github/scripts/release.py upload --source-sha "$RELEASE_SHA"
           --version "$RELEASE_VERSION" --product "$PRODUCT" --release-id "$RELEASE_ID"
-          --platform "$PLATFORM" --assets-directory release-assets
+          --platform "$PLATFORM" --assets-directory release-assets --output "$GITHUB_OUTPUT"

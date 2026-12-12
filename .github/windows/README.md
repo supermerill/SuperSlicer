@@ -85,7 +85,8 @@ The Windows nightly and the three RC entry points use the same two workers; a ru
 
 1. **Signing**: decided before any compilation. `production` only in `release_rc.yml` (tag
    push), whose first Windows job fails if production signing is not configured; `test`
-   only for a manual nightly with `sign`; `none` everywhere else (`ci_rc.yml`,
+   only for a manual nightly with `sign` or an explicit `-citest` rehearsal with
+   `test_signing`; `none` everywhere else (`ci_rc.yml`,
    `ccpp_win_rc.yml`, nightly pushes).
 2. **`windows_build.yml`**: MSVC dependencies, then compilation of the requested commit. It
    uploads the unsigned `package/` folder with `windows-build.json` (commit, mode, versions,
@@ -109,9 +110,8 @@ compares contents only. The Windows fixture test
 `.github/windows/tests/Test-InstallerContents.ps1` also exercises the compiled MSI's
 upgrade conditions and property assignments without installing a product.
 
-Triggers, artifact names (`rc_SuperSlicer-win64`, `rc_SuperSlicer-win64.msi`,
-`nightly_SuperSlicer-win64`, `nightly_SuperSlicer-win64.msi`, `test-signed_nightly_...`) and
-signing rules are unchanged. The nightly date is recorded once in `windows-build.json`;
+Portable and MSI artifact names start with `rc_` or `nightly_`. Manual test signing
+adds `test-signed_` to either prefix. The nightly date is recorded once in `windows-build.json`;
 packaging after midnight keeps it. The unsigned package is kept 7 days so that a failed packaging job can be
 re-run without recompiling; that re-run must still be confirmed on GitHub before relying on it.
 Unsigned packaging never receives the SignPath token.

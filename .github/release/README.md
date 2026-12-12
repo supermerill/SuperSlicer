@@ -1,12 +1,14 @@
 # RC release pipeline
 
-A release starts when a maintainer **pushes a version tag**. `release_rc.yml` runs only
-for the push that creates that tag: it prepares a draft release for it, then builds and
-uploads the platforms with missing files. No build passes through a maintainer's computer.
+A release starts when a maintainer **pushes a version tag**. `release_rc.yml` prepares
+a draft, then builds and uploads the platforms with missing files. The `-citest`
+suffix is reserved for an explicit, manually started rehearsal.
 
 | Event | Workflow | Result |
 | --- | --- | --- |
-| Push of a new tag `n.n.n.n` or `n.n.n.n-suffix` | `release_rc.yml` | Draft release of that tag, Windows signed in production |
+| Push of a new version tag except `-citest` | `release_rc.yml` | Draft release of that tag, Windows signed in production |
+| Push of `n.n.n.n-citest` | None | Reserves the exact commit for a rehearsal |
+| Manual **RC release orchestrator** with `test_signing` checked | `release_rc.yml` | Test-signed `-citest` draft, never for publication |
 | Push to branch `rc` | `ci_rc.yml` | Five unsigned RC builds as Actions artifacts; no tag, no draft, read-only |
 | Push to `debug_win`, or manual run | `ccpp_win_rc.yml` | Unsigned Windows RC diagnostic |
 | Push to `rc-macintel`, or manual run of a macOS/Linux RC workflow | that workflow | Unsigned diagnostic of one target |
@@ -31,7 +33,34 @@ DMG/MSI/AppImage/TGZ files are uploaded directly as release assets, without the 
 envelope used by GitHub Actions' artifact storage. Extra TGZ diagnostics remain
 available in the individual macOS/GTK2 build artifacts.
 
-## Trigger and permissions
+## Rehearse a release with the test certificate
+
+1. Deploy these workflows to the default branch first. On a temporary branch such as
+   `ci-test-tag4`, set `version.inc` to a new test version, for example
+   `SLIC3R_RC_VERSION` = `2,7,63,4`, `SLIC3R_RC_VERSION_DOTS` = `2.7.63.4` and
+   `SLIC3R_VERSION_TAG` = `-citest+UNKNOWN`. Push that branch and the matching
+   `2.7.63.4-citest` tag at **the same commit**. No release starts on this push.
+2. In **Actions → RC release orchestrator → Run workflow**, select that branch
+   and check **Rehearse a draft with SignPath TEST signing**. The checkbox defaults
+   to off; an unchecked manual run stops before any release write. The workflow
+   derives the tag from `version.inc` and checks it against the dispatch commit.
+   There is no input to select production signing. Leave `SIGNPATH_ENABLED=false`
+   while production signing is disabled. See [test credentials](../signpath/README.md).
+3. This runs the five RC builds, with two SignPath test requests for Windows.
+   It requires a **new** draft. Use **Re-run failed jobs** in the original run
+   for a failed build or upload. A second dispatch cannot adopt an existing draft.
+4. Check **Release / summary**. It requires the five successful publishers, exactly
+   seven assets with SHA-256 digests matching their verified manifests, and the
+   [test footer](../release-footer-citest.md) with the policy URL for this tag.
+   The summary shows the hashes and footer so reviewers can inspect the evidence
+   without seeing private draft notes. Missing GitHub digests fail the rehearsal.
+
+The draft is marked **TEST ONLY — DO NOT PUBLISH** and flagged as a prerelease.
+It contains test-signed Windows files, not trusted release binaries. Keep the run
+link and a screenshot for review. The maintainer can remove the draft first and
+then the temporary tag and branch.
+
+## Production trigger and permissions
 
 Create the tag on the release commit and push **that tag alone**:
 
@@ -44,7 +73,7 @@ The tag must equal the version of `version.inc` at that commit (`2.7.63.0`,
 `2.7.63.0-beta`, `2.7.63.0-rc.1`; no `v` prefix, no `+...`). Preparation refuses, before
 any GitHub write: another event, a deleted or force-updated tag, a tag that does not match
 `version.inc`, and a tag that does not point at the checked-out commit (annotated tags are
-resolved to their commit). There is no manual run and no branch run. Push one tag per
+resolved to their commit). Production cannot be started manually. Push one tag per
 `git push`: GitHub does not start workflows for a push of more than three tags.
 
 CI **never creates, moves or deletes a tag**. If the tag disappears, preparation stops
@@ -127,7 +156,8 @@ the relevant cache under **Actions → Caches** or bump `deps-v1` in the local a
   summary lists complete/missing files and platform results and fails if files remain
   missing. A complete release is **still a draft**, never published automatically.
 
-Use **Re-run failed jobs** or re-run the workflow on the **same commit** to resume.
+Use **Re-run failed jobs** to resume. For production releases only, you can also
+re-run the whole workflow on the **same commit**.
 Release filenames do not change the next day. Intermediate Actions artifact names
 include `run_attempt`; diagnostics can be replaced inside the same run, but release
 assets cannot. Expired intermediate artifacts may require rebuilding their platform.
@@ -140,15 +170,15 @@ until the workflow has finished**. Never publish it while jobs are still uploadi
 
 ## Signing and notes
 
-The Windows release requires `SIGNPATH_ENABLED=true`, the production policy and a
+The production Windows release requires `SIGNPATH_ENABLED=true`, the production policy and a
 valid production certificate. Its first job fails **before compilation** if production
 signing is disabled, rather than filling a draft with unsigned final Windows files. The
 packaging worker also refuses production signing unless it is called by
 `release_rc.yml` for a tag push.
-Other platforms are independent. Self-signed integration tests remain exclusively in
-the manually opted-in nightly workflow; see [SignPath setup](../signpath/README.md).
+Other platforms are independent. Only manual `-citest` rehearsals and opted-in manual
+nightlies use the self-signed test certificate; see [SignPath setup](../signpath/README.md).
 
-The footer is read from [`.github/release-footer.md`](../release-footer.md) at the
+The production footer is read from [`.github/release-footer.md`](../release-footer.md) at the
 release commit. `{{CODE_SIGNING_POLICY_URL}}` becomes a link to the policy at that tag.
 The helper owns only its delimited footer block: handwritten release notes before
 and after it are preserved across retries. You still write the release notes and

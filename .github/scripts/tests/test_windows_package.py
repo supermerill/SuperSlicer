@@ -344,32 +344,44 @@ class WindowsWorkerWorkflowTests(unittest.TestCase):
                          job["env"]["SIGNPATH_TEST_CERTIFICATE_THUMBPRINT"])
 
     @unittest.skipUnless(shutil.which("pwsh") or shutil.which("powershell"), "PowerShell is required")
-    def test_package_worker_signs_only_for_its_two_callers(self):
+    def test_package_worker_distinguishes_tag_release_rehearsal_and_manual_nightly(self):
         step = next(step for step in self.workflow("windows_package.yml")["jobs"]["package"]["steps"]
                     if step.get("name") == "Check inputs")
         release = "example/SuperSlicer/.github/workflows/release_rc.yml@refs/tags/2.7.63.0-beta"
         nightly = "example/SuperSlicer/.github/workflows/ccpp_win.yml@refs/heads/debug_win"
-        cases = [  # mode, signing, event, caller, accepted
-            ("rc", "production", "push", release, True),
-            ("rc", "production", "workflow_dispatch", release, False),
-            ("rc", "production", "push", "example/SuperSlicer/.github/workflows/ci_rc.yml@refs/heads/rc", False),
-            ("rc", "production", "push", "example/SuperSlicer/.github/workflows/release_rc.yml@refs/heads/rc", False),
-            ("rc", "production", "push", "other/SuperSlicer/.github/workflows/release_rc.yml@refs/tags/2.7.63.0", False),
-            ("nightly", "test", "workflow_dispatch", nightly, True),
-            ("nightly", "test", "push", nightly, False),
-            ("nightly", "test", "workflow_dispatch", release, False),
-            ("rc", "none", "push", "example/SuperSlicer/.github/workflows/ci_rc.yml@refs/heads/rc", True),
-            ("nightly", "none", "push", nightly, True),
-        ]
+        rehearsal = "example/SuperSlicer/.github/workflows/release_rc.yml@refs/heads/ci-test-tag"
+        manual = "workflow_dispatch"
+        test_version = "2.7.63.4-citest"
         shell = shutil.which("pwsh") or shutil.which("powershell")
-        for mode, signing, event, caller, accepted in cases:
-            with self.subTest(signing=signing, event=event, caller=caller):
+
+        def check(accepted, mode, signing, event, caller, version="", opt_in="false", commit=SHA):
+            with self.subTest(mode=mode, signing=signing, event=event, caller=caller, version=version, opt_in=opt_in, commit=commit):
                 environment = dict(os.environ, ARTIFACT_ID="1", SOURCE_SHA=SHA, BUILD_MODE=mode, SIGNING=signing,
-                                   STAGE_RELEASE="false", PRODUCT="", RELEASE_VERSION="", EVENT_NAME=event,
-                                   WORKFLOW_REF=caller, REPOSITORY="example/SuperSlicer")
+                                   STAGE_RELEASE="true" if version else "false", PRODUCT="SuperSlicer" if version else "",
+                                   RELEASE_VERSION=version, EVENT_NAME=event, TEST_SIGNING=opt_in, GITHUB_SHA=commit,
+                                   GITHUB_REF=caller.split("@")[1], WORKFLOW_REF=caller, REPOSITORY="example/SuperSlicer")
                 result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", step["run"]],
                                         env=environment, capture_output=True, text=True)
                 self.assertEqual(accepted, result.returncode == 0, result.stdout + result.stderr)
+
+        check(True, "rc", "production", "push", release, "2.7.63.0-beta")
+        check(False, "rc", "production", manual, release, "2.7.63.0-beta")
+        check(False, "rc", "production", "push", release.replace("example/", "other/"), "2.7.63.0-beta")
+        check(False, "rc", "production", "push", rehearsal, "2.7.63.0-beta")
+        check(False, "rc", "production", "push", release.replace("2.7.63.0-beta", test_version), test_version)
+        check(True, "rc", "test", manual, rehearsal, test_version, "true")
+        check(False, "rc", "test", manual, rehearsal, test_version)
+        check(False, "rc", "test", manual, rehearsal, test_version, "true", "b" * 40)
+        check(False, "rc", "test", manual, rehearsal, "2.7.63.0-beta", "true")
+        check(False, "rc", "test", manual, nightly, test_version, "true")
+        check(False, "rc", "test", "push", rehearsal, test_version, "true")
+        check(False, "rc", "none", manual, rehearsal, test_version, "true")
+        check(False, "nightly", "test", manual, nightly, test_version, "true")
+        check(True, "nightly", "test", manual, nightly)
+        check(False, "nightly", "test", "push", nightly)
+        check(False, "nightly", "test", manual, release)
+        check(True, "rc", "none", "push", "example/SuperSlicer/.github/workflows/ci_rc.yml@refs/heads/rc")
+        check(True, "nightly", "none", "push", nightly)
 
     def test_package_worker_keeps_existing_artifact_names_and_separate_policies(self):
         job = self.workflow("windows_package.yml")["jobs"]["package"]
@@ -377,7 +389,7 @@ class WindowsWorkerWorkflowTests(unittest.TestCase):
         self.assertEqual("${{ inputs.signing == 'none' && 'Package (unsigned)' || "
                          "format('Sign ({0}) and package', inputs.signing) }}", job["name"])
         env = job["env"]
-        self.assertEqual("${{ inputs.mode == 'rc' && 'rc' || (inputs.signing == 'test' && 'test-signed_nightly' || 'nightly') }}",
+        self.assertEqual("${{ inputs.signing == 'test' && format('test-signed_{0}', inputs.mode) || inputs.mode }}",
                          env["ARTIFACT_PREFIX"])
         # No fallback from one signing policy to the other when a slug is missing.
         self.assertEqual("${{ inputs.signing == 'test' && vars.SIGNPATH_TEST_SIGNING_POLICY_SLUG || "

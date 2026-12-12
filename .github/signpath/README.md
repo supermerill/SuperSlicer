@@ -3,8 +3,9 @@
 Release signing is requested by the [RC release orchestrator](../release/README.md)
 `release_rc.yml` for a pushed version tag (`Release` binaries) and performed by the
 packaging worker `windows_package.yml`, after `windows_build.yml` has compiled the commit
-in a separate job without any SignPath secret. The worker refuses production signing for
-any other caller, and test signing for anything but a manual run of the nightly.
+in a separate job without any SignPath secret. Production signing requires a version
+tag push. Test signing requires an explicit manual nightly or a
+[manual RC rehearsal](../release/README.md#rehearse-a-release-with-the-test-certificate).
 `.github/workflows/ccpp_win.yml` (`RelWithDebInfo`) supports **manual test signing only**,
 through the same two workers.
 `ccpp_win_debug.yml` is not integrated. Signing is **off by default**.
@@ -14,14 +15,16 @@ through the same two workers.
 | Ordinary nightly push (including `debug_win`) | Never submits a signing request |
 | Manually dispatched nightly, `sign` unchecked | Ordinary unsigned build |
 | Manually dispatched nightly, `sign` checked | Uses the pinned self-signed certificate and test policy; two requests |
-| Push of a version tag | `release_rc.yml` builds Windows when its release files are missing; requires production signing. Before compiling it checks only the public variables; the token and the signature are checked by the packaging job. Otherwise it fails and publishes nothing for Windows |
+| Push of an `n.n.n.n-citest` tag | No build or signing request |
+| Manual RC orchestrator, `test_signing` checked | Requires the matching `-citest` tag on the selected commit. Uses the same test policy and pinned certificate as the manual nightly; two requests and a test-only draft |
+| Push of any other version tag | `release_rc.yml` builds Windows when its release files are missing; requires production signing. Before compiling it checks only the public variables; the token and the signature are checked by the packaging job. Otherwise it fails and publishes nothing for Windows |
 | Push to `rc`, `debug_win`, manual Windows RC | Never signs (`ci_rc.yml`, `ccpp_win_rc.yml`) |
 
 **Before setting `SIGNPATH_ENABLED=true`**, separate the tokens: the shared repository
 secret can be read by any workflow of the repository, whatever the caller check of the
 packaging worker. Put the production token in a `release-signing` environment restricted
-to version tags with required approval, and give the nightly a token limited to the test
-policy. Keep SignPath's own approval on the production policy.
+to production tags with required approval. Keep the existing test token limited to
+the test policy for both manual workflows. Keep SignPath's own approval on the production policy.
 
 ## GitHub settings
 
@@ -34,11 +37,13 @@ Add the following repository **variables** (not secrets):
 | `SIGNPATH_ORGANIZATION_ID` | UUID of the organization actually containing the project and certificate |
 | `SIGNPATH_PROJECT_SLUG` | `superslicer` by default; override if the existing project has another slug |
 | `SIGNPATH_SIGNING_POLICY_SLUG` | RC **production** policy slug, e.g. `release-signing` |
-| `SIGNPATH_TEST_SIGNING_POLICY_SLUG` | nightly **test** policy slug, e.g. `test-signing` |
-| `SIGNPATH_TEST_CERTIFICATE_THUMBPRINT` | nightly **test only**, mandatory: SHA-1 thumbprint (40 hex characters) of the self-signed certificate, copied from SignPath or its exported public certificate |
+| `SIGNPATH_TEST_SIGNING_POLICY_SLUG` | **test** policy for manual nightlies and RC rehearsals, e.g. `test-signing`; must differ from the production policy |
+| `SIGNPATH_TEST_CERTIFICATE_THUMBPRINT` | **test only**, mandatory: SHA-1 thumbprint (40 hex characters) of the self-signed certificate, copied from SignPath or its exported public certificate |
 
-Add `SIGNPATH_API_TOKEN` as a repository **secret**. Do not put it in these files.
-Its user must have **submitter** permission on each selected signing policy. Missing
+Use the existing `SIGNPATH_API_TOKEN` repository **secret** for both test workflows.
+Its CI user needs **submitter** permission on the test policy only. The current
+release workflow still references this secret; isolate the production credential
+in the workflow and environment before enabling production. Missing
 required settings fail early when signing is enabled; signing failures never silently
 fall back to publishing unsigned binaries.
 
@@ -83,8 +88,9 @@ no certificate is installed in a trust store. It rejects missing files, unexpect
 files, unsigned or tampered files and signatures made with another test certificate.
 The MSI is verified too. Production uses `signtool verify /pa /all` without exceptions.
 
-Test outputs are named `test-signed_nightly_...` and **must not be published as trusted
-releases**. Self-signed test signatures do not remove Windows publisher warnings.
+The portable and MSI test artifacts use `test-signed_nightly_...` or `test-signed_rc_...`.
+Rehearsal draft files include `-citest` in their names. **Never publish test builds.**
+Self-signed test signatures do not remove Windows publisher warnings.
 Only ask SignPath OSS support for the production certificate after a complete manually
 dispatched nightly test. Ordinary nightly runs ignore the signing configuration entirely.
 
@@ -107,10 +113,10 @@ certificate do not automatically move to the OSS organization:
    test in the OSS organization. Keep RC production signing disabled during this test.
 
 Once SignPath has reviewed the setup and imported a **production** certificate, assign
-it to a manually approved release policy, set `SIGNPATH_SIGNING_POLICY_SLUG`, then enable
-`SIGNPATH_ENABLED=true` for RC. RC verification always uses normal Windows trust: it
-never accepts the nightly test certificate. The test policy and thumbprint may remain
-configured for explicitly requested nightly tests.
+it to a manually approved release policy and set `SIGNPATH_SIGNING_POLICY_SLUG`. Enable
+`SIGNPATH_ENABLED=true` only after isolating production credentials as described above.
+Production uses normal Windows trust. Manual nightlies and `-citest` rehearsals use
+the test policy and certificate thumbprint.
 
 ## Why the artifact is not the whole package
 
