@@ -65,6 +65,7 @@ add_executable(${_TEST_NAME}_tests
     test_plugin_config.cpp
     test_plugin_e2e_matrix.cpp
     test_plugin_loader_diagnostics.cpp
+    test_plugin_package_name.cpp
     test_plugin_property.cpp
     test_print_records.cpp
     test_printing_entity_property_traversal.cpp

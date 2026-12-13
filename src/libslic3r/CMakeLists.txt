@@ -600,6 +600,8 @@ set(SLIC3R_SOURCES
 	Plugins/PluginLoader.hpp
 	Plugins/PluginPackageChangelog.cpp
 	Plugins/PluginPackageChangelog.hpp
+	Plugins/PluginPackageName.cpp
+	Plugins/PluginPackageName.hpp
 	Plugins/PluginRepository.cpp
 	Plugins/PluginRepository.hpp
 	Plugins/Surface/BridgeGeometry.cpp
