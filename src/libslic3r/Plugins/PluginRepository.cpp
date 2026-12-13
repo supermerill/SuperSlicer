@@ -107,6 +107,7 @@ the activation file.
 
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/FilesystemTransaction.hpp"
+#include "libslic3r/Plugins/PluginPackageEntry.hpp"
 #include "libslic3r/Semver.hpp"
 #include "libslic3r/Updater/RepositoryPackageCache.hpp"
 #include "libslic3r/miniz_extension.hpp"
@@ -139,7 +140,6 @@ struct PluginPackageTransactionEntry {
 PluginPackageTransactionTestHook g_plugin_package_transaction_test_hook;
 #endif
 
-const char *plugin_package_library_filename();
 bool parse_repository_enabled_value(const std::string &value, bool &enabled);
 bool is_valid_repository_id(const std::string &repository_id);
 bool parse_bundle_filename(const boost::filesystem::path &archive_path,
@@ -152,8 +152,6 @@ bool is_safe_archive_entry(const std::string &entry_name);
 bool copy_directory_tree(const boost::filesystem::path &source,
                          const boost::filesystem::path &destination,
                          std::string &error_message);
-boost::filesystem::path find_plugin_python_entry(const boost::filesystem::path &package_root,
-                                                 const std::string &package_name);
 bool read_plugin_version(const boost::filesystem::path &package_root,
                          PluginInstalledVersion &version,
                          std::string &error_message);
@@ -205,17 +203,6 @@ void invoke_plugin_package_transaction_test_hook(PluginPackageTransactionTestPoi
         g_plugin_package_transaction_test_hook(point, package_name);
 }
 #endif
-
-const char *plugin_package_library_filename()
-{
-#ifdef _WIN32
-    return "plugin.dll";
-#elif defined(__APPLE__)
-    return "plugin.dylib";
-#else
-    return "plugin.so";
-#endif
-}
 
 bool parse_repository_enabled_value(const std::string &value, bool &enabled)
 {
@@ -335,29 +322,6 @@ bool copy_directory_tree(const boost::filesystem::path &source,
         return false;
     }
     return true;
-}
-
-// Python packages use one predictable root entry so both validation and the
-// runtime loader agree on exactly which script owns plugin registration.
-boost::filesystem::path find_plugin_python_entry(const boost::filesystem::path &package_root,
-                                                 const std::string &package_name)
-{
-    const boost::filesystem::path named_entry = package_root / (package_name + ".py");
-    if (boost::filesystem::is_regular_file(named_entry))
-        return named_entry;
-    const boost::filesystem::path conventional_entry = package_root / "plugin.py";
-    if (boost::filesystem::is_regular_file(conventional_entry))
-        return conventional_entry;
-
-    boost::filesystem::path unique_entry;
-    for (boost::filesystem::directory_iterator it(package_root), end; it != end; ++it) {
-        if (!boost::filesystem::is_regular_file(it->path()) || it->path().extension() != ".py")
-            continue;
-        if (!unique_entry.empty())
-            return {};
-        unique_entry = it->path();
-    }
-    return unique_entry;
 }
 
 bool read_plugin_version(const boost::filesystem::path &package_root,

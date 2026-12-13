@@ -1609,7 +1609,8 @@ TEST_CASE("Python plugin entry selection is deterministic",
 {
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-python-entry-%%%%-%%%%");
-    const boost::filesystem::path package = root / "entry.example";
+    // description.ini supplies the id even when the directory name differs from it.
+    const boost::filesystem::path package = root / "unpacked";
     boost::filesystem::create_directories(package);
     {
         boost::nowide::ofstream description((package / "description.ini").string());
@@ -1630,7 +1631,23 @@ TEST_CASE("Python plugin entry selection is deterministic",
     CHECK(cached.version.slicer_version == "2.7.63.0");
 
     boost::filesystem::remove(package / "entry.example.py");
+    {
+        boost::nowide::ofstream helper((package / "helper.py").string());
+        helper << "__version__ = '3.0.0.0'\n__slicer_version__ = '2.7.63.0'\n";
+    }
+    REQUIRE(cache.cache_simple(package, cached, error_message));
+    CHECK(cached.version.package_version == "9.0.0.0");
+    CHECK(cached.version.slicer_version == "9.0.0.0");
+
     boost::filesystem::remove(package / "plugin.py");
+    REQUIRE(cache.cache_simple(package, cached, error_message));
+    CHECK(cached.version.package_version == "3.0.0.0");
+    CHECK(cached.version.slicer_version == "2.7.63.0");
+
+    boost::filesystem::remove(package / "helper.py");
+    CHECK_FALSE(cache.cache_simple(package, cached, error_message));
+    CHECK(error_message.find("unambiguous Python entry point") != std::string::npos);
+
     {
         boost::nowide::ofstream first((package / "first.py").string());
         first << "__version__ = '1.0.0.0'\n";
@@ -1763,6 +1780,16 @@ TEST_CASE("Portable binary metadata supplies missing plugin package versions",
     REQUIRE(cache.cache_simple(package, cached, error_message));
     CHECK(cached.version.package_version == "4.5.6");
     CHECK(cached.version.slicer_version == "2.7.63.0");
+
+    // The cache checks the Python script's version metadata even when the package also
+    // has a native library.
+    {
+        boost::nowide::ofstream script((package / "plugin.py").string());
+        script << "__version__ = '4.5.7'\n__slicer_version__ = '2.7.63.0'\n";
+    }
+    CHECK_FALSE(cache.cache_simple(package, cached, error_message));
+    CHECK(error_message.find("Python metadata") != std::string::npos);
+    REQUIRE(boost::filesystem::remove(package / "plugin.py"));
 
     // The portable record remains a real provenance source: a contradictory
     // sidecar must be rejected instead of silently replacing its values.

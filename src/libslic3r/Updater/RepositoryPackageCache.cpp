@@ -37,6 +37,7 @@
 #include "libslic3r/Config/Preset.hpp"
 #include "libslic3r/Plugins/PluginBinaryMetadata.hpp"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
+#include "libslic3r/Plugins/PluginPackageEntry.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -56,7 +57,6 @@ const char *const DEFAULT_VERSION = "1.0.0.0";
 
 std::string package_type_directory(RepositoryPackageType type);
 std::string package_section_name(RepositoryPackageType type);
-std::string plugin_library_filename();
 bool read_file(const boost::filesystem::path &path, std::string &contents);
 bool repository_root_accepts_id(const boost::filesystem::path &descriptor,
                                 RepositoryPackageType type,
@@ -108,8 +108,6 @@ bool parse_version_directory_name(const std::string &name,
                                   std::string &package_version,
                                   std::string &slicer_version);
 bool newer_version(const RepositoryPackageVersion &left, const RepositoryPackageVersion &right);
-boost::filesystem::path find_plugin_python_entry(const boost::filesystem::path &source,
-                                                 const std::string &id);
 bool plugin_has_supported_payload(const boost::filesystem::path &source,
                                   const std::string &id,
                                   std::string &error_message);
@@ -187,17 +185,6 @@ std::string package_type_directory(RepositoryPackageType type)
 std::string package_section_name(RepositoryPackageType type)
 {
     return type == RepositoryPackageType::Vendor ? "vendor" : "plugin";
-}
-
-std::string plugin_library_filename()
-{
-#ifdef _WIN32
-    return "plugin.dll";
-#elif defined(__APPLE__)
-    return "plugin.dylib";
-#else
-    return "plugin.so";
-#endif
 }
 
 bool read_file(const boost::filesystem::path &path, std::string &contents)
@@ -560,39 +547,14 @@ bool newer_version(const RepositoryPackageVersion &left, const RepositoryPackage
     return *Semver::parse(left.slicer_version) > *Semver::parse(right.slicer_version);
 }
 
-// A package may use its id as the entry-point name, the conventional
-// plugin.py name, or a single unambiguous Python file at its root.
-boost::filesystem::path find_plugin_python_entry(const boost::filesystem::path &source,
-                                                 const std::string &id)
-{
-    const boost::filesystem::path named_entry = source / (id + ".py");
-    if (boost::filesystem::is_regular_file(named_entry))
-        return named_entry;
-    const boost::filesystem::path conventional_entry = source / "plugin.py";
-    if (boost::filesystem::is_regular_file(conventional_entry))
-        return conventional_entry;
-
-    boost::filesystem::path unique_entry;
-    if (!boost::filesystem::is_directory(source))
-        return unique_entry;
-    for (boost::filesystem::directory_iterator it(source), end; it != end; ++it) {
-        if (!boost::filesystem::is_regular_file(it->path()) || it->path().extension() != ".py")
-            continue;
-        if (!unique_entry.empty())
-            return {};
-        unique_entry = it->path();
-    }
-    return unique_entry;
-}
-
 bool plugin_has_supported_payload(const boost::filesystem::path &source,
                                   const std::string &id,
                                   std::string &error_message)
 {
-    if (boost::filesystem::is_regular_file(source / plugin_library_filename()) ||
-        !find_plugin_python_entry(source, id).empty())
+    if (boost::filesystem::is_regular_file(source / plugin_package_library_filename()) ||
+        !find_plugin_python_entry(source, id, /*check_directory=*/true).empty())
         return true;
-    error_message = "Plugin package '" + id + "' must contain '" + plugin_library_filename() +
+    error_message = "Plugin package '" + id + "' must contain '" + plugin_package_library_filename() +
                     "' or one unambiguous Python entry point.";
     return false;
 }
@@ -785,11 +747,11 @@ bool resolve_plugin_version(const boost::filesystem::path &source,
         return false;
 
     RepositoryPackageVersion native_version;
-    const boost::filesystem::path library = source / plugin_library_filename();
+    const boost::filesystem::path library = source / plugin_package_library_filename();
     if (boost::filesystem::is_regular_file(library) &&
         !read_native_plugin_version(library, native_version, error_message))
         return false;
-    const boost::filesystem::path python_entry = find_plugin_python_entry(source, id);
+    const boost::filesystem::path python_entry = find_plugin_python_entry(source, id, /*check_directory=*/true);
     if (!python_entry.empty()) {
         RepositoryPackageVersion python_version;
         if (!read_python_plugin_version(python_entry, python_version, error_message) ||

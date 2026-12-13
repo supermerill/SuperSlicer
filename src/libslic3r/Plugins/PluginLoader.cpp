@@ -100,6 +100,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_plugin.h"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
+#include "libslic3r/Plugins/PluginPackageEntry.hpp"
 #include "libslic3r/Config/FFFPrintConfig.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
 #include "libslic3r/Plugins/GCode/CustomGCodePerPrintZ.hpp"
@@ -358,18 +359,6 @@ void activate_plugins_from_ids(Orchestrator &orchestrator,
         if (orchestrator.is_plugin_active(id))
             BOOST_LOG_TRIVIAL(info) << "Activated plugin '" << id << "'.";
 }
-
-const char *plugin_package_library_filename()
-{
-#ifdef _WIN32
-    return "plugin.dll";
-#elif defined(__APPLE__)
-    return "plugin.dylib";
-#else
-    return "plugin.so";
-#endif
-}
-
 
 /*
 Read the package table before registration. Its length is not a compatibility
