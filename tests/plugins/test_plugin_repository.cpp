@@ -1386,6 +1386,8 @@ TEST_CASE("Repository descriptions and GitHub tags share one version protocol", 
     REQUIRE(Slic3r::parse_repository_versions(
         "[{\"name\":\"1.2.3.4=2.7.63.0\",\"zipball_url\":\"zip\","
         "\"commit\":{\"sha\":\"sha\",\"url\":\"commit\"}},"
+        "{\"name\":\"1..3=2.7.63.0\",\"zipball_url\":\"bad-package\"},"
+        "{\"name\":\"1.2.3=2.7.63.0.1\",\"zipball_url\":\"bad-slicer\"},"
         "{\"name\":\"2.0.0-beta.1=2.8.0-rc.1\",\"zipball_url\":\"prerelease\"},"
         "{\"name\":\"not-a-version\"}]", versions, error_message));
     REQUIRE(versions.size() == 2);
