@@ -38,6 +38,7 @@ ambiguous rather than silently selecting one value.
 */
 
 #include "PluginActivationConfig.hpp"
+#include "PluginLocalPaths.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -291,7 +292,7 @@ bool migrate_plugin_activation_id(PluginActivationConfig &config,
 
 boost::filesystem::path plugin_activation_config_path(const boost::filesystem::path &data_directory)
 {
-    return data_directory / PLUGIN_DIRECTORY / ACTIVATED_PLUGINS_FILENAME;
+    return live_plugin_root(data_directory) / ACTIVATED_PLUGINS_FILENAME;
 }
 
 PluginActivationConfigReadResult read_plugin_activation_config_tolerant(

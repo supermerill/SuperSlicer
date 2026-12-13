@@ -107,6 +107,7 @@ the activation file.
 
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/FilesystemTransaction.hpp"
+#include "libslic3r/Plugins/PluginLocalPaths.hpp"
 #include "libslic3r/Plugins/PluginPackageEntry.hpp"
 #include "libslic3r/Semver.hpp"
 #include "libslic3r/Updater/RepositoryPackageCache.hpp"
@@ -474,7 +475,7 @@ bool build_plugin_package_transaction(const boost::filesystem::path &data_direct
         report_install_error(package_name, version, package_error);
     }
 
-    const boost::filesystem::path plugin_directory = data_directory / PLUGIN_DIRECTORY;
+    const boost::filesystem::path plugin_directory = live_plugin_root(data_directory);
     std::map<std::string, boost::filesystem::path> selected_live;
     std::map<std::string, boost::filesystem::path> removal_candidates;
     std::set<std::string> ambiguous_live_keys;
@@ -970,7 +971,7 @@ static bool prepare_plugin_cache_impl(const boost::filesystem::path *resources_d
         // Only packages selected in [installed] are durable live sources. Any
         // other live directory is outside the desired package set and will be
         // removed by startup reconciliation instead of being imported again.
-        const boost::filesystem::path live_plugins = data_directory / PLUGIN_DIRECTORY;
+        const boost::filesystem::path live_plugins = live_plugin_root(data_directory);
         if (boost::filesystem::is_directory(live_plugins))
             for (const auto &[package_name, version] : config->installed) {
                 const boost::filesystem::path live_package = live_plugins / package_name;
@@ -1068,7 +1069,7 @@ bool reconcile_installed_plugin_packages(const boost::filesystem::path &data_dir
 
     // Keep old hidden transaction directories if any package has a diagnostic: one may be its last live copy.
     if (diagnostics.empty())
-        cleanup_stale_plugin_transaction_directories(data_directory / PLUGIN_DIRECTORY);
+        cleanup_stale_plugin_transaction_directories(live_plugin_root(data_directory));
     append_diagnostics();
     return diagnostics.empty();
 }
@@ -1122,7 +1123,7 @@ bool reconcile_bundled_exact_plugin_packages(
     diagnostics.clear();
     error_message.clear();
     FilesystemTransaction transaction;
-    const boost::filesystem::path live_root = data_directory / PLUGIN_DIRECTORY;
+    const boost::filesystem::path live_root = live_plugin_root(data_directory);
 
     // Each managed destination is independent of the user-selected package
     // set. Invalid shipped content removes only its own stale live runtime.

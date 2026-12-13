@@ -37,6 +37,7 @@
 #include "libslic3r/Config/Preset.hpp"
 #include "libslic3r/Plugins/PluginBinaryMetadata.hpp"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
+#include "libslic3r/Plugins/PluginLocalPaths.hpp"
 #include "libslic3r/Plugins/PluginPackageEntry.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/libslic3r.h"
@@ -55,7 +56,6 @@ const char *const DESCRIPTION_FILENAME = "description.ini";
 const char *const VERSION_FILENAME = "version.ini";
 const char *const DEFAULT_VERSION = "1.0.0.0";
 
-std::string package_type_directory(RepositoryPackageType type);
 std::string package_section_name(RepositoryPackageType type);
 bool read_file(const boost::filesystem::path &path, std::string &contents);
 bool repository_root_accepts_id(const boost::filesystem::path &descriptor,
@@ -176,11 +176,6 @@ public:
                   const RepositoryPackageVersion &version,
                   std::string &error_message) const override;
 };
-
-std::string package_type_directory(RepositoryPackageType type)
-{
-    return type == RepositoryPackageType::Vendor ? "vendor" : "plugins";
-}
 
 std::string package_section_name(RepositoryPackageType type)
 {
@@ -1025,7 +1020,8 @@ bool RepositoryPackageCache::prepare_layout(bool &purged, std::string &error_mes
 
 boost::filesystem::path RepositoryPackageCache::type_directory() const
 {
-    return m_data_directory / "cache" / package_type_directory(m_adapter.package_type());
+    return m_adapter.package_type() == RepositoryPackageType::Vendor ?
+        m_data_directory / "cache" / "vendor" : plugin_cache_root(m_data_directory);
 }
 
 boost::filesystem::path RepositoryPackageCache::repository_directory(const std::string &id) const

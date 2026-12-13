@@ -2021,12 +2021,20 @@ TEST_CASE("Repository package cache purges an obsolete layout once",
         stream << "old";
     }
 
+    const boost::filesystem::path vendor_file = data_directory / "cache" / "vendor" / "profile.ini";
+    boost::filesystem::create_directories(vendor_file.parent_path());
+    {
+        boost::nowide::ofstream stream(vendor_file.string());
+        stream << "profile";
+    }
+
     Slic3r::RepositoryPackageCache cache(data_directory, Slic3r::plugin_repository_cache_adapter());
     bool purged = false;
     std::string error_message;
     REQUIRE(cache.prepare_layout(purged, error_message));
     CHECK(purged);
     CHECK_FALSE(boost::filesystem::exists(old_file));
+    CHECK(read_text_file(vendor_file) == "profile");
     CHECK(boost::filesystem::is_regular_file(cache.type_directory() / ".layout_version"));
 
     purged = true;

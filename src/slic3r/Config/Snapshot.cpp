@@ -24,6 +24,7 @@
 #include "libslic3r/format.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Config/PresetBundle.hpp"
+#include "libslic3r/Plugins/PluginActivationConfig.hpp"
 #include "libslic3r/Time.hpp"
 #include "libslic3r/Utils.hpp"
 
@@ -312,7 +313,7 @@ bool Snapshot::equal_to_active(const AppConfig &app_config) const
     // Plugin binaries stay outside snapshots. Only the activation file affects
     // equality, including the distinction between a missing and an empty file.
     return optional_files_equal(
-        data_dir / snapshot_plugin_directory / snapshot_plugin_activation_filename,
+        plugin_activation_config_path(data_dir),
         snapshot_dir / snapshot_plugin_directory / snapshot_plugin_activation_filename);
 }
 
@@ -601,7 +602,7 @@ Snapshot SnapshotDB::materialize_snapshot(Snapshot snapshot) const
                 data_directory / subdirectory, snapshot_directory / subdirectory);
         copy_directory_recursively(data_directory / "vendor", snapshot_directory / "vendor");
         copy_file_if_exists(
-            data_directory / snapshot_plugin_directory / snapshot_plugin_activation_filename,
+            plugin_activation_config_path(data_directory),
             snapshot_directory / snapshot_plugin_directory / snapshot_plugin_activation_filename);
         snapshot.save_ini((snapshot_directory / "snapshot.ini").string());
     } catch (...) {
@@ -675,7 +676,7 @@ void SnapshotDB::restore_snapshot_files(const Snapshot &snapshot) const
     const boost::filesystem::path plugin_activation_src =
         snapshot_dir / snapshot_plugin_directory / snapshot_plugin_activation_filename;
     const boost::filesystem::path plugin_activation_dst =
-        data_dir / snapshot_plugin_directory / snapshot_plugin_activation_filename;
+        plugin_activation_config_path(data_dir);
     boost::filesystem::remove(plugin_activation_dst);
     copy_file_if_exists(plugin_activation_src, plugin_activation_dst);
 }

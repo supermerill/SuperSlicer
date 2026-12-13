@@ -100,6 +100,7 @@ Representative direct calls (branches are not a timeline):
 #include "libslic3r/Api/host/Orchestrator.hpp"
 #include "libslic3r/Api/plugin/c/slic3r_plugin.h"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
+#include "libslic3r/Plugins/PluginLocalPaths.hpp"
 #include "libslic3r/Plugins/PluginPackageEntry.hpp"
 #include "libslic3r/Config/FFFPrintConfig.hpp"
 #include "libslic3r/Config/PrintConfig.hpp"
@@ -1415,7 +1416,7 @@ void load_plugins()
     register_builtin_plugins(orchestrator_handle_ptr);
     if (!config_dir.empty())
         load_plugins_from_repository_impl(
-            config_dir / "plugins", orchestrator_handle_ptr,
+            live_plugin_root(config_dir), orchestrator_handle_ptr,
             default_plugin_config_available ? &default_plugin_config.bundled_exact : nullptr);
 
     // A successfully registered external plugin is the authoritative source

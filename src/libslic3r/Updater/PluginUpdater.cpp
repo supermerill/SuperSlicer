@@ -50,6 +50,7 @@
 #include <boost/property_tree/ptree.hpp>
 
 #include "libslic3r/Semver.hpp"
+#include "libslic3r/Plugins/PluginLocalPaths.hpp"
 #include "libslic3r/Plugins/PluginPackageChangelog.hpp"
 #include "libslic3r/Updater/RepositoryPackageCache.hpp"
 #include "libslic3r/Utils.hpp"
@@ -428,7 +429,7 @@ void PluginUpdater::reload_all_plugins()
             plugin_activation_config_path(configuration_directory)).config;
     }
     for (const auto &[id, version] : config.installed) {
-        const boost::filesystem::path package_root = boost::filesystem::path(data_dir()) / "plugins" / id;
+        const boost::filesystem::path package_root = live_plugin_root(boost::filesystem::path(data_dir())) / id;
         RepositoryDescription description;
         const std::map<std::string, PluginSync>::iterator existing = plugins.find(id);
         if (existing == plugins.end())
@@ -491,7 +492,7 @@ void PluginUpdater::reload_all_plugins()
     // Read live identities independently of the desired installed set. A
     // scheduled removal still has live files until the next startup.
     for (auto &[id, plugin] : plugins) {
-        if (!read_live_plugin_version(configuration_directory / "plugins" / id, plugin.live_version, error_message))
+        if (!read_live_plugin_version(live_plugin_root(configuration_directory) / id, plugin.live_version, error_message))
             BOOST_LOG_TRIVIAL(warning) << "Cannot identify active plugin '" << id << "': " << error_message;
     }
     std::lock_guard<std::mutex> guard(m_model_mutex);
@@ -1244,7 +1245,7 @@ UpdaterError PluginUpdater::clear_cache_plugin_files(const std::string &plugin_i
         // removed from [installed] must stay scheduled for deletion instead.
         std::optional<PluginInstalledVersion> live_version;
         std::string error_message;
-        if (!read_live_plugin_version(data_directory / "plugins" / plugin_id,
+        if (!read_live_plugin_version(live_plugin_root(data_directory) / plugin_id,
                                       live_version, error_message)) {
             return make_updater_error(UpdaterError::Code::Cache, std::move(error_message));
         }
@@ -1272,7 +1273,7 @@ UpdaterError PluginUpdater::clear_cache_plugin_files(const std::string &plugin_i
         if (live_version && package_is_desired) {
             RepositoryPackageCache cache(data_directory, plugin_repository_cache_adapter());
             live_cached_version.emplace();
-            if (!cache.cache_simple(data_directory / "plugins" / plugin_id,
+            if (!cache.cache_simple(live_plugin_root(data_directory) / plugin_id,
                                     *live_cached_version, error_message)) {
                 return make_updater_error(UpdaterError::Code::Cache, std::move(error_message));
             }
