@@ -1,6 +1,7 @@
 #include <catch2/catch.hpp>
 #include "infill_pattern_test_session.hpp"
 
+#include <algorithm>
 #include <tuple>
 #include <set>
 
@@ -372,12 +373,14 @@ TEST_CASE("Lightning snapshots mixed regions and propagates physical middle-laye
     prepared.print.apply(prepared.model, config);
     Orchestrator &orchestrator = Orchestrator::instance();
     {
-        // The upstream surface builder shares mutable storage; Lightning setup itself remains unrestricted.
+        // Keep surface preparation serial because the surface builder shares mutable storage.
         tbb::global_control serial(tbb::global_control::max_allowed_parallelism, 1);
         Slic3r::Test::Plugins::run_print_step(Steps::StepLayerHeightGeneration::run_step, orchestrator, prepared.print);
         Slic3r::Test::Plugins::run_print_step(Steps::StepSlicing::run_step, orchestrator, prepared.print);
         Slic3r::Test::Plugins::run_print_step(Steps::StepPostSlicing::run_step, orchestrator, prepared.print);
-        ActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER});
+        // Clean and split fill surfaces as in production, so each region group has one pattern and density.
+        ActivePlugins active({SIMPLE_PERIMETER_GENERATOR, INITIAL_TYPED_SURFACE_BUILDER,
+            CLEAN_INFILL_SURFACES, INFILL_REGION_COMPATIBILITY_SPLITTER});
         Steps::StepGeneratePerimeter::clear(prepared.print);
         Slic3r::Test::Plugins::run_print_step(Steps::StepGeneratePerimeter::run_step, orchestrator, prepared.print);
         Steps::StepSurfaceGeneration::clear(prepared.print);
@@ -385,14 +388,28 @@ TEST_CASE("Lightning snapshots mixed regions and propagates physical middle-laye
     }
     PrintObject &object = prepared.print.object(0);
     REQUIRE(object.num_printing_regions() >= 4);
-    // The initial builder leaves zero-density surfaces sparse; represent their downstream void classification explicitly.
+    // The checks below read the first region of each group; require every region of a group with internal fill surfaces to share its pattern and density.
     for (Layer &layer : object.layers())
         for (LayerSliceIsland &island : layer.islands())
-            for (LayerRegionIsland &region : island.regions_islands())
-                if ((*region.regions().begin())->region().config().option("fill_density")->serialize() == "0%")
+            for (LayerRegionIsland &region : island.regions_islands()) {
+                if (!std::any_of(region.fill_surfaces().begin(), region.fill_surfaces().end(),
+                        [](const Surface &surface) { return (surface.surface_type & stPosInternal) != 0; }))
+                    continue;
+                REQUIRE(!region.regions().empty());
+                const PrintRegionConfig &first_config = (*region.regions().begin())->region().config();
+                const std::string pattern = first_config.option("fill_pattern")->serialize();
+                const std::string density = first_config.option("fill_density")->serialize();
+                for (const LayerRegion *layer_region : region.regions()) {
+                    const PrintRegionConfig &region_config = layer_region->region().config();
+                    REQUIRE(region_config.option("fill_pattern")->serialize() == pattern);
+                    REQUIRE(region_config.option("fill_density")->serialize() == density);
+                }
+                // Mark zero-density internal surfaces as void so the snapshot includes that classification.
+                if (density == "0%")
                     for (Surface &surface : region.set_fill_surfaces().surfaces)
                         if (surface.surface_type & stPosInternal)
                             surface.surface_type = stPosInternal | stDensVoid;
+            }
     const std::string snapshot = surface_snapshot(prepared.print);
     PluginStorage storage;
     storage_handle *scratch = reinterpret_cast<storage_handle *>(&storage);
