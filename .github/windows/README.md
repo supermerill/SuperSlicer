@@ -92,14 +92,18 @@ The Windows nightly and the three RC entry points use the same two workers; a ru
    uploads the unsigned `package/` folder with `windows-build.json` (commit, mode, versions,
    MSI name and the size and SHA-256 of every file) and outputs that artifact ID. It has no
    secret, runs no WiX and never calls SignPath.
-3. **`windows_package.yml`**: downloads that exact artifact ID from the same run, checks out
+3. **Production only**: `windows_authorize` requires approval in the `release-signing`
+   environment. It checks the tag and draft again after approval. Its authorization
+   expires at the end of the run attempt.
+4. **`windows_package.yml`**: the unsigned, test and production jobs share the same steps.
+   The selected job downloads that exact artifact ID from the same run, checks out
    the same commit and refuses any missing, extra or modified file, another commit or a
    version that does not match `version.inc`. The five SuperSlicer binaries must report the
    recorded ProductVersion. It then signs (if requested), builds the MSI with WiX 3.14.1
    from `src/platform/msw/winInstaller.wxs.in` rendered from this checkout (never a WiX
    source from the artifact), and stages the release files when called by `release_rc.yml`.
    Each signing mode uses only its own SignPath policy; a missing slug is an error.
-4. **Publisher**: `publish_windows` in `release_rc.yml` only.
+5. **Publisher**: `publish_windows` in `release_rc.yml` only.
 
 Before any upload, `Test-InstallerPayload.ps1` unpacks the MSI with an administrative
 extraction (`msiexec /a`, nothing installed) and requires exactly the EXE/DLL files of the
@@ -113,7 +117,9 @@ upgrade conditions and property assignments without installing a product.
 Portable and MSI artifact names start with `rc_` or `nightly_`. Manual test signing
 adds `test-signed_` to either prefix. The nightly date is recorded once in `windows-build.json`;
 packaging after midnight keeps it. The unsigned package is kept 7 days so that a failed packaging job can be
-re-run without recompiling; that re-run must still be confirmed on GitHub before relying on it.
+re-run without recompiling. For production, restart at the approval job if no signed
+release artifact was staged. For an upload failure, retry only the original publisher
+as described in [safe resume](../release/README.md#required-failures-and-safe-resume).
 Unsigned packaging never receives the SignPath token.
 
 ## Nightly MSI version and date

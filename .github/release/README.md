@@ -6,7 +6,7 @@ suffix is reserved for an explicit, manually started rehearsal.
 
 | Event | Workflow | Result |
 | --- | --- | --- |
-| Push of a new version tag except `-citest` | `release_rc.yml` | Draft release of that tag, Windows signed in production |
+| Push of a new version tag except `*-test*` and `*-citest*` | `release_rc.yml` | Draft and production signing only when enabled |
 | Push of `n.n.n.n-citest` | None | Reserves the exact commit for a rehearsal |
 | Manual **RC release orchestrator** with `test_signing` checked | `release_rc.yml` | Test-signed `-citest` draft, never for publication |
 | Push to branch `rc` | `ci_rc.yml` | Five unsigned RC builds as Actions artifacts; no tag, no draft, read-only |
@@ -57,12 +57,21 @@ available in the individual macOS/GTK2 build artifacts.
 
 The draft is marked **TEST ONLY — DO NOT PUBLISH** and flagged as a prerelease.
 It contains test-signed Windows files, not trusted release binaries. Keep the run
-link and a screenshot for review. The maintainer can remove the draft first and
-then the temporary tag and branch.
+link, draft, tag and a screenshot until review is complete: the policy URL uses
+the tag. Afterwards an administrator with the `Version tags` bypass can remove
+the draft first, then its test tag and branch. Never relax the official tag rules.
+Only the exact `-citest` suffix enables a rehearsal; other excluded tags do nothing.
 
 ## Production trigger and permissions
 
-Create the tag on the release commit and push **that tag alone**:
+Before creating a tag, verify the release commit belongs to the protected branch
+for its series (`2.7` → `master_27`, `3.0` → `master_30`), even for a maintenance
+release after the default branch changes. Both deletion and force-push protection
+must be active. Check that the production certificate and SignPath approvals are
+ready. In **Settings → Environments → release-signing**, replace the placeholder
+`signing-disabled-no-release` with the exact **Tag** name below (no branch,
+wildcard or `refs/tags/` prefix). Require maintainer review with no administrator
+bypass. Enable `SIGNPATH_ENABLED` only when ready. Create and push **that tag alone**:
 
 ```bash
 git tag 2.7.63.0-beta <commit>
@@ -107,7 +116,13 @@ internal Actions artifact, not an additional release download.
 
 The final summary also needs `contents: write` because GitHub restricts draft-release
 visibility to push-capable tokens, even for GET requests. Its `verify` command only
-reads GitHub state and never changes or publishes the release.
+reads GitHub state and never changes or publishes the release. The same applies
+to `windows_authorize`: check the tag, workflow revision and SHA in GitHub before
+approving. This job rechecks the private draft after approval, without the
+SignPath token. The read-only signer requires approval from the current attempt
+and rechecks the tag, branch and absence of a public release before each request.
+Review both requests separately in SignPath. Remove the tag authorization after
+the recovery window.
 
 The API helper uses only the job's `GH_TOKEN` (`github.token`). It never reads
 `githubtoken.ini`, requires no maintainer PAT and never prints authentication headers.
@@ -144,11 +159,11 @@ the relevant cache under **Actions → Caches** or bump `deps-v1` in the local a
   build or upload: delete that draft first, so that a draft never mixes files of two
   commits. A draft created before this record existed is adopted only while it has no
   release files. Edit release notes only outside the managed footer block.
-- A complete platform is skipped with a warning. A partially uploaded platform is
-  rebuilt, but its publisher sends only the absent names. Existing uploaded assets
-  are kept unchanged and never overwritten or deleted, even if a rebuild produces
-  different bytes. This assumes existing assets are trusted; their presence alone
-  is not proof of their origin or signature.
+- A production retry skips builds with a unique, unexpired `release-<platform>-<attempt>`
+  artifact in the original run. The publisher downloads that ID, validates its
+  manifest and checks the size and SHA-256 of every existing companion before
+  adding a missing file. The summary requires all five publishers, seven matching
+  GitHub digests and the exact managed footer. Existing files are never replaced.
 - An empty/incomplete GitHub upload (`starter`, zero bytes, etc.) is an explicit
   error. Inspect/remove only that failed upload manually before retrying. The helper
   does not delete remote assets on your behalf.
@@ -156,11 +171,21 @@ the relevant cache under **Actions → Caches** or bump `deps-v1` in the local a
   summary lists complete/missing files and platform results and fails if files remain
   missing. A complete release is **still a draft**, never published automatically.
 
-Use **Re-run failed jobs** to resume. For production releases only, you can also
-re-run the whole workflow on the **same commit**.
-Release filenames do not change the next day. Intermediate Actions artifact names
-include `run_attempt`; diagnostics can be replaced inside the same run, but release
-assets cannot. Expired intermediate artifacts may require rebuilding their platform.
+For production, use the **original run**:
+
+| Failure | Retry |
+| --- | --- |
+| Build or initial signing configuration check | **Re-run all jobs** to refresh the draft inventory before recompiling any missing target |
+| Approval or signing, no staged Windows release artifact | Re-run **Windows / approve production signing** for a fresh approval within the seven-day lifetime of the unsigned input |
+| Upload or summary | **Re-run failed jobs**; for a missing ZIP or MSI, re-run **Windows / publish to draft** only |
+
+A full retry can recover a partial Windows pair without compilation or signing:
+the publisher must match the existing companion against the original artifact.
+If a staged artifact has **no** corresponding draft file, retry its original
+publisher first, using the ID from the build job. A name alone is not proof of
+origin. If the original artifact is missing, expired, ambiguous or divergent,
+stop, preserve the draft and inspect the original run and signing requests.
+If recovery is impossible, use a new version and tag rather than mixing builds.
 
 The master's concurrency group serializes runs of the same tag and does not cancel a
 running release; different tags do not wait for each other. GitHub can replace an older *pending* run with a newer pending run. Ref and

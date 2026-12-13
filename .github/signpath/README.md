@@ -17,14 +17,16 @@ through the same two workers.
 | Manually dispatched nightly, `sign` checked | Uses the pinned self-signed certificate and test policy; two requests |
 | Push of an `n.n.n.n-citest` tag | No build or signing request |
 | Manual RC orchestrator, `test_signing` checked | Requires the matching `-citest` tag on the selected commit. Uses the same test policy and pinned certificate as the manual nightly; two requests and a test-only draft |
-| Push of any other version tag | `release_rc.yml` builds Windows when its release files are missing; requires production signing. Before compiling it checks only the public variables; the token and the signature are checked by the packaging job. Otherwise it fails and publishes nothing for Windows |
+| Push of any `*-test*` or `*-citest*` tag | Excluded from production |
+| Push of an official version tag | `release_rc.yml` requires explicit activation, a commit on the protected stable branch and GitHub approval before Windows production signing |
 | Push to `rc`, `debug_win`, manual Windows RC | Never signs (`ci_rc.yml`, `ccpp_win_rc.yml`) |
 
-**Before setting `SIGNPATH_ENABLED=true`**, separate the tokens: the shared repository
-secret can be read by any workflow of the repository, whatever the caller check of the
-packaging worker. Put the production token in a `release-signing` environment restricted
-to production tags with required approval. Keep the existing test token limited to
-the test policy for both manual workflows. Keep SignPath's own approval on the production policy.
+The `CI builds` identity can submit to both policies. The `release-signing` GitHub
+environment gates the official production path, **not access to the shared repository
+secret**. Other workflows with access to that secret could request production signing.
+Keep trusted build and origin verification and mandatory human approval on the
+production policy. Check the repository, workflow, tag, commit and request contents
+in SignPath before approving either submission. Do not allow self-approval.
 
 ## GitHub settings
 
@@ -40,10 +42,9 @@ Add the following repository **variables** (not secrets):
 | `SIGNPATH_TEST_SIGNING_POLICY_SLUG` | **test** policy for manual nightlies and RC rehearsals, e.g. `test-signing`; must differ from the production policy |
 | `SIGNPATH_TEST_CERTIFICATE_THUMBPRINT` | **test only**, mandatory: SHA-1 thumbprint (40 hex characters) of the self-signed certificate, copied from SignPath or its exported public certificate |
 
-Use the existing `SIGNPATH_API_TOKEN` repository **secret** for both test workflows.
-Its CI user needs **submitter** permission on the test policy only. The current
-release workflow still references this secret; isolate the production credential
-in the workflow and environment before enabling production. Missing
+Use the existing `SIGNPATH_API_TOKEN` repository **secret** for both test workflows
+and the official release workflow. The CI user is a submitter, never an approver.
+The workflows require `test-signing` for tests and `release-signing` for production. Missing
 required settings fail early when signing is enabled; signing failures never silently
 fall back to publishing unsigned binaries.
 
@@ -114,7 +115,8 @@ certificate do not automatically move to the OSS organization:
 
 Once SignPath has reviewed the setup and imported a **production** certificate, assign
 it to a manually approved release policy and set `SIGNPATH_SIGNING_POLICY_SLUG`. Enable
-`SIGNPATH_ENABLED=true` only after isolating production credentials as described above.
+`SIGNPATH_ENABLED=true` only after verifying MFA, approval rules and the
+[exact tag authorization](../release/README.md#production-trigger-and-permissions).
 Production uses normal Windows trust. Manual nightlies and `-citest` rehearsals use
 the test policy and certificate thumbprint.
 
@@ -156,9 +158,8 @@ left by an earlier attempt. **Re-running an explicitly signed build submits new 
 requests**, consumes quota again and still requires approval. SignPath pipeline policies
 may disallow re-runs (or cap supported attempts); use a fresh workflow run if required.
 
-For RC draft publication, an already complete Windows platform is skipped before
-building or submitting a signing request. A partial draft may rebuild Windows and
-submit both signing requests again, but keeps existing release assets unchanged.
+For a partial Windows upload, [retry only the original publisher](../release/README.md#required-failures-and-safe-resume).
+Do not rebuild or submit new signing requests to replace a missing companion file.
 The orchestrator always keeps the tag's original SHA and never modifies a public release.
 
 Before requesting the production review, link the [code signing policy](../../doc/Code%20signing%20policy.md)

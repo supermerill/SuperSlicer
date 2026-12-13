@@ -4,7 +4,7 @@ name: RC release orchestrator
 # neither build twice nor request production signing. CI never writes a tag.
 on:
   push:
-    tags: ['*.*.*.*', '!*-citest']
+    tags: ['*.*.*.*', '!*-citest*', '!*-test*']
   workflow_dispatch:
     inputs:
       test_signing:
@@ -30,11 +30,11 @@ jobs:
         run: |
           echo '::error::Manual runs are for -citest rehearsals only. Select test signing to continue.'
           exit 1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
       # In a job without write access: the workflow contract tests need PyYAML.
@@ -51,7 +51,9 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+      actions: read
     outputs:
+      attempt: ${{ steps.release.outputs.attempt }}
       product: ${{ steps.release.outputs.product }}
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag }}
@@ -63,19 +65,29 @@ jobs:
       macos_arm: ${{ steps.release.outputs.macos_arm }}
       linux_gtk3: ${{ steps.release.outputs.linux_gtk3 }}
       linux_gtk2: ${{ steps.release.outputs.linux_gtk2 }}
+      windows_artifact: ${{ steps.release.outputs.windows_artifact }}
+      macos_intel_artifact: ${{ steps.release.outputs.macos_intel_artifact }}
+      macos_arm_artifact: ${{ steps.release.outputs.macos_arm_artifact }}
+      linux_gtk3_artifact: ${{ steps.release.outputs.linux_gtk3_artifact }}
+      linux_gtk2_artifact: ${{ steps.release.outputs.linux_gtk2_artifact }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
       - name: Check the event, tag and commit and prepare the draft
         id: release
-        env:
+        env: &release-check
           GH_TOKEN: ${{ github.token }}
-        run: python .github/scripts/release.py prepare --output "$GITHUB_OUTPUT"
+          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ENABLED }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_TEST_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_TEST_SIGNING_POLICY_SLUG }}
+        run: |
+          python .github/scripts/release.py prepare --output "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   # ---- Windows: signing check, compilation, signing and packaging ----
   windows_signing:
@@ -119,14 +131,57 @@ jobs:
   windows_build:
     name: Windows
     needs: [prepare, windows_signing]
+    # A targeted re-run of compilation must not reuse a pre-upload snapshot.
+    if: needs.prepare.outputs.signing == 'test' || needs.prepare.outputs.attempt == github.run_attempt
     uses: ./.github/workflows/windows_build.yml
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       mode: rc
 
+  # GitHub requires push access to inspect private drafts. Keep this permission
+  # out of the signer and bind the approval to this attempt of the original run.
+  windows_authorize:
+    name: Windows / approve production signing
+    needs: [prepare, windows_build]
+    if: >-
+      needs.prepare.outputs.signing == 'production' && github.repository == 'supermerill/SuperSlicer' &&
+      github.event_name == 'push' && github.event.created && !github.event.deleted && !github.event.forced &&
+      github.ref_type == 'tag' && github.ref_name == needs.prepare.outputs.version &&
+      !contains(github.ref_name, '-test') && !contains(github.ref_name, '-citest') &&
+      vars.SIGNPATH_ENABLED == 'true' && vars.SIGNPATH_SIGNING_POLICY_SLUG == 'release-signing' &&
+      vars.SIGNPATH_TEST_SIGNING_POLICY_SLUG == 'test-signing'
+    environment: release-signing
+    runs-on: ubuntu-22.04
+    env:
+      RELEASE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      attempt: ${{ steps.check.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
+      - name: Recheck the protected branch, tag and private draft after approval
+        id: check
+        env: *release-check
+        run: |
+          python3 .github/scripts/release.py authorize --source-sha "$RELEASE_SHA" \
+            --version "$RELEASE_VERSION" --release-id "$RELEASE_ID"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
   windows_package:
     name: Windows
-    needs: [prepare, windows_build]
+    needs: [prepare, windows_build, windows_authorize]
+    if: >-
+      !cancelled() && needs.windows_build.result == 'success' &&
+      ((needs.prepare.outputs.signing == 'test' && github.event_name == 'workflow_dispatch' && inputs.test_signing) ||
+       (needs.prepare.outputs.signing == 'production' && needs.windows_authorize.result == 'success' &&
+        needs.windows_authorize.outputs.attempt == github.run_attempt))
     permissions:
       contents: read
       actions: read
@@ -136,6 +191,7 @@ jobs:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
       mode: rc
       signing: ${{ needs.prepare.outputs.signing }}
+      approved_attempt: ${{ needs.windows_authorize.outputs.attempt }}
       stage_release: true
       product: ${{ needs.prepare.outputs.product }}
       release_version: ${{ needs.prepare.outputs.version }}
@@ -145,6 +201,10 @@ jobs:
   publish_windows:
     name: Windows
     needs: [prepare, windows_package]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      ((needs.windows_package.result == 'success' && needs.windows_package.outputs.release_artifact_id != '') ||
+       needs.prepare.outputs.windows_artifact != '')
     permissions:
       contents: write
       actions: read
@@ -155,13 +215,16 @@ jobs:
       release_id: ${{ needs.prepare.outputs.release_id }}
       product: ${{ needs.prepare.outputs.product }}
       platform: windows
-      artifact_id: ${{ needs.windows_package.outputs.release_artifact_id }}
+      recovering: ${{ needs.prepare.outputs.windows_artifact != '' }}
+      artifact_id: ${{ needs.prepare.outputs.windows_artifact || needs.windows_package.outputs.release_artifact_id }}
 
   # ---- macOS and Linux: one build and one publisher per target ----
   macos_intel:
     name: macOS Intel
     needs: prepare
-    if: needs.prepare.outputs.macos_intel == 'true'
+    if: >-
+      needs.prepare.outputs.macos_intel == 'true' &&
+      (needs.prepare.outputs.signing == 'test' || needs.prepare.outputs.attempt == github.run_attempt)
     uses: ./.github/workflows/ccpp_mac_rc.yml
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -172,6 +235,9 @@ jobs:
   publish_macos_intel:
     name: macOS Intel
     needs: [prepare, macos_intel]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.macos_intel.result == 'success' || needs.prepare.outputs.macos_intel_artifact != '')
     permissions:
       contents: write
       actions: read
@@ -182,12 +248,15 @@ jobs:
       release_id: ${{ needs.prepare.outputs.release_id }}
       product: ${{ needs.prepare.outputs.product }}
       platform: macos-intel
-      artifact_id: ${{ needs.macos_intel.outputs.release_artifact_id }}
+      recovering: ${{ needs.prepare.outputs.macos_intel_artifact != '' }}
+      artifact_id: ${{ needs.prepare.outputs.macos_intel_artifact || needs.macos_intel.outputs.release_artifact_id }}
 
   macos_arm:
     name: macOS ARM
     needs: prepare
-    if: needs.prepare.outputs.macos_arm == 'true'
+    if: >-
+      needs.prepare.outputs.macos_arm == 'true' &&
+      (needs.prepare.outputs.signing == 'test' || needs.prepare.outputs.attempt == github.run_attempt)
     uses: ./.github/workflows/ccpp_mac_arm_rc.yml
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -198,6 +267,9 @@ jobs:
   publish_macos_arm:
     name: macOS ARM
     needs: [prepare, macos_arm]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.macos_arm.result == 'success' || needs.prepare.outputs.macos_arm_artifact != '')
     permissions:
       contents: write
       actions: read
@@ -208,12 +280,15 @@ jobs:
       release_id: ${{ needs.prepare.outputs.release_id }}
       product: ${{ needs.prepare.outputs.product }}
       platform: macos-arm
-      artifact_id: ${{ needs.macos_arm.outputs.release_artifact_id }}
+      recovering: ${{ needs.prepare.outputs.macos_arm_artifact != '' }}
+      artifact_id: ${{ needs.prepare.outputs.macos_arm_artifact || needs.macos_arm.outputs.release_artifact_id }}
 
   linux_gtk3:
     name: Linux GTK3
     needs: prepare
-    if: needs.prepare.outputs.linux_gtk3 == 'true'
+    if: >-
+      needs.prepare.outputs.linux_gtk3 == 'true' &&
+      (needs.prepare.outputs.signing == 'test' || needs.prepare.outputs.attempt == github.run_attempt)
     uses: ./.github/workflows/ccpp_ubuntu_gtk3_rc.yml
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -224,6 +299,9 @@ jobs:
   publish_linux_gtk3:
     name: Linux GTK3
     needs: [prepare, linux_gtk3]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.linux_gtk3.result == 'success' || needs.prepare.outputs.linux_gtk3_artifact != '')
     permissions:
       contents: write
       actions: read
@@ -234,12 +312,15 @@ jobs:
       release_id: ${{ needs.prepare.outputs.release_id }}
       product: ${{ needs.prepare.outputs.product }}
       platform: linux-gtk3
-      artifact_id: ${{ needs.linux_gtk3.outputs.release_artifact_id }}
+      recovering: ${{ needs.prepare.outputs.linux_gtk3_artifact != '' }}
+      artifact_id: ${{ needs.prepare.outputs.linux_gtk3_artifact || needs.linux_gtk3.outputs.release_artifact_id }}
 
   linux_gtk2:
     name: Linux GTK2
     needs: prepare
-    if: needs.prepare.outputs.linux_gtk2 == 'true'
+    if: >-
+      needs.prepare.outputs.linux_gtk2 == 'true' &&
+      (needs.prepare.outputs.signing == 'test' || needs.prepare.outputs.attempt == github.run_attempt)
     uses: ./.github/workflows/ccpp_ubuntu_gtk2_rc.yml
     with:
       source_sha: ${{ needs.prepare.outputs.source_sha }}
@@ -250,6 +331,9 @@ jobs:
   publish_linux_gtk2:
     name: Linux GTK2
     needs: [prepare, linux_gtk2]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.linux_gtk2.result == 'success' || needs.prepare.outputs.linux_gtk2_artifact != '')
     permissions:
       contents: write
       actions: read
@@ -260,11 +344,12 @@ jobs:
       release_id: ${{ needs.prepare.outputs.release_id }}
       product: ${{ needs.prepare.outputs.product }}
       platform: linux-gtk2
-      artifact_id: ${{ needs.linux_gtk2.outputs.release_artifact_id }}
+      recovering: ${{ needs.prepare.outputs.linux_gtk2_artifact != '' }}
+      artifact_id: ${{ needs.prepare.outputs.linux_gtk2_artifact || needs.linux_gtk2.outputs.release_artifact_id }}
 
   summary:
     name: Release / summary
-    needs: [prepare, windows_signing, windows_build, windows_package, publish_windows,
+    needs: [prepare, windows_signing, windows_build, windows_authorize, windows_package, publish_windows,
             macos_intel, publish_macos_intel, macos_arm, publish_macos_arm,
             linux_gtk3, publish_linux_gtk3, linux_gtk2, publish_linux_gtk2]
     if: ${{ always() && needs.prepare.result == 'success' }}
@@ -274,11 +359,11 @@ jobs:
       # The verify command itself performs no writes.
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
       - name: Check all assets and leave the release in draft

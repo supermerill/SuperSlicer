@@ -23,12 +23,15 @@ OTHER_SHA = "b" * 40
 VERSION = "2.7.63.0-beta"
 CITEST = "2.7.63.0-citest"
 PRODUCT = "SuperSlicer"
-FOOTER = "Free code signing provided by SignPath.io. [Policy]({{CODE_SIGNING_POLICY_URL}})"
+FOOTER = release.RELEASE_FOOTER.read_text(encoding="utf-8")
 
 
 class FakeGitHub(release.GitHub):
     def __init__(self):
-        super().__init__("example/SuperSlicer", "unused-fake-token")
+        super().__init__(release.OFFICIAL, "unused-fake-token")
+        self.artifacts = []
+        self.base = SHA
+        self.rules = [{"type": "deletion"}, {"type": "non_fast_forward"}]
         self.refs = {}
         self.tag_objects = {}
         self.releases = []
@@ -52,6 +55,12 @@ class FakeGitHub(release.GitHub):
         self.files[item["id"]].append(asset)
         return asset
 
+    def stage_artifact(self, platform):
+        artifact = {"name": f"release-{platform}-1", "id": 50 + len(self.artifacts), "expired": False,
+                    "workflow_run": {"id": 123, "head_sha": SHA}}
+        self.artifacts.append(artifact)
+        return artifact
+
     def request(self, method, path, data=None, file=None):
         self.calls.append((method, path, copy.deepcopy(data), file.name if file else None))
         if self.hook:
@@ -60,7 +69,15 @@ class FakeGitHub(release.GitHub):
         query = urllib.parse.parse_qs(parsed.query)
         endpoint = parsed.path
         result = None
-        if method == "GET" and endpoint.startswith("/git/ref/tags/"):
+        if method == "GET" and endpoint == "/actions/runs/123/artifacts":
+            result = {"total_count": len(self.artifacts), "artifacts": self.artifacts}
+        elif method == "GET" and endpoint.startswith("/rules/branches/"):
+            result = self.rules
+        elif method == "GET" and endpoint.startswith("/branches/"):
+            result = {"protected": True, "name": endpoint.split("/")[-1], "commit": {"sha": OTHER_SHA}}
+        elif method == "GET" and endpoint == f"/compare/{SHA}...{OTHER_SHA}":
+            result = {"merge_base_commit": {"sha": self.base}}
+        elif method == "GET" and endpoint.startswith("/git/ref/tags/"):
             tag = urllib.parse.unquote(endpoint[len("/git/ref/tags/"):])
             if tag not in self.refs:
                 raise release.ApiError(404, method, path)
@@ -108,7 +125,8 @@ class ReleaseTests(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.root = Path(self.folder.name)
         # Offline fixture reports must not appear as real evidence in the Actions run.
-        summary = mock.patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.root / "summary.md"))
+        summary = mock.patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.root / "summary.md"),
+                                  GITHUB_RUN_ID="123")
         summary.start()
         self.addCleanup(summary.stop)
         self.output = io.StringIO()
@@ -233,23 +251,49 @@ class ReleaseTests(unittest.TestCase):
             self.prepare()
         self.assertEqual([], self.api.writes())
 
-    def test_full_platform_skipped_partial_platform_rebuilt(self):
+    def test_partial_windows_resumes_only_the_original_publisher(self):
         draft = self.api.add_draft()
         names = release.asset_names(PRODUCT, VERSION)
-        self.api.add_asset(draft, names["windows"][0])
-        self.api.add_asset(draft, names["macos-intel"][0])
-        result = self.prepare()
-        self.assertEqual("true", result["windows"])
-        self.assertEqual("false", result["macos_intel"])
-        self.assertIn("::warning::macos-intel", self.output.getvalue())
+        directory = self.payload("windows")
+        archive, installer = names["windows"]
+        self.api.stage_artifact("windows")
+        with self.assertRaisesRegex(release.ReleaseError, "original publisher"):
+            self.prepare()
+        self.api.add_asset(draft, archive, (directory / archive).read_bytes())
+        prepared = self.prepare()
+        self.assertEqual(("false", "50"), (prepared["windows"], prepared["windows_artifact"]))
+        self.assertEqual([], self.api.writes())
+        def resume():
+            return release.upload(self.api, "windows", PRODUCT, VERSION, SHA, draft["id"], directory, recovering=True)
+        with mock.patch.dict(self.api.files, {draft["id"]: []}), self.assertRaisesRegex(release.ReleaseError, "companion"):
+            resume()
+        resume()
+        self.assertEqual([installer], [call[3] for call in self.api.writes()])
 
     def test_complete_release_skips_all_five_builds(self):
         draft = self.api.add_draft()
-        for files in release.asset_names(PRODUCT, VERSION).values():
+        for platform, files in release.asset_names(PRODUCT, VERSION).items():
+            self.api.stage_artifact(platform)
             for name in files:
                 self.api.add_asset(draft, name)
         result = self.prepare()
+        self.assertEqual("50", result["windows_artifact"])
         self.assertTrue(all(result[platform.replace("-", "_")] == "false" for platform in release.PLATFORMS))
+
+    def test_recovery_requires_unambiguous_unexpired_same_run_evidence(self):
+        draft = self.api.add_draft()
+        for name in release.asset_names(PRODUCT, VERSION)["windows"]:
+            self.api.add_asset(draft, name)
+        with self.assertRaisesRegex(release.ReleaseError, "No original"):
+            self.prepare()
+        artifact = self.api.stage_artifact("windows")
+        for change in ({"expired": True}, {"workflow_run": {"id": 124, "head_sha": SHA}},
+                       {"workflow_run": {"id": 123, "head_sha": OTHER_SHA}}):
+            with mock.patch.dict(artifact, change), self.assertRaisesRegex(release.ReleaseError, "Expired"):
+                self.prepare()
+        self.api.stage_artifact("windows")["name"] = "release-windows-2"
+        with self.assertRaisesRegex(release.ReleaseError, "ambiguous"):
+            self.prepare()
 
     def test_incomplete_asset_is_explicit_error_not_overwritten(self):
         draft = self.api.add_draft()
@@ -369,6 +413,7 @@ class ReleaseTests(unittest.TestCase):
         draft = self.api.add_draft()
         for index in range(100):
             self.api.add_asset(draft, f"other-{index}.txt")
+        self.api.stage_artifact("macos-arm")
         self.api.add_asset(draft, release.asset_names(PRODUCT, VERSION)["macos-arm"][0])
         result = self.prepare()
         self.assertEqual(str(draft["id"]), result["release_id"])
@@ -439,8 +484,8 @@ class ReleaseTests(unittest.TestCase):
     def test_upload_only_missing_asset_never_overwrites_existing(self):
         draft = self.api.add_draft()
         names = release.asset_names(PRODUCT, VERSION)["windows"]
-        first = copy.deepcopy(self.api.add_asset(draft, names[0]))
         directory = self.payload("windows")
+        first = copy.deepcopy(self.api.add_asset(draft, names[0], (directory / names[0]).read_bytes()))
         release.upload(self.api, "windows", PRODUCT, VERSION, SHA, draft["id"], directory)
         self.assertEqual(first, self.api.files[draft["id"]][0])
         uploaded = [call[3] for call in self.api.writes() if call[3]]
@@ -453,6 +498,90 @@ class ReleaseTests(unittest.TestCase):
         for _ in range(2):
             release.upload(self.api, "linux-gtk3", PRODUCT, VERSION, SHA, draft["id"], directory)
         self.assertEqual(2, len([call for call in self.api.writes() if call[3]]))
+
+    def test_missing_post_digest_requires_confirmation_from_asset_listing(self):
+        draft = self.api.add_draft()
+        directory = self.payload("macos-arm")
+        request = self.api.request
+        def delayed(method, *args, **kwargs):
+            response = request(method, *args, **kwargs)
+            if method == "POST":
+                response["digest"] = None
+            return response
+        with mock.patch.object(self.api, "request", side_effect=delayed):
+            release.upload(self.api, "macos-arm", PRODUCT, VERSION, SHA, draft["id"], directory)
+        self.assertEqual("GET", self.api.calls[-1][0])
+        self.assertIn("/assets?", self.api.calls[-1][1])
+
+    def test_windows_publisher_rejects_mismatched_companion_even_in_a_race(self):
+        draft = self.api.add_draft()
+        directory = self.payload("windows")
+        archive, installer = release.asset_names(PRODUCT, VERSION)["windows"]
+        def publish():
+            return release.upload(self.api, "windows", PRODUCT, VERSION, SHA, draft["id"], directory)
+        existing = self.api.add_asset(draft, installer, (directory / installer).read_bytes())
+        for change in ({"size": existing["size"] + 1}, {"digest": None}, {"digest": "sha256:" + "f" * 64}):
+            with mock.patch.dict(existing, change), self.assertRaisesRegex(release.ReleaseError, "digest"):
+                publish()
+        self.assertEqual([], self.api.writes())
+        def race(method, path, data, file):
+            if method == "POST":
+                self.api.add_asset(draft, archive, b"unrelated ZIP")
+        self.api.hook = race
+        with self.assertRaisesRegex(release.ReleaseError, "digest"):
+            publish()
+        self.assertEqual([archive], [call[3] for call in self.api.writes()])
+
+    def test_approval_rechecks_private_draft_and_existing_artifacts(self):
+        draft = self.api.add_draft()
+        def authorize():
+            release.check_signing(self.api, PRODUCT, VERSION, SHA, draft["id"], True)
+        authorize()
+        with mock.patch.dict(draft, draft=False), self.assertRaisesRegex(release.ReleaseError, "public"):
+            authorize()
+        self.api.add_asset(draft, release.asset_names(PRODUCT, VERSION)["windows"][0])
+        with self.assertRaisesRegex(release.ReleaseError, "original Windows publisher"):
+            authorize()
+        self.api.stage_artifact("windows")
+        with self.assertRaisesRegex(release.ReleaseError, "already staged"):
+            authorize()
+        self.assertEqual([], self.api.writes())
+
+    def test_read_only_signer_rejects_public_release_and_api_failures(self):
+        def check():
+            release.check_signing(self.api, PRODUCT, VERSION, SHA, None, False)
+        with mock.patch.object(release, "original_artifact", return_value=""), \
+                mock.patch.object(self.api, "request") as get:
+            with self.assertRaisesRegex(release.ReleaseError, "public"):
+                check()
+            get.assert_called_once_with("GET", f"/releases/tags/{VERSION}")
+            get.side_effect = release.ApiError(403, "GET", "release")
+            with self.assertRaises(release.ApiError):
+                check()
+            get.side_effect = release.ApiError(404, "GET", "release")
+            check()
+
+    def test_production_retry_checks_artifact_id_and_emits_all_seven_hashes(self):
+        draft = self.api.add_draft(body="Notes not for the public summary")
+        jobs = {}
+        for platform, pipeline in release.PLATFORM_JOBS.items():
+            original = self.api.stage_artifact(platform)
+            path = self.payload(platform)
+            output = self.root / f"{platform}.outputs"
+            args = ["upload", "--source-sha", SHA, "--product", PRODUCT, "--version", VERSION,
+                    "--release-id", str(draft["id"]), "--platform", platform,
+                    "--assets-directory", str(path), "--output", str(output), "--artifact-id"]
+            with mock.patch.object(release, "GitHub", return_value=self.api):
+                with self.assertRaisesRegex(release.ReleaseError, "original publisher"):
+                    release.main(args + ["999"])
+                release.main(args + [str(original["id"])])
+            key, value = output.read_text(encoding="utf-8").strip().split("=", 1)
+            jobs[pipeline[-1]] = {"result": "success", "outputs": {key: value}}
+        self.assertEqual("false", self.prepare()["windows"])
+        summary = release.verify(self.api, PRODUCT, VERSION, SHA, draft["id"], jobs)
+        self.assertNotIn("Notes not for", summary)
+        for asset in self.api.files[draft["id"]]:
+            self.assertIn(asset["digest"][7:], summary)
 
     def test_upload_rejects_public_release_or_moved_tag(self):
         draft = self.api.add_draft(draft=False)
@@ -503,7 +632,7 @@ class ReleaseTests(unittest.TestCase):
         directory = self.payload("macos-arm")
         def race(method, path, data, file):
             if method == "POST" and "/assets?" in path:
-                self.api.add_asset(draft, file.name)
+                self.api.add_asset(draft, file.name, file.read_bytes())
         self.api.hook = race
         release.upload(self.api, "macos-arm", PRODUCT, VERSION, SHA, draft["id"], directory)
         self.assertEqual(1, len(self.api.files[draft["id"]]))
@@ -520,10 +649,21 @@ class ReleaseTests(unittest.TestCase):
 
     def test_verify_full_draft_does_not_publish(self):
         draft = self.api.add_draft()
-        for files in release.asset_names(PRODUCT, VERSION).values():
+        jobs = {}
+        for platform, files in release.asset_names(PRODUCT, VERSION).items():
+            hashes = {}
             for name in files:
-                self.api.add_asset(draft, name)
-        release.verify(self.api, PRODUCT, VERSION, SHA, draft["id"])
+                hashes[name] = self.api.add_asset(draft, name)["digest"][7:]
+            jobs[release.PLATFORM_JOBS[platform][-1]] = {"result": "success", "outputs": {"asset_hashes": json.dumps(hashes)}}
+        def verify():
+            return release.verify(self.api, PRODUCT, VERSION, SHA, draft["id"], jobs)
+        self.assertIn("SHA-256", verify())
+        with mock.patch.dict(jobs["publish_windows"], result="skipped"), self.assertRaisesRegex(release.ReleaseError, "succeed"):
+            verify()
+        with mock.patch.dict(draft, body=draft["body"].replace("SignPath", "other")), self.assertRaisesRegex(release.ReleaseError, "footer"):
+            verify()
+        with mock.patch.dict(self.api.files[1][0], digest=None), self.assertRaisesRegex(release.ReleaseError, "digest"):
+            verify()
         self.assertTrue(draft["draft"])
         self.assertEqual([], self.api.writes())
 
@@ -537,6 +677,9 @@ class ReleaseTests(unittest.TestCase):
         footer.write_text(FOOTER, encoding="utf-8")
         event_file = self.root / "event.json"
         environment = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": f"refs/tags/{tag}", "GITHUB_REF_NAME": tag,
+                       "GITHUB_WORKFLOW_REF": f"{release.OFFICIAL}/.github/workflows/release_rc.yml@refs/tags/{tag}",
+                       "SIGNPATH_ENABLED": "true", "SIGNPATH_SIGNING_POLICY_SLUG": "release-signing",
+                       "SIGNPATH_TEST_SIGNING_POLICY_SLUG": "test-signing",
                        "GITHUB_SHA": SHA, "GITHUB_EVENT_PATH": str(event_file), **(environ or {})}
         payload = {"ref": environment["GITHUB_REF"]}
         if environment["GITHUB_EVENT_NAME"] == "push":
@@ -578,6 +721,25 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaisesRegex(release.ReleaseError, "Not a release tag"):
                 self.run_prepare_cli(tag)
         self.assertEqual(writes, len(self.api.writes()))
+
+    def test_production_requires_protected_series_and_official_caller(self):
+        for tag in ("2.7.63.0-test", "2.7.63.0-citest2", "2.7.63.0-beta-test.1"):
+            with self.assertRaisesRegex(release.ReleaseError, "reserved"):
+                self.run_prepare_cli(tag, version=tag)
+        for env in ({"SIGNPATH_ENABLED": "false"}, {"SIGNPATH_SIGNING_POLICY_SLUG": "test-signing"},
+                    {"SIGNPATH_TEST_SIGNING_POLICY_SLUG": "release-signing"}, {"GITHUB_WORKFLOW_REF": "other"}):
+            with self.assertRaisesRegex(release.ReleaseError, "official"):
+                self.run_prepare_cli(VERSION, environ=env)
+        with mock.patch.object(self.api, "repository", "fork/SuperSlicer"), self.assertRaisesRegex(release.ReleaseError, "official"):
+            self.run_prepare_cli(VERSION)
+        with mock.patch.object(self.api, "rules", []), self.assertRaisesRegex(release.ReleaseError, "protections"):
+            self.run_prepare_cli(VERSION)
+        with mock.patch.object(self.api, "base", OTHER_SHA), self.assertRaisesRegex(release.ReleaseError, "master_27"):
+            self.run_prepare_cli(VERSION)
+        self.assertEqual([], self.api.writes())
+        self.api.refs["3.0.0.1"] = {"type": "commit", "sha": SHA}
+        self.run_prepare_cli("3.0.0.1", version="3.0.0.1")
+        self.assertIn("/branches/master_30", [call[1] for call in self.api.calls])
 
     def rehearsal(self, version=CITEST, sign="true", ref="refs/heads/ci-test-tag", **event):
         return self.run_prepare_cli(CITEST, version, {"inputs": {"test_signing": sign}, **event},
@@ -824,7 +986,7 @@ class WorkflowContractTests(unittest.TestCase):
     def test_release_tag_push_and_explicit_rehearsal_leave_branch_rc_build_only(self):
         master = self.workflow("release_rc.yml")
         self.assertEqual({"push", "workflow_dispatch"}, set(master["on"]))
-        self.assertEqual({"tags": ["*.*.*.*", "!*-citest"]}, master["on"]["push"])
+        self.assertEqual({"tags": ["*.*.*.*", "!*-citest*", "!*-test*"]}, master["on"]["push"])
         manual = master["on"]["workflow_dispatch"]["inputs"]
         self.assertEqual({"test_signing"}, set(manual))
         self.assertEqual(("boolean", "false"), (manual["test_signing"]["type"], manual["test_signing"]["default"]))
@@ -881,7 +1043,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("inherit", json.dumps(jobs))
         writers = {name for name, job in jobs.items() if job.get("permissions", {}).get("contents") == "write"}
         publishers = {f"publish_{key}" for key in ("windows", "macos_intel", "macos_arm", "linux_gtk3", "linux_gtk2")}
-        self.assertEqual({"prepare", "summary"} | publishers, writers)
+        self.assertEqual({"prepare", "windows_authorize", "summary"} | publishers, writers)
+        self.assertEqual("release-signing", jobs["windows_authorize"]["environment"])
+        self.assertNotIn("secrets.", json.dumps(jobs["windows_authorize"]))
+        self.assertIn("needs.windows_authorize.outputs.attempt == github.run_attempt", jobs["windows_package"]["if"])
         self.assertEqual("tests", jobs["prepare"]["needs"])
         self.assertIn("PyYAML", json.dumps(jobs["tests"]))
         self.assertNotIn("--source-sha", jobs["prepare"]["steps"][-1]["run"])
@@ -892,10 +1057,12 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertEqual(["prepare", builder], publisher["needs"])
             self.assertEqual("./.github/workflows/release_upload.yml", publisher["uses"])
             self.assertEqual(platform, publisher["with"]["platform"])
-            self.assertEqual(f"${{{{ needs.{builder}.outputs.release_artifact_id }}}}", publisher["with"]["artifact_id"])
+            self.assertEqual(f"${{{{ needs.prepare.outputs.{key}_artifact || needs.{builder}.outputs.release_artifact_id }}}}",
+                             publisher["with"]["artifact_id"])
             self.assertEqual("${{ needs.prepare.outputs.release_id }}", publisher["with"]["release_id"])
         for key, (worker, _) in self.WORKERS.items():
-            self.assertEqual(f"needs.prepare.outputs.{key} == 'true'", jobs[key]["if"])
+            self.assertIn(f"needs.prepare.outputs.{key} == 'true'", jobs[key]["if"])
+            self.assertIn("needs.prepare.outputs.attempt == github.run_attempt", jobs[key]["if"])
             self.assertEqual("true", jobs[key]["with"]["stage_release"])
             self.assertNotIn("secrets", jobs[key])
         # Displayed names start with the platform (job IDs stay the keys used by the summary).
@@ -906,7 +1073,7 @@ class WorkflowContractTests(unittest.TestCase):
             if job_id != "tests":
                 self.assertTrue(job["name"].startswith(label), job_id)
         # The summary sees every job of every platform, as release.py names them.
-        expected = {"prepare"} | {job for names in release.PLATFORM_JOBS.values() for job in names}
+        expected = {"prepare", "windows_authorize"} | {job for names in release.PLATFORM_JOBS.values() for job in names}
         self.assertEqual(expected, set(jobs["summary"]["needs"]))
         self.assertEqual(set(jobs) - {"tests", "summary"}, expected)
 

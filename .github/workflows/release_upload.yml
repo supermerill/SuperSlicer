@@ -21,9 +21,12 @@ on:
       artifact_id:
         type: string
         required: true
+      recovering:
+        type: boolean
+        required: true
     outputs:
       asset_hashes:
-        description: SHA-256 values from the verified platform manifest for the rehearsal summary
+        description: SHA-256 values from the verified platform manifest
         value: ${{ jobs.upload.outputs.asset_hashes }}
 
 permissions:
@@ -39,15 +42,20 @@ jobs:
       contents: write
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
+      - name: Require one artifact ID
+        env:
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Missing or invalid artifact ID"; exit 1; }
       - name: Download the exact output of this platform in this workflow run
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           artifact-ids: ${{ inputs.artifact_id }}
           merge-multiple: true
@@ -61,7 +69,9 @@ jobs:
           RELEASE_ID: ${{ inputs.release_id }}
           PRODUCT: ${{ inputs.product }}
           PLATFORM: ${{ inputs.platform }}
+          RECOVERING: ${{ inputs.recovering }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
         run: >-
           python .github/scripts/release.py upload --source-sha "$RELEASE_SHA"
           --version "$RELEASE_VERSION" --product "$PRODUCT" --release-id "$RELEASE_ID"
-          --platform "$PLATFORM" --assets-directory release-assets --output "$GITHUB_OUTPUT"
+          --platform "$PLATFORM" --artifact-id "$ARTIFACT_ID" --assets-directory release-assets --output "$GITHUB_OUTPUT"
