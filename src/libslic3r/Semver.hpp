@@ -7,7 +7,9 @@
 #ifndef slic3r_Semver_hpp_
 #define slic3r_Semver_hpp_
 
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <optional>
 #include <ostream>
 #include <stdexcept>
@@ -37,7 +39,7 @@ public:
 	{
 		semver_free(&ver);
 		ver.counter_size = 4;
-		ver.counters = new int[4];
+		ver.counters = allocate_counters(4);
 		ver.counters[0] = major;
 		ver.counters[1] = minor;
 		ver.counters[2] = counter;
@@ -51,7 +53,7 @@ public:
 	{
 		semver_free(&ver);
 		ver.counter_size = 4;
-		ver.counters = new int[4];
+		ver.counters = allocate_counters(4);
 		ver.counters[0] = major;
 		ver.counters[1] = minor;
 		ver.counters[2] = counter;
@@ -84,7 +86,7 @@ public:
 
 	static const Semver inf()
 	{
-		semver_t ver = { new int[4], 4, nullptr, nullptr };
+		semver_t ver = { allocate_counters(4), 4, nullptr, nullptr };
 		for (int i = 0; i < ver.counter_size; i++)
 			ver.counters[i] = std::numeric_limits<int>::max();
 		return Semver(ver);
@@ -92,7 +94,7 @@ public:
 
 	static const Semver invalid()
 	{
-		semver_t ver = { new int[1], 1, nullptr, nullptr };
+		semver_t ver = { allocate_counters(1), 1, nullptr, nullptr };
 		ver.counters[0] = -1;
 		return Semver(ver);
 	}
@@ -222,6 +224,15 @@ private:
 
 	static semver_t semver_zero() { return { nullptr, 0, nullptr, nullptr }; }
 	static char * strdup(const std::string &str) { return ::semver_strdup(str.data()); }
+
+	// Allocates counters that semver_free() releases with free(), or throws std::bad_alloc.
+	static int *allocate_counters(std::size_t count)
+	{
+		int *counters = static_cast<int *>(std::malloc(count * sizeof(int)));
+		if (counters == nullptr)
+			throw std::bad_alloc();
+		return counters;
+	}
 };
 
 
