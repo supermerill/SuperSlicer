@@ -7,9 +7,10 @@
 Plugin activation configuration
 ===============================
 
-This file reads and publishes `plugins/activated.ini`, the user configuration
-that records installed plugin packages, activation states, and package
-associations. Its purpose is to keep malformed or interrupted configuration
+This file reads and publishes `plugins/<target>/activated.ini`. `<target>` names the
+operating system and CPU of the executable. The configuration records activation states,
+package associations, and the desired package versions in `[installed]`. Install and
+remove requests only update this file; the loader reconciles the disk at the next startup. Its purpose is to keep malformed or interrupted configuration
 writes from silently changing which plugins are loaded at startup.
 
 The normal execution flow is:

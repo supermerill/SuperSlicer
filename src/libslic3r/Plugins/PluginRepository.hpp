@@ -196,7 +196,8 @@ bool reconcile_bundled_exact_plugin_packages(
     std::vector<std::string> &diagnostics,
     std::string &error_message);
 
-// Reconcile data_directory/plugins before loading, using config.installed as the desired package set.
+// Reconcile data_directory/plugins/<target> (see PluginLocalPaths.hpp) before loading
+// plugins. Use config.installed as the desired package set.
 // One FilesystemTransaction (FilesystemTransaction.hpp) publishes all accepted changes.
 // True means complete reconciliation and an empty error_message.
 // Partial reconciliation returns false after publishing the accepted changes and keeping the skipped packages' live directories.

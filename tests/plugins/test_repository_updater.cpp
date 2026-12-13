@@ -49,6 +49,7 @@
 #include "libslic3r/ContainerUtils.hpp"
 #include "libslic3r/Config/AppConfig.hpp"
 #include "libslic3r/FilesystemTransactionTest.hpp"
+#include "libslic3r/Plugins/PluginLocalPaths.hpp"
 #include "libslic3r/Plugins/PluginRepository.hpp"
 #include "libslic3r/Updater/PluginUpdater.hpp"
 #include "libslic3r/Plugins/PluginPackageChangelog.hpp"
@@ -749,7 +750,7 @@ void PluginUpdaterFunctionalFixture::write_bundled_plugin(const std::string &pac
 
 void PluginUpdaterFunctionalFixture::write_installed_plugin(const std::string &package_version)
 {
-    const boost::filesystem::path package_root = data_directory / "plugins" / plugin_id;
+    const boost::filesystem::path package_root = Slic3r::live_plugin_root(data_directory) / plugin_id;
     write_test_file(package_root / "description.ini",
                     plugin_description_contents(plugin_id, package_version, slicer_version, false));
     write_test_file(package_root / "version.ini",
@@ -2681,7 +2682,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
 
     REQUIRE(install_result.has_value());
     CHECK(install_result->succeeded());
-    CHECK_FALSE(boost::filesystem::exists(data_directory / "plugins" / plugin_id));
+    CHECK_FALSE(boost::filesystem::exists(Slic3r::live_plugin_root(data_directory) / plugin_id));
     CHECK(boost::filesystem::is_directory(Slic3r::repository_package_cache_path(
         data_directory, Slic3r::RepositoryPackageType::Plugin, plugin_id, "2.0.0.0", slicer_version)));
 
@@ -2728,7 +2729,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     REQUIRE(plugin.has_value());
     CHECK(plugin->available_packages.front().metadata.compatibility.compatible() == compatible);
     CHECK_FALSE(plugin->available_packages.front().local_directory.empty());
-    CHECK_FALSE(boost::filesystem::exists(data_directory / "plugins" / plugin_id));
+    CHECK_FALSE(boost::filesystem::exists(Slic3r::live_plugin_root(data_directory) / plugin_id));
     CHECK((read_activation_config().installed.count(plugin_id) != 0) == compatible);
     CHECK((plugin->best_available() != nullptr) == compatible);
     CHECK(plugin->available_packages.front().notes == "- Downloaded release");
@@ -2737,7 +2738,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     if (compatible) {
         std::string error;
         REQUIRE(Slic3r::reconcile_installed_plugin_packages(data_directory, read_activation_config(), error));
-        CHECK(read_test_file(data_directory / "plugins" / plugin_id / "changelog.json") ==
+        CHECK(read_test_file(Slic3r::live_plugin_root(data_directory) / plugin_id / "changelog.json") ==
               R"({"format_version":1,"versions":{"2.0.0.0":["Downloaded release"]}})");
     }
 }
@@ -2879,8 +2880,8 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
 
         REQUIRE(Slic3r::reconcile_installed_plugin_packages(
             data_directory, config, error_message));
-        CHECK(boost::filesystem::is_regular_file(data_directory / "plugins" / plugin_id / plugin_library_filename()));
-        CHECK(read_test_file(data_directory / "plugins" / plugin_id / plugin_library_filename()) ==
+        CHECK(boost::filesystem::is_regular_file(Slic3r::live_plugin_root(data_directory) / plugin_id / plugin_library_filename()));
+        CHECK(read_test_file(Slic3r::live_plugin_root(data_directory) / plugin_id / plugin_library_filename()) ==
               "cached library 1.0.0.0");
     }
 
@@ -2895,7 +2896,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
         CHECK_FALSE(Slic3r::reconcile_installed_plugin_packages(
             data_directory, config, error_message));
         CHECK(error_message.find("not cached") != std::string::npos);
-        CHECK(read_test_file(data_directory / "plugins" / plugin_id / plugin_library_filename()) ==
+        CHECK(read_test_file(Slic3r::live_plugin_root(data_directory) / plugin_id / plugin_library_filename()) ==
               "installed library 1.0.0.0");
     }
 }
@@ -2928,7 +2929,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
 
     REQUIRE(uninstall_result.has_value());
     CHECK(uninstall_result->succeeded());
-    CHECK(boost::filesystem::is_directory(data_directory / "plugins" / plugin_id));
+    CHECK(boost::filesystem::is_directory(Slic3r::live_plugin_root(data_directory) / plugin_id));
     const Slic3r::PluginActivationConfig config = read_activation_config();
     CHECK(config.installed.count(plugin_id) == 0);
     CHECK(config.activated.count("example.first") == 0);
@@ -2956,7 +2957,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
 {
     Slic3r::Orchestrator &orchestrator = Slic3r::Orchestrator::instance();
     orchestrator.begin_plugin_package_load(plugin_id,
-        (data_directory / "plugins" / plugin_id).string());
+        (Slic3r::live_plugin_root(data_directory) / plugin_id).string());
     Slic3r::PluginPackageLoadIssue issue;
     issue.code = Slic3r::PluginPackageLoadErrorCode::DependencyMissing;
     issue.detail = "The dependent runtime library was not found.";
@@ -3037,7 +3038,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
 
     Slic3r::Orchestrator &orchestrator = Slic3r::Orchestrator::instance();
     orchestrator.begin_plugin_package_load(plugin_id,
-        (data_directory / "plugins" / plugin_id).string());
+        (Slic3r::live_plugin_root(data_directory) / plugin_id).string());
     Slic3r::PluginPackageLoadIssue issue;
     issue.code = Slic3r::PluginPackageLoadErrorCode::ConfiguredPluginMissing;
     issue.plugin_id = "functional.plugin.instance";
@@ -3064,7 +3065,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     write_cached_plugin("1.0.0.0");
     Slic3r::Orchestrator &orchestrator = Slic3r::Orchestrator::instance();
     orchestrator.begin_plugin_package_load(plugin_id,
-        (data_directory / "plugins" / plugin_id).string());
+        (Slic3r::live_plugin_root(data_directory) / plugin_id).string());
 
     Slic3r::PluginPackageLoadIssue activation_issue;
     activation_issue.code = Slic3r::PluginPackageLoadErrorCode::ConfiguredPluginMissing;
@@ -3124,7 +3125,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
 
         REQUIRE(Slic3r::reconcile_installed_plugin_packages(
             data_directory, config, error_message));
-        CHECK_FALSE(boost::filesystem::exists(data_directory / "plugins" / plugin_id));
+        CHECK_FALSE(boost::filesystem::exists(Slic3r::live_plugin_root(data_directory) / plugin_id));
         CHECK(boost::filesystem::is_directory(cache_root));
     }
 
@@ -3235,7 +3236,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
 {
     write_installed_plugin("1.0.0.0");
     write_cached_plugin("1.0.0.0");
-    const boost::filesystem::path manifest = data_directory / "plugins" / plugin_id / "version.ini";
+    const boost::filesystem::path manifest = Slic3r::live_plugin_root(data_directory) / plugin_id / "version.ini";
     SECTION("Missing version") {
         boost::filesystem::remove(manifest);
     }
@@ -3509,8 +3510,8 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
 
     save_test_plugin_repository(data_directory, plugin_id, "example/plugin");
     save_test_plugin_repository(data_directory, second_id, "example/second-plugin");
-    write_package(data_directory / "plugins" / plugin_id, plugin_id, "1.0.0.0");
-    write_package(data_directory / "plugins" / second_id, second_id, "1.0.0.0");
+    write_package(Slic3r::live_plugin_root(data_directory) / plugin_id, plugin_id, "1.0.0.0");
+    write_package(Slic3r::live_plugin_root(data_directory) / second_id, second_id, "1.0.0.0");
     const boost::filesystem::path first_cache = Slic3r::repository_package_cache_path(
         data_directory, Slic3r::RepositoryPackageType::Plugin, plugin_id, "2.0.0.0", slicer_version);
     const boost::filesystem::path second_cache = Slic3r::repository_package_cache_path(
@@ -3576,6 +3577,13 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     CHECK(plugin->live_version->package_version == "1.0.0.0");
     CHECK(plugin->installation_pending());
 
+    // Clearing this pending version must leave the same package on another target intact.
+    using Slic3r::PluginPackage::Target;
+    const Target other = Slic3r::PluginPackage::process_target() == Target::LinuxArm64 ?
+        Target::WindowsX64 : Target::LinuxArm64;
+    const boost::filesystem::path marker = Slic3r::plugin_cache_root(data_directory, other) /
+        plugin_id / ("2.0.0.0=" + std::string(slicer_version)) / "marker.txt";
+    write_test_file(marker, "other target");
     std::optional<Slic3r::UpdaterError> clear_result;
     updater.clear_cache_plugin(plugin_id, [&clear_result](Slic3r::UpdaterError error) {
         clear_result = std::move(error);
@@ -3592,6 +3600,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
         data_directory, plugin_id, {"1.0.0.0", slicer_version}, cache_error));
     CHECK_FALSE(Slic3r::plugin_package_cache_is_valid(
         data_directory, plugin_id, {"2.0.0.0", slicer_version}, cache_error));
+    CHECK(read_test_file(marker) == "other target");
     plugin = updater.plugin(plugin_id);
     REQUIRE(plugin.has_value());
     CHECK(plugin->is_installed);
@@ -3669,7 +3678,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     CHECK_FALSE(plugin->available_packages.front().local_directory.empty());
     CHECK_FALSE(plugin->is_installed);
     CHECK(read_activation_config().installed.count(plugin_id) == 0);
-    CHECK_FALSE(boost::filesystem::exists(data_directory / "plugins" / plugin_id));
+    CHECK_FALSE(boost::filesystem::exists(Slic3r::live_plugin_root(data_directory) / plugin_id));
     const Slic3r::RepositoryPackageCache cache(data_directory,
                                              Slic3r::plugin_repository_cache_adapter());
     for (const boost::filesystem::directory_entry &entry :

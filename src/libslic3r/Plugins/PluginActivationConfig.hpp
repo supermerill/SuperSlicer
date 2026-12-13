@@ -3,7 +3,8 @@
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 
-// This module defines and persists plugins/activated.ini. The file records the
+// This module defines and persists plugins/<target>/activated.ini, where <target>
+// names the operating system and CPU of the executable. The file records the
 // complete desired package set, individual plugin activation choices, and the
 // package which provides each external plugin id. Callers which may rewrite the
 // file use the strict reader; startup may use the tolerant reader to retain
@@ -84,8 +85,8 @@ bool migrate_plugin_activation_id(PluginActivationConfig &config,
                                   const std::string &obsolete_id,
                                   std::initializer_list<std::string> replacement_ids);
 
-// Return data_dir/plugins/activated.ini, the durable desired state consumed at
-// process startup and updated by package and activation dialogs.
+// Return data_directory/plugins/<target>/activated.ini, the durable desired state consumed
+// at process startup and updated by package and activation dialogs.
 boost::filesystem::path plugin_activation_config_path(const boost::filesystem::path &data_directory);
 
 // The tolerant reader returns every valid entry plus structured diagnostics.

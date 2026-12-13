@@ -1,8 +1,14 @@
 """Linear STL-to-G-code gate for the built-in infill residual pass.
 
-    main -> run_all -> export: private profile and runtime, exports in parallel
-         -> read_moves: compare deposited geometry, not comments or travel
-         -> activation, persistence, sparse preservation and input boundaries
+    main -> check catalogue
+         -> probe_plugin_target: discover the host's plugin directory name
+         -> run_all -> export: parallel exports with private profile and runtime
+                         -> write_slab: generate the input STL
+                         -> run host process
+                         -> read_moves: keep deposited moves and their ;TYPE: role
+         -> compare disabled and deposited geometry
+         -> export: reload the saved profile and compare with the enabled result
+         -> sparse_geometry and remaining activation, persistence and input checks
 
 Each export owns its datadir, so all run in parallel except the reloaded one,
 which needs the settings saved by the enabled export. The catalogue must match
@@ -22,6 +28,8 @@ from pathlib import Path
 import re
 import subprocess
 import time
+
+from plugin_export_target import probe_plugin_target
 
 BASE = {
     "layer_height": "0.2", "first_layer_height": "0.2", "seam_visibility": "0",
@@ -147,14 +155,15 @@ def main() -> None:
     def export(name, changes=None, provider=True, reload=None):
         """Run the production host with private activation and retain its log."""
         case = root / name
-        (case / "data/plugins").mkdir(parents=True)
+        plugins = case / "data/plugins" / target
+        plugins.mkdir(parents=True)
         activation = args.defaults.read_text(encoding="utf-8")
         if not provider:
             activation, count = re.subn(r"(?m)^infill\.post_process\.gap_fill\s*=\s*1\s*$",
                                        "infill.post_process.gap_fill = 0", activation)
             if count != 1:
                 raise AssertionError("Cannot disable built-in gap fill")
-        (case / "data/plugins/activated.ini").write_text(activation, encoding="utf-8")
+        (plugins / "activated.ini").write_text(activation, encoding="utf-8")
         options = BASE | (changes or {})
         profile = case / "profile.ini"
         profile.write_text("".join(f"{k} = {v}\n" for k, v in options.items()), encoding="utf-8")
@@ -189,6 +198,7 @@ def main() -> None:
             return {name: future.result() for name, future in futures.items()}
 
     try:
+        target = probe_plugin_target(args.host, root, environment)
         off = dict.fromkeys(("infill_filled_top", "infill_filled_solid", "infill_filled_bottom"), "0")
         patterns = {pattern: {"changes": {"solid_fill_pattern": pattern, "top_fill_pattern": pattern,
                                           "bottom_fill_pattern": pattern, "fill_pattern": pattern}}

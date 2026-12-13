@@ -1,5 +1,6 @@
 #include "PluginPackageName.hpp"
 
+#include <stdexcept>
 #include <string_view>
 
 #ifdef __APPLE__
@@ -16,6 +17,7 @@
 // names instead of comparing version precedence, which ignores the text after '+'.
 //
 //   process_target: read the compiler's operating system and CPU macros.
+//   target_directory: strip '_' and '.zip' from the target's ZIP suffix in the shared table.
 //   archive_name: append the target or universal ending to the original text.
 //     valid_identity: validate id and versions with PluginActivationConfig helpers.
 //   native_variant: map a target directory name to its Target and library filename.
@@ -64,6 +66,14 @@ std::string_view library_name(Target target)
         if (variant.target == target)
             return variant.library;
     return {};
+}
+
+std::string target_directory(Target target)
+{
+    for (const auto &variant : variants)
+        if (variant.target == target)
+            return std::string(variant.ending.substr(1, variant.ending.size() - 5));
+    throw std::invalid_argument("Unknown plugin target");
 }
 
 Target process_target()

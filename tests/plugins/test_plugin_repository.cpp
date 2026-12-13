@@ -17,6 +17,9 @@
 //       and report ABI compatibility separately from read errors and mismatches.
 //   Reconciliation cases -> reconcile_installed_plugin_packages()
 //     Validate each selected cache entry, stage copies and publish the accepted set.
+//   Cross-target cases -> prepare_plugin_cache() and reconcile_installed_plugin_packages():
+//     Share a data directory across targets; check that cache purge, repopulation,
+//     rollback, installation and removal only touch one target's directories.
 //   Python scan cases -> ensure_plugin_test_runtime_initialized()
 //     Inspect registered plugins and the saved report presence from Python startup.
 //     Scan a separate repository without the Python runtime to check the native diagnostic pass.
@@ -42,6 +45,7 @@
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 #include "libslic3r/Plugins/PluginBinaryMetadata.hpp"
 #include "libslic3r/Plugins/PluginLoader.hpp"
+#include "libslic3r/Plugins/PluginLocalPaths.hpp"
 #include "libslic3r/Plugins/PluginRepository.hpp"
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
@@ -836,7 +840,7 @@ TEST_CASE("Incompatible plugin manifests survive caching but prevent publication
     Slic3r::PluginActivationConfig config;
     config.installed["example"] = {"1.0.0", "9999.0.0"};
     CHECK_FALSE(Slic3r::reconcile_installed_plugin_packages(data, config, error));
-    CHECK_FALSE(boost::filesystem::exists(data / "plugins/example"));
+    CHECK_FALSE(boost::filesystem::exists(Slic3r::live_plugin_root(data) / "example"));
     boost::filesystem::remove_all(root);
 }
 
@@ -896,8 +900,8 @@ TEST_CASE("Plugin installation is deferred and preserves the previous package on
     config.installed[package_name] = {first_version, slicer_version};
     std::string error_message;
     REQUIRE(Slic3r::reconcile_installed_plugin_packages(data_directory, config, error_message));
-    CHECK(boost::filesystem::exists(data_directory / "plugins" / package_name / "description.ini"));
-    const boost::filesystem::path installed_package = data_directory / "plugins" / package_name;
+    const boost::filesystem::path installed_package = Slic3r::live_plugin_root(data_directory) / package_name;
+    CHECK(boost::filesystem::exists(installed_package / "description.ini"));
     {
         boost::nowide::ofstream stream((installed_package / "local-marker.txt").string());
         stream << "preserved";
@@ -907,13 +911,12 @@ TEST_CASE("Plugin installation is deferred and preserves the previous package on
 
     config.installed[package_name] = {second_version, slicer_version};
     REQUIRE(Slic3r::reconcile_installed_plugin_packages(data_directory, config, error_message));
-    const std::string installed_version = read_text_file(
-        data_directory / "plugins" / package_name / "version.ini");
+    const std::string installed_version = read_text_file(installed_package / "version.ini");
     CHECK(installed_version.find("package_version = " + second_version) != std::string::npos);
     CHECK(installed_version.find("slicer_version = " + slicer_version) != std::string::npos);
 
     // A missing cache entry preserves its live package without blocking removals.
-    const boost::filesystem::path unmanaged_package = data_directory / "plugins" / "unmanaged.plugin";
+    const boost::filesystem::path unmanaged_package = Slic3r::live_plugin_root(data_directory) / "unmanaged.plugin";
     boost::filesystem::create_directories(unmanaged_package);
     config.installed[package_name] = {"9.9.9.9", slicer_version};
     CHECK_FALSE(Slic3r::reconcile_installed_plugin_packages(data_directory, config, error_message));
@@ -934,7 +937,7 @@ TEST_CASE("Plugin reconciliation installs valid packages when another cache entr
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-repository-%%%%-%%%%");
     const boost::filesystem::path data_directory = root / "data";
-    const boost::filesystem::path plugin_directory = data_directory / "plugins";
+    const boost::filesystem::path plugin_directory = Slic3r::live_plugin_root(data_directory);
     const std::string slicer_version = "2.7.63.0";
     write_plugin_package(plugin_directory / "a.missing", "a.missing", "1.0.0", slicer_version, "old");
     const boost::filesystem::path incompatible_cache = Slic3r::repository_package_cache_path(
@@ -978,8 +981,9 @@ TEST_CASE("Plugin reconciliation reports cache diagnostics when the live root ca
     write_plugin_package(Slic3r::repository_package_cache_path(
         root, Slic3r::RepositoryPackageType::Plugin, "valid.plugin", "2.0.0", slicer_version),
         "valid.plugin", "2.0.0", slicer_version, "new");
-    const boost::filesystem::path plugins = root / "plugins";
+    const boost::filesystem::path plugins = Slic3r::live_plugin_root(root);
     {
+        boost::filesystem::create_directories(plugins.parent_path());
         boost::nowide::ofstream blocker(plugins.string());
         REQUIRE(blocker.good());
         blocker << "not a directory";
@@ -1002,7 +1006,7 @@ TEST_CASE("Plugin reconciliation keeps a hidden backup when a package is skipped
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-transaction-%%%%-%%%%");
     const boost::filesystem::path data_directory = root / "data";
-    const boost::filesystem::path plugin_directory = data_directory / "plugins";
+    const boost::filesystem::path plugin_directory = Slic3r::live_plugin_root(data_directory);
     const boost::filesystem::path backup = plugin_directory / ".missing.plugin.transaction-backup-test";
     boost::filesystem::create_directories(backup);
     {
@@ -1037,7 +1041,7 @@ TEST_CASE("Plugin reconciliation preserves a selected Windows live directory wit
 {
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-repository-%%%%-%%%%");
-    const boost::filesystem::path live = root / "plugins" / "Example.plugin";
+    const boost::filesystem::path live = Slic3r::live_plugin_root(root) / "Example.plugin";
     const std::string slicer_version = "2.7.63.0";
     write_plugin_package(live, "example.plugin", "1.0.0", slicer_version, "old");
     Slic3r::PluginActivationConfig config;
@@ -1055,7 +1059,7 @@ TEST_CASE("Plugin reconciliation skips ambiguous Windows selections without bloc
 {
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-repository-%%%%-%%%%");
-    const boost::filesystem::path plugins = root / "plugins";
+    const boost::filesystem::path plugins = Slic3r::live_plugin_root(root);
     const boost::filesystem::path live = plugins / "Example.plugin";
     const std::string slicer_version = "2.7.63.0";
     write_plugin_package(live, "example.plugin", "1.0.0", slicer_version, "old");
@@ -1083,7 +1087,7 @@ TEST_CASE("Plugin reconciliation preserves Windows live directories aliased by t
     const std::string id = GENERATE(std::string("example."), std::string("example "));
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-repository-%%%%-%%%%");
-    const boost::filesystem::path live = root / "plugins" / "example";
+    const boost::filesystem::path live = Slic3r::live_plugin_root(root) / "example";
     const std::string slicer_version = "2.7.63.0";
     write_plugin_package(live, "example", "1.0.0", slicer_version, "marker");
     Slic3r::PluginActivationConfig config;
@@ -1103,7 +1107,7 @@ TEST_CASE("Plugin reconciliation repairs the physical casing of a Windows live d
     const std::string live_version = GENERATE(std::string("1.0.0"), std::string("2.0.0"));
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-repository-%%%%-%%%%");
-    const boost::filesystem::path plugins = root / "plugins";
+    const boost::filesystem::path plugins = Slic3r::live_plugin_root(root);
     const std::string id = "example.plugin";
     const std::string slicer_version = "2.7.63.0";
     write_plugin_package(plugins / "Example.plugin", id, live_version, slicer_version, "old");
@@ -1130,7 +1134,7 @@ TEST_CASE("Plugin reconciliation commits multiple package updates as one transac
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-transaction-%%%%-%%%%");
     const boost::filesystem::path data_directory = root / "data";
-    const boost::filesystem::path plugin_directory = data_directory / "plugins";
+    const boost::filesystem::path plugin_directory = Slic3r::live_plugin_root(data_directory);
     const std::string slicer_version = "2.7.63.0";
     const std::string first_version = "1.0.0";
     const std::string second_version = "2.0.0";
@@ -1172,7 +1176,7 @@ TEST_CASE("Plugin reconciliation rolls back a published package when the next pu
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-transaction-%%%%-%%%%");
     const boost::filesystem::path data_directory = root / "data";
-    const boost::filesystem::path plugin_directory = data_directory / "plugins";
+    const boost::filesystem::path plugin_directory = Slic3r::live_plugin_root(data_directory);
     const std::string slicer_version = "2.7.63.0";
 
     for (const std::string &package_name : {std::string("a.plugin"), std::string("b.plugin")}) {
@@ -1227,7 +1231,7 @@ TEST_CASE("Plugin reconciliation removes a newly published package during rollba
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-transaction-%%%%-%%%%");
     const boost::filesystem::path data_directory = root / "data";
-    const boost::filesystem::path plugin_directory = data_directory / "plugins";
+    const boost::filesystem::path plugin_directory = Slic3r::live_plugin_root(data_directory);
     const std::string slicer_version = "2.7.63.0";
     write_plugin_package(Slic3r::repository_package_cache_path(
         data_directory, Slic3r::RepositoryPackageType::Plugin, "a.new", "1.0.0", slicer_version),
@@ -1269,7 +1273,7 @@ TEST_CASE("Plugin reconciliation staging failure leaves every live package untou
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-transaction-%%%%-%%%%");
     const boost::filesystem::path data_directory = root / "data";
-    const boost::filesystem::path plugin_directory = data_directory / "plugins";
+    const boost::filesystem::path plugin_directory = Slic3r::live_plugin_root(data_directory);
     const std::string slicer_version = "2.7.63.0";
     write_plugin_package(Slic3r::repository_package_cache_path(
         data_directory, Slic3r::RepositoryPackageType::Plugin, "a.plugin", "1.0.0", slicer_version),
@@ -1305,7 +1309,7 @@ TEST_CASE("Plugin reconciliation publishes other updates after a staging failure
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-transaction-%%%%-%%%%");
     const boost::filesystem::path data_directory = root / "data";
-    const boost::filesystem::path plugin_directory = data_directory / "plugins";
+    const boost::filesystem::path plugin_directory = Slic3r::live_plugin_root(data_directory);
     const std::string slicer_version = "2.7.63.0";
     Slic3r::PluginActivationConfig config;
     for (const std::string &package_name : {std::string("a.plugin"), std::string("b.plugin")}) {
@@ -1341,7 +1345,7 @@ TEST_CASE("Plugin reconciliation reports both a skipped package and a publicatio
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-transaction-%%%%-%%%%");
     const boost::filesystem::path data_directory = root / "data";
-    const boost::filesystem::path live = data_directory / "plugins" / "valid.plugin";
+    const boost::filesystem::path live = Slic3r::live_plugin_root(data_directory) / "valid.plugin";
     const std::string slicer_version = "2.7.63.0";
     write_plugin_package(live, "valid.plugin", "1.0.0", slicer_version, "old");
     write_plugin_package(Slic3r::repository_package_cache_path(
@@ -1380,7 +1384,7 @@ TEST_CASE("Plugin reconciliation restores old content under the selected Windows
 {
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-transaction-%%%%-%%%%");
-    const boost::filesystem::path plugins = root / "plugins";
+    const boost::filesystem::path plugins = Slic3r::live_plugin_root(root);
     const std::string id = "example.plugin";
     const std::string slicer_version = "2.7.63.0";
     write_plugin_package(plugins / "Example.plugin", "Example.plugin", "1.0.0", slicer_version, "old");
@@ -1485,7 +1489,7 @@ TEST_CASE("Plugin reconciliation keeps a Windows live package with an unreadable
 {
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-transaction-%%%%-%%%%");
-    const boost::filesystem::path plugins = root / "plugins";
+    const boost::filesystem::path plugins = Slic3r::live_plugin_root(root);
     const boost::filesystem::path live = plugins / "a.plugin";
     const std::string slicer_version = "2.7.63.0";
     write_plugin_package(live, "a.plugin", "1.0.0", slicer_version, "old");
@@ -1522,7 +1526,7 @@ TEST_CASE("Plugin reconciliation restores updates when a removed package is lock
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-transaction-%%%%-%%%%");
     const boost::filesystem::path data_directory = root / "data";
-    const boost::filesystem::path plugin_directory = data_directory / "plugins";
+    const boost::filesystem::path plugin_directory = Slic3r::live_plugin_root(data_directory);
     const std::string slicer_version = "2.7.63.0";
     write_plugin_package(Slic3r::repository_package_cache_path(
         data_directory, Slic3r::RepositoryPackageType::Plugin, "a.plugin", "1.0.0", slicer_version),
@@ -1565,7 +1569,7 @@ TEST_CASE("Plugin reconciliation removes unmanaged live package directories", "[
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-plugin-reconcile-%%%%-%%%%");
     const boost::filesystem::path data_directory = root / "data";
-    const boost::filesystem::path plugin_directory = data_directory / "plugins";
+    const boost::filesystem::path plugin_directory = Slic3r::live_plugin_root(data_directory);
     const boost::filesystem::path unmanaged_package = plugin_directory / "manually.copied";
     boost::filesystem::create_directories(unmanaged_package);
     {
@@ -1599,7 +1603,7 @@ TEST_CASE("Plugin reconciliation applies a sanitized desired package set",
         boost::nowide::ofstream stream((valid_cache / plugin_library_filename()).string());
         stream << "valid library";
     }
-    const boost::filesystem::path rejected_live = data_directory / "plugins" / "rejected.package";
+    const boost::filesystem::path rejected_live = Slic3r::live_plugin_root(data_directory) / "rejected.package";
     boost::filesystem::create_directories(rejected_live);
     {
         boost::nowide::ofstream stream((rejected_live / "plugin.dll").string());
@@ -1623,7 +1627,7 @@ TEST_CASE("Plugin reconciliation applies a sanitized desired package set",
     std::string error_message;
     REQUIRE(Slic3r::reconcile_installed_plugin_packages(
         data_directory, read_result.config, error_message));
-    CHECK(boost::filesystem::is_directory(data_directory / "plugins" / "valid.package"));
+    CHECK(boost::filesystem::is_directory(Slic3r::live_plugin_root(data_directory) / "valid.package"));
     CHECK_FALSE(boost::filesystem::exists(rejected_live));
     CHECK(read_result.config.activated.count("rejected.plugin") == 0);
 
@@ -1665,10 +1669,10 @@ TEST_CASE("Requesting a cached plugin version preserves activation settings", "[
     ScopedPluginRepositoryDirectories directories(resources_directory, data_directory);
     std::string error_message;
     REQUIRE(Slic3r::request_plugin_install(package_name, package_version, slicer_version, error_message));
-    CHECK_FALSE(boost::filesystem::exists(data_directory / "plugins" / package_name));
+    CHECK_FALSE(boost::filesystem::exists(Slic3r::live_plugin_root(data_directory) / package_name));
 
     Slic3r::PluginActivationConfig config;
-    REQUIRE(Slic3r::read_plugin_activation_config(data_directory / "plugins" / "activated.ini", config, error_message));
+    REQUIRE(Slic3r::read_plugin_activation_config(Slic3r::plugin_activation_config_path(data_directory), config, error_message));
     CHECK(config.installed[package_name].package_version == package_version);
     CHECK(config.installed[package_name].slicer_version == slicer_version);
     CHECK(config.activated["example.plugin.id"]);
@@ -1699,7 +1703,7 @@ TEST_CASE("Repository descriptions and GitHub tags share one version protocol", 
     CHECK(plugin.name == "truc");
     CHECK(Slic3r::repository_package_cache_path("data", Slic3r::RepositoryPackageType::Plugin,
                                                  plugin.id, "1.0.0.0", "2.7.63.0") ==
-          boost::filesystem::path("data/cache/plugins/postprocess.truc/1.0.0.0=2.7.63.0"));
+          Slic3r::plugin_cache_root("data") / "postprocess.truc/1.0.0.0=2.7.63.0");
 
     REQUIRE(Slic3r::parse_repository_description(
         "[plugin]\nid = python\nname = Python runtime\ninternal = 1\nbundled_exact = 1\n",
@@ -1750,8 +1754,8 @@ TEST_CASE("Exact bundled packages replace only their managed live directory",
     Slic3r::RepositoryCachedVersion cached;
     REQUIRE(cache.cache_simple(source, cached, error_message));
 
-    const boost::filesystem::path stale_runtime = data_directory / "plugins" / "python";
-    const boost::filesystem::path unrelated = data_directory / "plugins" / "unrelated";
+    const boost::filesystem::path stale_runtime = Slic3r::live_plugin_root(data_directory) / "python";
+    const boost::filesystem::path unrelated = Slic3r::live_plugin_root(data_directory) / "unrelated";
     boost::filesystem::create_directories(stale_runtime);
     boost::filesystem::create_directories(unrelated);
     {
@@ -2019,7 +2023,7 @@ TEST_CASE("Pure Python plugin packages install and remove through the normal lif
     config.installed["lifecycle.python"] = {"1.0.0.0", "2.7.63.0"};
     REQUIRE(Slic3r::reconcile_installed_plugin_packages(
         data_directory, config, error_message));
-    const boost::filesystem::path installed = data_directory / "plugins" / "lifecycle.python";
+    const boost::filesystem::path installed = Slic3r::live_plugin_root(data_directory) / "lifecycle.python";
     CHECK(boost::filesystem::is_regular_file(installed / "plugin.py"));
     CHECK(boost::filesystem::is_regular_file(installed / "description.ini"));
     CHECK(boost::filesystem::is_regular_file(installed / "version.ini"));
@@ -2339,13 +2343,100 @@ TEST_CASE("Repository package cache sanitizes ids and rejects collisions",
     boost::filesystem::remove_all(root);
 }
 
+TEST_CASE("Plugin activation, cache recovery and installation affect only the compiled target",
+          "[plugins][repository][cache-layout][transaction][activation]")
+{
+    namespace fs = boost::filesystem;
+    using Slic3r::PluginPackage::Target;
+    const fs::path data = fs::temp_directory_path() / fs::unique_path("slic3r-targets-%%%%-%%%%");
+    Slic3r::ScopeGuard cleanup([&data]() {
+        boost::system::error_code ec;
+        fs::remove_all(data, ec);
+    });
+    const Target other = Slic3r::PluginPackage::process_target() == Target::LinuxArm64 ?
+        Target::WindowsX64 : Target::LinuxArm64;
+    const fs::path live = Slic3r::live_plugin_root(data);
+    const fs::path cache = Slic3r::plugin_cache_root(data);
+    const fs::path sibling = Slic3r::live_plugin_root(data, other);
+    const fs::path sibling_cache = Slic3r::plugin_cache_root(data, other);
+    const std::string id = "shared.plugin";
+    const std::string slicer = "2.7.63.0";
+    const fs::path version = fs::path(id) / "1.0.0=2.7.63.0";
+    const fs::path stale = ".old.install-1111-2222";
+    const std::string library = plugin_library_filename();
+    std::string error;
+
+    // Give identical selections distinct bytes so a lookup in a neighboring tree is observable.
+    write_plugin_package(live / id, id, "1.0.0", slicer, "current");
+    write_plugin_package(cache / version, id, "1.0.0", slicer, "obsolete");
+    write_plugin_package(sibling / id, id, "1.0.0", slicer, "other live");
+    write_plugin_package(sibling_cache / version, id, "1.0.0", slicer, "other cache");
+    write_plugin_package(data / "plugins" / id, id, "1.0.0", slicer, "legacy live");
+    write_plugin_package(data / "cache/plugins" / version, id, "1.0.0", slicer, "legacy cache");
+    fs::create_directories(data / "cache/vendor");
+    for (const fs::path &directory : {sibling_cache, data / "cache/plugins", data / "cache/vendor"})
+        boost::nowide::ofstream((directory / ".layout_version").string()) << "untouched";
+    fs::create_directories(sibling / stale);
+    fs::create_directories(live / stale);
+
+    Slic3r::PluginActivationConfig config;
+    config.installed[id] = {"1.0.0", slicer};
+    config.activated[id] = false;
+    REQUIRE(Slic3r::write_plugin_activation_config(sibling / "activated.ini", config, error));
+    REQUIRE(Slic3r::write_plugin_activation_config(data / "plugins/activated.ini", config, error));
+    const std::string untouched = read_text_file(sibling / "activated.ini");
+    REQUIRE_FALSE(untouched.empty());
+    CHECK_FALSE(fs::exists(Slic3r::plugin_activation_config_path(data)));
+    config.activated[id] = true;
+    REQUIRE(Slic3r::write_plugin_activation_config(Slic3r::plugin_activation_config_path(data), config, error));
+    Slic3r::PluginActivationConfig current;
+    REQUIRE(Slic3r::read_plugin_activation_config(live / "activated.ini", current, error));
+    CHECK(current.activated.at(id));
+    REQUIRE(Slic3r::prepare_plugin_cache(data, error));
+    CHECK(read_text_file(cache / version / library) == "current");
+    CHECK(fs::is_regular_file(cache / ".layout_version"));
+
+    write_plugin_package(cache / id / "2.0.0=2.7.63.0", id, "2.0.0", slicer, "replacement");
+    config.installed[id] = {"2.0.0", slicer};
+#ifdef SLIC3R_FILESYSTEM_TRANSACTION_TESTING
+    // Fail after the installed package moves to backup but before publication.
+    // The original bytes must be back in place before a retry can start.
+    {
+        ScopedFilesystemTransactionHook hook(
+            [](Slic3r::FilesystemTransactionTestPoint point, const fs::path &, const fs::path &) {
+                if (point == Slic3r::FilesystemTransactionTestPoint::BeforePublishStaging)
+                    throw std::runtime_error("interrupted replacement");
+            });
+        CHECK_FALSE(Slic3r::reconcile_installed_plugin_packages(data, config, error));
+    }
+    CHECK(error.find("interrupted replacement") != std::string::npos);
+    CHECK(read_text_file(live / id / library) == "current");
+#endif
+    REQUIRE(Slic3r::reconcile_installed_plugin_packages(data, config, error));
+    CHECK(read_text_file(live / id / library) == "replacement");
+    CHECK_FALSE(fs::exists(live / stale));
+    config.installed.clear();
+    REQUIRE(Slic3r::reconcile_installed_plugin_packages(data, config, error));
+    CHECK_FALSE(fs::exists(live / id));
+
+    CHECK(fs::is_directory(sibling / stale));
+    CHECK(read_text_file(sibling / "activated.ini") == untouched);
+    CHECK(read_text_file(data / "plugins/activated.ini") == untouched);
+    CHECK(read_text_file(sibling / id / library) == "other live");
+    CHECK(read_text_file(sibling_cache / version / library) == "other cache");
+    CHECK(read_text_file(data / "plugins" / id / library) == "legacy live");
+    CHECK(read_text_file(data / "cache/plugins" / version / library) == "legacy cache");
+    for (const fs::path &directory : {sibling_cache, data / "cache/plugins", data / "cache/vendor"})
+        CHECK(read_text_file(directory / ".layout_version") == "untouched");
+}
+
 TEST_CASE("Repository package cache purges an obsolete layout once",
           "[plugins][repository][cache-layout]")
 {
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
                                          boost::filesystem::unique_path("slic3r-package-purge-%%%%-%%%%");
     const boost::filesystem::path data_directory = root / "data";
-    const boost::filesystem::path old_file = data_directory / "cache" / "plugins" / "old-package";
+    const boost::filesystem::path old_file = Slic3r::plugin_cache_root(data_directory) / "old-package";
     boost::filesystem::create_directories(old_file.parent_path());
     {
         boost::nowide::ofstream stream(old_file.string());
@@ -2386,7 +2477,7 @@ TEST_CASE("Plugin cache purge restores desired live packages and preserves lost 
 
     SECTION("a requested live package is recached") {
         const std::string package_name = "live.plugin";
-        const boost::filesystem::path live_package = data_directory / "plugins" / package_name;
+        const boost::filesystem::path live_package = Slic3r::live_plugin_root(data_directory) / package_name;
         boost::filesystem::create_directories(live_package);
         {
             boost::nowide::ofstream library((live_package / plugin_library_filename()).string(), std::ios::binary);
@@ -2416,7 +2507,7 @@ TEST_CASE("Plugin cache purge restores desired live packages and preserves lost 
             config << "[installed]\n" << package_name << " = 1.0.0.0\n"
                    << package_name << ".slicer_version = 2.7.0.0\n\n[activated]\n";
         }
-        const boost::filesystem::path obsolete = data_directory / "cache" / "plugins" / "old-package";
+        const boost::filesystem::path obsolete = Slic3r::plugin_cache_root(data_directory) / "old-package";
         boost::filesystem::create_directories(obsolete);
 
         std::string error_message;
@@ -2476,6 +2567,16 @@ TEST_CASE("Plugin startup activation creates a missing user configuration from d
     const boost::filesystem::path data_directory = root / "data";
     const boost::filesystem::path default_config = resources_directory / "plugins" / "default_activated.ini";
     const boost::filesystem::path user_config = Slic3r::plugin_activation_config_path(data_directory);
+    // A disabled entry in legacy plugins/activated.ini must not override shipped defaults
+    // when creating the target's activated.ini.
+    const boost::filesystem::path legacy = data_directory / "plugins/activated.ini";
+    boost::filesystem::create_directories(legacy.parent_path());
+    {
+        boost::nowide::ofstream stream(legacy.string());
+        stream << "[installed]\n\n[activated]\ndefault.plugin = 0\n";
+    }
+    const std::string original = read_text_file(legacy);
+    REQUIRE_FALSE(original.empty());
     boost::filesystem::create_directories(default_config.parent_path());
     {
         boost::nowide::ofstream stream(default_config.string());
@@ -2490,6 +2591,8 @@ TEST_CASE("Plugin startup activation creates a missing user configuration from d
         data_directory, config, source, error_message));
     CHECK(source == Slic3r::PluginActivationConfigSource::UserValid);
     CHECK(config.activated.count("default.plugin") == 1);
+    CHECK(config.activated.at("default.plugin"));
+    CHECK(read_text_file(legacy) == original);
     CHECK(boost::filesystem::is_regular_file(user_config));
     CHECK(read_text_file(user_config) == read_text_file(default_config));
     CHECK_FALSE(Slic3r::take_plugin_activation_startup_error().has_value());
@@ -2620,7 +2723,7 @@ TEST_CASE("Plugin startup activation preserves an invalid user configuration",
     const boost::filesystem::path data_directory = root / "data";
     const boost::filesystem::path default_config = resources_directory / "plugins" / "default_activated.ini";
     const boost::filesystem::path user_config = Slic3r::plugin_activation_config_path(data_directory);
-    const boost::filesystem::path live_marker = data_directory / "plugins" / "keep.package" / "marker.txt";
+    const boost::filesystem::path live_marker = user_config.parent_path() / "keep.package" / "marker.txt";
     const std::string invalid_contents = "[activated\nbroken.plugin = 1\n";
     boost::filesystem::create_directories(default_config.parent_path());
     {

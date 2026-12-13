@@ -43,8 +43,9 @@ Using the shared runtime
 ------------------------
 
 The native Python loader imports bundled scripts from its python/plugins
-directory and Python-only sibling packages installed in plugins/<package-id>. It
-builds the C ABI function table; Python code does not construct C callbacks.
+directory and Python-only sibling packages installed in plugins/<target>/<package-id>.
+The target names the operating system and CPU of the host executable.
+The loader builds the C ABI function table; Python code does not construct C callbacks.
 The loader adds the shared runtime directory and the current package root to
 sys.path before importing scripts. Import the common helpers from that runtime:
 

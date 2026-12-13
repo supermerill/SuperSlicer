@@ -270,8 +270,6 @@ void Snapshot::export_vendor_configs(AppConfig &config) const
 }
 
 static constexpr auto snapshot_ini_subdirs = { "print", "sla_print", "filament", "sla_material", "printer", "physical_printer" };
-static constexpr const char *snapshot_plugin_directory = "plugins";
-static constexpr const char *snapshot_plugin_activation_filename = "activated.ini";
 
 // Perform a deep compare of the active print / sla_print / filament / sla_material / printer / physical_printer / vendor directories.
 // Return true if the content of the current print / sla_print / filament / sla_material / printer / physical_printer / vendor directories
@@ -310,11 +308,10 @@ bool Snapshot::equal_to_active(const AppConfig &app_config) const
     if (!directories_equal_recursively(data_dir / "vendor", snapshot_dir / "vendor"))
         return false;
 
-    // Plugin binaries stay outside snapshots. Only the activation file affects
-    // equality, including the distinction between a missing and an empty file.
-    return optional_files_equal(
-        plugin_activation_config_path(data_dir),
-        snapshot_dir / snapshot_plugin_directory / snapshot_plugin_activation_filename);
+    // Skip activation comparison when the snapshot has no directory for this target.
+    const boost::filesystem::path saved = plugin_activation_config_path(snapshot_dir);
+    return !boost::filesystem::is_directory(saved.parent_path()) ||
+           optional_files_equal(plugin_activation_config_path(data_dir), saved);
 }
 
 size_t SnapshotDB::load_db()
@@ -601,9 +598,10 @@ Snapshot SnapshotDB::materialize_snapshot(Snapshot snapshot) const
             copy_config_dir_single_level(
                 data_directory / subdirectory, snapshot_directory / subdirectory);
         copy_directory_recursively(data_directory / "vendor", snapshot_directory / "vendor");
-        copy_file_if_exists(
-            plugin_activation_config_path(data_directory),
-            snapshot_directory / snapshot_plugin_directory / snapshot_plugin_activation_filename);
+        // In a new snapshot, an empty target directory records that activated.ini was absent.
+        const boost::filesystem::path saved = plugin_activation_config_path(snapshot_directory);
+        boost::filesystem::create_directories(saved.parent_path());
+        copy_file_if_exists(plugin_activation_config_path(data_directory), saved);
         snapshot.save_ini((snapshot_directory / "snapshot.ini").string());
     } catch (...) {
         try {
@@ -671,14 +669,15 @@ void SnapshotDB::restore_snapshot_files(const Snapshot &snapshot) const
     boost::filesystem::remove_all(vendor_dst);
     copy_directory_recursively(vendor_src, vendor_dst);
 
+    // A missing target directory leaves the current activation unchanged.
     // Restore only the activation manifest. Installed plugin directories stay
     // untouched because changing loaded binaries during a process is unsafe.
-    const boost::filesystem::path plugin_activation_src =
-        snapshot_dir / snapshot_plugin_directory / snapshot_plugin_activation_filename;
-    const boost::filesystem::path plugin_activation_dst =
-        plugin_activation_config_path(data_dir);
-    boost::filesystem::remove(plugin_activation_dst);
-    copy_file_if_exists(plugin_activation_src, plugin_activation_dst);
+    const boost::filesystem::path saved = plugin_activation_config_path(snapshot_dir);
+    if (boost::filesystem::is_directory(saved.parent_path())) {
+        const boost::filesystem::path current = plugin_activation_config_path(data_dir);
+        boost::filesystem::remove(current);
+        copy_file_if_exists(saved, current);
+    }
 }
 
 void SnapshotDB::apply_snapshot_configuration(const Snapshot &snapshot, AppConfig &app_config) const

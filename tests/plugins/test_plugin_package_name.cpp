@@ -7,18 +7,20 @@
 #include <TargetConditionals.h>
 #endif
 
+#include "libslic3r/Plugins/PluginLocalPaths.hpp"
 #include "libslic3r/Plugins/PluginPackageName.hpp"
 #include "libslic3r/Semver.hpp"
 
 // Verify plugin ZIP name formatting, parsing and selection without reading files.
 // The package and slicer versions must survive exactly, including build metadata
 // after '+' that does not affect version ordering.
-// Only the process check uses the compiled platform. All other targets are supplied
-// explicitly so the same examples run on each build.
+// The compiled platform determines the process target and activation path.
+// Explicit targets let every build check all six directory names and ZIP suffixes.
 //
 //   Process check -> process_target: match the compiled target against compiler macros.
-//   Target round trips -> parse_archive_name, archive_name, select_archive: check all
-//     targets, universal and Semver comparison of four-part versions.
+//   Target round trips -> target_directory, live_plugin_root, plugin_cache_root,
+//     plugin_activation_config_path, parse_archive_name, archive_name, select_archive:
+//     check target paths, all targets, universal, and four-part Semver comparison.
 //   Invalid inputs -> parse_archive_name, archive_name: reject malformed names and
 //     invalid fields.
 //   Selection matrix -> select_archive: check Missing, Unique and Ambiguous with
@@ -58,6 +60,11 @@ TEST_CASE("Plugin ZIP names keep the id and exact version text", "[plugins][plug
         {Target::MacosX64, "macos_x86_64"},     {Target::MacosArm64, "macos_arm64"},
     };
     for (const auto &[target, suffix] : targets) {
+        CHECK(target_directory(target) == suffix);
+        CHECK(live_plugin_root("data", target) == boost::filesystem::path("data/plugins") / suffix);
+        CHECK(plugin_cache_root("data", target) == boost::filesystem::path("data/cache/plugins") / suffix);
+        if (target == process_target())
+            CHECK(plugin_activation_config_path("data") == boost::filesystem::path("data/plugins") / suffix / "activated.ini");
         const std::string exact = prefix + suffix + ".zip";
         CAPTURE(exact);
         const std::optional<ArchiveName> decoded = parse_archive_name(exact);

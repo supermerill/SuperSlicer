@@ -10,7 +10,8 @@ Plugin repository and package transactions
 This file implements the durable on-disk protocol used to cache, validate,
 install, and remove plugin packages. A package is never copied directly into
 the live plugin directory from an unvalidated archive or cache entry.
-The live repository is `data_directory/plugins`; a live package is a
+The target names the operating system and CPU of the executable.
+The live repository is `data_directory/plugins/<target>`; a live package is a
 directory under it. PluginLoader.cpp loads native packages; PythonPluginLoader.cpp
 loads Python packages. Neither loads directories with names starting with `.`.
 A selected package is an entry in `config.installed`. Cache preparation uses

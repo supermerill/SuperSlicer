@@ -64,6 +64,9 @@ struct Selection {
 // Return the compiled target. Unsupported systems and CPUs fail at compile time.
 Target process_target();
 
+// Return the directory name for the target, or throw std::invalid_argument if unknown.
+std::string target_directory(Target target);
+
 // Build the ZIP filename, using universal when target is empty.
 // Return std::nullopt if the id, version or target is invalid.
 std::optional<std::string> archive_name(const ArchiveName &archive);

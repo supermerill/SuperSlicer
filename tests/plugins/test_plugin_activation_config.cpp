@@ -3,9 +3,10 @@
 ///|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 
-// These tests exercise plugins/activated.ini as an independent integrity
-// boundary. Package installation and loader startup remain integration tests
-// in test_plugin_repository.cpp and test_plugin_loader_diagnostics.cpp.
+// These tests exercise the activated.ini parser and writer in isolation, using files in a
+// test folder; the repair case uses plugins/<target>/activated.ini and keeps the package
+// marker intact. Package installation and loader startup remain integration tests in
+// test_plugin_repository.cpp and test_plugin_loader_diagnostics.cpp.
 
 #include <catch2/catch.hpp>
 
@@ -299,7 +300,7 @@ TEST_CASE("Plugin activation repair publishes the complete default configuration
     const boost::filesystem::path data_directory = root / "data";
     const boost::filesystem::path default_config = resources_directory / "plugins" / "default_activated.ini";
     const boost::filesystem::path user_config = Slic3r::plugin_activation_config_path(data_directory);
-    const boost::filesystem::path live_marker = data_directory / "plugins" / "keep.package" / "marker.txt";
+    const boost::filesystem::path live_marker = user_config.parent_path() / "keep.package" / "marker.txt";
     boost::filesystem::create_directories(default_config.parent_path());
     boost::filesystem::create_directories(user_config.parent_path());
     {

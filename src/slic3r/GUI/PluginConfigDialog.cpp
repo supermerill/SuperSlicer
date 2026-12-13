@@ -20,8 +20,10 @@ application's plugin manager, retains the group's complete description before
 this dialog opens. build_catalog() reads that description. A translation
 domain names its text catalogue; untranslated instead requires verbatim display.
 
-write_active_plugins() validates checked ids and writes plugins/activated.ini
-only when the user saves. save_and_restart() also requests application restart.
+The target names the operating system and CPU of the executable. On save,
+write_active_plugins() validates checked ids of loaded plugins, keeps activations for
+unavailable packaged plugins, and writes plugins/<target>/activated.ini.
+save_and_restart() requests an application restart only after a successful save.
 This changes future availability, not the current print's selector values,
 and does not install or remove package files.
 
