@@ -19,6 +19,7 @@
 //   archive_name: append the target or universal ending to the original text.
 //     valid_identity: validate id and versions with PluginActivationConfig helpers.
 //   native_variant: map a target directory name to its Target and library filename.
+//   library_name: look up the extracted filename by target in the same table.
 //   parse_archive_name: strip a known ending and split the two versions from the right.
 //     valid_identity: validate id and versions with PluginActivationConfig helpers.
 //   select_archive: build each expected name in priority order and count matches.
@@ -55,6 +56,14 @@ std::optional<NativeVariant> native_variant(std::string_view directory)
         if (variant.target && variant.ending.substr(1, variant.ending.size() - 5) == directory)
             return NativeVariant{*variant.target, variant.library};
     return std::nullopt;
+}
+
+std::string_view library_name(Target target)
+{
+    for (const auto &variant : variants)
+        if (variant.target == target)
+            return variant.library;
+    return {};
 }
 
 Target process_target()

@@ -6,6 +6,13 @@
 // The cache in RepositoryPackageCache.hpp imports vendor profiles and plugins for the updater.
 // It validates a staged copy before publication so a failed validation leaves published versions intact.
 //
+//   inspect_extracted_plugin(): independently check a platform ZIP after extraction.
+//     Compare both INI files with the archive name before checking one payload branch.
+//     read_python_plugin_version(): inspect only the script the loader would run.
+//     check_binary(): reject a native library with the wrong format or CPU for the target.
+//     read_native_plugin_version(): read available versions without loading the library.
+//       read_plugin_binary_version(): scan for portable fixed-size version records.
+//     Compare any embedded versions with version.ini and return the ABI result.
 //   cache_archive(): extract into a temporary directory and locate the package.
 //     cache_source(): inspect the package and check its identity and versions.
 //       publish(): stage and validate one version before publishing it.
@@ -38,6 +45,7 @@
 #include "libslic3r/Plugins/PluginBinaryMetadata.hpp"
 #include "libslic3r/Plugins/PluginApiCompatibility.hpp"
 #include "libslic3r/Plugins/PluginLocalPaths.hpp"
+#include "libslic3r/Plugins/PluginPackageBinary.hpp"
 #include "libslic3r/Plugins/PluginPackageEntry.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/libslic3r.h"
@@ -111,6 +119,8 @@ bool newer_version(const RepositoryPackageVersion &left, const RepositoryPackage
 bool plugin_has_supported_payload(const boost::filesystem::path &source,
                                   const std::string &id,
                                   std::string &error_message);
+// Read optional single-line assignments of string literals without executing Python.
+// Reject conflicting values and report failures to open the script or a bad stream after reading.
 bool read_python_plugin_version(const boost::filesystem::path &entry,
                                 RepositoryPackageVersion &version,
                                 std::string &error_message);
@@ -118,9 +128,14 @@ bool read_plugin_binary_version(const boost::filesystem::path &library,
                                 RepositoryPackageVersion &version,
                                 bool &found,
                                 std::string &error_message);
+// On Windows hosts, read VERSIONINFO when available. The library may also embed a
+// portable record defined in PluginBinaryMetadata.hpp. Scan for that record to fill
+// missing fields, or always when check_all_sources is true. Reject read errors and
+// conflicts between sources without loading the library.
 bool read_native_plugin_version(const boost::filesystem::path &library,
                                 RepositoryPackageVersion &version,
-                                std::string &error_message);
+                                std::string &error_message,
+                                bool check_all_sources = false);
 bool merge_plugin_version_source(RepositoryPackageVersion &version,
                                  const RepositoryPackageVersion &source,
                                  const std::string &source_name,
@@ -554,8 +569,6 @@ bool plugin_has_supported_payload(const boost::filesystem::path &source,
     return false;
 }
 
-// Python metadata is parsed as literal single-line assignments. The package is
-// never executed while being inspected, so importing a local archive is safe.
 bool read_python_plugin_version(const boost::filesystem::path &entry,
                                 RepositoryPackageVersion &version,
                                 std::string &error_message)
@@ -584,6 +597,10 @@ bool read_python_plugin_version(const boost::filesystem::path &entry,
             }
             version.slicer_version = match[2].str();
         }
+    }
+    if (stream.bad()) {
+        error_message = "Cannot finish reading Python plugin entry '" + entry.string() + "'.";
+        return false;
     }
     return true;
 }
@@ -654,12 +671,10 @@ bool read_plugin_binary_version(const boost::filesystem::path &library,
     return true;
 }
 
-// VERSIONINFO is the standard Windows source. The portable record is then
-// merged as a cross-platform fallback and as a consistency check when both are
-// present. Neither source requires loading or executing the plugin library.
 bool read_native_plugin_version(const boost::filesystem::path &library,
                                 RepositoryPackageVersion &version,
-                                std::string &error_message)
+                                std::string &error_message,
+                                bool check_all_sources)
 {
 #ifdef _WIN32
     DWORD ignored = 0;
@@ -693,7 +708,8 @@ bool read_native_plugin_version(const boost::filesystem::path &library,
     }
 #endif
 
-    if (version.package_version.empty() || version.slicer_version.empty()) {
+    // When check_all_sources is false, skip the scan if both version fields are already set.
+    if (check_all_sources || version.package_version.empty() || version.slicer_version.empty()) {
         RepositoryPackageVersion binary_version;
         bool binary_found = false;
         return read_plugin_binary_version(library, binary_version, binary_found, error_message) &&
@@ -981,6 +997,63 @@ bool PluginRepositoryPackageCacheAdapter::validate(
 }
 
 } // namespace
+
+std::optional<PluginApiCompatibility> inspect_extracted_plugin(
+    const boost::filesystem::path &root, const PluginPackage::ArchiveName &name,
+    PluginPackage::Target target, std::string &error_message)
+{
+    std::string contents;
+    RepositoryDescription description;
+    if (!read_file(root / DESCRIPTION_FILENAME, contents)) {
+        error_message = "Cannot read description.ini.";
+        return std::nullopt;
+    }
+    if (!parse_repository_description(contents, RepositoryPackageType::Plugin, description, error_message))
+        return std::nullopt;
+    if (description.id != name.id) {
+        error_message = "Plugin id in description.ini does not match the archive name.";
+        return std::nullopt;
+    }
+
+    // Both versions are mandatory in version.ini even if the script or library supplies them.
+    PluginPackageMetadata metadata;
+    if (!read_plugin_package_metadata((root / VERSION_FILENAME).string(), metadata, error_message))
+        return std::nullopt;
+    if (metadata.package_version != name.version.package_version) {
+        error_message = metadata.package_version.empty() ? "Missing package_version in version.ini." :
+            "The package_version in version.ini does not match the archive name.";
+        return std::nullopt;
+    }
+    if (metadata.slicer_version != name.version.slicer_version) {
+        error_message = metadata.slicer_version.empty() ? "Missing slicer_version in version.ini." :
+            "The slicer_version in version.ini does not match the archive name.";
+        return std::nullopt;
+    }
+
+    // Extraction reserves plugin.py for pure Python packages. Other scripts may accompany a library.
+    RepositoryPackageVersion embedded;
+    const bool python = boost::filesystem::is_regular_file(root / "plugin.py");
+    if (python) {
+        const boost::filesystem::path script = find_plugin_python_entry(root, name.id, true);
+        if (!read_python_plugin_version(script, embedded, error_message))
+            return std::nullopt;
+    } else {
+        const boost::filesystem::path library = root / std::string(PluginPackage::library_name(target));
+        const PluginPackage::BinaryStatus status = PluginPackage::check_binary(library, target);
+        if (status != PluginPackage::BinaryStatus::Compatible) {
+            error_message = status == PluginPackage::BinaryStatus::CpuIncompatible ?
+                "Plugin library has the wrong CPU for the target." :
+                "Cannot read the plugin library or its format does not match the target.";
+            return std::nullopt;
+        }
+        if (!read_native_plugin_version(library, embedded, error_message, /*check_all_sources=*/true))
+            return std::nullopt;
+    }
+    RepositoryPackageVersion expected{metadata.package_version, metadata.slicer_version};
+    if (!merge_plugin_version_source(expected, embedded, python ? "Python script" : "native library", error_message))
+        return std::nullopt;
+    return std::move(metadata.compatibility);
+}
 
 RepositoryPackageCache::RepositoryPackageCache(boost::filesystem::path data_directory,
                                                const RepositoryPackageCacheAdapter &adapter)

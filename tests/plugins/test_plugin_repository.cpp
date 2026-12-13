@@ -4,13 +4,17 @@
 ///|/
 
 // These tests exercise the package filesystem protocol and the Python package scan.
-// Filesystem lifecycle cases use stand-in files. Only Python scan and load cases use the test runtime.
+// Filesystem cases use stand-in files except for Windows version checks, which read a copy
+// of the test executable. Only Python scan and load cases use the test runtime.
 //
 //   Archive cases -> extract_repository_archive() or RepositoryPackageCache::cache_archive()
 //     Check rejection before writing. Inspect the vendor's default full_name and the versions in the cached INI files.
 //   Platform cases -> extract_plugin_archive()
 //     Compare complete local trees. Check that invalid layouts leave the test's
 //     temporary destination empty.
+//   Inspection cases -> inspect_extracted_plugin()
+//     Check identity, CPU and embedded versions in extracted or prepared directories,
+//       and report ABI compatibility separately from read errors and mismatches.
 //   Reconciliation cases -> reconcile_installed_plugin_packages()
 //     Validate each selected cache entry, stage copies and publish the accepted set.
 //   Python scan cases -> ensure_plugin_test_runtime_initialized()
@@ -20,6 +24,7 @@
 #include <catch2/catch.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -55,6 +60,15 @@
 #endif
 
 namespace {
+
+#ifdef _WIN32
+// Switch process-wide Boost path conversion to UTF-8 until destroyed, then restore it.
+struct ScopedPathLocale {
+    std::locale previous = boost::filesystem::path::imbue(std::locale(std::locale(), new boost::nowide::utf8_codecvt<wchar_t>()));
+    // Restore the previous conversion even if REQUIRE ends the test early.
+    ~ScopedPathLocale() { boost::filesystem::path::imbue(previous); }
+};
+#endif
 
 struct ZipEntry {
     std::string name;
@@ -393,6 +407,7 @@ TEST_CASE("Plugin ZIPs unpack only common files and the requested platform", "[p
             {Target::MacosArm64, "macos_arm64", "plugin.dylib"}
         };
         for (const Platform &selected : platforms) {
+            CHECK(Slic3r::PluginPackage::library_name(selected.target) == selected.library);
             for (bool universal : {false, true}) {
                 CAPTURE(selected.folder, universal);
                 entries = common;
@@ -531,16 +546,151 @@ TEST_CASE("Plugin ZIPs unpack only common files and the requested platform", "[p
     }
 }
 
+// Check the selected entry in a Unicode directory, including packages with several scripts.
+TEST_CASE("Extracted plugin identity must agree with the archive and selected entry", "[plugins][plugin-layout]")
+{
+    namespace fs = boost::filesystem;
+    using Slic3r::PluginPackage::Target;
+#ifdef _WIN32
+    ScopedPathLocale locale;
+#endif
+    const fs::path root = fs::unique_path("p%%%%%%");
+    const fs::path destination = root / std::filesystem::u8path(u8"café雪").native();
+    REQUIRE(fs::create_directories(destination));
+    Slic3r::ScopeGuard cleanup([&root]() {
+        boost::system::error_code ec;
+        fs::remove_all(root, ec);
+    });
+    Target target = Target::LinuxArm64;
+    Slic3r::PluginPackage::ArchiveName name{"demo", {"1.2.3+one", "2.7.64+one"}, std::nullopt};
+    const std::string script = "__version__ = '1.2.3+one'\n__slicer_version__ = '2.7.64+one'\n";
+    const std::string other = "__version__ = '1.2.3+two'\n";
+    std::vector<ZipEntry> entries{{"description.ini", description_contents("demo")},
+                                  {"version.ini", version_contents("1.2.3+one", "2.7.64+one")},
+                                  {"plugin.py", script}};
+    std::string failure;
+    Slic3r::PluginApiCompatibilityStatus abi = Slic3r::PluginApiCompatibilityStatus::Compatible;
+
+    SECTION("Matching script") {}
+    SECTION("Missing id") { entries[0].contents = "[plugin]\nname=demo\n"; failure = "id"; }
+    SECTION("Other id") { entries[0].contents = description_contents("other"); failure = "description.ini"; }
+    SECTION("Missing package version") {
+        entries[1].contents = "[plugin]\nslicer_version=2.7.64+one\n";
+        failure = "Missing package_version in version.ini";
+    }
+    SECTION("Missing slicer version") {
+        entries[1].contents = "[plugin]\npackage_version=1.2.3+one\n";
+        failure = "Missing slicer_version in version.ini";
+    }
+    SECTION("Other package build") {
+        name.version.package_version = "1.2.3+two";
+        failure = "package_version in version.ini does not match";
+    }
+    SECTION("Other slicer build") {
+        name.version.slicer_version = "2.7.64+two";
+        failure = "slicer_version in version.ini does not match";
+    }
+    SECTION("Incompatible ABI remains inspectable") {
+        entries[1].contents = "[plugin]\npackage_version=1.2.3+one\nslicer_version=2.7.64+one\n"
+                              "[abi]\nslic3r_plugin_types.h=99.0\n";
+        abi = Slic3r::PluginApiCompatibilityStatus::Incompatible;
+    }
+    SECTION("Named script takes priority") { entries.push_back({"demo.py", other}); failure = "Python"; }
+    SECTION("Unselected scripts do not contribute versions") {
+        entries[2].contents = other;
+        entries.insert(entries.end(), {{"demo.py", script}, {"helper.py", other}});
+    }
+    SECTION("Other script slicer build") {
+        entries[2].contents = "__slicer_version__ = '2.7.64+two'\n";
+        failure = "slicer version";
+    }
+    SECTION("Only the selected native library supplies versions") {
+        std::string elf("\x7f" "ELF\x02\x01", 6);
+        elf.resize(64);
+        elf[18] = static_cast<char>(183);
+        entries.push_back({"demo.py", other});
+        Slic3r::PluginBinaryMetadata record{Slic3r::PLUGIN_BINARY_METADATA_MAGIC,
+            Slic3r::PLUGIN_BINARY_METADATA_FORMAT_VERSION, "1.2.3+one", "2.7.64+one"};
+        SECTION("Universal with matching portable versions") {}
+        SECTION("Specific without embedded versions") { name.target = target; }
+        SECTION("Wrong CPU") { elf[18] = 62; failure = "CPU"; }
+        SECTION("Wrong format") { elf[1] = 'X'; failure = "format"; }
+        SECTION("Other portable package build") { record.package_version[6] = 'x'; failure = "package version"; }
+        SECTION("Other portable slicer build") { record.slicer_version[7] = 'x'; failure = "slicer version"; }
+        if (!name.target)
+            elf.append(reinterpret_cast<const char *>(&record), sizeof(record));
+        entries[2] = {"bin/linux_arm64/plugin.so", elf};
+    }
+#ifdef _WIN32
+    SECTION("Complete Windows versions must agree with portable metadata") {
+        // Copy the executable directly to read both Windows versions without compressing it.
+        target = Slic3r::PluginPackage::process_target();
+        REQUIRE(Slic3r::PluginPackage::library_name(target) == "plugin.dll");
+        name.version = {"9.8.7.6", "2.7.63.0"};
+        write_description(destination, name.id, name.version.package_version, name.version.slicer_version);
+        const fs::path library = destination / "plugin.dll";
+        fs::copy_file(current_test_executable(), library);
+        std::string error;
+        const std::optional<Slic3r::PluginApiCompatibility> windows =
+            Slic3r::inspect_extracted_plugin(destination, name, target, error);
+        INFO(error);
+        REQUIRE(windows);
+        CHECK(windows->status == abi);
+
+        // Remove the previous record before changing only the package version so the
+        // conflict is with VERSIONINFO, not with another portable record.
+        const std::uintmax_t size = fs::file_size(library);
+        for (bool matching : {true, false}) {
+            CAPTURE(matching);
+            Slic3r::PluginBinaryMetadata record{Slic3r::PLUGIN_BINARY_METADATA_MAGIC,
+                Slic3r::PLUGIN_BINARY_METADATA_FORMAT_VERSION, "9.8.7.6", "2.7.63.0"};
+            if (!matching)
+                record.package_version[6] = '5';
+            fs::resize_file(library, size);
+            std::ofstream out(std::filesystem::path(library.native()), std::ios::binary | std::ios::app);
+            out.write(reinterpret_cast<const char *>(&record), sizeof(record));
+            out.close();
+            REQUIRE(out.good());
+            const std::optional<Slic3r::PluginApiCompatibility> result =
+                Slic3r::inspect_extracted_plugin(destination, name, target, error);
+            INFO(error);
+            if (matching) {
+                REQUIRE(result);
+                CHECK(result->status == abi);
+            } else {
+                CHECK_FALSE(result);
+                CHECK(error.find("embedded binary metadata") != std::string::npos);
+            }
+            CHECK_FALSE(fs::is_empty(destination));
+        }
+        return;
+    }
+#endif
+
+    const std::optional<std::string> filename = Slic3r::PluginPackage::archive_name(name);
+    REQUIRE(filename);
+    const fs::path archive = root / *filename;
+    REQUIRE(write_zip(archive, entries));
+    std::string error;
+    REQUIRE(Slic3r::extract_plugin_archive(archive, destination, name, target, error) == Slic3r::PluginExtraction::Extracted);
+    const std::optional<Slic3r::PluginApiCompatibility> result =
+        Slic3r::inspect_extracted_plugin(destination, name, target, error);
+    INFO(error);
+    if (failure.empty()) {
+        REQUIRE(result);
+        CHECK(result->status == abi);
+    } else {
+        CHECK_FALSE(result);
+        CHECK(error.find(failure) != std::string::npos);
+    }
+    CHECK_FALSE(fs::is_empty(destination));
+}
+
 TEST_CASE("Archive imports normalize INI files below Unicode directories", "[plugins][repository][repository-archive]")
 {
     namespace fs = boost::filesystem;
 #ifdef _WIN32
-    // Use the same UTF-8 conversion for Boost paths as the application when testing the cache.
-    struct ScopedPathLocale {
-        std::locale previous = fs::path::imbue(std::locale(std::locale(), new boost::nowide::utf8_codecvt<wchar_t>()));
-        // Restore the previous conversion even if REQUIRE ends the test early.
-        ~ScopedPathLocale() { fs::path::imbue(previous); }
-    } locale;
+    ScopedPathLocale locale;
 #endif
     const fs::path parent = fs::temp_directory_path() / fs::unique_path("z%%%%%%");
     REQUIRE(fs::create_directory(parent));

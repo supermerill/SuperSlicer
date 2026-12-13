@@ -13,6 +13,8 @@
 // local input or cache_archive() for a complete package. scan() returns only
 // validated versions, so updater models never need to inspect directories or
 // parse package manifests themselves.
+// For a plugin ZIP, inspect_extracted_plugin() checks the caller's temporary
+// directory after extract_plugin_archive() without publishing the package.
 
 #ifndef slic3r_Updater_RepositoryPackageCache_hpp_
 #define slic3r_Updater_RepositoryPackageCache_hpp_
@@ -26,6 +28,20 @@
 #include "libslic3r/Plugins/PluginRepository.hpp"
 
 namespace Slic3r {
+
+// Pass a directory from a successful extract_plugin_archive() with the same
+// parsed archive name and target. The id in description.ini and both versions
+// in version.ini must match the name exactly. Embedded versions are optional
+// but must match version.ini. Inspect only the script chosen by the Python
+// loader or the target library, ignoring scripts shipped with a native library.
+// On failure, including a wrong CPU or format, return no value and set
+// error_message. Otherwise return the binary interface (ABI) status declared in
+// version.ini without clearing error_message.
+// Exceptions propagate. The caller must clean up the temporary directory even
+// if inspection throws.
+std::optional<PluginApiCompatibility> inspect_extracted_plugin(
+    const boost::filesystem::path &root, const PluginPackage::ArchiveName &name,
+    PluginPackage::Target target, std::string &error_message);
 
 enum class RepositoryPackageSource {
     Simple,
