@@ -8,6 +8,9 @@
 //
 //   Archive cases -> extract_repository_archive() or RepositoryPackageCache::cache_archive()
 //     Check rejection before writing. Inspect the vendor's default full_name and the versions in the cached INI files.
+//   Platform cases -> extract_plugin_archive()
+//     Compare complete local trees. Check that invalid layouts leave the test's
+//     temporary destination empty.
 //   Reconciliation cases -> reconcile_installed_plugin_packages()
 //     Validate each selected cache entry, stage copies and publish the accepted set.
 //   Python scan cases -> ensure_plugin_test_runtime_initialized()
@@ -16,8 +19,10 @@
 
 #include <catch2/catch.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -350,6 +355,180 @@ TEST_CASE("Archive extraction checks complete names before writing", "[plugins][
     }
     fs::remove_all(root);
     cleanup.reset();
+}
+
+// Construct ArchiveName directly and use literal filenames and payloads to test extraction independently of parse_archive_name().
+TEST_CASE("Plugin ZIPs unpack only common files and the requested platform", "[plugins][plugin-layout]")
+{
+    namespace fs = boost::filesystem;
+    using Slic3r::PluginExtraction;
+    using Slic3r::PluginPackage::Target;
+    const fs::path root = fs::unique_path("p%%%%%%");
+    REQUIRE(fs::create_directory(root));
+    Slic3r::ScopeGuard cleanup([&root]() {
+        boost::system::error_code ec;
+        fs::remove_all(root, ec);
+    });
+    const fs::path archive = root / std::filesystem::u8path(u8"été雪.zip").native();
+    const fs::path destination = root / std::filesystem::u8path(u8"café雪").native();
+    REQUIRE(fs::create_directory(destination));
+    Slic3r::PluginPackage::ArchiveName name{"demo", {"1.2.3", "2.7.64"}, std::nullopt};
+    std::string error;
+    const std::vector<ZipEntry> common{{"description.ini", "D"}, {"version.ini", "V"}};
+    std::vector<ZipEntry> entries = common;
+    const std::string linux_dir = "bin/linux_arm64/";
+    const ZipEntry native{linux_dir + "plugin.so", "library"};
+
+    SECTION("All six targets get the same tree from either kind of native package") {
+        const struct Platform {
+            Target target;
+            std::string folder;
+            std::string library;
+        } platforms[] = {
+            {Target::WindowsX64, "windows_x86_64", "plugin.dll"},
+            {Target::WindowsArm64, "windows_arm64", "plugin.dll"},
+            {Target::LinuxX64, "linux_x86_64", "plugin.so"},
+            {Target::LinuxArm64, "linux_arm64", "plugin.so"},
+            {Target::MacosX64, "macos_x86_64", "plugin.dylib"},
+            {Target::MacosArm64, "macos_arm64", "plugin.dylib"}
+        };
+        for (const Platform &selected : platforms) {
+            for (bool universal : {false, true}) {
+                CAPTURE(selected.folder, universal);
+                entries = common;
+                entries.insert(entries.end(), {{"changelog.json", "notes"}, {"python/plugin.py", "bridge"},
+                    {"demo.py", "module"}, {"lib/", ""}, {"lib/", ""}, {u8"lib/雪", "common"}, {"bin/", ""}});
+                name.target = universal ? std::optional<Target>() : selected.target;
+                if (universal)
+                    entries.push_back({"bin/future_cpu/other", "ignored"});
+                for (const Platform &platform : platforms) {
+                    if (!universal && platform.target != selected.target)
+                        continue;
+                    const std::string prefix = "bin/" + platform.folder + "/";
+                    entries.insert(entries.end(), {{prefix, ""}, {prefix + platform.library, platform.folder},
+                        {prefix + "helper", platform.folder}, {prefix + "lib/", ""}, {prefix + "lib/helper", platform.folder},
+                        {prefix + u8"lib/工具", platform.folder}, {prefix + "empty/", ""}});
+                }
+                REQUIRE(write_zip(archive, entries));
+                const PluginExtraction result = Slic3r::extract_plugin_archive(archive, destination, name, selected.target, error);
+                INFO(error);
+                REQUIRE(result == PluginExtraction::Extracted);
+                std::map<std::string, std::string> actual;
+                for (const std::filesystem::directory_entry &item :
+                     std::filesystem::recursive_directory_iterator(std::filesystem::path(destination.native()))) {
+                    const std::string path = item.path().lexically_relative(std::filesystem::path(destination.native())).generic_u8string();
+                    actual[path] = item.is_directory() ? "/" : read_text_file(item.path().native());
+                }
+                const std::map<std::string, std::string> expected{
+                    {"description.ini", "D"}, {"version.ini", "V"}, {"changelog.json", "notes"},
+                    {"python", "/"}, {"python/plugin.py", "bridge"}, {"demo.py", "module"}, {"lib", "/"},
+                    {u8"lib/雪", "common"}, {selected.library, selected.folder}, {"helper", selected.folder},
+                    {"lib/helper", selected.folder}, {u8"lib/工具", selected.folder}, {"empty", "/"}};
+                CHECK(actual == expected);
+                fs::remove_all(destination);
+                REQUIRE(fs::create_directory(destination));
+            }
+            REQUIRE(write_zip(archive, {{"description.ini", "D"}, {"version.ini", "V"}, {"plugin.py", "script"}}));
+            name.target.reset();
+            REQUIRE(Slic3r::extract_plugin_archive(archive, destination, name, selected.target, error) == PluginExtraction::Extracted);
+            CHECK(read_text_file(destination / "plugin.py") == "script");
+            fs::remove_all(destination);
+            REQUIRE(fs::create_directory(destination));
+        }
+    }
+
+    SECTION("A collision with common files in an unselected variant does not affect extraction") {
+        REQUIRE(write_zip(archive, {common[0], common[1], native, {"lib/a", "common"},
+                                    {"bin/windows_x86_64/plugin.dll", "windows"}, {"bin/windows_x86_64/Lib/b", "other"}}));
+        REQUIRE(Slic3r::extract_plugin_archive(archive, destination, name, Target::LinuxArm64, error) == PluginExtraction::Extracted);
+        CHECK(read_text_file(destination / "lib/a") == "common");
+        CHECK_FALSE(fs::exists(destination / "Lib/b"));
+    }
+    SECTION("Only valid packages can report an absent target") {
+        entries.push_back(native);
+        SECTION("Universal") {}
+        SECTION("Specific") { name.target = Target::LinuxArm64; }
+        REQUIRE(write_zip(archive, entries));
+        CHECK(Slic3r::extract_plugin_archive(archive, destination, name, Target::LinuxX64, error) == PluginExtraction::MissingTarget);
+        CHECK_FALSE(error.empty());
+        CHECK(fs::is_empty(destination));
+    }
+    SECTION("A late write failure does not replace an existing file") {
+        entries.push_back(native);
+        REQUIRE(write_zip(archive, entries));
+        std::ofstream(std::filesystem::path((destination / "plugin.so").native())) << "original";
+        CHECK(Slic3r::extract_plugin_archive(archive, destination, name, Target::LinuxArm64, error) == PluginExtraction::Failed);
+        CHECK(read_text_file(destination / "plugin.so") == "original");
+        CHECK(read_text_file(destination / "description.ini") == "D");
+    }
+    SECTION("Collisions are independent of ZIP order") {
+        for (const auto &[a, b] : std::vector<std::pair<std::string, std::string>>{
+                 {"a", "a"}, {"a", "A"}, {"a", "a/b"}, {"A/b", "a/c"}, {"a/", "a"},
+                 {"lib/a", linux_dir + "lib/a"}, {"lib", linux_dir + "lib/a"},
+                 {"lib/a", linux_dir + "lib"}, {"Lib/a", linux_dir + "lib/b"},
+                 {"lib/a", linux_dir + "lib/A"}, {"bin/future/a", "bin/future/A"}}) {
+            entries = {common[0], common[1], native, {a, ""}, {b, ""}};
+            for (bool reverse : {false, true}) {
+                CAPTURE(a, b, reverse);
+                if (reverse)
+                    std::reverse(entries.begin(), entries.end());
+                REQUIRE(write_zip(archive, entries));
+                CHECK(Slic3r::extract_plugin_archive(archive, destination, name, Target::LinuxArm64, error) == PluginExtraction::Failed);
+                CHECK(fs::is_empty(destination));
+            }
+        }
+    }
+    SECTION("Unsafe, conflicting and incomplete entries fail before extraction") {
+        for (const std::string &bad : std::vector<std::string>{
+                 "plugin.dll", "plugin.so", "plugin.dylib", "plugin.py", "bin/direct", "bin/universal/",
+                 "bin/windows_arm64/helper", "bin/macos_arm64/plugin.so", "bin/linux_arm64/plugin.dll",
+                 "bin/windows_arm64/plugin.dll/", "bin/future/../escape", "bin/future/NUL.txt",
+                 "bin/future/" + std::string(512, 'a') + "/../escape", "a\\b", "a./b", "a /b", "a.", "a ",
+                 "a//", "changelog.json/", "CHANGELOG.JSON", "changelog.json/x",
+                 linux_dir + "description.ini", linux_dir + "version.ini", linux_dir + "changelog.json",
+                 linux_dir + "plugin.py", linux_dir + "PLUGIN.PY"}) {
+            CAPTURE(bad);
+            REQUIRE(write_zip(archive, {common[0], common[1], native, {bad, ""}}));
+            CHECK(Slic3r::extract_plugin_archive(archive, destination, name, Target::LinuxArm64, error) == PluginExtraction::Failed);
+            CHECK_FALSE(error.empty());
+            CHECK(fs::is_empty(destination));
+        }
+    }
+    SECTION("A foreign link or special file invalidates even a package missing the requested target") {
+        for (unsigned mode : {0120000u, 0010000u, 0020000u, 0060000u, 0140000u}) {
+            CAPTURE(mode);
+            REQUIRE(write_zip(archive, {common[0], common[1], native, {"bin/future/file", "link"}}));
+            const size_t header = read_text_file(archive).rfind("PK\x01\x02");
+            REQUIRE(header != std::string::npos);
+            std::fstream zip(std::filesystem::path(archive.native()), std::ios::binary | std::ios::in | std::ios::out);
+            // Unix mode occupies the high two bytes of the external attributes
+            // field at offset 38 of the ZIP central directory header.
+            zip.seekp(header + 40).put(char(mode & 255)).put(char(mode >> 8));
+            zip.close();
+            REQUIRE(zip.good());
+            CHECK(Slic3r::extract_plugin_archive(archive, destination, name, Target::WindowsX64, error) == PluginExtraction::Failed);
+            CHECK(fs::is_empty(destination));
+        }
+    }
+    SECTION("The root and the archive suffix must agree with the files") {
+        SECTION("Missing description") { entries = {common[1], native}; }
+        SECTION("Missing version") { entries = {common[0], native}; }
+        SECTION("A directory is not an INI") { entries = {common[0], {"version.ini/", ""}, native}; }
+        SECTION("Wrapped script") { entries = {{"x/description.ini", ""}, {"x/version.ini", ""}, {"x/plugin.py", ""}}; }
+        SECTION("No entry point") { entries.push_back({"demo.py", ""}); }
+        SECTION("Only unknown targets") { entries.push_back({"bin/future/plugin.so", ""}); }
+        SECTION("Script with empty bin") { entries.insert(entries.end(), {{"plugin.py", ""}, {"bin/", ""}}); }
+        SECTION("Specific script") { name.target = Target::LinuxArm64; entries.push_back({"plugin.py", ""}); }
+        SECTION("Wrong suffix") { name.target = Target::LinuxX64; entries.push_back(native); }
+        SECTION("Extra variant") {
+            name.target = Target::LinuxArm64;
+            entries.insert(entries.end(), {native, {"bin/windows_x86_64/plugin.dll", ""}});
+        }
+        REQUIRE(write_zip(archive, entries));
+        CHECK(Slic3r::extract_plugin_archive(archive, destination, name, Target::LinuxArm64, error) == PluginExtraction::Failed);
+        CHECK_FALSE(error.empty());
+        CHECK(fs::is_empty(destination));
+    }
 }
 
 TEST_CASE("Archive imports normalize INI files below Unicode directories", "[plugins][repository][repository-archive]")

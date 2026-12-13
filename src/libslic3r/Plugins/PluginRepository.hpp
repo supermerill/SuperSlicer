@@ -10,6 +10,10 @@
 // At startup, call the prepare_plugin_bundle_cache overload that takes PluginActivationConfig.
 // Reconcile exact system packages separately, then pass the merged selections
 // to reconcile_installed_plugin_packages before scanning for plugins.
+// To unpack a platform-specific or universal ZIP separately, parse the ZIP
+// filename with PluginPackage::parse_archive_name() and check that parsing
+// succeeded. Then pass the archive path, the parsed ArchiveName and the
+// requested Target to extract_plugin_archive().
 
 #ifndef plugins_pluginrepository_hpp_
 #define plugins_pluginrepository_hpp_
@@ -26,6 +30,7 @@
 
 #include "PluginActivationConfig.hpp"
 #include "PluginApiCompatibility.hpp"
+#include "PluginPackageName.hpp"
 
 namespace Slic3r {
 
@@ -102,6 +107,33 @@ boost::filesystem::path repository_package_cache_path(const boost::filesystem::p
 bool extract_repository_archive(const boost::filesystem::path &archive_path,
                                 const boost::filesystem::path &destination,
                                 std::string &error_message);
+
+// Extracted means the ZIP layout is valid and the selected files were written.
+// MissingTarget means the ZIP layout is valid (without inspecting library
+// contents) but lacks the requested target. Failed covers any other error.
+enum class PluginExtraction { Extracted, MissingTarget, Failed };
+
+// Validate the archive layout against name.target and extract the variant
+// selected by target into the caller's existing empty temporary directory,
+// without publishing. A target-specific ZIP may contain only its own variant.
+// A universal ZIP may contain several recognized variants and unknown
+// bin/<dir>/ folders, which are ignored. A pure-Python package requires a
+// universal ZIP with plugin.py at the root and no bin/ directory.
+// Before writing, every original ZIP name is checked, including ignored
+// variants. Kept output paths (common files and the selected variant with
+// bin/<target>/ removed, including directories) are then checked for
+// collisions with lexical ASCII case folding. Files are created exclusively,
+// so filesystem-only equivalences fail during writing without replacing any
+// existing file.
+// Extracted leaves error_message unchanged. MissingTarget and Failed set
+// error_message. MissingTarget returns before writing and leaves the
+// destination untouched. On Failed, the caller must discard any partial
+// output. Exceptions are not converted to results.
+// Success does not establish the identity, ABI or CPU of the extracted contents.
+PluginExtraction extract_plugin_archive(const boost::filesystem::path &archive_path,
+                                        const boost::filesystem::path &destination,
+                                        const PluginPackage::ArchiveName &name,
+                                        PluginPackage::Target target, std::string &error_message);
 
 // Prepare the current cache layout without importing shipped bundles. Runtime
 // repository operations use this entry point so clearing a bundled plugin

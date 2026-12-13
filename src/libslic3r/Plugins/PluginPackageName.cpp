@@ -18,6 +18,7 @@
 //   process_target: read the compiler's operating system and CPU macros.
 //   archive_name: append the target or universal ending to the original text.
 //     valid_identity: validate id and versions with PluginActivationConfig helpers.
+//   native_variant: map a target directory name to its Target and library filename.
 //   parse_archive_name: strip a known ending and split the two versions from the right.
 //     valid_identity: validate id and versions with PluginActivationConfig helpers.
 //   select_archive: build each expected name in priority order and count matches.
@@ -31,20 +32,30 @@ namespace {
 constexpr struct {
     std::optional<Target> target;
     std::string_view ending;
+    std::string_view library;
 } variants[] = {
-    {Target::WindowsX64,   "_windows_x86_64.zip"},
-    {Target::WindowsArm64, "_windows_arm64.zip"},
-    {Target::LinuxX64,     "_linux_x86_64.zip"},
-    {Target::LinuxArm64,   "_linux_arm64.zip"},
-    {Target::MacosX64,     "_macos_x86_64.zip"},
-    {Target::MacosArm64,   "_macos_arm64.zip"},
-    {std::nullopt,         "_universal.zip"},
+    {Target::WindowsX64,   "_windows_x86_64.zip", "plugin.dll"},
+    {Target::WindowsArm64, "_windows_arm64.zip", "plugin.dll"},
+    {Target::LinuxX64,     "_linux_x86_64.zip",   "plugin.so"},
+    {Target::LinuxArm64,   "_linux_arm64.zip",    "plugin.so"},
+    {Target::MacosX64,     "_macos_x86_64.zip",   "plugin.dylib"},
+    {Target::MacosArm64,   "_macos_arm64.zip",    "plugin.dylib"},
+    {std::nullopt,         "_universal.zip",      {}},
 };
 
 // Check the id and both version strings without normalizing their spelling.
 bool valid_identity(const ArchiveName &archive);
 
 } // namespace
+
+std::optional<NativeVariant> native_variant(std::string_view directory)
+{
+    // Remove the leading '_' and trailing '.zip' to compare just the directory name.
+    for (const auto &variant : variants)
+        if (variant.target && variant.ending.substr(1, variant.ending.size() - 5) == directory)
+            return NativeVariant{*variant.target, variant.library};
+    return std::nullopt;
+}
 
 Target process_target()
 {

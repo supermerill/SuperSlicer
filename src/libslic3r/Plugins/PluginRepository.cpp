@@ -22,10 +22,15 @@ can publish it in one operation.
 The normal execution flows are:
 
     cache_plugin_package_archive()
-    |-- prepare the cache layout
-    |-- extract_repository_archive(): check all names and formats before creating any directory or file
-    |   `-- is_safe_archive_entry(): reject traversal and Windows device names on every platform
-    `-- validate its description, versions and entry point
+    |-- prepare_layout(): prepare the cache layout
+    `-- RepositoryPackageCache::cache_archive()
+        |-- extract_repository_archive(): check names and entry metadata before writing
+        |   |-- read_archive(): reject unsafe paths, encryption and unsupported compression
+        |   |   `-- is_safe_archive_entry(): validate each entry path
+        |   `-- write_archive(): unpack the checked paths in ZIP order
+        |-- locate the extracted package root
+        |-- cache_source(): validate description, versions and entry point, then publish
+        `-- clean up the temporary extraction
 
     prepare_plugin_bundle_cache()
     |-- prepare the cache layout and publish embedded archives by package and version
@@ -66,6 +71,16 @@ name, so its contents are restored but its directory casing may differ.
 The package name in the restored manifest may retain its previous casing, so
 the loader can reject the package until a later reconciliation replaces it.
 Cleanup failures are logged separately from publication failures.
+
+The separate extract_plugin_archive() operation prepares one platform without
+publishing the package. The caller supplies and cleans up the temporary
+directory.
+
+    extract_plugin_archive()
+    |-- read_archive(): retain complete names, including those of other platforms
+    |-- select_plugin_files(): index ZIP names, check recognized variants, then index kept outputs
+    |   `-- add_path(): check original ZIP names and stripped output paths in separate indexes
+    `-- write_archive(): create kept common and selected files and directories without replacing
 
 The cache separates downloaded content from executable content. Only startup
 republishes embedded bundles into it. Startup merges valid exact system
@@ -150,6 +165,65 @@ bool parse_bundle_filename(const boost::filesystem::path &archive_path,
 // "." or ".." components, or Windows device names. Treat both slash types as separators.
 // For device names, Windows ignores extensions and trailing spaces before the first dot.
 bool is_safe_archive_entry(const std::string &entry_name);
+
+// Position in the vector is the miniz index. name holds the original ZIP name,
+// output holds the relative destination path (empty skips the entry), and
+// directory and attributes come from miniz (ZIP external attributes).
+struct ArchiveEntry {
+    std::string name;
+    boost::filesystem::path output;
+    bool directory;
+    mz_uint32 attributes;
+};
+
+// Read every supported entry and decode its relative path before any writes.
+// entries must be empty on entry; one element is appended per entry in
+// central-directory order. Return true on success. On an unreadable ZIP,
+// unsupported entry or unsafe name, set error_message and return false;
+// entries may retain elements appended before the failure.
+bool read_archive(ZipReader &archive, const std::string &archive_name,
+                  std::vector<ArchiveEntry> &entries, std::string &error_message);
+
+// Unpack checked relative paths under destination, skipping empty outputs.
+// entries must come from read_archive() on the same ZipReader in the same
+// order. When exclusive is true (used only by extract_plugin_archive()), refuse
+// to create a file that already exists at the resolved path, which also catches
+// filesystem-equivalent names; when false, overwrite existing files. Return
+// false and set error_message on the first error; cleanup is up to the caller.
+bool write_archive(ZipReader &archive, const std::string &archive_name,
+                   const boost::filesystem::path &destination, const std::vector<ArchiveEntry> &entries,
+                   bool exclusive, std::string &error_message);
+
+// Validate entries from read_archive() and rewrite entries[i].output in place:
+// clear skipped entries and strip bin/<target>/ from kept native paths without
+// removing vector elements. Before returning MissingTarget, check all original
+// names and entry types, require description.ini and version.ini at the root,
+// and require at least one recognized variant with its expected library for
+// every recognized variant present. Return Extracted, MissingTarget or Failed;
+// on Failed, outputs may be partly modified.
+PluginExtraction select_plugin_files(std::vector<ArchiveEntry> &entries,
+                                     const PluginPackage::ArchiveName &name, PluginPackage::Target target);
+
+// Index each component by parent number (0 is the root) and ASCII lowercase
+// spelling. number identifies the node for its children, and spelling keeps
+// the original case. Storing components rather than full prefixes keeps space
+// linear in the stored components.
+struct PathNode {
+    size_t number;
+    std::string spelling;
+    bool directory;
+};
+using PathIndex = std::map<std::pair<size_t, std::string>, PathNode>;
+
+// Register a '/'-separated relative path (no trailing slash) and its implicit
+// parents. Return false for an empty component, a component ending with '.' or
+// ' ', or a conflict (repeated file, file/directory clash, or same directory
+// spelled differently); return true otherwise. Components added before a
+// failure remain in the index.
+bool add_path(PathIndex &paths, const std::string &path, bool directory);
+
+// Fold ASCII letters only so non-ASCII names retain their bytes on every host.
+std::string ascii_lower(std::string text);
 bool copy_directory_tree(const boost::filesystem::path &source,
                          const boost::filesystem::path &destination,
                          std::string &error_message);
@@ -791,14 +865,48 @@ bool extract_repository_archive(const boost::filesystem::path &archive_path,
     const std::string &archive_name = archive_path.native();
 #endif
     ZipReader archive(archive_name);
+    std::vector<ArchiveEntry> entries;
+    return read_archive(archive, archive_name, entries, error_message) &&
+           write_archive(archive, archive_name, destination, entries, false, error_message);
+}
+
+PluginExtraction extract_plugin_archive(const boost::filesystem::path &archive_path,
+                                        const boost::filesystem::path &destination,
+                                        const PluginPackage::ArchiveName &name,
+                                        PluginPackage::Target target, std::string &error_message)
+{
+#ifdef _WIN32
+    const std::string archive_name = boost::nowide::narrow(archive_path.native());
+#else
+    const std::string &archive_name = archive_path.native();
+#endif
+    ZipReader archive(archive_name);
+    std::vector<ArchiveEntry> entries;
+    if (!read_archive(archive, archive_name, entries, error_message))
+        return PluginExtraction::Failed;
+    const PluginExtraction result = select_plugin_files(entries, name, target);
+    if (result != PluginExtraction::Extracted) {
+        error_message = result == PluginExtraction::MissingTarget ?
+            "Plugin archive lacks the requested platform: " + archive_name :
+            "Invalid plugin archive layout: " + archive_name;
+        return result;
+    }
+    return write_archive(archive, archive_name, destination, entries, true, error_message) ?
+        PluginExtraction::Extracted : PluginExtraction::Failed;
+}
+
+namespace {
+
+bool read_archive(ZipReader &archive, const std::string &archive_name,
+                  std::vector<ArchiveEntry> &entries, std::string &error_message)
+{
     if (!archive.success()) {
         error_message = "Cannot open package archive '" + archive_name + "'.";
         return false;
     }
 
     const mz_uint entry_count = mz_zip_reader_get_num_files(&archive.archive);
-    std::vector<boost::filesystem::path> outputs;
-    outputs.reserve(entry_count);
+    entries.reserve(entry_count);
     for (mz_uint index = 0; index < entry_count; ++index) {
         // mz_zip_archive_file_stat::m_filename holds only 511 bytes of a name.
         // Query the full size, which includes one final NUL byte.
@@ -818,22 +926,150 @@ bool extract_repository_archive(const boost::filesystem::path &archive_path,
             error_message = "Package archive '" + archive_name + "' contains an unsupported entry.";
             return false;
         }
+        boost::filesystem::path output;
 #ifdef _WIN32
         // Skipping malformed UTF-8 bytes could turn a checked name into a different path.
         try {
-            outputs.push_back(destination / boost::locale::conv::utf_to_utf<wchar_t>(name, boost::locale::conv::stop));
+            output = boost::locale::conv::utf_to_utf<wchar_t>(name, boost::locale::conv::stop);
         } catch (const boost::locale::conv::conversion_error &) {
             error_message = "Package archive '" + archive_name + "' contains an invalid UTF-8 entry name.";
             return false;
         }
 #else
-        outputs.push_back(destination / name);
+        output = name;
 #endif
+        entries.push_back({std::move(name), std::move(output), entry.m_is_directory != 0, entry.m_external_attr});
     }
+    return true;
+}
 
+PluginExtraction select_plugin_files(std::vector<ArchiveEntry> &entries,
+                                     const PluginPackage::ArchiveName &name, PluginPackage::Target target)
+{
+    using PluginPackage::Target;
+    PathIndex source, projected;
+    std::map<Target, bool> libraries;
+    bool description = false, version = false, script = false, bin = false;
+    for (ArchiveEntry &entry : entries) {
+        // Read the Unix file mode in the high half of external attributes to
+        // reject special file types (anything other than a regular file, or a
+        // directory matching miniz's directory flag), even for ignored entries.
+        const unsigned type = (entry.attributes >> 16) & 0170000;
+        if ((type && type != (entry.directory ? 0040000u : 0100000u)) ||
+            entry.name.find('\\') != std::string::npos)
+            return PluginExtraction::Failed;
+        std::string path = entry.name;
+        if (path.back() == '/')
+            path.pop_back();
+        if (!add_path(source, path, entry.directory))
+            return PluginExtraction::Failed;
+
+        const std::string root = path.substr(0, path.find('/'));
+        const std::string lower = ascii_lower(root);
+        if (lower == "bin") {
+            bin = true;
+            if (root != "bin" || (path == "bin" && !entry.directory))
+                return PluginExtraction::Failed;
+            if (path == "bin") {
+                entry.output.clear();
+                continue;
+            }
+            // Any path under bin/<dir>/ marks that directory present even without
+            // an explicit directory entry; only exact recognized names are recorded.
+            const size_t slash = path.find('/', 4);
+            const std::string folder = path.substr(4, slash - 4);
+            if ((slash == std::string::npos && !entry.directory) || ascii_lower(folder) == "universal")
+                return PluginExtraction::Failed;
+            const std::optional<PluginPackage::NativeVariant> variant = PluginPackage::native_variant(folder);
+            if (name.target && (!variant || variant->target != *name.target))
+                return PluginExtraction::Failed;
+            if (!variant) {
+                entry.output.clear();
+                continue;
+            }
+            bool &found = libraries[variant->target];
+            if (slash == std::string::npos) {
+                entry.output.clear();
+                continue;
+            }
+            path.erase(0, slash + 1);
+            const std::string first = ascii_lower(path.substr(0, path.find('/')));
+            if (first == "description.ini" || first == "version.ini" || first == "changelog.json" || first == "plugin.py")
+                return PluginExtraction::Failed;
+            if (first == "plugin.dll" || first == "plugin.so" || first == "plugin.dylib") {
+                if (entry.directory || path != variant->library)
+                    return PluginExtraction::Failed;
+                found = true;
+            }
+            if (variant->target != target) {
+                entry.output.clear();
+                continue;
+            }
+            // The removed prefix is ASCII, so it has the same length in native path units.
+            entry.output = entry.output.native().substr(slash + 1);
+        } else {
+            if (lower == "plugin.dll" || lower == "plugin.so" || lower == "plugin.dylib")
+                return PluginExtraction::Failed;
+            if (lower == "description.ini" || lower == "version.ini" || lower == "changelog.json" || lower == "plugin.py") {
+                if (entry.directory || path != lower)
+                    return PluginExtraction::Failed;
+                description |= path == "description.ini";
+                version |= path == "version.ini";
+                script |= path == "plugin.py";
+            }
+        }
+        if (!add_path(projected, path, entry.directory))
+            return PluginExtraction::Failed;
+    }
+    if (!description || !version)
+        return PluginExtraction::Failed;
+    if (script)
+        return !bin && !name.target ? PluginExtraction::Extracted : PluginExtraction::Failed;
+    if (libraries.empty())
+        return PluginExtraction::Failed;
+    for (const auto &[platform, found] : libraries)
+        if (!found)
+            return PluginExtraction::Failed;
+    return libraries.count(target) ? PluginExtraction::Extracted : PluginExtraction::MissingTarget;
+}
+
+bool add_path(PathIndex &paths, const std::string &path, bool directory)
+{
+    size_t parent = 0;
+    for (size_t start = 0;;) {
+        const size_t slash = path.find('/', start);
+        const std::string part = path.substr(start, slash - start);
+        if (part.empty() || part.back() == '.' || part.back() == ' ')
+            return false;
+        const bool folder = directory || slash != std::string::npos;
+        const auto [it, inserted] = paths.emplace(std::make_pair(parent, ascii_lower(part)),
+                                                  PathNode{paths.size() + 1, part, folder});
+        if (!inserted && (!folder || !it->second.directory || it->second.spelling != part))
+            return false;
+        if (slash == std::string::npos)
+            return true;
+        parent = it->second.number;
+        start = slash + 1;
+    }
+}
+
+std::string ascii_lower(std::string text)
+{
+    for (char &c : text)
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+    return text;
+}
+
+bool write_archive(ZipReader &archive, const std::string &archive_name,
+                   const boost::filesystem::path &destination, const std::vector<ArchiveEntry> &entries,
+                   bool exclusive, std::string &error_message)
+{
     // Keep the validated paths in ZIP order so extraction never has to decode a name again.
-    for (mz_uint index = 0; index < entry_count; ++index) {
-        const boost::filesystem::path &output_path = outputs[index];
+    for (mz_uint index = 0; index < entries.size(); ++index) {
+        if (entries[index].output.empty())
+            continue;
+        const boost::filesystem::path output_path = destination / entries[index].output;
         mz_zip_archive_file_stat entry = {};
         if (!mz_zip_reader_file_stat(&archive.archive, index, &entry)) {
             error_message = "Cannot read entry metadata in package archive '" + archive_name + "'.";
@@ -850,31 +1086,40 @@ bool extract_repository_archive(const boost::filesystem::path &archive_path,
 #ifdef _WIN32
         // miniz opens narrow paths through the system code page. Give it an open native file instead.
         std::FILE *file = nullptr;
-        if (_wfopen_s(&file, output_path.c_str(), L"wb") != 0) {
-            error_message = "Cannot open '" + boost::nowide::narrow(output_path.native()) + "' for extraction.";
+        const std::string output_name = boost::nowide::narrow(output_path.native());
+        _wfopen_s(&file, output_path.c_str(), exclusive ? L"wbx" : L"wb");
+#else
+        const std::string &output_name = output_path.native();
+        if (!exclusive) {
+            if (!mz_zip_reader_extract_to_file(&archive.archive, index, output_path.c_str(), 0)) {
+                error_message = "Cannot extract '" + output_name + "' from package archive '" + archive_name + "'.";
+                return false;
+            }
+            continue;
+        }
+        std::FILE *file = std::fopen(output_path.c_str(), "wbx");
+#endif
+        if (!file) {
+            error_message = "Cannot open '" + output_name + "' for extraction.";
             return false;
         }
         const bool extracted = mz_zip_reader_extract_to_cfile(&archive.archive, index, file, 0);
         const bool closed = std::fclose(file) == 0;
         if (!extracted || !closed) {
-            error_message = "Cannot extract '" + boost::nowide::narrow(output_path.native()) +
+            error_message = "Cannot extract '" + output_name +
                             "' from package archive '" + archive_name + "'.";
             return false;
         }
-#ifndef MINIZ_NO_TIME
+#if defined(_WIN32) && !defined(MINIZ_NO_TIME)
         // Match miniz's best-effort restoration of access and modification times.
         struct _utimbuf times = {entry.m_time, entry.m_time};
         _wutime(output_path.c_str(), &times);
 #endif
-#else
-        if (!mz_zip_reader_extract_to_file(&archive.archive, index, output_path.c_str(), 0)) {
-            error_message = "Cannot extract '" + output_path.native() + "' from package archive '" + archive_name + "'.";
-            return false;
-        }
-#endif
     }
     return true;
 }
+
+} // namespace
 
 bool cache_plugin_package_archive(const boost::filesystem::path &data_directory,
                                   const boost::filesystem::path &archive_path,

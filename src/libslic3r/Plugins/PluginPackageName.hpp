@@ -3,6 +3,8 @@
 // recover those fields from <id>_<package version>_<slicer version>_<variant>.zip.
 // The variant is windows, linux or macos followed by _x86_64 or _arm64, or the
 // single word universal. A matching name says nothing about the ZIP contents.
+// For bin/linux_arm64/plugin.so, pass "linux_arm64" to native_variant() to
+// find the target and expected library name.
 //
 // To choose among local filenames or release assets for a known process target:
 //   const Target target = process_target();
@@ -15,6 +17,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "PluginActivationConfig.hpp"
@@ -23,6 +26,19 @@ namespace Slic3r::PluginPackage {
 
 // Each target names the operating system and CPU an executable was compiled for.
 enum class Target { WindowsX64, WindowsArm64, LinuxX64, LinuxArm64, MacosX64, MacosArm64 };
+
+// The library name refers to the file directly inside the target directory.
+// For values returned by native_variant(), library points to a constant name
+// with static lifetime, independent of the directory argument.
+struct NativeVariant {
+    Target target;
+    std::string_view library;
+};
+
+// Map an exact, case-sensitive target directory name (such as "linux_arm64")
+// to its Target and expected library filename. Return std::nullopt for
+// unknown names and for "universal".
+std::optional<NativeVariant> native_variant(std::string_view directory);
 
 // Here a nullopt target means universal. It does not promise support for every CPU.
 struct ArchiveName {
