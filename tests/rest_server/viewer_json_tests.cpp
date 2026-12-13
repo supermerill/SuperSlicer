@@ -181,6 +181,32 @@ TEST_CASE("Viewer header counts extruded layers like the GUI", "[rest_viewer]")
     CHECK(viewer_moves_json(page, *empty)[0].at("layer_id").is_null());
 }
 
+// Table entries without a model copy (the plate and a synthetic entry) give
+// a null object_id and do not shift later copy IDs, even at the start of a page.
+TEST_CASE("Viewer pages number only model copies in catalog order", "[rest_viewer]")
+{
+    GCodeProcessorResult result = empty_result();
+    result.object_names = {"Plate", "First", "Synthetic", "Second"};
+    result.moves.push_back(vertex(1, EMoveType::Extrude, 0, 0.2f, 0));
+    result.moves.push_back(vertex(2, EMoveType::Extrude, 0, 0.2f, 1));
+    result.moves.push_back(vertex(3, EMoveType::Extrude, 0, 0.2f, 2));
+    result.moves.push_back(vertex(4, EMoveType::Extrude, 0, 0.2f, 3));
+    const std::shared_ptr<ViewerHeader> header = make_viewer_header(result, {UINT32_MAX, 0, UINT32_MAX, 1});
+    CHECK(header->metadata.at("objects") == nlohmann::json::parse(
+        R"([{"id":0,"name":"First"},{"id":1,"name":"Second"}])"));
+    const nlohmann::json moves = viewer_moves_json(make_viewer_page(result, 0, 4), *header);
+    CHECK(moves.at(0).at("object_id").is_null());
+    CHECK(moves.at(1).at("object_id") == 0);
+    CHECK(moves.at(2).at("object_id").is_null());
+    CHECK(moves.at(3).at("object_id") == 1);
+    const nlohmann::json tail = viewer_moves_json(make_viewer_page(result, 2, 2), *header);
+    CHECK(tail.at(0).at("object_id").is_null());
+    CHECK(tail.at(1).at("object_id") == 1);
+    result.moves.push_back(vertex(5, EMoveType::Extrude, 0, 0.2f, 4));
+    // Reject an ID missing from the table rather than assigning the move to another copy.
+    CHECK_THROWS_AS(viewer_moves_json(make_viewer_page(result, 4, 1), *header), std::out_of_range);
+}
+
 TEST_CASE("Viewer moves are delta-encoded within a page", "[rest_viewer]")
 {
     GCodeProcessorResult result = empty_result();

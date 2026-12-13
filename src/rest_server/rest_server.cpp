@@ -6,6 +6,9 @@
  * after one response. `/login` is public; every other route requires a bearer
  * token before route resolution, then dispatches to logout, the global
  * settings/session routes, or the private test routes injected by the fixture.
+ *
+ * run_slice() publishes the reader result and its viewer header together.
+ *   make_viewer_header() applies the supplied table of model copy IDs shared by all pages.
  */
 
 #include "rest_server.hpp"
@@ -4930,6 +4933,7 @@ HttpResponse handle_state(const HttpRequest &request, const RouteServices &servi
 }
 
 // Keep worker failures and cancellation within the owning session's work generation.
+// Store the copy numbers in the viewer header so pages can use them after Print is destroyed.
 void run_slice(const std::shared_ptr<SessionContext> &session, SessionContext::WorkToken token,
     SessionData data, const std::shared_ptr<TemporaryDirectory> &directory,
     const std::shared_ptr<SliceControl> &control, const std::function<void()> &observer,
@@ -4950,7 +4954,8 @@ void run_slice(const std::shared_ptr<SessionContext> &session, SessionContext::W
         SliceResult result = Engine::instance().slice(Model(*data.scene), std::move(data.configuration),
             directory->path / "output.gcode", control.get());
         // Built here, off the network thread, once per result for every page.
-        std::shared_ptr<const ViewerHeader> header = make_viewer_header(result.viewer);
+        std::shared_ptr<const ViewerHeader> header = make_viewer_header(
+            result.viewer, std::move(result.model_instance_numbers));
         session->finish_work(token, std::move(result.output_file), std::move(result.viewer),
             SessionRegistry::Clock::now(), directory, &discarded_viewer, std::move(header));
     } catch (const std::exception &error) {

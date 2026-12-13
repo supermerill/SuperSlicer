@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -51,6 +52,9 @@ struct ViewerPage {
 struct SliceResult {
     std::filesystem::path output_file;
     GCodeProcessorResult viewer;
+    // Each printing plan catalog ID indexes a model copy ID from 0 to N-1
+    // for N copies, or UINT32_MAX if the entry has no copy.
+    std::vector<std::uint32_t> model_instance_numbers;
 };
 
 // Match Plater::priv::process_slicing_status formatting without translation; malformed templates remain readable.
@@ -94,6 +98,7 @@ public:
     bool initialized() const noexcept;
     // Slice and export one model. Each call runs with its own plugin run
     // state, so concurrent calls neither cancel nor corrupt each other.
+    // The result owns the copy numbers needed after the print is destroyed.
     SliceResult slice(
         Model model,
         DynamicPrintConfig config,

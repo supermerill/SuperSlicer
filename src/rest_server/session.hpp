@@ -76,6 +76,9 @@ struct ViewerHeader {
     nlohmann::json layers;
     // Engine processor layer_id -> REST layer id (index into `layers`).
     std::vector<std::uint32_t> layer_index;
+    // Each plan catalog ID maps to a model copy ID (0 to N-1 for N copies) or
+    // UINT32_MAX without a copy. An empty table keeps indices into result.object_names.
+    std::vector<std::uint32_t> model_instance_numbers;
 };
 
 struct ViewerSnapshot {

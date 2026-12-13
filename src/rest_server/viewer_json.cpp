@@ -1,4 +1,7 @@
 // Build the viewer JSON of §5.15 from an immutable GCodeProcessorResult.
+// make_viewer_header() lists model copies once and keeps their catalog mapping.
+// viewer_moves_json() compares consecutive moves within each page.
+//   full_move_json() applies the same mapping before comparing any fields.
 #include "viewer_json.hpp"
 
 #include <algorithm>
@@ -53,7 +56,9 @@ nlohmann::json layer_id_json(const ViewerHeader &header, std::uint16_t processor
     return header.layer_index[index];
 }
 
-// Complete JSON of one move, before delta encoding.
+// Return all fields before delta encoding. Moves outside model copies have
+// a null object ID. A catalog ID missing from a supplied table raises
+// std::out_of_range. Without a table, keep the reader's object ID.
 nlohmann::json full_move_json(const ViewerMove &move, const ViewerHeader &header)
 {
     const GCodeProcessorResult::MoveVertex &source = move.source;
@@ -61,14 +66,17 @@ nlohmann::json full_move_json(const ViewerMove &move, const ViewerHeader &header
     for (const Vec3f &point : move.points)
         points.push_back(point_json(point));
     const std::optional<const char *> role = viewer_role_name(source.extrusion_role);
+    std::uint32_t object_id = UINT32_MAX;
+    if (source.object_id != GCodeProcessorResult::OBJECT_INSTANCE_ID_NONE)
+        object_id = header.model_instance_numbers.empty() ? source.object_id :
+            header.model_instance_numbers.at(source.object_id);
     return nlohmann::json{
         {"gcode_id", source.gcode_id},
         {"type", viewer_move_type_name(source.type)},
         {"role", role ? nlohmann::json(*role) : nlohmann::json(nullptr)},
         {"extruder_id", source.extruder_id},
         {"color_change_id", source.cp_color_id},
-        {"object_id", source.object_id == GCodeProcessorResult::OBJECT_INSTANCE_ID_NONE ?
-            nlohmann::json(nullptr) : nlohmann::json(source.object_id)},
+        {"object_id", object_id == UINT32_MAX ? nlohmann::json(nullptr) : nlohmann::json(object_id)},
         {"position_mm", point_json(source.position)},
         {"extrusion_delta_mm", number(source.delta_extruder)},
         {"feedrate_start_mm_s", number(move.feedrate_start_mm_s)},
@@ -176,7 +184,8 @@ std::optional<const char *> viewer_role_name(GCodeExtrusionRole role)
     throw std::logic_error("Unknown G-code extrusion role.");
 }
 
-std::shared_ptr<ViewerHeader> make_viewer_header(const GCodeProcessorResult &result)
+std::shared_ptr<ViewerHeader> make_viewer_header(const GCodeProcessorResult &result,
+    std::vector<std::uint32_t> model_instance_numbers)
 {
     std::shared_ptr<ViewerHeader> header = std::make_shared<ViewerHeader>();
 
@@ -192,8 +201,15 @@ std::shared_ptr<ViewerHeader> make_viewer_header(const GCodeProcessorResult &res
             {"filament_diameter_mm", entry_or_null(result.filament_diameters, index)},
             {"filament_density_g_cm3", entry_or_null(result.filament_densities, index)}});
     nlohmann::json objects = nlohmann::json::array();
-    for (std::size_t index = 0; index < result.object_names.size(); ++index)
-        objects.push_back({{"id", index}, {"name", result.object_names[index]}});
+    // Read names at their catalog positions and publish them with their model copy IDs.
+    if (!model_instance_numbers.empty() && model_instance_numbers.size() != result.object_names.size())
+        throw std::logic_error("Viewer names and printing plan catalog differ in size.");
+    for (std::size_t index = 0; index < result.object_names.size(); ++index) {
+        const std::size_t id = model_instance_numbers.empty() ? index : model_instance_numbers[index];
+        if (id != UINT32_MAX)
+            objects.push_back({{"id", id}, {"name", result.object_names[index]}});
+    }
+    header->model_instance_numbers = std::move(model_instance_numbers);
     nlohmann::json volumes = nlohmann::json::array();
     for (std::size_t index = 0; index < result.extruders_count; ++index) {
         const auto found = result.print_statistics.volumes_per_extruder.find(static_cast<extruder_index_t>(index));

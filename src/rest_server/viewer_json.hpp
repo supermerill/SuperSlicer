@@ -24,7 +24,16 @@ std::optional<const char *> viewer_role_name(GCodeExtrusionRole role);
 // follow the GUI: only processor layers with an extrusion count, each at the
 // height of its first extrusion; a move of a layer without extrusion belongs
 // to the next counted layer (the last one after the end).
-std::shared_ptr<ViewerHeader> make_viewer_header(const GCodeProcessorResult &result);
+// Pass model_instance_numbers from slic3r_api::model_instance_numbers() in
+// libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp. The plan's catalog IDs index
+// both this table and result.object_names. Entries without a model copy
+// (UINT32_MAX) are omitted from metadata.objects. For N copies, IDs 0 to N-1
+// serve as both metadata.objects[].id and the object_id of each copy's moves.
+// A nonempty table with a different size from result.object_names throws
+// std::logic_error. An empty table keeps the reader's IDs, which are indices
+// into result.object_names.
+std::shared_ptr<ViewerHeader> make_viewer_header(const GCodeProcessorResult &result,
+    std::vector<std::uint32_t> model_instance_numbers = {});
 
 // The moves of one page, delta-encoded: the first move carries every field,
 // later moves carry `points` and only the fields whose JSON value differs from

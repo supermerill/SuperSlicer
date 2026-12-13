@@ -13,7 +13,8 @@
  * Engine::slice()
  * |-- Print::process() prepares this run's sliced data.
  * |-- Orchestrator::export_gcode_cli() creates and exports a private reference.
- * `-- GCodeReaderService::read_for_viewer() reads the published file.
+ * |-- GCodeReaderService::read_for_viewer() reads the published file.
+ * `-- model_instance_numbers() records which catalog entries represent model copies.
  * make_viewer_page() projects the owned reader result into response pages.
  */
 
@@ -34,6 +35,7 @@
 
 #include "libslic3r/Api/host/GCodeReaderService.hpp"
 #include "libslic3r/Api/host/Orchestrator.hpp"
+#include "libslic3r/Api/plugin/cpp/PrintingPlanViews.hpp"
 #include "libslic3r/Config/FFFPrintConfig.hpp"
 #include "libslic3r/Plugins/PluginLoader.hpp"
 #include "libslic3r/Print.hpp"
@@ -293,7 +295,11 @@ SliceResult Engine::slice(
     viewer.filename = exported_path;
     if (print.conflict_result())
         viewer.conflict_result = *print.conflict_result();
-    return SliceResult{std::filesystem::u8path(exported_path), std::move(viewer)};
+    // Use the plan the reader just used so each move's catalog ID indexes this table.
+    const Printing::PrintingPlan &plan = *print.printing_plan();
+    std::vector<std::uint32_t> numbers = slic3r_api::model_instance_numbers(
+        slic3r_api::ConstPrintingPlan(reinterpret_cast<const printing_plan_handle *>(&plan)));
+    return SliceResult{std::filesystem::u8path(exported_path), std::move(viewer), std::move(numbers)};
 }
 
 // Project engine moves into viewer pages. The path of a spatial move starts at
