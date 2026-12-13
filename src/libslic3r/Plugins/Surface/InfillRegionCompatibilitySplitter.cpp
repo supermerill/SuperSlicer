@@ -39,12 +39,17 @@ The normal execution flow is:
         `-- collect_region_island_groups() for every source, then
             publish_split_groups() for the combined island destinations
 
-The selected settings include the effective infill extruder, extrusion
-parameters, temperature-related values, region G-code, wipe behavior, and the
-pattern settings used by the surface role. Concentric patterns also include
-the perimeter settings selected by the host, because their generated geometry
-depends on those settings. If every source keeps its original region/tool key,
-the island's collections stay unchanged.
+The selected settings include extrusion parameters, temperature-related values,
+region G-code, wipe behavior, and the pattern settings used by the surface role.
+The extruder key follows the surface role: bridges use the solid infill extruder.
+Sparse non-bridge surfaces compare fill density. Top surfaces compare their top
+width and spacing; other solid and sparse surfaces compare their solid or sparse
+width and spacing, plus their odd-layer change. Bridges use their own flow, and
+a prepared bridge direction takes precedence over the regional angle. Even an
+uncut surface keeps only the regions that carry its matching setting value.
+Concentric patterns also include the perimeter settings selected by the host,
+because their generated geometry depends on those settings. If every source
+keeps its original region/tool key, the island's collections stay unchanged.
 
 Surface pieces retain the source surface metadata; only their ExPolygon is
 changed. All source groups are read before any destination is replaced, because
@@ -61,6 +66,18 @@ const char *k_infill_region_compatibility_splitter_id = "surface.infill_region_c
 const char *k_dependencies[] = { "surface.clean_infill_surfaces", nullptr };
 
 const char *k_infill_extruder_key = "infill_extruder";
+const char *k_density = "fill_density";
+const char *k_angle = "fill_angle";
+const char *k_angle_template = "fill_angle_template";
+const char *k_angle_increment = "fill_angle_increment";
+const char *k_sparse_width = "infill_extrusion_width";
+const char *k_sparse_spacing = "infill_extrusion_spacing";
+const char *k_sparse_odd = "infill_extrusion_change_odd_layers";
+const char *k_solid_width = "solid_infill_extrusion_width";
+const char *k_solid_spacing = "solid_infill_extrusion_spacing";
+const char *k_solid_odd = "solid_infill_extrusion_change_odd_layers";
+const char *k_top_width = "top_infill_extrusion_width";
+const char *k_top_spacing = "top_infill_extrusion_spacing";
 const char *k_solid_infill_extruder_key = "solid_infill_extruder";
 const char *k_print_extrusion_multiplier_key = "print_extrusion_multiplier";
 const char *k_region_gcode_key = "region_gcode";
@@ -75,6 +92,18 @@ const char *k_bridge_fill_pattern_key = "bridge_fill_pattern";
 const char *k_concentric_pattern_id = "concentric";
 
 const raw_used_config_key k_used_config_keys[] = {
+    { k_density, RAW_CO_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { k_angle, RAW_CO_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { k_angle_template, RAW_CO_VECTOR_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { k_angle_increment, RAW_CO_FLOAT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { k_sparse_width, RAW_CO_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { k_sparse_spacing, RAW_CO_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { k_sparse_odd, RAW_CO_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { k_solid_width, RAW_CO_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { k_solid_spacing, RAW_CO_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { k_solid_odd, RAW_CO_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { k_top_width, RAW_CO_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
+    { k_top_spacing, RAW_CO_FLOAT_OR_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
     { k_infill_extruder_key, RAW_CO_INT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
     { k_solid_infill_extruder_key, RAW_CO_INT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
     { k_print_extrusion_multiplier_key, RAW_CO_PERCENT, RAW_CONTAINER_TYPE_NONE, RAW_PRESET_TYPE_NONE },
@@ -252,6 +281,7 @@ void append_selected_perimeter_keys(orchestrator_handle *orchestrator,
     }
 }
 
+// Return the setting keys to compare, since infill generation reads them from the group's first region.
 RegionSettings::OptionKeyGroup option_group_for_surface(orchestrator_handle *orchestrator,
                                                         const Config &print_config,
                                                         const std::vector<LayerRegion> &regions,
@@ -269,10 +299,31 @@ RegionSettings::OptionKeyGroup option_group_for_surface(orchestrator_handle *orc
     add_key_if_present(keys, first_region_config, k_print_first_layer_temperature_key);
     add_key_if_present(keys, first_region_config, k_print_temperature_key);
 
-    if (is_sparse_surface(surface))
-        add_key_if_present(keys, first_region_config, k_infill_extruder_key);
-    if (is_solid_surface(surface))
-        add_key_if_present(keys, first_region_config, k_solid_infill_extruder_key);
+    add_key_if_present(keys, first_region_config, extruder_key_for_role(raw_role_for_surface(surface)));
+
+    // Patterns fall back to the layer angle when no bridge direction was prepared.
+    if (surface.bridge_angle() < 0.) {
+        add_key_if_present(keys, first_region_config, k_angle);
+        add_key_if_present(keys, first_region_config, k_angle_template);
+        add_key_if_present(keys, first_region_config, k_angle_increment);
+    }
+    // Bridges use their own flow and density, including bridges marked by DenseInfill.
+    if (!surface.has_flag(RAW_SURFACE_TYPE_MOD_BRIDGE)) {
+        if (is_sparse_surface(surface))
+            add_key_if_present(keys, first_region_config, k_density);
+        if (surface.has_flag(RAW_SURFACE_TYPE_POS_TOP)) {
+            add_key_if_present(keys, first_region_config, k_top_width);
+            add_key_if_present(keys, first_region_config, k_top_spacing);
+        } else if (is_solid_surface(surface)) {
+            add_key_if_present(keys, first_region_config, k_solid_width);
+            add_key_if_present(keys, first_region_config, k_solid_spacing);
+            add_key_if_present(keys, first_region_config, k_solid_odd);
+        } else if (is_sparse_surface(surface)) {
+            add_key_if_present(keys, first_region_config, k_sparse_width);
+            add_key_if_present(keys, first_region_config, k_sparse_spacing);
+            add_key_if_present(keys, first_region_config, k_sparse_odd);
+        }
+    }
 
     const char *pattern_key = pattern_key_for_surface(surface);
     add_key_if_present(keys, first_region_config, pattern_key);
@@ -402,11 +453,7 @@ void split_surface_by_region_settings(orchestrator_handle *orchestrator,
     settings.segregate(surface.expolygon());
 
     const char *primary_key = option_group.front().c_str();
-    if (!settings.has_many_config(primary_key)) {
-        append_unsplit_surface(groups, storage, ctx, regions, surface, call);
-        return;
-    }
-
+    // Even a single matching value may belong to only part of the source group.
     const RegionSettings::AreaMap &areas = settings.get_areas(primary_key);
     for (const auto &[setting_value, setting_clip] : areas) {
         const std::vector<LayerRegion> &target_regions = settings.get_regions(primary_key, setting_value);

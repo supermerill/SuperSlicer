@@ -9,9 +9,14 @@
 // The test calls StepSurfaceGeneration::run_step() to dispatch the selected passes.
 // Calls that build perimeter input and assertions that inspect resulting groups
 // are separate test operations, not calls made by the splitter itself.
+// The export matrix also slices an STL cube with a modifier covering half of it.
+//   linear_cases() checks that every declared setting varies.
+//   Print::process() builds paths; export_gcode_cli() writes the measured print.
 #include <catch2/catch.hpp>
 
+#include "gcode_test_helpers.hpp"
 #include "perimeter_test_helpers.hpp"
+#include "plugin_e2e_test_helpers.hpp"
 #include "plugin_test_helpers.hpp"
 
 #include "libslic3r/Api/host/Orchestrator.hpp"
@@ -29,7 +34,9 @@
 #include "libslic3r/Steps/StepSurfaceGeneration.hpp"
 #include "libslic3r/Surface.hpp"
 #include "libslic3r/SurfaceCollection.hpp"
+#include "libslic3r/Utils.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <initializer_list>
 #include <memory>
@@ -359,6 +366,253 @@ TEST_CASE("InfillRegionCompatibilitySplitter splits sparse surfaces by common in
     const ExPolygons expected_right = intersection_ex(island.infill_areas(), layer.region(1).get_raw_slices());
     require_region_island_area(*left, expected_left);
     require_region_island_area(*right, expected_right);
+}
+
+// A difference in infill settings must split the two halves without losing area.
+TEST_CASE("InfillRegionCompatibilitySplitter separates regional infill recipes",
+          "[plugins][surface-generation][infill-region-compatibility][splitter-recipes]")
+{
+    PreparedPerimeterPrint prepared;
+    prepare_cube_print(prepared, perimeter_config({{"perimeters", "0"}, {"fill_density", "10%"}}));
+    PrintObject &object = prepared.print.object(0);
+    // The middle test layer is odd so the odd-layer settings apply in production; the splitter only compares them.
+    Layer &middle = object.layer((object.layer_count() / 2) | 1);
+    REQUIRE(middle.id() % 2 == 1);
+    Layer *layer = &middle;
+    bool separate_inputs = false;
+    bool internal_solid = false;
+    SECTION("sparse density") {
+        replace_layer_island_with_two_regions(prepared, middle, {{"fill_density", "80%"}});
+    }
+    SECTION("sparse angle") {
+        replace_layer_island_with_two_regions(prepared, middle, {{"fill_angle", "17"}});
+    }
+    SECTION("sparse angle template") {
+        replace_layer_island_with_two_regions(prepared, middle, {{"fill_angle_template", "15,35"}});
+    }
+    SECTION("sparse angle increment") {
+        replace_layer_island_with_two_regions(prepared, middle, {{"fill_angle_increment", "13"}});
+    }
+    SECTION("sparse width") {
+        replace_layer_island_with_two_regions(prepared, middle, {{"infill_extrusion_width", "0.61"}});
+    }
+    SECTION("sparse spacing") {
+        replace_layer_island_with_two_regions(prepared, middle, {{"infill_extrusion_spacing", "0.48"}});
+    }
+    SECTION("sparse odd layer change") {
+        replace_layer_island_with_two_regions(prepared, middle, {{"infill_extrusion_change_odd_layers", "105%"}});
+    }
+    SECTION("internal solid") {
+        internal_solid = true;
+        SECTION("width") {
+            replace_layer_island_with_two_regions(prepared, middle, {{"solid_infill_extrusion_width", "0.61"}});
+        }
+        SECTION("spacing") {
+            replace_layer_island_with_two_regions(prepared, middle, {{"solid_infill_extrusion_spacing", "0.48"}});
+        }
+        SECTION("odd layer change") {
+            replace_layer_island_with_two_regions(prepared, middle, {{"solid_infill_extrusion_change_odd_layers", "105%"}});
+        }
+    }
+    SECTION("top width") {
+        layer = &object.layer(object.layer_count() - 1);
+        replace_layer_island_with_two_regions(prepared, *layer, {{"top_infill_extrusion_width", "0.61"}});
+    }
+    SECTION("top spacing") {
+        layer = &object.layer(object.layer_count() - 1);
+        replace_layer_island_with_two_regions(prepared, *layer, {{"top_infill_extrusion_spacing", "0.48"}});
+    }
+    SECTION("each input surface already lies inside one density region") {
+        replace_layer_island_with_two_regions(prepared, middle, {{"fill_density", "80%"}});
+        separate_inputs = true;
+    }
+    rebuild_island_overlap_graph(object);
+    run_surface_splitter_pipeline(prepared.print);
+    LayerSliceIsland &island = layer->island(0);
+    const ExPolygons left = intersection_ex(island.infill_areas(), layer->region(0).get_raw_slices());
+    const ExPolygons right = intersection_ex(island.infill_areas(), layer->region(1).get_raw_slices());
+    if (separate_inputs || internal_solid) {
+        // Supply internal solids away from first-layer overrides, or two pieces with shared owners.
+        for (LayerRegionIsland &group : island.regions_islands())
+            group.set_fill_surfaces().clear();
+        SurfaceCollection &surfaces = island.get_or_add_region_island(island.regions(), 0).set_fill_surfaces();
+        if (internal_solid)
+            surfaces.set(island.infill_areas(), stPosInternal | stDensSolid);
+        else {
+            surfaces.set(left, stPosInternal | stDensSparse);
+            surfaces.append(right, stPosInternal | stDensSparse);
+        }
+        ScopedActivePlugins active({INFILL_REGION_COMPATIBILITY_SPLITTER});
+        Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, Orchestrator::instance(), prepared.print);
+    }
+    REQUIRE(non_empty_region_island_count(island) == 2);
+    const LayerRegionIsland *a = region_island_for_regions(island, region_set(layer->region(0)));
+    const LayerRegionIsland *b = region_island_for_regions(island, region_set(layer->region(1)));
+    REQUIRE(a != nullptr);
+    REQUIRE(b != nullptr);
+    require_region_island_area(*a, left);
+    require_region_island_area(*b, right);
+    CHECK(area_sum(intersection_ex(surface_expolygons(a->fill_surfaces()),
+                                   surface_expolygons(b->fill_surfaces()))) <= area_tolerance());
+}
+
+// Solids and dense bridges ignore sparse settings but still need the correct solid tool.
+TEST_CASE("InfillRegionCompatibilitySplitter selects settings for solids and bridges",
+          "[plugins][surface-generation][infill-region-compatibility][splitter-recipes]")
+{
+    PreparedPerimeterPrint prepared;
+    prepare_cube_print(prepared, perimeter_config({{"perimeters", "0"}, {"fill_density", "10%"},
+        {"nozzle_diameter", "0.4,0.4"}, {"solid_infill_extruder", "1"},
+        {"min_layer_height", "0.05,0.05"}, {"max_layer_height", "0.3,0.3"}}));
+    PrintObject &object = prepared.print.object(0);
+    bool bridge = false;
+    bool split_tools = false;
+    size_t index = 0;
+    SECTION("solid ignores sparse density") {
+        replace_layer_island_with_two_regions(prepared, object.layer(index), {{"fill_density", "80%"}});
+    }
+    SECTION("top ignores sparse width") {
+        index = object.layer_count() - 1;
+        replace_layer_island_with_two_regions(prepared, object.layer(index), {{"infill_extrusion_width", "0.61"}});
+    }
+    SECTION("sparse bridge") {
+        bridge = true;
+        index = object.layer_count() / 2;
+        SECTION("ignores sparse density") {
+            replace_layer_island_with_two_regions(prepared, object.layer(index), {{"fill_density", "80%"}});
+        }
+        SECTION("uses solid tools") {
+            split_tools = true;
+            replace_layer_island_with_two_regions(prepared, object.layer(index), {{"solid_infill_extruder", "2"}});
+        }
+    }
+    Layer &layer = object.layer(index);
+    rebuild_island_overlap_graph(object);
+    run_surface_splitter_pipeline(prepared.print);
+    LayerSliceIsland &island = layer.island(0);
+    if (bridge) {
+        // Recreate the shared sparse bridge that DenseInfill marks before splitting.
+        for (LayerRegionIsland &source : island.regions_islands())
+            source.set_fill_surfaces().clear();
+        LayerRegionIsland &group = island.get_or_add_region_island(island.regions(), 0);
+        group.set_fill_surfaces().set(island.infill_areas(), stPosInternal | stDensSparse | stModBridge);
+        ScopedActivePlugins active({INFILL_REGION_COMPATIBILITY_SPLITTER});
+        Test::Plugins::run_print_step(Steps::StepSurfaceGeneration::run_step, Orchestrator::instance(), prepared.print);
+    }
+    if (split_tools) {
+        REQUIRE(non_empty_region_island_count(island) == 2);
+        for (size_t side = 0; side < 2; ++side) {
+            const LayerRegion &region = layer.region(side);
+            const LayerRegionIsland *group = region_island_for_regions(island, region_set(region));
+            REQUIRE(group != nullptr);
+            CHECK(group->extruder_id() == side);
+            require_region_island_area(*group, intersection_ex(island.infill_areas(), region.get_raw_slices()));
+        }
+        return;
+    }
+    REQUIRE(non_empty_region_island_count(island) == 1);
+    const LayerRegionIsland *whole = region_island_for_regions(island, island.regions());
+    REQUIRE(whole != nullptr);
+    require_region_island_area(*whole, island.infill_areas());
+}
+
+// The host uses these declared keys to validate option types and re-run the surface step on changes.
+TEST_CASE("InfillRegionCompatibilitySplitter declares regional recipe settings",
+          "[plugins][surface-generation][infill-region-compatibility][splitter-recipes]")
+{
+    Test::Plugins::ensure_plugin_test_runtime_initialized();
+    const Plugin *plugin = Orchestrator::instance().get_plugin(INFILL_REGION_COMPATIBILITY_SPLITTER);
+    REQUIRE(plugin != nullptr);
+    const auto &keys = plugin->get_used_config_keys();
+    const std::vector<Plugin::UsedConfigKey> expected{
+        {"fill_density", RAW_CO_PERCENT}, {"fill_angle", RAW_CO_FLOAT},
+        {"fill_angle_template", RAW_CO_VECTOR_FLOAT}, {"fill_angle_increment", RAW_CO_FLOAT},
+        {"infill_extrusion_width", RAW_CO_FLOAT_OR_PERCENT}, {"infill_extrusion_spacing", RAW_CO_FLOAT_OR_PERCENT},
+        {"infill_extrusion_change_odd_layers", RAW_CO_FLOAT_OR_PERCENT},
+        {"solid_infill_extrusion_width", RAW_CO_FLOAT_OR_PERCENT}, {"solid_infill_extrusion_spacing", RAW_CO_FLOAT_OR_PERCENT},
+        {"solid_infill_extrusion_change_odd_layers", RAW_CO_FLOAT_OR_PERCENT},
+        {"top_infill_extrusion_width", RAW_CO_FLOAT_OR_PERCENT}, {"top_infill_extrusion_spacing", RAW_CO_FLOAT_OR_PERCENT}
+    };
+    for (const Plugin::UsedConfigKey &setting : expected) {
+        CAPTURE(setting.key);
+        CHECK(std::any_of(keys.begin(), keys.end(), [&](const Plugin::UsedConfigKey &key) {
+            return key.key == setting.key && key.type == setting.type;
+        }));
+    }
+}
+
+// Export every declared variation and require positive volume. Compare volume only
+// for modifier densities of 0%, 80% and 100% against the 10% reference.
+TEST_CASE("InfillRegionCompatibilitySplitter exports regional settings from STL",
+          "[plugins][plugin-e2e][infill-region-compatibility][splitter-e2e]")
+{
+    namespace E2E = Test::PluginE2E;
+    namespace GC = Test::GCode;
+    const DynamicPrintConfig baseline = perimeter_config({
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"}, {"fill_density", "10%"},
+        {"top_solid_layers", "1"}, {"bottom_solid_layers", "1"}, {"top_solid_min_thickness", "0"},
+        {"bottom_solid_min_thickness", "0"}, {"fill_pattern", "rectilinear"},
+        {"solid_fill_pattern", "rectilinear"}, {"top_fill_pattern", "rectilinear"},
+        {"bottom_fill_pattern", "rectilinear"}, {"bridge_fill_pattern", "rectilinear"},
+        {"nozzle_diameter", "0.4,0.4"}, {"filament_diameter", "1.75,1.75"},
+        {"min_layer_height", "5%,5%"}, {"max_layer_height", "75%,75%"},
+        {"infill_extruder", "1"}, {"solid_infill_extruder", "1"},
+        {"step_gcode_plugin", "gcode.printing_plan_file_writer"}, {"gcode_flavor", "marlin2"},
+        {"gcode_exporter_plugin", "gcode.exporter.simple"}, {"binary_gcode", "0"},
+        {"output_filename_format", "splitter.gcode"}
+    });
+    Orchestrator &host = Orchestrator::instance();
+    std::vector<E2E::Domain> domains{
+        {{"fill_density"}, {{"empty", {{"fill_density", "0%"}}}, {"dense", {{"fill_density", "80%"}}},
+                            {"full", {{"fill_density", "100%"}}}}}
+    };
+    // Each remaining setting gets an export check, not a comparison with the reference volume.
+    const E2E::Settings variations{
+        {"infill_extruder", "2"}, {"solid_infill_extruder", "2"}, {"print_extrusion_multiplier", "95%"},
+        {"region_gcode", "G4 P1"}, {"wipe_into_infill", "1"}, {"print_first_layer_temperature", "211"},
+        {"print_temperature", "212"}, {"fill_pattern", "alignedrectilinear"}, {"solid_fill_pattern", "monotonic"},
+        {"top_fill_pattern", "monotonic"}, {"bottom_fill_pattern", "monotonic"}, {"bridge_fill_pattern", "monotonic"},
+        {"fill_angle", "17"}, {"fill_angle_increment", "13"}, {"fill_angle_template", "15,35"},
+        {"infill_extrusion_width", "0.55"}, {"infill_extrusion_spacing", "0.48"},
+        {"infill_extrusion_change_odd_layers", "105%"}, {"solid_infill_extrusion_width", "0.55"},
+        {"solid_infill_extrusion_spacing", "0.48"}, {"solid_infill_extrusion_change_odd_layers", "105%"},
+        {"top_infill_extrusion_width", "0.55"}, {"top_infill_extrusion_spacing", "0.48"}
+    };
+    for (const auto &[key, value] : variations)
+        domains.push_back({{key}, {{key, {{key, value}}}}});
+    const std::vector<E2E::Case> cases = E2E::linear_cases(host, {INFILL_REGION_COMPATIBILITY_SPLITTER}, baseline, domains);
+    TriangleMesh cube = E2E::stl_fixture(false);
+    cube.scale(3.f);
+    double reference = 0.;
+    for (const E2E::Case &test : cases) {
+        INFO(test.name);
+        Model model;
+        ModelObject *object = model.add_object();
+        object->add_volume(TriangleMesh(cube), ModelVolumeType::MODEL_PART, false);
+        ModelVolume *modifier = object->add_volume(make_cube(6., 12., 1.8), ModelVolumeType::PARAMETER_MODIFIER, false);
+        DynamicPrintConfig regional;
+        for (const auto &[key, value] : test.settings)
+            regional.set_deserialize_strict(key, value);
+        modifier->config.assign_config(regional);
+        object->add_instance();
+        object->ensure_on_bed();
+        Print print;
+        print.apply(model, baseline);
+        print.set_status_silent();
+        print.process();
+        const boost::filesystem::path path = GC::temporary_gcode_path();
+        const ScopeGuard cleanup([&] { GC::remove_output_pair(path); });
+        const std::string code = GC::read_text_file(host.export_gcode_cli(print, path.string()));
+        REQUIRE_FALSE(code.empty());
+        const double volume = print.print_statistics().total_extruded_volume;
+        REQUIRE(volume > 0.);
+        if (test.name == "default")
+            reference = volume;
+        else if (test.name == "empty")
+            CHECK(volume < reference);
+        else if (test.name == "dense" || test.name == "full")
+            CHECK(volume > reference);
+    }
 }
 
 TEST_CASE("InfillRegionCompatibilitySplitter merges sources that resolve to one tool",
