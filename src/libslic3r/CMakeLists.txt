@@ -598,6 +598,8 @@ set(SLIC3R_SOURCES
 	Plugins/PluginBinaryMetadata.hpp
 	Plugins/PluginLoader.cpp
 	Plugins/PluginLoader.hpp
+	Plugins/PluginPackageBinary.cpp
+	Plugins/PluginPackageBinary.hpp
 	Plugins/PluginPackageChangelog.cpp
 	Plugins/PluginPackageChangelog.hpp
 	Plugins/PluginPackageName.cpp
