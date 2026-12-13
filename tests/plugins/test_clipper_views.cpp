@@ -2383,11 +2383,11 @@ TEST_CASE("Ring detours use wide products for slicer coordinates", "[plugins][cl
     const coord_t width = 4000000000LL;
     const ClipperLib::Path ring{{base,base},{base + width,base},
         {base + width,base + width},{base,base + width}};
-    const Points subject{{base - 3000000000LL,base + 1000000000LL},
-        {base + 7000000000LL,base + 1000000000LL}};
-    const Points expected{{base - 3000000000LL,base + 1000000000LL},
-        {base,base + 1000000000LL},{base,base},{base + width,base},
-        {base + width,base + 1000000000LL},{base + 7000000000LL,base + 1000000000LL}};
+    const Points subject{{base - coord_t{3000000000LL},base + coord_t{1000000000LL}},
+        {base + coord_t{7000000000LL},base + coord_t{1000000000LL}}};
+    const Points expected{{base - coord_t{3000000000LL},base + coord_t{1000000000LL}},
+        {base,base + coord_t{1000000000LL}},{base,base},{base + width,base},
+        {base + width,base + coord_t{1000000000LL}},{base + coord_t{7000000000LL},base + coord_t{1000000000LL}}};
 
     check_detour_paths(subject, {ring}, CLIPPER_DETOUR_SHORTEST, expected);
 }
@@ -2400,21 +2400,21 @@ TEST_CASE("Ring detours round contacts from the local segment parameter", "[plug
     subject.reserve(segments + 2);
     expected.reserve(segments + 6);
     for (coord_t i = 0; i <= segments; ++i) {
-        const Point point(-270000000000LL - 1000LL * (segments - i), 0);
+        const Point point(coord_t{-270000000000LL} - coord_t{1000} * (segments - i), coord_t{0});
         subject.push_back(point);
         expected.push_back(point);
     }
-    const Point end(270000000000LL, 0);
+    const Point end(coord_t{270000000000LL}, coord_t{0});
     subject.push_back(end);
-    expected.emplace_back(-90000000000LL, 0);
-    expected.emplace_back(-90000000000LL, -1000000000LL);
-    expected.emplace_back(90000000000LL, -1000000000LL);
-    expected.emplace_back(90000000000LL, 0);
+    expected.emplace_back(coord_t{-90000000000LL}, coord_t{0});
+    expected.emplace_back(coord_t{-90000000000LL}, coord_t{-1000000000LL});
+    expected.emplace_back(coord_t{90000000000LL}, coord_t{-1000000000LL});
+    expected.emplace_back(coord_t{90000000000LL}, coord_t{0});
     expected.push_back(end);
 
-    const ClipperLib::Path ring{{-90000000000LL, -1000000000LL},
-        {90000000000LL, -1000000000LL}, {90000000000LL, 1000000000LL},
-        {-90000000000LL, 1000000000LL}};
+    const ClipperLib::Path ring{{coord_t{-90000000000LL}, coord_t{-1000000000LL}},
+        {coord_t{90000000000LL}, coord_t{-1000000000LL}}, {coord_t{90000000000LL}, coord_t{1000000000LL}},
+        {coord_t{-90000000000LL}, coord_t{1000000000LL}}};
     check_detour_paths(subject, {ring}, CLIPPER_DETOUR_POLYGON, expected);
 }
 

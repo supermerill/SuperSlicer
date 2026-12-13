@@ -235,7 +235,7 @@ TEST_CASE("Bundle copies preserve whole collection options independently", "[plu
     DynamicPrintConfig &printer_defaults = bundle.printers.default_preset().config;
     ConfigOptionFloats *retract = printer_defaults.option<ConfigOptionFloats>("retract_length");
     REQUIRE(retract != nullptr);
-    retract->set({2.75});
+    retract->set(std::vector<double>{2.75});
     retract->set_can_be_disabled();
     retract->set_enabled(false, 0);
     const auto result = files.load(bundle,

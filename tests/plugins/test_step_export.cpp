@@ -100,7 +100,7 @@ std::string export_requested_path(Print &print)
 }
 
 // A sliced cube with the simple exporter. The number of runs of the G-code writer plugin since the construction tells
-// whether STEP_GCODE ran again; the main percentages published while ecording is set tell how the bar moved.
+// whether STEP_GCODE ran again; the main percentages published while recording is set tell how the bar moved.
 class SlicedCube
 {
 public:
@@ -168,7 +168,7 @@ public:
 
     Print print;
     Model model;
-    // Last main percentage published, and every one published while ecording is set.
+    // Last main percentage published, and every one published while recording is set.
     int last_main_percent = -1;
     bool recording = false;
     std::vector<int> main_percents;
