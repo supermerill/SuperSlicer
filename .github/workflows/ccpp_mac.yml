@@ -15,7 +15,7 @@ jobs:
     runs-on: macos-15-intel
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     - name: New cmake
       run: cmake --version
     - name: Setup cmake
@@ -45,7 +45,7 @@ jobs:
       run: mkdir deps/build
     - name: dep cache
       id: cache-action
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         key: macos_intel_2.7.63
         path: deps/build/destdir
@@ -58,7 +58,7 @@ jobs:
     needs: build_dep
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     - name: New cmake
       run: cmake --version
     - name: Setup cmake
@@ -86,7 +86,7 @@ jobs:
       run: brew install texinfo
     - name: dep cache
       id: cache-action
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         key: macos_intel_2.7.63
         path: deps/build/destdir

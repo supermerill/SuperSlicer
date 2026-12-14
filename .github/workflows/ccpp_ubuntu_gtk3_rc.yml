@@ -13,15 +13,13 @@ jobs:
     env:
       EXEC_NAME: "${{ github.event.repository.name }}"
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
       with:
         ref: 'rc'
     - name: Setup cmake
-      uses: jwlawson/actions-setup-cmake@v1.13
+      uses: jwlawson/actions-setup-cmake@v2
       with:
-        cmake-version: '3.16.x'
-    - name: update clock
-      run: sudo hwclock -s
+        cmake-version: '3.31.x'
     - name: update apt
       run: sudo apt update
     - name: install gtk3
@@ -30,7 +28,7 @@ jobs:
       run: sudo ./BuildLinux.sh -u
     - name: dep cache
       id: cache-action
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         key: ubu_gtk3_2.7.63
         path: deps/build/destdir
