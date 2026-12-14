@@ -112,6 +112,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 from collections.abc import Mapping
 from typing import Iterable, Optional
 
@@ -346,14 +347,16 @@ class Slic3rAPI:
     """
     Thin wrapper around exported host C functions.
 
-    host_library_path is usually the Slic3r.dll path provided by the Python
-    loader. The wrapper keeps the ctypes.CDLL object alive, so C calls remain
+    Windows uses the loader's path to Slic3r.dll or the test executable.
+    Unix looks up exports in the running process instead of loading the
+    executable again. The wrapper keeps the ctypes.CDLL object alive, so C calls remain
     valid after register_plugin() returns.
     """
 
     def __init__(self, orchestrator_address: int, host_library_path: str) -> None:
+        """Bind the host functions before retaining the API for plugin callbacks."""
         self.orchestrator = ctypes.c_void_p(orchestrator_address)
-        self.host = ctypes.CDLL(host_library_path)
+        self.host = ctypes.CDLL(host_library_path if os.name == "nt" else None)
         self._bind_host_functions()
         _registered_apis.append(self)
 

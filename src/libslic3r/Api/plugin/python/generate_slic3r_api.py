@@ -10,6 +10,10 @@ constants, and writes the requested Python output. TYPE_ALIASES supplies the
 C integer representations that a simple declaration parser cannot infer.
 The generated module describes the binary interface; the hand-written view
 modules provide the higher-level Python API used by plugins.
+The host build can instead list all annotated C functions. The host is the
+SuperSlicer executable or Slic3r.dll that exposes these functions to plugins.
+This mode scans every public C header, prints the list on stdout, reports
+errors on stderr and writes no file.
 
 Run this file as a command-line tool, using its --help output for the available
 paths. Generation reads header text only: it neither loads a plugin library
@@ -24,6 +28,11 @@ Representative direct calls (branches are not a timeline):
         |-- path.exists()
         |-- join_continuations()
         `-- strip_comments()
+
+    host_export_names()
+        |-- blank comments and strip preprocessor lines without evaluating conditions
+        |-- parse_functions() reads the annotated prototypes and rejects unreadable ones
+        `-- reject empty, duplicate or unmatched annotations, then return the sorted list
 """
 
 from __future__ import annotations
@@ -40,6 +49,7 @@ DEFAULT_OUTPUT = Path(__file__).resolve().with_name("slic3r_api_generated.py")
 CONTRACT_DEFINITION = re.compile(
     r'^[ \t]*#[ \t]*define[ \t]+SLIC3R_PLUGIN_CONTRACT_(\w+)\([ \t]*F[ \t]*\)[ \t]+F[ \t]*\([ \t]*"([^"]*)"[ \t]*,[ \t]*([0-9]+)[ \t]*\)[ \t]*$',
     re.MULTILINE)
+HOST_API_TOKEN = r"\bSLIC3R_HOST_API\b"
 
 HEADER_ORDER = [
     "slic3r_def.h",
@@ -543,9 +553,10 @@ def parse_structs(text: str) -> list[StructDef]:
 
 
 def parse_functions(text: str) -> list[FunctionDef]:
+    """Parse semicolon-terminated SLIC3R_HOST_API prototypes, raising on unreadable ones."""
     functions: list[FunctionDef] = []
     body_text = remove_preprocessor_lines(text)
-    pattern = re.compile(r"SLIC3R_HOST_API\s+([^;]+);", flags=re.S)
+    pattern = re.compile(HOST_API_TOKEN + r"\s+([^;]+);", flags=re.S)
     for match in pattern.finditer(body_text):
         proto = " ".join(match.group(1).split())
         parsed = re.match(r"(.+?)\s*([*]?)\s*([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$", proto)
@@ -555,6 +566,28 @@ def parse_functions(text: str) -> list[FunctionDef]:
         return_type = (ret.strip() + (" *" if star else "")).strip()
         functions.append(FunctionDef(name, return_type, [arg_type(arg) for arg in split_args(args)]))
     return functions
+
+
+def host_export_names() -> list[str]:
+    """Return sorted SLIC3R_HOST_API names from public headers, or raise on an invalid list."""
+    names: set[str] = set()
+    for path in sorted(HEADER_ROOT.rglob("*.h")):
+        text = path.read_text(encoding="utf-8")
+        # Replace comments with whitespace to ignore commented-out declarations
+        # and keep tokens apart, preserving line breaks.
+        text = re.sub(r"/\*.*?\*/|//[^\n]*", lambda match: " " + "\n" * match[0].count("\n"), text, flags=re.S)
+        text = remove_preprocessor_lines(join_continuations(text))
+        functions = parse_functions(text)
+        # Do not silently omit an annotation the parser could not match to a declaration.
+        if len(re.findall(HOST_API_TOKEN, text)) != len(functions):
+            raise ValueError(f"{path}: not every SLIC3R_HOST_API declaration was parsed")
+        for function in functions:
+            if function.c_name in names:
+                raise ValueError(f"{path}: duplicate host function {function.c_name}")
+            names.add(function.c_name)
+    if not names:
+        raise ValueError("No SLIC3R_HOST_API declarations found")
+    return sorted(names)
 
 
 def c_base_type(c_type: str) -> str:
@@ -864,13 +897,24 @@ def generate_abi_catalog() -> str:
     return json.dumps(catalog, indent=2, sort_keys=True) + "\n"
 
 def main() -> int:
+    """Print host export names or generate or check Python bindings as requested."""
     parser = argparse.ArgumentParser(description="Generate Python ctypes bindings for the SuperSlicer C plugin ABI.")
+    parser.add_argument("--host-export-names", action="store_true",
+                        help="print one C host export name per line; write no files and ignore "
+                             "--output, --check, --abi-output and --abi-catalog-output")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="generated Python output path")
     parser.add_argument("--check", action="store_true", help="fail if the output file is not up to date")
     parser.add_argument("--abi-output", type=Path, help="write the C ABI requirements used by these bindings")
     parser.add_argument("--abi-catalog-output", type=Path,
                         help="write the symbol-to-header catalogue used by Python plugin packaging")
     args = parser.parse_args()
+
+    if args.host_export_names:
+        try:
+            print("\n".join(host_export_names()))
+        except ValueError as error:
+            parser.exit(1, f"{error}\n")
+        return 0
 
     generated = generate()
     if args.check:

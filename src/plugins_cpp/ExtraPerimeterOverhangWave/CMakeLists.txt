@@ -16,7 +16,10 @@ target_include_directories(extra_perimeter_overhang_wave_plugin PRIVATE
 if (WIN32)
     target_link_libraries(extra_perimeter_overhang_wave_plugin PRIVATE Slic3r)
 else()
-    target_link_libraries(extra_perimeter_overhang_wave_plugin PRIVATE libslic3r)
+    target_link_libraries(extra_perimeter_overhang_wave_plugin PRIVATE slic3r::plugin_sdk_cpp)
+    if(APPLE)
+        target_link_options(extra_perimeter_overhang_wave_plugin PRIVATE "LINKER:-undefined,dynamic_lookup")
+    endif()
 endif()
 
 set_target_properties(extra_perimeter_overhang_wave_plugin PROPERTIES
