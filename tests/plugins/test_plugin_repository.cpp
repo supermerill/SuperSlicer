@@ -16,6 +16,10 @@
 //   Platform cases -> extract_plugin_archive()
 //     Compare complete local trees. Check that invalid layouts leave the test's
 //     temporary destination empty.
+//   test_plugin_assembler.py -> hidden reader case -> extract_plugin_archive(),
+//   inspect_extracted_plugin()
+//     Compare extracted trees, ABI status and diagnostic counts for specific and combined ZIPs.
+//     Check that macos_arm64 is refused.
 //   Inspection cases -> inspect_extracted_plugin()
 //     Check identity, CPU and embedded versions in extracted or prepared directories,
 //       and report ABI compatibility separately from read errors and mismatches.
@@ -377,6 +381,50 @@ TEST_CASE("Archive extraction checks complete names before writing", "[plugins][
     }
     fs::remove_all(root);
     cleanup.reset();
+}
+
+// Compare extracted trees, ABI status and diagnostic counts in the driver's working directory.
+// The dylib contains macos_arm64 code, but no specific ZIP supplies that target.
+TEST_CASE("Read the assembled plugin with the repository reader", "[.plugin-assembler-reader]")
+{
+    namespace fs = boost::filesystem;
+    using namespace Slic3r::PluginPackage;
+    using Slic3r::PluginExtraction;
+    const std::string prefix = "example_one_1.2+abc_2.7.64.0-alpha+test_";
+    const std::string combined = prefix + "universal.zip";
+    const auto universal = parse_archive_name(combined);
+    REQUIRE(universal);
+    std::string error;
+    for (Target target : {Target::LinuxArm64, Target::MacosX64}) {
+        std::map<std::string, std::string> trees[2];
+        Slic3r::PluginApiCompatibility inspections[2];
+        for (int i = 0; i < 2; ++i) {
+            const std::string archive = i ? combined : prefix + target_directory(target) + ".zip";
+            const auto name = parse_archive_name(archive);
+            REQUIRE(name);
+            const fs::path directory = archive + ".out" + target_directory(target);
+            REQUIRE(fs::create_directory(directory));
+            const auto result = Slic3r::extract_plugin_archive(archive, directory, *name, target, error);
+            INFO(error);
+            REQUIRE(result == PluginExtraction::Extracted);
+            const auto inspection = Slic3r::inspect_extracted_plugin(directory, *name, target, error);
+            INFO(error);
+            REQUIRE(inspection);
+            inspections[i] = *inspection;
+            const std::filesystem::path root(directory.native());
+            for (const auto &item : std::filesystem::recursive_directory_iterator(root))
+                trees[i][item.path().lexically_relative(root).generic_u8string()] =
+                    item.is_directory() ? "/" : read_text_file(item.path().native());
+        }
+        CHECK(trees[1].at(u8"locale/été雪") == u8"café雪");
+        CHECK(trees[0] == trees[1]);
+        CHECK(inspections[0].status == inspections[1].status);
+        CHECK(inspections[0].issues.size() == inspections[1].issues.size());
+    }
+    REQUIRE(fs::create_directory("absent"));
+    CHECK(Slic3r::extract_plugin_archive(combined, "absent", *universal, Target::MacosArm64, error) ==
+          PluginExtraction::MissingTarget);
+    CHECK(fs::is_empty("absent"));
 }
 
 // Construct ArchiveName directly and use literal filenames and payloads to test extraction independently of parse_archive_name().

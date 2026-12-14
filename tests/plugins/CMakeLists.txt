@@ -718,12 +718,19 @@ add_test(NAME plugins_inactive_builder_settings
 set_tests_properties(plugins_inactive_builder_settings PROPERTIES
     ENVIRONMENT "SLIC3R_TEST_WITHOUT_BY_OBJECT=1")
 
-# Hidden probes intentionally stop their process, so a separate driver checks
-# the guard's status and diagnostic without aborting the ordinary plugin suite.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+if(WIN32 AND TARGET python_plugin_loader)
+    set(_assembler_bridge "${_bridge_archive}")
+endif()
+add_test(NAME plugins_assembler
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_assembler.py"
+        "$<TARGET_FILE:${_TEST_NAME}_tests>" ${_assembler_bridge})
+set_tests_properties(plugins_assembler PROPERTIES TIMEOUT 60 LABELS "plugins")
 add_test(NAME plugins_contract_generator
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_contract_generator.py")
 set_tests_properties(plugins_contract_generator PROPERTIES TIMEOUT 60 LABELS "plugins;contracts")
+# Hidden probes intentionally stop their process, so a separate driver checks
+# the guard's status and diagnostic without aborting the ordinary plugin suite.
 add_test(NAME plugins_seam_visibility_guard
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_seam_visibility_guard.py"
         "$<TARGET_FILE:${_TEST_NAME}_tests>")
