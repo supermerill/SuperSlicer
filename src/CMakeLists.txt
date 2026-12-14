@@ -164,7 +164,9 @@ set(SLIC3R_GENERATED_DEFAULT_ACTIVATED_FILE
     "${CMAKE_CURRENT_BINARY_DIR}/generated-resources/plugins/default_activated.ini")
 
 add_subdirectory(plugins_cpp)
-add_subdirectory(plugins_python)
+if(NOT (APPLE AND SLIC3R_MACOS_DISTRIBUTION))
+    add_subdirectory(plugins_python)
+endif()
 
 # A new data directory copies this file before the plugin loader runs. Build
 # its [installed] section from the actual external package list while keeping
