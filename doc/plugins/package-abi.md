@@ -316,10 +316,13 @@ DLL export. Packaging extracts it without loading the library and fails if it
 is absent, malformed, truncated or ambiguous. Keep this header last in the
 export translation unit so all used C contracts are included.
 
-The Python binding generator declares its complete C surface, including header
-dependencies. The runtime package combines these requirements with its native
-ones; repository Python packages conservatively require the whole generated
-surface. This does **not** detect changes to the Python wrappers' own contracts.
+The native Python bridge combines its own C header requirements with those of
+the complete generated bindings, including header dependencies. For each pure
+Python package, `generate_python_plugin_abi.py` instead analyzes the script and
+its local imports against the bindings without running the plugin. Matching
+C ABI versions do not guarantee that Python wrapper methods still accept the
+same arguments or return the same values. See the
+[package guide](package-format.md) for layouts, assembly and publication.
 
 Remote versions remain unchecked until downloaded. Cached incompatible versions
 remain inspectable but cannot be selected for installation. Installation checks
