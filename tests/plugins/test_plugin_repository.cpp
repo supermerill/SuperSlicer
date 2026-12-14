@@ -4,8 +4,11 @@
 ///|/
 
 // These tests exercise the package filesystem protocol and the Python package scan.
-// Windows version checks read a copy of the test executable. The Python bridge test
-// reads the built package and runtime.
+// Windows version checks read a copy of the test executable. The private dependency
+// test uses two real DLLs; the Python bridge test reads the built package and runtime.
+//   prepare_plugin_bundle_cache(), reconcile_installed_plugin_packages(),
+//   load_plugin_packages_from_repository()
+//     Verify a flattened DLL resolves its private import only after the second DLL is present.
 //
 //   Archive cases -> extract_repository_archive() or RepositoryPackageCache::cache_archive()
 //     Check that rejected archives write no extracted content. Inspect the
@@ -791,6 +794,68 @@ TEST_CASE("Python bridge ZIP preserves the runtime API", "[plugins][repository][
     config.installed[name->id] = name->version;
     REQUIRE(Slic3r::reconcile_installed_plugin_packages(data, config, error));
     CHECK(read_text_file(Slic3r::live_plugin_root(data) / name->id / "python/slic3r_api.py") == source);
+}
+#endif
+
+#ifdef _WIN32
+// The dependency is built away from the test executable; this test does not add it to PATH.
+TEST_CASE("A native package resolves a private DLL beside its installed library", "[plugins][repository][loader]")
+{
+    namespace fs = boost::filesystem;
+    using namespace Slic3r;
+    const fs::path root = fs::temp_directory_path() / fs::unique_path("private-%%%%-%%%%");
+    ScopeGuard cleanup([&] { boost::system::error_code ec; fs::remove_all(root, ec); });
+    const fs::path bundles = root / "resources/plugins";
+    fs::create_directories(bundles);
+    const std::string id = "private.probe";
+    const PluginInstalledVersion version{"1.0", "2.7"};
+    const auto target = PluginPackage::process_target();
+    const std::string prefix = "bin/" + PluginPackage::target_directory(target) + "/";
+    fs::path archive = bundles / *PluginPackage::archive_name({id, version, target});
+    const fs::path dependency(SLIC3R_PRIVATE_DEPENDENCY);
+    const fs::path data = root / "data";
+    const fs::path live = live_plugin_root(data);
+    PluginActivationConfig config;
+    config.installed[id] = version;
+    Orchestrator &host = Orchestrator::instance();
+    std::string error;
+    std::vector<ZipEntry> entries{{"description.ini", description_contents(id)},
+                                  {"version.ini", version_contents("1.0", "2.7")},
+                                  {prefix + "plugin.dll", read_text_file(SLIC3R_PRIVATE_CONSUMER)},
+                                  {id + ".py", "__version__ = '99.0'\n"}};
+    for (bool present : {false, true}) {
+        CAPTURE(present);
+        if (present) {
+            // A new version makes reconciliation replace the incomplete installation.
+            fs::remove(archive);
+            config.installed[id].package_version = "1.1";
+            archive = bundles / *PluginPackage::archive_name({id, config.installed[id], target});
+            entries[1].contents = version_contents("1.1", "2.7");
+            entries.push_back({prefix + dependency.filename().string(), read_text_file(dependency)});
+        }
+        REQUIRE(write_zip(archive, entries));
+        REQUIRE(prepare_plugin_bundle_cache(root / "resources", data, config, error));
+        REQUIRE(reconcile_installed_plugin_packages(data, config, error));
+        REQUIRE(fs::is_regular_file(live / id / "plugin.dll"));
+        REQUIRE(fs::is_regular_file(live / id / dependency.filename()) == present);
+        CHECK_FALSE(fs::exists(live / id / "bin"));
+        host.clear_plugin_package_load_reports();
+        load_plugin_packages_from_repository(live, host);
+        const PluginPackageLoadReport *report = host.plugin_package_load_report(id);
+        REQUIRE(report);
+        REQUIRE(report->issues.size() == 1);
+        CHECK(report->issues.front().code == (present ? PluginPackageLoadErrorCode::NoPluginsRegistered :
+                                                       PluginPackageLoadErrorCode::DependencyMissing));
+    }
+    // Rebuild the cache from the installed package alone. Its extra Python script is not the
+    // entry point because the native library takes precedence.
+    fs::remove_all(plugin_cache_root(data));
+    fs::remove(archive);
+    REQUIRE(prepare_plugin_bundle_cache(root / "resources", data, config, error));
+    const fs::path restored = repository_package_cache_path(data, RepositoryPackageType::Plugin, id, "1.1", "2.7");
+    CHECK(fs::is_regular_file(restored / dependency.filename()));
+    CHECK(read_text_file(restored / (id + ".py")) == "__version__ = '99.0'\n");
+    host.clear_plugin_package_load_reports();
 }
 #endif
 

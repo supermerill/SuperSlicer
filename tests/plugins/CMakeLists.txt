@@ -311,6 +311,20 @@ target_compile_definitions(plugin_loader_long_api_table_fixture PRIVATE
 target_include_directories(plugin_loader_long_api_table_fixture PRIVATE ../..)
 set_target_properties(plugin_loader_long_api_table_fixture PROPERTIES FOLDER "tests/plugins")
 
+if (WIN32)
+    add_library(plugin_private_dependency SHARED plugin_private_dependency.cpp)
+    set_target_properties(plugin_private_dependency PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+        "${CMAKE_CURRENT_BINARY_DIR}/private_dependency")
+    add_library(plugin_private_consumer SHARED plugin_loader_fixture.cpp)
+    target_compile_definitions(plugin_private_consumer PRIVATE SLIC3R_PLUGIN_EXPORTS SLIC3R_TEST_PRIVATE_DEPENDENCY)
+    target_include_directories(plugin_private_consumer PRIVATE ../..)
+    target_link_libraries(plugin_private_consumer PRIVATE plugin_private_dependency)
+    add_dependencies(${_TEST_NAME}_tests plugin_private_consumer)
+    target_compile_definitions(${_TEST_NAME}_tests PRIVATE
+        SLIC3R_PRIVATE_CONSUMER=R"\($<TARGET_FILE:plugin_private_consumer>\)"
+        SLIC3R_PRIVATE_DEPENDENCY=R"\($<TARGET_FILE:plugin_private_dependency>\)")
+endif()
+
 add_library(plugin_loader_throw_register_fixture SHARED plugin_loader_fixture.cpp)
 target_compile_definitions(plugin_loader_throw_register_fixture PRIVATE
     SLIC3R_PLUGIN_EXPORTS

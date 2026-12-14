@@ -270,6 +270,7 @@ bool is_python_plugin_package(const boost::filesystem::path &package_root);
 // report. Close a module rejected before registration. After a registration
 // attempt, keep the loader's handle unless the package is non-internal and the
 // package load report lists no registered plugin ids.
+// On Windows, dependency lookup uses the library's directory instead of the executable's.
 void load_plugin_library(const boost::filesystem::path &plugin_path,
                          const boost::filesystem::path &package_root,
                          const std::string &package_id,
@@ -489,7 +490,9 @@ void load_plugin_library(const boost::filesystem::path &plugin_path,
     }
 #ifdef _WIN32
     static std::vector<HMODULE> loaded_modules;
-    HMODULE module = LoadLibraryW(plugin_path.wstring().c_str());
+    // Search beside the plugin for private DLLs without changing the process search path.
+    HMODULE module = LoadLibraryExW(boost::filesystem::absolute(plugin_path).wstring().c_str(),
+                                    nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (module == NULL) {
         const DWORD error_code = GetLastError();
         PluginPackageLoadIssue issue;
