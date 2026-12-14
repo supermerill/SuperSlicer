@@ -1,0 +1,10 @@
+# Only remove the previous filename recorded by this producer in this configuration.
+get_filename_component(_directory "${ARCHIVE}" DIRECTORY)
+get_filename_component(_name "${ARCHIVE}" NAME)
+if (EXISTS "${RECORD}")
+    file(READ "${RECORD}" _previous)
+    if (NOT _previous STREQUAL _name AND _previous MATCHES "^[A-Za-z0-9._+-]+\\.zip$")
+        file(REMOVE "${_directory}/${_previous}")
+    endif()
+endif()
+file(WRITE "${RECORD}" "${_name}")

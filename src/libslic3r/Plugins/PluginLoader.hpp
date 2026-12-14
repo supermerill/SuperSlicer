@@ -6,7 +6,9 @@
 #ifndef plugins_pluginloader_hpp_
 #define plugins_pluginloader_hpp_
 
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 
 #include "PluginActivationConfig.hpp"
@@ -56,12 +58,15 @@ bool resolve_plugin_startup_activation_config(const boost::filesystem::path &dat
 // startup log and may leave it unconsumed.
 std::optional<PluginActivationStartupError> take_plugin_activation_startup_error();
 
-// Load every installed package found directly below repository and retain one
-// PluginPackageLoadReport per attempted package in orchestrator. The normal
-// startup uses this after applying package changes; tests and small host tools
-// may use it to validate an isolated repository.
+// Scan package directories directly below repository and record load diagnostics
+// in orchestrator. Load eligible native libraries and leave scripts to the Python runtime.
+// The caller supplies reserved and ready_exact; empty defaults suit an isolated repository.
+// A reserved native library loads only if ready_exact contains its exact id and it passes
+// the manifest, version, bundled_exact and ABI checks. Ordinary packages do not need this.
 void load_plugin_packages_from_repository(const boost::filesystem::path &repository,
-                                          Orchestrator &orchestrator);
+                                          Orchestrator &orchestrator,
+                                          const std::map<std::string, PluginInstalledVersion> &reserved = {},
+                                          const std::set<std::string> &ready_exact = {});
 
 // Register built-in plugins, load plugin libraries from the runtime plugin
 // repository, activate the configured subset, then initialize active plugins.

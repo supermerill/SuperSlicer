@@ -6,17 +6,19 @@
 // The cache in RepositoryPackageCache.hpp imports vendor profiles and plugins for the updater.
 // It validates a staged copy before publication so a failed validation leaves published versions intact.
 //
-//   inspect_extracted_plugin(): independently check a platform ZIP after extraction.
-//     Compare both INI files with the archive name before checking one payload branch.
-//     read_python_plugin_version(): inspect only the script the loader would run.
-//     check_binary(): reject a native library with the wrong format or CPU for the target.
-//     read_native_plugin_version(): read available versions without loading the library.
-//       read_plugin_binary_version(): scan for portable fixed-size version records.
-//     Compare any embedded versions with version.ini and return the ABI result.
-//   cache_archive(): extract into a temporary directory and locate the package.
-//     cache_source(): inspect the package and check its identity and versions.
-//       publish(): stage and validate one version before publishing it.
-//         write_plugin_version_file(): complete the plugin's version.ini in the staged copy.
+//   cache_archive() (plugin ZIP): check name and target, extract, inspect, then publish.
+//     extract_plugin_archive() selects and flattens one platform.
+//     inspect_extracted_plugin() compares both INI files with the archive name, then checks one
+//     payload branch, compares embedded versions with version.ini and returns the ABI result.
+//       read_python_plugin_version() inspects only the script the loader would run.
+//       check_binary() rejects a native library with the wrong format or CPU for the target.
+//       read_native_plugin_version() reads available versions without loading the library.
+//         read_plugin_binary_version() scans for portable fixed-size version records.
+//     publish() stages, validates and publishes one version.
+//       write_plugin_version_file() completes version.ini during plugin staging.
+//   cache_archive() (vendor ZIP): call extract_repository_archive(), locate the package root or
+//   its single subdirectory, then call cache_source().
+//   cache_simple() / cache_package_directory() -> cache_source() inspects and calls publish().
 //   normalize_vendor_profile(): apply defaults during inspection and staging.
 //     For vendor profiles and incomplete plugin manifests, read_package_ini() and
 //     write_package_ini() open native paths so Windows bypasses the system code page.
@@ -140,6 +142,9 @@ bool merge_plugin_version_source(RepositoryPackageVersion &version,
                                  const RepositoryPackageVersion &source,
                                  const std::string &source_name,
                                  std::string &error_message);
+// Merge versions from version.ini, native library, Python entry script and expected versions.
+// Skip scripts when expected versions are given and a native library exists.
+// Return false on a read error, conflicting values or an unparsable version.
 bool resolve_plugin_version(const boost::filesystem::path &source,
                             const std::string &id,
                             const std::optional<RepositoryPackageExpectation> &expected,
@@ -763,7 +768,9 @@ bool resolve_plugin_version(const boost::filesystem::path &source,
         !read_native_plugin_version(library, native_version, error_message))
         return false;
     const boost::filesystem::path python_entry = find_plugin_python_entry(source, id, /*check_directory=*/true);
-    if (!python_entry.empty()) {
+    // A selected native installation can ship scripts that are not entry points.
+    // Manual folders without an expected version still check both metadata sources.
+    if (!python_entry.empty() && !(expected && boost::filesystem::is_regular_file(library))) {
         RepositoryPackageVersion python_version;
         if (!read_python_plugin_version(python_entry, python_version, error_message) ||
             !merge_plugin_version_source(native_version, python_version, "Python metadata", error_message))
@@ -953,7 +960,7 @@ bool PluginRepositoryPackageCacheAdapter::inspect(
     }
     apply_description_defaults(description);
     if (expected && (expected->type != RepositoryPackageType::Plugin || description.id != expected->id)) {
-        error_message = "Plugin package identity does not match its repository tag.";
+        error_message = "Plugin package identity does not match the selected installation.";
         return false;
     }
     return plugin_has_supported_payload(source, description.id, error_message) &&
@@ -1000,7 +1007,7 @@ bool PluginRepositoryPackageCacheAdapter::validate(
 
 std::optional<PluginApiCompatibility> inspect_extracted_plugin(
     const boost::filesystem::path &root, const PluginPackage::ArchiveName &name,
-    PluginPackage::Target target, std::string &error_message)
+    PluginPackage::Target target, std::string &error_message, RepositoryDescription *checked)
 {
     std::string contents;
     RepositoryDescription description;
@@ -1052,12 +1059,15 @@ std::optional<PluginApiCompatibility> inspect_extracted_plugin(
     RepositoryPackageVersion expected{metadata.package_version, metadata.slicer_version};
     if (!merge_plugin_version_source(expected, embedded, python ? "Python script" : "native library", error_message))
         return std::nullopt;
+    if (checked)
+        *checked = std::move(description);
     return std::move(metadata.compatibility);
 }
 
 RepositoryPackageCache::RepositoryPackageCache(boost::filesystem::path data_directory,
-                                               const RepositoryPackageCacheAdapter &adapter)
-    : m_data_directory(std::move(data_directory)), m_adapter(adapter)
+                                               const RepositoryPackageCacheAdapter &adapter,
+                                               std::map<std::string, PluginInstalledVersion> reserved)
+    : m_data_directory(std::move(data_directory)), m_adapter(adapter), m_reserved(std::move(reserved))
 {
 }
 
@@ -1127,6 +1137,10 @@ boost::filesystem::path RepositoryPackageCache::version_directory(const std::str
 bool RepositoryPackageCache::save_repository_description(const RepositoryDescription &description,
                                                          std::string &error_message) const
 {
+    if (is_reserved_plugin_id(m_reserved, description.id)) {
+        error_message = "The application owns the description of system package '" + description.id + "'.";
+        return false;
+    }
     if (description.type != m_adapter.package_type() || description.id.empty()) {
         error_message = "Repository description has the wrong package type or no id.";
         return false;
@@ -1168,8 +1182,43 @@ bool RepositoryPackageCache::cache_archive(const boost::filesystem::path &archiv
     const boost::filesystem::path extraction = type_directory() /
         boost::filesystem::unique_path(".extract-%%%%-%%%%");
     try {
-        // Only flat local plugins without description.ini use the sanitized archive stem as ID.
-        // Presets use the profile ID.
+        if (m_adapter.package_type() == RepositoryPackageType::Plugin) {
+            const std::string filename = expected ? expected->asset_name : archive_path.filename().string();
+            const auto name = PluginPackage::parse_archive_name(filename);
+            if (!name || (expected && (expected->type != RepositoryPackageType::Plugin ||
+                expected->id != name->id || expected->version.package_version != name->version.package_version ||
+                expected->version.slicer_version != name->version.slicer_version))) {
+                error_message = "Invalid or mismatched plugin archive name: " + filename;
+                return false;
+            }
+            const PluginPackage::Target target = PluginPackage::process_target();
+            if (name->target && *name->target != target) {
+                error_message = "Plugin archive is for another platform: " + filename;
+                return false;
+            }
+            // Own a fresh directory before extracting so cleanup cannot remove another import.
+            boost::filesystem::create_directories(type_directory());
+            if (!boost::filesystem::create_directory(extraction)) {
+                error_message = "Cannot reserve plugin extraction directory.";
+                return false;
+            }
+            ScopeGuard cleanup([&extraction] {
+                boost::system::error_code ec;
+                boost::filesystem::remove_all(extraction, ec);
+                if (ec)
+                    BOOST_LOG_TRIVIAL(warning) << "Cannot remove " << extraction << ": " << ec.message();
+            });
+            RepositoryDescription description;
+            if (extract_plugin_archive(archive_path, extraction, *name, target, error_message) !=
+                    PluginExtraction::Extracted ||
+                !inspect_extracted_plugin(extraction, *name, target, error_message, &description))
+                return false;
+            apply_description_defaults(description);
+            const RepositoryPackageVersion version{name->version.package_version, name->version.slicer_version};
+            return publish(extraction, RepositoryPackageSource::Package, description, version, cached, error_message);
+        }
+
+        // Vendor profiles may be inside the directory added by GitHub.
         const boost::filesystem::path root =
             expected ? extraction : extraction / safe_id(archive_path.stem().string());
         if (!extract_repository_archive(archive_path, root, error_message)) {
@@ -1204,7 +1253,8 @@ bool RepositoryPackageCache::cache_archive(const boost::filesystem::path &archiv
         return succeeded;
     } catch (const boost::filesystem::filesystem_error &error) {
         boost::system::error_code ignored_error;
-        boost::filesystem::remove_all(extraction, ignored_error);
+        if (m_adapter.package_type() == RepositoryPackageType::Vendor)
+            boost::filesystem::remove_all(extraction, ignored_error);
         error_message = error.what();
         return false;
     }
@@ -1245,6 +1295,10 @@ bool RepositoryPackageCache::publish(const boost::filesystem::path &source,
                                      RepositoryCachedVersion &cached,
                                      std::string &error_message) const
 {
+    if (is_reserved_plugin_id(m_reserved, description.id)) {
+        error_message = "The application owns system package '" + description.id + "'.";
+        return false;
+    }
     const boost::filesystem::path root = repository_directory(description.id);
     const boost::filesystem::path destination = version_directory(
         description.id, version.package_version, version.slicer_version);

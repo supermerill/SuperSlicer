@@ -3,9 +3,10 @@
 // refresh_plugin_releases with one cache directory per repository and target;
 // the cache file is directory/releases.json. Keep the transport and objects
 // referenced by reserve and finished alive until finished runs. On success,
-// pass the rows to replace_plugin_releases while holding the lock that protects
-// a shared PluginSync, then optionally call plugin_release_changelogs. Each row
-// describes the ZIP chosen by filename, not its contents or ABI.
+// call replace_plugin_releases on a copy of PluginSync outside the model lock
+// (sorting reads local files), publish it under the lock, then optionally call
+// plugin_release_changelogs. Each row describes the ZIP chosen by filename,
+// not its contents or ABI.
 
 #ifndef slic3r_Updater_PluginReleaseService_hpp_
 #define slic3r_Updater_PluginReleaseService_hpp_

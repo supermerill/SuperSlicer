@@ -148,6 +148,11 @@ protected:
     // unrestricted because they may implement their own rate policy.
     bool has_api_request_slot(const std::string &url);
 
+    // Return a one-shot completion callback holding an executor token so shutdown waits until
+    // all copies are destroyed. An empty result means shutdown refused the token and already
+    // called finished(PreparationRejected) and finish_sync() inline.
+    RepositoryRefreshFinishedFn begin_repository_refresh(RepositoryRefreshFinishedFn finished);
+
     // Refreshes one repository's tags. GitHub advances by one historical page
     // per 24 hours and rereads page one immediately when an overlap indicates
     // new releases; force bypasses only the daily delay. Other hosts fetch all

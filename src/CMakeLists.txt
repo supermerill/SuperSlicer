@@ -253,11 +253,12 @@ if (WIN32)
 	
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/libslic3r/libslic3r_version.h.in ${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h @ONLY)
 
+    get_property(_plugin_targets GLOBAL PROPERTY SLIC3R_PLUGIN_PACKAGE_TARGETS)
     if (SLIC3R_GUI)
         add_executable(Slic3r_app_gui WIN32 PrusaSlicer_app_msvc.cpp ${CMAKE_CURRENT_BINARY_DIR}/${SLIC3R_APP_KEY}.rc)
         target_include_directories(Slic3r_app_gui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
         target_compile_definitions(Slic3r_app_gui PRIVATE -DSLIC3R_WRAPPER_NOCONSOLE)
-        add_dependencies(Slic3r_app_gui Slic3r)
+        add_dependencies(Slic3r_app_gui Slic3r ${_plugin_targets})
         set_target_properties(Slic3r_app_gui PROPERTIES
             OUTPUT_NAME ${SLIC3R_APP_CMD}
             PDB_NAME "${SLIC3R_APP_CMD}_app_gui"
@@ -268,7 +269,7 @@ if (WIN32)
     add_executable(Slic3r_app_console PrusaSlicer_app_msvc.cpp ${CMAKE_CURRENT_BINARY_DIR}/${SLIC3R_APP_KEY}.rc)
     target_include_directories(Slic3r_app_console PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
     target_compile_definitions(Slic3r_app_console PRIVATE -DSLIC3R_WRAPPER_CONSOLE)
-    add_dependencies(Slic3r_app_console Slic3r)
+    add_dependencies(Slic3r_app_console Slic3r ${_plugin_targets})
     set_target_properties(Slic3r_app_console PROPERTIES
         OUTPUT_NAME "${SLIC3R_APP_CMD}_console"
         ARCHIVE_OUTPUT_NAME "${SLIC3R_APP_CMD}_console_app")

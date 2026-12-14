@@ -8,8 +8,9 @@
 // package versions and cache/install operations remain separate from the
 // activated.ini integrity rules defined by PluginActivationConfig.
 // At startup, call the prepare_plugin_bundle_cache overload that takes PluginActivationConfig.
-// Reconcile exact system packages separately, then pass the merged selections
-// to reconcile_installed_plugin_packages before scanning for plugins.
+// Pass published_exact from prepare_plugin_bundle_cache to
+// reconcile_bundled_exact_plugin_packages, then run general reconciliation on
+// the merged selections; general reconciliation ignores reserved ids.
 // To unpack a platform-specific or universal ZIP separately, parse the ZIP
 // filename with PluginPackage::parse_archive_name() and check that parsing
 // succeeded. Then pass the archive path, the parsed ArchiveName and the
@@ -19,6 +20,7 @@
 #define plugins_pluginrepository_hpp_
 
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -77,9 +79,9 @@ bool parse_repository_description(const std::string &contents,
                                   RepositoryDescription &description,
                                   std::string &error_message);
 
-// GitHub tags use "package_version=slicer_version" for both vendors and
-// plugins. Invalid tags are ignored so one malformed release cannot block a
-// complete repository refresh.
+// Parse the GitHub tags catalogue (name and zipball_url) used for vendor
+// profiles. Tags use "package_version=slicer_version"; invalid tags are
+// ignored so one malformed entry does not block a refresh.
 bool parse_repository_versions(const std::string &json,
                                std::vector<RepositoryPackageVersion> &versions,
                                std::string &error_message);
@@ -141,27 +143,37 @@ PluginExtraction extract_plugin_archive(const boost::filesystem::path &archive_p
 bool prepare_plugin_cache(const boost::filesystem::path &data_directory,
                           std::string &error_message);
 
-// Prepare the current cache layout and extract shipped ZIP bundles. The plugin
-// loader calls this once during application startup. After a layout purge,
-// desired live packages are recached before startup reconciliation validates
-// the complete [installed] set.
+// Prepare the layout and pick the exact-target ZIP over universal by name for each
+// package/slicer version pair, with no fallback if it is rejected. Log individual
+// package errors and continue; return false with error_message on layout, enumeration
+// or post-purge selection read failures. After a purge, restore only ordinary selected
+// live packages not already supplied by a valid ZIP.
 bool prepare_plugin_bundle_cache(const boost::filesystem::path &resources_directory,
                                  const boost::filesystem::path &data_directory,
                                  std::string &error_message);
 
 // Startup has already parsed and possibly sanitized activated.ini. Supplying
 // that desired state keeps a cache-layout rebuild from reparsing the preserved
-// partial file with the strict mutation reader.
+// partial file with the strict mutation reader. Supply the reserved versions in
+// activation_config.bundled_exact. If non-null, published_exact is cleared and
+// lists reserved ids published from ZIPs to the cache, not load eligibility.
 bool prepare_plugin_bundle_cache(const boost::filesystem::path &resources_directory,
                                  const boost::filesystem::path &data_directory,
                                  const PluginActivationConfig &activation_config,
-                                 std::string &error_message);
+                                 std::string &error_message,
+                                 std::set<std::string> *published_exact = nullptr);
+
+// Match reserved ids exactly on Linux. Ignore ASCII case on Windows and macOS,
+// even on case-sensitive volumes. Windows also ignores trailing dots and spaces.
+bool is_reserved_plugin_id(const std::map<std::string, PluginInstalledVersion> &reserved,
+                           const std::string &id);
 
 // Validate and publish one downloaded plugin archive into the versioned cache.
-// The archive may either contain the package directly or use the single root
-// directory added by GitHub ZIP downloads.
+// Check the original asset name against the selected id and versions, not the temporary path.
+// Return true on success, or false with error_message on failure.
 bool cache_plugin_package_archive(const boost::filesystem::path &data_directory,
                                   const boost::filesystem::path &archive_path,
+                                  const std::string &asset_name,
                                   const std::string &package_name,
                                   const std::string &package_version,
                                   const std::string &slicer_version,
@@ -187,12 +199,17 @@ bool bundled_exact_plugin_package_is_valid(const boost::filesystem::path &data_d
                                            const PluginInstalledVersion &version,
                                            std::string &error_message);
 
-// Publish only the system-owned package set. Other live packages are never
-// inspected or removed, which makes this safe even when activated.ini could
-// only be read through the startup recovery path.
+// Publish only the system-owned package set without inspecting or removing other
+// live packages, which stays safe after startup recovery of activated.ini.
+// Pass this startup's ZIP-published ids in published_exact; on return it keeps
+// only committed replacements (empty if the transaction fails). Skipped packages
+// leave their destination untouched and not loadable. A failed commit rolls back
+// and sets error_message; an incomplete rollback throws RuntimeError. Return true
+// only when diagnostics is empty.
 bool reconcile_bundled_exact_plugin_packages(
     const boost::filesystem::path &data_directory,
     const std::map<std::string, PluginInstalledVersion> &packages,
+    std::set<std::string> &published_exact,
     std::vector<std::string> &diagnostics,
     std::string &error_message);
 

@@ -159,7 +159,9 @@ jobs:
     - name: copy new resources
       working-directory: ./build
       shell: cmd
-      run: xcopy /RCYIE ..\resources package\resources
+      run: |
+        xcopy /RCYIE ..\resources package\resources
+        xcopy /RYIE src\Debug\resources\plugins package\resources\plugins
     - name: copy profiles from registered github repositories
       working-directory: ./build
       shell: cmd

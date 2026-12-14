@@ -4,11 +4,12 @@
 ///|/
 
 // These tests exercise the package filesystem protocol and the Python package scan.
-// Filesystem cases use stand-in files except for Windows version checks, which read a copy
-// of the test executable. Only Python scan and load cases use the test runtime.
+// Windows version checks read a copy of the test executable. The Python bridge test
+// reads the built package and runtime.
 //
 //   Archive cases -> extract_repository_archive() or RepositoryPackageCache::cache_archive()
-//     Check rejection before writing. Inspect the vendor's default full_name and the versions in the cached INI files.
+//     Check that rejected archives write no extracted content. Inspect the
+//     vendor's default full_name and the versions in the cached INI files.
 //   Platform cases -> extract_plugin_archive()
 //     Compare complete local trees. Check that invalid layouts leave the test's
 //     temporary destination empty.
@@ -722,6 +723,7 @@ TEST_CASE("Archive imports normalize INI files below Unicode directories", "[plu
         CHECK(profile.find("slicer_version=2.7.63.0") != std::string::npos);
     }
     SECTION("Incomplete plugin manifest") {
+        const fs::path archive = root / "example_1.4.0_2.7.63.0_universal.zip";
         const std::string abi = "slic3r_plugin_types.h=" + std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR) +
                                 "." + std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR);
         REQUIRE(write_zip(archive, {{"description.ini", description_contents("example")},
@@ -729,6 +731,13 @@ TEST_CASE("Archive imports normalize INI files below Unicode directories", "[plu
                                     {"version.ini", "[plugin]\npackage_version=1.4.0\n[abi]\n" + abi + "\n"}}));
         Slic3r::RepositoryPackageCache cache(root / "data", Slic3r::plugin_repository_cache_adapter());
         REQUIRE(cache.prepare_layout(purged, error));
+        CHECK_FALSE(cache.cache_archive(archive, std::nullopt, cached, error));
+        CHECK(error.find("slicer_version") != std::string::npos);
+        // A complete replacement must keep the slic3r_plugin_types.h ABI key under a Unicode path.
+        fs::remove(archive);
+        REQUIRE(write_zip(archive, {{"description.ini", description_contents("example")},
+                                    {"plugin.py", "__slicer_version__ = '2.7.63.0'\n"},
+                                    {"version.ini", "[plugin]\npackage_version=1.4.0\nslicer_version=2.7.63.0\n[abi]\n" + abi + "\n"}}));
         const bool imported = cache.cache_archive(archive, std::nullopt, cached, error);
         INFO(error);
         REQUIRE(imported);
@@ -754,6 +763,125 @@ TEST_CASE("Archive imports normalize INI files below Unicode directories", "[plu
     cleanup.reset();
 }
 
+#ifdef SLIC3R_TEST_BRIDGE_ARCHIVE
+// Check that the bridge ZIP target matches the running process and that
+// slic3r_api.py is byte-identical in the cache and after installation.
+TEST_CASE("Python bridge ZIP preserves the runtime API", "[plugins][repository][plugin-package-name][python]")
+{
+    namespace fs = boost::filesystem;
+    const fs::path archive(SLIC3R_TEST_BRIDGE_ARCHIVE);
+    const auto name = Slic3r::PluginPackage::parse_archive_name(archive.filename().string());
+    REQUIRE(name);
+    CHECK(name->target == Slic3r::PluginPackage::process_target());
+    const fs::path data = fs::temp_directory_path() / fs::unique_path("bridge-%%%%-%%%%");
+    Slic3r::ScopeGuard cleanup([&] { fs::remove_all(data); });
+    Slic3r::RepositoryPackageCache cache(data, Slic3r::plugin_repository_cache_adapter());
+    Slic3r::RepositoryCachedVersion cached;
+    bool purged = false;
+    std::string error;
+    REQUIRE(cache.prepare_layout(purged, error));
+    const bool success = cache.cache_archive(archive, std::nullopt, cached, error);
+    INFO(error);
+    REQUIRE(success);
+    const std::string source = read_text_file(SLIC3R_TEST_BRIDGE_API);
+    REQUIRE_FALSE(source.empty());
+    CHECK(read_text_file(cached.directory / "python/slic3r_api.py") == source);
+    CHECK_FALSE(fs::exists(cached.directory / "bin"));
+    Slic3r::PluginActivationConfig config;
+    config.installed[name->id] = name->version;
+    REQUIRE(Slic3r::reconcile_installed_plugin_packages(data, config, error));
+    CHECK(read_text_file(Slic3r::live_plugin_root(data) / name->id / "python/slic3r_api.py") == source);
+}
+#endif
+
+// The missing layout marker triggers a purge on first use. Check both ZIP
+// creation orders and rejection of a corrupted exact ZIP without fallback or
+// overwriting published content.
+TEST_CASE("Bundled plugin variants are selected before inspection", "[plugins][repository][plugin-layout]")
+{
+    namespace fs = boost::filesystem;
+    namespace package = Slic3r::PluginPackage;
+    const bool exact_first = GENERATE(false, true);
+    const fs::path root = fs::temp_directory_path() / fs::unique_path("variants-%%%%-%%%%");
+    Slic3r::ScopeGuard cleanup([&] { fs::remove_all(root); });
+    const fs::path bundles = root / "resources/plugins";
+    fs::create_directories(bundles);
+    const fs::path data = root / "data";
+    const auto target = package::process_target();
+    const Slic3r::PluginInstalledVersion version{"1.0", "2.7"};
+    const fs::path exact = bundles / *package::archive_name({"probe", version, target});
+    const fs::path universal = bundles / "probe_1.0_2.7_universal.zip";
+    const std::string library = "bin/" + package::target_directory(target) + "/" + plugin_library_filename();
+    std::vector<ZipEntry> native{{"description.ini", description_contents("probe") + "bundled_exact = 1\n"},
+                                 {"version.ini", version_contents("1.0", "2.7")},
+                                 {library, read_text_file(SLIC3R_TEST_PLUGIN_SHORT_API_TABLE_DLL)}};
+    const std::vector<ZipEntry> script{{"description.ini", description_contents("probe")},
+                                      {"version.ini", version_contents("1.0", "2.7")}, {"plugin.py", "# fallback"}};
+    for (bool specific : {exact_first, !exact_first})
+        REQUIRE(write_zip(specific ? exact : universal, specific ? native : script));
+    Slic3r::RepositoryPackageCache cache(data, Slic3r::plugin_repository_cache_adapter());
+    const fs::path cached = cache.version_directory("probe", "1.0", "2.7");
+    Slic3r::PluginActivationConfig config;
+    config.installed["probe"] = version;
+    config.bundled_exact["probe"] = version;
+    std::set<std::string> ready;
+    const fs::path live = Slic3r::live_plugin_root(data) / "probe";
+    fs::create_directories(live);
+    for (const ZipEntry &entry : script)
+        boost::nowide::ofstream((live / entry.name).string()) << entry.contents;
+    std::string error;
+    REQUIRE(Slic3r::prepare_plugin_bundle_cache(root / "resources", data, config, error, &ready));
+    REQUIRE(ready.count("probe") == 1);
+    REQUIRE(read_text_file(cached / plugin_library_filename()) == native.back().contents);
+    CHECK_FALSE(fs::exists(cached / "plugin.py"));
+    std::vector<std::string> diagnostics;
+    REQUIRE(Slic3r::reconcile_bundled_exact_plugin_packages(data, config.bundled_exact, ready, diagnostics, error));
+    REQUIRE(diagnostics.empty());
+    REQUIRE(Slic3r::reconcile_installed_plugin_packages(data, config, error));
+
+    fs::remove(exact);
+    native.back().contents = "not a library";
+    REQUIRE(write_zip(exact, native));
+    REQUIRE(write_zip(bundles / "neighbor_1.0_2.7_universal.zip", {
+        {"description.ini", description_contents("neighbor")}, {"version.ini", version_contents("1.0", "2.7")},
+        {"plugin.py", "# independent"}}));
+    config.installed["neighbor"] = version;
+    REQUIRE(Slic3r::prepare_plugin_bundle_cache(root / "resources", data, config, error, &ready));
+    CHECK(ready.empty());
+    CHECK_FALSE(Slic3r::reconcile_bundled_exact_plugin_packages(data, config.bundled_exact, ready, diagnostics, error));
+    CHECK(ready.empty());
+    REQUIRE(Slic3r::reconcile_installed_plugin_packages(data, config, error));
+    CHECK(read_text_file(live.parent_path() / "neighbor/plugin.py") == "# independent");
+    CHECK(fs::exists(cache.version_directory("neighbor", "1.0", "2.7") / "plugin.py"));
+    CHECK_FALSE(fs::exists(cached / "plugin.py"));
+    CHECK(read_text_file(cached / plugin_library_filename()) == read_text_file(live / plugin_library_filename()));
+    Slic3r::RepositoryCachedVersion rejected;
+    CHECK_FALSE(cache.cache_archive(exact, std::nullopt, rejected, error));
+    CHECK(error.find("library") != std::string::npos);
+    // The local path may be arbitrary for downloads, but the selected identity may not change.
+    Slic3r::RepositoryPackageExpectation expected;
+    expected.id = "probe";
+    expected.version = {"1.1", "2.7"};
+    expected.asset_name = universal.filename().string();
+    CHECK_FALSE(cache.cache_archive(universal, expected, rejected, error));
+    CHECK(error.find("mismatched") != std::string::npos);
+    const auto foreign = target == package::Target::LinuxArm64 ? package::Target::WindowsX64 : package::Target::LinuxArm64;
+    const fs::path other = bundles / *package::archive_name({"probe", version, foreign});
+    const std::string other_library = "bin/" + package::target_directory(foreign) + "/" +
+                                      std::string(package::library_name(foreign));
+    native.back().name = other_library;
+    REQUIRE(write_zip(other, native));
+    CHECK_FALSE(cache.cache_archive(other, std::nullopt, rejected, error));
+    CHECK(error.find("another platform") != std::string::npos);
+    fs::remove(universal);
+    REQUIRE(write_zip(universal, native));
+    CHECK_FALSE(cache.cache_archive(universal, std::nullopt, rejected, error));
+    CHECK(error.find("lacks the requested platform") != std::string::npos);
+    CHECK(read_text_file(cached / plugin_library_filename()) == read_text_file(live / plugin_library_filename()));
+    for (const fs::directory_entry &entry : fs::directory_iterator(cache.type_directory()))
+        CHECK(entry.path().filename().string().find(".extract-") != 0);
+}
+
 TEST_CASE("Plugin bundles separate generic description from generated version metadata", "[plugins][repository]")
 {
     const boost::filesystem::path root = boost::filesystem::temp_directory_path() /
@@ -764,9 +892,10 @@ TEST_CASE("Plugin bundles separate generic description from generated version me
     const std::string package_name = "example_plugin";
     const std::string package_version = "1.2.3.4";
     const std::string slicer_version = "2.7.63.0";
-    const boost::filesystem::path archive_path = archive_directory / (package_name + "_" + package_version + "_" + slicer_version + ".zip");
+    const boost::filesystem::path archive_path = archive_directory / (package_name + "_" + package_version + "_" + slicer_version + "_universal.zip");
     boost::filesystem::create_directories(archive_directory);
-    REQUIRE(write_zip(archive_path, {{plugin_library_filename(), "library"},
+    REQUIRE(write_zip(archive_path, {{"plugin.py", "# script"},
+                                     {"version.ini", version_contents(package_version, slicer_version)},
                                      {"description.ini", description_contents(package_name)}}));
 
     std::string error_message;
@@ -774,7 +903,7 @@ TEST_CASE("Plugin bundles separate generic description from generated version me
     const boost::filesystem::path cached_package = Slic3r::repository_package_cache_path(
         data_directory, Slic3r::RepositoryPackageType::Plugin,
         package_name, package_version, slicer_version);
-    CHECK(boost::filesystem::exists(cached_package / plugin_library_filename()));
+    CHECK(boost::filesystem::exists(cached_package / "plugin.py"));
     CHECK(boost::filesystem::exists(cached_package / "description.ini"));
     CHECK(read_text_file(cached_package / "description.ini").find("package_version") == std::string::npos);
     CHECK(read_text_file(cached_package / "description.ini").find("slicer_version") == std::string::npos);
@@ -805,10 +934,15 @@ TEST_CASE("Plugin bundle extraction rejects malformed archives and Zip Slip", "[
     boost::filesystem::create_directories(archive_directory);
 
     REQUIRE(write_zip(archive_directory / "invalid-name.zip", {{plugin_library_filename(), "library"}}));
-    REQUIRE(write_zip(archive_directory / "unsafe_1.2.3.4_2.7.63.0.zip", {{"../outside.txt", "unsafe"}}));
+    const auto unsafe = archive_directory / "unsafe_1.2.3.4_2.7.63.0_universal.zip";
+    REQUIRE(write_zip(unsafe, {{"../outside.txt", "unsafe"}}));
 
     std::string error_message;
-    CHECK_FALSE(Slic3r::prepare_plugin_bundle_cache(resources_directory, data_directory, error_message));
+    CHECK(Slic3r::prepare_plugin_bundle_cache(resources_directory, data_directory, error_message));
+    Slic3r::RepositoryPackageCache cache(data_directory, Slic3r::plugin_repository_cache_adapter());
+    Slic3r::RepositoryCachedVersion rejected;
+    CHECK_FALSE(cache.cache_archive(unsafe, std::nullopt, rejected, error_message));
+    CHECK(error_message.find("unsafe entry") != std::string::npos);
     CHECK_FALSE(boost::filesystem::exists(root / "outside.txt"));
     CHECK_FALSE(boost::filesystem::exists(Slic3r::repository_package_cache_path(
         data_directory, Slic3r::RepositoryPackageType::Plugin,
@@ -826,8 +960,8 @@ TEST_CASE("Incompatible plugin manifests survive caching but prevent publication
     boost::filesystem::create_directories(resources / "plugins");
     const std::string manifest = "[plugin]\npackage_version = 1.0.0\nslicer_version = 9999.0.0\n"
         "[abi]\nslic3r_plugin_types.h = 99.0\nsteps/slic3r_step_post_perimeter.h = 1.0\n";
-    REQUIRE(write_zip(resources / "plugins/example_1.0.0_9999.0.0.zip", {
-        {plugin_library_filename(), "library"}, {"description.ini", description_contents("example")},
+    REQUIRE(write_zip(resources / "plugins/example_1.0.0_9999.0.0_universal.zip", {
+        {"plugin.py", "# script"}, {"description.ini", description_contents("example")},
         {"version.ini", manifest}}));
     std::string error;
     REQUIRE(Slic3r::prepare_plugin_bundle_cache(resources, data, error));
@@ -855,12 +989,17 @@ TEST_CASE("Plugin bundle extraction rejects a mismatched supplied manifest", "[p
     const std::string package_version = "1.2.3.4";
     const std::string slicer_version = "2.7.63.0";
     boost::filesystem::create_directories(archive_directory);
-    REQUIRE(write_zip(archive_directory / (package_name + "_" + package_version + "_" + slicer_version + ".zip"),
-                      {{plugin_library_filename(), "library"},
+    const auto mismatch = archive_directory / (package_name + "_" + package_version + "_" + slicer_version + "_universal.zip");
+    REQUIRE(write_zip(mismatch,
+                      {{"plugin.py", "# script"}, {"version.ini", version_contents(package_version, slicer_version)},
                        {"description.ini", description_contents("another.plugin")}}));
 
     std::string error_message;
-    CHECK_FALSE(Slic3r::prepare_plugin_bundle_cache(resources_directory, data_directory, error_message));
+    CHECK(Slic3r::prepare_plugin_bundle_cache(resources_directory, data_directory, error_message));
+    Slic3r::RepositoryPackageCache cache(data_directory, Slic3r::plugin_repository_cache_adapter());
+    Slic3r::RepositoryCachedVersion rejected;
+    CHECK_FALSE(cache.cache_archive(mismatch, std::nullopt, rejected, error_message));
+    CHECK(error_message.find("id in description.ini") != std::string::npos);
     CHECK_FALSE(boost::filesystem::exists(Slic3r::repository_package_cache_path(
         data_directory, Slic3r::RepositoryPackageType::Plugin,
         package_name, package_version, slicer_version)));
@@ -1730,6 +1869,116 @@ TEST_CASE("Repository descriptions and GitHub tags share one version protocol", 
     CHECK(versions.back().slicer_version == "2.8.0-rc.1");
 }
 
+// A case alias of a reserved id must not become a cache source or a removal candidate on Windows or macOS.
+TEST_CASE("Reserved names protect live directories without reserving ordinary neighbors",
+          "[plugins][repository][bundled-exact]")
+{
+    namespace fs = boost::filesystem;
+    const fs::path data = fs::temp_directory_path() / fs::unique_path("reserved-case-%%%%-%%%%");
+    Slic3r::ScopeGuard cleanup([&] { fs::remove_all(data); });
+    const fs::path live = Slic3r::live_plugin_root(data);
+    Slic3r::PluginActivationConfig config;
+    config.bundled_exact["system"] = {"1.0", "2.7"};
+    for (const std::string id : {"System", "System.tools"}) {
+        config.installed[id] = {"1.0", "2.7"};
+        write_plugin_package(live / id, id, "1.0", "2.7", id);
+    }
+#if defined(_WIN32) || defined(__APPLE__)
+    constexpr bool alias_reserved = true;
+#else
+    constexpr bool alias_reserved = false;
+#endif
+    std::string error;
+    REQUIRE(Slic3r::prepare_plugin_bundle_cache(data / "resources", data, config, error));
+    Slic3r::RepositoryPackageCache cache(data, Slic3r::plugin_repository_cache_adapter());
+    CHECK(fs::exists(cache.version_directory("System", "1.0", "2.7")) == !alias_reserved);
+    CHECK(fs::exists(cache.version_directory("System.tools", "1.0", "2.7")));
+    config.installed.clear();
+    REQUIRE(Slic3r::reconcile_installed_plugin_packages(data, config, error));
+    CHECK(fs::exists(live / "System") == alias_reserved);
+    CHECK_FALSE(fs::exists(live / "System.tools"));
+}
+
+// Neither a previously cached copy nor the live directory proves that this startup supplied a system package.
+TEST_CASE("A reserved plugin requires both a fresh ZIP and a committed replacement",
+          "[plugins][repository][bundled-exact]")
+{
+    namespace fs = boost::filesystem;
+    namespace package = Slic3r::PluginPackage;
+    const bool purge = GENERATE(false, true);
+    const bool corrupt = GENERATE(false, true);
+    const fs::path root = fs::temp_directory_path() / fs::unique_path("reserved-%%%%-%%%%");
+    Slic3r::ScopeGuard cleanup([&] { fs::remove_all(root); });
+    const fs::path data = root / "data";
+    const fs::path resources = root / "resources";
+    fs::create_directories(resources / "plugins");
+    Slic3r::PluginActivationConfig config;
+    config.installed["system"] = {"1.0", "2.7"};
+    config.bundled_exact = config.installed;
+    const auto target = package::process_target();
+    const fs::path archive = resources / "plugins" / *package::archive_name({"system", {"1.0", "2.7"}, target});
+    const std::string library = "bin/" + package::target_directory(target) + "/" + plugin_library_filename();
+    std::vector<ZipEntry> entries{{"description.ini", description_contents("system") + "bundled_exact=1\ninternal=1\n"},
+                                  {"version.ini", version_contents("1.0", "2.7")},
+                                  {library, read_text_file(SLIC3R_TEST_PLUGIN_SHORT_API_TABLE_DLL)},
+                                  {"marker", "previous"}};
+    std::string error;
+    std::vector<std::string> diagnostics;
+    std::set<std::string> ready;
+    const fs::path live = Slic3r::live_plugin_root(data) / "system";
+    REQUIRE(write_zip(archive, entries));
+    REQUIRE(Slic3r::prepare_plugin_bundle_cache(resources, data, config, error, &ready));
+    REQUIRE(Slic3r::reconcile_bundled_exact_plugin_packages(data, config.bundled_exact, ready, diagnostics, error));
+    REQUIRE(ready.count("system") == 1);
+    REQUIRE(read_text_file(live / "marker") == "previous");
+    fs::remove(archive);
+    if (corrupt)
+        boost::nowide::ofstream(archive.string()) << "broken ZIP";
+    if (purge)
+        fs::remove_all(Slic3r::plugin_cache_root(data));
+    REQUIRE(Slic3r::prepare_plugin_bundle_cache(resources, data, config, error, &ready));
+    CHECK(ready.empty());
+    CHECK_FALSE(Slic3r::reconcile_bundled_exact_plugin_packages(data, config.bundled_exact, ready, diagnostics, error));
+    CHECK_FALSE(diagnostics.empty());
+    CHECK(ready.empty());
+    CHECK(Slic3r::plugin_package_cache_is_valid(data, "system", {"1.0", "2.7"}, error) == !purge);
+    config.installed.clear();
+    REQUIRE(Slic3r::reconcile_installed_plugin_packages(data, config, error));
+    REQUIRE(read_text_file(live / "marker") == "previous");
+    Slic3r::Orchestrator &host = Slic3r::Orchestrator::instance();
+    host.clear_plugin_package_load_reports();
+    Slic3r::load_plugin_packages_from_repository(live.parent_path(), host, config.bundled_exact, ready);
+    const auto *report = host.plugin_package_load_report("system");
+    REQUIRE(report);
+    REQUIRE(report->issues.size() == 1);
+    CHECK(report->issues.front().code == Slic3r::PluginPackageLoadErrorCode::InvalidPackage);
+    host.clear_plugin_package_load_reports();
+
+    fs::remove(archive);
+    entries.back().contents = "replacement";
+    REQUIRE(write_zip(archive, entries));
+#ifdef SLIC3R_FILESYSTEM_TRANSACTION_TESTING
+    REQUIRE(Slic3r::prepare_plugin_bundle_cache(resources, data, config, error, &ready));
+    REQUIRE(ready.count("system") == 1);
+    {
+        ScopedFilesystemTransactionHook hook(
+            [&](Slic3r::FilesystemTransactionTestPoint point, const fs::path &, const fs::path &destination) {
+                if (point == Slic3r::FilesystemTransactionTestPoint::BeforePublishStaging && destination == live)
+                    throw std::runtime_error("blocked system replacement");
+            });
+        CHECK_FALSE(Slic3r::reconcile_bundled_exact_plugin_packages(data, config.bundled_exact, ready, diagnostics, error));
+    }
+    CHECK(error.find("blocked system replacement") != std::string::npos);
+    CHECK(ready.empty());
+    REQUIRE(Slic3r::reconcile_installed_plugin_packages(data, config, error));
+    CHECK(read_text_file(live / "marker") == "previous");
+#endif
+    REQUIRE(Slic3r::prepare_plugin_bundle_cache(resources, data, config, error, &ready));
+    REQUIRE(Slic3r::reconcile_bundled_exact_plugin_packages(data, config.bundled_exact, ready, diagnostics, error));
+    CHECK(ready.count("system") == 1);
+    CHECK(read_text_file(live / "marker") == "replacement");
+}
+
 TEST_CASE("Exact bundled packages replace only their managed live directory",
           "[plugins][repository][bundled-exact]")
 {
@@ -1768,8 +2017,9 @@ TEST_CASE("Exact bundled packages replace only their managed live directory",
     const std::map<std::string, Slic3r::PluginInstalledVersion> expected = {
         {"python", {"2.7.63.0", "2.7.63.0-alpha+UNKNOWN"}}};
     std::vector<std::string> diagnostics;
+    std::set<std::string> ready{"python"};
     REQUIRE(Slic3r::reconcile_bundled_exact_plugin_packages(
-        data_directory, expected, diagnostics, error_message));
+        data_directory, expected, ready, diagnostics, error_message));
     CHECK(diagnostics.empty());
     CHECK(read_text_file(stale_runtime / plugin_library_filename()) == "current runtime");
     CHECK(boost::filesystem::is_regular_file(unrelated / "marker.txt"));
@@ -1777,9 +2027,10 @@ TEST_CASE("Exact bundled packages replace only their managed live directory",
     const std::map<std::string, Slic3r::PluginInstalledVersion> missing = {
         {"python", {"9.9.9", "9.9.9"}}};
     CHECK_FALSE(Slic3r::reconcile_bundled_exact_plugin_packages(
-        data_directory, missing, diagnostics, error_message));
+        data_directory, missing, ready, diagnostics, error_message));
     CHECK_FALSE(diagnostics.empty());
-    CHECK_FALSE(boost::filesystem::exists(stale_runtime));
+    CHECK(ready.empty());
+    CHECK(read_text_file(stale_runtime / plugin_library_filename()) == "current runtime");
     CHECK(boost::filesystem::is_regular_file(unrelated / "marker.txt"));
     boost::filesystem::remove_all(root);
 }

@@ -18,9 +18,11 @@ Native package loading is guarded by a package-registration scope. The loader
 checks that the library exports `slic3r_plugin_abi_version()` and
 `register_plugin()`, rejects incompatible C header versions, catches registration
 exceptions, and records a per-package diagnostic instead of aborting the
-whole plugin library. Loaded native modules remain resident for the process
-lifetime because registered plugin instances may contain function pointers into
-those modules.
+whole plugin library. Registered instances may call into their modules for the
+life of the process. After a registration attempt, the loader releases its
+handle to a non-internal module if the package load report lists no registered
+plugin ids. Internal modules may provide runtime support without registering an
+id and remain loaded.
 The optional shared-contract export is copied and compared with [contracts]
 before registration. A package loading record retains its manifest even when
 the library cannot load, so user-selected failed packages still resolve maxima.
@@ -54,8 +56,12 @@ Operation notes:
 Representative direct calls (branches are not a timeline):
 
     load_plugins()
+        |-- prepare_plugin_bundle_cache(): record system packages supplied by this build
+        |-- reconcile_bundled_exact_plugin_packages(): admit only committed replacements
+        |-- reconcile_installed_plugin_packages(): sync ordinary packages when config is usable
         |-- register_builtin_plugins()
-        |-- load_plugins_from_repository_impl()
+        |-- load_plugin_packages_from_repository()
+        |   `-- load_plugins_from_repository_impl()
         |-- activate_plugins_from_ids()
         |-- register_exclusive_step_group_options_impl()
         |-- orchestrator.initialize_plugins()
@@ -259,13 +265,28 @@ void report_plugin_package_issue(Orchestrator &orchestrator,
 // A pure Python package is loaded by the Python runtime package rather than by
 // the native dynamic-library branch.
 bool is_python_plugin_package(const boost::filesystem::path &package_root);
-// Load native packages and report non-dot-prefixed Python packages the Python runtime did not
-// attempt.
-// The caller owns the orchestrator and optional map of exact system packages.
+// Open the native library, check its ABI against metadata and register it on
+// orchestrator (borrowed, non-null), recording errors in the package load
+// report. Close a module rejected before registration. After a registration
+// attempt, keep the loader's handle unless the package is non-internal and the
+// package load report lists no registered plugin ids.
+void load_plugin_library(const boost::filesystem::path &plugin_path,
+                         const boost::filesystem::path &package_root,
+                         const std::string &package_id,
+                         bool internal_package,
+                         orchestrator_handle *orchestrator,
+                         const PluginPackageMetadata &metadata,
+                         bool metadata_read);
+// Load native packages into orchestrator (borrowed, non-null) and report
+// non-dot-prefixed Python packages the Python runtime did not attempt.
+// A reserved native package loads only if ready_exact contains its exact id,
+// its versions match the shipped ones, its manifest is marked bundled_exact
+// and its ABI is compatible.
 void load_plugins_from_repository_impl(
     const boost::filesystem::path &repository,
     orchestrator_handle *orchestrator,
-    const std::map<std::string, PluginInstalledVersion> *bundled_exact_packages);
+    const std::map<std::string, PluginInstalledVersion> &bundled_exact_packages,
+    const std::set<std::string> &ready_exact);
 
 #ifdef _WIN32
 // Convert a Windows loader code to the text shown by the operating system.
@@ -648,34 +669,33 @@ void load_plugin_library(const boost::filesystem::path &plugin_path,
 void load_plugins_from_repository_impl(
     const boost::filesystem::path &repository,
     orchestrator_handle *orchestrator,
-    const std::map<std::string, PluginInstalledVersion> *bundled_exact_packages)
+    const std::map<std::string, PluginInstalledVersion> &bundled_exact_packages,
+    const std::set<std::string> &ready_exact)
 {
     Orchestrator &host = *reinterpret_cast<Orchestrator *>(orchestrator);
     if (!boost::filesystem::exists(repository)) {
         BOOST_LOG_TRIVIAL(trace) << "Plugin repository '" << repository.string() << "' does not exist.";
-        if (bundled_exact_packages != nullptr)
-            for (const auto &[package_name, version] : *bundled_exact_packages) {
-                host.begin_plugin_package_load(package_name, (repository / package_name).string(), true);
-                PluginPackageLoadIssue issue;
-                issue.code = PluginPackageLoadErrorCode::PackageMissing;
-                issue.detail = "The exact system package bundled with this application is unavailable.";
-                report_plugin_package_issue(host, package_name, std::move(issue));
-                host.finish_plugin_package_load(package_name);
-            }
+        for (const auto &[package_name, version] : bundled_exact_packages) {
+            host.begin_plugin_package_load(package_name, (repository / package_name).string(), true);
+            PluginPackageLoadIssue issue;
+            issue.code = PluginPackageLoadErrorCode::PackageMissing;
+            issue.detail = "The exact system package bundled with this application is unavailable.";
+            report_plugin_package_issue(host, package_name, std::move(issue));
+            host.finish_plugin_package_load(package_name);
+        }
         return;
     }
     if (!boost::filesystem::is_directory(repository)) {
         BOOST_LOG_TRIVIAL(warning) << "Plugin repository path '" << repository.string() << "' is not a directory.";
-        if (bundled_exact_packages != nullptr)
-            for (const auto &[package_name, version] : *bundled_exact_packages) {
-                host.begin_plugin_package_load(package_name, (repository / package_name).string(), true);
-                PluginPackageLoadIssue issue;
-                issue.code = PluginPackageLoadErrorCode::PackageMissing;
-                issue.detail = "The exact system package bundled with this application is unavailable because "
-                               "the plugin repository path is not a directory.";
-                report_plugin_package_issue(host, package_name, std::move(issue));
-                host.finish_plugin_package_load(package_name);
-            }
+        for (const auto &[package_name, version] : bundled_exact_packages) {
+            host.begin_plugin_package_load(package_name, (repository / package_name).string(), true);
+            PluginPackageLoadIssue issue;
+            issue.code = PluginPackageLoadErrorCode::PackageMissing;
+            issue.detail = "The exact system package bundled with this application is unavailable because "
+                           "the plugin repository path is not a directory.";
+            report_plugin_package_issue(host, package_name, std::move(issue));
+            host.finish_plugin_package_load(package_name);
+        }
         return;
     }
 
@@ -727,16 +747,13 @@ void load_plugins_from_repository_impl(
             // A system-owned package must match the identity generated for
             // this application build. This guard prevents a stale live DLL
             // from loading when cache extraction or publication failed.
-            const std::map<std::string, PluginInstalledVersion>::const_iterator expected =
-                bundled_exact_packages == nullptr ?
-                    std::map<std::string, PluginInstalledVersion>::const_iterator() :
-                    bundled_exact_packages->find(package_name);
-            const bool expected_exact = bundled_exact_packages != nullptr &&
-                expected != bundled_exact_packages->end();
+            const auto expected = bundled_exact_packages.find(package_name);
+            const bool expected_exact = expected != bundled_exact_packages.end();
             if (expected_exact)
                 found_bundled_exact.insert(package_name);
-            if (description.is_bundled_exact || expected_exact) {
-                const bool identity_matches = expected_exact && description.is_bundled_exact && metadata_read &&
+            if (description.is_bundled_exact || is_reserved_plugin_id(bundled_exact_packages, package_name)) {
+                const bool identity_matches = expected_exact && ready_exact.count(package_name) &&
+                    description.is_bundled_exact && metadata_read &&
                     metadata.package_version == expected->second.package_version &&
                     metadata.slicer_version == expected->second.slicer_version &&
                     metadata.compatibility.compatible();
@@ -746,7 +763,7 @@ void load_plugins_from_repository_impl(
                     PluginPackageLoadIssue issue;
                     issue.code = PluginPackageLoadErrorCode::InvalidPackage;
                     issue.detail = expected_exact ?
-                        "The system package does not match the exact version bundled with this application." :
+                        "The system package was not installed from the required bundle on this startup." :
                         "The system package is not declared by this application build.";
                     if (!metadata_error.empty())
                         issue.detail += " " + metadata_error;
@@ -771,18 +788,16 @@ void load_plugins_from_repository_impl(
         }
     }
 
-    if (bundled_exact_packages != nullptr) {
-        for (const auto &[package_name, version] : *bundled_exact_packages) {
-            if (found_bundled_exact.count(package_name) != 0)
-                continue;
-            const boost::filesystem::path package_root = repository / package_name;
-            host.begin_plugin_package_load(package_name, package_root.string(), true);
-            PluginPackageLoadIssue issue;
-            issue.code = PluginPackageLoadErrorCode::PackageMissing;
-            issue.detail = "The exact system package bundled with this application is unavailable.";
-            report_plugin_package_issue(host, package_name, std::move(issue));
-            host.finish_plugin_package_load(package_name);
-        }
+    for (const auto &[package_name, version] : bundled_exact_packages) {
+        if (found_bundled_exact.count(package_name) != 0)
+            continue;
+        const boost::filesystem::path package_root = repository / package_name;
+        host.begin_plugin_package_load(package_name, package_root.string(), true);
+        PluginPackageLoadIssue issue;
+        issue.code = PluginPackageLoadErrorCode::PackageMissing;
+        issue.detail = "The exact system package bundled with this application is unavailable.";
+        report_plugin_package_issue(host, package_name, std::move(issue));
+        host.finish_plugin_package_load(package_name);
     }
 
     // Report only non-dot-prefixed Python packages that did not reach the Python runtime.
@@ -1272,10 +1287,12 @@ void register_exclusive_step_group_options(Orchestrator &orchestrator)
 }
 
 void load_plugin_packages_from_repository(const boost::filesystem::path &repository,
-                                          Orchestrator &orchestrator)
+                                          Orchestrator &orchestrator,
+                                          const std::map<std::string, PluginInstalledVersion> &reserved,
+                                          const std::set<std::string> &ready_exact)
 {
     load_plugins_from_repository_impl(repository,
-        reinterpret_cast<orchestrator_handle *>(&orchestrator), nullptr);
+        reinterpret_cast<orchestrator_handle *>(&orchestrator), reserved, ready_exact);
 }
 
 void register_exclusive_step_group_ui_fragments(Orchestrator &orchestrator)
@@ -1328,6 +1345,7 @@ void load_plugins()
     }
 
     PluginActivationConfig default_plugin_config;
+    std::set<std::string> ready_exact;
     bool default_plugin_config_available = false;
     if (!config_dir.empty()) {
         // A profile created before a later built-in plugin existed should pick
@@ -1365,16 +1383,24 @@ void load_plugins()
         } else {
             BOOST_LOG_TRIVIAL(warning) << plugin_config_error;
         }
-        const bool packages_prepared = prepare_plugin_bundle_cache(
-            boost::filesystem::path(resources_dir()), config_dir, plugin_config, plugin_config_error);
-        if (packages_prepared && default_plugin_config_available) {
+        if (default_plugin_config_available) {
             activation_config_changed = activation_config_changed ||
                 plugin_config.bundled_exact != default_plugin_config.bundled_exact;
             plugin_config.bundled_exact = default_plugin_config.bundled_exact;
+        }
+        const bool packages_prepared = prepare_plugin_bundle_cache(
+            boost::filesystem::path(resources_dir()), config_dir, plugin_config, plugin_config_error, &ready_exact);
+        if (packages_prepared && default_plugin_config_available) {
+            std::vector<std::string> exact_diagnostics;
+            std::string exact_error;
+            if (!reconcile_bundled_exact_plugin_packages(
+                    config_dir, plugin_config.bundled_exact, ready_exact, exact_diagnostics, exact_error) &&
+                !exact_error.empty())
+                BOOST_LOG_TRIVIAL(error) << exact_error;
+            for (const std::string &diagnostic : exact_diagnostics)
+                BOOST_LOG_TRIVIAL(error) << diagnostic;
             for (const auto &[package_name, version] : plugin_config.bundled_exact) {
-                std::string validation_error;
-                if (bundled_exact_plugin_package_is_valid(
-                        config_dir, package_name, version, validation_error)) {
+                if (ready_exact.count(package_name)) {
                     const std::map<std::string, PluginInstalledVersion>::const_iterator selected =
                         plugin_config.installed.find(package_name);
                     activation_config_changed = activation_config_changed ||
@@ -1384,17 +1410,10 @@ void load_plugins()
                     activation_config_changed = activation_config_changed ||
                         plugin_config.installed.count(package_name) != 0;
                     plugin_config.installed.erase(package_name);
-                    BOOST_LOG_TRIVIAL(error) << validation_error;
                 }
             }
-            std::vector<std::string> exact_diagnostics;
-            std::string exact_error;
-            if (!reconcile_bundled_exact_plugin_packages(
-                    config_dir, plugin_config.bundled_exact, exact_diagnostics, exact_error) &&
-                !exact_error.empty())
-                BOOST_LOG_TRIVIAL(error) << exact_error;
-            for (const std::string &diagnostic : exact_diagnostics)
-                BOOST_LOG_TRIVIAL(error) << diagnostic;
+        } else {
+            ready_exact.clear();
         }
         // packages_applied is false when cache preparation fails or user configuration is
         // unavailable; reconciliation is not called in those cases.
@@ -1415,9 +1434,8 @@ void load_plugins()
 
     register_builtin_plugins(orchestrator_handle_ptr);
     if (!config_dir.empty())
-        load_plugins_from_repository_impl(
-            live_plugin_root(config_dir), orchestrator_handle_ptr,
-            default_plugin_config_available ? &default_plugin_config.bundled_exact : nullptr);
+        load_plugin_packages_from_repository(
+            live_plugin_root(config_dir), orchestrator, plugin_config.bundled_exact, ready_exact);
 
     // A successfully registered external plugin is the authoritative source
     // for its provider association. Backfill old profiles when that relation

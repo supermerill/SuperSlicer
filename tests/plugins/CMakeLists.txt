@@ -428,7 +428,7 @@ endif()
 
 # Only this test target needs the real package and application.
 if (TARGET polyholes_plugin)
-    add_dependencies(plugins_external_tests polyholes_plugin)
+    add_dependencies(plugins_external_tests polyholes_plugin_package)
     get_target_property(_polyholes_package_version
         polyholes_plugin SLIC3R_PLUGIN_PACKAGE_VERSION)
     get_target_property(_polyholes_slicer_version
@@ -442,14 +442,15 @@ if (TARGET polyholes_plugin)
 endif()
 
 if (TARGET snapmaker_plugin)
-    add_dependencies(plugins_external_tests snapmaker_plugin)
+    add_dependencies(plugins_external_tests snapmaker_plugin_package)
+    get_target_property(_snapmaker_archive snapmaker_plugin SLIC3R_PLUGIN_ARCHIVE)
     get_target_property(_snapmaker_package_version snapmaker_plugin SLIC3R_PLUGIN_PACKAGE_VERSION)
     get_target_property(_snapmaker_slicer_version snapmaker_plugin SLIC3R_PLUGIN_SLICER_VERSION)
     target_compile_definitions(plugins_external_tests PRIVATE
         SLIC3R_TEST_SNAPMAKER_PLUGIN_DLL=R"\($<TARGET_FILE:snapmaker_plugin>\)"
         SLIC3R_TEST_SNAPMAKER_PACKAGE_VERSION=R"\(${_snapmaker_package_version}\)"
         SLIC3R_TEST_SNAPMAKER_SLICER_VERSION=R"\(${_snapmaker_slicer_version}\)"
-        SLIC3R_TEST_SNAPMAKER_ARCHIVE=R"\(${SLIC3R_BUILD_RESOURCES_DIR}/plugins/snapmaker_${_snapmaker_package_version}_${_snapmaker_slicer_version}.zip\)")
+        SLIC3R_TEST_SNAPMAKER_ARCHIVE=R"\(${_snapmaker_archive}\)")
     add_test(NAME plugins_external_snapmaker_repository
         COMMAND plugins_external_tests "[plugins][external][repository][snapmaker]" ${CATCH_EXTRA_ARGS})
     set_tests_properties(plugins_external_snapmaker_repository PROPERTIES
@@ -527,6 +528,10 @@ if (TARGET python_plugin_loader)
         python_simple_perimeter_generator_package
     )
     target_compile_definitions(${_TEST_NAME}_tests PRIVATE SLIC3R_TEST_PYTHON_PLUGINS)
+    get_target_property(_bridge_archive python_plugin_loader SLIC3R_PLUGIN_ARCHIVE)
+    target_compile_definitions(${_TEST_NAME}_tests PRIVATE
+        SLIC3R_TEST_BRIDGE_ARCHIVE=R"\(${_bridge_archive}\)"
+        SLIC3R_TEST_BRIDGE_API=R"\(${CMAKE_SOURCE_DIR}/src/libslic3r/Api/plugin/python/slic3r_api.py\)")
 
     # The production loader discovers pure Python packages as siblings of its
     # own package. Recreate that installed layout around the test executable so
@@ -666,7 +671,7 @@ steps/slic3r_step_wipe_tower_wipe.h = 3.0
         COMMENT "Copy Python plugin runtime to plugin tests"
         VERBATIM
     )
-    add_dependencies(${_TEST_NAME}_python_runtime python_plugin_loader ${_python_plugin_package_targets})
+    add_dependencies(${_TEST_NAME}_python_runtime python_plugin_loader_package ${_python_plugin_package_targets})
     add_dependencies(${_TEST_NAME}_tests ${_TEST_NAME}_python_runtime)
 
     # The test executable exports the host ABI itself. Remove the application

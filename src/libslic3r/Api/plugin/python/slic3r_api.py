@@ -100,7 +100,7 @@ generate_slic3r_api.py generates slic3r_api_generated.py from Api/plugin/c heade
 The build copies it beside this module in the loader's Python runtime directory.
 Regenerate and copy the matching definitions with:
 
-    cmake --build build --config Debug --target python_plugin_loader -- /m:8
+    cmake --build build --config Debug --target python_plugin_runtime -- /m:8
 
 To check imports without running the slicer, use that generated runtime directory.
 It is the python directory beside the loader library; in a default Debug build:
@@ -123,8 +123,8 @@ except ModuleNotFoundError as exc:
         raise
     raise ModuleNotFoundError(
         "slic3r_api_generated.py is a build artifact generated from the C plugin ABI headers. "
-        "Import slic3r_api from the Python runtime root prepared by python_plugin_loader "
-        "(for example build/src/<Config>/plugins/python in a development build), or run "
+        "Import slic3r_api from the Python runtime root prepared by python_plugin_runtime "
+        "(for example build/src/plugins_python/<Config>/python in a development build), or run "
         "generate_slic3r_api.py with an output path next to this file for local experiments."
     ) from exc
 

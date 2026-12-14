@@ -3,8 +3,8 @@
 #/|/ SuperSlicer is released under the terms of the AGPLv3 or higher
 #/|/
 
-# Build one external plugin into a self-contained directory, then archive its
-# direct contents in the build tree's resources/plugins directory. Both package
+# Stage each plugin separately. Native libraries go in bin/<target> and Python
+# scripts stay at the root of universal packages in resources/plugins. Both package
 # and slicer versions are embedded in the filename and version.ini because a
 # plugin may evolve independently from the application that can load it. On
 # Windows the same values are also embedded into the DLL VERSIONINFO, so the
@@ -21,9 +21,57 @@
 # BUNDLED_EXACT marks system infrastructure whose exact shipped version is
 # selected automatically at startup and cannot be managed by the updater.
 # CHANGELOG names an optional versioned JSON file, validated before archiving.
+# FILES lists common files or directories relative to the library output.
+# PRIVATE_LIBRARIES copies each shared library target's real file beside the plugin.
+# On Unix the author must supply any additional version aliases needed by the loader.
 
 set(_SLIC3R_PLUGIN_PACKAGE_CMAKE_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+# Probe the actual compiler, including cross-compilation and Visual Studio's selected platform.
+include(CheckCXXSourceCompiles)
+if (NOT TARGET slic3r_plugin_profile)
+    # These probes are cached across configure runs. The compiler target can change.
+    unset(SLIC3R_PLUGIN_X64 CACHE)
+    unset(SLIC3R_PLUGIN_ARM64 CACHE)
+endif()
+list(LENGTH CMAKE_OSX_ARCHITECTURES _architecture_count)
+if (_architecture_count GREATER 1 OR CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64EC")
+    message(FATAL_ERROR "Plugin packages require one x86_64 or arm64 target, not ARM64EC or multiple architectures")
+endif()
+check_cxx_source_compiles("
+#if defined(_M_ARM64EC) || !(defined(_M_X64) || defined(__x86_64__))
+#error Not x86_64
+#endif
+int main() { return 0; }" SLIC3R_PLUGIN_X64)
+check_cxx_source_compiles("
+#if defined(_M_ARM64EC) || !(defined(_M_ARM64) || defined(__aarch64__))
+#error Not arm64
+#endif
+int main() { return 0; }" SLIC3R_PLUGIN_ARM64)
+if (SLIC3R_PLUGIN_X64 AND NOT SLIC3R_PLUGIN_ARM64)
+    set(_cpu x86_64)
+elseif (SLIC3R_PLUGIN_ARM64 AND NOT SLIC3R_PLUGIN_X64)
+    set(_cpu arm64)
+else()
+    message(FATAL_ERROR "Unsupported plugin compiler target")
+endif()
+if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(_os macos)
+elseif (CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
+    string(TOLOWER "${CMAKE_SYSTEM_NAME}" _os)
+else()
+    message(FATAL_ERROR "Unsupported plugin system: ${CMAKE_SYSTEM_NAME}")
+endif()
+set(SLIC3R_PLUGIN_TARGET "${_os}_${_cpu}")
+
+if (NOT TARGET slic3r_plugin_profile)
+    add_custom_target(slic3r_plugin_profile
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${SLIC3R_BUILD_RESOURCES_DIR}/plugins"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${SLIC3R_GENERATED_DEFAULT_ACTIVATED_FILE}"
+            "${SLIC3R_BUILD_RESOURCES_DIR}/plugins/default_activated.ini"
+        DEPENDS Slic3r VERBATIM)
+endif()
 
 # Convert a SemVer-like package version to the four integer fields required by
 # the Windows resource compiler. Pre-release/build suffixes remain available in
@@ -61,10 +109,9 @@ function(_slic3r_plugin_quoted_string output_variable input_value)
     set(${output_variable} "${_escaped}" PARENT_SCOPE)
 endfunction()
 
-function(slic3r_package_plugin target package_name)
-    cmake_parse_arguments(PACKAGE "INTERNAL;BUNDLED_EXACT" "VERSION;UPDATE_REST;NAME;FULL_NAME;DESCRIPTION;CHANGELOG" "FILES" ${ARGN})
-    get_target_property(_plugin_source_directory ${target} SOURCE_DIR)
-    get_target_property(_plugin_binary_directory ${target} BINARY_DIR)
+macro(_slic3r_plugin_metadata variant)
+    set(_plugin_binary_directory "${CMAKE_CURRENT_BINARY_DIR}")
+    set(_package_directory "${_plugin_binary_directory}/${package_name}-$<CONFIG>-package")
     set(_description "${_plugin_binary_directory}/${package_name}-$<CONFIG>-description.ini")
     set(_version_file "${_plugin_binary_directory}/${package_name}-$<CONFIG>-version.ini")
     set(_slicer_version "${SLIC3R_VERSION_FULL}")
@@ -96,38 +143,54 @@ function(slic3r_package_plugin target package_name)
     else()
         set(_package_bundled_exact 0)
     endif()
-    set(_archive "${SLIC3R_BUILD_RESOURCES_DIR}/plugins/${package_name}_${_package_version}_${_slicer_version}.zip")
-    set(_package_contents "$<TARGET_FILE_NAME:${target}>" "description.ini" "version.ini" ${PACKAGE_FILES} ${PACKAGE_UNPARSED_ARGUMENTS})
+    set(_archive "${SLIC3R_BUILD_RESOURCES_DIR}/plugins/${package_name}_${_package_version}_${_slicer_version}_${variant}.zip")
+    set(_package_contents description.ini version.ini)
     set(_changelog_commands)
-    set(PLUGIN_BINARY_CHANGELOG_SHA256 "none")
     if (PACKAGE_CHANGELOG)
         get_filename_component(_changelog "${PACKAGE_CHANGELOG}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-        # Refresh the metadata translation unit when notes change. This forces
-        # POST_BUILD packaging even on Visual Studio, where LINK_DEPENDS alone
-        # does not make non-source inputs trigger a relink.
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_changelog}")
-        file(SHA256 "${_changelog}" PLUGIN_BINARY_CHANGELOG_SHA256)
         list(APPEND _package_contents "changelog.json")
         list(APPEND _changelog_commands
             COMMAND "${Python3_EXECUTABLE}" "${_SLIC3R_PLUGIN_PACKAGE_CMAKE_DIRECTORY}/package_plugin_changelog.py"
-                --source "${_changelog}" --output "$<TARGET_FILE_DIR:${target}>/changelog.json")
+                --source "${_changelog}" --output "${_package_directory}/changelog.json")
     endif()
     # Keep the generated default profile aligned with the packages built by
     # this CMake configuration. Package and slicer versions are independent.
     set_property(GLOBAL APPEND PROPERTY SLIC3R_DEFAULT_PLUGIN_PACKAGES
         "${package_name}|${_package_version}|${_slicer_version}")
     set(_locale_commands)
-    if (EXISTS "${_plugin_source_directory}/locale")
+    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/locale")
+        list(APPEND _package_contents locale)
         list(APPEND _locale_commands
             COMMAND "${CMAKE_COMMAND}" -E copy_directory
-                "${_plugin_source_directory}/locale"
-                "$<TARGET_FILE_DIR:${target}>/locale")
+                "${CMAKE_CURRENT_SOURCE_DIR}/locale" "${_package_directory}/locale")
     endif()
 
     file(GENERATE OUTPUT "${_description}" CONTENT
         "[plugin]\nid = ${package_name}\nname = ${_package_display_name}\nfull_name = ${_package_full_name}\ndescription = ${PACKAGE_DESCRIPTION}\nconfig_update_rest = ${PACKAGE_UPDATE_REST}\nslicer = SuperSlicer\ninternal = ${_package_internal}\nbundled_exact = ${_package_bundled_exact}\n")
     file(GENERATE OUTPUT "${_version_file}" CONTENT
         "[plugin]\npackage_version = ${_package_version}\nslicer_version = ${_slicer_version}\n")
+
+    set(_archive_commands
+        COMMAND "${CMAKE_COMMAND}" -E chdir "${_package_directory}"
+            "${CMAKE_COMMAND}" -E tar cf "${_archive}" --format=zip --
+                ${_package_contents} ${_payload}
+        COMMAND "${CMAKE_COMMAND}" "-DARCHIVE=${_archive}"
+            "-DRECORD=${_plugin_binary_directory}/${target}-$<CONFIG>-archive.txt"
+            -P "${_SLIC3R_PLUGIN_PACKAGE_CMAKE_DIRECTORY}/RecordPluginArchive.cmake")
+endmacro()
+
+function(slic3r_package_plugin target package_name)
+    cmake_parse_arguments(PACKAGE "INTERNAL;BUNDLED_EXACT" "VERSION;UPDATE_REST;NAME;FULL_NAME;DESCRIPTION;CHANGELOG" "FILES;PRIVATE_LIBRARIES" ${ARGN})
+    set(_payload bin ${PACKAGE_FILES} ${PACKAGE_UNPARSED_ARGUMENTS})
+    _slic3r_plugin_metadata("${SLIC3R_PLUGIN_TARGET}")
+    if (PACKAGE_CHANGELOG)
+        list(APPEND _changelog_commands COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${_package_directory}/changelog.json" "$<TARGET_FILE_DIR:${target}>/changelog.json")
+    endif()
+    if (_locale_commands)
+        list(APPEND _locale_commands COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${_package_directory}/locale" "$<TARGET_FILE_DIR:${target}>/locale")
+    endif()
 
     # Every native platform receives the same searchable metadata record. It is
     # an independent fallback when version.ini is missing and does not require
@@ -170,6 +233,7 @@ function(slic3r_package_plugin target package_name)
         PREFIX ""
         SLIC3R_PLUGIN_PACKAGE_VERSION "${_package_version}"
         SLIC3R_PLUGIN_SLICER_VERSION "${_slicer_version}"
+        SLIC3R_PLUGIN_ARCHIVE "${_archive}"
     )
 
     set(_abi_extra_args)
@@ -180,8 +244,22 @@ function(slic3r_package_plugin target package_name)
     endif()
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS
         "${_SLIC3R_PLUGIN_PACKAGE_CMAKE_DIRECTORY}/write_plugin_abi_manifest.py")
-    add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${SLIC3R_BUILD_RESOURCES_DIR}/plugins"
+    # A separate target refreshes resources even when Visual Studio skips linking.
+    set(_resources)
+    foreach(_file IN LISTS PACKAGE_FILES PACKAGE_UNPARSED_ARGUMENTS)
+        get_filename_component(_parent "${_file}" DIRECTORY)
+        list(APPEND _resources COMMAND "${CMAKE_COMMAND}"
+            "-DSOURCE=$<TARGET_FILE_DIR:${target}>/${_file}" "-DDESTINATION=${_package_directory}/${_parent}"
+            -P "${_SLIC3R_PLUGIN_PACKAGE_CMAKE_DIRECTORY}/CopyPluginResource.cmake")
+    endforeach()
+    foreach(_library IN LISTS PACKAGE_PRIVATE_LIBRARIES)
+        list(APPEND _resources COMMAND "${CMAKE_COMMAND}" -E copy
+            "$<TARGET_FILE:${_library}>" "${_package_directory}/bin/${SLIC3R_PLUGIN_TARGET}/")
+    endforeach()
+    add_custom_target(${target}_package ALL
+        COMMAND "${CMAKE_COMMAND}" -E remove_directory "${_package_directory}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_package_directory}/bin/${SLIC3R_PLUGIN_TARGET}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:${target}>" "${_package_directory}/bin/${SLIC3R_PLUGIN_TARGET}/"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${_description}"
             "$<TARGET_FILE_DIR:${target}>/description.ini"
@@ -189,17 +267,17 @@ function(slic3r_package_plugin target package_name)
             --base "${_version_file}" --binary "$<TARGET_FILE:${target}>"
             ${_abi_extra_args}
             --output "$<TARGET_FILE_DIR:${target}>/version.ini"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${SLIC3R_GENERATED_DEFAULT_ACTIVATED_FILE}"
-            "${SLIC3R_BUILD_RESOURCES_DIR}/plugins/default_activated.ini"
+        COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE_DIR:${target}>/description.ini"
+            "$<TARGET_FILE_DIR:${target}>/version.ini" "${_package_directory}/"
+        ${_resources}
         ${_locale_commands}
         ${_changelog_commands}
-        COMMAND "${CMAKE_COMMAND}" -E tar cf "${_archive}" --format=zip --
-            ${_package_contents}
-        WORKING_DIRECTORY "$<TARGET_FILE_DIR:${target}>"
+        ${_archive_commands}
+        DEPENDS ${target} slic3r_plugin_profile ${PACKAGE_PRIVATE_LIBRARIES}
         COMMENT "Packaging plugin ${package_name}"
         VERBATIM
     )
+    set_property(GLOBAL APPEND PROPERTY SLIC3R_PLUGIN_PACKAGE_TARGETS ${target}_package)
 endfunction()
 
 # Package one Python entry point exactly like a native plugin package, except
@@ -221,50 +299,9 @@ function(slic3r_package_python_plugin target package_name entry_file)
         "${CMAKE_CURRENT_SOURCE_DIR}/*.py"
     )
 
-    set(_slicer_version "${SLIC3R_VERSION_FULL}")
-    set(_package_version "${SLIC3R_RC_VERSION_DOTS}")
-    if (PACKAGE_VERSION)
-        set(_package_version "${PACKAGE_VERSION}")
-    endif()
-    set(_package_display_name "${package_name}")
-    if (PACKAGE_NAME)
-        set(_package_display_name "${PACKAGE_NAME}")
-    endif()
-    set(_package_full_name "${_package_display_name}")
-    if (PACKAGE_FULL_NAME)
-        set(_package_full_name "${PACKAGE_FULL_NAME}")
-    endif()
-    if (PACKAGE_INTERNAL)
-        set(_package_internal 1)
-    else()
-        set(_package_internal 0)
-    endif()
-    if (PACKAGE_BUNDLED_EXACT)
-        set(_package_bundled_exact 1)
-        set_property(GLOBAL APPEND PROPERTY SLIC3R_BUNDLED_EXACT_PLUGIN_PACKAGES
-            "${package_name}|${_package_version}|${_slicer_version}")
-    else()
-        set(_package_bundled_exact 0)
-    endif()
-
-    set(_description "${CMAKE_CURRENT_BINARY_DIR}/${package_name}-$<CONFIG>-description.ini")
-    set(_version_file "${CMAKE_CURRENT_BINARY_DIR}/${package_name}-$<CONFIG>-version.ini")
+    set(_payload plugin.py)
+    _slic3r_plugin_metadata(universal)
     set(_python_abi_file "${CMAKE_CURRENT_BINARY_DIR}/${package_name}-$<CONFIG>-python-abi.ini")
-    set(_package_directory "${CMAKE_CURRENT_BINARY_DIR}/${package_name}-$<CONFIG>-package")
-    set(_changelog_commands)
-    set(_changelog_contents)
-    if (PACKAGE_CHANGELOG)
-        get_filename_component(_changelog "${PACKAGE_CHANGELOG}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-        list(APPEND _changelog_contents "changelog.json")
-        list(APPEND _changelog_commands
-            COMMAND "${Python3_EXECUTABLE}" "${_SLIC3R_PLUGIN_PACKAGE_CMAKE_DIRECTORY}/package_plugin_changelog.py"
-                --source "${_changelog}" --output "${_package_directory}/changelog.json")
-    endif()
-    set(_archive "${SLIC3R_BUILD_RESOURCES_DIR}/plugins/${package_name}_${_package_version}_${_slicer_version}.zip")
-    file(GENERATE OUTPUT "${_description}" CONTENT
-        "[plugin]\nid = ${package_name}\nname = ${_package_display_name}\nfull_name = ${_package_full_name}\ndescription = ${PACKAGE_DESCRIPTION}\nconfig_update_rest = ${PACKAGE_UPDATE_REST}\nslicer = SuperSlicer\ninternal = ${_package_internal}\nbundled_exact = ${_package_bundled_exact}\n")
-    file(GENERATE OUTPUT "${_version_file}" CONTENT
-        "[plugin]\npackage_version = ${_package_version}\nslicer_version = ${_slicer_version}\n")
 
     # Recreate the staging directory on every package build. This prevents a
     # renamed or removed source file from surviving in a later archive.
@@ -283,13 +320,9 @@ function(slic3r_package_python_plugin target package_name entry_file)
         COMMAND "${Python3_EXECUTABLE}" "${_SLIC3R_PLUGIN_PACKAGE_CMAKE_DIRECTORY}/write_plugin_abi_manifest.py"
             --base "${_version_file}" --abi "${_python_abi_file}"
             --output "${_package_directory}/version.ini"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${SLIC3R_GENERATED_DEFAULT_ACTIVATED_FILE}"
-            "${SLIC3R_BUILD_RESOURCES_DIR}/plugins/default_activated.ini"
+        ${_locale_commands}
         ${_changelog_commands}
-        COMMAND "${CMAKE_COMMAND}" -E chdir "${_package_directory}"
-            "${CMAKE_COMMAND}" -E tar cf "${_archive}" --format=zip --
-                plugin.py description.ini version.ini ${_changelog_contents}
+        ${_archive_commands}
         COMMENT "Packaging Python plugin ${package_name}"
         DEPENDS
             "${_entry_file}"
@@ -301,13 +334,12 @@ function(slic3r_package_python_plugin target package_name entry_file)
             "${SLIC3R_PYTHON_ABI_CATALOG}"
         VERBATIM
     )
-    add_dependencies(${target} slic3r_python_api_generated)
+    add_dependencies(${target} slic3r_python_api_generated slic3r_plugin_profile)
     set_target_properties(${target} PROPERTIES
         FOLDER "plugins"
         SLIC3R_PLUGIN_PACKAGE_VERSION "${_package_version}"
         SLIC3R_PLUGIN_SLICER_VERSION "${_slicer_version}"
         SLIC3R_PLUGIN_PACKAGE_DIRECTORY "${_package_directory}"
     )
-    set_property(GLOBAL APPEND PROPERTY SLIC3R_DEFAULT_PLUGIN_PACKAGES
-        "${package_name}|${_package_version}|${_slicer_version}")
+    set_property(GLOBAL APPEND PROPERTY SLIC3R_PLUGIN_PACKAGE_TARGETS ${target})
 endfunction()

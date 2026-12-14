@@ -440,7 +440,9 @@ std::string plugin_description_contents(const std::string &plugin_id,
                                         const std::string &slicer_version,
                                         bool include_repository,
                                         const std::string &repository = "example/plugin");
-std::string plugin_repository_tags(const std::vector<TestPluginVersion> &versions);
+// Build raw release JSON with one _universal.zip attachment per version pair, named independently
+// of the download URL.
+std::string plugin_releases(const std::vector<TestPluginVersion> &versions, const std::string &id = "functional.plugin");
 std::string paginated_repository_tags(size_t first_index, size_t count,
                                       const std::string &prefix = "release-");
 std::vector<std::string> repository_tag_names(const std::string &json);
@@ -495,6 +497,7 @@ protected:
     std::string make_plugin_archive(const std::string &package_version,
                                     const std::string &plugin_types_version = std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR) +
                                         "." + std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR));
+    // Answer the release request through the fake transport and check synchronous completion.
     void synchronize(const std::vector<TestPluginVersion> &versions);
     Slic3r::PluginActivationConfig read_activation_config();
 
@@ -658,7 +661,7 @@ void save_test_plugin_repository(const boost::filesystem::path &data_directory,
     REQUIRE(cache.save_repository_description(description, error_message));
 }
 
-std::string plugin_repository_tags(const std::vector<TestPluginVersion> &versions)
+std::string plugin_releases(const std::vector<TestPluginVersion> &versions, const std::string &id)
 {
     std::ostringstream json;
     json << '[';
@@ -667,11 +670,9 @@ std::string plugin_repository_tags(const std::vector<TestPluginVersion> &version
             json << ',';
         const TestPluginVersion &version = versions[idx];
         const std::string tag = version.package_version + '=' + version.slicer_version;
-        json << "{\"name\":\"" << tag
-             << "\",\"zipball_url\":\"" << version.archive_url
-             << "\",\"commit\":{\"sha\":\"sha-" << version.package_version
-             << "\",\"url\":\"https://api.github.com/repos/example/plugin/commits/"
-             << version.package_version << "\"}}";
+        json << "{\"tag_name\":\"" << tag << "\",\"assets\":[{\"name\":\"" << id << '_'
+             << version.package_version << '_' << version.slicer_version
+             << "_universal.zip\",\"browser_download_url\":\"" << version.archive_url << "\"}]}";
     }
     json << ']';
     return json.str();
@@ -747,14 +748,14 @@ void PluginUpdaterFunctionalFixture::write_plugin_repository()
 void PluginUpdaterFunctionalFixture::write_bundled_plugin(const std::string &package_version)
 {
     const boost::filesystem::path archive = resources_directory / "plugins" /
-        (plugin_id + "_" + package_version + "_" + slicer_version + ".zip");
+        (plugin_id + "_" + package_version + "_" + slicer_version + "_universal.zip");
     REQUIRE(write_test_zip(
         archive,
         {{"description.ini", plugin_description_contents(plugin_id, package_version, slicer_version, false)},
          {"version.ini", "[plugin]\npackage_version=" + package_version + "\nslicer_version=" + slicer_version +
              "\n[abi]\nslic3r_plugin_types.h=" + std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR) +
              "." + std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR) + "\n"},
-         {plugin_library_filename(), "bundled library " + package_version}}));
+         {"plugin.py", "# bundled script " + package_version}}));
 }
 
 void PluginUpdaterFunctionalFixture::write_installed_plugin(const std::string &package_version)
@@ -801,7 +802,7 @@ std::string PluginUpdaterFunctionalFixture::make_plugin_archive(
         {{"description.ini", plugin_description_contents(plugin_id, package_version, slicer_version, false)},
          {"version.ini", "[plugin]\npackage_version=" + package_version + "\nslicer_version=" + slicer_version +
              "\n[abi]\nslic3r_plugin_types.h=" + plugin_types_version + "\n"},
-         {plugin_library_filename(), "downloaded library " + package_version}}));
+         {"plugin.py", "# downloaded script " + package_version}}));
     return read_test_file(archive_path);
 }
 
@@ -811,8 +812,8 @@ void PluginUpdaterFunctionalFixture::synchronize(const std::vector<TestPluginVer
     updater.sync_async([&update_count](int count) { update_count = count; }, true);
     REQUIRE(http.pending_count() == 1);
     CHECK(http.pending_front().url() ==
-          "https://api.github.com/repos/example/plugin/tags?per_page=100&page=1");
-    http.succeed_front(plugin_repository_tags(versions), 200);
+          "https://api.github.com/repos/example/plugin/releases?per_page=100&page=1");
+    http.succeed_front(plugin_releases(versions), 200);
     REQUIRE(update_count.has_value());
 }
 
@@ -2535,13 +2536,14 @@ TEST_CASE("PluginSync rebuilds remote versions while preserving cached packages"
     removed_remote.tag = "3.0.0.0=2.7.62.0";
     plugin.available_packages.emplace_back(removed_remote);
 
-    REQUIRE(plugin.parse_tags(
-        "[{\"name\":\"1.2.3.4=2.7.62.0\",\"zipball_url\":\"local-zip\","
-        "\"commit\":{\"sha\":\"local-sha\",\"url\":\"local-commit\"}},"
-        "{\"name\":\"2.0.0.0=2.7.62.0\",\"zipball_url\":\"retained-zip\","
-        "\"commit\":{\"sha\":\"retained-sha\",\"url\":\"retained-commit\"}},"
-        "{\"name\":\"2.5.0.0=2.7.62.0\",\"zipball_url\":\"new-zip\","
-        "\"commit\":{\"sha\":\"new-sha\",\"url\":\"new-commit\"}}]").succeeded());
+    ReleaseRepository repository;
+    repository.start(true);
+    repository.http.succeed_front(plugin_releases({
+        {"1.2.3.4", "2.7.62.0", "https://files/local-zip"},
+        {"2.0.0.0", "2.7.62.0", "https://files/retained-zip"},
+        {"2.5.0.0", "2.7.62.0", "https://files/new-zip"}}, "demo"), 200);
+    REQUIRE(repository.result.succeeded());
+    Slic3r::RepositoryUpdaterInternal::replace_plugin_releases(plugin, std::move(repository.rows));
     REQUIRE(plugin.available_packages.size() == 3);
     CHECK(std::none_of(plugin.available_packages.begin(), plugin.available_packages.end(),
         [](const Slic3r::PluginAvailable &available) { return available.tag == "3.0.0.0=2.7.62.0"; }));
@@ -2552,36 +2554,42 @@ TEST_CASE("PluginSync rebuilds remote versions while preserving cached packages"
     REQUIRE(local != plugin.available_packages.end());
     CHECK(local->local_directory == "cached-package");
     CHECK(local->notes == "cached notes");
-    CHECK(local->url_zip == "local-zip");
-    CHECK(local->commit_sha == "local-sha");
-    CHECK(local->commit_url == "local-commit");
+    CHECK(local->url_zip == "https://files/local-zip");
+    CHECK(local->asset_name == "demo_1.2.3.4_2.7.62.0_universal.zip");
+    CHECK(local->commit_sha.empty());
+    CHECK(local->commit_url.empty());
 
     const std::vector<Slic3r::PluginAvailable>::const_iterator retained = std::find_if(
         plugin.available_packages.begin(), plugin.available_packages.end(),
         [](const Slic3r::PluginAvailable &available) { return available.tag == "2.0.0.0=2.7.62.0"; });
     REQUIRE(retained != plugin.available_packages.end());
     CHECK(retained->notes == "retained notes");
-    CHECK(retained->url_zip == "retained-zip");
+    CHECK(retained->url_zip == "https://files/retained-zip");
     const std::vector<Slic3r::PluginAvailable>::const_iterator added = std::find_if(
         plugin.available_packages.begin(), plugin.available_packages.end(),
         [](const Slic3r::PluginAvailable &available) { return available.tag == "2.5.0.0=2.7.62.0"; });
     REQUIRE(added != plugin.available_packages.end());
     CHECK(added->local_directory.empty());
-    CHECK(added->url_zip == "new-zip");
+    CHECK(added->url_zip == "https://files/new-zip");
     CHECK_FALSE(plugin.can_upgrade);
     CHECK(added->metadata.compatibility.status == Slic3r::PluginApiCompatibilityStatus::NotChecked);
 
-    REQUIRE(plugin.parse_tags("[]").succeeded());
+    repository.start(true);
+    repository.http.succeed_front("[]", 200);
+    REQUIRE(repository.result.succeeded());
+    Slic3r::RepositoryUpdaterInternal::replace_plugin_releases(plugin, std::move(repository.rows));
     REQUIRE(plugin.available_packages.size() == 1);
     CHECK(plugin.available_packages.front().local_directory == "cached-package");
-    CHECK(plugin.available_packages.front().notes == "cached notes");
+    CHECK(plugin.available_packages.front().notes.empty());
     CHECK(plugin.available_packages.front().url_zip.empty());
     CHECK(plugin.available_packages.front().commit_sha.empty());
     CHECK(plugin.available_packages.front().commit_url.empty());
     CHECK_FALSE(plugin.can_upgrade);
 
     const Slic3r::PluginAvailable preserved = plugin.available_packages.front();
-    CHECK_FALSE(plugin.parse_tags("not JSON").succeeded());
+    repository.start(true);
+    repository.http.succeed_front("not JSON", 200);
+    CHECK_FALSE(repository.result.succeeded());
     REQUIRE(plugin.available_packages.size() == 1);
     CHECK(plugin.available_packages.front().tag == preserved.tag);
     CHECK(plugin.available_packages.front().local_directory == preserved.local_directory);
@@ -2649,7 +2657,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     CHECK(plugin->sync_state == Slic3r::RepositorySyncState::InProgress);
     CHECK(plugin->sync_error.succeeded());
     REQUIRE(http.pending_count() == 1);
-    http.succeed_front(plugin_repository_tags({
+    http.succeed_front(plugin_releases({
         {"1.0.0.0", slicer_version, "https://example.invalid/plugin.zip"}
     }), 200);
 
@@ -2658,6 +2666,207 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     REQUIRE(plugin.has_value());
     CHECK(plugin->sync_state == Slic3r::RepositorySyncState::Succeeded);
     CHECK(plugin->sync_error.succeeded());
+}
+
+// Only the application profile reserves this id. Importing content must not change the reserved
+// package's cached files.
+TEST_CASE_METHOD(PluginUpdaterFunctionalFixture, "Manual imports cannot replace a reserved package",
+                 "[plugins][updater][bundled-exact]")
+{
+    write_test_file(resources_directory / "plugins/default_activated.ini",
+                    "[bundled_exact]\nfunctional.plugin = 1.0.0.0\nfunctional.plugin.slicer_version = " +
+                    slicer_version + "\n[installed]\n[activated]\n");
+    const boost::filesystem::path cache = write_cached_plugin("1.0.0.0");
+    write_plugin_repository();
+    const std::string original = read_test_file(cache.parent_path() / "description.ini");
+    REQUIRE_FALSE(original.empty());
+    updater.reload_all_plugins();
+    REQUIRE(updater.plugin(plugin_id));
+    CHECK(updater.plugin(plugin_id)->is_bundled_exact());
+    std::string id = plugin_id;
+#if defined(_WIN32) || defined(__APPLE__)
+    if (GENERATE(false, true))
+        id[0] = 'F';
+#endif
+    const std::string description = "[plugin]\nid=" + id + "\nname=Replacement\nfull_name=Replacement\n";
+    const std::string manifest = "[plugin]\npackage_version=1.0.0.0\nslicer_version=" + slicer_version + "\n";
+    const boost::filesystem::path folder = temporary.path() / "replacement";
+    write_test_file(folder / "description.ini", description);
+    write_test_file(folder / "version.ini", manifest);
+    write_test_file(folder / "plugin.py", "# replacement");
+    const boost::filesystem::path archive = temporary.path() / (id + "_1.0.0.0_" + slicer_version + "_universal.zip");
+    REQUIRE(write_test_zip(archive, {{"description.ini", description}, {"version.ini", manifest},
+                                     {"plugin.py", "# replacement"}}));
+    std::optional<Slic3r::UpdaterError> result;
+    const auto done = [&](Slic3r::UpdaterError error) { result = std::move(error); };
+    SECTION("folder") { updater.cache_plugin_directory(folder, done); }
+    SECTION("archive") { updater.cache_plugin_archive(archive, done); }
+    SECTION("downloaded description") {
+        updater.download_new_repo("example/plugin", done);
+        REQUIRE(http.pending_count() == 1);
+        http.succeed_front(description, 200);
+    }
+    updater.wait_for_pending_operations();
+    REQUIRE(result);
+    CHECK_FALSE(result->succeeded());
+    CHECK(result->detail.find("system package") != std::string::npos);
+    CHECK(read_test_file(cache.parent_path() / "description.ini") == original);
+    CHECK(read_test_file(cache / plugin_library_filename()) == "cached library 1.0.0.0");
+    CHECK_FALSE(boost::filesystem::exists(cache / "plugin.py"));
+}
+
+// Hold an old selection across a catalogue change and check whether it uses the current link,
+// refuses without downloading, or reuses the local copy.
+TEST_CASE_METHOD(PluginUpdaterFunctionalFixture, "Manual installation uses the current release pair",
+                 "[plugins][updater][plugin-functional]")
+{
+    write_plugin_repository();
+    const auto local = write_cached_plugin("2.0.0.0");
+    updater.reload_all_plugins();
+    synchronize({{"2.0.0.0", slicer_version, "https://files/old"}});
+    const Slic3r::PluginAvailable old = updater.plugin(plugin_id)->available_packages.front();
+    REQUIRE_FALSE(old.local_directory.empty());
+    std::string body;
+    std::string reason;
+    bool keep_local = false;
+    const std::string tag = "2.0.0.0=" + slicer_version;
+    const std::string asset = plugin_id + "_2.0.0.0_" + slicer_version + "_universal.zip";
+    const std::string release = "{\"tag_name\":\"" + tag + "\",\"assets\":[";
+    const std::string file = "{\"name\":\"" + asset + "\",\"browser_download_url\":\"https://files/new\"}";
+    SECTION("other build only") {
+        body = plugin_releases({{"2.0.0.0", "2.8", "https://files/other"}});
+        reason = "no longer available";
+    }
+    SECTION("withdrawn but cached") { keep_local = true; body = "[]"; }
+    SECTION("missing") { body = "[" + release + "]}]"; reason = "No asset"; }
+    SECTION("ambiguous") { body = "[" + release + file + "," + file + "]}]"; reason = "Multiple assets"; }
+    SECTION("conflict") { body = "[" + release + file + "]}," + release + "]}]"; reason = "disagree"; }
+    SECTION("bad URL") {
+        body = plugin_releases({{"2.0.0.0", slicer_version, "http://files/not-secure"}});
+        reason = "invalid download URL";
+    }
+    SECTION("changed URL") { body = "[" + release + file + "]}]"; }
+    if (!keep_local)
+        REQUIRE(boost::filesystem::remove(local / plugin_library_filename()));
+    updater.sync_async([](int) {}, true);
+    REQUIRE(http.pending_count() == 1);
+    http.succeed_front(body, 200);
+    const auto current = updater.plugin(plugin_id);
+    REQUIRE(current);
+    REQUIRE(current->available_packages.size() == 1);
+    CHECK(current->available_packages.front().local_directory.empty() == !keep_local);
+    std::optional<Slic3r::UpdaterError> result;
+    updater.install_plugin(plugin_id, old, [&](Slic3r::UpdaterError error) { result = std::move(error); });
+    if (!keep_local && reason.empty()) {
+        REQUIRE(http.pending_count() == 1);
+        CHECK(http.pending_front().url() == "https://files/new");
+        http.succeed_front(make_plugin_archive("2.0.0.0"), 200);
+    }
+    updater.wait_for_pending_operations();
+    CHECK(http.pending_count() == 0);
+    REQUIRE(result);
+    if (reason.empty())
+        CHECK(result->succeeded());
+    else {
+        CHECK(result->code == Slic3r::UpdaterError::Code::ArchiveUnavailable);
+        CHECK(result->detail.find(reason) != std::string::npos);
+    }
+}
+
+// Keep unavailable releases visible across removal of downloaded files, but do not fetch them.
+TEST_CASE_METHOD(PluginUpdaterFunctionalFixture, "Unavailable releases survive purge and reload",
+                 "[plugins][updater][plugin-functional]")
+{
+    write_installed_plugin("1.0.0.0");
+    write_cached_plugin("1.0.0.0");
+    write_plugin_repository();
+    updater.reload_all_plugins();
+    std::optional<int> count;
+    updater.sync_async([&](int result) { count = result; }, true);
+    REQUIRE(http.pending_count() == 1);
+    http.succeed_front("[{\"tag_name\":\"2.0.0.0=" + slicer_version +
+        "\",\"assets\":[]},{\"tag_name\":\"1.0.0.0=" + slicer_version + "\",\"assets\":[]}]", 200);
+    REQUIRE(count);
+    std::optional<Slic3r::PluginSync> snapshot = updater.plugin(plugin_id);
+    REQUIRE(snapshot);
+    REQUIRE(snapshot->available_packages.size() == 2);
+    std::optional<Slic3r::UpdaterError> result;
+    const auto done = [&](Slic3r::UpdaterError error) { result = std::move(error); };
+    updater.install_plugin(plugin_id, snapshot->available_packages.front(), done);
+    REQUIRE(result);
+    CHECK(result->code == Slic3r::UpdaterError::Code::ArchiveUnavailable);
+    CHECK(http.pending_count() == 0);
+    result.reset();
+    updater.install_plugin(plugin_id, snapshot->available_packages.back(), done);
+    updater.wait_for_pending_operations();
+    REQUIRE(result);
+    CHECK(result->succeeded());
+    CHECK(http.pending_count() == 0);
+    result.reset();
+    updater.clear_cache_plugin(plugin_id, done);
+    updater.wait_for_pending_operations();
+    REQUIRE(result);
+    REQUIRE(result->succeeded());
+    for (bool reload : {false, true}) {
+        if (reload)
+            updater.reload_all_plugins();
+        snapshot = updater.plugin(plugin_id);
+        REQUIRE(snapshot);
+        REQUIRE(snapshot->available_packages.size() == 2);
+        for (const Slic3r::PluginAvailable &row : snapshot->available_packages)
+            CHECK(row.release_status == Slic3r::PluginReleaseStatus::Missing);
+        CHECK_FALSE(snapshot->available_packages.back().local_directory.empty());
+    }
+}
+
+// A second page and a callback served from disk must both hold the updater until completion.
+TEST_CASE_METHOD(PluginUpdaterFunctionalFixture, "Release refresh holds the updater across pages and cache hits",
+                 "[plugins][updater][lifetime]")
+{
+    write_plugin_repository();
+    auto owned = std::make_unique<Slic3r::PluginUpdater>(http);
+    owned->reload_all_plugins();
+    const bool cached = GENERATE(false, true);
+    int calls = 0;
+    owned->sync_async([&](int) { ++calls; }, true);
+    REQUIRE(http.pending_count() == 1);
+    http.succeed_front(draft_page(), 200);
+    REQUIRE(http.pending_count() == 1);
+    CHECK(http.pending_front().url() == "https://api.github.com/repos/example/plugin/releases?per_page=100&page=2");
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::future<void> resume = release.get_future();
+    std::thread reader;
+    if (cached) {
+        http.succeed_front("[]", 200);
+        REQUIRE(calls == 1);
+        reader = std::thread([&, current = owned.get()] {
+            current->sync_async([&](int) {
+                ++calls;
+                current->sync_async([&](int) { ++calls; }, false);
+                entered.set_value();
+                resume.wait();
+            }, false);
+        });
+        entered.get_future().wait();
+    }
+    std::promise<void> started;
+    std::future<void> destroyed = std::async(std::launch::async, [&, owner = std::move(owned)]() mutable {
+        started.set_value();
+        owner.reset();
+    });
+    started.get_future().wait();
+    CHECK(destroyed.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout);
+    if (cached) {
+        release.set_value();
+        reader.join();
+    } else {
+        http.succeed_front("[]", 200);
+    }
+    CHECK(destroyed.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    destroyed.get();
+    CHECK(calls == (cached ? 3 : 1));
+    CHECK(http.pending_count() == 0);
 }
 
 TEST_CASE("Updater snapshots calculate their best version after copy and move", "[plugins][updater][snapshot]")
@@ -2814,7 +3023,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     while (!reader_started)
         std::this_thread::yield();
 
-    http.succeed_front(plugin_repository_tags({
+    http.succeed_front(plugin_releases({
         {"2.0.0.0", slicer_version, "https://example.invalid/plugin-2.zip"}
     }), 200);
     keep_reading = false;
@@ -2909,6 +3118,35 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     CHECK(version.notes_error.empty());
 }
 
+// A failed request must not resurrect stale author notes after the local file changes.
+TEST_CASE_METHOD(PluginUpdaterFunctionalFixture, "Removed and broken local notes clear the visible text",
+                 "[plugins][updater][changelog]")
+{
+    write_plugin_repository();
+    const auto file = write_cached_plugin("1.0.0.0") / "changelog.json";
+    write_test_file(file, R"({"format_version":1,"versions":{"1.0.0.0":["Original"]}})");
+    updater.reload_all_plugins();
+    synchronize({{"1.0.0.0", slicer_version, "https://files/one"}});
+    REQUIRE(updater.plugin(plugin_id)->available_packages.front().notes == "- Original");
+    const bool broken = GENERATE(false, true);
+    if (broken)
+        write_test_file(file, "broken");
+    else
+        REQUIRE(boost::filesystem::remove(file));
+    std::optional<bool> result;
+    updater.load_changelogs(plugin_id, [&](bool ok) { result = ok; }, true);
+    REQUIRE(http.pending_count() == 1);
+    for (bool finish : {false, true}) {
+        if (finish)
+            http.fail_front({}, "offline", 0);
+        const auto row = updater.plugin(plugin_id)->available_packages.front();
+        CHECK(row.notes.empty());
+        CHECK(row.notes_source == Slic3r::PluginChangelogSource::None);
+        CHECK(row.notes_error.empty() == !broken);
+    }
+    REQUIRE(result == false);
+}
+
 TEST_CASE("PluginUpdater selects comparable versions and caches their changelogs", "[plugins][updater]")
 {
     // Load reports are process-wide, and a report kept by the package manager can add a model row.
@@ -2920,10 +3158,11 @@ TEST_CASE("PluginUpdater selects comparable versions and caches their changelogs
     write_test_file(resources_directory / "plugins" / "default_activated.ini",
                     "[installed]\n\n[activated]\n");
     REQUIRE(write_test_zip(
-        resources_directory / "plugins" / "example.plugin_1.0.0.0_2.7.63.0.zip",
+        resources_directory / "plugins" / "example.plugin_1.0.0.0_2.7.63.0_universal.zip",
         {{"description.ini", plugin_description_contents(
                                  "example.plugin", "1.0.0.0", "2.7.63.0", true, "example/repository")},
-         {plugin_library_filename(), "embedded library"}}));
+         {"version.ini", "[plugin]\npackage_version=1.0.0.0\nslicer_version=2.7.63.0\n"},
+         {"plugin.py", "# embedded script"}}));
     ScopedUpdaterDirectories directories(resources_directory, data_directory);
 
     std::string startup_error;
@@ -2935,18 +3174,13 @@ TEST_CASE("PluginUpdater selects comparable versions and caches their changelogs
     updater.sync_async([&update_count](int count) { update_count = count; }, true);
     REQUIRE(http.pending_count() == 1);
     CHECK(http.pending_front().url() ==
-          "https://api.github.com/repos/example/repository/tags?per_page=100&page=1");
+          "https://api.github.com/repos/example/repository/releases?per_page=100&page=1");
 
-    const std::string tags =
-        "[{\"name\":\"3.0.0.0=2.8.0.0\",\"zipball_url\":\"zip3\","
-        "\"commit\":{\"sha\":\"sha3\",\"url\":\"commit3\"}},"
-        "{\"name\":\"2.0.0.0=2.7.64.0\",\"zipball_url\":\"zip2\","
-        "\"commit\":{\"sha\":\"sha2\",\"url\":\"commit2\"}},"
-        "{\"name\":\"1.5.0.0=2.7.64.0\",\"zipball_url\":\"zip15\","
-        "\"commit\":{\"sha\":\"sha15\",\"url\":\"commit15\"}},"
-        "{\"name\":\"1.0.0.0=2.7.63.0\",\"zipball_url\":\"zip1\","
-        "\"commit\":{\"sha\":\"sha1\",\"url\":\"commit1\"}}]";
-    http.succeed_front(tags, 200);
+    http.succeed_front(plugin_releases({
+        {"3.0.0.0", "2.8.0.0", "https://files/zip3"},
+        {"2.0.0.0", "2.7.64.0", "https://files/zip2"},
+        {"1.5.0.0", "2.7.64.0", "https://files/zip15"},
+        {"1.0.0.0", "2.7.63.0", "https://files/zip1"}}, "example.plugin"), 200);
     REQUIRE(update_count.has_value());
 
     std::optional<Slic3r::PluginSync> plugin = updater.plugin("example.plugin");
@@ -2968,7 +3202,7 @@ TEST_CASE("PluginUpdater selects comparable versions and caches their changelogs
           "https://api.github.com/repos/example/repository/compare/1.5.0.0=2.7.64.0...2.0.0.0=2.7.64.0");
     CHECK(http.pending_at(2).url() ==
           "https://api.github.com/repos/example/repository/compare/1.0.0.0=2.7.63.0...1.5.0.0=2.7.64.0");
-    CHECK(http.pending_at(3).url() == "commit1");
+    CHECK(http.pending_at(3).url() == "https://api.github.com/repos/example/repository/commits/1.0.0.0=2.7.63.0");
 
     // Reload is deliberately ignored while changelog requests are active. The
     // detached snapshot remains valid either way and cannot alias the model.
@@ -3115,7 +3349,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
                  std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR) + "." +
                  std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR) : "99.0") + "\n"},
         {"changelog.json", R"({"format_version":1,"versions":{"2.0.0.0":["Downloaded release"]}})"},
-        {plugin_library_filename(), "test library"}}));
+        {"plugin.py", "# test script"}}));
     http.succeed_front(read_test_file(archive), 200);
     updater.wait_for_pending_operations();
     REQUIRE(result.has_value());
@@ -3839,7 +4073,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
         result = std::move(prepared);
     });
     REQUIRE(http.pending_count() == 1);
-    http.succeed_front(plugin_repository_tags({
+    http.succeed_front(plugin_releases({
         {"3.0.0.0", slicer_version, "https://example.invalid/plugin-3.zip"},
         {"2.0.0.0", slicer_version, "https://example.invalid/plugin-2.zip"}}), 200);
 
@@ -4049,12 +4283,12 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
                 "\n[abi]\nslic3r_plugin_types.h=" +
                 std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR) + "." +
                 std::to_string(SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR) + "\n"},
-            {prefix + plugin_library_filename(), "local archive library"}};
+            {prefix + "plugin.py", "# local archive script"}};
     };
 
     const std::string root = GENERATE(std::string(), std::string("local_archive_plugin/"));
     CAPTURE(root);
-    const boost::filesystem::path archive = temporary.path() / "local_archive_plugin.zip";
+    const boost::filesystem::path archive = temporary.path() / (plugin_id + "_" + version + "_" + slicer_version + "_universal.zip");
     REQUIRE(write_test_zip(archive, entries(root)));
 
     std::optional<Slic3r::UpdaterError> import_error;
@@ -4063,6 +4297,11 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
     });
     updater.wait_for_pending_operations();
     REQUIRE(import_error.has_value());
+    if (!root.empty()) {
+        CHECK(import_error->code == Slic3r::UpdaterError::Code::InvalidArchive);
+        CHECK_FALSE(updater.plugin(plugin_id).has_value());
+        return;
+    }
     REQUIRE(import_error->succeeded());
 
     const std::optional<Slic3r::PluginSync> plugin = updater.plugin(plugin_id);
@@ -4083,14 +4322,15 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
 }
 
 TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
-                 "PluginUpdater derives a stable package ID when the archive description is missing",
+                 "PluginUpdater rejects missing archive descriptions even on retry",
                  "[plugins][updater][plugin-functional]")
 {
-    const boost::filesystem::path archive = temporary.path() / "my_plugin.zip";
+    const boost::filesystem::path archive = temporary.path() / "my_plugin_1.0_2.7_universal.zip";
     const bool rooted = GENERATE(false, true);
     const std::string expected_id = rooted ? "root_plugin" : "my_plugin";
     const std::string prefix = rooted ? expected_id + "/" : "";
-    REQUIRE(write_test_zip(archive, {{prefix + plugin_library_filename(), "local archive library"}}));
+    REQUIRE(write_test_zip(archive, {{prefix + "plugin.py", "# local script"},
+        {prefix + "version.ini", "[plugin]\npackage_version=1.0\nslicer_version=2.7\n"}}));
     const Slic3r::RepositoryPackageCache cache(data_directory,
                                              Slic3r::plugin_repository_cache_adapter());
     for (int attempt = 1; attempt <= 2; ++attempt) {
@@ -4101,13 +4341,9 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
         });
         updater.wait_for_pending_operations();
         REQUIRE(import_error.has_value());
-        REQUIRE(import_error->succeeded());
-
-        const std::optional<Slic3r::PluginSync> plugin = updater.plugin(expected_id);
-        REQUIRE(plugin.has_value());
-        CHECK(plugin->description.id == expected_id);
-        CHECK(plugin->available_packages.size() == 1);
-        CHECK(cache.scan().size() == 1);
+        REQUIRE(import_error->code == Slic3r::UpdaterError::Code::InvalidArchive);
+        CHECK_FALSE(updater.plugin(expected_id).has_value());
+        CHECK(cache.scan().empty());
     }
 }
 
@@ -4115,7 +4351,7 @@ TEST_CASE_METHOD(PluginUpdaterFunctionalFixture,
                  "PluginUpdater rejects invalid or missing local package archives",
                  "[plugins][updater][plugin-functional]")
 {
-    const boost::filesystem::path archive = temporary.path() / "unusable.zip";
+    const boost::filesystem::path archive = temporary.path() / "unusable_1.0_2.7_universal.zip";
     Slic3r::UpdaterError::Code expected = Slic3r::UpdaterError::Code::InvalidArchive;
     SECTION("The file is not a ZIP") {
         write_test_file(archive, "not a ZIP archive");

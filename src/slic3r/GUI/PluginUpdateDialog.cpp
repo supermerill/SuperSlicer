@@ -4,8 +4,9 @@
 ///|/
 
 // The dialog exposes the same repository lifecycle as vendor updates: add a
-// description, fetch compatible tags, cache an archive, then select it for a
-// later install. A local folder or ZIP can supply a cached version instead.
+// description, fetch the release catalogue, then select a release to download
+// and cache it for the next startup. A local folder or ZIP can be imported
+// first and selected instead.
 // It never touches a plugin DLL owned by this running process.
 // Package buttons open the version selector. In the overview, ABI icons refer
 // to the displayed version; coloured backgrounds refer only to a selection
@@ -1074,7 +1075,8 @@ void ChoosePluginVersionDialog::build()
                 selection_panel->SetSizer(selection_sizer);
                 selection_panel->SetBackgroundColour(colour);
                 selection_panel->SetToolTip(diagnostic);
-                select->Enable(compatible || unchecked);
+                select->Enable((compatible || unchecked) &&
+                    (!version.local_directory.empty() || version.release_status == PluginReleaseStatus::Available));
                 select->SetBackgroundColour(colour);
                 select->SetToolTip(diagnostic);
                 if (unchecked)
