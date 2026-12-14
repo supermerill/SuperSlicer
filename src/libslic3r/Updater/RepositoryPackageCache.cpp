@@ -1177,12 +1177,14 @@ bool RepositoryPackageCache::cache_simple(const boost::filesystem::path &source,
 bool RepositoryPackageCache::cache_archive(const boost::filesystem::path &archive_path,
                                            const std::optional<RepositoryPackageExpectation> &expected,
                                            RepositoryCachedVersion &cached,
-                                           std::string &error_message) const
+                                           std::string &error_message, PluginArchiveError *failure) const
 {
     const boost::filesystem::path extraction = type_directory() /
         boost::filesystem::unique_path(".extract-%%%%-%%%%");
     try {
         if (m_adapter.package_type() == RepositoryPackageType::Plugin) {
+            if (failure)
+                *failure = PluginArchiveError::Invalid;
             const std::string filename = expected ? expected->asset_name : archive_path.filename().string();
             const auto name = PluginPackage::parse_archive_name(filename);
             if (!name || (expected && (expected->type != RepositoryPackageType::Plugin ||
@@ -1197,6 +1199,8 @@ bool RepositoryPackageCache::cache_archive(const boost::filesystem::path &archiv
                 return false;
             }
             // Own a fresh directory before extracting so cleanup cannot remove another import.
+            if (failure)
+                *failure = PluginArchiveError::Write;
             boost::filesystem::create_directories(type_directory());
             if (!boost::filesystem::create_directory(extraction)) {
                 error_message = "Cannot reserve plugin extraction directory.";
@@ -1209,10 +1213,12 @@ bool RepositoryPackageCache::cache_archive(const boost::filesystem::path &archiv
                     BOOST_LOG_TRIVIAL(warning) << "Cannot remove " << extraction << ": " << ec.message();
             });
             RepositoryDescription description;
-            if (extract_plugin_archive(archive_path, extraction, *name, target, error_message) !=
+            if (extract_plugin_archive(archive_path, extraction, *name, target, error_message, failure) !=
                     PluginExtraction::Extracted ||
                 !inspect_extracted_plugin(extraction, *name, target, error_message, &description))
                 return false;
+            if (failure)
+                *failure = PluginArchiveError::Write;
             apply_description_defaults(description);
             const RepositoryPackageVersion version{name->version.package_version, name->version.slicer_version};
             return publish(extraction, RepositoryPackageSource::Package, description, version, cached, error_message);

@@ -11,6 +11,13 @@
 // Package buttons open the version selector. In the overview, ABI icons refer
 // to the displayed version; coloured backgrounds refer only to a selection
 // and distinguish its live identity from an installation pending restart.
+// add_plugin_row() builds each overview row; its version tooltip names the slicer version of
+// the startup selection, or of the displayed available version otherwise.
+// Clicking the row button calls choose_version(), which loads release notes and opens
+// ChoosePluginVersionDialog in its callback.
+//     ChoosePluginVersionDialog::build() lists each build, explains disabled choices and
+//     binds each button to schedule_version(), which passes the exact package and slicer
+//     versions to the updater for the next startup.
 //
 // rebuild() binds the import buttons and registers them as repository controls.
 //     load_package_directory() / load_package_archive() ask for a local package.
@@ -562,9 +569,12 @@ void PluginUpdateDialog::add_plugin_row(const PluginSync &plugin,
                                                 wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER);
     version_sizer->Add(version_text, 1, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(5));
     version_panel->SetSizer(version_sizer);
-    const wxString installation_tooltip = plugin.is_installed ?
+    wxString installation_tooltip = plugin.is_installed ?
         (plugin.installation_pending() ? _L("Installation scheduled for the next restart.") : _L("Installed version.")) :
         (displayed != nullptr ? _L("Available version; not selected for installation.") : _L("Not installed"));
+    if (plugin.is_installed || displayed != nullptr)
+        installation_tooltip += "\n" + format(_L("Built with slicer %1%."),
+            plugin.is_installed ? plugin.installed_version.slicer_version : displayed->slicer_version);
     version_panel->SetToolTip(installation_tooltip);
     version_text->SetToolTip(installation_tooltip);
     if (plugin.is_installed && abi->status != PluginApiCompatibilityStatus::NotChecked) {
@@ -623,7 +633,7 @@ void PluginUpdateDialog::add_plugin_row(const PluginSync &plugin,
             wxButton *upgrade = new wxButton(
                 m_content, wxID_ANY, format(_L("Upgrade to %1%"), best->package_version));
             upgrade->SetToolTip(
-                _L("Download this plugin version and install it after restarting the application."));
+                _L("Install this cached version after restarting the application."));
             bind_repository_action(*upgrade, [this, plugin_id](wxCommandEvent &) {
                 install_latest(plugin_id);
             });
@@ -645,7 +655,7 @@ void PluginUpdateDialog::add_plugin_row(const PluginSync &plugin,
                 _L("This plugin repository does not provide any package version."));
         } else if (!has_compatible_version) {
             wxButton *check = new wxButton(m_content, wxID_ANY, _L("Review available versions"));
-            check->SetToolTip(_L("Download an unchecked version to verify its ABI before installation."));
+            check->SetToolTip(_L("Review package availability and ABI compatibility."));
             bind_repository_action(*check, [this, plugin_id](wxCommandEvent &) { choose_version(plugin_id); });
             m_repository_action_controls.emplace_back(check);
             upgrade_control = check;
@@ -655,14 +665,14 @@ void PluginUpdateDialog::add_plugin_row(const PluginSync &plugin,
                 plugin.is_installed ? format(_L("Upgrade to %1%"), best->package_version) :
                                       format(_L("Install %1%"), best->package_version));
             upgrade->SetToolTip(
-                _L("Download this plugin version and install it after restarting the application."));
+                _L("Install this cached version after restarting the application."));
             bind_repository_action(*upgrade, [this, plugin_id](wxCommandEvent &) {
                 install_latest(plugin_id);
             });
             m_repository_action_controls.emplace_back(upgrade);
             upgrade_control = upgrade;
         } else {
-            upgrade_control = new wxStaticText(m_content, wxID_ANY, _L("Up to date"));
+            upgrade_control = new wxStaticText(m_content, wxID_ANY, _L("No verified update available"));
         }
     } else if (plugin.sync_state == RepositorySyncState::InProgress) {
         upgrade_control = new wxStaticText(m_content, wxID_ANY, _L("Synch with github ..."));
@@ -827,7 +837,7 @@ void PluginUpdateDialog::install_latest(const std::string &plugin_id)
     if (best == nullptr)
         return;
     const PluginAvailable version = *best;
-    begin_plugin_operation(_L("Downloading the plugin package, please wait"));
+    begin_plugin_operation(_L("Preparing the plugin installation. Please wait."));
     m_updater.install_plugin(
         plugin_id, version,
         repository_operation_callback<UpdaterError>(
@@ -1045,8 +1055,20 @@ void ChoosePluginVersionDialog::build()
             const bool unchecked = abi.status == PluginApiCompatibilityStatus::NotChecked;
             const wxColour colour = unchecked ? m_scroll->GetBackgroundColour() :
                 (compatible ? wxColour(127, 250, 127) : wxColour(250, 127, 127));
-            const wxString diagnostic = unchecked ? _L("ABI not checked. Download and verify before installation.") :
+            const bool local = !version.local_directory.empty();
+            wxString diagnostic = unchecked ? _L("ABI not checked.") :
                 (compatible ? _L("Compatible ABI requirements.") : from_u8(abi.message()));
+            // A compatible cached copy remains selectable even when the release no longer has a usable link.
+            if (!selected && !local) {
+                switch (version.release_status) {
+                case PluginReleaseStatus::Missing: diagnostic = _L("No package matches this platform."); break;
+                case PluginReleaseStatus::Ambiguous: diagnostic = _L("Several files have the required package name."); break;
+                case PluginReleaseStatus::Conflict: diagnostic = _L("Releases with the same tag list different files."); break;
+                case PluginReleaseStatus::InvalidUrl: diagnostic = _L("The package download URL is invalid."); break;
+                case PluginReleaseStatus::NotRelease: diagnostic = _L("This version is no longer available."); break;
+                case PluginReleaseStatus::Available: diagnostic = _L("Download and check the ABI before installation."); break;
+                }
+            }
 
             if (selected) {
                 // This row describes the package selected for startup, so it
@@ -1076,10 +1098,10 @@ void ChoosePluginVersionDialog::build()
                 selection_panel->SetBackgroundColour(colour);
                 selection_panel->SetToolTip(diagnostic);
                 select->Enable((compatible || unchecked) &&
-                    (!version.local_directory.empty() || version.release_status == PluginReleaseStatus::Available));
+                    (local || version.release_status == PluginReleaseStatus::Available));
                 select->SetBackgroundColour(colour);
                 select->SetToolTip(diagnostic);
-                if (unchecked)
+                if (!local && version.release_status == PluginReleaseStatus::Available && unchecked)
                     select->SetLabel(format(_L("Download and check %1%"), version.package_version));
                 bind_repository_action(*select, [this, version](wxCommandEvent &) {
                     schedule_version(version);
@@ -1228,7 +1250,8 @@ void ChoosePluginVersionDialog::build()
 
 void ChoosePluginVersionDialog::schedule_version(const PluginAvailable &version)
 {
-    begin_repository_operation(m_scroll, _L("Downloading the plugin package. Please wait."));
+    begin_repository_operation(m_scroll, version.local_directory.empty() ?
+        _L("Downloading the plugin package. Please wait.") : _L("Preparing the plugin installation. Please wait."));
     m_updater.install_plugin(
         m_plugin_id, version,
         repository_operation_callback<UpdaterError>(
@@ -1236,8 +1259,8 @@ void ChoosePluginVersionDialog::schedule_version(const PluginAvailable &version)
                 dialog.finish_repository_operation(dialog.m_scroll);
                 if (!error.succeeded()) {
                     wxMessageBox(from_u8(format_updater_error(error)), _L("Plugin Package Manager"), wxICON_ERROR, &dialog);
-                    // Reopen with the updated model after a failed ABI check;
-                    // the downloaded package must no longer look unchecked.
+                    // Rebuild from the current model on any error; an imported
+                    // package then shows its updated ABI state.
                     dialog.GetSizer()->Clear(true);
                     dialog.build();
                     return;

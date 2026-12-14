@@ -199,10 +199,12 @@ bool read_archive(ZipReader &archive, const std::string &archive_name,
 // order. When exclusive is true (used only by extract_plugin_archive()), refuse
 // to create a file that already exists at the resolved path, which also catches
 // filesystem-equivalent names; when false, overwrite existing files. Return
-// false and set error_message on the first error; cleanup is up to the caller.
+// false and set error_message on the first error; the caller owns destination
+// and removes partial output. If failure is non-null, set it to Write for a
+// destination error and leave it unchanged for a corrupt ZIP entry.
 bool write_archive(ZipReader &archive, const std::string &archive_name,
                    const boost::filesystem::path &destination, const std::vector<ArchiveEntry> &entries,
-                   bool exclusive, std::string &error_message);
+                   bool exclusive, std::string &error_message, PluginArchiveError *failure = nullptr);
 
 // Validate entries from read_archive() and rewrite entries[i].output in place:
 // clear skipped entries and strip bin/<target>/ from kept native paths without
@@ -862,8 +864,11 @@ bool extract_repository_archive(const boost::filesystem::path &archive_path,
 PluginExtraction extract_plugin_archive(const boost::filesystem::path &archive_path,
                                         const boost::filesystem::path &destination,
                                         const PluginPackage::ArchiveName &name,
-                                        PluginPackage::Target target, std::string &error_message)
+                                        PluginPackage::Target target, std::string &error_message,
+                                        PluginArchiveError *failure)
 {
+    if (failure)
+        *failure = PluginArchiveError::Invalid;
 #ifdef _WIN32
     const std::string archive_name = boost::nowide::narrow(archive_path.native());
 #else
@@ -875,12 +880,14 @@ PluginExtraction extract_plugin_archive(const boost::filesystem::path &archive_p
         return PluginExtraction::Failed;
     const PluginExtraction result = select_plugin_files(entries, name, target);
     if (result != PluginExtraction::Extracted) {
+        if (failure && result == PluginExtraction::MissingTarget)
+            *failure = PluginArchiveError::MissingTarget;
         error_message = result == PluginExtraction::MissingTarget ?
             "Plugin archive lacks the requested platform: " + archive_name :
             "Invalid plugin archive layout: " + archive_name;
         return result;
     }
-    return write_archive(archive, archive_name, destination, entries, true, error_message) ?
+    return write_archive(archive, archive_name, destination, entries, true, error_message, failure) ?
         PluginExtraction::Extracted : PluginExtraction::Failed;
 }
 
@@ -1052,7 +1059,7 @@ std::string ascii_lower(std::string text)
 
 bool write_archive(ZipReader &archive, const std::string &archive_name,
                    const boost::filesystem::path &destination, const std::vector<ArchiveEntry> &entries,
-                   bool exclusive, std::string &error_message)
+                   bool exclusive, std::string &error_message, PluginArchiveError *failure)
 {
     // Keep the validated paths in ZIP order so extraction never has to decode a name again.
     for (mz_uint index = 0; index < entries.size(); ++index) {
@@ -1067,6 +1074,8 @@ bool write_archive(ZipReader &archive, const std::string &archive_name,
         boost::system::error_code ec;
         boost::filesystem::create_directories(entry.m_is_directory ? output_path : output_path.parent_path(), ec);
         if (ec) {
+            if (failure)
+                *failure = PluginArchiveError::Write;
             error_message = "Cannot create a directory for package archive '" + archive_name + "': " + ec.message();
             return false;
         }
@@ -1089,12 +1098,17 @@ bool write_archive(ZipReader &archive, const std::string &archive_name,
         std::FILE *file = std::fopen(output_path.c_str(), "wbx");
 #endif
         if (!file) {
+            if (failure)
+                *failure = PluginArchiveError::Write;
             error_message = "Cannot open '" + output_name + "' for extraction.";
             return false;
         }
         const bool extracted = mz_zip_reader_extract_to_cfile(&archive.archive, index, file, 0);
+        const bool write_error = std::ferror(file) != 0;
         const bool closed = std::fclose(file) == 0;
-        if (!extracted || !closed) {
+        if (!extracted || write_error || !closed) {
+            if (failure && (write_error || !closed))
+                *failure = PluginArchiveError::Write;
             error_message = "Cannot extract '" + output_name +
                             "' from package archive '" + archive_name + "'.";
             return false;
@@ -1116,8 +1130,9 @@ bool cache_plugin_package_archive(const boost::filesystem::path &data_directory,
                                   const std::string &package_name,
                                   const std::string &package_version,
                                   const std::string &slicer_version,
-                                  std::string &error_message)
+                                  std::string &error_message, PluginArchiveError &failure)
 {
+    failure = PluginArchiveError::Write;
     RepositoryPackageCache cache(data_directory, plugin_repository_cache_adapter());
     bool purged = false;
     if (!cache.prepare_layout(purged, error_message))
@@ -1130,7 +1145,7 @@ bool cache_plugin_package_archive(const boost::filesystem::path &data_directory,
     expected.version.package_version = package_version;
     expected.version.slicer_version = slicer_version;
     RepositoryCachedVersion cached;
-    if (!cache.cache_archive(archive_path, expected, cached, error_message))
+    if (!cache.cache_archive(archive_path, expected, cached, error_message, &failure))
         return false;
 
     BOOST_LOG_TRIVIAL(info) << "Cached plugin package '" << package_name << "' version '" << package_version
@@ -1465,8 +1480,10 @@ bool reconcile_bundled_exact_plugin_packages(
 bool request_plugin_install(const std::string &package_name,
                             const std::string &package_version,
                             const std::string &slicer_version,
-                            std::string &error_message)
+                            std::string &error_message, bool *write_failed)
 {
+    if (write_failed)
+        *write_failed = false;
     if (!has_data_dir()) {
         error_message = "Cannot schedule a plugin installation before data_dir is available.";
         return false;
@@ -1489,7 +1506,10 @@ bool request_plugin_install(const std::string &package_name,
             RepositoryPackageType::Plugin, package_name, package_version, slicer_version), error_message))
         return false;
     config.installed[package_name] = version;
-    return write_plugin_activation_config(plugin_activation_config_path(data_directory), config, error_message);
+    const bool saved = write_plugin_activation_config(plugin_activation_config_path(data_directory), config, error_message);
+    if (write_failed)
+        *write_failed = !saved;
+    return saved;
 }
 
 bool request_plugin_uninstall(const std::string &package_name, std::string &error_message)

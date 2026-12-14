@@ -142,10 +142,11 @@ public:
 
     // For plugin ZIPs, check that root INIs match the archive name and the variant suits the
     // target. For vendor ZIPs, try a single wrapping directory only if the root is not a package.
+    // On plugin failure, a non-null failure is set to Invalid, MissingTarget or Write.
     bool cache_archive(const boost::filesystem::path &archive_path,
                        const std::optional<RepositoryPackageExpectation> &expected,
                        RepositoryCachedVersion &cached,
-                       std::string &error_message) const;
+                       std::string &error_message, PluginArchiveError *failure = nullptr) const;
 
     // Import an already unpacked package, for example a live plugin copied back
     // into a freshly purged cache.

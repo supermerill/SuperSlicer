@@ -27,6 +27,19 @@
 //     has_incompatible_installation() checks installed metadata and load issues.
 //     best_available() selects the first verified compatible version, newest first.
 //
+// prepare_updates() syncs, then calls begin_update_preparation() and
+// prepare_next_update_candidate(), which calls download_plugin_package(install = false).
+// install_plugin() calls schedule_cached_plugin_install_async() when the exact package and
+// slicer versions are validly cached, or download_plugin_package(install = true) otherwise.
+// install_all_updates() calls schedule_cached_plugin_install() directly, without a download.
+//
+// download_plugin_package() reserves a private directory and downloads the ZIP.
+//     Worker: cache_plugin_package_archive() imports the ZIP.
+//     Worker (install = false): publish_cached_update_candidate() publishes the ABI result.
+//     Worker (install = true): schedule_cached_plugin_install() publishes the ABI result
+//         and writes the startup selection.
+//     Completion: tries to remove the directory, logs any removal failure, then continues.
+//
 // cache_plugin_directory() / cache_plugin_archive()
 //     start_plugin_change() reserves the package change until completion.
 //     enqueue_operation() runs the import on the updater worker.
@@ -88,9 +101,7 @@ std::optional<PluginPackageLoadReport> package_manager_load_report(
 // installed package whose live directory is no longer present.
 PluginPackageLoadReport missing_live_package_report(
     const std::string &package_id, const boost::filesystem::path &package_root);
-// Invoke an updater client without allowing an exception to escape an HTTP or
-// worker callback. The repository mutation gate is released by the caller
-// before this function runs.
+// Log callback exceptions without letting them escape the updater.
 void invoke_plugin_callback(const std::function<void(UpdaterError)> &callback,
                             UpdaterError error,
                             const char *context);
@@ -237,8 +248,9 @@ bool has_new_plugin_package_updates(
     return false;
 }
 
-// One package is completed before moving to the next. Within a package,
-// candidates are tried newest first until one compatible archive is cached.
+// One package finishes before the next starts. Within a package, candidates run newest first.
+// Only MissingPluginTarget or IncompatiblePlugin tries the next older candidate; success or
+// any other error moves to the next package.
 struct PluginUpdater::UpdatePreparationState {
     struct Package {
         std::string id;
@@ -276,12 +288,14 @@ void PluginAvailable::load_package_changelog()
     }
 }
 
-void PluginSync::sort_available()
+void PluginSync::sort_available(const PluginAvailable *already_read)
 {
     // Remote releases contain no ABI promises. Local manifests are rechecked with
     // this host whenever the model is refreshed, not trusted across upgrades.
     for (PluginAvailable &version : available_packages) {
         version.load_package_changelog();
+        if (&version == already_read)
+            continue;
         if (version.local_directory.empty()) {
             version.metadata = {};
         } else {
@@ -549,27 +563,33 @@ void PluginUpdater::begin_update_preparation(
         std::lock_guard<std::mutex> guard(m_model_mutex);
         for (const auto &[id, plugin] : m_plugins) {
             if (!plugin.is_installed || plugin.is_bundled_exact() ||
-                plugin.installation_pending() || plugin.can_upgrade)
+                plugin.installation_pending() || plugin.description.config_update_rest.empty())
                 continue;
 
+            if (plugin.sync_state == RepositorySyncState::Failed) {
+                state->result.package_errors[id] = plugin.sync_error;
+                continue;
+            }
             const std::optional<Semver> installed = Semver::parse(plugin.installed_version.package_version);
             if (!installed)
                 continue;
 
+            // Skip versions at or below the best compatible copy, even if another build of that version sorts first.
+            const PluginAvailable *best = plugin.best_available();
+            const std::optional<Semver> cached = best ? Semver::parse(best->package_version) : std::nullopt;
             UpdatePreparationState::Package package;
             package.id = id;
             for (const PluginAvailable &candidate : plugin.available_packages) {
                 const std::optional<Semver> version = Semver::parse(candidate.package_version);
-                if (!version || *version <= *installed)
+                if (!version)
                     continue;
+                if (*version <= *installed || (cached && *version <= *cached))
+                    break;
                 if (candidate.local_directory.empty() && candidate.release_status == PluginReleaseStatus::Available)
                     package.candidates.emplace_back(candidate);
             }
             if (!package.candidates.empty())
                 state->packages.emplace_back(std::move(package));
-
-            if (plugin.sync_state == RepositorySyncState::Failed)
-                state->result.package_errors[id] = plugin.sync_error;
         }
     }
 
@@ -596,9 +616,6 @@ void PluginUpdater::prepare_next_update_candidate(
     if (state->package_idx == state->packages.size()) {
         finish_repository_change();
         state->result.available_updates = count_updates();
-        for (const PluginSync &plugin : plugins())
-            if (plugin.can_upgrade)
-                state->result.package_errors.erase(plugin.description.id);
         invoke_plugin_preparation_callback(state->callback, std::move(state->result));
         return;
     }
@@ -611,111 +628,127 @@ void PluginUpdater::prepare_next_update_candidate(
     }
 
     const PluginAvailable candidate = package.candidates[package.candidate_idx];
-    cache_update_candidate(
-        package.id, candidate,
+    download_plugin_package(
+        package.id, candidate, false,
         [this, state](UpdaterError error) mutable {
             UpdatePreparationState::Package &current = state->packages[state->package_idx];
-            if (!error.succeeded())
-                state->result.package_errors[current.id] = std::move(error);
-
-            bool compatible = false;
-            const std::optional<PluginSync> plugin = this->plugin(current.id);
-            if (plugin) {
-                for (const PluginAvailable &available : plugin->available_packages) {
-                    if (available.package_version == current.candidates[current.candidate_idx].package_version &&
-                        available.slicer_version == current.candidates[current.candidate_idx].slicer_version) {
-                        compatible = available.metadata.compatibility.compatible();
-                        break;
-                    }
-                }
-            }
-
-            if (compatible) {
+            const bool try_next = error.code == UpdaterError::Code::MissingPluginTarget ||
+                                  error.code == UpdaterError::Code::IncompatiblePlugin;
+            if (error.succeeded())
                 state->result.package_errors.erase(current.id);
-                ++state->package_idx;
-            } else {
+            else
+                state->result.package_errors[current.id] = std::move(error);
+            if (try_next)
                 ++current.candidate_idx;
-            }
+            else
+                ++state->package_idx;
             prepare_next_update_candidate(std::move(state));
         });
 }
 
-void PluginUpdater::cache_update_candidate(
+void PluginUpdater::download_plugin_package(
     const std::string &plugin_id,
     const PluginAvailable &version,
+    bool install,
     std::function<void(UpdaterError)> callback_result)
 {
-    const boost::filesystem::path archive_path = repository_cache_root_path(
-        boost::filesystem::path(data_dir()), RepositoryPackageType::Plugin, plugin_id) /
-        (RepositoryPackageCache::version_directory_name(
-            version.package_version, version.slicer_version) + ".zip");
-    download_repository_file_async(
-        version.url_zip, archive_path, 130 * 1024 * 1024,
-        [this, plugin_id, version, archive_path,
-         callback_result = std::move(callback_result)](UpdaterError download_error) mutable {
-            if (!download_error.succeeded()) {
-                invoke_plugin_callback(callback_result, std::move(download_error),
-                                       "Plugin update preparation");
-                return;
-            }
+    namespace fs = boost::filesystem;
+    fs::path directory;
+    try {
+        const fs::path root = repository_cache_root_path(fs::path(data_dir()), RepositoryPackageType::Plugin, plugin_id);
+        fs::create_directories(root);
+        directory = root / fs::unique_path(".download-%%%%-%%%%");
+        if (!fs::create_directory(directory)) {
+            invoke_plugin_callback(callback_result, make_updater_error(UpdaterError::Code::Filesystem,
+                                   "Cannot reserve plugin download directory."), "Plugin download");
+            return;
+        }
+    } catch (...) {
+        invoke_plugin_callback(callback_result,
+            make_updater_error_from_exception(std::current_exception(), UpdaterError::Code::Filesystem), "Plugin download");
+        return;
+    }
 
-            const bool accepted = enqueue_operation(
-                [plugin_id, version, archive_path] {
-                    ScopeGuard cleanup([&archive_path] {
-                        boost::system::error_code ec;
-                        boost::filesystem::remove(archive_path, ec);
-                    });
+    // The writer can fail after creating a partial ZIP. Only remove the directory we reserved.
+    const auto complete = [directory, callback_result](UpdaterError error) {
+        boost::system::error_code ec;
+        fs::remove_all(directory, ec);
+        if (ec)
+            BOOST_LOG_TRIVIAL(warning) << "Cannot remove " << directory << ": " << ec.message();
+        invoke_plugin_callback(callback_result, std::move(error), "Plugin download");
+    };
+    try {
+        const fs::path archive_path = directory / "package.zip";
+        download_repository_file_async(version.url_zip, archive_path, 130 * 1024 * 1024,
+            [this, plugin_id, version, install, archive_path, complete](UpdaterError error) {
+                if (!error.succeeded()) {
+                    complete(std::move(error));
+                    return;
+                }
+                // The worker translates exceptions from both import and model publication.
+                const bool accepted = enqueue_operation([this, plugin_id, version, install, archive_path] {
                     std::string error_message;
-                    UpdaterError result;
+                    PluginArchiveError failure;
                     if (!cache_plugin_package_archive(
                             boost::filesystem::path(data_dir()), archive_path, version.asset_name, plugin_id,
-                            version.package_version, version.slicer_version, error_message))
-                        result = make_updater_error(UpdaterError::Code::Cache, std::move(error_message));
-                    return result;
-                },
-                [this, plugin_id, version,
-                 callback_result](UpdaterError error) mutable {
-                    if (error.succeeded())
-                        publish_cached_update_candidate(plugin_id, version);
-                    invoke_plugin_callback(callback_result, std::move(error),
-                                           "Plugin update preparation");
-                });
-            if (!accepted) {
-                boost::system::error_code cleanup_error;
-                boost::filesystem::remove(archive_path, cleanup_error);
-                invoke_plugin_callback(
-                    callback_result,
-                    make_updater_error(UpdaterError::Code::PreparationRejected,
-                                       "The plugin updater is shutting down."),
-                    "Plugin update preparation");
-            }
-        });
+                            version.package_version, version.slicer_version, error_message, failure)) {
+                        const UpdaterError::Code code = failure == PluginArchiveError::MissingTarget ?
+                            UpdaterError::Code::MissingPluginTarget : failure == PluginArchiveError::Write ?
+                            UpdaterError::Code::Filesystem : UpdaterError::Code::InvalidArchive;
+                        return make_updater_error(code, std::move(error_message));
+                    }
+                    return install ? schedule_cached_plugin_install(plugin_id, version) :
+                                     publish_cached_update_candidate(plugin_id, version);
+                }, complete);
+                if (!accepted)
+                    complete(make_updater_error(UpdaterError::Code::PreparationRejected,
+                                                "The plugin updater is shutting down."));
+            });
+    } catch (...) {
+        complete(make_updater_error_from_exception(std::current_exception()));
+    }
 }
 
-void PluginUpdater::publish_cached_update_candidate(
+UpdaterError PluginUpdater::publish_cached_update_candidate(
     const std::string &plugin_id,
-    const PluginAvailable &version)
+    const PluginAvailable &version, PluginPackageMetadata *selected)
 {
     const boost::filesystem::path directory = repository_package_cache_path(
         boost::filesystem::path(data_dir()), RepositoryPackageType::Plugin, plugin_id,
         version.package_version, version.slicer_version);
     std::optional<PluginSync> prepared = plugin(plugin_id);
     if (!prepared)
-        return;
+        return make_updater_error(UpdaterError::Code::ArchiveUnavailable);
+    // A failed read of version.ini marks the ABI incompatible and returns Cache, stopping
+    // the package. Readable metadata with an incompatible ABI returns IncompatiblePlugin so
+    // preparation can try the next candidate.
+    PluginPackageMetadata metadata;
+    std::string error;
+    UpdaterError result;
+    if (!read_plugin_package_metadata((directory / "version.ini").string(), metadata, error))
+        result = make_updater_error(UpdaterError::Code::Cache, std::move(error));
+    else if (!metadata.compatibility.compatible())
+        result = make_updater_error(UpdaterError::Code::IncompatiblePlugin, metadata.compatibility.message());
+    if (selected)
+        *selected = metadata;
+    PluginAvailable *updated = nullptr;
     for (PluginAvailable &available : prepared->available_packages) {
         if (available.package_version == version.package_version &&
             available.slicer_version == version.slicer_version) {
             available.local_directory = directory.string();
+            available.metadata = std::move(metadata);
+            updated = &available;
             break;
         }
     }
-    prepared->sort_available();
+    prepared->sort_available(updated);
     std::lock_guard<std::mutex> guard(m_model_mutex);
     if (PluginSync *current = find_plugin_unlocked(plugin_id)) {
         current->has_cache = true;
         current->available_packages.swap(prepared->available_packages);
         current->can_upgrade = prepared->can_upgrade;
     }
+    return result;
 }
 
 void PluginUpdater::install_all_updates(
@@ -781,8 +814,9 @@ void PluginUpdater::update_plugin(const std::string &plugin_id, bool force)
         PluginSync *plugin = find_plugin_unlocked(plugin_id);
         if (plugin == nullptr) {
             requires_repository_refresh = false;
-        } else if (plugin->is_bundled_exact()) {
+        } else if (plugin->is_bundled_exact() || plugin->description.config_update_rest.empty()) {
             plugin->sync_state = RepositorySyncState::Succeeded;
+            plugin->sync_error = {};
             requires_repository_refresh = false;
         } else {
             plugin->sync_state = RepositorySyncState::InProgress;
@@ -790,7 +824,7 @@ void PluginUpdater::update_plugin(const std::string &plugin_id, bool force)
             repository = plugin->description;
         }
     }
-    // Completing a skipped system or absent package may notify subscribers, which read
+    // Completing a skipped absent, system or local package may notify subscribers, which read
     // the model and must therefore run after releasing m_model_mutex.
     if (!requires_repository_refresh) {
         finish_sync();
@@ -1102,55 +1136,7 @@ void PluginUpdater::install_plugin(const std::string &plugin_id,
         complete(make_updater_error(UpdaterError::Code::ArchiveUnavailable, reason));
         return;
     }
-    const PluginAvailable &version = *current;
-
-    const boost::filesystem::path archive_path = repository_cache_root_path(
-        boost::filesystem::path(data_dir()), RepositoryPackageType::Plugin, plugin_id) /
-        (RepositoryPackageCache::version_directory_name(
-            version.package_version, version.slicer_version) + ".zip");
-    download_repository_file_async(
-        version.url_zip, archive_path, 130 * 1024 * 1024,
-        [this, plugin_id, version, archive_path, complete](UpdaterError download_error) {
-            if (!download_error.succeeded()) {
-                complete(std::move(download_error));
-                return;
-            }
-
-            // Extraction, cache publication and activation-file writes share
-            // the updater worker with imports and cache removal. The HTTP
-            // callback only hands over the completed transfer artifact.
-            const bool accepted = enqueue_operation(
-                [this, plugin_id, version, archive_path] {
-                    UpdaterError result;
-                    try {
-                        std::string error_message;
-                        if (!cache_plugin_package_archive(
-                                boost::filesystem::path(data_dir()), archive_path, version.asset_name, plugin_id,
-                                version.package_version, version.slicer_version, error_message)) {
-                            result = make_updater_error(
-                                UpdaterError::Code::Cache, std::move(error_message));
-                        } else {
-                            result = schedule_cached_plugin_install(plugin_id, version);
-                        }
-                    } catch (...) {
-                        result = make_updater_error_from_exception(std::current_exception());
-                    }
-
-                    // The downloaded ZIP is never durable state. Remove it
-                    // after success or failure without masking the main error.
-                    boost::system::error_code cleanup_error;
-                    boost::filesystem::remove(archive_path, cleanup_error);
-                    return result;
-                },
-                complete);
-            if (!accepted) {
-                boost::system::error_code cleanup_error;
-                boost::filesystem::remove(archive_path, cleanup_error);
-                complete(make_updater_error(
-                    UpdaterError::Code::PreparationRejected,
-                    "The plugin updater is shutting down."));
-            }
-        });
+    download_plugin_package(plugin_id, *current, true, std::move(complete));
 }
 
 void PluginUpdater::schedule_cached_plugin_install_async(
@@ -1171,15 +1157,16 @@ UpdaterError PluginUpdater::schedule_cached_plugin_install(const std::string &pl
                                                             const PluginAvailable &version)
 {
     std::string error_message;
-    const boost::filesystem::path directory = repository_package_cache_path(boost::filesystem::path(data_dir()),
-        RepositoryPackageType::Plugin, plugin_id, version.package_version, version.slicer_version);
     PluginPackageMetadata metadata;
-    read_plugin_package_metadata((directory / "version.ini").string(), metadata, error_message);
     // Publish a failed compatibility check too, so a just-downloaded package
     // becomes red instead of remaining an unknown remote version in the GUI.
-    publish_cached_update_candidate(plugin_id, version);
-    if (!request_plugin_install(plugin_id, version.package_version, version.slicer_version, error_message))
-        return make_updater_error(UpdaterError::Code::Cache, std::move(error_message));
+    UpdaterError published = publish_cached_update_candidate(plugin_id, version, &metadata);
+    if (!published.succeeded())
+        return published;
+    bool write_failed = false;
+    if (!request_plugin_install(plugin_id, version.package_version, version.slicer_version, error_message, &write_failed))
+        return make_updater_error(write_failed ? UpdaterError::Code::Filesystem : UpdaterError::Code::Cache,
+                                  std::move(error_message));
 
     // The activation config names the package loaded on the next startup. The
     // current model mirrors that selection so the dialog updates immediately.

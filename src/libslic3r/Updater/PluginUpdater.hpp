@@ -88,7 +88,9 @@ struct PluginSync {
 
     // Refresh local notes and ABI, clear ABI on rows without a local path, sort Semver versions
     // newest first (then tag), and recompute can_upgrade.
-    void sort_available();
+    // Pass the address of a row in this vector whose manifest was just read (even if reading
+    // failed) to skip re-reading its metadata; its notes are still reloaded.
+    void sort_available(const PluginAvailable *already_read = nullptr);
     // Recompute can_upgrade from the best compatible version and the selected one without reading
     // disk; always false for system packages.
     void update_upgrade_status();
@@ -152,10 +154,12 @@ public:
     // available-update count to the callback, which may run inline or on the transport thread.
     void sync_async(std::function<void(int)> callback_result, bool force = false);
 
-    // With network enabled, request a forced refresh and download newer available releases for
-    // eligible installed packages until one is ABI-compatible or none remain (incompatible files
-    // may stay cached). Without network, count offers already in the model and complete inline
-    // without reading disk.
+    // With network enabled, request a forced refresh. Packages whose sync failed record their
+    // error and skip downloads. For other eligible packages, download newer releases newest
+    // first; try an older one only after a missing platform or an incompatible ABI. A transfer
+    // error, invalid archive or local error stops that package. Incompatible files may stay
+    // cached. Without network, count offers already in the model and complete inline without
+    // reading disk.
     void prepare_updates(bool allow_network,
                          std::function<void(PluginUpdatePreparationResult)> callback_result);
 
@@ -228,24 +232,35 @@ private:
     void schedule_cached_plugin_install_async(const std::string &plugin_id,
                                               const PluginAvailable &version,
                                               std::function<void(UpdaterError)> callback_result);
-    // Queue newer Available releases without a local copy for eligible installed packages.
+    // For eligible installed packages, queue Available releases without a local copy that are
+    // newer than both the installed version and the best compatible local copy.
     void begin_update_preparation(
         std::function<void(PluginUpdatePreparationResult)> callback_result);
+    // Try the next older candidate only after MissingPluginTarget or IncompatiblePlugin; move to
+    // the next package after success or any other error. Success clears the package error;
+    // otherwise the last error stays. After the last package, release the repository-change
+    // reservation, count updates, and call the callback once outside the lock.
     void prepare_next_update_candidate(
         std::shared_ptr<UpdatePreparationState> state);
-    // Download the asset to a temporary file, verify it against asset_name before publishing, and
-    // update the model on success without checking ABI compatibility or scheduling installation.
-    void cache_update_candidate(
+    // Download one asset into a reserved directory. On the worker, cache it, then schedule it
+    // when install is true or publish it as an update candidate otherwise. Try to remove the
+    // directory before calling callback_result; log any removal failure without replacing the
+    // result.
+    void download_plugin_package(
         const std::string &plugin_id,
         const PluginAvailable &version,
+        bool install,
         std::function<void(UpdaterError)> callback_result);
-    // Update the matching version row on a copy outside the lock, re-sort, and publish the version
-    // list, can_upgrade and has_cache under m_model_mutex if the package still exists.
-    void publish_cached_update_candidate(
+    // Re-read the cached version.ini, update the matching row on a copy outside the lock,
+    // re-sort, and publish the version list, can_upgrade and has_cache under m_model_mutex.
+    // Publish even on a read error (returns Cache) or ABI mismatch (returns IncompatiblePlugin);
+    // return ArchiveUnavailable without publishing if the package is gone. If selected is
+    // non-null, copy the read manifest into it even when reading fails.
+    UpdaterError publish_cached_update_candidate(
         const std::string &plugin_id,
-        const PluginAvailable &version);
+        const PluginAvailable &version, PluginPackageMetadata *selected = nullptr);
     // Refresh one repository (force ignores a fresh cache) and complete its part of the sync even
-    // after an error; absent or system ids complete without a request.
+    // after an error; absent, system and local packages complete without a request.
     void update_plugin(const std::string &plugin_id, bool force);
     PluginSync *find_plugin_unlocked(const std::string &id);
     const PluginSync *find_plugin_unlocked(const std::string &id) const;

@@ -19,6 +19,7 @@ namespace Slic3r::GUI {
 // Call format_updater_error() for the explanatory tooltip or error dialog.
 std::string updater_error_short_label(const UpdaterError &error);
 
+// Append the original diagnostic if present to the localized explanation. Return empty text for success.
 std::string format_updater_error(const UpdaterError &error);
 
 } // namespace Slic3r::GUI

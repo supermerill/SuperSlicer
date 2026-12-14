@@ -114,6 +114,11 @@ bool extract_repository_archive(const boost::filesystem::path &archive_path,
 // MissingTarget means the ZIP layout is valid (without inspecting library
 // contents) but lacks the requested target. Failed covers any other error.
 enum class PluginExtraction { Extracted, MissingTarget, Failed };
+// Invalid: reading or validating the archive name, layout or contents failed, including a name
+// for another platform.
+// MissingTarget: a recognised ZIP layout lacks this target's variant during file selection.
+// Write: preparing or publishing the cache failed, including publication refusals before writing.
+enum class PluginArchiveError { Invalid, MissingTarget, Write };
 
 // Validate the archive layout against name.target and extract the variant
 // selected by target into the caller's existing empty temporary directory,
@@ -132,10 +137,13 @@ enum class PluginExtraction { Extracted, MissingTarget, Failed };
 // destination untouched. On Failed, the caller must discard any partial
 // output. Exceptions are not converted to results.
 // Success does not establish the identity, ABI or CPU of the extracted contents.
+// If non-null, failure starts as Invalid, then becomes MissingTarget if the variant is absent
+// or Write if creating or writing a destination file fails.
 PluginExtraction extract_plugin_archive(const boost::filesystem::path &archive_path,
                                         const boost::filesystem::path &destination,
                                         const PluginPackage::ArchiveName &name,
-                                        PluginPackage::Target target, std::string &error_message);
+                                        PluginPackage::Target target, std::string &error_message,
+                                        PluginArchiveError *failure = nullptr);
 
 // Prepare the current cache layout without importing shipped bundles. Runtime
 // repository operations use this entry point so clearing a bundled plugin
@@ -170,14 +178,15 @@ bool is_reserved_plugin_id(const std::map<std::string, PluginInstalledVersion> &
 
 // Validate and publish one downloaded plugin archive into the versioned cache.
 // Check the original asset name against the selected id and versions, not the temporary path.
-// Return true on success, or false with error_message on failure.
+// Return true on success. On failure, set error_message and set failure to Invalid,
+// MissingTarget or Write.
 bool cache_plugin_package_archive(const boost::filesystem::path &data_directory,
                                   const boost::filesystem::path &archive_path,
                                   const std::string &asset_name,
                                   const std::string &package_name,
                                   const std::string &package_version,
                                   const std::string &slicer_version,
-                                  std::string &error_message);
+                                  std::string &error_message, PluginArchiveError &failure);
 
 // Validate a cached package without changing either the cache or the live
 // plugin directory. Updaters use this before deciding whether a network
@@ -248,10 +257,11 @@ void set_plugin_package_transaction_test_hook(PluginPackageTransactionTestHook h
 
 // Schedule a cached package version for installation on the next process
 // start. The current process never replaces a loaded plugin library.
+// If supplied, write_failed is true only when saving the new selection fails.
 bool request_plugin_install(const std::string &package_name,
                             const std::string &package_version,
                             const std::string &slicer_version,
-                            std::string &error_message);
+                            std::string &error_message, bool *write_failed = nullptr);
 
 // Schedule removal for the next process start. The running process keeps its
 // loaded DLL and files untouched until the loader applies this request.
