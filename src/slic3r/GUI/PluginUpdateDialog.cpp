@@ -1047,6 +1047,10 @@ void ChoosePluginVersionDialog::build()
     int row = 1;
     if (plugin) {
         for (const PluginAvailable &version : plugin->available_packages) {
+            // The build in the installation directory can differ from the next startup's selection.
+            const bool installed = plugin->live_version &&
+                plugin->live_version->package_version == version.package_version &&
+                plugin->live_version->slicer_version == version.slicer_version;
             const bool selected = plugin->is_installed &&
                 plugin->installed_version.package_version == version.package_version &&
                 plugin->installed_version.slicer_version == version.slicer_version;
@@ -1070,33 +1074,24 @@ void ChoosePluginVersionDialog::build()
                 }
             }
 
+            // A disabled button cannot show its own tooltip on Windows, so the parent panel
+            // carries the diagnostic.
+            wxPanel *selection_panel = new wxPanel(m_scroll, wxID_ANY);
+            wxBoxSizer *selection_sizer = new wxBoxSizer(wxVERTICAL);
+            selection_panel->SetSizer(selection_sizer);
+            selection_panel->SetBackgroundColour(colour);
+            selection_panel->SetToolTip(diagnostic);
+            if (installed || selected)
+                selection_sizer->AddStretchSpacer();
             if (selected) {
-                // This row describes the package selected for startup, so it
-                // uses a non-interactive status panel instead of a disabled
-                // button. The centered label and background match the vendor
-                // version chooser without suggesting that it can be clicked.
-                wxPanel *installed_panel = new wxPanel(m_scroll, wxID_ANY);
-                wxBoxSizer *installed_sizer = new wxBoxSizer(wxHORIZONTAL);
-                wxStaticText *installed = new wxStaticText(installed_panel, wxID_ANY, from_u8(version.package_version));
-                installed_sizer->AddStretchSpacer();
-                installed_sizer->Add(installed, 0, wxALIGN_CENTER_VERTICAL | wxTOP | wxBOTTOM, 5);
-                installed_sizer->AddStretchSpacer();
-                installed_panel->SetSizer(installed_sizer);
-                installed_panel->SetBackgroundColour(colour);
-                installed->SetBackgroundColour(colour);
-                installed_panel->SetToolTip(diagnostic);
-                installed->SetToolTip(diagnostic);
-                grid->Add(installed_panel, wxGBPosition(row, 0), wxDefaultSpan, wxEXPAND);
+                // Show a label because this build is already selected for the next startup.
+                wxStaticText *number = new wxStaticText(selection_panel, wxID_ANY, from_u8(version.package_version));
+                number->SetBackgroundColour(colour);
+                number->SetToolTip(diagnostic);
+                selection_sizer->Add(number, 0, wxALIGN_CENTER_HORIZONTAL);
             } else {
-                // A disabled native button cannot display a tooltip on
-                // Windows. Its enabled parent retains the ABI explanation.
-                wxPanel *selection_panel = new wxPanel(m_scroll, wxID_ANY);
-                wxBoxSizer *selection_sizer = new wxBoxSizer(wxHORIZONTAL);
                 wxButton *select = new wxButton(selection_panel, wxID_ANY, from_u8(version.package_version));
-                selection_sizer->Add(select, 1, wxEXPAND);
-                selection_panel->SetSizer(selection_sizer);
-                selection_panel->SetBackgroundColour(colour);
-                selection_panel->SetToolTip(diagnostic);
+                selection_sizer->Add(select, installed ? 0 : 1, wxEXPAND);
                 select->Enable((compatible || unchecked) &&
                     (local || version.release_status == PluginReleaseStatus::Available));
                 select->SetBackgroundColour(colour);
@@ -1106,10 +1101,21 @@ void ChoosePluginVersionDialog::build()
                 bind_repository_action(*select, [this, version](wxCommandEvent &) {
                     schedule_version(version);
                 });
-                grid->Add(selection_panel, wxGBPosition(row, 0), wxDefaultSpan, wxEXPAND);
             }
+            if (installed || selected) {
+                const wxString label = installed ? wxString(L"\u2713 ") + _L("Installed") : _L("Scheduled");
+                wxStaticText *status = new wxStaticText(selection_panel, wxID_ANY, label);
+                status->SetFont(status->GetFont().Bold());
+                status->SetBackgroundColour(colour);
+                status->SetToolTip(diagnostic);
+                selection_sizer->Add(status, 0, wxALIGN_CENTER_HORIZONTAL);
+                selection_sizer->AddStretchSpacer();
+            }
+            grid->Add(selection_panel, wxGBPosition(row, 0), wxDefaultSpan, wxEXPAND);
 
             wxStaticText *slicer = new wxStaticText(m_scroll, wxID_ANY, from_u8(version.slicer_version));
+            if (installed)
+                slicer->SetFont(slicer->GetFont().Bold());
             slicer->SetToolTip(format(_L("Built with slicer %1%. Current version: %2%. This is not an ABI requirement."),
                                       version.slicer_version, SLIC3R_VERSION_FULL));
             grid->Add(slicer, wxGBPosition(row, 1), wxDefaultSpan, wxALIGN_CENTER_VERTICAL);
