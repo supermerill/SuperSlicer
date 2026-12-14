@@ -35,6 +35,16 @@ if (TARGET Python3::Python)
         "${SLIC3R_PYTHON_API_DIR}/*.py"
     )
     list(FILTER SLIC3R_PYTHON_RUNTIME_SOURCES EXCLUDE REGEX "/generate_[^/]+\\.py$")
+    # Visual Studio and Xcode ignore LINK_DEPENDS. Change the bridge's compile
+    # command when the API's tracked Python source files change.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SLIC3R_PYTHON_RUNTIME_SOURCES})
+    set(_runtime_inputs "")
+    foreach(_source IN LISTS SLIC3R_PYTHON_RUNTIME_SOURCES)
+        file(SHA256 "${_source}" _sha)
+        string(APPEND _runtime_inputs "${_source}:${_sha}\n")
+    endforeach()
+    string(SHA256 _runtime_hash "${_runtime_inputs}")
+    target_compile_definitions(python_plugin_loader PRIVATE SLIC3R_RUNTIME_HASH=${_runtime_hash})
     set_property(TARGET python_plugin_loader APPEND PROPERTY LINK_DEPENDS
         ${SLIC3R_PYTHON_RUNTIME_SOURCES}
     )
