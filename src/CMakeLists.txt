@@ -129,10 +129,6 @@ if (WIN32)
 endif ()
 if (APPLE)
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/platform/osx/Info.plist.in ${CMAKE_CURRENT_BINARY_DIR}/Info.plist @ONLY)
-    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/platform/osx/BuildMacOSImage.sh.in ${CMAKE_CURRENT_BINARY_DIR}/BuildMacOSImage.sh @ONLY)
-endif ()
-if (NOT WIN32 AND NOT APPLE)
-    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/platform/unix/BuildLinuxImage.sh.in ${CMAKE_CURRENT_BINARY_DIR}/BuildLinuxImage.sh @ONLY)
 endif ()
 
 if (WIN32)
@@ -167,6 +163,9 @@ add_subdirectory(plugins_cpp)
 if(NOT (APPLE AND SLIC3R_MACOS_DISTRIBUTION))
     add_subdirectory(plugins_python)
 endif()
+get_property(_plugin_targets GLOBAL PROPERTY SLIC3R_PLUGIN_PACKAGE_TARGETS)
+add_custom_target(plugin_packages)
+add_dependencies(plugin_packages ${_plugin_targets})
 
 # Windows exports these same functions from Slic3r.dll through SLIC3R_HOST_API.
 if (NOT WIN32)
@@ -220,6 +219,9 @@ endif ()
 # its [installed] section from the actual external package list while keeping
 # the independently maintained [activated] plugin ids in the template.
 get_property(_default_plugin_packages GLOBAL PROPERTY SLIC3R_DEFAULT_PLUGIN_PACKAGES)
+list(JOIN _default_plugin_packages "\n" _package_manifest)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated-resources/plugin-packages-$<CONFIG>.txt"
+    CONTENT "${_package_manifest}\n")
 set(SLIC3R_DEFAULT_INSTALLED_PLUGIN_ENTRIES "")
 foreach(_default_plugin_package IN LISTS _default_plugin_packages)
     string(REPLACE "|" ";" _default_plugin_fields "${_default_plugin_package}")
@@ -244,6 +246,22 @@ endforeach()
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated-resources/plugins")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/plugins/default_activated.ini.in"
                "${SLIC3R_GENERATED_DEFAULT_ACTIVATED_FILE}" @ONLY)
+
+if(NOT WIN32)
+    set(_version_input "version.inc")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/version.date.inc")
+        set(_version_input "version.date.inc")
+    endif()
+    file(SHA256 "${CMAKE_SOURCE_DIR}/${_version_input}" _version_hash)
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated-resources/version-input"
+         CONTENT "@_version_input@ @_version_hash@\n" @ONLY)
+    string(REPLACE "$<CONFIG>" "\${config}" _image_resources "${SLIC3R_BUILD_RESOURCES_DIR}")
+    if(APPLE)
+        configure_file(platform/osx/BuildMacOSImage.sh.in BuildMacOSImage.sh @ONLY NEWLINE_STYLE UNIX)
+    else()
+        configure_file(platform/unix/BuildLinuxImage.sh.in BuildLinuxImage.sh @ONLY NEWLINE_STYLE UNIX)
+    endif()
+endif()
 
 if (SLIC3R_BUILD_REST_SERVER)
     add_subdirectory(rest_server)
@@ -303,7 +321,6 @@ if (WIN32)
 	
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/libslic3r/libslic3r_version.h.in ${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h @ONLY)
 
-    get_property(_plugin_targets GLOBAL PROPERTY SLIC3R_PLUGIN_PACKAGE_TARGETS)
     if (SLIC3R_GUI)
         add_executable(Slic3r_app_gui WIN32 PrusaSlicer_app_msvc.cpp ${CMAKE_CURRENT_BINARY_DIR}/${SLIC3R_APP_KEY}.rc)
         target_include_directories(Slic3r_app_gui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} PUBLIC ${CMAKE_CURRENT_BINARY_DIR})

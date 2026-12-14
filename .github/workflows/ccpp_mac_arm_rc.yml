@@ -40,7 +40,7 @@ jobs:
       id: cache-action
       uses: actions/cache@v4
       with:
-        key: macos_arm_2.7.63
+        key: macos-15.0-arm64-Release-3.0.0
         path: deps/build/destdir
     - if: steps.cache-action.outputs.cache-hit != 'true'
       name: build deps if new cache
@@ -64,7 +64,7 @@ jobs:
       id: cache-action
       uses: actions/cache@v4
       with:
-        key: macos_arm_2.7.63
+        key: macos-15.0-arm64-Release-3.0.0
         path: deps/build/destdir
     - name: build slicer
       run: ./BuildMacOS.sh -asi
@@ -72,9 +72,9 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: rc_${{ github.event.repository.name }}-macOS-arm.dmg
-        path: build/${{ github.event.repository.name }}-macOS-arm.dmg
+        path: build/Slic3r-macOS-arm.dmg
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
         name: rc_${{ github.event.repository.name }}-macOS-arm.tgz
-        path: build/${{ github.event.repository.name }}-macOS-arm.tgz
+        path: build/Slic3r-macOS-arm.tgz

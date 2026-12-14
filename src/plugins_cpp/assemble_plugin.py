@@ -12,9 +12,11 @@ in every section, explicit key and value. Names are case-sensitive. [DEFAULT]
 is an ordinary section: there is no inheritance or value interpolation.
 
     assemble validates input names and sorts by target; the first target supplies common bytes.
-        read_package checks ZIP entries and compares their metadata with the filename.
-            add_path indexes both original and installed names, including parents.
-            parse_ini preserves case and treats every section as independent.
+        check_identity checks the id and version fields shared with the image builder.
+        read_package checks one specific native library and its metadata.
+            read_contents also serves the image builder for native and Python packages.
+                add_path indexes both original and installed names, including parents.
+                parse_ini preserves case and treats every section as independent.
             check_library compares available versions and requirements with version.ini.
                 native_images checks headers and separates Mach-O images by CPU.
                 check_windows reads Windows version resources without loading the DLL.
@@ -203,10 +205,14 @@ def check_library(data, target, versions, ini, output):
                 raise ValueError(f"version.ini: incompatible contract {name}")
 
 
-def read_package(path, identity, target, output):
-    """Read and check one specific ZIP, returning common bytes, parsed INIs and private entries."""
+def read_contents(path, identity, target):
+    """Check paths and metadata, returning common files, parsed INIs and bin/<target> entries.
+
+    The image builder passes 'universal' when the payload source ends in .py.
+    """
     prefix = f"bin/{target}/"
-    library = LIBRARIES[target.split("_")[0]]
+    script = target == "universal"
+    library = "plugin.py" if script else LIBRARIES[target.split("_")[0]]
     common, native, source, projected = {}, {}, {}, {}
     with zipfile.ZipFile(path) as archive:
         for item in archive.infolist():
@@ -226,13 +232,16 @@ def read_package(path, identity, target, output):
             original = name[:-1] if directory else name
             add_path(source, original, directory)
             data = archive.read(item)
-            if name in ("bin/", prefix):
+            if not script and name in ("bin/", prefix):
                 continue
-            private = name.startswith(prefix)
+            private = not script and name.startswith(prefix)
             local = original[len(prefix):] if private else original
             add_path(projected, local, directory)
             root = local.split("/", 1)[0].translate(LOWER)
-            if ((not private and root == "bin") or root == "plugin.py"
+            # The Python loader prefers a root script named after the package.
+            if script and local.translate(LOWER) == identity[0].translate(LOWER) + ".py" and local != library:
+                raise ValueError(f"invalid plugin layout: {name}")
+            if ((not private and root == "bin") or (root == "plugin.py" and (not script or local != library or directory))
                     or (root in LIBRARIES.values() and (not private or local != library or directory))
                     or (root in ("description.ini", "version.ini", "changelog.json")
                         and (private or local != root or directory))):
@@ -260,13 +269,38 @@ def read_package(path, identity, target, output):
     for key, expected in zip(("package_version", "slicer_version"), identity[1:]):
         if ini.get("plugin", {}).get(key) != expected:
             raise ValueError(f"version.ini: {key} mismatch")
-    if prefix + library not in native:
-        raise ValueError(f"missing {prefix}{library}")
+    entry = library if script else prefix + library
+    if entry not in (common if script else native):
+        raise ValueError(f"missing {entry}")
+    return common, logical, native
+
+
+def read_package(path, identity, target, output):
+    """Read one specific ZIP and check its binary against the advertised target and versions."""
+    common, logical, native = read_contents(path, identity, target)
+    prefix = f"bin/{target}/"
+    library = LIBRARIES[target.split("_")[0]]
+    ini = logical["version.ini"]
     try:
         check_library(native[prefix + library], target, identity[1:], ini, output)
     except (ValueError, struct.error) as error:
         raise ValueError(f"{prefix}{library} / version.ini: {error}") from error
     return common, logical, native
+
+
+def check_identity(identity, path):
+    """Check the id and two versions, using path only to identify errors.
+
+    Versions allow up to 255 characters and signed 32-bit nonnegative numeric
+    components. This does not check the tighter limits of native binary records.
+    """
+    package, version, slicer = identity
+    if not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", package) or package.endswith(".slicer_version"):
+        raise ValueError(f"invalid specific package name: {path}")
+    for value in (version, slicer):
+        number = VERSION.fullmatch(value)
+        if not number or len(value) > 255 or max(map(int, number[1].split("."))) > 2147483647:
+            raise ValueError(f"invalid version: {path}")
 
 
 def assemble(paths, output):
@@ -276,13 +310,10 @@ def assemble(paths, output):
     packages = {}
     for path in paths:
         match = re.fullmatch(r"([a-zA-Z0-9_.-]+)_([^_]+)_([^_]+)_((?:windows|linux|macos)_(?:x86_64|arm64))\.zip", path.name)
-        if not match or match[1].startswith(".") or match[1].endswith(".") or ".." in match[1]:
+        if not match:
             raise ValueError(f"invalid specific package name: {path}")
         candidate = match.groups()[:3]
-        for version in candidate[1:]:
-            number = VERSION.fullmatch(version)
-            if not number or len(version) > 255 or max(map(int, number[1].split("."))) > 2147483647:
-                raise ValueError(f"invalid version: {path}")
+        check_identity(candidate, path)
         if not packages:
             identity = candidate
         elif identity != candidate:

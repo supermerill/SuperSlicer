@@ -30,7 +30,7 @@ jobs:
       id: cache-action
       uses: actions/cache@v4
       with:
-        key: ubu_gtk3_2.7.63
+        key: ubu_gtk3_3.0.0-gtk-record-v1
         path: deps/build/destdir
     - if: steps.cache-action.outputs.cache-hit != 'true'
       name: build deps if new cache
@@ -41,9 +41,9 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: rc_${{ github.event.repository.name }}-linux-x64-GTK3.tgz
-        path: build/${{ github.event.repository.name }}-linux-x64-GTK3.tgz
+        path: build/Slic3r-linux-x64-GTK3.tgz
     - name: Upload appimage
       uses: actions/upload-artifact@v4
       with:
         name: rc_${{ github.event.repository.name }}-linux-x64-GTK3.AppImage
-        path: build/${{ github.event.repository.name }}-linux-x64-GTK3.AppImage
+        path: build/Slic3r-linux-x64-GTK3.AppImage

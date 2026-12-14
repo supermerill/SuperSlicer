@@ -64,6 +64,7 @@ else()
     message(FATAL_ERROR "Unsupported plugin system: ${CMAKE_SYSTEM_NAME}")
 endif()
 set(SLIC3R_PLUGIN_TARGET "${_os}_${_cpu}")
+set(_image_arch "${_cpu}" PARENT_SCOPE)
 
 if (NOT TARGET slic3r_plugin_profile)
     add_custom_target(slic3r_plugin_profile
@@ -109,7 +110,7 @@ function(_slic3r_plugin_quoted_string output_variable input_value)
     set(${output_variable} "${_escaped}" PARENT_SCOPE)
 endfunction()
 
-macro(_slic3r_plugin_metadata variant)
+macro(_slic3r_plugin_metadata variant product)
     set(_plugin_binary_directory "${CMAKE_CURRENT_BINARY_DIR}")
     set(_package_directory "${_plugin_binary_directory}/${package_name}-$<CONFIG>-package")
     set(_description "${_plugin_binary_directory}/${package_name}-$<CONFIG>-description.ini")
@@ -156,7 +157,7 @@ macro(_slic3r_plugin_metadata variant)
     # Keep the generated default profile aligned with the packages built by
     # this CMake configuration. Package and slicer versions are independent.
     set_property(GLOBAL APPEND PROPERTY SLIC3R_DEFAULT_PLUGIN_PACKAGES
-        "${package_name}|${_package_version}|${_slicer_version}")
+        "${package_name}|${_package_version}|${_slicer_version}|${product}")
     set(_locale_commands)
     if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/locale")
         list(APPEND _package_contents locale)
@@ -170,10 +171,17 @@ macro(_slic3r_plugin_metadata variant)
     file(GENERATE OUTPUT "${_version_file}" CONTENT
         "[plugin]\npackage_version = ${_package_version}\nslicer_version = ${_slicer_version}\n")
 
-    set(_archive_commands
-        COMMAND "${CMAKE_COMMAND}" -E chdir "${_package_directory}"
-            "${CMAKE_COMMAND}" -E tar cf "${_archive}" --format=zip --
-                ${_package_contents} ${_payload}
+    # Use fixed ZIP dates and permissions for Unix builds and universal variants
+    # so rebuilding plugin_packages before publication matches staging.
+    if(UNIX OR "${variant}" STREQUAL "universal")
+        set(_archive_commands COMMAND "${Python3_EXECUTABLE}" -B
+            "${_SLIC3R_PLUGIN_PACKAGE_CMAKE_DIRECTORY}/package_python_zip.py"
+            "${_package_directory}" "${_archive}" ${_package_contents} ${_payload})
+    else()
+        set(_archive_commands COMMAND "${CMAKE_COMMAND}" -E chdir "${_package_directory}"
+            "${CMAKE_COMMAND}" -E tar cf "${_archive}" --format=zip -- ${_package_contents} ${_payload})
+    endif()
+    list(APPEND _archive_commands
         COMMAND "${CMAKE_COMMAND}" "-DARCHIVE=${_archive}"
             "-DRECORD=${_plugin_binary_directory}/${target}-$<CONFIG>-archive.txt"
             -P "${_SLIC3R_PLUGIN_PACKAGE_CMAKE_DIRECTORY}/RecordPluginArchive.cmake")
@@ -182,7 +190,7 @@ endmacro()
 function(slic3r_package_plugin target package_name)
     cmake_parse_arguments(PACKAGE "INTERNAL;BUNDLED_EXACT" "VERSION;UPDATE_REST;NAME;FULL_NAME;DESCRIPTION;CHANGELOG" "FILES;PRIVATE_LIBRARIES" ${ARGN})
     set(_payload bin ${PACKAGE_FILES} ${PACKAGE_UNPARSED_ARGUMENTS})
-    _slic3r_plugin_metadata("${SLIC3R_PLUGIN_TARGET}")
+    _slic3r_plugin_metadata("${SLIC3R_PLUGIN_TARGET}" "$<TARGET_FILE:${target}>")
     if (PACKAGE_CHANGELOG)
         list(APPEND _changelog_commands COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${_package_directory}/changelog.json" "$<TARGET_FILE_DIR:${target}>/changelog.json")
@@ -300,7 +308,7 @@ function(slic3r_package_python_plugin target package_name entry_file)
     )
 
     set(_payload plugin.py)
-    _slic3r_plugin_metadata(universal)
+    _slic3r_plugin_metadata(universal "${_entry_file}")
     set(_python_abi_file "${CMAKE_CURRENT_BINARY_DIR}/${package_name}-$<CONFIG>-python-abi.ini")
 
     # Recreate the staging directory on every package build. This prevents a

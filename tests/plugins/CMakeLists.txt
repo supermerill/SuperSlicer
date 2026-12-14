@@ -578,7 +578,7 @@ if (TARGET python_plugin_loader)
     endforeach()
 
     # The neutral Python packages follow the public plugin table version.
-    set(_plugin_types_header "${CMAKE_CURRENT_SOURCE_DIR}/../../src/libslic3r/Api/plugin/c/slic3r_plugin_types.h")
+    set(_plugin_types_header "${CMAKE_SOURCE_DIR}/src/libslic3r/Api/plugin/c/slic3r_plugin_types.h")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_plugin_types_header}")
     file(STRINGS "${_plugin_types_header}" _plugin_types_major REGEX "^#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MAJOR ")
     file(STRINGS "${_plugin_types_header}" _plugin_types_minor REGEX "^#define SLIC3R_PLUGIN_API_PLUGIN_TYPES_MINOR ")
@@ -722,6 +722,9 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 if(WIN32 AND TARGET python_plugin_loader)
     set(_assembler_bridge "${_bridge_archive}")
 endif()
+add_test(NAME plugins_image
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_image.py")
+set_tests_properties(plugins_image PROPERTIES TIMEOUT 60 LABELS "plugins")
 add_test(NAME plugins_assembler
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_assembler.py"
         "$<TARGET_FILE:${_TEST_NAME}_tests>" ${_assembler_bridge})

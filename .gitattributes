@@ -20,6 +20,10 @@ CMakeLists.txt text
 # Scripts / config / docs
 *.py text
 *.sh text eol=lf
+*.sh.in text eol=lf
+src/platform/unix/linux.d/arch text eol=lf
+src/platform/unix/linux.d/debian text eol=lf
+src/platform/unix/linux.d/fedora text eol=lf
 *.ps1 text eol=crlf
 *.bat text eol=crlf
 *.cmd text eol=crlf

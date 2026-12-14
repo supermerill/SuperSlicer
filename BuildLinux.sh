@@ -25,11 +25,11 @@ function usage() {
     echo "   -b: build in debug mode"
     echo "   -r: clean dependencies"
     echo "   -d: build deps"
-    echo "   -s: build Slic3r"
-    echo "   -l: update language .pot file"
-    echo "   -t: build tests (in combination with -s)"
-    echo "   -i: generate .tgz and appimage (optional)"
-    echo "   -v: change the version 'UNKNOWN' to the date of the day"
+    echo "   -s: build Slic3r and prepare the staging tree"
+    echo "   -l: update the language .pot file (requires -s)"
+    echo "   -t: enable tests when configuring with -s"
+    echo "   -i: publish .tgz and AppImage without modifying staging from this or an earlier -s"
+    echo "   -v: change the version 'UNKNOWN' to today's date (with -s only)"
     echo -e "\n   For a first use, you want to 'sudo ./BuildLinux.sh -u'"
     echo -e "   and then './BuildLinux.sh -dsi'\n"
     exit 0
@@ -179,15 +179,15 @@ fi
 
 source ./src/platform/unix/linux.d/${DISTRIBUTION}
 
-if [[ -n "$FORCE_GTK2" ]]
-then
-    FOUND_GTK2=$(dpkg -l libgtk* | grep gtk2)
-    FOUND_GTK2_DEV=$(dpkg -l libgtk* | grep gtk2.0-dev)
-    echo -e "\nFOUND_GTK2:\n$FOUND_GTK2\n"
-else
-    FOUND_GTK3=$(dpkg -l libgtk* | grep gtk-3)
-    FOUND_GTK3_DEV=$(dpkg -l libgtk* | grep gtk-3-dev)
-    echo -e "\nFOUND_GTK3:\n$FOUND_GTK3)\n"
+if [[ "$DISTRIBUTION" == debian ]]; then
+    FOUND_GTK3_DEV=$(dpkg -l 'libgtk*' | grep gtk-3-dev || true)
+fi
+gtk=3
+gtk3=ON
+if [[ -n "$FORCE_GTK2" || -z "$FOUND_GTK3_DEV" ]]; then
+    gtk=2
+    gtk3=OFF
+    FORCE_GTK2=-g
 fi
 
 if [[ -n "$BUILD_DEPS" ]]
@@ -204,13 +204,7 @@ then
         mkdir deps/build
     fi
     echo -e "[1/8] Configuring dependencies ...\n"
-    BUILD_ARGS=""
-    if [[ -n "$FOUND_GTK3_DEV" ]]
-    then
-        BUILD_ARGS="-DDEP_WX_GTK3=ON"
-    else
-        BUILD_ARGS="-DDEP_WX_GTK3=OFF"
-    fi
+    BUILD_ARGS="-DDEP_WX_GTK3:BOOL=$gtk3"
     if [[ -n "$BUILD_DEBUG" ]]
     then
         # have to build deps with debug & release or the cmake won't find evrything it needs
@@ -235,6 +229,30 @@ then
     echo -e "\n ... done\n"
 fi
 
+if [[ -n "$BUILD_DEPS$BUILD_SLIC3R$BUILD_IMAGE" ]]; then
+    cache=deps/build/CMakeCache.txt
+    record=deps/build/destdir/linux-gtk.txt
+    if [[ -n "$BUILD_DEPS" || -f "$cache" ]]; then
+        configured=$(sed -n 's/^DEP_WX_GTK3:BOOL=//p' "$cache") || {
+            echo "Cannot read $cache; rerun -d" >&2; exit 1;
+        }
+        if [[ "$configured" != "$gtk3" ]]; then
+            echo "Requested GTK$gtk (DEP_WX_GTK3=$gtk3), configured DEP_WX_GTK3=${configured:-missing}; rerun -d" >&2
+            exit 1
+        fi
+    fi
+    # CI restores destdir without the dependency build tree.
+    if [[ -n "$BUILD_DEPS" ]]; then
+        echo "GTK$gtk" > "$record" || { echo "Cannot write $record; rerun -d" >&2; exit 1; }
+    elif [[ ! -f "$cache" || -f "$record" ]]; then
+        configured=$(cat "$record") || { echo "Cannot read $record; rerun -d" >&2; exit 1; }
+        if [[ "$configured" != "GTK$gtk" ]]; then
+            echo "Requested GTK$gtk, cached dependencies use $configured; rerun -d" >&2
+            exit 1
+        fi
+    fi
+fi
+
 if [[ -n "$BUILD_CLEANDEPEND" ]]
 then
     echo -e "[3/8] Cleaning dependencies...\n"
@@ -244,6 +262,9 @@ then
     echo -e " ... done\n"
 fi
 
+config=Release
+if [[ -n "$BUILD_DEBUG" ]]; then config=Debug; fi
+export SLIC3R_IMAGE_CONFIG="$config"
 if [[ -n "$BUILD_SLIC3R" ]]
 then
     echo -e "[4/8] Configuring SuperSlicer ...\n"
@@ -279,73 +300,49 @@ then
     mkdir build
     fi
 
-    BUILD_ARGS=""
-    if [[ -n "$FOUND_GTK3_DEV" ]]
-    then
-        BUILD_ARGS="-DSLIC3R_GTK=3"
-    fi
-    if [[ -n "$BUILD_DEBUG" ]]
-    then
-        BUILD_ARGS="${BUILD_ARGS} -DCMAKE_BUILD_TYPE=Debug"
-    fi
-
-   if [[ -n "$BUILD_TESTS" ]]
-   then
-       BUILD_ARGS="${BUILD_ARGS} -DCMAKE_BUILD_TESTS=1"
-   else
-       BUILD_ARGS="${BUILD_ARGS} -DCMAKE_BUILD_TESTS=0"
-   fi
-
-    # cmake
-    pushd build > /dev/null
-    cmake .. -DCMAKE_PREFIX_PATH="$PWD/../deps/build/destdir/usr/local" -DSLIC3R_STATIC=1 ${BUILD_ARGS}
-    echo " ... done"
-    # make SuperSlicer
-    echo -e "\n[5/8] Building SuperSlicer ...\n"
-    make -j$NCORES Slic3r
-    make -j$NCORES OCCTWrapper
-    echo -e "\n ... done"
-
-    echo -e "\n[6/8] Generating language files ...\n"
-    #make .mo
-    if [[ -n "$UPDATE_POTFILE" ]]
-    then
-        make gettext_make_pot
-    fi
-    make gettext_po_to_mo
-
-    popd  > /dev/null
-    echo -e "\n ... done"
-
-    # Give proper permissions to script
-    chmod 755 $ROOT/build/src/BuildLinuxImage.sh
-
-    pushd build  > /dev/null
-    $ROOT/build/src/BuildLinuxImage.sh -a $FORCE_GTK2
-    popd  > /dev/null
-    echo "> ls ROOT"
-    ls -al $ROOT
-    echo "> ls ROOT/build"
-    ls -al $ROOT/build
-    echo "> ls -al ROOT/build/bin"
-    ls -al $ROOT/build/bin
-    echo "> ls -al ROOT/build/src"
-    ls -al $ROOT/build/src
+    tests=OFF
+    if [[ -n "$BUILD_TESTS" ]]; then tests=ON; fi
+    cmake -S . -B build -DCMAKE_PREFIX_PATH="$PWD/deps/build/destdir/usr/local" -DSLIC3R_STATIC=1 \
+        -DCMAKE_BUILD_TYPE:STRING="$config" -DSLIC3R_BUILD_TESTS:BOOL="$tests" -DSLIC3R_GTK:STRING="$gtk"
+    grep -Fx "SLIC3R_BUILD_TESTS:BOOL=$tests" build/CMakeCache.txt || {
+        echo "Reconfigure with -s: expected SLIC3R_BUILD_TESTS=$tests" >&2; exit 1;
+    }
 fi
 
-if [[ -n "$BUILD_IMAGE" ]]
-then
-    # Give proper permissions to script
-    chmod 755 $ROOT/build/src/BuildLinuxImage.sh
-    pushd build  > /dev/null
-    $ROOT/build/src/BuildLinuxImage.sh -i $FORCE_GTK2
-    popd  > /dev/null
-    echo "> ls ROOT"
-    ls -al $ROOT
-    echo "> ls ROOT/build"
-    ls -al $ROOT/build
-    echo "> ls -al ROOT/build/bin"
-    ls -al $ROOT/build/bin
-    echo "> ls -al ROOT/build/src"
-    ls -al $ROOT/build/src
+if [[ -n "$BUILD_SLIC3R$BUILD_IMAGE" ]]; then
+    grep -Fx "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD" build/CMakeCache.txt || {
+        echo "Reconfigure with -s: expected source directory $PWD" >&2; exit 1;
+    }
+    configured=$(sed -n 's/^SLIC3R_GTK:STRING=//p' build/CMakeCache.txt)
+    if [[ "$configured" != "$gtk" ]]; then
+        echo "Requested GTK$gtk, configured GTK${configured:-unknown}; rerun -s" >&2
+        exit 1
+    fi
+    generator=$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' build/CMakeCache.txt)
+    case "$generator" in
+        "Ninja Multi-Config") configs=$(sed -n 's/^CMAKE_CONFIGURATION_TYPES:STRING=//p' build/CMakeCache.txt) ;;
+        "Unix Makefiles"|Ninja) configs=$(sed -n 's/^CMAKE_BUILD_TYPE:STRING=//p' build/CMakeCache.txt) ;;
+        *) echo "Unsupported generator: $generator; rerun -s" >&2; exit 1 ;;
+    esac
+    if [[ ";$configs;" != *";$config;"* ]]; then
+        echo "Reconfigure with -s: expected $config, configured $configs" >&2; exit 1
+    fi
+    version=version.inc
+    if [[ -f version.date.inc ]]; then version=version.date.inc; fi
+    entry="$version $(sha256sum "$version" | cut -d' ' -f1)"
+    grep -Fx "$entry" build/src/generated-resources/version-input || {
+        echo "Reconfigure with -s: expected $entry" >&2; exit 1;
+    }
+    cd build
+    targets=(Slic3r OCCTWrapper plugin_packages)
+    if [[ -n "$BUILD_SLIC3R" && -n "$UPDATE_POTFILE" ]]; then targets+=(gettext_make_pot); fi
+    for target in "${targets[@]}" gettext_po_to_mo; do
+        retry=-s
+        if [[ "$target" == gettext_make_pot ]]; then retry="-s -l"; fi
+        cmake --build . --config "$config" --parallel "$NCORES" --target "$target" || {
+            echo "Failed to build $target; rerun BuildLinux.sh $retry with the original build and GTK options" >&2; exit 1;
+        }
+    done
+    if [[ -n "$BUILD_SLIC3R" ]]; then bash src/BuildLinuxImage.sh -a $FORCE_GTK2; fi
+    if [[ -n "$BUILD_IMAGE" ]]; then bash src/BuildLinuxImage.sh -i $FORCE_GTK2; fi
 fi
