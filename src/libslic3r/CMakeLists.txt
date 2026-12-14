@@ -780,6 +780,8 @@ set(SLIC3R_SOURCES
 	Steps/SupportPatternCallbacks.hpp
 	Updater/Http.cpp
 	Updater/Http.hpp
+	Updater/PluginReleaseService.cpp
+	Updater/PluginReleaseService.hpp
 	Updater/PluginUpdater.cpp
 	Updater/PluginUpdater.hpp
 	Updater/PresetUpdater.cpp

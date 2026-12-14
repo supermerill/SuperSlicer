@@ -8,6 +8,8 @@
 // callbacks expose transport-neutral results so GUI code can localize them.
 // Read PluginSync snapshots from PluginUpdater::plugins() or PluginUpdater::plugin()
 // to detect incompatible installations and find compatible replacement versions.
+// PluginReleaseService.hpp builds rows for published releases. Each row records
+// asset selection for one package and slicer version pair.
 
 #ifndef slic3r_Updater_PluginUpdater_hpp_
 #define slic3r_Updater_PluginUpdater_hpp_
@@ -28,6 +30,15 @@ namespace Slic3r {
 
 enum class PluginChangelogSource { None, Package, Repository };
 
+// NotRelease marks rows that do not come from a release (local-only or
+// tag-based); a release row merged with a local package keeps its release status.
+// Available means a unique preferred ZIP for the target has an HTTPS link
+// accepted by cURL. Missing means no ZIP name matched, Ambiguous means the
+// preferred name occurred more than once, and InvalidUrl means the chosen ZIP
+// has an unusable link. Conflict means releases with the same tag disagree on
+// their name and URL pairs, ignoring order while counting repetitions.
+enum class PluginReleaseStatus { NotRelease, Available, Missing, Ambiguous, InvalidUrl, Conflict };
+
 struct PluginAvailable : public RepositoryPackageVersion {
     // NotChecked until a local version.ini has actually been read.
     PluginPackageMetadata metadata;
@@ -38,6 +49,10 @@ struct PluginAvailable : public RepositoryPackageVersion {
     PluginChangelogSource notes_source = PluginChangelogSource::None;
     // Optional-file errors are displayed independently of ABI/install errors.
     std::string notes_error;
+    // Repository-side asset selection result, independent of local compatibility.
+    PluginReleaseStatus release_status = PluginReleaseStatus::NotRelease;
+    // The unique matching filename, even if its link is invalid. Empty without a selection.
+    std::string asset_name;
     // Refresh local notes without replacing repository notes when no entry exists.
     void load_package_changelog();
 };

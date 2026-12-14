@@ -18,6 +18,13 @@
 //     cache_plugin_archive() submits valid, invalid and missing archives.
 //     wait_for_pending_operations() lets the worker report the result before the
 //     test checks the result, cache contents, extraction cleanup and installation state.
+//
+// Release tests
+//     refresh_plugin_releases reads fresh caches without a request or attempts to
+//     reserve quota before each simulated page; refused attempts send no request.
+//     Only a complete response replaces the cache.
+//     replace_plugin_releases joins downloaded rows with local packages.
+//     plugin_release_changelogs builds requests checked against the exact published tags.
 
 #include <catch2/catch.hpp>
 
@@ -51,11 +58,13 @@
 #include "libslic3r/FilesystemTransactionTest.hpp"
 #include "libslic3r/Plugins/PluginLocalPaths.hpp"
 #include "libslic3r/Plugins/PluginRepository.hpp"
+#include "libslic3r/Updater/PluginReleaseService.hpp"
 #include "libslic3r/Updater/PluginUpdater.hpp"
 #include "libslic3r/Plugins/PluginPackageChangelog.hpp"
 #include "libslic3r/Updater/PresetUpdater.hpp"
 #include "libslic3r/Updater/RepositoryPackageCache.hpp"
 #include "libslic3r/Updater/RepositoryCacheIO.hpp"
+#include "libslic3r/Updater/RepositoryChangelogService.hpp"
 #include "libslic3r/Updater/UpdaterHttp.hpp"
 #include "libslic3r/Updater/UpdaterError.hpp"
 #include "libslic3r/Updater/UpdaterOperationExecutor.hpp"
@@ -2107,6 +2116,392 @@ TEST_CASE("VendorSync rebuilds remote versions while preserving cached profiles"
     CHECK(vendor.available_profiles.front().local_file == preserved.local_file);
     CHECK(vendor.available_profiles.front().notes == preserved.notes);
     CHECK_FALSE(vendor.can_upgrade);
+}
+
+namespace {
+
+// Keep the cache and model between calls but count reservations and callbacks per refresh.
+struct ReleaseRepository {
+    TemporaryDirectory directory;
+    FakeUpdaterHttpTransport http;
+    Slic3r::PluginSync plugin;
+    Slic3r::UpdaterError result;
+    std::vector<Slic3r::PluginAvailable> rows;
+    size_t callbacks = 0;
+    size_t requests = 0;
+    const boost::filesystem::path cache = directory.path() / "releases.json";
+
+    // Reset per-refresh counters, start a Linux ARM64 refresh, and allow at most quota pages.
+    void start(bool force = false, size_t quota = 10, std::string endpoint = "owner/demo");
+};
+
+// Fill a page with unpublished releases and enough detail to exceed 64 KiB.
+std::string draft_page();
+
+void ReleaseRepository::start(bool force, size_t quota, std::string endpoint)
+{
+    requests = callbacks = 0;
+    rows.clear();
+    plugin.description.id = "demo";
+    plugin.description.config_update_rest = std::move(endpoint);
+    Slic3r::RepositoryUpdaterInternal::refresh_plugin_releases(
+        http, plugin.description, Slic3r::PluginPackage::Target::LinuxArm64, directory.path(), force,
+        [this, quota](const std::string &) { return ++requests <= quota; },
+        [this](Slic3r::UpdaterError error, std::vector<Slic3r::PluginAvailable> versions) {
+            ++callbacks;
+            result = std::move(error);
+            rows = std::move(versions);
+        });
+}
+
+std::string draft_page()
+{
+    std::string page = "[";
+    for (int i = 0; i < 100; ++i) {
+        if (i)
+            page += ",";
+        page += R"({"draft":true,"id":)" + std::to_string(i) +
+            R"(,"tag_name":"9.0=2.7","assets":[{"name":"demo_9.0_2.7_universal.zip","label":")" +
+            std::string(800, 'x') + R"("}]})";
+    }
+    return page + "]";
+}
+
+} // namespace
+
+TEST_CASE_METHOD(ReleaseRepository, "Plugin releases select by exact tag and filename before checking links",
+                 "[plugins][updater][plugin-releases]")
+{
+    using Status = Slic3r::PluginReleaseStatus;
+    start();
+    REQUIRE(http.pending_count() == 1);
+    http.succeed_front(R"([
+        {"tag_name":"3.0=2.7","assets":[{"name":"demo_3.0_2.7_universal.zip","browser_download_url":"https://files/a"},
+            {"name":"demo_3.0_2.7_linux_arm64.zip"}]},
+        {"tag_name":"1.0-beta+42=2.7","name":"","prerelease":false,"target_commitish":"main","assets":[
+            {"name":"demo_1.0-beta+42_2.7_universal.zip","browser_download_url":"https://files/all"},
+            {"name":"demo_1.0-beta+42_2.7_linux_arm64.zip","browser_download_url":"https://files/a+b"}]},
+        {"tag_name":"2.0=2.7","prerelease":true,"assets":[
+            {"name":"demo_2.0_2.7_universal.zip","browser_download_url":"HtTpS://files/u"}]},
+        {"tag_name":"4.0=2.7","zipball_url":"https://source","assets":[
+            {"name":"other_4.0_2.7_linux_arm64.zip"},{"name":"demo_4.0_2.7_linux_arm64.zip.old"},
+            {"name":"demo_4.0_2.7.0_universal.zip"}]},
+        {"tag_name":"5.0=2.7","assets":[{"name":"demo_5.0_2.7_universal.zip","browser_download_url":"http://files/u"}]},
+        {"tag_name":"6.0=2.7","assets":[{"name":"demo_6.0_2.7_linux_arm64.zip"},{"name":"demo_6.0_2.7_linux_arm64.zip"}]},
+        {"tag_name":"bad=2.7"},{"tag_name":"1.0=bad"},{"tag_name":"1.0=2.7=3.0"},{"tag_name":"1.0"},
+        {"draft":true,"tag_name":"2.0=2.7","assets":[]}
+    ])", 200);
+    REQUIRE(callbacks == 1);
+    REQUIRE(result.succeeded());
+    REQUIRE(rows.size() == 6);
+    CHECK(rows[0].tag == "1.0-beta+42=2.7");
+    CHECK(rows[0].asset_name == "demo_1.0-beta+42_2.7_linux_arm64.zip");
+    CHECK(rows[0].url_zip == "https://files/a+b");
+    CHECK(rows[0].commit_sha.empty());
+    CHECK(rows[0].commit_url.empty());
+    CHECK(rows[1].release_status == Status::Available);
+    CHECK(rows[1].url_zip == "HtTpS://files/u");
+    CHECK(rows[2].release_status == Status::InvalidUrl);
+    CHECK(rows[2].asset_name == "demo_3.0_2.7_linux_arm64.zip");
+    CHECK(rows[3].release_status == Status::Missing);
+    CHECK(rows[4].release_status == Status::InvalidUrl);
+    CHECK(rows[5].release_status == Status::Ambiguous);
+    for (size_t i = 2; i < rows.size(); ++i)
+        CHECK(rows[i].url_zip.empty());
+}
+
+TEST_CASE_METHOD(ReleaseRepository, "Repeated release tags agree only when all assets agree",
+                 "[plugins][updater][plugin-releases]")
+{
+    const bool reverse = GENERATE(true, false);
+    const std::string a = R"({"tag_name":"1.0=2.7","assets":[{"name":"demo_1.0_2.7_universal.zip","browser_download_url":"https://files/a"}]})";
+    const std::string b = R"({"tag_name":"1.0=2.7","assets":[]})";
+    start();
+    REQUIRE(http.pending_count() == 1);
+    http.succeed_front("[" + (reverse ? a + "," + b : b + "," + a) + "," + a + R"(,
+        {"tag_name":"2.0=2.7","assets":[{"name":"a"},{"name":"demo_2.0_2.7_universal.zip","browser_download_url":"https://files/b"}]},
+        {"tag_name":"2.0=2.7","assets":[{"name":"demo_2.0_2.7_universal.zip","browser_download_url":"https://files/b"},{"name":"a"}]}
+    ])", 200);
+    REQUIRE(callbacks == 1);
+    REQUIRE(result.succeeded());
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].release_status == Slic3r::PluginReleaseStatus::Conflict);
+    CHECK(rows[0].url_zip.empty());
+    CHECK(rows[1].url_zip == "https://files/b");
+}
+
+TEST_CASE_METHOD(ReleaseRepository, "A complete release refresh replaces only remote packages",
+                 "[plugins][updater][plugin-releases]")
+{
+    const boost::filesystem::path tags = directory.path() / "tags.json";
+    write_test_file(tags, "unrelated");
+    start();
+    REQUIRE(http.pending_count() == 1);
+    CHECK(http.pending_front().url() == "https://api.github.com/repos/owner/demo/releases?per_page=100&page=1");
+    const std::string page = draft_page();
+    REQUIRE(page.size() > 64 * 1024);
+    CHECK(http.pending_front().response_size_limit() >= page.size());
+    http.succeed_front(page, 200);
+    REQUIRE(callbacks == 0);
+    CHECK_FALSE(boost::filesystem::exists(cache));
+    REQUIRE(http.pending_count() == 1);
+    CHECK(http.pending_front().url() == "https://api.github.com/repos/owner/demo/releases?per_page=100&page=2");
+    http.succeed_front(R"([{"tag_name":"1.0=2.7","assets":[{"name":"demo_1.0_2.7_universal.zip",
+        "browser_download_url":"https://files/all"}]},{"tag_name":"2.0=2.7"}])", 200);
+    REQUIRE(callbacks == 1);
+    CHECK(requests == 2);
+    REQUIRE(result.succeeded());
+    REQUIRE(rows.size() == 2);
+    start(false, 0);
+    REQUIRE(callbacks == 1);
+    CHECK(requests == 0);
+    REQUIRE(result.succeeded());
+    REQUIRE(rows.size() == 2);
+    CHECK(rows.front().url_zip == "https://files/all");
+    rows.front().local_directory = directory.path().string();
+    Slic3r::RepositoryUpdaterInternal::replace_plugin_releases(plugin, std::move(rows));
+    start(true);
+    REQUIRE(http.pending_count() == 1);
+    http.succeed_front("[]", 200);
+    REQUIRE(callbacks == 1);
+    REQUIRE(result.succeeded());
+    CHECK(read_test_file(cache) == "[]");
+    CHECK(read_test_file(tags) == "unrelated");
+    Slic3r::RepositoryUpdaterInternal::replace_plugin_releases(plugin, std::move(rows));
+    REQUIRE(plugin.available_packages.size() == 1);
+    CHECK(plugin.available_packages.front().local_directory == directory.path().string());
+    CHECK(plugin.available_packages.front().url_zip.empty());
+    CHECK(plugin.available_packages.front().release_status == Slic3r::PluginReleaseStatus::NotRelease);
+}
+
+TEST_CASE_METHOD(ReleaseRepository, "Only the exact release pair inherits a cached plugin and its notes",
+                 "[plugins][updater][plugin-releases]")
+{
+    Slic3r::PluginAvailable local;
+    local.package_version = "1.0";
+    local.slicer_version = "2.8";
+    local.tag = "1.0=2.8";
+    local.local_directory = directory.path().string();
+    write_test_file(directory.path() / "changelog.json",
+                    R"({"format_version":1,"versions":{"1.0":["Local notes"]}})");
+    plugin.available_packages.push_back(local);
+    start();
+    REQUIRE(http.pending_count() == 1);
+    http.succeed_front(R"([
+        {"tag_name":"1.0=2.8","assets":[{"name":"demo_1.0_2.8_linux_arm64.zip","browser_download_url":"https://files/b"}]},
+        {"tag_name":"1.0=2.7","assets":[{"name":"demo_1.0_2.7_universal.zip","browser_download_url":"https://files/a"}]}
+    ])", 200);
+    REQUIRE(callbacks == 1);
+    REQUIRE(result.succeeded());
+    Slic3r::RepositoryUpdaterInternal::replace_plugin_releases(plugin, std::move(rows));
+    REQUIRE(plugin.available_packages.size() == 2);
+    const Slic3r::PluginAvailable &remote = plugin.available_packages[0];
+    CHECK(remote.tag == "1.0=2.7");
+    CHECK(remote.asset_name == "demo_1.0_2.7_universal.zip");
+    CHECK(remote.url_zip == "https://files/a");
+    CHECK(remote.local_directory.empty());
+    CHECK(remote.notes.empty());
+    CHECK(remote.notes_source == Slic3r::PluginChangelogSource::None);
+    const Slic3r::PluginAvailable &merged = plugin.available_packages[1];
+    CHECK(merged.tag == local.tag);
+    CHECK(merged.asset_name == "demo_1.0_2.8_linux_arm64.zip");
+    CHECK(merged.url_zip == "https://files/b");
+    CHECK(merged.local_directory == local.local_directory);
+    CHECK(merged.notes == "- Local notes");
+    CHECK(merged.notes_source == Slic3r::PluginChangelogSource::Package);
+}
+
+TEST_CASE_METHOD(ReleaseRepository, "A full release page with long notes fits the local transfer budget",
+                 "[plugins][updater][plugin-releases]")
+{
+    start();
+    REQUIRE(http.pending_count() == 1);
+    const size_t limit = http.pending_front().response_size_limit();
+    REQUIRE(limit == 8 * 1024 * 1024);
+    std::string page = "[";
+    for (int i = 0; i < 100; ++i) {
+        if (i)
+            page += ",";
+        const std::string version = "1." + std::to_string(i);
+        const std::string prefix = "demo_" + version + "_2.7_";
+        page += R"({"tag_name":")" + version + R"(=2.7","body":")" + std::string(81 * 1024, 'x') +
+            R"(","assets":[{"name":")" + prefix + R"(universal.zip","browser_download_url":"https://files/u"},)" +
+            R"({"name":")" + prefix + R"(linux_arm64.zip","browser_download_url":"https://files/a"}]})";
+    }
+    page += "]";
+    REQUIRE(page.size() > limit - 128 * 1024);
+    REQUIRE(page.size() <= limit);
+    http.succeed_front(std::move(page), 200);
+    REQUIRE(callbacks == 0);
+    REQUIRE(http.pending_count() == 1);
+    CHECK_FALSE(boost::filesystem::exists(cache));
+    http.succeed_front("[]", 200);
+    REQUIRE(callbacks == 1);
+    REQUIRE(result.succeeded());
+    REQUIRE(rows.size() == 100);
+    CHECK(rows.front().url_zip == "https://files/a");
+    CHECK(boost::filesystem::is_regular_file(cache));
+}
+
+TEST_CASE_METHOD(ReleaseRepository, "Invalid release records cannot erase a complete catalog",
+                 "[plugins][updater][plugin-releases]")
+{
+    const std::string invalid = GENERATE(R"({"name":"1.0=2.7","zipball_url":"https://source"})",
+                                         R"({"assets":[]})", R"({"tag_name":null})",
+                                         R"({"tag_name":""})", R"({"tag_name":42})");
+    CAPTURE(invalid);
+    const std::string old = R"([{"tag_name":"8.0=2.7"}])";
+    write_test_file(cache, old);
+    start(true);
+    REQUIRE(http.pending_count() == 1);
+    http.succeed_front("[" + invalid + "]", 200);
+    CHECK(callbacks == 1);
+    CHECK(result.code == Slic3r::UpdaterError::Code::InvalidRepositoryMetadata);
+    CHECK(rows.empty());
+    CHECK(read_test_file(cache) == old);
+}
+
+TEST_CASE_METHOD(ReleaseRepository, "Failed release refresh never delivers a partial catalog",
+                 "[plugins][updater][plugin-releases]")
+{
+    using Code = Slic3r::UpdaterError::Code;
+    const std::string old = R"([{"tag_name":"8.0=2.7"}])";
+    write_test_file(cache, old);
+    Code expected = Code::Network;
+    SECTION("offline after expiry") {
+        boost::filesystem::last_write_time(cache, std::time(nullptr) - 24 * 3600);
+        start();
+        REQUIRE(http.pending_count() == 1);
+        http.fail_front({}, "offline", 0);
+    }
+    SECTION("startup") {
+        http.throw_on_next_async_request("offline");
+        start(true);
+    }
+    SECTION("quota on page two") {
+        start(true, 1);
+        REQUIRE(http.pending_count() == 1);
+        http.succeed_front(draft_page(), 200);
+        CHECK(requests == 2);
+        expected = Code::RateLimited;
+    }
+    SECTION("custom endpoint") {
+        start(true, 10, "https://custom.test/api/demo/");
+        REQUIRE(http.pending_count() == 1);
+        CHECK(http.pending_front().url() == "https://custom.test/api/demo/releases?per_page=100&page=1");
+        http.succeed_front(draft_page(), 200);
+        REQUIRE(http.pending_count() == 1);
+        SECTION("interrupted") { http.fail_front({}, "interrupted", 0); }
+        SECTION("forbidden") { http.fail_front({}, "forbidden", 403); }
+        SECTION("not found") { http.fail_front({}, "gone", 404); expected = Code::RepositoryNotFound; }
+        SECTION("rate limited") { http.fail_front({}, "quota", 429); expected = Code::RateLimited; }
+        SECTION("repeated page") { http.succeed_front(draft_page(), 200); expected = Code::InvalidRepositoryMetadata; }
+        SECTION("malformed") { http.succeed_front("{", 200); expected = Code::InvalidRepositoryMetadata; }
+        SECTION("oversized") {
+            // Valid JSON one byte over budget must fail independently of parsing.
+            http.succeed_front("[]" + std::string(http.pending_front().response_size_limit() - 1, ' '), 200);
+            expected = Code::InvalidRepositoryMetadata;
+        }
+    }
+#ifdef SLIC3R_FILESYSTEM_TRANSACTION_TESTING
+    SECTION("publication") {
+        start(true);
+        REQUIRE(http.pending_count() == 1);
+        ScopedFilesystemTransactionHook hook(
+            [this](Slic3r::FilesystemTransactionTestPoint point, const boost::filesystem::path &,
+                   const boost::filesystem::path &destination) {
+                if (point == Slic3r::FilesystemTransactionTestPoint::BeforePublishStaging && destination == cache)
+                    throw std::runtime_error("cannot publish releases");
+            });
+        http.succeed_front(R"([{"tag_name":"2.0=2.7"}])", 200);
+        expected = Code::Filesystem;
+    }
+#endif
+    CHECK(callbacks == 1);
+    CHECK(result.code == expected);
+    CHECK(rows.empty());
+    CHECK(http.pending_count() == 0);
+    CHECK(read_test_file(cache) == old);
+}
+
+TEST_CASE_METHOD(ReleaseRepository, "A fresh release cache propagates a consumer exception without retrying",
+                 "[plugins][updater][plugin-releases]")
+{
+    write_test_file(cache, "[]");
+    plugin.description.id = "demo";
+    plugin.description.config_update_rest = "owner/demo";
+    REQUIRE_THROWS_WITH(Slic3r::RepositoryUpdaterInternal::refresh_plugin_releases(
+        http, plugin.description, Slic3r::PluginPackage::Target::LinuxArm64, directory.path(), false,
+        [this](const std::string &) { ++requests; return true; },
+        [this](Slic3r::UpdaterError error, std::vector<Slic3r::PluginAvailable>) {
+            ++callbacks;
+            result = std::move(error);
+            throw std::runtime_error("cached consumer failed");
+        }), "cached consumer failed");
+    CHECK(result.succeeded());
+    CHECK(callbacks == 1);
+    CHECK(requests == 0);
+    CHECK(http.pending_count() == 0);
+    CHECK(http.sync_request_count() == 0);
+}
+
+TEST_CASE_METHOD(ReleaseRepository, "A throwing release consumer is not called again as a transport failure",
+                 "[plugins][updater][plugin-releases]")
+{
+    plugin.description.id = "demo";
+    plugin.description.config_update_rest = "owner/demo";
+    Slic3r::RepositoryUpdaterInternal::refresh_plugin_releases(
+        http, plugin.description, Slic3r::PluginPackage::Target::LinuxArm64, directory.path(), false,
+        [](const std::string &) { return true; },
+        [this](Slic3r::UpdaterError error, std::vector<Slic3r::PluginAvailable>) {
+            ++callbacks;
+            result = std::move(error);
+            throw std::runtime_error("consumer failed");
+        });
+    REQUIRE(http.pending_count() == 1);
+    http.succeed_front("[]", 200);
+    CHECK(callbacks == 1);
+    CHECK(result.succeeded());
+}
+
+TEST_CASE_METHOD(ReleaseRepository, "Release notes use exact remote tags and keep package notes",
+                 "[plugins][updater][plugin-releases]")
+{
+    using namespace Slic3r::RepositoryUpdaterInternal;
+    start();
+    REQUIRE(http.pending_count() == 1);
+    http.succeed_front(R"([{"tag_name":"1.0+build=2.7","body":"not a commit"},
+        {"tag_name":"2.0+base=2.7"},{"tag_name":"4.0+head=2.7"}])", 200);
+    REQUIRE(result.succeeded());
+    REQUIRE(rows.size() == 3);
+    rows[1].local_directory = directory.path().string();
+    write_test_file(directory.path() / "changelog.json",
+                    R"({"format_version":1,"versions":{"2.0+base":["Embedded"]}})");
+    Slic3r::PluginAvailable local;
+    local.package_version = "3.0";
+    local.slicer_version = "2.7";
+    local.tag = "3.0=2.7";
+    local.local_directory = directory.path().string();
+    plugin.available_packages.push_back(local);
+    replace_plugin_releases(plugin, std::move(rows));
+    REQUIRE(plugin.available_packages.size() == 4);
+    CHECK(plugin.available_packages[2].notes == "- Embedded");
+    std::map<std::string, std::string> notes;
+    const std::string url = "https://custom.test/demo";
+    RepositoryChangelogService service(http);
+    std::optional<bool> success;
+    service.download(plugin_release_changelogs(plugin.available_packages, directory.path(), url,
+        [&notes](const std::string &tag, std::string message) { notes[tag] = std::move(message); }),
+        [&success](bool ok) { success = ok; }, false, [] { return false; }, [](const std::string &) { return true; });
+    REQUIRE(http.pending_count() == 2);
+    CHECK(http.pending_front().url() == url + "/compare/2.0+base=2.7...4.0+head=2.7");
+    http.succeed_front(R"({"commits":[{"commit":{"message":"Compared"}}]})", 200);
+    CHECK(http.pending_front().url() == url + "/commits/1.0+build=2.7");
+    http.succeed_front(R"({"commit":{"message":"Initial"}})", 200);
+    REQUIRE(success.has_value());
+    CHECK(*success);
+    CHECK(notes["4.0+head=2.7"] == "Compared");
+    CHECK(notes["1.0+build=2.7"] == "Initial");
 }
 
 TEST_CASE("PluginSync rebuilds remote versions while preserving cached packages", "[plugins][updater]")

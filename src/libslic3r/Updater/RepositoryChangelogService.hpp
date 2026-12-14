@@ -6,6 +6,8 @@
 // commit notes for both preset and plugin repositories. Commit and Compare are
 // explicit request kinds: a future paginated Compare implementation can change
 // this service without affecting RepositoryUpdater or its derived models.
+// Pass the result of changelog_requests() to download() to fetch notes for
+// versions whose remote references the caller has already checked.
 
 #ifndef slic3r_Updater_RepositoryChangelogService_hpp_
 #define slic3r_Updater_RepositoryChangelogService_hpp_
@@ -25,6 +27,16 @@ class UpdaterHttpTransport;
 
 namespace RepositoryUpdaterInternal {
 
+// Build changelog requests without sending them. Supply remote versions with exact tags
+// usable in URL paths, the notes cache directory, and a normalized REST repository URL.
+// A version without store_notes can serve as a comparison base without getting a request;
+// otherwise store_notes is moved into its request. Each request compares against the
+// newest strictly older version in the same or an older slicer family, or falls back to
+// commit_url when no base or repository URL is given.
+std::vector<RepositoryChangelogRequest> changelog_requests(
+    std::vector<RepositoryChangelogVersion> versions, const boost::filesystem::path &log_directory,
+    const std::string &repository_url);
+
 class RepositoryChangelogService
 {
 public:
@@ -34,8 +46,15 @@ public:
 
     explicit RepositoryChangelogService(UpdaterHttpTransport &http_transport);
 
-    // Downloads or restores one batch. A tag synchronization blocks the batch
-    // because request callbacks may refer to version records rebuilt by it.
+    // An empty batch calls finished(true) immediately. During tag
+    // synchronization, a nonempty batch is dropped and calls finished(false)
+    // immediately because synchronization can rebuild version records
+    // referenced by request callbacks. Otherwise notes are delivered inline
+    // from cache or on a transport callback, and finished receives one combined
+    // success flag while already delivered notes remain. Keep the service, the
+    // transport and objects referenced by callbacks alive until finished runs.
+    // Both sync_in_progress and reserve_request_slot must be usable and must
+    // not throw.
     void download(std::vector<RepositoryChangelogRequest> requests,
                   FinishedFn finished,
                   bool force,

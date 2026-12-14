@@ -5,9 +5,15 @@
 // See RepositoryChangelogService.hpp. Every request validates JSON before it
 // replaces a cache or writes notes into a model. A batch owns one aggregate
 // completion state so partial network failures still produce one callback.
+//
+// download_versions drops versions without a commit SHA for presets and plugins.
+//     changelog_requests compares two tags or falls back to the commit URL.
+//     download restores cached notes or fetches and validates each response.
+// download is also a direct entry point for prebuilt requests.
 
 #include "libslic3r/Updater/RepositoryChangelogService.hpp"
 
+#include <algorithm>
 #include <ctime>
 #include <exception>
 #include <memory>
@@ -246,18 +252,28 @@ void RepositoryChangelogService::download_versions(std::vector<RepositoryChangel
                                                    SyncInProgressFn sync_in_progress,
                                                    ReserveRequestSlotFn reserve_request_slot)
 {
+    versions.erase(std::remove_if(versions.begin(), versions.end(),
+        [](const RepositoryChangelogVersion &version) { return version.commit_sha.empty(); }), versions.end());
+    download(changelog_requests(std::move(versions), log_directory, repository_url), std::move(finished), force,
+             std::move(sync_in_progress), std::move(reserve_request_slot));
+}
+
+std::vector<RepositoryChangelogRequest> changelog_requests(
+    std::vector<RepositoryChangelogVersion> versions, const boost::filesystem::path &log_directory,
+    const std::string &repository_url)
+{
     std::vector<RepositoryChangelogRequest> requests;
     for (RepositoryChangelogVersion &version : versions) {
         // Releases with local notes remain comparison bases, but need no
         // request of their own. Preset callers always supply a destination.
-        if (version.commit_sha.empty() || !version.store_notes)
+        if (!version.store_notes)
             continue;
 
         // Prefer an older package from the same slicer family so changelog
         // notes describe package changes rather than compatibility changes.
         RepositoryChangelogVersion *previous = nullptr;
         for (RepositoryChangelogVersion &candidate : versions) {
-            if (candidate.commit_sha.empty() || candidate.content_version >= version.content_version)
+            if (candidate.content_version >= version.content_version)
                 continue;
             if (candidate.slicer_version.no_patch() == version.slicer_version.no_patch() &&
                 (previous == nullptr || candidate.content_version > previous->content_version))
@@ -268,7 +284,7 @@ void RepositoryChangelogService::download_versions(std::vector<RepositoryChangel
         // did not require a newer slicer family.
         if (previous == nullptr) {
             for (RepositoryChangelogVersion &candidate : versions) {
-                if (candidate.commit_sha.empty() || candidate.content_version >= version.content_version ||
+                if (candidate.content_version >= version.content_version ||
                     candidate.slicer_version.no_patch() > version.slicer_version.no_patch())
                     continue;
                 if (previous == nullptr || candidate.content_version > previous->content_version)
@@ -288,8 +304,7 @@ void RepositoryChangelogService::download_versions(std::vector<RepositoryChangel
         requests.emplace_back(std::move(request));
     }
 
-    download(std::move(requests), std::move(finished), force,
-             std::move(sync_in_progress), std::move(reserve_request_slot));
+    return requests;
 }
 
 } // namespace RepositoryUpdaterInternal
