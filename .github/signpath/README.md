@@ -1,200 +1,122 @@
 # Windows code signing (SignPath)
 
-Release signing is requested by the [RC release orchestrator](../release/README.md)
-`release_rc.yml` for a pushed version tag (`Release` binaries) and performed by the
-packaging worker `windows_package.yml`, after `windows_build.yml` has compiled the commit
-in a separate job without any SignPath secret. Production signing requires a version
-tag push. Test signing requires an explicit manual nightly or a
-[manual RC rehearsal](../release/README.md#rehearse-a-release-with-the-test-certificate).
-`.github/workflows/ccpp_win.yml` (`RelWithDebInfo`) supports **manual test signing only**,
-through the same two workers.
-`ccpp_win_debug.yml` is not integrated. Signing is **off by default**.
+**Production signing is disabled.** The GitHub `release-signing` environment
+has been inspected but has not yet been used for production signing.
+
+The [manual nightly](https://github.com/supermerill/SuperSlicer/actions/runs/44838255838)
+and [2.7.63.5-citest rehearsal](https://github.com/supermerill/SuperSlicer/actions/runs/49293572913)
+both passed with the self-signed test certificate. Test signatures do not
+establish the publisher's identity. **Never publish test builds.**
 
 | Build | Signing behavior |
 | --- | --- |
-| Ordinary nightly push (including `debug_win`) | Never submits a signing request |
-| Manually dispatched nightly, `sign` unchecked | Ordinary unsigned build |
-| Manually dispatched nightly, `sign` checked | Uses the pinned self-signed certificate and test policy; two requests |
-| Push of an `n.n.n.n-citest` tag | No build or signing request |
-| Manual RC orchestrator, `test_signing` checked | Requires the matching `-citest` tag on the selected commit. Uses the same test policy and pinned certificate as the manual nightly; two requests and a test-only draft |
-| Push of any `*-test*` or `*-citest*` tag | Excluded from production |
-| Push of an official version tag | `release_rc.yml` requires explicit activation, a commit on the protected stable branch and GitHub approval before Windows production signing |
-| Push to `rc`, `debug_win`, manual Windows RC | Never signs (`ci_rc.yml`, `ccpp_win_rc.yml`) |
+| Automatic nightly or manual nightly with `sign` unchecked | Unsigned |
+| Manual Windows nightly (`ccpp_win.yml`) with `sign` checked | Two test signing requests |
+| Push of a `*-test*` or `*-citest*` tag | No release starts |
+| Manual [RC rehearsal](../release/README.md#rehearse-a-release-with-the-test-certificate) with `test_signing` checked | Requires a matching `n.n.n.n-citest` tag at the selected commit. Two test signing requests and a test-only draft |
+| Push of an official version tag | Preparation stops if production signing is disabled. Otherwise, [production controls](../release/README.md#production-trigger-and-permissions) apply |
+| Standalone RC and debug builds | Unsigned |
 
-The `CI builds` identity can submit to both policies. The `release-signing` GitHub
-environment gates the official production path, **not access to the shared repository
-secret**. Other workflows with access to that secret could request production signing.
-Keep trusted build and origin verification and mandatory human approval on the
-production policy. Check the repository, workflow, tag, commit and request contents
-in SignPath before approving either submission. Do not allow self-approval.
+[`windows_build.yml`](../workflows/windows_build.yml) compiles the commit without
+the SignPath secret. [`windows_package.yml`](../workflows/windows_package.yml)
+handles signing and packaging in a separate job. Signing failures never fall
+back to unsigned packages.
 
 ## GitHub settings
 
-In the repository, open **Settings → Secrets and variables → Actions**.
-Add the following repository **variables** (not secrets):
+Under **Settings → Secrets and variables → Actions**, configure these repository settings:
 
-| Variable | Value |
-| --- | --- |
-| `SIGNPATH_ENABLED` | enables **RC production** signing only; leave unset/`false` until the production certificate is ready. Does not enable nightly signing |
-| `SIGNPATH_ORGANIZATION_ID` | UUID of the organization actually containing the project and certificate |
-| `SIGNPATH_PROJECT_SLUG` | `superslicer` by default; override if the existing project has another slug |
-| `SIGNPATH_SIGNING_POLICY_SLUG` | RC **production** policy slug, e.g. `release-signing` |
-| `SIGNPATH_TEST_SIGNING_POLICY_SLUG` | **test** policy for manual nightlies and RC rehearsals, e.g. `test-signing`; must differ from the production policy |
-| `SIGNPATH_TEST_CERTIFICATE_THUMBPRINT` | **test only**, mandatory: SHA-1 thumbprint (40 hex characters) of the self-signed certificate, copied from SignPath or its exported public certificate |
-
-Use the existing `SIGNPATH_API_TOKEN` repository **secret** for both test workflows
-and the official release workflow. The CI user is a submitter, never an approver.
-The workflows require `test-signing` for tests and `release-signing` for production. Missing
-required settings fail early when signing is enabled; signing failures never silently
-fall back to publishing unsigned binaries.
-
-## Objects to create in SignPath
-
-In the selected organization, create or check these objects. Slugs must match CI exactly.
-
-| Object | Slug used by CI | Notes |
+| Kind | Name | Value |
 | --- | --- | --- |
-| Organization | — | its UUID goes in the `SIGNPATH_ORGANIZATION_ID` GitHub variable |
-| Trusted Build System | — | add *GitHub.com*, then link it to the project. SignPath then checks that the artifact really comes from a GitHub workflow |
-| Project | `superslicer` | Settings → connect the GitHub repository |
-| Test Signing Policy | e.g. `test-signing` | assign the self-signed test certificate and put the slug in `SIGNPATH_TEST_SIGNING_POLICY_SLUG` |
-| Production Signing Policy | e.g. `release-signing` | assign the production certificate and put the slug in `SIGNPATH_SIGNING_POLICY_SLUG`; authorize the submitter and require maintainer approval |
-| Artifact Configuration | `windows-binaries` | content of `artifact-configuration-binaries.xml` |
-| Artifact Configuration | `windows-msi` | content of `artifact-configuration-msi.xml` |
-| API token | — | token of the project's CI user, stored as the `SIGNPATH_API_TOKEN` GitHub secret |
+| Secret | `SIGNPATH_API_TOKEN` | API token of the SignPath `CI builds` technical user |
+| Variable | `SIGNPATH_ENABLED` | `true` for official releases only. Leave `false` or unset until production is ready |
+| Variable | `SIGNPATH_ORGANIZATION_ID` | UUID of the SignPath OSS organization |
+| Variable | `SIGNPATH_PROJECT_SLUG` | `SuperSlicer` (exact case; the workflow fallback is `superslicer`) |
+| Variable | `SIGNPATH_SIGNING_POLICY_SLUG` | Must be `release-signing` |
+| Variable | `SIGNPATH_TEST_SIGNING_POLICY_SLUG` | Must be `test-signing` |
+| Variable | `SIGNPATH_TEST_CERTIFICATE_THUMBPRINT` | Required for tests: 40 hexadecimal digits, the SHA-1 thumbprint of the self-signed certificate |
 
-For OSS trusted-build verification, use the existing **CI builds** technical user as
-Submitter. Do not substitute an interactive administrator's personal token. A personal
-account can remain an Approver; a CI user does not need a dashboard login or email
-confirmation to authenticate with its token.
+The `CI builds` user can submit to both policies but cannot approve requests.
+The `release-signing` GitHub environment protects the official workflow path,
+**not access to the shared repository secret**. Other workflows with access to
+that secret could submit production requests. Require trusted builds, repository
+origin verification and manual approval in SignPath. Disable **Allow self-approval**.
 
-Use MFA for both GitHub and SignPath accounts. Restrict the project's allowed source
-repository/branches to the intended SuperSlicer builds. When requested by SignPath's
-integration or policy checks, install the [SignPath GitHub App](https://github.com/apps/signpath)
-with access limited to this repository.
+## SignPath OSS configuration
 
-Artifact configurations are created with **Add → Custom** and the XML pasted in.
-**Upload an artifact sample** instead only if the XML drifts from the real package:
-it regenerates the file list from an actual ZIP and is the fastest way to see what
-SignPath recognised.
+Connect the `SuperSlicer` project to `supermerill/SuperSlicer` and link the
+**GitHub.com** trusted build system. Limit the [SignPath GitHub App](https://github.com/apps/signpath)
+to this repository. Assign `CI builds` as Submitter on both policies:
 
-## Certificate
+- `test-signing`: use the self-signed test certificate. Update the GitHub
+  thumbprint when replacing it.
+- `release-signing`: use the Foundation production certificate and require
+  manual maintainer approval for each request.
 
-A self-signed test certificate is enough to validate the pipeline, but Windows runners
-do **not** trust it by default. Set `SIGNPATH_TEST_CERTIFICATE_THUMBPRINT` to pin this
-exact certificate. Test verification checks the certificate's validity and code-signing
-usage and calls Windows `WinVerifyTrust` to verify each signature and file digest. Only
-the expected untrusted-root error is tolerated for this pinned self-signed certificate;
-no certificate is installed in a trust store. It rejects missing files, unexpected
-files, unsigned or tampered files and signatures made with another test certificate.
-The MSI is verified too. Production uses `signtool verify /pa /all` without exceptions.
+## Production preconditions
 
-The portable and MSI test artifacts use `test-signed_nightly_...` or `test-signed_rc_...`.
-Rehearsal draft files include `-citest` in their names. **Never publish test builds.**
-Self-signed test signatures do not remove Windows publisher warnings.
-Only ask SignPath OSS support for the production certificate after a complete manually
-dispatched nightly test. Ordinary nightly runs ignore the signing configuration entirely.
+Before enabling production signing:
 
-If the project is invalid, read its validation details and check the policy's
-certificate, permissions and artifact configuration. For an expired OSS test
-certificate, ask OSS support to replace it if you cannot do so in that organization.
-Update the pinned thumbprint after replacing a test certificate.
+1. Complete a [test-signed RC rehearsal](../release/README.md#rehearse-a-release-with-the-test-certificate).
+2. Verify MFA on both GitHub and SignPath for all team members.
+3. Check the [code signing policy](../../doc/Code%20signing%20policy.md) links,
+   team roles and privacy statements. Complete the SignPath Foundation review
+   and confirm the production certificate is assigned to `release-signing`.
+4. Follow the [release guide](../release/README.md#production-trigger-and-permissions)
+   to authorize the exact tag in GitHub before pushing it.
 
-## Switching from the trial organization to the OSS organization
+After the push, review the workflow, tag and commit SHA before approving the
+GitHub environment for the attempt that performs signing. In SignPath, check
+the repository, workflow, tag, commit SHA and file list before approving **each**
+request (binaries, then MSI). Publish the draft manually only after the workflow
+succeeds.
 
-Keep signing disabled while switching. The old trial organization's objects and
-certificate do not automatically move to the OSS organization:
+## Signing scope and verification
 
-1. Accept the invitation and select the **OSS** organization.
-2. Check/create the project, GitHub trusted build system link, signing policy,
-   submitter/approver permissions and both artifact configurations there.
-3. Change `SIGNPATH_ORGANIZATION_ID`, policy/project slugs if different, the
-   `SIGNPATH_API_TOKEN` secret and the test certificate thumbprint in GitHub.
-4. Manually dispatch the nightly workflow with `sign` checked and complete an end-to-end
-   test in the OSS organization. Keep RC production signing disabled during this test.
+Build, both signing requests and packaging must stay in the same workflow run.
+The SignPath GitHub Action looks up artifact IDs in the requesting run.
+Use these two custom artifact configurations:
 
-Once SignPath has reviewed the setup and imported a **production** certificate, assign
-it to a manually approved release policy and set `SIGNPATH_SIGNING_POLICY_SLUG`. Enable
-`SIGNPATH_ENABLED=true` only after verifying MFA, approval rules and the
-[exact tag authorization](../release/README.md#production-trigger-and-permissions).
-Production uses normal Windows trust. Manual nightlies and `-citest` rehearsals use
-the test policy and certificate thumbprint.
+1. **[`windows-binaries`](artifact-configuration-binaries.xml)**.
+   `Prepare-Binaries.ps1` stages only the five project EXE/DLL files listed in
+   the XML. Both the script and SignPath check the `SuperSlicer` product name
+   and common product version. The action submits the staged files. CI verifies
+   all five signatures before copying the files into `build/package/`.
+   Never submit the entire package or all DLLs from the build directory:
+   they include [third-party libraries](../windows/README.md).
+2. **[`windows-msi`](artifact-configuration-msi.xml)**.
+   WiX builds the installer from the package. The action submits the MSI for
+   a separate signature. The XML matches `SuperSlicer_*.msi` by path. CI checks
+   the signed installer's numeric version and compares its EXE and DLL files
+   against the package. For releases, CI also checks the portable ZIP against
+   the package. The ZIP itself is unsigned.
 
-## Why the artifact is not the whole package
+Test verification checks the pinned certificate, its validity and code-signing
+usage. `WinVerifyTrust` must verify the signature and file digest; only the
+expected untrusted-root error is tolerated. No trust store is modified.
+Production uses `signtool verify /pa /all` without exceptions for both the
+binaries and the MSI.
 
-`build/package/` contains the required VC runtime DLLs and Mesa, which are not ours to
-sign. Moreover, `src/Release/` and `src/RelWithDebInfo/` also contain copied `libgmp-10.dll` and
-`libmpfr-4.dll`, so **copying `*.dll` from there is unsafe too**.
+Test ZIP and MSI build artifacts use `test-signed_nightly_...` or
+`test-signed_rc_...`. Rehearsal draft filenames include `-citest`.
 
-`Prepare-Binaries.ps1` uses the XML's explicit five-file allowlist, validates their
-`ProductName` and common `ProductVersion`, and submits only those files. All five
-carry VERSIONINFO resources (including the two DLLs); the viewer keeps its distinct
-file description but uses the same product name. The actual product version is passed
-as the required `version` parameter and enforced by SignPath on all five files.
-
-The verified signed result is copied into `build/package/` before the MSI is harvested.
-
-The MSI is signed in a second request, after `light.exe`. See the
-[DLL packaging notes](../windows/README.md) for actual runtime dependencies and Mesa.
-
-## First run
-
-`wait-for-completion: true` means CI waits for the signing request to be approved.
-If the signing policy requires manual approval, open SignPath → *Browse* and approve
-while the workflow is running. If it times out, raise
-`wait-for-completion-timeout-in-seconds` in the workflow.
-
-There are **two signing requests per build**: binaries, then MSI. Both need approval
-when manual approval is configured. Check trial quotas before testing: a trial plan
-may not allow both requests; use the OSS organization's test certificate for integration.
-
-The manual Run workflow button requires the workflow on GitHub's default branch.
-Push these changes to the branch being built before trying the integration.
-
-Ordinary nightly runs can be repeated without any signing credentials or SignPath quota.
-Input artifacts include `github.run_attempt` in their names and final artifacts use
-`overwrite: true`, so GitHub job re-runs do not conflict with immutable artifact names
-left by an earlier attempt. **Re-running an explicitly signed build submits new signing
-requests**, consumes quota again and still requires approval. SignPath pipeline policies
-may disallow re-runs (or cap supported attempts); use a fresh workflow run if required.
-
-For a partial Windows upload, [retry only the original publisher](../release/README.md#required-failures-and-safe-resume).
-Do not rebuild or submit new signing requests to replace a missing companion file.
-The orchestrator always keeps the tag's original SHA and never modifies a public release.
-
-Before requesting the production review, link the [code signing policy](../../doc/Code%20signing%20policy.md)
-from the actual project home/download/release pages as well, and confirm the listed
-team roles and privacy statements accurately describe the project.
-
-References: [GitHub integration](https://docs.signpath.io/trusted-build-systems/github),
-[artifact configuration](https://docs.signpath.io/artifact-configuration),
-[OSS requirements](https://signpath.org/terms).
-
-## Why test signing builds a new nightly
-
-Run **C/C++ Nightly windows x64** manually with `sign` checked. The build, both
-signing requests and packaging must stay in the same workflow run. Re-running an
-unsigned push does not change its signing mode.
-
-In the [December 2026 probe](https://github.com/supermerill/SuperSlicer/actions/runs/49010529164),
-GitHub downloaded and checked the five unexpired binaries from the
-[source nightly](https://github.com/supermerill/SuperSlicer/actions/runs/47550746708).
-The SignPath v3 connector looked up their artifact ID in the requesting run instead
-and rejected it (HTTP 400). Re-uploading them would attribute them to a different
-run, so we keep the manual build and sign its own artifacts.
+Re-running the signing job can submit new requests and requires fresh approval
+when the policy mandates it. Re-running a publisher does not re-sign. For a
+partial Windows upload, [retry only the original publisher](../release/README.md#required-failures-and-safe-resume).
 
 ## Local verification
 
-On Windows with Visual Studio 2022, CMake, the Windows SDK and WiX v3 installed:
+On Windows with Visual Studio 2022, CMake, the Windows SDK and WiX v3:
 
 ```powershell
 ./.github/signpath/tests/Test-Integration.ps1 -WorkDirectory <new-test-directory> -WixDirectory <wix-v3-bin-directory>
 ```
 
-This builds tiny EXE/DLL fixtures using the actual resource templates and checks the
-allowlist, metadata, certificate pinning, missing/unexpected outputs, tampering,
-absence of changes to root trust and MSI verification using the actual installer template.
-It also checks normal public-root verification on the Microsoft-signed SDK tool.
-It creates and deletes its own temporary test certificate in the current user's
-certificate store. It does not contact SignPath,
-install an MSI, or replace an end-to-end CI test with the real SignPath organization.
+The test checks the allowlist, metadata, certificate pinning, missing,
+unexpected or tampered outputs, MSI signatures and public-root verification.
+It creates and deletes a temporary test certificate in the current user's
+certificate store without changing root trust or contacting SignPath.
+
+References: [GitHub integration](https://docs.signpath.io/trusted-build-systems/github),
+[artifact configuration](https://docs.signpath.io/artifact-configuration),
+[OSS requirements](https://signpath.org/terms).

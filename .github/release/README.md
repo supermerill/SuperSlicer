@@ -6,7 +6,7 @@ suffix is reserved for an explicit, manually started rehearsal.
 
 | Event | Workflow | Result |
 | --- | --- | --- |
-| Push of a new version tag except `*-test*` and `*-citest*` | `release_rc.yml` | Draft and production signing only when enabled |
+| Push of a new version tag except `*-test*` and `*-citest*` | `release_rc.yml` | Stops before creating a draft or building any platform if production signing is disabled |
 | Push of `n.n.n.n-citest` | None | Reserves the exact commit for a rehearsal |
 | Manual **RC release orchestrator** with `test_signing` checked | `release_rc.yml` | Test-signed `-citest` draft, never for publication |
 | Push to branch `rc` | `ci_rc.yml` | Five unsigned RC builds as Actions artifacts; no tag, no draft, read-only |
@@ -35,17 +35,17 @@ available in the individual macOS/GTK2 build artifacts.
 
 ## Rehearse a release with the test certificate
 
-1. Deploy these workflows to the default branch first. On a temporary branch such as
-   `ci-test-tag4`, set `version.inc` to a new test version, for example
-   `SLIC3R_RC_VERSION` = `2,7,63,4`, `SLIC3R_RC_VERSION_DOTS` = `2.7.63.4` and
+1. Deploy these workflows to the default branch first. On a temporary branch,
+   set `version.inc` to a **new, unused** test version, for example
+   `SLIC3R_RC_VERSION` = `2,7,63,6`, `SLIC3R_RC_VERSION_DOTS` = `2.7.63.6` and
    `SLIC3R_VERSION_TAG` = `-citest+UNKNOWN`. Push that branch and the matching
-   `2.7.63.4-citest` tag at **the same commit**. No release starts on this push.
+   `2.7.63.6-citest` tag at **the same commit**. No release starts on this push.
 2. In **Actions → RC release orchestrator → Run workflow**, select that branch
    and check **Rehearse a draft with SignPath TEST signing**. The checkbox defaults
    to off; an unchecked manual run stops before any release write. The workflow
    derives the tag from `version.inc` and checks it against the dispatch commit.
    There is no input to select production signing. Leave `SIGNPATH_ENABLED=false`
-   while production signing is disabled. See [test credentials](../signpath/README.md).
+   while production signing is disabled. See [SignPath setup](../signpath/README.md).
 3. This runs the five RC builds, with two SignPath test requests for Windows.
    It requires a **new** draft. Use **Re-run failed jobs** in the original run
    for a failed build or upload. A second dispatch cannot adopt an existing draft.
@@ -54,6 +54,10 @@ available in the individual macOS/GTK2 build artifacts.
    [test footer](../release-footer-citest.md) with the policy URL for this tag.
    The summary shows the hashes and footer so reviewers can inspect the evidence
    without seeing private draft notes. Missing GitHub digests fail the rehearsal.
+
+The [2.7.63.5-citest rehearsal](https://github.com/supermerill/SuperSlicer/actions/runs/49293572913)
+verified all seven SHA-256 digests after retrying macOS ARM without rebuilding
+or re-signing Windows.
 
 The draft is marked **TEST ONLY — DO NOT PUBLISH** and flagged as a prerelease.
 It contains test-signed Windows files, not trusted release binaries. Keep the run
@@ -64,14 +68,18 @@ Only the exact `-citest` suffix enables a rehearsal; other excluded tags do noth
 
 ## Production trigger and permissions
 
-Before creating a tag, verify the release commit belongs to the protected branch
-for its series (`2.7` → `master_27`, `3.0` → `master_30`), even for a maintenance
-release after the default branch changes. Both deletion and force-push protection
-must be active. Check that the production certificate and SignPath approvals are
-ready. In **Settings → Environments → release-signing**, replace the placeholder
-`signing-disabled-no-release` with the exact **Tag** name below (no branch,
-wildcard or `refs/tags/` prefix). Require maintainer review with no administrator
-bypass. Enable `SIGNPATH_ENABLED` only when ready. Create and push **that tag alone**:
+Before creating an official tag:
+
+1. Check the [SignPath production preconditions](../signpath/README.md#production-preconditions).
+2. Verify that the release commit belongs to the protected branch for its series
+   (`2.7` → `master_27`, `3.0` → `master_30`), even for a maintenance release
+   after the default branch changes. Both deletion and force-push protection
+   must be active.
+3. In **Settings → Environments → release-signing**, replace the placeholder
+   `signing-disabled-no-release` with the exact **Tag** name (no branch, wildcard
+   or `refs/tags/` prefix). Require maintainer review for each signing attempt
+   and disable administrator bypass.
+4. Set `SIGNPATH_ENABLED=true` only when ready. Create and push **that tag alone**:
 
 ```bash
 git tag 2.7.63.0-beta <commit>
@@ -195,13 +203,15 @@ until the workflow has finished**. Never publish it while jobs are still uploadi
 
 ## Signing and notes
 
-The production Windows release requires `SIGNPATH_ENABLED=true`, the production policy and a
-valid production certificate. Its first job fails **before compilation** if production
-signing is disabled, rather than filling a draft with unsigned final Windows files. The
-packaging worker also refuses production signing unless it is called by
-`release_rc.yml` for a tag push.
-Other platforms are independent. Only manual `-citest` rehearsals and opted-in manual
-nightlies use the self-signed test certificate; see [SignPath setup](../signpath/README.md).
+For official tags, `Release / prepare` requires `SIGNPATH_ENABLED=true` and the
+exact policy slugs `release-signing` and `test-signing`. If any of these checks
+fail, it stops **before creating a draft or starting any platform build**.
+Platform builds and uploads run independently after preparation succeeds.
+
+The Windows packaging worker requires a valid production certificate for signing
+and accepts production requests only from `release_rc.yml` on a tag push.
+Only manual `-citest` rehearsals and opted-in manual nightlies use the self-signed
+test certificate; see [SignPath setup](../signpath/README.md).
 
 The production footer is read from [`.github/release-footer.md`](../release-footer.md) at the
 release commit. `{{CODE_SIGNING_POLICY_URL}}` becomes a link to the policy at that tag.
