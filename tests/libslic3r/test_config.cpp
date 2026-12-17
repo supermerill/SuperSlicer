@@ -661,6 +661,29 @@ SCENARIO("Config parameter conversion from old/related configurations.", "[Confi
         }
     }
 }
+
+// Old and Prusa nearest seams take the GUI's Nearest preset costs (80% angle, 100% travel).
+TEST_CASE("Legacy nearest seam converts to the Nearest preset costs", "[Config][parameters]") {
+    for (const std::string legacy : {"near", "nearest"}) {
+        CAPTURE(legacy);
+        std::unordered_map<t_config_option_key, std::pair<t_config_option_key, std::string>> dict{
+            {"seam_position", {"seam_position", legacy}}};
+        PrintConfigDef::handle_legacy_map(dict, false);
+        CHECK(dict.at("seam_position").second == "cost");
+        CHECK(dict.at("seam_angle_cost").second == "80%");
+        CHECK(dict.at("seam_travel_cost").second == "100%");
+    }
+    const DynamicPrintConfig empty;
+    for (const std::string value : {"nearest", "cost"}) {
+        CAPTURE(value);
+        t_config_option_key key = "seam_position";
+        std::string converted = value;
+        const std::map<std::string, std::string> output = PrintConfigDef::from_prusa(key, converted, empty);
+        CHECK(converted == "cost");
+        CHECK(output.at("seam_angle_cost") == "80%");
+        CHECK(output.at("seam_travel_cost") == "100%");
+    }
+}
 SCENARIO("DynamicPrintConfig serialization", "[Config]") {
     WHEN("DynamicPrintConfig is serialized and deserialized") {
         FullPrintConfig full_print_config;

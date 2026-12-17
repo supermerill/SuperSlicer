@@ -905,10 +905,10 @@ void _handle_legacy(std::unordered_map<t_config_option_key, std::pair<t_config_o
             value() = "cost";
         } else if ("near" == value() || "nearest" == value()) {
             value() = "cost";
-            // we change the cost
+            // Use the costs of the GUI's Nearest preset so the selector shows Nearest.
             //note: modifying dict invalidate opt_key() & value()
-            dict["seam_angle_cost"] = {"seam_angle_cost", "50%"};
-            dict["seam_travel_cost"] = {"seam_travel_cost", "50%"};
+            dict["seam_angle_cost"] = {"seam_angle_cost", "80%"};
+            dict["seam_travel_cost"] = {"seam_travel_cost", "100%"};
         }
     }
     if (has(dict, "perimeter_loop_seam"s)) {
@@ -1651,13 +1651,14 @@ std::map<std::string,std::string> PrintConfigDef::from_prusa(t_config_option_key
         }
     }
     if (opt_key == "seam_position") {
+        // A Prusa nearest seam takes the costs of the GUI's Nearest preset.
         if ("cost" == value ) { // eqauls to "near" == value || "nearest" == value
-            output["seam_angle_cost"] = "50%";
-            output["seam_travel_cost"] = "50%";
+            output["seam_angle_cost"] = "80%";
+            output["seam_travel_cost"] = "100%";
         } else if ("nearest" == value) {
             value = "cost";
-            output["seam_angle_cost"] = "50%";
-            output["seam_travel_cost"] = "50%";
+            output["seam_angle_cost"] = "80%";
+            output["seam_travel_cost"] = "100%";
         }
     }
     if ("bridge_type" == opt_key) { // seems like thick_bridge to 0
